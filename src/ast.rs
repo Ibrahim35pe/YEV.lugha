@@ -1,0 +1,374 @@
+use crate::diag::Span;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeExpr {
+    Named(String, Span),
+    Option(Box<TypeExpr>, Span),
+    Result(Box<TypeExpr>, Box<TypeExpr>, Span),
+    List(Box<TypeExpr>, Span),
+    Tuple(Vec<TypeExpr>, Span),
+    Generic(String, Vec<TypeExpr>, Span),
+    Fn(Vec<TypeExpr>, Box<TypeExpr>, Span),
+    Ref(bool, Box<TypeExpr>, Span), // & / &mut
+}
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+/// A `@name` / `@name(args)` annotation (chapter 14, metaprogramming).
+///
+/// Annotations, macros, derive and compile-time reflection are
+/// expanded by the parser into ordinary items/expressions before
+/// checking (see `docs/GRAMMAR.ebnf`, "Metaprogramming"), so no
+/// annotation node survives into a checked `Program`. The one
+/// exception is enforcement data the checker needs across files
+/// (`@deprecated`, `@must_use`, `@allow(deprecated)`), which the
+/// parser records as synthetic constants named
+/// `$meta$<kind>$<key>`; user code cannot write `$` in an
+/// identifier, so these names cannot collide with or be forged by
+/// source code. This mirrors the existing `$async_fn` / `Task$…`
+/// encodings.
+#[derive(Clone, Debug)]
+pub struct Annotation {
+    pub name: String,
+    pub args: Vec<AnnArg>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum AnnArg {
+    Ident(String, Span),
+    Str(String, Span),
+}
+
+impl AnnArg {
+    pub fn span(&self) -> Span {
+        match self {
+            AnnArg::Ident(_, span) | AnnArg::Str(_, span) => *span,
+        }
+    }
+}
+
+/// Prefix of synthetic metaprogramming constants (see above).
+pub const META_PREFIX: &str = "$meta$";
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Import(String, Span),
+    Fn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Const(ConstDecl),
+    Impl(ImplDecl),
+    Trait(TraitDecl),
+    TypeAlias(TypeAliasDecl),
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub name: String,
+    /// `async fn` (or the specification form `fn f() async -> T`):
+    /// calling it spawns the body on its own thread and returns
+    /// `Task<ret>`; `await` inside the body joins a task. See
+    /// docs/GRAMMAR.ebnf for the exact (thread-backed) semantics.
+    pub is_async: bool,
+    pub span: Span,
+    pub type_params: Vec<(String, Option<String>)>,
+    pub params: Vec<(String, TypeExpr, Span)>,
+    pub ret: TypeExpr,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: String,
+    pub span: Span,
+    pub type_params: Vec<String>,
+    pub fields: Vec<(String, TypeExpr, Span)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub span: Span,
+    pub type_params: Vec<String>,
+    pub variants: Vec<(String, Vec<TypeExpr>, Span)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub name: String,
+    pub span: Span,
+    pub ty: TypeExpr,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplDecl {
+    pub type_name: String,
+    pub trait_name: Option<String>,
+    pub span: Span,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitDecl {
+    pub name: String,
+    pub span: Span,
+    pub methods: Vec<TraitMethod>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitMethod {
+    pub name: String,
+    pub is_async: bool,
+    pub span: Span,
+    pub params: Vec<(String, TypeExpr, Span)>,
+    pub ret: TypeExpr,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeAliasDecl {
+    pub name: String,
+    pub span: Span,
+    pub ty: TypeExpr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let {
+        name: String,
+        span: Span,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    Assign {
+        place: Expr,
+        value: Expr,
+        span: Span,
+        /// `place op= value` when present. Kept as a field (not a new
+        /// variant) so the place expression exists exactly once in the
+        /// AST and is evaluated exactly once.
+        compound: Option<BinOp>,
+    },
+    Return(Option<Expr>, Span),
+    Break(Span),
+    Continue(Span),
+    If {
+        cond: Expr,
+        then: Block,
+        els: Option<Box<StmtOrBlock>>,
+        span: Span,
+    },
+    While {
+        cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    For {
+        name: String,
+        span: Span,
+        from: Expr,
+        to: Expr,
+        inclusive: bool,
+        body: Block,
+    },
+    ForEach {
+        name: String,
+        span: Span,
+        iter: Expr,
+        body: Block,
+    },
+    LetTuple {
+        names: Vec<String>,
+        span: Span,
+        mutable: bool,
+        value: Expr,
+    },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtOrBlock {
+    Block(Block),
+    If(Box<Stmt>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Name(String),
+    Qualified(Vec<String>),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Expr>),
+    Field(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    StructLit(String, Vec<(String, Expr, Span)>),
+    ListLit(Vec<Expr>),
+    TupleLit(Vec<Expr>),
+    Try(Box<Expr>),
+    GenericCall(String, Vec<TypeExpr>, Vec<Expr>),
+    Lambda {
+        params: Vec<(String, Option<TypeExpr>, Span)>,
+        ret: Option<TypeExpr>,
+        body: Box<Expr>,
+    },
+    /// `async |x| -> T { ... }`: a closure whose call spawns its body
+    /// on a thread and returns `Task<T>`; `await` is allowed inside.
+    AsyncLambda {
+        params: Vec<(String, Option<TypeExpr>, Span)>,
+        ret: Option<TypeExpr>,
+        body: Box<Expr>,
+    },
+    /// `await expr`: inside an async fn/closure only. On `Task<T>`
+    /// it joins the task and yields `T`; on any other value it is
+    /// the identity.
+    Await(Box<Expr>),
+    /// `defer { ... }` / `defer expr;` as a statement: the block
+    /// runs (LIFO) at every exit of the enclosing block scope.
+    /// Statement-only; the checker rejects it in value position.
+    Defer(Block),
+    /// `select { v = ch.recv() => { ... } timeout(ms) => { ... }
+    /// default => { ... } }` as a statement. Statement-only.
+    Select(Vec<SelectArm>),
+    /// `guard cond else { ... }` as a statement; the else block
+    /// must diverge (return/break/continue). Statement-only.
+    Guard {
+        cond: Box<Expr>,
+        els: Block,
+    },
+    If(Box<Expr>, Block, Block),
+    Match(Box<Expr>, Vec<Arm>),
+    Block(Block),
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: ArmBody,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ArmBody {
+    Expr(Expr),
+    Block(Block),
+}
+
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Wildcard,
+    Binding(String),
+    Variant(String, Vec<String>),
+    Literal(LitPat),
+    Tuple(Vec<Pattern>),
+    Or(Vec<Pattern>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LitPat {
+    Int(i64),
+    Str(String),
+    Bool(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+    Ref,
+    RefMut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Or,
+    And,
+    Eq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+impl BinOp {
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            BinOp::Or => "||",
+            BinOp::And => "&&",
+            BinOp::Eq => "==",
+            BinOp::NotEq => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectArm {
+    pub kind: SelectArmKind,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum SelectArmKind {
+    /// `binding = channel.recv() => { ... }` (binding is `_`/absent
+    /// to discard). The binding has type `Option<T>` for
+    /// `Channel<T>`: `None` means the channel is closed and drained.
+    Recv {
+        binding: Option<String>,
+        channel: Expr,
+    },
+    /// `timeout(ms) => { ... }`: fires if no recv arm is ready
+    /// within `ms` milliseconds of entering the select.
+    Timeout(Expr),
+    /// `default => { ... }`: fires immediately if no recv arm is
+    /// ready on the first poll.
+    Default,
+}

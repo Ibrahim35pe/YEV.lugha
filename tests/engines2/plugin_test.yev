@@ -1,0 +1,210 @@
+// Plugin engine test (std/plugin.yev): manifest parsing from
+// real YEV source text, permission bounds, capability registry,
+// handler dispatch, quota, disable/unload.
+// Run: ./target/debug/yevc build tests/engines2/plugin_test.yev
+//        -o /tmp/plugin_test && /tmp/plugin_test
+import "../../std/plugin.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+
+fn greet_handler(arg: String) -> String {
+    return "hello " + arg;
+}
+fn shout_handler(arg: String) -> String {
+    return arg + "!";
+}
+
+fn greeter_source() -> String {
+    var src = "// @plugin name=greeter version=1.2.0\n";
+    src += "// @capability greet\n";
+    src += "// @capability shout\n";
+    src += "// @permission log\n";
+    src += "// @entry greet_main\n";
+    src += "fn greet_main(name: String) -> String {\n";
+    src += "    return \"hello \" + name;\n";
+    src += "}\n";
+    return src;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== plugin ==");
+
+    // Manifest parsing.
+    let manifest = plugin_parse_manifest(&greeter_source());
+    check(&mut c, &"manifest valid", manifest.valid);
+    check_str(&mut c, &"manifest name",
+              manifest.name.slice(0, manifest.name.len()), &"greeter");
+    check_str(&mut c, &"manifest version",
+              manifest.version.slice(0, manifest.version.len()),
+              &"1.2.0");
+    check_int(&mut c, &"manifest capabilities",
+              manifest.capabilities.len(), 2);
+    check_int(&mut c, &"manifest permissions",
+              manifest.permissions.len(), 1);
+    check_int(&mut c, &"fingerprint is sha256 hex",
+              manifest.source_sha256.len(), 64);
+
+    var bad = "// @plugin name=x version=1.0\n";
+    bad += "// @capability go\n// @entry go_main\n";
+    bad += "fn go_main() -> Int { return 0; }\n";
+    check(&mut c, &"bad version rejected",
+          !plugin_parse_manifest(&bad).valid);
+
+    var no_entry_fn = "// @plugin name=x version=1.0.0\n";
+    no_entry_fn += "// @capability go\n// @entry missing_main\n";
+    no_entry_fn += "fn other() -> Int { return 0; }\n";
+    check(&mut c, &"undeclared entry rejected",
+          !plugin_parse_manifest(&no_entry_fn).valid);
+
+    var unknown_perm = "// @plugin name=x version=1.0.0\n";
+    unknown_perm += "// @capability go\n// @permission root\n";
+    unknown_perm += "// @entry go_main\n";
+    unknown_perm += "fn go_main() -> Int { return 0; }\n";
+    check(&mut c, &"unknown permission rejected",
+          !plugin_parse_manifest(&unknown_perm).valid);
+
+    check(&mut c, &"no manifest rejected",
+          !plugin_parse_manifest(&"fn main() -> Int { return 0; }")
+              .valid);
+
+    // Registry: host grants only "log".
+    var reg = plugin_registry_new(&["log"], 0);
+    let loaded = plugin_load(&mut reg, &greeter_source());
+    check(&mut c, &"load greeter", loaded.ok);
+    check_str(&mut c, &"loaded name",
+              loaded.name.slice(0, loaded.name.len()), &"greeter");
+    check(&mut c, &"reload refused",
+          !plugin_load(&mut reg, &greeter_source()).ok);
+    check(&mut c, &"has greet capability",
+          plugin_has_capability(&reg, &"greet"));
+    check_int(&mut c, &"plugin list", plugin_list(&reg).len(), 1);
+    check_int(&mut c, &"capability list",
+              plugin_capabilities(&reg).len(), 2);
+
+    // A plugin asking for network is refused by this host.
+    var net_src = "// @plugin name=fetcher version=0.1.0\n";
+    net_src += "// @capability fetch\n// @permission network\n";
+    net_src += "// @entry fetch_main\n";
+    net_src += "fn fetch_main(u: String) -> String { return u; }\n";
+    let refused = plugin_load(&mut reg, &net_src);
+    check(&mut c, &"ungranted permission refused", !refused.ok);
+    check(&mut c, &"refusal names permission",
+          refused.error.contains(&"network"));
+    check(&mut c, &"fetch not registered",
+          !plugin_has_capability(&reg, &"fetch"));
+
+    // Dispatch bounds.
+    let no_handler = plugin_call(&mut reg, &"greet", &"world", greet_handler);
+    check(&mut c, &"call without handler refused", !no_handler.ok);
+    check(&mut c, &"register greet handler",
+          plugin_register_handler(&mut reg, &"greet"));
+    check(&mut c, &"register shout handler",
+          plugin_register_handler(&mut reg, &"shout"));
+    check(&mut c, &"duplicate handler refused",
+          !plugin_register_handler(&mut reg, &"greet"));
+    check(&mut c, &"handler for unknown capability refused",
+          !plugin_register_handler(&mut reg, &"fetch"));
+    let call = plugin_call(&mut reg, &"greet", &"world", greet_handler);
+    check(&mut c, &"call ok", call.ok);
+    check_str(&mut c, &"call output",
+              call.output.slice(0, call.output.len()),
+              &"hello world");
+    check_str(&mut c, &"shout output",
+              plugin_call(&mut reg, &"shout", &"hey", shout_handler).output,
+              &"hey!");
+    check_int(&mut c, &"calls counted",
+              plugin_calls(&reg, &"greeter"), 2);
+    check(&mut c, &"unknown capability refused",
+          !plugin_call(&mut reg, &"nope", &"x", greet_handler).ok);
+
+    // Disable / enable.
+    check(&mut c, &"disable",
+          plugin_set_enabled(&mut reg, &"greeter", false));
+    check(&mut c, &"call while disabled refused",
+          !plugin_call(&mut reg, &"greet", &"x", greet_handler).ok);
+    check(&mut c, &"enable",
+          plugin_set_enabled(&mut reg, &"greeter", true));
+    check(&mut c, &"call after enable",
+          plugin_call(&mut reg, &"greet", &"x", greet_handler).ok);
+
+    // Quota: a second registry with a 2-call limit.
+    var limited = plugin_registry_new(&["log"], 2);
+    check(&mut c, &"limited load",
+          plugin_load(&mut limited, &greeter_source()).ok);
+    plugin_register_handler(&mut limited, &"greet");
+    check(&mut c, &"quota call 1",
+          plugin_call(&mut limited, &"greet", &"a", greet_handler).ok);
+    check(&mut c, &"quota call 2",
+          plugin_call(&mut limited, &"greet", &"b", greet_handler).ok);
+    let over = plugin_call(&mut limited, &"greet", &"c", greet_handler);
+    check(&mut c, &"quota call 3 refused", !over.ok);
+    check(&mut c, &"quota error named",
+          over.error.contains(&"quota"));
+    check_int(&mut c, &"quota calls counted",
+              plugin_calls(&limited, &"greeter"), 2);
+
+    // Load from a real file, then unload frees the capability.
+    check(&mut c, &"write plugin file",
+          write_file(&"/tmp/yev-engines2-greeter.yev",
+                     &greeter_source()));
+    var from_file = plugin_registry_new(&["log"], 0);
+    check(&mut c, &"load from file",
+          plugin_load_file(&mut from_file,
+                           &"/tmp/yev-engines2-greeter.yev").ok);
+    check(&mut c, &"load missing file refused",
+          !plugin_load_file(&mut from_file,
+                            &"/tmp/yev-engines2-no-plugin.yev").ok);
+    check(&mut c, &"unload",
+          plugin_unload(&mut from_file, &"greeter"));
+    check(&mut c, &"capability freed",
+          !plugin_has_capability(&from_file, &"greet"));
+    check(&mut c, &"unload again refused",
+          !plugin_unload(&mut from_file, &"greeter"));
+    check(&mut c, &"reload after unload",
+          plugin_load(&mut from_file, &greeter_source()).ok);
+    remove_file(&"/tmp/yev-engines2-greeter.yev");
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

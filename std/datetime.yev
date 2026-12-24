@@ -1,0 +1,394 @@
+// YEV standard library: date/time (written in YEV), UTC only.
+//
+// Conversion between Unix epoch milliseconds and civil date/time
+// uses the well-known days-from-civil algorithm (Howard Hinnant),
+// exact integer math with floor division, so dates before 1970 and
+// far-future dates work too. There is no timezone database and no
+// leap-second handling: every value is UTC, and dt_parse_iso
+// converts explicit +/-HH:MM offsets to UTC. Formatting pads the
+// year to 4 digits (years outside 0..9999 print unpadded with a
+// sign where negative; parsing accepts 4-digit years only).
+
+struct DateTime {
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    millisecond: Int
+}
+
+// Floor division/modulo for b > 0 (YEV / and % truncate toward
+// zero, which is wrong for negative epoch values).
+fn dt_floor_div(a: Int, b: Int) -> Int {
+    var q = a / b;
+    if a % b != 0 && a < 0 {
+        q = q - 1;
+    }
+    return q;
+}
+fn dt_floor_mod(a: Int, b: Int) -> Int {
+    let r = a % b;
+    if r < 0 {
+        return r + b;
+    }
+    return r;
+}
+
+fn dt_is_leap(year: Int) -> Bool {
+    return dt_floor_mod(year, 4) == 0
+        && (dt_floor_mod(year, 100) != 0
+            || dt_floor_mod(year, 400) == 0);
+}
+// Days in month; 0 for a month outside 1..12.
+fn dt_days_in_month(year: Int, month: Int) -> Int {
+    if month == 1 || month == 3 || month == 5 || month == 7
+        || month == 8 || month == 10 || month == 12 {
+        return 31;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month == 2 {
+        if dt_is_leap(year) {
+            return 29;
+        }
+        return 28;
+    }
+    return 0;
+}
+fn dt_is_valid(dt: &DateTime) -> Bool {
+    if dt.month < 1 || dt.month > 12 {
+        return false;
+    }
+    if dt.day < 1 || dt.day > dt_days_in_month(dt.year, dt.month) {
+        return false;
+    }
+    return dt.hour >= 0 && dt.hour <= 23 && dt.minute >= 0
+        && dt.minute <= 59 && dt.second >= 0 && dt.second <= 59
+        && dt.millisecond >= 0 && dt.millisecond <= 999;
+}
+
+// Days since 1970-01-01 for a civil date (may be negative).
+fn dt_days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    var y = year;
+    if month <= 2 {
+        y = y - 1;
+    }
+    let era = dt_floor_div(y, 400);
+    let yoe = y - era * 400;
+    var mp = month - 3;
+    if month <= 2 {
+        mp = month + 9;
+    }
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+// Inverse of dt_days_from_civil, as (year, month, day).
+fn dt_civil_from_days(days: Int) -> (Int, Int, Int) {
+    let z = days + 719468;
+    let era = dt_floor_div(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    var m = mp + 3;
+    if mp >= 10 {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y = y + 1;
+    }
+    return (y, m, d);
+}
+
+// Unix epoch milliseconds -> UTC date/time. Exact for the whole
+// Int range of milliseconds whose year fits comfortably in Int
+// (any realistic timestamp, negative included).
+fn dt_from_unix_ms(ms: Int) -> DateTime {
+    let days = dt_floor_div(ms, 86400000);
+    var rem = ms - days * 86400000;
+    let (year, month, day) = dt_civil_from_days(days);
+    let hour = rem / 3600000;
+    rem = rem - hour * 3600000;
+    let minute = rem / 60000;
+    rem = rem - minute * 60000;
+    let second = rem / 1000;
+    let millisecond = rem - second * 1000;
+    return DateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        millisecond: millisecond
+    };
+}
+// UTC date/time -> Unix epoch milliseconds. The value is assumed
+// valid (check with dt_is_valid); invalid fields are normalised
+// arithmetically rather than rejected, e.g. month 13 counts as
+// January of the next year only via the civil formula's month
+// arithmetic -- callers wanting strictness validate first.
+fn dt_to_unix_ms(dt: &DateTime) -> Int {
+    let days = dt_days_from_civil(dt.year, dt.month, dt.day);
+    return days * 86400000 + dt.hour * 3600000 + dt.minute * 60000
+        + dt.second * 1000 + dt.millisecond;
+}
+// Current UTC date/time from the runtime clock.
+fn dt_now_utc() -> DateTime {
+    return dt_from_unix_ms(time_ms());
+}
+// 0 = Sunday .. 6 = Saturday.
+fn dt_day_of_week(dt: &DateTime) -> Int {
+    let days = dt_days_from_civil(dt.year, dt.month, dt.day);
+    // 1970-01-01 (day 0) was a Thursday (4).
+    return dt_floor_mod(days + 4, 7);
+}
+// 1-based day within the year (Jan 1 = 1).
+fn dt_day_of_year(dt: &DateTime) -> Int {
+    return dt_days_from_civil(dt.year, dt.month, dt.day)
+        - dt_days_from_civil(dt.year, 1, 1) + 1;
+}
+fn dt_add_ms(dt: &DateTime, delta_ms: Int) -> DateTime {
+    return dt_from_unix_ms(dt_to_unix_ms(dt) + delta_ms);
+}
+fn dt_add_days(dt: &DateTime, days: Int) -> DateTime {
+    return dt_add_ms(dt, days * 86400000);
+}
+// Signed difference a - b in milliseconds.
+fn dt_diff_ms(a: &DateTime, b: &DateTime) -> Int {
+    return dt_to_unix_ms(a) - dt_to_unix_ms(b);
+}
+
+// --- Formatting / parsing ---
+fn dt_pad(value: Int, width: Int) -> String {
+    var text = "";
+    var v = value;
+    if v < 0 {
+        text = "-";
+        v = 0 - v;
+    }
+    let digits = "0123456789";
+    var body = "";
+    if v == 0 {
+        body = "0";
+    }
+    while v > 0 {
+        let d = v % 10;
+        body = digits.slice(d, d + 1) + body;
+        v = v / 10;
+    }
+    while body.len() < width {
+        body = "0" + body;
+    }
+    return text + body;
+}
+// "2026-12-25"
+fn dt_format_date(dt: &DateTime) -> String {
+    var out = dt_pad(dt.year, 4);
+    out += "-";
+    out += dt_pad(dt.month, 2);
+    out += "-";
+    out += dt_pad(dt.day, 2);
+    return out;
+}
+// "01:10:17"
+fn dt_format_time(dt: &DateTime) -> String {
+    var out = dt_pad(dt.hour, 2);
+    out += ":";
+    out += dt_pad(dt.minute, 2);
+    out += ":";
+    out += dt_pad(dt.second, 2);
+    return out;
+}
+// ISO 8601 UTC with milliseconds: "2026-12-25T01:10:17.123Z".
+fn dt_format_iso(dt: &DateTime) -> String {
+    var out = dt_format_date(dt);
+    out += "T";
+    out += dt_format_time(dt);
+    out += ".";
+    out += dt_pad(dt.millisecond, 3);
+    out += "Z";
+    return out;
+}
+// Weekday name, "Sunday".."Saturday" ("" only if the computed
+// weekday were out of range, which cannot happen for valid dates).
+fn dt_weekday_name(dt: &DateTime) -> String {
+    let dow = dt_day_of_week(dt);
+    if dow == 0 {
+        return "Sunday";
+    }
+    if dow == 1 {
+        return "Monday";
+    }
+    if dow == 2 {
+        return "Tuesday";
+    }
+    if dow == 3 {
+        return "Wednesday";
+    }
+    if dow == 4 {
+        return "Thursday";
+    }
+    if dow == 5 {
+        return "Friday";
+    }
+    if dow == 6 {
+        return "Saturday";
+    }
+    return "";
+}
+
+fn dt_read_fixed(s: &String, pos: Int, count: Int) -> (Int, Bool) {
+    if pos + count > s.len() {
+        return (0, false);
+    }
+    var value = 0;
+    var i = 0;
+    while i < count {
+        let b = s.byte_at(pos + i);
+        if b < 48 || b > 57 {
+            return (0, false);
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return (value, true);
+}
+// Parse ISO 8601: "YYYY-MM-DD" optionally followed by
+// ("T" or space) "HH:MM" [":SS" ["." fraction]] and an optional
+// zone: "Z" or "+HH:MM" / "-HH:MM" / "+HHMM" / "+HH". A missing
+// zone means UTC. The result is always UTC. Fraction digits past
+// milliseconds are truncated (not rounded). Anything else --
+// invalid dates like 2026-02-30, hour 24, trailing garbage --
+// gives None.
+fn dt_parse_iso(s: &String) -> Option<DateTime> {
+    let (year, ok_y) = dt_read_fixed(s, 0, 4);
+    if !ok_y || s.len() < 10 || s.byte_at(4) != 45 {
+        return Option::None;
+    }
+    let (month, ok_mo) = dt_read_fixed(s, 5, 2);
+    if !ok_mo || s.byte_at(7) != 45 {
+        return Option::None;
+    }
+    let (day, ok_d) = dt_read_fixed(s, 8, 2);
+    if !ok_d {
+        return Option::None;
+    }
+    var hour = 0;
+    var minute = 0;
+    var second = 0;
+    var millisecond = 0;
+    var pos = 10;
+    if pos < s.len() && (s.byte_at(pos) == 84 || s.byte_at(pos) == 32) {
+        pos = pos + 1;
+        let (hh, ok_h) = dt_read_fixed(s, pos, 2);
+        if !ok_h {
+            return Option::None;
+        }
+        hour = hh;
+        pos = pos + 2;
+        if pos >= s.len() || s.byte_at(pos) != 58 {
+            return Option::None;
+        }
+        pos = pos + 1;
+        let (mm, ok_mi) = dt_read_fixed(s, pos, 2);
+        if !ok_mi {
+            return Option::None;
+        }
+        minute = mm;
+        pos = pos + 2;
+        if pos < s.len() && s.byte_at(pos) == 58 {
+            pos = pos + 1;
+            let (ss, ok_s) = dt_read_fixed(s, pos, 2);
+            if !ok_s {
+                return Option::None;
+            }
+            second = ss;
+            pos = pos + 2;
+            if pos < s.len() && s.byte_at(pos) == 46 {
+                pos = pos + 1;
+                var digits = 0;
+                var frac = 0;
+                while pos < s.len() && s.byte_at(pos) >= 48
+                    && s.byte_at(pos) <= 57 {
+                    if digits < 3 {
+                        frac = frac * 10 + (s.byte_at(pos) - 48);
+                    }
+                    digits = digits + 1;
+                    pos = pos + 1;
+                }
+                if digits == 0 {
+                    return Option::None;
+                }
+                while digits < 3 {
+                    frac = frac * 10;
+                    digits = digits + 1;
+                }
+                millisecond = frac;
+            }
+        }
+    }
+    var offset_minutes = 0;
+    if pos < s.len() {
+        let b = s.byte_at(pos);
+        if b == 90 {
+            pos = pos + 1;
+        } else if b == 43 || b == 45 {
+            let sign = if b == 43 { 1 } else { 0 - 1 };
+            pos = pos + 1;
+            let (oh, ok_oh) = dt_read_fixed(s, pos, 2);
+            if !ok_oh {
+                return Option::None;
+            }
+            pos = pos + 2;
+            var om = 0;
+            if pos < s.len() && s.byte_at(pos) == 58 {
+                pos = pos + 1;
+                let (omv, ok_om) = dt_read_fixed(s, pos, 2);
+                if !ok_om {
+                    return Option::None;
+                }
+                om = omv;
+                pos = pos + 2;
+            } else if pos + 2 <= s.len() {
+                let (omv, ok_om) = dt_read_fixed(s, pos, 2);
+                if ok_om {
+                    om = omv;
+                    pos = pos + 2;
+                }
+            }
+            if oh > 23 || om > 59 {
+                return Option::None;
+            }
+            offset_minutes = sign * (oh * 60 + om);
+        } else {
+            return Option::None;
+        }
+    }
+    if pos != s.len() {
+        return Option::None;
+    }
+    let local = DateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        millisecond: millisecond
+    };
+    if !dt_is_valid(&local) {
+        return Option::None;
+    }
+    if offset_minutes == 0 {
+        return Option::Some(local);
+    }
+    return Option::Some(
+        dt_add_ms(&local, 0 - offset_minutes * 60000));
+}

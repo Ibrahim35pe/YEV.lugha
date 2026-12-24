@@ -1,0 +1,49 @@
+struct Box<T> { value: T }
+enum Wrap<T> { Empty, Full(T) }
+trait Describe {
+    fn describe(self: &Self) -> String;
+}
+struct User { name: String, age: Int }
+impl Describe for User {
+    fn describe(self: &Self) -> String { return self.name + "!"; }
+}
+fn id<T>(x: T) -> T { return x; }
+fn first<T>(xs: &List<T>) -> Option<T> {
+    if xs.len() == 0 { return Option::None; }
+    return Option::Some(xs[0]);
+}
+fn max_of<T>(a: T, b: T) -> T {
+    if a > b { return a; }
+    return b;
+}
+fn describe_it<T: Describe>(x: &T) -> String { return x.describe(); }
+fn twice<T>(x: T) -> T { return id(id(x)); }
+fn unbox<T>(b: Box<T>) -> T { return b.value; }
+fn greet(s: &String) -> String { return s + "?"; }
+fn main() -> Int {
+    println(id(41) + 1);
+    println(id("yev"));
+    println(id::<Float>(2.5));
+    let b: Box<Int> = Box { value: 7 };
+    println(b.value);
+    let s = Box { value: "boxed" };
+    println(s.value);
+    println(unbox(b));
+    let w: Wrap<Int> = Wrap::Full(9);
+    match w {
+        Empty => println("empty"),
+        Full(v) => println(v),
+    };
+    let xs: List<Int> = [10, 20];
+    match first(&xs) {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    println(max_of(3, 8));
+    println(max_of("a", "b"));
+    let u: User = User { name: "ibrahim", age: 30 };
+    println(describe_it(&u));
+    println(twice(5));
+    println(greet(&"hello"));
+    return 0;
+}

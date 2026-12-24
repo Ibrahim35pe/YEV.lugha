@@ -1,0 +1,466 @@
+// datetime / random / regex std test (all written in YEV).
+// Run: ./target/debug/yevc build tests/engines/std_more.yev -o /tmp/std_more
+//      /tmp/std_more   (exit 0 and "ALL CHECKS PASSED" on success)
+import "../../std/datetime.yev";
+import "../../std/random.yev";
+import "../../std/regex.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn parse_ms(s: &String) -> Int {
+    match dt_parse_iso(s) {
+        Some(dt) => {
+            return dt_to_unix_ms(&dt);
+        },
+        None => {
+            return 0 - 999999999;
+        },
+    };
+}
+fn span_start(o: Option<(Int, Int)>) -> Int {
+    match o {
+        Some(span) => {
+            return span.0;
+        },
+        None => {
+            return 0 - 1;
+        },
+    };
+}
+fn span_end(o: Option<(Int, Int)>) -> Int {
+    match o {
+        Some(span) => {
+            return span.1;
+        },
+        None => {
+            return 0 - 1;
+        },
+    };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    println("== datetime ==");
+    check_str(&mut c, &"epoch", dt_format_iso(&dt_from_unix_ms(0)),
+              &"1970-01-01T00:00:00.000Z");
+    check_str(&mut c, &"before epoch",
+              dt_format_iso(&dt_from_unix_ms(0 - 1)),
+              &"1969-12-31T23:59:59.999Z");
+    check_str(&mut c, &"known date",
+              dt_format_iso(&dt_from_unix_ms(1798161017123)),
+              &"2026-12-25T01:10:17.123Z");
+    check_int(&mut c, &"known ms",
+              parse_ms(&"2026-12-25T01:10:17.123Z"), 1798161017123);
+    check_str(&mut c, &"weekday epoch",
+              dt_weekday_name(&dt_from_unix_ms(0)), &"Thursday");
+    check_str(&mut c, &"weekday 2026-12-25",
+              dt_weekday_name(&dt_from_unix_ms(1798161017123)),
+              &"Friday");
+    check_int(&mut c, &"day of year",
+              dt_day_of_year(&dt_from_unix_ms(1798161017123)), 359);
+    check(&mut c, &"leap 2000", dt_is_leap(2000));
+    check(&mut c, &"not leap 1900", !dt_is_leap(1900));
+    check(&mut c, &"leap 2024", dt_is_leap(2024));
+    check(&mut c, &"not leap 2026", !dt_is_leap(2026));
+    check_int(&mut c, &"feb leap", dt_days_in_month(2024, 2), 29);
+    check_int(&mut c, &"feb plain", dt_days_in_month(2026, 2), 28);
+    check_int(&mut c, &"bad month days", dt_days_in_month(2026, 13), 0);
+    // Round-trip format/parse over spread-out timestamps.
+    let stamps: List<Int> = [0, 1, 0 - 1, 86399999, 86400000,
+        951782400000, 1798161017123, 0 - 2208988800000,
+        4102444800000];
+    var si = 0;
+    while si < stamps.len() {
+        let text = dt_format_iso(&dt_from_unix_ms(stamps[si]));
+        check_int(&mut c, &"roundtrip", parse_ms(&text), stamps[si]);
+        si = si + 1;
+    }
+    check_int(&mut c, &"date only", parse_ms(&"1970-01-02"), 86400000);
+    check_int(&mut c, &"space sep",
+              parse_ms(&"1970-01-01 01:00:00"), 3600000);
+    check_int(&mut c, &"no seconds", parse_ms(&"1970-01-01T01:30"),
+              5400000);
+    check_int(&mut c, &"fraction .5",
+              parse_ms(&"1970-01-01T00:00:00.5Z"), 500);
+    check_int(&mut c, &"fraction truncate",
+              parse_ms(&"1970-01-01T00:00:00.1239Z"), 123);
+    check_int(&mut c, &"offset +03",
+              parse_ms(&"2026-12-25T04:10:17+03:00"),
+              parse_ms(&"2026-12-25T01:10:17Z"));
+    check_int(&mut c, &"offset -05:30",
+              parse_ms(&"2026-12-24T19:40:17-05:30"),
+              parse_ms(&"2026-12-25T01:10:17Z"));
+    check_int(&mut c, &"offset +0300",
+              parse_ms(&"2026-12-25T04:10:17+0300"),
+              parse_ms(&"2026-12-25T01:10:17Z"));
+    check_int(&mut c, &"offset +03 bare",
+              parse_ms(&"2026-12-25T04:10:17+03"),
+              parse_ms(&"2026-12-25T01:10:17Z"));
+    check(&mut c, &"reject feb 30",
+          parse_ms(&"2026-02-30") == 0 - 999999999);
+    check(&mut c, &"reject feb 29 plain",
+          parse_ms(&"2026-02-29") == 0 - 999999999);
+    check(&mut c, &"accept feb 29 leap",
+          parse_ms(&"2024-02-29") > 0);
+    check(&mut c, &"reject month 13",
+          parse_ms(&"2026-13-01") == 0 - 999999999);
+    check(&mut c, &"reject hour 24",
+          parse_ms(&"2026-01-01T24:00:00Z") == 0 - 999999999);
+    check(&mut c, &"reject garbage",
+          parse_ms(&"hello") == 0 - 999999999);
+    check(&mut c, &"reject trailing",
+          parse_ms(&"2026-01-01Zz") == 0 - 999999999);
+    check(&mut c, &"reject empty", parse_ms(&"") == 0 - 999999999);
+    let base = dt_from_unix_ms(1798161017123);
+    check_str(&mut c, &"add days across year",
+              dt_format_date(&dt_add_days(&base, 10)),
+              &"2027-01-04");
+    check_str(&mut c, &"add negative ms",
+              dt_format_iso(&dt_add_ms(&base, 0 - 123)),
+              &"2026-12-25T01:10:17.000Z");
+    check_int(&mut c, &"diff ms",
+              dt_diff_ms(&dt_add_days(&base, 2), &base), 172800000);
+    check(&mut c, &"valid check", dt_is_valid(&base));
+    check(&mut c, &"now sane", dt_now_utc().year >= 2026);
+
+    println("== random ==");
+    // Deterministic vectors (xorshift64 13/7/17, 8 warm-up draws),
+    // verified against an independent implementation.
+    var rng = rng_new(42);
+    let want_u32: List<Int> = [2776854216, 1468116068, 477066142,
+        3473879640, 1394149310];
+    var ri = 0;
+    while ri < want_u32.len() {
+        check_int(&mut c, &"u32 vector", rng_next_u32(&mut rng),
+                  want_u32[ri]);
+        ri = ri + 1;
+    }
+    var rng_a = rng_new(7);
+    var rng_b = rng_new(7);
+    var rng_c = rng_new(8);
+    check_int(&mut c, &"same seed same draw",
+              rng_next_u64(&mut rng_a), rng_next_u64(&mut rng_b));
+    check(&mut c, &"different seed differs",
+          rng_next_u64(&mut rng_c) != rng_next_u64(&mut rng_a));
+    var rng_zero = rng_new(0);
+    check(&mut c, &"seed zero works", rng_next_u64(&mut rng_zero) != 0);
+    var dice = rng_new(1234);
+    var counts: List<Int> = [0, 0, 0, 0, 0, 0];
+    var di = 0;
+    var in_range = true;
+    while di < 60000 {
+        let v = rng_range(&mut dice, 0, 6);
+        if v < 0 || v >= 6 {
+            in_range = false;
+        } else {
+            counts[v] = counts[v] + 1;
+        }
+        di = di + 1;
+    }
+    check(&mut c, &"range bounds", in_range);
+    var ci = 0;
+    while ci < 6 {
+        // Expected 10000 each; generous deterministic band.
+        check(&mut c, &"range distribution",
+              counts[ci] > 9000 && counts[ci] < 11000);
+        ci = ci + 1;
+    }
+    check_int(&mut c, &"empty range", rng_range(&mut dice, 5, 5), 5);
+    check_int(&mut c, &"inverted range", rng_range(&mut dice, 9, 3),
+              9);
+    var inc = rng_new(99);
+    var saw_lo = false;
+    var saw_hi = false;
+    var ii = 0;
+    while ii < 2000 {
+        let v = rng_range_inclusive(&mut inc, 1, 3);
+        if v == 1 {
+            saw_lo = true;
+        }
+        if v == 3 {
+            saw_hi = true;
+        }
+        ii = ii + 1;
+    }
+    check(&mut c, &"inclusive endpoints", saw_lo && saw_hi);
+    var frng = rng_new(5);
+    var float_ok = true;
+    var fi = 0;
+    while fi < 1000 {
+        let f = rng_float01(&mut frng);
+        if f < 0.0 || f >= 1.0 {
+            float_ok = false;
+        }
+        fi = fi + 1;
+    }
+    check(&mut c, &"float01 range", float_ok);
+    check(&mut c, &"chance 0", !rng_chance(&mut frng, 0));
+    check(&mut c, &"chance 100", rng_chance(&mut frng, 100));
+    var deck: List<Int> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    var shuf = rng_new(2026);
+    rng_shuffle_ints(&mut shuf, &mut deck);
+    var sum = 0;
+    var seen_mask = 0;
+    var ki = 0;
+    while ki < deck.len() {
+        sum = sum + deck[ki];
+        seen_mask = seen_mask | (1 << deck[ki]);
+        ki = ki + 1;
+    }
+    check_int(&mut c, &"shuffle sum", sum, 55);
+    check_int(&mut c, &"shuffle permutation", seen_mask, 2046);
+    match rng_choice_int(&mut shuf, &[10, 20, 30]) {
+        Some(v) => {
+            check(&mut c, &"choice member",
+                  v == 10 || v == 20 || v == 30);
+        },
+        None => {
+            check(&mut c, &"choice member", false);
+        },
+    };
+    let no_ints: List<Int> = [];
+    check(&mut c, &"choice empty",
+          match rng_choice_int(&mut shuf, &no_ints) {
+              Some(v) => false,
+              None => true,
+          });
+    check_int(&mut c, &"bytes len", rng_bytes(&mut shuf, 17).len(),
+              17);
+    check_int(&mut c, &"bytes zero", rng_bytes(&mut shuf, 0).len(), 0);
+    let hex = rng_hex(&mut shuf, 16);
+    check_int(&mut c, &"hex len", hex.len(), 16);
+    var hex_ok = true;
+    var hi2 = 0;
+    while hi2 < hex.len() {
+        let b = hex.byte_at(hi2);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            hex_ok = false;
+        }
+        hi2 = hi2 + 1;
+    }
+    check(&mut c, &"hex charset", hex_ok);
+    var reseed_rng = rng_new(1);
+    rng_next_u64(&mut reseed_rng);
+    rng_reseed(&mut reseed_rng, 42);
+    check_int(&mut c, &"reseed vector",
+              rng_next_u32(&mut reseed_rng), 2776854216);
+    var fr2 = rng_new(3);
+    let fv = rng_float_range(&mut fr2, 10.0, 0.0 - 10.0);
+    check(&mut c, &"float range swapped",
+          fv >= 0.0 - 10.0 && fv < 10.0);
+    var bool_rng = rng_new(11);
+    var saw_true = false;
+    var saw_false = false;
+    var bi = 0;
+    while bi < 100 {
+        if rng_bool(&mut bool_rng) {
+            saw_true = true;
+        } else {
+            saw_false = true;
+        }
+        bi = bi + 1;
+    }
+    check(&mut c, &"bool both", saw_true && saw_false);
+    var words: List<String> = ["a", "b", "c", "d"];
+    var word_rng = rng_new(77);
+    rng_shuffle_strings(&mut word_rng, &mut words);
+    var letters = "";
+    var wi = 0;
+    while wi < words.len() {
+        letters += words[wi].slice(0, words[wi].len());
+        wi = wi + 1;
+    }
+    check_int(&mut c, &"shuffle strings len", letters.len(), 4);
+    check(&mut c, &"shuffle strings members",
+          regex_match_str(&"[abcd]{4}", &letters));
+    match rng_choice_string(&mut word_rng, &words) {
+        Some(w) => {
+            check_int(&mut c, &"choice string len", w.len(), 1);
+        },
+        None => {
+            check(&mut c, &"choice string", false);
+        },
+    };
+    var time_rng = rng_from_time();
+    check(&mut c, &"time seed draws",
+          rng_range(&mut time_rng, 0, 100) >= 0);
+
+    println("== regex ==");
+    check(&mut c, &"literal", regex_match_str(&"yev", &"yev"));
+    check(&mut c, &"literal full only",
+          !regex_match_str(&"yev", &"yev!"));
+    check(&mut c, &"dot", regex_match_str(&"a.c", &"abc"));
+    check(&mut c, &"dot not newline",
+          !regex_match_str(&"a.c", &"a\nc"));
+    check(&mut c, &"star", regex_match_str(&"ab*c", &"ac"));
+    check(&mut c, &"plus", regex_match_str(&"ab+c", &"abbbc"));
+    check(&mut c, &"plus needs one",
+          !regex_match_str(&"ab+c", &"ac"));
+    check(&mut c, &"question", regex_match_str(&"colou?r", &"color"));
+    check(&mut c, &"group alt", regex_match_str(&"a(b|c)*d",
+          &"abcbd"));
+    check(&mut c, &"noncapturing",
+          regex_match_str(&"(?:ab)+", &"ababab"));
+    check(&mut c, &"class range",
+          regex_match_str(&"[a-z]+", &"hello"));
+    check(&mut c, &"class negated",
+          regex_match_str(&"[^0-9]+", &"abc"));
+    check(&mut c, &"class negated fail",
+          !regex_match_str(&"[^0-9]+", &"ab1"));
+    check(&mut c, &"digit class",
+          regex_match_str(&"\\d{4}-\\d{2}-\\d{2}", &"2026-12-25"));
+    check(&mut c, &"word class",
+          regex_match_str(&"\\w+", &"yev_1"));
+    check(&mut c, &"space class",
+          regex_match_str(&"a\\sb", &"a b"));
+    check(&mut c, &"nondigit class",
+          regex_match_str(&"\\D+", &"abc"));
+    check(&mut c, &"class with predefined",
+          regex_match_str(&"[\\da-f]+", &"09af"));
+    check(&mut c, &"class bracket literal",
+          regex_match_str(&"[]a]+", &"]a]"));
+    check(&mut c, &"class dash literal",
+          regex_match_str(&"[a-]+", &"a-a"));
+    check(&mut c, &"repeat exact",
+          regex_match_str(&"a{3}", &"aaa"));
+    check(&mut c, &"repeat exact fail",
+          !regex_match_str(&"a{3}", &"aa"));
+    check(&mut c, &"repeat range",
+          regex_match_str(&"[0-9]{2,4}", &"123"));
+    check(&mut c, &"repeat range over",
+          !regex_match_str(&"[0-9]{2,4}", &"12345"));
+    check(&mut c, &"repeat open",
+          regex_match_str(&"a{2,}", &"aaaaa"));
+    check(&mut c, &"repeat zero",
+          regex_match_str(&"a{0}b", &"b"));
+    check(&mut c, &"repeat group",
+          regex_match_str(&"(ab){2,3}", &"ababab"));
+    check(&mut c, &"lazy accepted",
+          regex_match_str(&"a+?", &"aaa"));
+    check(&mut c, &"brace literal",
+          regex_match_str(&"a{b}", &"a{b}"));
+    check(&mut c, &"escaped dot",
+          regex_match_str(&"a\\.c", &"a.c"));
+    check(&mut c, &"escaped dot fail",
+          !regex_match_str(&"a\\.c", &"abc"));
+    check(&mut c, &"anchor start",
+          span_start(regex_search_str(&"^b", &"abc")) == 0 - 1);
+    check_int(&mut c, &"anchor end",
+              span_start(regex_search_str(&"c$", &"abc")), 2);
+    check_int(&mut c, &"search span start",
+              span_start(regex_search_str(&"\\d+", &"abc123def")),
+              3);
+    check_int(&mut c, &"search span end",
+              span_end(regex_search_str(&"\\d+", &"abc123def")), 6);
+    // Leftmost-longest: "a|ab" on "ab" matches "ab", not "a".
+    check_int(&mut c, &"longest alt",
+              span_end(regex_search_str(&"a|ab", &"ab")), 2);
+    check_int(&mut c, &"empty pattern",
+              span_end(regex_search_str(&"", &"abc")), 0);
+    check(&mut c, &"empty text star",
+          regex_match_str(&"a*", &""));
+    match regex_compile_ci(&"yev") {
+        Some(re) => {
+            check(&mut c, &"case insensitive",
+                  regex_full_match(&re, &"YeV"));
+        },
+        None => {
+            check(&mut c, &"case insensitive compiles", false);
+        },
+    };
+    match regex_compile(&"\\d+") {
+        Some(re) => {
+            let spans = regex_find_all(&re, &"a1b22c333");
+            check_int(&mut c, &"find all count", spans.len(), 6);
+            check_int(&mut c, &"find all first", spans[0], 1);
+            check_int(&mut c, &"find all last end", spans[5], 9);
+            check_str(&mut c, &"replace all",
+                      regex_replace_all(&re, &"a1b22c333", &"<$0>"),
+                      &"a<1>b<22>c<333>");
+            check_str(&mut c, &"replace dollar",
+                      regex_replace_all(&re, &"x9y", &"$$"),
+                      &"x$y");
+        },
+        None => {
+            check(&mut c, &"digits compile", false);
+        },
+    };
+    match regex_compile(&"a*") {
+        Some(re) => {
+            // Empty matches must terminate: "b" gives spans
+            // [0,0) and [1,1).
+            let spans = regex_find_all(&re, &"b");
+            check_int(&mut c, &"find all empty matches",
+                      spans.len(), 4);
+        },
+        None => {
+            check(&mut c, &"star compiles", false);
+        },
+    };
+    // Invalid patterns compile to None, never crash.
+    let invalid: List<String> = ["(a", "a)", "[a", "a**", "*a",
+        "[z-a]", "a\\", "\\b", "a{2,1}", "a{1001}", "(?x)a"];
+    var vi = 0;
+    while vi < invalid.len() {
+        check(&mut c, &"invalid pattern",
+              !regex_is_valid(&invalid[vi]));
+        vi = vi + 1;
+    }
+    check(&mut c, &"valid pattern", regex_is_valid(&"(a|b)*c"));
+    // Catastrophic-backtracking pattern: NFA stays linear.
+    var evil = "";
+    var ei = 0;
+    while ei < 60 {
+        evil += "a";
+        ei = ei + 1;
+    }
+    evil += "b";
+    check(&mut c, &"no backtracking blowup",
+          !regex_match_str(&"(a+)+$", &evil));
+    check(&mut c, &"evil pattern positive",
+          regex_match_str(&"(a+)+$",
+                          &"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

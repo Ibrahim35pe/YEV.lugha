@@ -1,0 +1,3 @@
+@deprecated("use new_fn")
+fn old_fn() -> Int { return 1; }
+fn main() -> Int { return old_fn(); }

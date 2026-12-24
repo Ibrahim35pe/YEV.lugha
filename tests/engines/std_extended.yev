@@ -1,0 +1,381 @@
+// Extended std library test: imports every std module together (proving
+// they coexist in one program) and self-checks each feature.
+// Run: ./target/debug/yevc build tests/engines/std_extended.yev -o /tmp/std_extended
+//      /tmp/std_extended   (exit code 0 and "ALL CHECKS PASSED" on success)
+import "../../std/math.yev";
+import "../../std/text.yev";
+import "../../std/kv.yev";
+import "../../std/json.yev";
+import "../../std/sort.yev";
+import "../../std/collections.yev";
+import "../../std/encoding.yev";
+import "../../std/csv.yev";
+import "../../std/hash.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn check_float(c: &mut Checks, name: &String, got: Float, want: Float) -> Unit {
+    if abs_float(got - want) < 0.000001 {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn test_opt_int(o: Option<Int>) -> Int {
+    return match o { Some(v) => v, None => 0 - 999999 };
+}
+fn test_opt_str(o: Option<String>) -> String {
+    return match o { Some(v) => v, None => "<none>" };
+}
+fn test_opt_float(o: Option<Float>) -> Float {
+    return match o { Some(v) => v, None => 0.0 - 999999.0 };
+}
+fn test_opt_bool(o: Option<Bool>) -> String {
+    return match o {
+        Some(v) => if v { "true" } else { "false" },
+        None => "<none>"
+    };
+}
+fn test_parse(s: &String) -> String {
+    let parsed: Result<Json, String> = json_parse(s);
+    return match parsed {
+        Ok(v) => json_stringify(&v),
+        Err(e) => "ERR: " + e
+    };
+}
+
+fn test_csv_rows(doc: &String) -> List<List<String> > {
+    var out: List<List<String> > = [];
+    let parsed: Result<List<List<String> >, String> = csv_parse(doc);
+    match parsed {
+        Ok(rows) => {
+            out = rows;
+        },
+        Err(e) => {
+            println("csv parse error: " + e);
+        }
+    };
+    return out;
+}
+fn test_csv_format(rows: &List<List<String> >) -> String {
+    var out = "<err>";
+    let formatted: Result<String, String> = csv_format(rows);
+    match formatted {
+        Ok(text) => {
+            out = text;
+        },
+        Err(e) => {
+        }
+    };
+    return out;
+}
+fn test_csv_line(doc: &String) -> List<String> {
+    var out: List<String> = [];
+    let parsed: Result<List<String>, String> = csv_parse_line(doc);
+    match parsed {
+        Ok(fields) => {
+            out = fields;
+        },
+        Err(e) => {
+        }
+    };
+    return out;
+}
+
+fn main() -> Int {
+    var c: Checks = Checks { passed: 0, failed: 0 };
+
+    println("== math ==");
+    check_int(&mut c, &"pow", pow(2, 10), 1024);
+    check_int(&mut c, &"gcd", gcd(48, 36), 12);
+    check_int(&mut c, &"lcm", lcm(4, 6), 12);
+    check_int(&mut c, &"factorial", factorial(10), 3628800);
+    check(&mut c, &"is_prime 97", is_prime(97));
+    check(&mut c, &"is_prime 91", !is_prime(91));
+    check_int(&mut c, &"sign", sign(0 - 5), 0 - 1);
+    check(&mut c, &"is_even", is_even(4) && is_odd(7));
+    check_float(&mut c, &"sqrt 144", sqrt_float(144.0), 12.0);
+    check_float(&mut c, &"sqrt 2", sqrt_float(2.0), 1.414214);
+    check_float(&mut c, &"pow_float neg", pow_float(2.0, 0 - 2), 0.25);
+    check_float(&mut c, &"clamp_float", clamp_float(9.5, 0.0, 1.0), 1.0);
+
+    println("== text ==");
+    check_str(&mut c, &"trim", trim(&"  hello \t\n"), &"hello");
+    check_str(&mut c, &"trim_start", trim_start(&"  x "), &"x ");
+    check_str(&mut c, &"upper", upper(&"Hello, Yev!"), &"HELLO, YEV!");
+    check_str(&mut c, &"lower", lower(&"Hello, YEV!"), &"hello, yev!");
+    check_str(&mut c, &"replace", replace(&"aaa", &"aa", &"b"), &"ba");
+    check_str(&mut c, &"replace all", replace(&"a-b-a", &"a", &"x"), &"x-b-x");
+    check_int(&mut c, &"index_of", index_of(&"hello", &"ll"), 2);
+    check_int(&mut c, &"index_of missing", index_of(&"hello", &"z"), 0 - 1);
+    var parts: List<String> = split(&"a,,b,", &",");
+    check_int(&mut c, &"split len", parts.len(), 4);
+    check_str(&mut c, &"join", join(&parts, &"|"), &"a||b|");
+    check_str(&mut c, &"int_to_string min", int_to_string(0 - 9223372036854775807 - 1), &"-9223372036854775808");
+    check_int(&mut c, &"parse_int", test_opt_int(parse_int(&"-42")), 0 - 42);
+    check_int(&mut c, &"parse_int max", test_opt_int(parse_int(&"9223372036854775807")), 9223372036854775807);
+    check_int(&mut c, &"parse_int overflow", test_opt_int(parse_int(&"9223372036854775808")), 0 - 999999);
+    check_int(&mut c, &"parse_int invalid", test_opt_int(parse_int(&"12a")), 0 - 999999);
+    check_float(&mut c, &"parse_float exp", test_opt_float(parse_float(&"1.5e2")), 150.0);
+    check_float(&mut c, &"parse_float dot", test_opt_float(parse_float(&".5")), 0.5);
+    check_float(&mut c, &"parse_float invalid", test_opt_float(parse_float(&"1.2.3")), 0.0 - 999999.0);
+    check_str(&mut c, &"float_to_string 0.1", float_to_string(0.1), &"0.1");
+    check_str(&mut c, &"float_to_string third", float_to_string(1.0 / 3.0), &"0.3333333333");
+    check_str(&mut c, &"float_to_string int", float_to_string(100.0), &"100");
+    check_str(&mut c, &"float_to_string sci", float_to_string(150000000000000000000.0), &"1.5e20");
+    check_str(&mut c, &"pad_start", pad_start(&"42", 5, &"0"), &"00042");
+    check_str(&mut c, &"pad_end", pad_end(&"ab", 5, &"xy"), &"abxyx");
+
+    println("== sort/search ==");
+    var xs: List<Int> = [5, 2, 9, 1, 7, 2, 8, 3];
+    sort_ints(&mut xs);
+    check(&mut c, &"sort_ints sorted", is_sorted_ints(&xs));
+    check_int(&mut c, &"sort_ints first", xs[0], 1);
+    check_int(&mut c, &"sort_ints last", xs[7], 9);
+    check_int(&mut c, &"binary_search_int", binary_search_int(&xs, 7), 5);
+    check_int(&mut c, &"binary_search_int missing", binary_search_int(&xs, 4), 0 - 1);
+    check_int(&mut c, &"index_of_int", index_of_int(&xs, 2), 1);
+    check(&mut c, &"contains_int", contains_int(&xs, 8) && !contains_int(&xs, 4));
+    sort_ints_desc(&mut xs);
+    check_int(&mut c, &"sort_ints_desc", xs[0], 9);
+    var names: List<String> = ["pear", "apple", "kiwi", "apple", "banana"];
+    sort_strings(&mut names);
+    check(&mut c, &"sort_strings sorted", is_sorted_strings(&names));
+    check_str(&mut c, &"sort_strings first", names[0].slice(0, names[0].len()), &"apple");
+    check_int(&mut c, &"binary_search_string", binary_search_string(&names, &"kiwi"), 3);
+    check_int(&mut c, &"string_compare lt", string_compare(&"abc", &"abd"), 0 - 1);
+    check_int(&mut c, &"string_compare eq", string_compare(&"abc", &"abc"), 0);
+    check_int(&mut c, &"dedup_ints", dedup_ints(&xs).len(), 7);
+    check_int(&mut c, &"dedup_strings", dedup_strings(&names).len(), 4);
+    var big: List<Int> = [];
+    var seed = 12345;
+    var n = 0;
+    while n < 1000 {
+        seed = (seed * 1103515245 + 12345) % 100000;
+        if seed < 0 {
+            seed = 0 - seed;
+        }
+        big.push(seed);
+        n = n + 1;
+    }
+    sort_ints(&mut big);
+    check(&mut c, &"sort 1000 sorted", is_sorted_ints(&big) && big.len() == 1000);
+
+    println("== collections ==");
+    var m: StrIntMap = map_new();
+    check(&mut c, &"map_put new", map_put(&mut m, &"a", 1));
+    check(&mut c, &"map_put replace", !map_put(&mut m, &"a", 10));
+    map_put(&mut m, &"b", 2);
+    check_int(&mut c, &"map_get", test_opt_int(map_get(&m, &"a")), 10);
+    check_int(&mut c, &"map_get missing", test_opt_int(map_get(&m, &"zz")), 0 - 999999);
+    check_int(&mut c, &"map_get_or", map_get_or(&m, &"zz", 42), 42);
+    check_int(&mut c, &"map_size", map_size(&m), 2);
+    check(&mut c, &"map_remove", map_remove(&mut m, &"b") && !map_has(&m, &"b"));
+    var sm: StrStrMap = strmap_new();
+    strmap_put(&mut sm, &"host", &"localhost");
+    strmap_put(&mut sm, &"host", &"example.com");
+    check_str(&mut c, &"strmap_get", test_opt_str(strmap_get(&sm, &"host")), &"example.com");
+    var iset: IntSet = int_set_new();
+    check(&mut c, &"int_set_add", int_set_add(&mut iset, 5));
+    check(&mut c, &"int_set_add dup", !int_set_add(&mut iset, 5));
+    int_set_add(&mut iset, 6);
+    check(&mut c, &"int_set_remove", int_set_remove(&mut iset, 5) && !int_set_has(&iset, 5));
+    var sset: StrSet = str_set_new();
+    str_set_add(&mut sset, &"x");
+    check(&mut c, &"str_set dup", !str_set_add(&mut sset, &"x") && str_set_size(&sset) == 1);
+    var st: IntStack = int_stack_new();
+    int_stack_push(&mut st, 1);
+    int_stack_push(&mut st, 2);
+    int_stack_push(&mut st, 3);
+    check_int(&mut c, &"stack pop", test_opt_int(int_stack_pop(&mut st)), 3);
+    check_int(&mut c, &"stack peek", test_opt_int(int_stack_peek(&st)), 2);
+    int_stack_push(&mut st, 9);
+    check_int(&mut c, &"stack pop after push", test_opt_int(int_stack_pop(&mut st)), 9);
+    var sst: StrStack = str_stack_new();
+    str_stack_push(&mut sst, &"one");
+    str_stack_push(&mut sst, &"two");
+    check_str(&mut c, &"str_stack pop", test_opt_str(str_stack_pop(&mut sst)), &"two");
+    var q: IntQueue = int_queue_new();
+    var qi = 0;
+    while qi < 200 {
+        int_queue_enqueue(&mut q, qi);
+        qi = qi + 1;
+    }
+    check_int(&mut c, &"queue size", int_queue_size(&q), 200);
+    check_int(&mut c, &"queue first", test_opt_int(int_queue_dequeue(&mut q)), 0);
+    var last = 0 - 1;
+    while !int_queue_is_empty(&q) {
+        last = test_opt_int(int_queue_dequeue(&mut q));
+    }
+    check_int(&mut c, &"queue last", last, 199);
+    check_int(&mut c, &"queue empty", test_opt_int(int_queue_dequeue(&mut q)), 0 - 999999);
+    var sq: StrQueue = str_queue_new();
+    str_queue_enqueue(&mut sq, &"first");
+    str_queue_enqueue(&mut sq, &"second");
+    check_str(&mut c, &"str_queue order", test_opt_str(str_queue_dequeue(&mut sq)), &"first");
+    var agg: List<Int> = [4, 8, 15, 16, 23, 42];
+    check_int(&mut c, &"list_sum", list_sum_int(&agg), 108);
+    check_int(&mut c, &"list_min", test_opt_int(list_min_int(&agg)), 4);
+    check_int(&mut c, &"list_max", test_opt_int(list_max_int(&agg)), 42);
+    check_float(&mut c, &"list_average", test_opt_float(list_average_int(&agg)), 18.0);
+
+    println("== encoding ==");
+    check_str(&mut c, &"b64 empty", base64_encode(&""), &"");
+    check_str(&mut c, &"b64 f", base64_encode(&"f"), &"Zg==");
+    check_str(&mut c, &"b64 fo", base64_encode(&"fo"), &"Zm8=");
+    check_str(&mut c, &"b64 foo", base64_encode(&"foo"), &"Zm9v");
+    check_str(&mut c, &"b64 foobar", base64_encode(&"foobar"), &"Zm9vYmFy");
+    check_str(&mut c, &"b64 hello", base64_encode(&"Hello, YEV!"), &"SGVsbG8sIFlFViE=");
+    check_str(&mut c, &"b64 decode", test_opt_str(base64_decode(&"Zm9vYmFy")), &"foobar");
+    check_str(&mut c, &"b64 decode utf8", test_opt_str(base64_decode(&"w6k=")), &"é");
+    check_str(&mut c, &"b64 decode bad len", test_opt_str(base64_decode(&"Zg")), &"<none>");
+    check_str(&mut c, &"b64 decode bad char", test_opt_str(base64_decode(&"Z!===")), &"<none>");
+    check_str(&mut c, &"b64 decode binary byte", test_opt_str(base64_decode(&"/w==")), &byte_string(255));
+    let raw: Option<List<Int> > = base64_decode_bytes(&"/w==");
+    let raw_first: Int = match raw { Some(bytes) => bytes[0], None => 0 - 1 };
+    check_int(&mut c, &"b64 decode_bytes ff", raw_first, 255);
+    check_str(&mut c, &"hex encode", hex_encode(&"YEV"), &"594556");
+    check_str(&mut c, &"hex decode", test_opt_str(hex_decode(&"594556")), &"YEV");
+    check_str(&mut c, &"hex decode odd", test_opt_str(hex_decode(&"59455")), &"<none>");
+    let sentence = "The quick brown fox jumps over the lazy dog 0123456789";
+    check_str(&mut c, &"b64 roundtrip", test_opt_str(base64_decode(&base64_encode(&sentence))), &sentence);
+    check_str(&mut c, &"hex roundtrip", test_opt_str(hex_decode(&hex_encode(&sentence))), &sentence);
+
+    println("== csv ==");
+    let doc = "name,age,city\nalice,30,\"New York, NY\"\nbob,25,\"said \"\"hi\"\"\"\ncarol,40,\"line1\nline2\"\n";
+    let rows: List<List<String> > = test_csv_rows(&doc);
+    check_int(&mut c, &"csv rows", rows.len(), 4);
+    check_str(&mut c, &"csv quoted comma", rows[1][2].slice(0, rows[1][2].len()), &"New York, NY");
+    check_str(&mut c, &"csv doubled quote", rows[2][2].slice(0, rows[2][2].len()), &"said \"hi\"");
+    check_str(&mut c, &"csv quoted newline", rows[3][2].slice(0, rows[3][2].len()), &"line1\nline2");
+    check_str(&mut c, &"csv roundtrip", test_csv_format(&rows), &doc);
+    check_int(&mut c, &"csv empty", test_csv_rows(&"").len(), 0);
+    check_int(&mut c, &"csv crlf", test_csv_rows(&"a,b\r\nc,d\r\n").len(), 2);
+    var one: List<String> = test_csv_line(&"x,,z");
+    check_int(&mut c, &"csv_parse_line", one.len(), 3);
+    check_str(&mut c, &"csv_escape plain", csv_escape_field(&"plain"), &"plain");
+    check_str(&mut c, &"csv_escape comma", csv_escape_field(&"a,b"), &"\"a,b\"");
+
+    println("== hash ==");
+    check_str(&mut c, &"sha256 empty", sha256_hex(&""), &"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    check_str(&mut c, &"sha256 abc", sha256_hex(&"abc"), &"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    check_str(&mut c, &"sha256 56-byte", sha256_hex(&"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), &"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    check_str(&mut c, &"sha256 fox", sha256_hex(&"The quick brown fox jumps over the lazy dog"), &"d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592");
+    var long = "";
+    var li = 0;
+    while li < 100 {
+        long = long + "0123456789";
+        li = li + 1;
+    }
+    check_str(&mut c, &"sha256 1000-byte", sha256_hex(&long), &"ab6c5f3237f551d208fc2ca5225a4cca20b3fd638794a804f0ed5549d5041734");
+    check_int(&mut c, &"fnv1a empty", fnv1a_32(&""), 2166136261);
+    check_int(&mut c, &"fnv1a a", fnv1a_32(&"a"), 3826002220);
+    check_int(&mut c, &"fnv1a foobar", fnv1a_32(&"foobar"), 3214735720);
+    check_int(&mut c, &"crc32 check", crc32(&"123456789"), 3421780262);
+    check_int(&mut c, &"crc32 empty", crc32(&""), 0);
+
+    println("== json ==");
+    check_str(&mut c, &"json roundtrip", test_parse(&"{\"name\":\"yev\",\"year\":2026,\"tags\":[\"a\",\"b\"],\"ok\":true,\"x\":null,\"pi\":3.5}"), &"{\"name\":\"yev\",\"year\":2026,\"tags\":[\"a\",\"b\"],\"ok\":true,\"x\":null,\"pi\":3.5}");
+    check_str(&mut c, &"json array", test_parse(&"  [1, -2.5e2, \"hi\\nthere\", true, false, null]  "), &"[1,-250,\"hi\\nthere\",true,false,null]");
+    check_str(&mut c, &"json unicode escapes", test_parse(&"\"\\u0041\\u00e9\\u4e2d\\ud83d\\ude00\""), &"\"Aé中😀\"");
+    check_str(&mut c, &"json empty object", test_parse(&"{}"), &"{}");
+    check_str(&mut c, &"json empty array", test_parse(&"[]"), &"[]");
+    check(&mut c, &"json validate ok", json_validate(&"{\"a\":[1,2,3]}"));
+    check(&mut c, &"json validate bad", !json_validate(&"{\"a\":}"));
+    check(&mut c, &"json trailing comma bad", !json_validate(&"[1,]"));
+    check(&mut c, &"json trailing chars bad", !json_validate(&"{\"a\":1} extra"));
+    check(&mut c, &"json leading zero bad", !json_validate(&"01"));
+    check(&mut c, &"json bad escape", !json_validate(&"\"bad \\q\""));
+    check(&mut c, &"json unpaired surrogate", !json_validate(&"\"\\ud83d x\""));
+    var built: Json = json_object();
+    json_object_put(&mut built, &"name", json_string(&"yev"));
+    json_object_put(&mut built, &"year", json_number(2026.0));
+    var tags: Json = json_array();
+    json_array_push(&mut tags, json_string(&"lang"));
+    json_array_push(&mut tags, json_string(&"std"));
+    json_object_put(&mut built, &"tags", tags);
+    json_object_put(&mut built, &"name", json_string(&"yev-lang"));
+    check_str(&mut c, &"json build", json_stringify(&built), &"{\"name\":\"yev-lang\",\"year\":2026,\"tags\":[\"lang\",\"std\"]}");
+    check_int(&mut c, &"json object len", json_object_len(&built), 3);
+    check_str(&mut c, &"json get string", test_opt_str(json_object_get_string(&built, &"name")), &"yev-lang");
+    check_float(&mut c, &"json get number", test_opt_float(json_object_get_number(&built, &"year")), 2026.0);
+    check(&mut c, &"json object has", json_object_has(&built, &"tags") && !json_object_has(&built, &"zz"));
+    let nested: Result<Json, String> = json_parse(&"{\"user\":{\"id\":7,\"admin\":false},\"scores\":[10,20,30]}");
+    let root: Json = match nested { Ok(v) => v, Err(e) => json_null() };
+    let user: Option<Json> = json_object_get(&root, &"user");
+    let user_text: String = match user { Some(u) => json_stringify(&u), None => "<none>" };
+    check_str(&mut c, &"json nested object", user_text, &"{\"id\":7,\"admin\":false}");
+    let scores: Option<Json> = json_object_get(&root, &"scores");
+    let scores_len: Int = match scores { Some(v) => json_array_len(&v), None => 0 - 1 };
+    check_int(&mut c, &"json nested array len", scores_len, 3);
+    check_str(&mut c, &"json escape", json_escape(&"a\"b\\c\nd"), &"a\\\"b\\\\c\\nd");
+    check_str(&mut c, &"json quote", json_quote(&"a\"b"), &"\"a\\\"b\"");
+    let flat = "{\"on\": true, \"ratio\": 0.25, \"name\": \"x\"}";
+    check_str(&mut c, &"json_get_bool", test_opt_bool(json_get_bool(&flat, &"on")), &"true");
+    check_str(&mut c, &"json_get_bool missing", test_opt_bool(json_get_bool(&flat, &"zz")), &"<none>");
+    check_float(&mut c, &"json_get_float", test_opt_float(json_get_float(&flat, &"ratio")), 0.25);
+    check(&mut c, &"json_has_key", json_has_key(&flat, &"name") && !json_has_key(&flat, &"zz"));
+    check_str(&mut c, &"json_get_string flat", json_get_string(&flat, &"name"), &"x");
+    var deep = "";
+    var di = 0;
+    while di < 250 {
+        deep = deep + "[";
+        di = di + 1;
+    }
+    check(&mut c, &"json depth limit", !json_validate(&deep));
+
+    println("== kv ==");
+    let path = "/tmp/yev-kv-std-extended.db";
+    write_file(&path, &"");
+    kv_put(&path, &"a", &"1");
+    kv_put(&path, &"b", &"2");
+    kv_put(&path, &"a", &"3");
+    check_str(&mut c, &"kv_get latest", kv_get(&path, &"a"), &"3");
+    check(&mut c, &"kv_has", kv_has(&path, &"a") && !kv_has(&path, &"zz"));
+    check_int(&mut c, &"kv_keys", kv_keys(&path).len(), 2);
+    check(&mut c, &"kv_delete", kv_delete(&path, &"a") && !kv_has(&path, &"a"));
+    check_str(&mut c, &"kv_get after delete", kv_get(&path, &"b"), &"2");
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

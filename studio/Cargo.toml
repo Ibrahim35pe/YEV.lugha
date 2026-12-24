@@ -1,0 +1,8 @@
+[package]
+name = "yev-studio"
+version = "0.1.0"
+edition = "2021"
+description = "YEV Studio web IDE and HTTP package registry server (std-only)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

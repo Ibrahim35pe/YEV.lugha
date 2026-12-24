@@ -1,0 +1,434 @@
+// YEV resource engine (written in YEV): a real resource bundle
+// format (.yres) for text and binary assets, with a SHA-256
+// fingerprint per entry and a whole-bundle checksum, verified on
+// load. A tampered, truncated or reordered bundle is rejected,
+// never silently handed to the caller.
+//
+// Format (one entry per line, all payloads base64 so arbitrary
+// binary bytes -- including NUL and non-UTF-8 -- round-trip):
+//
+//   YEVRES1
+//   <count>
+//   <name-b64> <text|binary> <byte-length> <sha256-hex> <data-b64>
+//   ...
+//   END <count> <sha256-hex of every byte before this line>
+//
+// Entry names are base64 too, so names may contain spaces, '=' or
+// newlines. Duplicate names are rejected both when adding and when
+// parsing. Limits are explicit: at most RESOURCE_MAX_ENTRIES
+// entries and RESOURCE_MAX_ENTRY_BYTES bytes per entry; exceeding
+// either is a plain `false` / parse error, not a truncation.
+
+import "hash.yev";
+import "encoding.yev";
+
+const RESOURCE_MAX_ENTRIES: Int = 4096;
+const RESOURCE_MAX_ENTRY_BYTES: Int = 16777216;
+
+struct ResourceEntry {
+    name: String,
+    kind: String,
+    data: String,
+    sha256: String
+}
+struct ResourceBundle {
+    entries: List<ResourceEntry>
+}
+struct ResourceResult {
+    ok: Bool,
+    bundle: ResourceBundle,
+    error: String
+}
+
+fn resource_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn resource_new() -> ResourceBundle {
+    return ResourceBundle { entries: [] };
+}
+fn resource_empty_result(error: &String) -> ResourceResult {
+    return ResourceResult {
+        ok: false,
+        bundle: resource_new(),
+        error: resource_copy(error)
+    };
+}
+fn resource_count(bundle: &ResourceBundle) -> Int {
+    return bundle.entries.len();
+}
+fn resource_total_bytes(bundle: &ResourceBundle) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < bundle.entries.len() {
+        total = total + bundle.entries[i].data.len();
+        i = i + 1;
+    }
+    return total;
+}
+fn resource_index_of(bundle: &ResourceBundle, name: &String) -> Int {
+    var i = 0;
+    while i < bundle.entries.len() {
+        if &bundle.entries[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn resource_has(bundle: &ResourceBundle, name: &String) -> Bool {
+    return resource_index_of(bundle, name) >= 0;
+}
+fn resource_names(bundle: &ResourceBundle) -> List<String> {
+    var names: List<String> = [];
+    var i = 0;
+    while i < bundle.entries.len() {
+        names.push(resource_copy(&bundle.entries[i].name));
+        i = i + 1;
+    }
+    return names;
+}
+// The entry's bytes (text entries are the same bytes; kind only
+// records how the caller intends to interpret them). None when the
+// name is absent -- distinguishable from a present empty entry.
+fn resource_get(bundle: &ResourceBundle, name: &String) -> Option<String> {
+    let at = resource_index_of(bundle, name);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(resource_copy(&bundle.entries[at].data));
+}
+fn resource_kind(bundle: &ResourceBundle, name: &String) -> String {
+    let at = resource_index_of(bundle, name);
+    if at < 0 {
+        return "";
+    }
+    return resource_copy(&bundle.entries[at].kind);
+}
+fn resource_fingerprint(bundle: &ResourceBundle, name: &String) -> String {
+    let at = resource_index_of(bundle, name);
+    if at < 0 {
+        return "";
+    }
+    return resource_copy(&bundle.entries[at].sha256);
+}
+
+fn resource_kind_valid(kind: &String) -> Bool {
+    return kind == &"text" || kind == &"binary";
+}
+// Add one entry. False (and the bundle unchanged) when the name is
+// empty or already present, the kind is not text/binary, the entry
+// is oversized, or the bundle is full.
+fn resource_add(bundle: &mut ResourceBundle, name: &String,
+                kind: &String, data: &String) -> Bool {
+    if name.len() == 0 || !resource_kind_valid(kind) {
+        return false;
+    }
+    if data.len() > RESOURCE_MAX_ENTRY_BYTES {
+        return false;
+    }
+    if bundle.entries.len() >= RESOURCE_MAX_ENTRIES {
+        return false;
+    }
+    if resource_has(bundle, name) {
+        return false;
+    }
+    bundle.entries.push(ResourceEntry {
+        name: resource_copy(name),
+        kind: resource_copy(kind),
+        data: resource_copy(data),
+        sha256: sha256_hex(data)
+    });
+    return true;
+}
+fn resource_add_text(bundle: &mut ResourceBundle, name: &String,
+                     text: &String) -> Bool {
+    return resource_add(bundle, name, &"text", text);
+}
+fn resource_add_binary(bundle: &mut ResourceBundle, name: &String,
+                       data: &String) -> Bool {
+    return resource_add(bundle, name, &"binary", data);
+}
+// Binary entry from raw bytes; None-able bytes outside 0..255 are
+// rejected rather than wrapped.
+fn resource_add_bytes(bundle: &mut ResourceBundle, name: &String,
+                      bytes: &List<Int>) -> Bool {
+    match encoding_bytes_to_string(bytes) {
+        Some(data) => {
+            return resource_add_binary(bundle, name, &data);
+        },
+        None => {
+            return false;
+        }
+    };
+}
+// Add a file's exact bytes as an entry. False when unreadable.
+fn resource_add_file(bundle: &mut ResourceBundle, name: &String,
+                     path: &String, kind: &String) -> Bool {
+    match read_file(path) {
+        Ok(content) => {
+            return resource_add(bundle, name, kind, &content);
+        },
+        Err(e) => {
+            return false;
+        }
+    };
+}
+fn resource_remove(bundle: &mut ResourceBundle, name: &String) -> Bool {
+    let at = resource_index_of(bundle, name);
+    if at < 0 {
+        return false;
+    }
+    bundle.entries.remove(at);
+    return true;
+}
+// Recompute every fingerprint; false if any entry's data no longer
+// matches the fingerprint recorded for it (or a kind/name is bad).
+fn resource_verify(bundle: &ResourceBundle) -> Bool {
+    if bundle.entries.len() > RESOURCE_MAX_ENTRIES {
+        return false;
+    }
+    var i = 0;
+    while i < bundle.entries.len() {
+        let entry = &bundle.entries[i];
+        if entry.name.len() == 0 || !resource_kind_valid(&entry.kind) {
+            return false;
+        }
+        if entry.data.len() > RESOURCE_MAX_ENTRY_BYTES {
+            return false;
+        }
+        if sha256_hex(&entry.data) != entry.sha256 {
+            return false;
+        }
+        var j = i + 1;
+        while j < bundle.entries.len() {
+            if &bundle.entries[j].name == &entry.name {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn resource_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(resource_copy(&cur[i]));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return resource_copy(&cur[0]);
+}
+fn resource_serialize(bundle: &ResourceBundle) -> String {
+    var pieces: List<String> = [];
+    pieces.push("YEVRES1\n");
+    pieces.push(to_string(bundle.entries.len()));
+    pieces.push("\n");
+    var i = 0;
+    while i < bundle.entries.len() {
+        let entry = &bundle.entries[i];
+        pieces.push(base64_encode(&entry.name));
+        pieces.push(" ");
+        pieces.push(resource_copy(&entry.kind));
+        pieces.push(" ");
+        pieces.push(to_string(entry.data.len()));
+        pieces.push(" ");
+        // Fingerprint is recomputed, not trusted from the struct,
+        // so a hand-mutated entry cannot serialize a false hash.
+        pieces.push(sha256_hex(&entry.data));
+        pieces.push(" ");
+        if entry.data.len() == 0 {
+            pieces.push("-");
+        } else {
+            pieces.push(base64_encode(&entry.data));
+        }
+        pieces.push("\n");
+        i = i + 1;
+    }
+    let head = resource_join_pieces(pieces);
+    var out = resource_copy(&head);
+    out += "END ";
+    out += to_string(bundle.entries.len());
+    out += " ";
+    out += sha256_hex(&head);
+    out += "\n";
+    return out;
+}
+
+// --- Parsing (strict: any deviation is an error, with a reason) ---
+fn resource_lines(content: &String) -> List<String> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < content.len() {
+        if content.byte_at(i) == 10 {
+            var end = i;
+            if end > start && content.byte_at(end - 1) == 13 {
+                end = end - 1;
+            }
+            lines.push(content.slice(start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < content.len() {
+        lines.push(content.slice(start, content.len()));
+    }
+    return lines;
+}
+fn resource_split_spaces(line: &String) -> List<String> {
+    var fields: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= line.len() {
+        if i == line.len() || line.byte_at(i) == 32 {
+            fields.push(line.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return fields;
+}
+// Non-negative decimal integer, or -1 when malformed/overflowing.
+fn resource_parse_count(s: &String) -> Int {
+    if s.len() == 0 || s.len() > 18 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn resource_parse(content: &String) -> ResourceResult {
+    let lines = resource_lines(content);
+    if lines.len() < 3 {
+        return resource_empty_result(&"bundle too short");
+    }
+    if lines[0] != "YEVRES1" {
+        return resource_empty_result(&"bad magic (not a YEVRES1 bundle)");
+    }
+    let count = resource_parse_count(&lines[1]);
+    if count < 0 || count > RESOURCE_MAX_ENTRIES {
+        return resource_empty_result(&"bad entry count");
+    }
+    if lines.len() != count + 3 {
+        return resource_empty_result(&"line count does not match entry count");
+    }
+    // Trailer: END <count> <sha256 of all preceding bytes>. The
+    // preceding bytes are everything up to the trailer line start.
+    let trailer = resource_split_spaces(&lines[count + 2]);
+    if trailer.len() != 3 || trailer[0] != "END" {
+        return resource_empty_result(&"missing END trailer");
+    }
+    if resource_parse_count(&trailer[1]) != count {
+        return resource_empty_result(&"trailer count mismatch");
+    }
+    var head_len = content.len();
+    // Walk back over the trailer line (and its newline).
+    var scan = content.len();
+    if scan > 0 && content.byte_at(scan - 1) == 10 {
+        scan = scan - 1;
+    }
+    while scan > 0 && content.byte_at(scan - 1) != 10 {
+        scan = scan - 1;
+    }
+    head_len = scan;
+    let head = content.slice(0, head_len);
+    if sha256_hex(&head) != trailer[2] {
+        return resource_empty_result(&"bundle checksum mismatch (tampered or truncated)");
+    }
+    var bundle = resource_new();
+    var i = 0;
+    while i < count {
+        let fields = resource_split_spaces(&lines[i + 2]);
+        if fields.len() != 5 {
+            return resource_empty_result(&"malformed entry line");
+        }
+        var name = "";
+        match base64_decode(&fields[0]) {
+            Some(decoded) => { name = decoded; },
+            None => {
+                return resource_empty_result(&"entry name is not valid base64");
+            }
+        };
+        if name.len() == 0 {
+            return resource_empty_result(&"empty entry name");
+        }
+        if !resource_kind_valid(&fields[1]) {
+            return resource_empty_result(&"unknown entry kind");
+        }
+        let declared_len = resource_parse_count(&fields[2]);
+        if declared_len < 0 || declared_len > RESOURCE_MAX_ENTRY_BYTES {
+            return resource_empty_result(&"bad entry length");
+        }
+        var data = "";
+        if fields[4] == "-" {
+            if declared_len != 0 {
+                return resource_empty_result(&"empty payload with nonzero length");
+            }
+        } else {
+            match base64_decode(&fields[4]) {
+                Some(decoded) => { data = decoded; },
+                None => {
+                    return resource_empty_result(&"entry data is not valid base64");
+                }
+            };
+        }
+        if data.len() != declared_len {
+            return resource_empty_result(&"entry length mismatch");
+        }
+        if sha256_hex(&data) != fields[3] {
+            return resource_empty_result(&"entry fingerprint mismatch");
+        }
+        if !resource_add(&mut bundle, &name, &fields[1], &data) {
+            return resource_empty_result(&"duplicate entry name");
+        }
+        i = i + 1;
+    }
+    return ResourceResult { ok: true, bundle: bundle, error: "" };
+}
+fn resource_save(bundle: &ResourceBundle, path: &String) -> Bool {
+    let text = resource_serialize(bundle);
+    return write_file(path, &text);
+}
+fn resource_load(path: &String) -> ResourceResult {
+    match read_file(path) {
+        Ok(content) => {
+            return resource_parse(&content);
+        },
+        Err(e) => {
+            return resource_empty_result(&"cannot read bundle file");
+        }
+    };
+}
+// Write one entry's exact bytes to a file. False when absent.
+fn resource_extract(bundle: &ResourceBundle, name: &String,
+                    path: &String) -> Bool {
+    match resource_get(bundle, name) {
+        Some(data) => {
+            return write_file(path, &data);
+        },
+        None => {
+            return false;
+        }
+    };
+}

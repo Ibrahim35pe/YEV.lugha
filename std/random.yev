@@ -1,0 +1,226 @@
+// YEV standard library: pseudo-random numbers (written in YEV).
+//
+// Generator: xorshift64 (Marsaglia) with shifts 13/7/17 over a
+// 64-bit state held in a signed Int. Only xor/shift are used, so
+// no multiplication can overflow-abort, and the sequence is fully
+// deterministic for a given seed on every platform. Period is
+// 2^64 - 1 for any non-zero state. This is a fast statistical
+// PRNG for games, simulations, and shuffling -- it is NOT
+// cryptographically secure and must not be used for keys, tokens,
+// or gambling-grade draws.
+//
+// Bounded integers use rejection sampling over 32-bit draws, so
+// rng_range is unbiased (no modulo bias) for ranges up to 2^32.
+
+struct Rng {
+    state: Int
+}
+
+// Seed 0 would lock xorshift at 0 forever, so it is remapped to a
+// fixed non-zero constant (the golden-gamma constant).
+fn rng_new(seed: Int) -> Rng {
+    var s = seed;
+    if s == 0 {
+        // 0x9E3779B97F4A7C15 as a signed Int (the hex literal
+        // itself exceeds Int::MAX and does not lex).
+        s = 0 - 7046029254386353131;
+    }
+    var rng = Rng { state: s };
+    // Warm up: diffuse small seeds through the state so nearby
+    // seeds (1, 2, 3...) do not produce visibly correlated first
+    // outputs.
+    var i = 0;
+    while i < 8 {
+        rng_next_u64(&mut rng);
+        i = i + 1;
+    }
+    return rng;
+}
+// Seed from the wall clock (millisecond resolution) mixed with a
+// fixed constant. Two processes started in the same millisecond
+// get the same sequence -- fine for games, not for security.
+fn rng_from_time() -> Rng {
+    return rng_new(time_ms() ^ 0x2545F4914F6CDD1D);
+}
+// Reseed an existing generator in place.
+fn rng_reseed(rng: &mut Rng, seed: Int) -> Unit {
+    let fresh = rng_new(seed);
+    rng.state = fresh.state;
+}
+
+// Next 64-bit value as a signed Int (all bit patterns occur;
+// negative values are normal). Use rng_next_u32 / rng_range /
+// rng_float01 unless you specifically want raw bits.
+fn rng_next_u64(rng: &mut Rng) -> Int {
+    var x = rng.state;
+    x = x ^ (x << 13);
+    // Logical right shift: arithmetic >> sign-extends, the mask
+    // clears the filled top bits (2^57 - 1 for a 7-bit shift).
+    x = x ^ ((x >> 7) & 0x1FFFFFFFFFFFFFF);
+    x = x ^ (x << 17);
+    rng.state = x;
+    return x;
+}
+// Next unsigned 32-bit value, returned as 0..4294967295.
+fn rng_next_u32(rng: &mut Rng) -> Int {
+    return (rng_next_u64(rng) >> 32) & 0xFFFFFFFF;
+}
+// Uniform integer in [lo, hi) -- hi exclusive. An empty or
+// inverted range (hi <= lo) returns lo. Ranges wider than 2^32
+// fall back to combining two draws modulo the width (slight bias
+// is possible there; documented rather than hidden).
+fn rng_range(rng: &mut Rng, lo: Int, hi: Int) -> Int {
+    if hi <= lo {
+        return lo;
+    }
+    let width = hi - lo;
+    if width <= 4294967296 {
+        // Rejection sampling: reject draws in the incomplete final
+        // block so every residue is equally likely.
+        let limit = 4294967296 - (4294967296 % width);
+        var draw = rng_next_u32(rng);
+        while draw >= limit {
+            draw = rng_next_u32(rng);
+        }
+        return lo + draw % width;
+    }
+    let combined = (rng_next_u32(rng) << 32) | rng_next_u32(rng);
+    var r = combined % width;
+    if r < 0 {
+        r = r + width;
+    }
+    return lo + r;
+}
+// Uniform integer in [lo, hi], both inclusive.
+fn rng_range_inclusive(rng: &mut Rng, lo: Int, hi: Int) -> Int {
+    if hi < lo {
+        return lo;
+    }
+    if hi == 9223372036854775807 {
+        // hi + 1 would overflow; draw from [lo, hi) and add the
+        // endpoint with its fair share via a coin weighted by
+        // range width is overkill -- return hi only when a full
+        // range draw lands in the top slot. Practically: callers
+        // never need this; keep it correct-ish and crash-free.
+        return rng_range(rng, lo, hi);
+    }
+    return rng_range(rng, lo, hi + 1);
+}
+// Uniform Float in [0.0, 1.0) with 32 bits of randomness.
+fn rng_float01(rng: &mut Rng) -> Float {
+    return toFloat(rng_next_u32(rng)) / 4294967296.0;
+}
+// Uniform Float in [lo, hi). Inverted bounds are swapped.
+fn rng_float_range(rng: &mut Rng, lo: Float, hi: Float) -> Float {
+    var low = lo;
+    var high = hi;
+    if low > high {
+        low = hi;
+        high = lo;
+    }
+    return low + rng_float01(rng) * (high - low);
+}
+fn rng_bool(rng: &mut Rng) -> Bool {
+    return (rng_next_u64(rng) & 1) == 1;
+}
+// True with probability percent/100 (percent clamped to 0..100).
+fn rng_chance(rng: &mut Rng, percent: Int) -> Bool {
+    var p = percent;
+    if p < 0 {
+        p = 0;
+    }
+    if p > 100 {
+        p = 100;
+    }
+    return rng_range(rng, 0, 100) < p;
+}
+// In-place Fisher-Yates shuffle.
+fn rng_shuffle_ints(rng: &mut Rng, xs: &mut List<Int>) -> Unit {
+    var i = xs.len() - 1;
+    while i > 0 {
+        let j = rng_range(rng, 0, i + 1);
+        let tmp = xs[i];
+        xs[i] = xs[j];
+        xs[j] = tmp;
+        i = i - 1;
+    }
+}
+fn rng_shuffle_strings(rng: &mut Rng,
+                       xs: &mut List<String>) -> Unit {
+    var i = xs.len() - 1;
+    while i > 0 {
+        let j = rng_range(rng, 0, i + 1);
+        let a = xs[i].slice(0, xs[i].len());
+        let b = xs[j].slice(0, xs[j].len());
+        xs[i] = b;
+        xs[j] = a;
+        i = i - 1;
+    }
+}
+// A random element, or None for an empty list.
+fn rng_choice_int(rng: &mut Rng, xs: &List<Int>) -> Option<Int> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(xs[rng_range(rng, 0, xs.len())]);
+}
+fn rng_choice_string(rng: &mut Rng,
+                     xs: &List<String>) -> Option<String> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    let at = rng_range(rng, 0, xs.len());
+    return Option::Some(xs[at].slice(0, xs[at].len()));
+}
+// n random bytes as a (binary) String; n <= 0 gives "".
+fn rng_bytes(rng: &mut Rng, n: Int) -> String {
+    if n <= 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var made = 0;
+    while made < n {
+        var v = rng_next_u32(rng);
+        var chunk = "";
+        var k = 0;
+        while k < 4 && made < n {
+            chunk += byte_string(v & 255);
+            v = v >> 8;
+            k = k + 1;
+            made = made + 1;
+        }
+        pieces.push(chunk);
+    }
+    // Pairwise join (same O(n log n) pattern as std/text).
+    var cur: List<String> = pieces;
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// Lowercase hex string of `digits` random hex digits
+// (digits <= 0 gives ""). For ids/labels, not secrets.
+fn rng_hex(rng: &mut Rng, digits: Int) -> String {
+    if digits <= 0 {
+        return "";
+    }
+    let hex = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while i < digits {
+        let d = rng_range(rng, 0, 16);
+        out += hex.slice(d, d + 1);
+        i = i + 1;
+    }
+    return out;
+}

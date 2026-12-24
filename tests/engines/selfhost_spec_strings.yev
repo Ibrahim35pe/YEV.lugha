@@ -1,0 +1,20 @@
+const GREETING: String = "hi";
+fn main() -> Int {
+    let msg: String = f"{GREETING} n={40 + 2} b={true}";
+    println(msg);
+    println("  Hello YEV  ".trim().upper());
+    println("YEV".lower());
+    println("yev-lang".contains(&"lang"));
+    println("yev-lang".starts_with(&"yev"));
+    println("yev-lang".ends_with(&"lang"));
+    println("ab".repeat(3));
+    println("hello".slice(1, 4));
+    println("hello".len());
+    println("hello".byte_at(1));
+    println("".is_empty());
+    println("abc" < "abd");
+    println("abc" == "abc");
+    println(to_string(123) + "!");
+    eprintln("to-stderr");
+    return 0;
+}

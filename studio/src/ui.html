@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YEV Studio — استوديو YEV</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif;
+         background: #0f1420; color: #e6ebf5; display: flex; flex-direction: column;
+         height: 100vh; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+           padding: 10px 16px; background: #161e30; border-bottom: 1px solid #263354; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .sub { color: #93a4c4; font-size: 13px; }
+  .spacer { flex: 1; }
+  button, select { background: #22315a; color: #e6ebf5; border: 1px solid #38508f;
+                   border-radius: 8px; padding: 7px 16px; font-size: 14px; cursor: pointer; }
+  button:hover, select:hover { background: #2b3f73; }
+  button.primary { background: #1d7a4f; border-color: #27a367; }
+  button.primary:hover { background: #23965f; }
+  button:disabled { opacity: .55; cursor: wait; }
+  main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #editor-wrap { flex: 3; display: flex; min-height: 0; direction: ltr; }
+  #lines { padding: 12px 8px; text-align: right; color: #5a6c92; background: #111828;
+           font: 14px/1.55 ui-monospace, Consolas, monospace; overflow: hidden;
+           user-select: none; min-width: 44px; }
+  #editor { flex: 1; background: #0b101c; color: #e6ebf5; border: 0; outline: none;
+            resize: none; padding: 12px; tab-size: 4;
+            font: 14px/1.55 ui-monospace, Consolas, monospace; }
+  #stdin-wrap { display: flex; align-items: center; gap: 8px; padding: 6px 16px;
+                background: #111828; border-top: 1px solid #263354; font-size: 13px; color: #93a4c4; }
+  #stdin { flex: 1; background: #0b101c; color: #e6ebf5; border: 1px solid #263354;
+           border-radius: 6px; padding: 5px 8px; direction: ltr;
+           font: 13px ui-monospace, Consolas, monospace; }
+  #output-wrap { flex: 2; display: flex; flex-direction: column; min-height: 0;
+                 border-top: 1px solid #263354; }
+  #status { padding: 6px 16px; font-size: 13px; background: #161e30; color: #93a4c4; }
+  #status.ok { color: #4ade80; } #status.err { color: #f87171; }
+  #output { flex: 1; margin: 0; padding: 12px 16px; overflow: auto; direction: ltr;
+            text-align: left; white-space: pre-wrap; word-break: break-word;
+            font: 13.5px/1.55 ui-monospace, Consolas, monospace; }
+  #output .stderr { color: #fca5a5; }
+  kbd { background: #263354; border-radius: 4px; padding: 0 5px; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>YEV Studio</h1>
+  <span class="sub">حرّر، افحص، وشغّل برامج YEV بالمترجم الحقيقي</span>
+  <span class="spacer"></span>
+  <select id="examples" title="أمثلة">
+    <option value="">أمثلة…</option>
+    <option value="hello">مرحبًا</option>
+    <option value="fib">فيبوناتشي</option>
+    <option value="class">كلاس وواجهة</option>
+    <option value="lists">قوائم وسلاسل</option>
+    <option value="spawn">مهام متوازية</option>
+  </select>
+  <button id="btn-format" title="تنسيق الكود (yevc fmt)">تنسيق</button>
+  <button id="btn-check" title="فحص الأنواع والأخطاء (yevc check)">فحص</button>
+  <button id="btn-run" class="primary" title="بناء وتشغيل (Ctrl+Enter)">▶ تشغيل</button>
+</header>
+<main>
+  <div id="editor-wrap">
+    <div id="lines">1</div>
+    <textarea id="editor" spellcheck="false" dir="ltr"></textarea>
+  </div>
+  <div id="stdin-wrap">
+    <label for="stdin">إدخال البرنامج (stdin):</label>
+    <input id="stdin" type="text" placeholder="نص يقرأه input()">
+    <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> للتشغيل</span>
+  </div>
+  <div id="output-wrap">
+    <div id="status">جاهز</div>
+    <pre id="output" dir="ltr"></pre>
+  </div>
+</main>
+<script>
+"use strict";
+const EXAMPLES = {
+  hello: [
+    'fn main() -> Int {',
+    '    println("Hello, YEV");',
+    '    return 0;',
+    '}',
+    ''
+  ].join("\n"),
+  fib: [
+    'fn fib(n: Int) -> Int {',
+    '    if n < 2 {',
+    '        return n;',
+    '    }',
+    '    return fib(n - 1) + fib(n - 2);',
+    '}',
+    '',
+    'fn main() -> Int {',
+    '    for i in 0..10 {',
+    '        println(fib(i));',
+    '    }',
+    '    return 0;',
+    '}',
+    ''
+  ].join("\n"),
+  "class": [
+    'interface Greeter {',
+    '    fn greet(self: &Self) -> String;',
+    '}',
+    '',
+    'class Counter {',
+    '    value: Int,',
+    '    fn new() -> Self { return Counter { value: 0 }; }',
+    '    fn inc(self: &mut Self) -> Unit { self.value += 1; }',
+    '    fn get(self: &Self) -> Int { return self.value; }',
+    '}',
+    '',
+    'impl Greeter for Counter {',
+    '    fn greet(self: &Self) -> String { return f"count={self.value}"; }',
+    '}',
+    '',
+    'fn main() -> Int {',
+    '    var c: Counter = Counter::new();',
+    '    c.inc();',
+    '    c.inc();',
+    '    println(c.get());',
+    '    println(c.greet());',
+    '    return 0;',
+    '}',
+    ''
+  ].join("\n"),
+  lists: [
+    'fn main() -> Int {',
+    '    var items: List<Int> = [3, 1, 4, 1, 5, 9];',
+    '    var total: Int = 0;',
+    '    for x in items {',
+    '        total += x;',
+    '    }',
+    '    println(total);',
+    '    let name: String = "YEV";',
+    '    println(name.upper());',
+    '    println(f"items={items.len()} total={total}");',
+    '    return 0;',
+    '}',
+    ''
+  ].join("\n"),
+  spawn: [
+    'fn main() -> Int {',
+    '    let base: Int = 40;',
+    '    let t: Task<Int> = spawn(|| -> Int {',
+    '        var sum: Int = 0;',
+    '        for i in 1..=100 { sum += i; }',
+    '        return sum + base;',
+    '    });',
+    '    println(t.join());',
+    '    return 0;',
+    '}',
+    ''
+  ].join("\n")
+};
+
+const editor = document.getElementById("editor");
+const lines = document.getElementById("lines");
+const output = document.getElementById("output");
+const status = document.getElementById("status");
+const stdinInput = document.getElementById("stdin");
+const buttons = ["btn-run", "btn-check", "btn-format"].map(id => document.getElementById(id));
+
+editor.value = EXAMPLES.hello;
+
+function refreshLines() {
+  const count = editor.value.split("\n").length;
+  let text = "";
+  for (let i = 1; i <= count; i++) text += i + "\n";
+  lines.textContent = text;
+  lines.scrollTop = editor.scrollTop;
+}
+editor.addEventListener("input", refreshLines);
+editor.addEventListener("scroll", () => { lines.scrollTop = editor.scrollTop; });
+editor.addEventListener("keydown", (e) => {
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const start = editor.selectionStart;
+    editor.setRangeText("    ", start, editor.selectionEnd, "end");
+    refreshLines();
+  }
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    run();
+  }
+});
+refreshLines();
+
+document.getElementById("examples").addEventListener("change", (e) => {
+  if (EXAMPLES[e.target.value]) {
+    editor.value = EXAMPLES[e.target.value];
+    refreshLines();
+    setStatus("تم تحميل المثال — اضغط تشغيل", "");
+  }
+  e.target.value = "";
+});
+
+function setStatus(text, kind) {
+  status.textContent = text;
+  status.className = kind || "";
+}
+function showOutput(stdout, stderr) {
+  output.textContent = "";
+  if (stdout) output.appendChild(document.createTextNode(stdout));
+  if (stderr) {
+    const span = document.createElement("span");
+    span.className = "stderr";
+    span.textContent = stderr;
+    output.appendChild(span);
+  }
+  if (!stdout && !stderr) output.textContent = "(لا خرج)";
+}
+
+async function callApi(path, payload) {
+  buttons.forEach(b => b.disabled = true);
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+    return data;
+  } finally {
+    buttons.forEach(b => b.disabled = false);
+  }
+}
+
+function describe(data, verb) {
+  if (data.timed_out) return verb + ": تجاوز المهلة وتم إيقافه";
+  if (data.ok) return verb + ": نجح (exit 0)" + (data.truncated ? " — الخرج مقصوص" : "");
+  return verb + ": فشل في مرحلة " + data.phase + " (exit " + data.exit + ")";
+}
+
+async function run() {
+  setStatus("جارٍ البناء والتشغيل…", "");
+  try {
+    const data = await callApi("/api/run", { source: editor.value, stdin: stdinInput.value });
+    showOutput(data.stdout, data.stderr);
+    setStatus(describe(data, "التشغيل"), data.ok ? "ok" : "err");
+  } catch (err) {
+    showOutput("", String(err));
+    setStatus("خطأ في الاتصال بالخادم", "err");
+  }
+}
+async function check() {
+  setStatus("جارٍ الفحص…", "");
+  try {
+    const data = await callApi("/api/check", { source: editor.value });
+    showOutput(data.stdout, data.stderr);
+    setStatus(describe(data, "الفحص"), data.ok ? "ok" : "err");
+  } catch (err) {
+    showOutput("", String(err));
+    setStatus("خطأ في الاتصال بالخادم", "err");
+  }
+}
+async function format() {
+  setStatus("جارٍ التنسيق…", "");
+  try {
+    const data = await callApi("/api/format", { source: editor.value });
+    if (data.ok && typeof data.formatted === "string") {
+      editor.value = data.formatted;
+      refreshLines();
+      showOutput("", "");
+      setStatus("تم التنسيق", "ok");
+    } else {
+      showOutput(data.stdout || "", data.stderr || "");
+      setStatus(describe(data, "التنسيق"), "err");
+    }
+  } catch (err) {
+    showOutput("", String(err));
+    setStatus("خطأ في الاتصال بالخادم", "err");
+  }
+}
+
+document.getElementById("btn-run").addEventListener("click", run);
+document.getElementById("btn-check").addEventListener("click", check);
+document.getElementById("btn-format").addEventListener("click", format);
+
+fetch("/api/health").then(r => r.json()).then(data => {
+  if (data.ok) setStatus("جاهز — " + data.yevc_version, "ok");
+  else setStatus("تحذير: yevc غير متاح للخادم", "err");
+}).catch(() => setStatus("جاهز", ""));
+</script>
+</body>
+</html>

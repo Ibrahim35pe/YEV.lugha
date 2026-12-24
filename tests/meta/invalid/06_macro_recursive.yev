@@ -1,0 +1,2 @@
+macro loop_forever(x) => loop_forever!(x);
+fn main() -> Int { return loop_forever!(1); }

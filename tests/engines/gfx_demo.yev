@@ -1,0 +1,178 @@
+// Graphics/UI demo program: draws a scene with the gfx engine,
+// overlays a ui panel, writes a real PPM image, then reads it back
+// and verifies dimensions and probe pixels programmatically.
+// Run: ./target/debug/yevc build tests/engines/gfx_demo.yev -o /tmp/gfx_demo
+//      /tmp/gfx_demo   (writes /tmp/yev-gfx-demo.ppm, 640x400)
+import "../../std/gfx.yev";
+import "../../std/ui.yev";
+import "../../std/random.yev";
+import "../../std/datetime.yev";
+
+fn main() -> Int {
+    var canvas = gfx_canvas_new(640, 400, GFX_BLACK);
+    // Sky gradient and sun with a soft halo (alpha blends).
+    canvas.fill_gradient_v(0, 0, 640, 280, gfx_rgb(30, 90, 180),
+                           gfx_rgb(170, 215, 245));
+    // Stars/clouds from the seeded PRNG (deterministic scene).
+    var rng = rng_new(20261225);
+    var cloud = 0;
+    while cloud < 7 {
+        let cx = rng_range(&mut rng, 40, 600);
+        let cy = rng_range(&mut rng, 30, 130);
+        canvas.fill_ellipse(cx, cy, 42, 13, GFX_WHITE);
+        canvas.fill_ellipse(cx - 24, cy + 5, 28, 10, GFX_WHITE);
+        canvas.fill_ellipse(cx + 26, cy + 5, 30, 10, GFX_WHITE);
+        cloud = cloud + 1;
+    }
+    var ring = 64;
+    while ring > 36 {
+        var yy = 70 - ring;
+        while yy <= 70 + ring {
+            var xx = 540 - ring;
+            while xx <= 540 + ring {
+                let dx = xx - 540;
+                let dy = yy - 70;
+                if dx * dx + dy * dy <= ring * ring {
+                    canvas.blend_pixel(xx, yy, gfx_rgb(255, 220, 90),
+                                       14);
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+        ring = ring - 7;
+    }
+    canvas.fill_circle(540, 70, 34, gfx_rgb(255, 214, 64));
+    canvas.draw_circle(540, 70, 34, gfx_rgb(240, 180, 40));
+    // Mountains, ground, house, tree.
+    canvas.fill_triangle(0, 280, 170, 120, 340, 280,
+                         gfx_rgb(90, 110, 140));
+    canvas.fill_triangle(220, 280, 400, 90, 580, 280,
+                         gfx_rgb(70, 95, 130));
+    canvas.fill_triangle(368, 122, 400, 90, 432, 122, GFX_WHITE);
+    canvas.fill_rect(0, 280, 640, 120, gfx_rgb(74, 160, 74));
+    canvas.fill_gradient_v(0, 280, 640, 120, gfx_rgb(96, 186, 92),
+                           gfx_rgb(52, 128, 56));
+    canvas.fill_rect(90, 300, 110, 80, gfx_rgb(245, 238, 220));
+    canvas.draw_rect(90, 300, 110, 80, gfx_rgb(120, 90, 60), 2);
+    canvas.fill_triangle(78, 300, 145, 252, 212, 300,
+                         gfx_rgb(190, 70, 55));
+    canvas.fill_rect(132, 338, 26, 42, gfx_rgb(120, 80, 45));
+    canvas.fill_rect(102, 316, 22, 22, gfx_rgb(150, 205, 240));
+    canvas.draw_rect(102, 316, 22, 22, gfx_rgb(120, 90, 60), 2);
+    canvas.fill_rect(262, 330, 12, 50, gfx_rgb(110, 76, 44));
+    canvas.fill_circle(268, 306, 34, gfx_rgb(46, 140, 60));
+    canvas.fill_circle(244, 322, 24, gfx_rgb(56, 158, 70));
+    canvas.fill_circle(292, 322, 24, gfx_rgb(56, 158, 70));
+    // Title with shadow.
+    canvas.draw_text(25, 21, &"YEV Graphics", gfx_rgb(20, 40, 80), 4);
+    canvas.draw_text(23, 19, &"YEV Graphics", GFX_WHITE, 4);
+    let today = dt_format_date(&dt_from_unix_ms(1798161017123));
+    canvas.draw_text(25, 59, &("gfx + ui engines, " + today),
+                     gfx_rgb(20, 40, 80), 2);
+    canvas.draw_text(24, 58, &("gfx + ui engines, " + today),
+                     GFX_WHITE, 2);
+
+    // UI panel rendered onto the same canvas (bottom-right).
+    var app = ui_app_new(640, 400);
+    let panel = ui_add_panel(&mut app, 396, 232, 228, 152);
+    ui_set_layout(&mut app, panel, UI_LAYOUT_VBOX, 12, 8);
+    let heading = ui_add_label(&mut app, 0, 0, 200, 16,
+                               &"Control Panel");
+    ui_set_parent(&mut app, heading, panel);
+    ui_set_text_scale(&mut app, heading, 2);
+    let play = ui_add_button(&mut app, 0, 0, 130, 28, &"Play");
+    ui_set_parent(&mut app, play, panel);
+    let music = ui_add_checkbox(&mut app, 0, 0, 190, 20,
+                                &"Music on", true);
+    ui_set_parent(&mut app, music, panel);
+    let volume = ui_add_slider(&mut app, 0, 0, 200, 20, 65);
+    ui_set_parent(&mut app, volume, panel);
+    let loading = ui_add_progress(&mut app, 0, 0, 200, 18, 82);
+    ui_set_parent(&mut app, loading, panel);
+    ui_relayout(&mut app);
+    // Simulate a click on Play so the button shows focus.
+    ui_pointer_down(&mut app, ui_get_x(&app, play) + 12,
+                    ui_get_y(&app, play) + 12);
+    ui_pointer_up(&mut app, ui_get_x(&app, play) + 12,
+                  ui_get_y(&app, play) + 12);
+    var clicks = 0;
+    var drained = false;
+    while !drained {
+        match ui_poll_event(&mut app) {
+            Some(ev) => {
+                if ev.kind == UI_EVENT_CLICK && ev.widget_id == play {
+                    clicks = clicks + 1;
+                }
+            },
+            None => {
+                drained = true;
+            },
+        };
+    }
+    // Render widgets over the scene without clearing it: draw each
+    // widget by rendering the app to its own canvas is not needed --
+    // ui_render clears, so composite manually via a temp canvas
+    // keyed on the theme background.
+    var ui_canvas = gfx_canvas_new(640, 400, GFX_BLACK);
+    ui_render(&app, &mut ui_canvas);
+    canvas.blit(&ui_canvas, 0, 0, app.theme_bg);
+
+    let path = "/tmp/yev-gfx-demo.ppm";
+    if !gfx_save_ppm(&canvas, &path) {
+        println("DEMO FAIL: save");
+        return 1;
+    }
+    // Verify the file programmatically: exact size, header, and
+    // probe pixels after a load round-trip.
+    match read_file(&path) {
+        Ok(data) => {
+            print("ppm bytes: ");
+            println(data.len());
+            if data.len() != 15 + 640 * 400 * 3 {
+                println("DEMO FAIL: size");
+                return 1;
+            }
+            if data.byte_at(0) != 80 || data.byte_at(1) != 54 {
+                println("DEMO FAIL: magic");
+                return 1;
+            }
+        },
+        Err(e) => {
+            println("DEMO FAIL: read back");
+            return 1;
+        },
+    };
+    match gfx_load_ppm(&path) {
+        Some(back) => {
+            print("dimensions: ");
+            print(back.w);
+            print("x");
+            println(back.h);
+            if back.w != 640 || back.h != 400 {
+                println("DEMO FAIL: dimensions");
+                return 1;
+            }
+            if back.get_pixel(540, 70) != gfx_rgb(255, 214, 64) {
+                println("DEMO FAIL: sun pixel");
+                return 1;
+            }
+            if back.get_pixel(145, 360) != gfx_rgb(120, 80, 45) {
+                println("DEMO FAIL: door pixel");
+                return 1;
+            }
+            if back.get_pixel(400, 236) != app.theme_panel {
+                println("DEMO FAIL: panel pixel");
+                return 1;
+            }
+        },
+        None => {
+            println("DEMO FAIL: load");
+            return 1;
+        },
+    };
+    print("play clicks: ");
+    println(clicks);
+    println("DEMO OK");
+    return 0;
+}

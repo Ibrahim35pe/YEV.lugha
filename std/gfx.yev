@@ -1,0 +1,1038 @@
+// YEV graphics engine (written in YEV): a software framebuffer /
+// canvas with 2D primitives, a 5x7 bitmap font, and real PPM image
+// export/import. This is the rendering core a future window backend
+// would present; there is no OS window here -- pixels live in memory
+// and leave the process as PPM files (gfx_save_ppm) or byte strings
+// (gfx_ppm_bytes) that any image viewer can open.
+//
+// Colours are packed 24-bit RGB in one Int: 0xRRGGBB. The value -1
+// is reserved as "transparent" for blitting and as the out-of-bounds
+// result of get_pixel; it is never a stored colour (set_pixel and
+// friends mask colours to 24 bits, so -1 would become white -- pass
+// real colours, use gfx_blend for alpha).
+//
+// Coordinates: (0, 0) is the top-left pixel, x grows right, y grows
+// down. Every drawing operation clips silently to the canvas, so
+// partially or fully off-screen shapes are safe no-ops. Canvas size
+// is capped (see gfx_canvas_new) so a bogus size cannot try to
+// allocate unbounded memory: invalid sizes give an empty 0x0 canvas
+// on which everything is a no-op and PPM export returns false / "".
+
+const GFX_BLACK: Int = 0;
+const GFX_WHITE: Int = 16777215;
+const GFX_RED: Int = 16711680;
+const GFX_GREEN: Int = 65280;
+const GFX_BLUE: Int = 255;
+const GFX_YELLOW: Int = 16776960;
+const GFX_CYAN: Int = 65535;
+const GFX_MAGENTA: Int = 16711935;
+const GFX_GRAY: Int = 8421504;
+const GFX_DARK_GRAY: Int = 4210752;
+const GFX_LIGHT_GRAY: Int = 12632256;
+const GFX_ORANGE: Int = 16753920;
+const GFX_PURPLE: Int = 8388736;
+const GFX_TRANSPARENT: Int = 0 - 1;
+// Largest canvas: 16384 per side and 64 megapixels in total
+// (192 MiB as a PPM, 512 MiB of Int pixels -- already generous for
+// a software framebuffer; typical UI canvases are far smaller).
+const GFX_MAX_SIDE: Int = 16384;
+const GFX_MAX_PIXELS: Int = 67108864;
+
+fn gfx_clamp_byte(v: Int) -> Int {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+// Pack r/g/b (each clamped to 0..255) into 0xRRGGBB.
+fn gfx_rgb(r: Int, g: Int, b: Int) -> Int {
+    return (gfx_clamp_byte(r) << 16) | (gfx_clamp_byte(g) << 8)
+        | gfx_clamp_byte(b);
+}
+fn gfx_red_of(c: Int) -> Int {
+    return (c >> 16) & 255;
+}
+fn gfx_green_of(c: Int) -> Int {
+    return (c >> 8) & 255;
+}
+fn gfx_blue_of(c: Int) -> Int {
+    return c & 255;
+}
+// Alpha-blend src over dst; alpha 0 gives dst, 255 gives src,
+// values outside 0..255 are clamped. Integer math, rounding to
+// nearest per channel.
+fn gfx_blend(dst: Int, src: Int, alpha: Int) -> Int {
+    let a = gfx_clamp_byte(alpha);
+    if a == 0 {
+        return dst & 16777215;
+    }
+    if a == 255 {
+        return src & 16777215;
+    }
+    let inv = 255 - a;
+    let r = (gfx_red_of(src) * a + gfx_red_of(dst) * inv + 127) / 255;
+    let g = (gfx_green_of(src) * a + gfx_green_of(dst) * inv + 127) / 255;
+    let b = (gfx_blue_of(src) * a + gfx_blue_of(dst) * inv + 127) / 255;
+    return gfx_rgb(r, g, b);
+}
+// Interpolate between two colours; t is per-mille (0 = c1,
+// 1000 = c2), clamped. Per-mille keeps gradients in exact integer
+// math with no Float rounding surprises.
+fn gfx_lerp_color(c1: Int, c2: Int, t: Int) -> Int {
+    var tt = t;
+    if tt < 0 {
+        tt = 0;
+    }
+    if tt > 1000 {
+        tt = 1000;
+    }
+    let r = gfx_red_of(c1)
+        + (gfx_red_of(c2) - gfx_red_of(c1)) * tt / 1000;
+    let g = gfx_green_of(c1)
+        + (gfx_green_of(c2) - gfx_green_of(c1)) * tt / 1000;
+    let b = gfx_blue_of(c1)
+        + (gfx_blue_of(c2) - gfx_blue_of(c1)) * tt / 1000;
+    return gfx_rgb(r, g, b);
+}
+// Lighten (amount > 0, toward white) or darken (amount < 0, toward
+// black) by amount per-mille, clamped to -1000..1000. Used for
+// hover/pressed/disabled widget shades in std/ui.yev.
+fn gfx_shade(c: Int, amount: Int) -> Int {
+    if amount >= 0 {
+        return gfx_lerp_color(c, GFX_WHITE, amount);
+    }
+    return gfx_lerp_color(c, GFX_BLACK, 0 - amount);
+}
+
+struct GfxCanvas {
+    w: Int,
+    h: Int,
+    pixels: List<Int>
+}
+
+// A w x h canvas filled with bg. Invalid sizes (<= 0, a side over
+// GFX_MAX_SIDE, or over GFX_MAX_PIXELS total) give an empty 0x0
+// canvas instead of crashing or allocating without bound.
+fn gfx_canvas_new(w: Int, h: Int, bg: Int) -> GfxCanvas {
+    if w <= 0 || h <= 0 || w > GFX_MAX_SIDE || h > GFX_MAX_SIDE
+        || w > GFX_MAX_PIXELS / h {
+        return GfxCanvas { w: 0, h: 0, pixels: [] };
+    }
+    var pixels: List<Int> = [];
+    let total = w * h;
+    var i = 0;
+    while i < total {
+        pixels.push(bg & 16777215);
+        i = i + 1;
+    }
+    return GfxCanvas { w: w, h: h, pixels: pixels };
+}
+
+impl GfxCanvas {
+    fn width(self: &Self) -> Int {
+        return self.w;
+    }
+    fn height(self: &Self) -> Int {
+        return self.h;
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.w <= 0 || self.h <= 0;
+    }
+    // Set one pixel; out-of-bounds writes are clipped (ignored).
+    fn set_pixel(self: &mut Self, x: Int, y: Int, color: Int) -> Unit {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            self.pixels[y * self.w + x] = color & 16777215;
+        }
+    }
+    // Blend one pixel with alpha (see gfx_blend); clipped like
+    // set_pixel. This is the anti-aliasing / translucency primitive.
+    fn blend_pixel(self: &mut Self, x: Int, y: Int, color: Int,
+                   alpha: Int) -> Unit {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            let at = y * self.w + x;
+            self.pixels[at] = gfx_blend(self.pixels[at], color, alpha);
+        }
+    }
+    // Pixel colour, or GFX_TRANSPARENT (-1) outside the canvas.
+    fn get_pixel(self: &Self, x: Int, y: Int) -> Int {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return GFX_TRANSPARENT;
+        }
+        return self.pixels[y * self.w + x];
+    }
+    fn clear(self: &mut Self, color: Int) -> Unit {
+        let c = color & 16777215;
+        var i = 0;
+        while i < self.pixels.len() {
+            self.pixels[i] = c;
+            i = i + 1;
+        }
+    }
+    // Independent copy (pixels are copied, not shared).
+    fn clone(self: &Self) -> GfxCanvas {
+        var pixels: List<Int> = [];
+        var i = 0;
+        while i < self.pixels.len() {
+            pixels.push(self.pixels[i]);
+            i = i + 1;
+        }
+        return GfxCanvas { w: self.w, h: self.h, pixels: pixels };
+    }
+    // Filled rectangle; negative w/h draw nothing, edges clip.
+    fn fill_rect(self: &mut Self, x: Int, y: Int, w: Int, h: Int,
+                 color: Int) -> Unit {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        var x0 = x;
+        var y0 = y;
+        var x1 = x + w;
+        var y1 = y + h;
+        if x0 < 0 {
+            x0 = 0;
+        }
+        if y0 < 0 {
+            y0 = 0;
+        }
+        if x1 > self.w {
+            x1 = self.w;
+        }
+        if y1 > self.h {
+            y1 = self.h;
+        }
+        let c = color & 16777215;
+        var yy = y0;
+        while yy < y1 {
+            var xx = x0;
+            let row = yy * self.w;
+            while xx < x1 {
+                self.pixels[row + xx] = c;
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+    }
+    // Rectangle outline of the given thickness (>= 1; smaller values
+    // draw nothing). The outline grows inward from the rect edges.
+    fn draw_rect(self: &mut Self, x: Int, y: Int, w: Int, h: Int,
+                 color: Int, thickness: Int) -> Unit {
+        if w <= 0 || h <= 0 || thickness <= 0 {
+            return;
+        }
+        self.fill_rect(x, y, w, thickness, color);
+        self.fill_rect(x, y + h - thickness, w, thickness, color);
+        self.fill_rect(x, y, thickness, h, color);
+        self.fill_rect(x + w - thickness, y, thickness, h, color);
+    }
+    fn draw_hline(self: &mut Self, x: Int, y: Int, len: Int,
+                  color: Int) -> Unit {
+        self.fill_rect(x, y, len, 1, color);
+    }
+    fn draw_vline(self: &mut Self, x: Int, y: Int, len: Int,
+                  color: Int) -> Unit {
+        self.fill_rect(x, y, 1, len, color);
+    }
+    // Bresenham line, both endpoints included, clipped per pixel.
+    // thickness > 1 stamps a thickness x thickness square brush
+    // centred on each step (so thick diagonal ends are square).
+    fn draw_line(self: &mut Self, x0: Int, y0: Int, x1: Int, y1: Int,
+                 color: Int, thickness: Int) -> Unit {
+        if thickness <= 0 {
+            return;
+        }
+        var dx = x1 - x0;
+        if dx < 0 {
+            dx = 0 - dx;
+        }
+        var dy = y1 - y0;
+        if dy < 0 {
+            dy = 0 - dy;
+        }
+        dy = 0 - dy;
+        var sx = 1;
+        if x0 > x1 {
+            sx = 0 - 1;
+        }
+        var sy = 1;
+        if y0 > y1 {
+            sy = 0 - 1;
+        }
+        var err = dx + dy;
+        var x = x0;
+        var y = y0;
+        var done = false;
+        while !done {
+            if thickness == 1 {
+                self.set_pixel(x, y, color);
+            } else {
+                let half = thickness / 2;
+                self.fill_rect(x - half, y - half, thickness,
+                               thickness, color);
+            }
+            if x == x1 && y == y1 {
+                done = true;
+            } else {
+                let e2 = 2 * err;
+                if e2 >= dy {
+                    err = err + dy;
+                    x = x + sx;
+                }
+                if e2 <= dx {
+                    err = err + dx;
+                    y = y + sy;
+                }
+            }
+        }
+    }
+    // Circle outline (midpoint algorithm). r <= 0 draws nothing
+    // except r == 0, which draws the centre pixel.
+    fn draw_circle(self: &mut Self, cx: Int, cy: Int, r: Int,
+                   color: Int) -> Unit {
+        if r < 0 {
+            return;
+        }
+        if r == 0 {
+            self.set_pixel(cx, cy, color);
+            return;
+        }
+        var x = r;
+        var y = 0;
+        var err = 1 - r;
+        while x >= y {
+            self.set_pixel(cx + x, cy + y, color);
+            self.set_pixel(cx - x, cy + y, color);
+            self.set_pixel(cx + x, cy - y, color);
+            self.set_pixel(cx - x, cy - y, color);
+            self.set_pixel(cx + y, cy + x, color);
+            self.set_pixel(cx - y, cy + x, color);
+            self.set_pixel(cx + y, cy - x, color);
+            self.set_pixel(cx - y, cy - x, color);
+            y = y + 1;
+            if err < 0 {
+                err = err + 2 * y + 1;
+            } else {
+                x = x - 1;
+                err = err + 2 * (y - x) + 1;
+            }
+        }
+    }
+    // Filled circle: exact disc test per pixel in the bounding box
+    // (dx*dx + dy*dy <= r*r), so the edge matches the mathematical
+    // disc. r < 0 draws nothing; r == 0 the centre pixel.
+    fn fill_circle(self: &mut Self, cx: Int, cy: Int, r: Int,
+                   color: Int) -> Unit {
+        if r < 0 {
+            return;
+        }
+        var y = cy - r;
+        while y <= cy + r {
+            let dy = y - cy;
+            var x = cx - r;
+            while x <= cx + r {
+                let dx = x - cx;
+                if dx * dx + dy * dy <= r * r {
+                    self.set_pixel(x, y, color);
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    // Filled ellipse with radii rx/ry (either may be 0, giving a
+    // line or a point). Scanline spans from the ellipse equation in
+    // integer math: for each row, dx_max = rx*sqrt(ry^2-dy^2)/ry
+    // computed via gfx_isqrt, so no Float is involved.
+    fn fill_ellipse(self: &mut Self, cx: Int, cy: Int, rx: Int,
+                    ry: Int, color: Int) -> Unit {
+        if rx < 0 || ry < 0 {
+            return;
+        }
+        if ry == 0 {
+            self.draw_hline(cx - rx, cy, 2 * rx + 1, color);
+            return;
+        }
+        var y = cy - ry;
+        while y <= cy + ry {
+            let dy = y - cy;
+            // (dx/rx)^2 <= 1 - (dy/ry)^2  =>  dx^2 <= rx^2*(ry^2-dy^2)/ry^2
+            let rem = ry * ry - dy * dy;
+            var dx = 0;
+            if rx > 0 {
+                dx = gfx_isqrt(rx * rx * rem) / ry;
+            }
+            self.draw_hline(cx - dx, y, 2 * dx + 1, color);
+            y = y + 1;
+        }
+    }
+    fn draw_triangle(self: &mut Self, x0: Int, y0: Int, x1: Int,
+                     y1: Int, x2: Int, y2: Int, color: Int) -> Unit {
+        self.draw_line(x0, y0, x1, y1, color, 1);
+        self.draw_line(x1, y1, x2, y2, color, 1);
+        self.draw_line(x2, y2, x0, y0, color, 1);
+    }
+    // Filled triangle via edge functions over the bounding box;
+    // degenerate (collinear) triangles draw nothing. Winding order
+    // does not matter.
+    fn fill_triangle(self: &mut Self, x0: Int, y0: Int, x1: Int,
+                     y1: Int, x2: Int, y2: Int, color: Int) -> Unit {
+        let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if area == 0 {
+            return;
+        }
+        var min_x = x0;
+        if x1 < min_x {
+            min_x = x1;
+        }
+        if x2 < min_x {
+            min_x = x2;
+        }
+        var max_x = x0;
+        if x1 > max_x {
+            max_x = x1;
+        }
+        if x2 > max_x {
+            max_x = x2;
+        }
+        var min_y = y0;
+        if y1 < min_y {
+            min_y = y1;
+        }
+        if y2 < min_y {
+            min_y = y2;
+        }
+        var max_y = y0;
+        if y1 > max_y {
+            max_y = y1;
+        }
+        if y2 > max_y {
+            max_y = y2;
+        }
+        var y = min_y;
+        while y <= max_y {
+            var x = min_x;
+            while x <= max_x {
+                let w0 = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+                let w1 = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1);
+                let w2 = (x0 - x2) * (y - y2) - (y0 - y2) * (x - x2);
+                let inside = if area > 0 {
+                    w0 >= 0 && w1 >= 0 && w2 >= 0
+                } else {
+                    w0 <= 0 && w1 <= 0 && w2 <= 0
+                };
+                if inside {
+                    self.set_pixel(x, y, color);
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    // Flood fill (4-connected) from (x, y): replaces the connected
+    // region of the seed pixel's colour. Iterative with an explicit
+    // stack, so region size is bounded by memory, not call depth.
+    // Returns the number of pixels changed (0 when the seed is
+    // outside or already the target colour).
+    fn flood_fill(self: &mut Self, x: Int, y: Int,
+                  color: Int) -> Int {
+        let target = self.get_pixel(x, y);
+        let replacement = color & 16777215;
+        if target == GFX_TRANSPARENT || target == replacement {
+            return 0;
+        }
+        var stack: List<Int> = [y * self.w + x];
+        var changed = 0;
+        while stack.len() > 0 {
+            let at = match stack.pop() {
+                Some(v) => v,
+                None => 0 - 1,
+            };
+            if at >= 0 && self.pixels[at] == target {
+                self.pixels[at] = replacement;
+                changed = changed + 1;
+                let px = at % self.w;
+                let py = at / self.w;
+                if px > 0 && self.pixels[at - 1] == target {
+                    stack.push(at - 1);
+                }
+                if px + 1 < self.w && self.pixels[at + 1] == target {
+                    stack.push(at + 1);
+                }
+                if py > 0 && self.pixels[at - self.w] == target {
+                    stack.push(at - self.w);
+                }
+                if py + 1 < self.h
+                    && self.pixels[at + self.w] == target {
+                    stack.push(at + self.w);
+                }
+            }
+        }
+        return changed;
+    }
+    // Copy src onto this canvas at (dx, dy), clipped. Pixels equal
+    // to `transparent` in src are skipped; pass GFX_TRANSPARENT (-1)
+    // to copy every pixel (stored colours are 24-bit, so -1 never
+    // matches). Blitting a canvas onto itself is not supported
+    // (clone first); the borrow checker rejects it anyway.
+    fn blit(self: &mut Self, src: &GfxCanvas, dx: Int, dy: Int,
+            transparent: Int) -> Unit {
+        var sy = 0;
+        while sy < src.h {
+            var sx = 0;
+            while sx < src.w {
+                let c = src.pixels[sy * src.w + sx];
+                if c != transparent {
+                    self.set_pixel(dx + sx, dy + sy, c);
+                }
+                sx = sx + 1;
+            }
+            sy = sy + 1;
+        }
+    }
+    // Blit src scaled to dw x dh (nearest neighbour) at (dx, dy).
+    // dw/dh <= 0 draw nothing. Downscaling samples, it does not
+    // average, so thin features can disappear -- documented, simple.
+    fn blit_scaled(self: &mut Self, src: &GfxCanvas, dx: Int,
+                   dy: Int, dw: Int, dh: Int,
+                   transparent: Int) -> Unit {
+        if dw <= 0 || dh <= 0 || src.w <= 0 || src.h <= 0 {
+            return;
+        }
+        var y = 0;
+        while y < dh {
+            let sy = y * src.h / dh;
+            var x = 0;
+            while x < dw {
+                let sx = x * src.w / dw;
+                let c = src.pixels[sy * src.w + sx];
+                if c != transparent {
+                    self.set_pixel(dx + x, dy + y, c);
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    // Vertical linear gradient over a rectangle: top row c1, bottom
+    // row c2 (a 1-row rect is c1). Horizontal twin below.
+    fn fill_gradient_v(self: &mut Self, x: Int, y: Int, w: Int,
+                       h: Int, c1: Int, c2: Int) -> Unit {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        var row = 0;
+        while row < h {
+            var t = 0;
+            if h > 1 {
+                t = row * 1000 / (h - 1);
+            }
+            self.fill_rect(x, y + row, w, 1, gfx_lerp_color(c1, c2, t));
+            row = row + 1;
+        }
+    }
+    fn fill_gradient_h(self: &mut Self, x: Int, y: Int, w: Int,
+                       h: Int, c1: Int, c2: Int) -> Unit {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        var col = 0;
+        while col < w {
+            var t = 0;
+            if w > 1 {
+                t = col * 1000 / (w - 1);
+            }
+            self.fill_rect(x + col, y, 1, h, gfx_lerp_color(c1, c2, t));
+            col = col + 1;
+        }
+    }
+}
+
+// Integer square root: floor(sqrt(n)) for n >= 0, 0 for n <= 0.
+// Newton iteration on Ints; used by ellipse rasterisation.
+fn gfx_isqrt(n: Int) -> Int {
+    if n <= 0 {
+        return 0;
+    }
+    var x = n;
+    var y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+
+// --- Text: 5x7 bitmap font, integer scaling ---
+// Glyph cell is 5x7 pixels, advance 6 (one blank column between
+// characters), line height 9, all multiplied by `scale` (>= 1;
+// smaller scales draw nothing and measure 0). ASCII printable
+// characters have real glyphs (lowercase included); any other byte
+// draws the '?' glyph. '\n' starts a new line, '\t' advances four
+// character cells, '\r' is ignored. There is no shaping, kerning,
+// or non-ASCII coverage -- Arabic/UTF-8 text will show '?' glyphs,
+// which is stated here rather than silently mangled.
+const GFX_FONT_W: Int = 5;
+const GFX_FONT_H: Int = 7;
+const GFX_FONT_ADVANCE: Int = 6;
+const GFX_FONT_LINE: Int = 9;
+
+// 5x7 bitmap font. Each glyph is packed into one Int: 7 rows of
+// 5 bits, row 0 (top) in the highest bits; bit (4 - col) of a
+// row is that row's pixel. Unknown bytes draw the '?' glyph.
+fn gfx_font_bits(code: Int) -> Int {
+    if code == 32 { return 0; }  // ' '
+    if code == 33 { return 4433514500; }  // '!'
+    if code == 34 { return 11083448320; }  // '"'
+    if code == 35 { return 11105828170; }  // '#'
+    if code == 36 { return 4819720132; }  // '$'
+    if code == 37 { return 27717079411; }  // '%'
+    if code == 38 { return 9282278989; }  // '&'
+    if code == 39 { return 4437573632; }  // '\''
+    if code == 40 { return 2290360450; }  // '('
+    if code == 41 { return 8726317192; }  // ')'
+    if code == 42 { return 351254848; }  // '*'
+    if code == 43 { return 139432064; }  // '+'
+    if code == 44 { return 12680; }  // ','
+    if code == 45 { return 1015808; }  // '-'
+    if code == 46 { return 396; }  // '.'
+    if code == 47 { return 1109533200; }  // '/'
+    if code == 48 { return 15692777006; }  // '0'
+    if code == 49 { return 4701950094; }  // '1'
+    if code == 50 { return 15603929375; }  // '2'
+    if code == 51 { return 33357366830; }  // '3'
+    if code == 52 { return 2359917634; }  // '4'
+    if code == 53 { return 33854359086; }  // '5'
+    if code == 54 { return 4581180974; }  // '6'
+    if code == 55 { return 33321783428; }  // '7'
+    if code == 56 { return 15621113390; }  // '8'
+    if code == 57 { return 15621129284; }  // '9'
+    if code == 58 { return 415248768; }  // ':'
+    if code == 59 { return 415248776; }  // ';'
+    if code == 60 { return 2290622594; }  // '<'
+    if code == 61 { return 32537600; }  // '='
+    if code == 62 { return 8726284424; }  // '>'
+    if code == 63 { return 15603929092; }  // '?'
+    if code == 64 { return 15627640335; }  // '@'
+    if code == 65 { return 15621670449; }  // 'A'
+    if code == 66 { return 32801506878; }  // 'B'
+    if code == 67 { return 16660316687; }  // 'C'
+    if code == 68 { return 32801080894; }  // 'D'
+    if code == 69 { return 33840644639; }  // 'E'
+    if code == 70 { return 33840644624; }  // 'F'
+    if code == 71 { return 16660547118; }  // 'G'
+    if code == 72 { return 18842895921; }  // 'H'
+    if code == 73 { return 15170932878; }  // 'I'
+    if code == 74 { return 7585466956; }  // 'J'
+    if code == 75 { return 18879369809; }  // 'K'
+    if code == 76 { return 17734058527; }  // 'L'
+    if code == 77 { return 19182306865; }  // 'M'
+    if code == 78 { return 19115132465; }  // 'N'
+    if code == 79 { return 15621211694; }  // 'O'
+    if code == 80 { return 32801505808; }  // 'P'
+    if code == 81 { return 15621215821; }  // 'Q'
+    if code == 82 { return 32801509969; }  // 'R'
+    if code == 83 { return 16660235326; }  // 'S'
+    if code == 84 { return 33424543876; }  // 'T'
+    if code == 85 { return 18842437166; }  // 'U'
+    if code == 86 { return 18842436932; }  // 'V'
+    if code == 87 { return 18842572657; }  // 'W'
+    if code == 88 { return 18593485137; }  // 'X'
+    if code == 89 { return 18834657412; }  // 'Y'
+    if code == 90 { return 33321787935; }  // 'Z'
+    if code == 91 { return 15309480206; }  // '['
+    if code == 92 { return 17725261857; }  // '\\'
+    if code == 93 { return 15101659214; }  // ']'
+    if code == 94 { return 4630511616; }  // '^'
+    if code == 95 { return 31; }  // '_'
+    if code == 96 { return 8862564352; }  // '`'
+    if code == 97 { return 15777327; }  // 'a'
+    if code == 98 { return 17748772414; }  // 'b'
+    if code == 99 { return 16269839; }  // 'c'
+    if code == 100 { return 1123599919; }  // 'd'
+    if code == 101 { return 15269390; }  // 'e'
+    if code == 102 { return 6787375368; }  // 'f'
+    if code == 103 { return 16303585; }  // 'g'
+    if code == 104 { return 17748772401; }  // 'h'
+    if code == 105 { return 4307685518; }  // 'i'
+    if code == 106 { return 2153842772; }  // 'j'
+    if code == 107 { return 17736295058; }  // 'k'
+    if code == 108 { return 13023449230; }  // 'l'
+    if code == 109 { return 27973301; }  // 'm'
+    if code == 110 { return 32032305; }  // 'n'
+    if code == 111 { return 15255086; }  // 'o'
+    if code == 112 { return 32032720; }  // 'p'
+    if code == 113 { return 16303585; }  // 'q'
+    if code == 114 { return 23904784; }  // 'r'
+    if code == 115 { return 16267326; }  // 's'
+    if code == 116 { return 8890097988; }  // 't'
+    if code == 117 { return 18400877; }  // 'u'
+    if code == 118 { return 18400580; }  // 'v'
+    if code == 119 { return 18536106; }  // 'w'
+    if code == 120 { return 18157905; }  // 'x'
+    if code == 121 { return 18400737; }  // 'y'
+    if code == 122 { return 32575775; }  // 'z'
+    if code == 123 { return 3359903875; }  // '{'
+    if code == 124 { return 4433514628; }  // '|'
+    if code == 125 { return 25908285592; }  // '}'
+    if code == 126 { return 13205504; }  // '~'
+    return gfx_font_bits(63);
+}
+
+// Pixel width of the widest line in text at the given scale
+// (trailing newline does not add width).
+fn gfx_text_width(text: &String, scale: Int) -> Int {
+    if scale <= 0 {
+        return 0;
+    }
+    var widest = 0;
+    var col = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 10 {
+            if col > widest {
+                widest = col;
+            }
+            col = 0;
+        } else if b == 9 {
+            col = col + 4;
+        } else if b != 13 {
+            col = col + 1;
+        }
+        i = i + 1;
+    }
+    if col > widest {
+        widest = col;
+    }
+    if widest == 0 {
+        return 0;
+    }
+    return (widest * GFX_FONT_ADVANCE - 1) * scale;
+}
+// Pixel height of text at the given scale (empty text: 0).
+fn gfx_text_height(text: &String, scale: Int) -> Int {
+    if scale <= 0 || text.len() == 0 {
+        return 0;
+    }
+    var lines = 1;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 10 {
+            lines = lines + 1;
+        }
+        i = i + 1;
+    }
+    return ((lines - 1) * GFX_FONT_LINE + GFX_FONT_H) * scale;
+}
+
+impl GfxCanvas {
+    // Draw one glyph with its top-left at (x, y).
+    fn draw_char(self: &mut Self, x: Int, y: Int, code: Int,
+                 color: Int, scale: Int) -> Unit {
+        if scale <= 0 {
+            return;
+        }
+        let bits = gfx_font_bits(code);
+        var row = 0;
+        while row < GFX_FONT_H {
+            let row_bits = (bits >> ((GFX_FONT_H - 1 - row) * 5)) & 31;
+            var col = 0;
+            while col < GFX_FONT_W {
+                if ((row_bits >> (GFX_FONT_W - 1 - col)) & 1) == 1 {
+                    self.fill_rect(x + col * scale, y + row * scale,
+                                   scale, scale, color);
+                }
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+    }
+    // Draw text with its top-left at (x, y); see the font notes
+    // above for newline/tab/unknown-byte behaviour. Only glyph
+    // pixels are painted (transparent background).
+    fn draw_text(self: &mut Self, x: Int, y: Int, text: &String,
+                 color: Int, scale: Int) -> Unit {
+        if scale <= 0 {
+            return;
+        }
+        var cx = x;
+        var cy = y;
+        var i = 0;
+        while i < text.len() {
+            let b = text.byte_at(i);
+            if b == 10 {
+                cx = x;
+                cy = cy + GFX_FONT_LINE * scale;
+            } else if b == 9 {
+                cx = cx + 4 * GFX_FONT_ADVANCE * scale;
+            } else if b != 13 {
+                self.draw_char(cx, cy, b, color, scale);
+                cx = cx + GFX_FONT_ADVANCE * scale;
+            }
+            i = i + 1;
+        }
+    }
+    // Draw text over a filled background rectangle sized to the
+    // text (plus padding on every side).
+    fn draw_text_bg(self: &mut Self, x: Int, y: Int, text: &String,
+                    fg: Int, bg: Int, scale: Int,
+                    padding: Int) -> Unit {
+        if scale <= 0 {
+            return;
+        }
+        var pad = padding;
+        if pad < 0 {
+            pad = 0;
+        }
+        self.fill_rect(x - pad, y - pad,
+                       gfx_text_width(text, scale) + 2 * pad,
+                       gfx_text_height(text, scale) + 2 * pad, bg);
+        self.draw_text(x, y, text, fg, scale);
+    }
+}
+
+// --- PPM image export / import (real files) ---
+// Export is binary PPM (P6, maxval 255): header "P6\n<w> <h>\n255\n"
+// followed by w*h*3 bytes of RGB, row by row from the top-left.
+// Import accepts P6 (binary) and P3 (ASCII) with maxval 1..255
+// (values are scaled to 0..255), '#' comments anywhere whitespace
+// may appear in the header (and between P3 samples), and requires
+// the full raster to be present -- truncated files give None, never
+// a half-filled canvas. 16-bit PPM (maxval > 255) is rejected.
+
+// Join byte-string pieces pairwise so building a large raster is
+// O(n log n) copied bytes, not O(n^2) (same pattern as std/text).
+fn gfx_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn gfx_int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var out = "";
+    var x = n;
+    while x != 0 {
+        var d = x % 10;
+        if d < 0 {
+            d = 0 - d;
+        }
+        out = digits.slice(d, d + 1) + out;
+        x = x / 10;
+    }
+    if n < 0 {
+        out = "-" + out;
+    }
+    return out;
+}
+// The complete P6 file content for a canvas, or "" for an empty
+// canvas. Header is exactly "P6\n<w> <h>\n255\n".
+fn gfx_ppm_bytes(canvas: &GfxCanvas) -> String {
+    if canvas.is_empty() {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var header = "P6\n";
+    header += gfx_int_to_string(canvas.w);
+    header += " ";
+    header += gfx_int_to_string(canvas.h);
+    header += "\n255\n";
+    pieces.push(header);
+    // One piece per row: rows are built byte by byte (a row is at
+    // most 16384*3 bytes) and joined pairwise, keeping total
+    // copying near-linear even for megapixel canvases.
+    var y = 0;
+    while y < canvas.h {
+        var row = "";
+        var x = 0;
+        while x < canvas.w {
+            let c = canvas.pixels[y * canvas.w + x];
+            row += byte_string(gfx_red_of(c));
+            row += byte_string(gfx_green_of(c));
+            row += byte_string(gfx_blue_of(c));
+            x = x + 1;
+        }
+        pieces.push(row);
+        y = y + 1;
+    }
+    return gfx_join_pieces(pieces);
+}
+// Write the canvas as a binary PPM file. False for an empty canvas
+// or when the file cannot be written.
+fn gfx_save_ppm(canvas: &GfxCanvas, path: &String) -> Bool {
+    if canvas.is_empty() {
+        return false;
+    }
+    let data = gfx_ppm_bytes(canvas);
+    return write_file(path, &data);
+}
+
+// PPM header/sample scanner state, threaded by value.
+struct GfxPpmScan {
+    pos: Int,
+    ok: Bool
+}
+fn gfx_ppm_skip_ws(data: &String, pos: Int) -> Int {
+    var i = pos;
+    var scanning = true;
+    while scanning && i < data.len() {
+        let b = data.byte_at(i);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1;
+        } else if b == 35 {
+            // '#' comment runs to end of line.
+            while i < data.len() && data.byte_at(i) != 10 {
+                i = i + 1;
+            }
+        } else {
+            scanning = false;
+        }
+    }
+    return i;
+}
+// Read one unsigned decimal token; ok=false when absent/invalid or
+// the value would overflow a sane bound (dimensions and samples are
+// small; anything past 10^9 is malformed for our purposes).
+fn gfx_ppm_read_uint(data: &String, pos: Int) -> (Int, GfxPpmScan) {
+    var i = gfx_ppm_skip_ws(data, pos);
+    var value = 0;
+    var digits = 0;
+    while i < data.len() && data.byte_at(i) >= 48
+        && data.byte_at(i) <= 57 {
+        value = value * 10 + (data.byte_at(i) - 48);
+        if value > 1000000000 {
+            return (0, GfxPpmScan { pos: i, ok: false });
+        }
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return (0, GfxPpmScan { pos: i, ok: false });
+    }
+    return (value, GfxPpmScan { pos: i, ok: true });
+}
+fn gfx_ppm_scale(value: Int, maxval: Int) -> Int {
+    if maxval == 255 {
+        return value;
+    }
+    return (value * 255 + maxval / 2) / maxval;
+}
+// Parse PPM content (P6 or P3) into a canvas; None on any
+// malformation (bad magic, bad/oversized dimensions, maxval
+// outside 1..255, truncated raster, sample over maxval in P3).
+// Trailing bytes after a complete P6 raster are ignored, as most
+// readers do; a P3 raster may be followed by whitespace/comments.
+fn gfx_parse_ppm(data: &String) -> Option<GfxCanvas> {
+    if data.len() < 2 || data.byte_at(0) != 80 {
+        return Option::None;
+    }
+    let kind = data.byte_at(1);
+    if kind != 54 && kind != 51 {
+        return Option::None;
+    }
+    let (w, s1) = gfx_ppm_read_uint(data, 2);
+    if !s1.ok {
+        return Option::None;
+    }
+    let (h, s2) = gfx_ppm_read_uint(data, s1.pos);
+    if !s2.ok {
+        return Option::None;
+    }
+    let (maxval, s3) = gfx_ppm_read_uint(data, s2.pos);
+    if !s3.ok || maxval < 1 || maxval > 255 {
+        return Option::None;
+    }
+    if w <= 0 || h <= 0 || w > GFX_MAX_SIDE || h > GFX_MAX_SIDE
+        || w > GFX_MAX_PIXELS / h {
+        return Option::None;
+    }
+    var canvas = gfx_canvas_new(w, h, GFX_BLACK);
+    if kind == 54 {
+        // P6: exactly one whitespace byte separates header and
+        // raster (a comment may not intervene here per the spec).
+        var start = s3.pos;
+        if start >= data.len() {
+            return Option::None;
+        }
+        let sep = data.byte_at(start);
+        if sep != 32 && sep != 9 && sep != 10 && sep != 13 {
+            return Option::None;
+        }
+        start = start + 1;
+        // CRLF counts as the single separator.
+        if sep == 13 && start < data.len() && data.byte_at(start) == 10 {
+            start = start + 1;
+        }
+        if data.len() - start < w * h * 3 {
+            return Option::None;
+        }
+        var i = 0;
+        while i < w * h {
+            let at = start + i * 3;
+            let r = gfx_ppm_scale(data.byte_at(at), maxval);
+            let g = gfx_ppm_scale(data.byte_at(at + 1), maxval);
+            let b = gfx_ppm_scale(data.byte_at(at + 2), maxval);
+            if data.byte_at(at) > maxval || data.byte_at(at + 1) > maxval
+                || data.byte_at(at + 2) > maxval {
+                return Option::None;
+            }
+            canvas.pixels[i] = gfx_rgb(r, g, b);
+            i = i + 1;
+        }
+        return Option::Some(canvas.clone());
+    }
+    // P3: ASCII samples separated by whitespace/comments.
+    var pos = s3.pos;
+    var i = 0;
+    while i < w * h {
+        let (r, sr) = gfx_ppm_read_uint(data, pos);
+        if !sr.ok || r > maxval {
+            return Option::None;
+        }
+        let (g, sg) = gfx_ppm_read_uint(data, sr.pos);
+        if !sg.ok || g > maxval {
+            return Option::None;
+        }
+        let (b, sb) = gfx_ppm_read_uint(data, sg.pos);
+        if !sb.ok || b > maxval {
+            return Option::None;
+        }
+        pos = sb.pos;
+        canvas.pixels[i] = gfx_rgb(gfx_ppm_scale(r, maxval),
+                                   gfx_ppm_scale(g, maxval),
+                                   gfx_ppm_scale(b, maxval));
+        i = i + 1;
+    }
+    return Option::Some(canvas);
+}
+// Load a PPM file (P6 or P3); None when the file is missing or
+// malformed.
+fn gfx_load_ppm(path: &String) -> Option<GfxCanvas> {
+    match read_file(path) {
+        Ok(data) => {
+            return gfx_parse_ppm(&data);
+        },
+        Err(e) => {
+            return Option::None;
+        },
+    };
+}

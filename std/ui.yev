@@ -1,0 +1,1052 @@
+// YEV UI engine (written in YEV): retained-mode widgets, layout,
+// and an event queue, rendered onto a gfx canvas (std/gfx.yev).
+//
+// Honest scope: there is no OS window and no real mouse/keyboard
+// backend yet. Input is injected programmatically --
+// ui_pointer_move/down/up and ui_key -- exactly the calls a future
+// platform backend (X11/Wayland/Android) would make, and exactly
+// what tests drive. Output is pixels on a GfxCanvas, exportable as
+// a real PPM image (ui_render_to_ppm). The widget/layout/event
+// model itself is complete and backend-independent.
+//
+// Model: a UiApp owns a flat list of widgets; add order is z-order
+// (later widgets draw and hit-test on top). Every widget has a
+// stable id (never reused). Panels can auto-layout their direct
+// children (vbox/hbox with padding and gap) via ui_relayout, and
+// free-standing layout helpers position explicit id lists.
+// Events queue up in the app; the program polls them with
+// ui_poll_event (the SDL-style model -- closures cannot be stored
+// in lists and called in current YEV, so callbacks are not used).
+
+import "gfx.yev";
+
+// Widget kinds.
+const UI_PANEL: Int = 1;
+const UI_LABEL: Int = 2;
+const UI_BUTTON: Int = 3;
+const UI_CHECKBOX: Int = 4;
+const UI_SLIDER: Int = 5;
+const UI_PROGRESS: Int = 6;
+const UI_TEXTFIELD: Int = 7;
+
+// Panel child layout modes.
+const UI_LAYOUT_NONE: Int = 0;
+const UI_LAYOUT_VBOX: Int = 1;
+const UI_LAYOUT_HBOX: Int = 2;
+
+// Event kinds. UiEvent.widget_id is the widget concerned (-1 when
+// none), x/y the pointer position for pointer events, key the key
+// code for key events, value the new value for change events
+// (checkbox 0/1, slider 0..100, textfield text length).
+const UI_EVENT_CLICK: Int = 1;
+const UI_EVENT_PRESS: Int = 2;
+const UI_EVENT_RELEASE: Int = 3;
+const UI_EVENT_HOVER: Int = 4;
+const UI_EVENT_CHANGE: Int = 5;
+const UI_EVENT_FOCUS: Int = 6;
+const UI_EVENT_KEY: Int = 7;
+
+// Key codes: printable ASCII passes through as itself (32..126);
+// control keys use their ASCII codes where they exist, navigation
+// keys use codes above ASCII so they can never collide with text.
+const UI_KEY_BACKSPACE: Int = 8;
+const UI_KEY_TAB: Int = 9;
+const UI_KEY_ENTER: Int = 13;
+const UI_KEY_ESCAPE: Int = 27;
+const UI_KEY_SPACE: Int = 32;
+const UI_KEY_LEFT: Int = 1001;
+const UI_KEY_RIGHT: Int = 1002;
+const UI_KEY_UP: Int = 1003;
+const UI_KEY_DOWN: Int = 1004;
+const UI_KEY_HOME: Int = 1005;
+const UI_KEY_END: Int = 1006;
+const UI_KEY_DELETE: Int = 1007;
+
+struct UiWidget {
+    id: Int,
+    kind: Int,
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int,
+    text: String,
+    // -1 means "inherit the app theme" at render time.
+    fg: Int,
+    bg: Int,
+    visible: Bool,
+    enabled: Bool,
+    checked: Bool,
+    // Slider/progress: 0..100. Textfield: maximum text length
+    // (<= 0 means unlimited). Other kinds: unused.
+    value: Int,
+    parent: Int,
+    layout: Int,
+    padding: Int,
+    gap: Int,
+    text_scale: Int
+}
+
+struct UiEvent {
+    kind: Int,
+    widget_id: Int,
+    x: Int,
+    y: Int,
+    key: Int,
+    value: Int
+}
+
+struct UiApp {
+    w: Int,
+    h: Int,
+    widgets: List<UiWidget>,
+    events: List<UiEvent>,
+    next_id: Int,
+    focus_id: Int,
+    hover_id: Int,
+    pressed_id: Int,
+    pointer_x: Int,
+    pointer_y: Int,
+    // Theme colours (24-bit RGB).
+    theme_bg: Int,
+    theme_panel: Int,
+    theme_fg: Int,
+    theme_accent: Int,
+    theme_border: Int,
+    theme_button: Int,
+    theme_field: Int
+}
+
+// A new app with the light theme. w/h describe the surface the app
+// is laid out for (rendering clips to whatever canvas is given).
+fn ui_app_new(w: Int, h: Int) -> UiApp {
+    var app = UiApp {
+        w: w,
+        h: h,
+        widgets: [],
+        events: [],
+        next_id: 1,
+        focus_id: 0 - 1,
+        hover_id: 0 - 1,
+        pressed_id: 0 - 1,
+        pointer_x: 0 - 1,
+        pointer_y: 0 - 1,
+        theme_bg: 0,
+        theme_panel: 0,
+        theme_fg: 0,
+        theme_accent: 0,
+        theme_border: 0,
+        theme_button: 0,
+        theme_field: 0
+    };
+    ui_theme_light(&mut app);
+    return app;
+}
+fn ui_theme_light(app: &mut UiApp) -> Unit {
+    app.theme_bg = gfx_rgb(238, 240, 244);
+    app.theme_panel = gfx_rgb(255, 255, 255);
+    app.theme_fg = gfx_rgb(24, 28, 36);
+    app.theme_accent = gfx_rgb(37, 99, 235);
+    app.theme_border = gfx_rgb(148, 158, 172);
+    app.theme_button = gfx_rgb(226, 232, 240);
+    app.theme_field = gfx_rgb(255, 255, 255);
+}
+fn ui_theme_dark(app: &mut UiApp) -> Unit {
+    app.theme_bg = gfx_rgb(18, 20, 26);
+    app.theme_panel = gfx_rgb(32, 36, 46);
+    app.theme_fg = gfx_rgb(232, 236, 244);
+    app.theme_accent = gfx_rgb(96, 165, 250);
+    app.theme_border = gfx_rgb(90, 100, 118);
+    app.theme_button = gfx_rgb(48, 55, 70);
+    app.theme_field = gfx_rgb(24, 27, 34);
+}
+
+// Index of a widget id in the list, or -1. Internal workhorse;
+// ids are stable, indices are not (removal shifts them).
+fn ui_index(app: &UiApp, id: Int) -> Int {
+    var i = 0;
+    while i < app.widgets.len() {
+        if app.widgets[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn ui_exists(app: &UiApp, id: Int) -> Bool {
+    return ui_index(app, id) >= 0;
+}
+fn ui_widget_count(app: &UiApp) -> Int {
+    return app.widgets.len();
+}
+
+fn ui_add_widget(app: &mut UiApp, kind: Int, x: Int, y: Int,
+                 w: Int, h: Int, text: &String) -> Int {
+    let id = app.next_id;
+    app.next_id = app.next_id + 1;
+    app.widgets.push(UiWidget {
+        id: id,
+        kind: kind,
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        text: text.slice(0, text.len()),
+        fg: 0 - 1,
+        bg: 0 - 1,
+        visible: true,
+        enabled: true,
+        checked: false,
+        value: 0,
+        parent: 0 - 1,
+        layout: UI_LAYOUT_NONE,
+        padding: 8,
+        gap: 8,
+        text_scale: 1
+    });
+    return id;
+}
+fn ui_add_panel(app: &mut UiApp, x: Int, y: Int, w: Int,
+                h: Int) -> Int {
+    return ui_add_widget(app, UI_PANEL, x, y, w, h, &"");
+}
+fn ui_add_label(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
+                text: &String) -> Int {
+    return ui_add_widget(app, UI_LABEL, x, y, w, h, text);
+}
+fn ui_add_button(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
+                 text: &String) -> Int {
+    return ui_add_widget(app, UI_BUTTON, x, y, w, h, text);
+}
+fn ui_add_checkbox(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
+                   text: &String, checked: Bool) -> Int {
+    let id = ui_add_widget(app, UI_CHECKBOX, x, y, w, h, text);
+    let at = ui_index(app, id);
+    app.widgets[at].checked = checked;
+    return id;
+}
+// value is clamped to 0..100.
+fn ui_add_slider(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
+                 value: Int) -> Int {
+    let id = ui_add_widget(app, UI_SLIDER, x, y, w, h, &"");
+    ui_set_value(app, id, value);
+    return id;
+}
+fn ui_add_progress(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
+                   value: Int) -> Int {
+    let id = ui_add_widget(app, UI_PROGRESS, x, y, w, h, &"");
+    ui_set_value(app, id, value);
+    return id;
+}
+// max_len <= 0 means unlimited text.
+fn ui_add_textfield(app: &mut UiApp, x: Int, y: Int, w: Int,
+                    h: Int, text: &String, max_len: Int) -> Int {
+    let id = ui_add_widget(app, UI_TEXTFIELD, x, y, w, h, text);
+    let at = ui_index(app, id);
+    app.widgets[at].value = max_len;
+    return id;
+}
+
+// --- Widget property access (missing ids are safe no-ops /
+// defaults, never crashes) ---
+fn ui_set_text(app: &mut UiApp, id: Int, text: &String) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].text = text.slice(0, text.len());
+    }
+}
+fn ui_get_text(app: &UiApp, id: Int) -> String {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return "";
+    }
+    return app.widgets[at].text.slice(0, app.widgets[at].text.len());
+}
+fn ui_set_visible(app: &mut UiApp, id: Int, visible: Bool) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].visible = visible;
+    }
+}
+fn ui_set_enabled(app: &mut UiApp, id: Int, enabled: Bool) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].enabled = enabled;
+        if !enabled && app.focus_id == id {
+            app.focus_id = 0 - 1;
+        }
+    }
+}
+fn ui_set_checked(app: &mut UiApp, id: Int, checked: Bool) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].checked = checked;
+    }
+}
+fn ui_get_checked(app: &UiApp, id: Int) -> Bool {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return false;
+    }
+    return app.widgets[at].checked;
+}
+// Slider/progress values clamp to 0..100; other kinds store as-is.
+fn ui_set_value(app: &mut UiApp, id: Int, value: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return;
+    }
+    var v = value;
+    if app.widgets[at].kind == UI_SLIDER
+        || app.widgets[at].kind == UI_PROGRESS {
+        if v < 0 {
+            v = 0;
+        }
+        if v > 100 {
+            v = 100;
+        }
+    }
+    app.widgets[at].value = v;
+}
+fn ui_get_value(app: &UiApp, id: Int) -> Int {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return 0;
+    }
+    return app.widgets[at].value;
+}
+fn ui_set_position(app: &mut UiApp, id: Int, x: Int, y: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].x = x;
+        app.widgets[at].y = y;
+    }
+}
+fn ui_set_size(app: &mut UiApp, id: Int, w: Int, h: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].w = w;
+        app.widgets[at].h = h;
+    }
+}
+fn ui_get_x(app: &UiApp, id: Int) -> Int {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return 0;
+    }
+    return app.widgets[at].x;
+}
+fn ui_get_y(app: &UiApp, id: Int) -> Int {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return 0;
+    }
+    return app.widgets[at].y;
+}
+fn ui_get_w(app: &UiApp, id: Int) -> Int {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return 0;
+    }
+    return app.widgets[at].w;
+}
+fn ui_get_h(app: &UiApp, id: Int) -> Int {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return 0;
+    }
+    return app.widgets[at].h;
+}
+// Per-widget colour overrides; -1 restores theme inheritance.
+fn ui_set_colors(app: &mut UiApp, id: Int, fg: Int, bg: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].fg = fg;
+        app.widgets[at].bg = bg;
+    }
+}
+fn ui_set_text_scale(app: &mut UiApp, id: Int, scale: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 && scale >= 1 {
+        app.widgets[at].text_scale = scale;
+    }
+}
+fn ui_set_parent(app: &mut UiApp, id: Int, parent: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 && id != parent {
+        app.widgets[at].parent = parent;
+    }
+}
+// Turn a panel into an auto-layout container for its direct
+// children (UI_LAYOUT_VBOX / UI_LAYOUT_HBOX / UI_LAYOUT_NONE).
+fn ui_set_layout(app: &mut UiApp, id: Int, layout: Int,
+                 padding: Int, gap: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].layout = layout;
+        app.widgets[at].padding = padding;
+        app.widgets[at].gap = gap;
+    }
+}
+// Remove a widget and all its descendants. Returns how many
+// widgets were removed (0 for a missing id). Focus/hover/pressed
+// pointing into the removed subtree are cleared.
+fn ui_remove(app: &mut UiApp, id: Int) -> Int {
+    if ui_index(app, id) < 0 {
+        return 0;
+    }
+    // Collect the subtree ids (iterative; parent links only).
+    var doomed: List<Int> = [id];
+    var grew = true;
+    while grew {
+        grew = false;
+        var i = 0;
+        while i < app.widgets.len() {
+            let wid = app.widgets[i].id;
+            let parent = app.widgets[i].parent;
+            var listed = false;
+            var parent_doomed = false;
+            var j = 0;
+            while j < doomed.len() {
+                if doomed[j] == wid {
+                    listed = true;
+                }
+                if doomed[j] == parent {
+                    parent_doomed = true;
+                }
+                j = j + 1;
+            }
+            if parent_doomed && !listed {
+                doomed.push(wid);
+                grew = true;
+            }
+            i = i + 1;
+        }
+    }
+    var kept: List<UiWidget> = [];
+    var i = 0;
+    while i < app.widgets.len() {
+        var listed = false;
+        var j = 0;
+        while j < doomed.len() {
+            if doomed[j] == app.widgets[i].id {
+                listed = true;
+            }
+            j = j + 1;
+        }
+        if !listed {
+            kept.push(UiWidget {
+                id: app.widgets[i].id,
+                kind: app.widgets[i].kind,
+                x: app.widgets[i].x,
+                y: app.widgets[i].y,
+                w: app.widgets[i].w,
+                h: app.widgets[i].h,
+                text: app.widgets[i].text.slice(
+                    0, app.widgets[i].text.len()),
+                fg: app.widgets[i].fg,
+                bg: app.widgets[i].bg,
+                visible: app.widgets[i].visible,
+                enabled: app.widgets[i].enabled,
+                checked: app.widgets[i].checked,
+                value: app.widgets[i].value,
+                parent: app.widgets[i].parent,
+                layout: app.widgets[i].layout,
+                padding: app.widgets[i].padding,
+                gap: app.widgets[i].gap,
+                text_scale: app.widgets[i].text_scale
+            });
+        }
+        i = i + 1;
+    }
+    let removed = app.widgets.len() - kept.len();
+    app.widgets = kept;
+    if ui_index(app, app.focus_id) < 0 {
+        app.focus_id = 0 - 1;
+    }
+    if ui_index(app, app.hover_id) < 0 {
+        app.hover_id = 0 - 1;
+    }
+    if ui_index(app, app.pressed_id) < 0 {
+        app.pressed_id = 0 - 1;
+    }
+    return removed;
+}
+
+// --- Layout ---
+// Position the direct children of one auto-layout panel, then
+// recurse into child panels. Depth-capped so a parent cycle (only
+// creatable by misuse) cannot loop forever.
+fn ui_relayout_panel(app: &mut UiApp, panel_id: Int,
+                     depth: Int) -> Unit {
+    if depth > 32 {
+        return;
+    }
+    let at = ui_index(app, panel_id);
+    if at < 0 || app.widgets[at].layout == UI_LAYOUT_NONE {
+        return;
+    }
+    let layout = app.widgets[at].layout;
+    let padding = app.widgets[at].padding;
+    let gap = app.widgets[at].gap;
+    var cx = app.widgets[at].x + padding;
+    var cy = app.widgets[at].y + padding;
+    var child_ids: List<Int> = [];
+    var i = 0;
+    while i < app.widgets.len() {
+        if app.widgets[i].parent == panel_id
+            && app.widgets[i].visible {
+            child_ids.push(app.widgets[i].id);
+        }
+        i = i + 1;
+    }
+    var k = 0;
+    while k < child_ids.len() {
+        let ci = ui_index(app, child_ids[k]);
+        if ci >= 0 {
+            app.widgets[ci].x = cx;
+            app.widgets[ci].y = cy;
+            if layout == UI_LAYOUT_VBOX {
+                cy = cy + app.widgets[ci].h + gap;
+            } else {
+                cx = cx + app.widgets[ci].w + gap;
+            }
+        }
+        k = k + 1;
+    }
+    k = 0;
+    while k < child_ids.len() {
+        ui_relayout_panel(app, child_ids[k], depth + 1);
+        k = k + 1;
+    }
+}
+// Lay out every auto-layout panel in the app (top-level panels
+// first; nested panels are reached through their parents, and any
+// panel whose parent has no layout is still laid out itself).
+fn ui_relayout(app: &mut UiApp) -> Unit {
+    var panel_ids: List<Int> = [];
+    var i = 0;
+    while i < app.widgets.len() {
+        if app.widgets[i].layout != UI_LAYOUT_NONE {
+            panel_ids.push(app.widgets[i].id);
+        }
+        i = i + 1;
+    }
+    var k = 0;
+    while k < panel_ids.len() {
+        ui_relayout_panel(app, panel_ids[k], 0);
+        k = k + 1;
+    }
+}
+// Resize a panel so it exactly contains its visible direct
+// children plus padding (call after ui_relayout). No children:
+// size becomes 2*padding square. Returns false for missing id.
+fn ui_fit_panel(app: &mut UiApp, id: Int) -> Bool {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return false;
+    }
+    let px = app.widgets[at].x;
+    let py = app.widgets[at].y;
+    let padding = app.widgets[at].padding;
+    var max_x = px + padding;
+    var max_y = py + padding;
+    var i = 0;
+    while i < app.widgets.len() {
+        if app.widgets[i].parent == id && app.widgets[i].visible {
+            let edge_x = app.widgets[i].x + app.widgets[i].w;
+            let edge_y = app.widgets[i].y + app.widgets[i].h;
+            if edge_x > max_x {
+                max_x = edge_x;
+            }
+            if edge_y > max_y {
+                max_y = edge_y;
+            }
+        }
+        i = i + 1;
+    }
+    let at2 = ui_index(app, id);
+    app.widgets[at2].w = max_x - px + padding;
+    app.widgets[at2].h = max_y - py + padding;
+    return true;
+}
+// Free-standing row/column/grid placement for explicit id lists
+// (missing ids are skipped). Sizes are left as they are.
+fn ui_layout_hbox(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
+                  gap: Int) -> Unit {
+    var cx = x;
+    var i = 0;
+    while i < ids.len() {
+        let at = ui_index(app, ids[i]);
+        if at >= 0 {
+            app.widgets[at].x = cx;
+            app.widgets[at].y = y;
+            cx = cx + app.widgets[at].w + gap;
+        }
+        i = i + 1;
+    }
+}
+fn ui_layout_vbox(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
+                  gap: Int) -> Unit {
+    var cy = y;
+    var i = 0;
+    while i < ids.len() {
+        let at = ui_index(app, ids[i]);
+        if at >= 0 {
+            app.widgets[at].x = x;
+            app.widgets[at].y = cy;
+            cy = cy + app.widgets[at].h + gap;
+        }
+        i = i + 1;
+    }
+}
+fn ui_layout_grid(app: &mut UiApp, ids: &List<Int>, x: Int, y: Int,
+                  cols: Int, cell_w: Int, cell_h: Int,
+                  gap: Int) -> Unit {
+    if cols <= 0 {
+        return;
+    }
+    var i = 0;
+    while i < ids.len() {
+        let at = ui_index(app, ids[i]);
+        if at >= 0 {
+            app.widgets[at].x = x + (i % cols) * (cell_w + gap);
+            app.widgets[at].y = y + (i / cols) * (cell_h + gap);
+        }
+        i = i + 1;
+    }
+}
+// Centre a widget inside a rectangle.
+fn ui_center_widget(app: &mut UiApp, id: Int, rx: Int, ry: Int,
+                    rw: Int, rh: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at >= 0 {
+        app.widgets[at].x = rx + (rw - app.widgets[at].w) / 2;
+        app.widgets[at].y = ry + (rh - app.widgets[at].h) / 2;
+    }
+}
+
+// --- Events and input injection ---
+fn ui_emit(app: &mut UiApp, kind: Int, widget_id: Int, x: Int,
+           y: Int, key: Int, value: Int) -> Unit {
+    app.events.push(UiEvent {
+        kind: kind,
+        widget_id: widget_id,
+        x: x,
+        y: y,
+        key: key,
+        value: value
+    });
+}
+fn ui_event_count(app: &UiApp) -> Int {
+    return app.events.len();
+}
+// Oldest queued event, or None when the queue is empty. This is
+// the main loop interface: inject input, drain events, render.
+fn ui_poll_event(app: &mut UiApp) -> Option<UiEvent> {
+    if app.events.len() == 0 {
+        return Option::None;
+    }
+    return app.events.remove(0);
+}
+fn ui_clear_events(app: &mut UiApp) -> Unit {
+    app.events.clear();
+}
+
+fn ui_is_interactive(kind: Int) -> Bool {
+    return kind == UI_BUTTON || kind == UI_CHECKBOX
+        || kind == UI_SLIDER || kind == UI_TEXTFIELD;
+}
+// Topmost visible, enabled, interactive widget containing the
+// point, or -1. Panels/labels/progress bars never block clicks.
+fn ui_hit_test(app: &UiApp, x: Int, y: Int) -> Int {
+    var i = app.widgets.len() - 1;
+    while i >= 0 {
+        if app.widgets[i].visible && app.widgets[i].enabled
+            && ui_is_interactive(app.widgets[i].kind)
+            && x >= app.widgets[i].x && y >= app.widgets[i].y
+            && x < app.widgets[i].x + app.widgets[i].w
+            && y < app.widgets[i].y + app.widgets[i].h {
+            return app.widgets[i].id;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+fn ui_set_focus(app: &mut UiApp, id: Int) -> Unit {
+    if app.focus_id != id {
+        app.focus_id = id;
+        ui_emit(app, UI_EVENT_FOCUS, id, app.pointer_x,
+                app.pointer_y, 0, 0);
+    }
+}
+fn ui_focused(app: &UiApp) -> Int {
+    return app.focus_id;
+}
+// Slider value from a pointer x over the widget's track: the
+// track spans the full width, value clamps to 0..100. Emits a
+// change event only when the value actually changes.
+fn ui_slider_set_from_x(app: &mut UiApp, id: Int, x: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at < 0 || app.widgets[at].w <= 1 {
+        return;
+    }
+    var v = (x - app.widgets[at].x) * 100 / (app.widgets[at].w - 1);
+    if v < 0 {
+        v = 0;
+    }
+    if v > 100 {
+        v = 100;
+    }
+    if v != app.widgets[at].value {
+        app.widgets[at].value = v;
+        ui_emit(app, UI_EVENT_CHANGE, id, x, app.pointer_y, 0, v);
+    }
+}
+// Activate a button/checkbox the way a click or Space/Enter does:
+// checkbox toggles (change event), then a click event.
+fn ui_activate(app: &mut UiApp, id: Int) -> Unit {
+    let at = ui_index(app, id);
+    if at < 0 {
+        return;
+    }
+    if app.widgets[at].kind == UI_CHECKBOX {
+        app.widgets[at].checked = !app.widgets[at].checked;
+        let v = if app.widgets[at].checked { 1 } else { 0 };
+        ui_emit(app, UI_EVENT_CHANGE, id, app.pointer_x,
+                app.pointer_y, 0, v);
+    }
+    ui_emit(app, UI_EVENT_CLICK, id, app.pointer_x, app.pointer_y,
+            0, 0);
+}
+
+fn ui_pointer_move(app: &mut UiApp, x: Int, y: Int) -> Unit {
+    app.pointer_x = x;
+    app.pointer_y = y;
+    // Dragging a pressed slider follows the pointer even outside
+    // the widget (value clamps), like real toolkits.
+    if app.pressed_id >= 0 {
+        let at = ui_index(app, app.pressed_id);
+        if at >= 0 && app.widgets[at].kind == UI_SLIDER {
+            ui_slider_set_from_x(app, app.pressed_id, x);
+        }
+    }
+    let hit = ui_hit_test(app, x, y);
+    if hit != app.hover_id {
+        app.hover_id = hit;
+        ui_emit(app, UI_EVENT_HOVER, hit, x, y, 0, 0);
+    }
+}
+fn ui_pointer_down(app: &mut UiApp, x: Int, y: Int) -> Unit {
+    app.pointer_x = x;
+    app.pointer_y = y;
+    let hit = ui_hit_test(app, x, y);
+    app.pressed_id = hit;
+    app.hover_id = hit;
+    if hit >= 0 {
+        ui_set_focus(app, hit);
+        ui_emit(app, UI_EVENT_PRESS, hit, x, y, 0, 0);
+        let at = ui_index(app, hit);
+        if at >= 0 && app.widgets[at].kind == UI_SLIDER {
+            ui_slider_set_from_x(app, hit, x);
+        }
+    } else {
+        // Clicking empty space clears focus.
+        ui_set_focus(app, 0 - 1);
+    }
+}
+// Release completes a click only when press and release land on
+// the same widget (press, drag off, release = no click, matching
+// real toolkit behaviour).
+fn ui_pointer_up(app: &mut UiApp, x: Int, y: Int) -> Unit {
+    app.pointer_x = x;
+    app.pointer_y = y;
+    let hit = ui_hit_test(app, x, y);
+    let pressed = app.pressed_id;
+    app.pressed_id = 0 - 1;
+    app.hover_id = hit;
+    if pressed >= 0 {
+        ui_emit(app, UI_EVENT_RELEASE, pressed, x, y, 0, 0);
+        if hit == pressed {
+            let at = ui_index(app, pressed);
+            if at >= 0 && (app.widgets[at].kind == UI_BUTTON
+                || app.widgets[at].kind == UI_CHECKBOX) {
+                ui_activate(app, pressed);
+            }
+        }
+    }
+}
+// Keyboard input. Always emits a KEY event first (widget = focus
+// or -1), then any resulting focus/change/click events:
+//   Tab cycles focus through interactive widgets in add order,
+//   Escape clears focus, Space/Enter activates a focused
+//   button/checkbox, Left/Right/Home/End adjust a focused slider,
+//   printable ASCII edits a focused textfield (Backspace deletes,
+//   max length honoured). Space inside a textfield types a space.
+fn ui_key(app: &mut UiApp, key: Int) -> Unit {
+    ui_emit(app, UI_EVENT_KEY, app.focus_id, app.pointer_x,
+            app.pointer_y, key, 0);
+    if key == UI_KEY_TAB {
+        // Next interactive, visible, enabled widget after focus.
+        var start = 0;
+        let focus_at = ui_index(app, app.focus_id);
+        if focus_at >= 0 {
+            start = focus_at + 1;
+        }
+        var found = 0 - 1;
+        var step = 0;
+        while step < app.widgets.len() && found < 0 {
+            let wi = (start + step) % app.widgets.len();
+            if app.widgets[wi].visible && app.widgets[wi].enabled
+                && ui_is_interactive(app.widgets[wi].kind) {
+                found = app.widgets[wi].id;
+            }
+            step = step + 1;
+        }
+        if found >= 0 {
+            ui_set_focus(app, found);
+        }
+        return;
+    }
+    if key == UI_KEY_ESCAPE {
+        ui_set_focus(app, 0 - 1);
+        return;
+    }
+    let at = ui_index(app, app.focus_id);
+    if at < 0 {
+        return;
+    }
+    let kind = app.widgets[at].kind;
+    if kind == UI_BUTTON || kind == UI_CHECKBOX {
+        if key == UI_KEY_SPACE || key == UI_KEY_ENTER {
+            ui_activate(app, app.focus_id);
+        }
+        return;
+    }
+    if kind == UI_SLIDER {
+        var v = app.widgets[at].value;
+        if key == UI_KEY_LEFT || key == UI_KEY_DOWN {
+            v = v - 1;
+        } else if key == UI_KEY_RIGHT || key == UI_KEY_UP {
+            v = v + 1;
+        } else if key == UI_KEY_HOME {
+            v = 0;
+        } else if key == UI_KEY_END {
+            v = 100;
+        } else {
+            return;
+        }
+        if v < 0 {
+            v = 0;
+        }
+        if v > 100 {
+            v = 100;
+        }
+        if v != app.widgets[at].value {
+            app.widgets[at].value = v;
+            ui_emit(app, UI_EVENT_CHANGE, app.focus_id,
+                    app.pointer_x, app.pointer_y, 0, v);
+        }
+        return;
+    }
+    if kind == UI_TEXTFIELD {
+        if key == UI_KEY_BACKSPACE || key == UI_KEY_DELETE {
+            let text = app.widgets[at].text.slice(
+                0, app.widgets[at].text.len());
+            if text.len() > 0 {
+                app.widgets[at].text = text.slice(0, text.len() - 1);
+                ui_emit(app, UI_EVENT_CHANGE, app.focus_id,
+                        app.pointer_x, app.pointer_y, 0,
+                        app.widgets[at].text.len());
+            }
+        } else if key >= 32 && key <= 126 {
+            let max_len = app.widgets[at].value;
+            if max_len <= 0 || app.widgets[at].text.len() < max_len {
+                let cur = app.widgets[at].text.slice(
+                    0, app.widgets[at].text.len());
+                app.widgets[at].text = cur + byte_string(key);
+                ui_emit(app, UI_EVENT_CHANGE, app.focus_id,
+                        app.pointer_x, app.pointer_y, 0,
+                        app.widgets[at].text.len());
+            }
+        }
+        return;
+    }
+}
+
+// --- Rendering ---
+fn ui_widget_fg(app: &UiApp, at: Int) -> Int {
+    if app.widgets[at].fg >= 0 {
+        return app.widgets[at].fg;
+    }
+    return app.theme_fg;
+}
+fn ui_widget_bg(app: &UiApp, at: Int) -> Int {
+    if app.widgets[at].bg >= 0 {
+        return app.widgets[at].bg;
+    }
+    let kind = app.widgets[at].kind;
+    if kind == UI_PANEL {
+        return app.theme_panel;
+    }
+    if kind == UI_BUTTON {
+        return app.theme_button;
+    }
+    if kind == UI_TEXTFIELD {
+        return app.theme_field;
+    }
+    return app.theme_bg;
+}
+// Disabled widgets render washed toward gray.
+fn ui_maybe_disabled(color: Int, enabled: Bool) -> Int {
+    if enabled {
+        return color;
+    }
+    return gfx_lerp_color(color, GFX_GRAY, 600);
+}
+fn ui_draw_centered_text(canvas: &mut GfxCanvas, x: Int, y: Int,
+                         w: Int, h: Int, text: &String, color: Int,
+                         scale: Int) -> Unit {
+    let tw = gfx_text_width(text, scale);
+    let th = gfx_text_height(text, scale);
+    canvas.draw_text(x + (w - tw) / 2, y + (h - th) / 2, text,
+                     color, scale);
+}
+
+fn ui_render_widget(app: &UiApp, at: Int,
+                    canvas: &mut GfxCanvas) -> Unit {
+    // Copy the widget out (text sliced) so rendering never holds
+    // a borrow into the list.
+    let w = UiWidget {
+        id: app.widgets[at].id,
+        kind: app.widgets[at].kind,
+        x: app.widgets[at].x,
+        y: app.widgets[at].y,
+        w: app.widgets[at].w,
+        h: app.widgets[at].h,
+        text: app.widgets[at].text.slice(0, app.widgets[at].text.len()),
+        fg: app.widgets[at].fg,
+        bg: app.widgets[at].bg,
+        visible: app.widgets[at].visible,
+        enabled: app.widgets[at].enabled,
+        checked: app.widgets[at].checked,
+        value: app.widgets[at].value,
+        parent: app.widgets[at].parent,
+        layout: app.widgets[at].layout,
+        padding: app.widgets[at].padding,
+        gap: app.widgets[at].gap,
+        text_scale: app.widgets[at].text_scale
+    };
+    if !w.visible || w.w <= 0 || w.h <= 0 {
+        return;
+    }
+    let fg = ui_maybe_disabled(ui_widget_fg(app, at), w.enabled);
+    var bg = ui_maybe_disabled(ui_widget_bg(app, at), w.enabled);
+    let border = ui_maybe_disabled(app.theme_border, w.enabled);
+    let accent = ui_maybe_disabled(app.theme_accent, w.enabled);
+    let scale = w.text_scale;
+    if w.kind == UI_PANEL {
+        canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
+        canvas.draw_rect(w.x, w.y, w.w, w.h, border, 1);
+        if w.text.len() > 0 {
+            canvas.draw_text(w.x + 6, w.y + 4, &w.text, fg, scale);
+        }
+    } else if w.kind == UI_LABEL {
+        if w.bg >= 0 {
+            canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
+        }
+        canvas.draw_text(w.x, w.y, &w.text, fg, scale);
+    } else if w.kind == UI_BUTTON {
+        if w.enabled && app.pressed_id == w.id {
+            bg = gfx_shade(bg, 0 - 120);
+        } else if w.enabled && app.hover_id == w.id {
+            bg = gfx_shade(bg, 80);
+        }
+        canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
+        canvas.draw_rect(w.x, w.y, w.w, w.h, border, 1);
+        var ty = w.y;
+        if w.enabled && app.pressed_id == w.id {
+            ty = ty + 1;
+        }
+        ui_draw_centered_text(canvas, w.x, ty, w.w, w.h, &w.text,
+                              fg, scale);
+    } else if w.kind == UI_CHECKBOX {
+        let box = 13 * scale;
+        let box_y = w.y + (w.h - box) / 2;
+        canvas.fill_rect(w.x, box_y, box, box, app.theme_field);
+        canvas.draw_rect(w.x, box_y, box, box, border, 1);
+        if w.checked {
+            // Check mark: two strokes inside the box.
+            canvas.draw_line(w.x + 2 * scale, box_y + 7 * scale,
+                             w.x + 5 * scale, box_y + 10 * scale,
+                             accent, scale);
+            canvas.draw_line(w.x + 5 * scale, box_y + 10 * scale,
+                             w.x + 11 * scale, box_y + 3 * scale,
+                             accent, scale);
+        }
+        canvas.draw_text(w.x + box + 6,
+                         w.y + (w.h - 7 * scale) / 2, &w.text, fg,
+                         scale);
+    } else if w.kind == UI_SLIDER {
+        let cy = w.y + w.h / 2;
+        canvas.fill_rect(w.x, cy - 2, w.w, 4, border);
+        let knob_x = w.x + w.value * (w.w - 1) / 100;
+        canvas.fill_rect(w.x, cy - 2, knob_x - w.x + 1, 4, accent);
+        var r = 7 * scale;
+        if r > w.h / 2 {
+            r = w.h / 2;
+        }
+        canvas.fill_circle(knob_x, cy, r, bg);
+        canvas.draw_circle(knob_x, cy, r, border);
+        canvas.fill_circle(knob_x, cy, 2 * scale, accent);
+    } else if w.kind == UI_PROGRESS {
+        canvas.fill_rect(w.x, w.y, w.w, w.h, app.theme_field);
+        let filled = w.value * w.w / 100;
+        if filled > 0 {
+            canvas.fill_rect(w.x, w.y, filled, w.h, accent);
+        }
+        canvas.draw_rect(w.x, w.y, w.w, w.h, border, 1);
+        var label = gfx_int_to_string(w.value);
+        label += "%";
+        ui_draw_centered_text(canvas, w.x, w.y, w.w, w.h, &label,
+                              fg, scale);
+    } else if w.kind == UI_TEXTFIELD {
+        canvas.fill_rect(w.x, w.y, w.w, w.h, bg);
+        let edge = if app.focus_id == w.id { accent } else { border };
+        canvas.draw_rect(w.x, w.y, w.w, w.h, edge, 1);
+        // Show the tail of the text when it overflows the field.
+        let max_chars = (w.w - 10) / (GFX_FONT_ADVANCE * scale);
+        var shown = w.text.slice(0, w.text.len());
+        if max_chars >= 0 && shown.len() > max_chars {
+            shown = shown.slice(shown.len() - max_chars, shown.len());
+        }
+        let ty = w.y + (w.h - 7 * scale) / 2;
+        canvas.draw_text(w.x + 5, ty, &shown, fg, scale);
+        if app.focus_id == w.id {
+            let caret_x = w.x + 5 + gfx_text_width(&shown, scale) + 1;
+            canvas.draw_vline(caret_x, ty, 7 * scale, accent);
+        }
+    }
+    // Focus outline for interactive widgets.
+    if app.focus_id == w.id && ui_is_interactive(w.kind) {
+        canvas.draw_rect(w.x, w.y, w.w, w.h, accent, 1);
+    }
+}
+// Render the whole app: theme background, then widgets in add
+// (z) order. The canvas keeps its own size; drawing clips to it.
+fn ui_render(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
+    canvas.clear(app.theme_bg);
+    var i = 0;
+    while i < app.widgets.len() {
+        ui_render_widget(app, i, canvas);
+        i = i + 1;
+    }
+}
+// Convenience: render at the app's size and write a PPM image.
+fn ui_render_to_ppm(app: &UiApp, path: &String) -> Bool {
+    var canvas = gfx_canvas_new(app.w, app.h, app.theme_bg);
+    if canvas.is_empty() {
+        return false;
+    }
+    ui_render(app, &mut canvas);
+    return gfx_save_ppm(&canvas, path);
+}

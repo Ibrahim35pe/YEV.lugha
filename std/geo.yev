@@ -1,0 +1,487 @@
+// YEV standard library: geography (written in YEV).
+//
+// Coordinates are decimal degrees (latitude -90..90, longitude
+// -180..180). Distances use the haversine formula on a spherical
+// Earth (mean radius 6371.0088 km), so results are accurate to
+// about 0.5% -- right for "how far / which is nearest / what is in
+// range", not a substitute for geodesic (WGS84 ellipsoid) surveying.
+//
+// Policies, stated once: latitude is CLAMPED into [-90, 90] and
+// longitude WRAPPED into [-180, 180) by geo_point; NaN coordinates
+// stay NaN and every distance/bearing from them is NaN (never a
+// silently invented 0). Bearing is initial bearing, degrees
+// clockwise from north, in [0, 360).
+
+const GEO_PI: Float = 3.141592653589793;
+const GEO_EARTH_RADIUS_KM: Float = 6371.0088;
+const GEO_EARTH_RADIUS_M: Float = 6371008.8;
+
+struct GeoPoint {
+    lat: Float,
+    lon: Float
+}
+struct GeoBBox {
+    min_lat: Float,
+    max_lat: Float,
+    min_lon: Float,
+    max_lon: Float
+}
+
+// ---- float helpers (self-contained; std modules do not import
+// each other except where noted, so names carry the geo_ prefix) ----
+
+fn geo_is_nan(x: Float) -> Bool {
+    // Same IEEE test + runtime workaround as std/math.yev.
+    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+}
+fn geo_abs(x: Float) -> Float {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    return x;
+}
+fn geo_clamp(x: Float, lo: Float, hi: Float) -> Float {
+    if geo_is_nan(x) {
+        return x;
+    }
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+// Square root by normalising into [1, 4) then Newton iteration;
+// sqrt(negative) and sqrt(NaN) are NaN, sqrt(+inf) is +inf.
+fn geo_sqrt(x: Float) -> Float {
+    if geo_is_nan(x) {
+        return x;
+    }
+    if x < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    if x * 2.0 == x {
+        return x;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 20 {
+        let next = (guess + y / guess) / 2.0;
+        if next == guess {
+            i = 20;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return guess * scale;
+}
+// Sine/cosine: reduce by whole turns using a truncated quotient
+// (exact for |x| up to ~1e15, far beyond degree conversions), fold
+// into [-pi/2, pi/2], then a Taylor series to the x^21 term
+// (error below 1e-14 on the folded range, which the haversine
+// needs near antipodal points where its derivative explodes).
+fn geo_reduce_angle(x: Float) -> Float {
+    let two_pi = 2.0 * GEO_PI;
+    var r = x;
+    if geo_abs(r) > GEO_PI {
+        let turns = toFloat(toInt(r / two_pi));
+        r = r - turns * two_pi;
+        if r > GEO_PI {
+            r = r - two_pi;
+        }
+        if r < 0.0 - GEO_PI {
+            r = r + two_pi;
+        }
+    }
+    return r;
+}
+fn geo_sin(x: Float) -> Float {
+    if geo_is_nan(x) {
+        return x;
+    }
+    var r = geo_reduce_angle(x);
+    var sign: Float = 1.0;
+    if r > GEO_PI / 2.0 {
+        r = GEO_PI - r;
+    } else if r < 0.0 - GEO_PI / 2.0 {
+        r = 0.0 - GEO_PI - r;
+        sign = 0.0 - 1.0;
+    }
+    let r2 = r * r;
+    var term = r;
+    var sum = r;
+    var n = 1;
+    while n <= 10 {
+        term = 0.0 - term * r2 / toFloat((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sign * sum;
+}
+fn geo_cos(x: Float) -> Float {
+    return geo_sin(x + GEO_PI / 2.0);
+}
+// Arctangent: sign and reciprocal reductions bring |x| to <= 1,
+// two half-angle steps (atan x = 2 atan(x / (1 + sqrt(1 + x^2))))
+// bring it under 0.2, then Taylor converges to ~1e-13.
+fn geo_atan(x: Float) -> Float {
+    if geo_is_nan(x) {
+        return x;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    var sign: Float = 1.0;
+    var v = x;
+    if v < 0.0 {
+        sign = 0.0 - 1.0;
+        v = 0.0 - v;
+    }
+    var flipped = false;
+    if v > 1.0 {
+        v = 1.0 / v;
+        flipped = true;
+    }
+    var doublings = 0;
+    while doublings < 2 {
+        v = v / (1.0 + geo_sqrt(1.0 + v * v));
+        doublings = doublings + 1;
+    }
+    let v2 = v * v;
+    var term = v;
+    var sum = v;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * v2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    var result = sum * 4.0;
+    if flipped {
+        result = GEO_PI / 2.0 - result;
+    }
+    return sign * result;
+}
+fn geo_atan2(y: Float, x: Float) -> Float {
+    if geo_is_nan(y) || geo_is_nan(x) {
+        return 0.0 / 0.0;
+    }
+    if x > 0.0 {
+        return geo_atan(y / x);
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return geo_atan(y / x) + GEO_PI;
+        }
+        return geo_atan(y / x) - GEO_PI;
+    }
+    if y > 0.0 {
+        return GEO_PI / 2.0;
+    }
+    if y < 0.0 {
+        return 0.0 - GEO_PI / 2.0;
+    }
+    return 0.0;
+}
+fn geo_asin(x: Float) -> Float {
+    if geo_is_nan(x) || x < 0.0 - 1.0 || x > 1.0 {
+        return 0.0 / 0.0;
+    }
+    return geo_atan2(x, geo_sqrt(1.0 - x * x));
+}
+fn geo_acos(x: Float) -> Float {
+    if geo_is_nan(x) || x < 0.0 - 1.0 || x > 1.0 {
+        return 0.0 / 0.0;
+    }
+    return geo_atan2(geo_sqrt(1.0 - x * x), x);
+}
+
+// ---- coordinates ----
+
+fn geo_deg_to_rad(deg: Float) -> Float {
+    return deg * GEO_PI / 180.0;
+}
+fn geo_rad_to_deg(rad: Float) -> Float {
+    return rad * 180.0 / GEO_PI;
+}
+fn geo_clamp_lat(lat: Float) -> Float {
+    return geo_clamp(lat, 0.0 - 90.0, 90.0);
+}
+// Wrap longitude into [-180, 180). 180 itself becomes -180.
+fn geo_normalize_lon(lon: Float) -> Float {
+    if geo_is_nan(lon) {
+        return lon;
+    }
+    var v = lon;
+    if geo_abs(v) >= 360.0 {
+        v = v - toFloat(toInt(v / 360.0)) * 360.0;
+    }
+    while v >= 180.0 {
+        v = v - 360.0;
+    }
+    while v < 0.0 - 180.0 {
+        v = v + 360.0;
+    }
+    return v;
+}
+// A point with latitude clamped and longitude wrapped (see header).
+fn geo_point(lat: Float, lon: Float) -> GeoPoint {
+    return GeoPoint { lat: geo_clamp_lat(lat), lon: geo_normalize_lon(lon) };
+}
+fn geo_is_valid(p: &GeoPoint) -> Bool {
+    return !geo_is_nan(p.lat) && !geo_is_nan(p.lon)
+        && p.lat >= 0.0 - 90.0 && p.lat <= 90.0
+        && p.lon >= 0.0 - 180.0 && p.lon <= 180.0;
+}
+// Shortest signed longitude difference b - a, in [-180, 180):
+// crossing the antimeridian takes the short way.
+fn geo_lon_delta(a: Float, b: Float) -> Float {
+    return geo_normalize_lon(b - a);
+}
+
+// ---- distance, bearing, destination ----
+
+// Great-circle distance in kilometres (haversine). The haversine
+// term is clamped into [0, 1] so antipodal points cannot push it
+// past 1 by rounding and produce NaN.
+fn geo_haversine_km(a: &GeoPoint, b: &GeoPoint) -> Float {
+    let dlat = geo_deg_to_rad(b.lat - a.lat);
+    let dlon = geo_deg_to_rad(geo_lon_delta(a.lon, b.lon));
+    let lat1 = geo_deg_to_rad(a.lat);
+    let lat2 = geo_deg_to_rad(b.lat);
+    let s1 = geo_sin(dlat / 2.0);
+    let s2 = geo_sin(dlon / 2.0);
+    var h = s1 * s1 + geo_cos(lat1) * geo_cos(lat2) * s2 * s2;
+    if geo_is_nan(h) {
+        return h;
+    }
+    h = geo_clamp(h, 0.0, 1.0);
+    let central = 2.0 * geo_atan2(geo_sqrt(h), geo_sqrt(1.0 - h));
+    return GEO_EARTH_RADIUS_KM * central;
+}
+fn geo_distance_km(a: &GeoPoint, b: &GeoPoint) -> Float {
+    return geo_haversine_km(a, b);
+}
+fn geo_distance_m(a: &GeoPoint, b: &GeoPoint) -> Float {
+    return geo_haversine_km(a, b) * 1000.0;
+}
+// Initial bearing from a to b, degrees clockwise from north in
+// [0, 360). Bearing from a point to itself is 0 by convention.
+fn geo_bearing_deg(a: &GeoPoint, b: &GeoPoint) -> Float {
+    let dlon = geo_deg_to_rad(geo_lon_delta(a.lon, b.lon));
+    let lat1 = geo_deg_to_rad(a.lat);
+    let lat2 = geo_deg_to_rad(b.lat);
+    let y = geo_sin(dlon) * geo_cos(lat2);
+    let x = geo_cos(lat1) * geo_sin(lat2)
+        - geo_sin(lat1) * geo_cos(lat2) * geo_cos(dlon);
+    if geo_is_nan(y) || geo_is_nan(x) {
+        return 0.0 / 0.0;
+    }
+    var deg = geo_rad_to_deg(geo_atan2(y, x));
+    while deg < 0.0 {
+        deg = deg + 360.0;
+    }
+    while deg >= 360.0 {
+        deg = deg - 360.0;
+    }
+    return deg;
+}
+// Point reached by travelling distance_km from `from` along the
+// given initial bearing (degrees clockwise from north). Negative
+// distances travel the opposite way, as the formulas dictate.
+fn geo_destination(from: &GeoPoint, bearing_deg: Float,
+                   distance_km: Float) -> GeoPoint {
+    let angular = distance_km / GEO_EARTH_RADIUS_KM;
+    let bearing = geo_deg_to_rad(bearing_deg);
+    let lat1 = geo_deg_to_rad(from.lat);
+    let lon1 = geo_deg_to_rad(from.lon);
+    let sin_lat2 = geo_sin(lat1) * geo_cos(angular)
+        + geo_cos(lat1) * geo_sin(angular) * geo_cos(bearing);
+    let lat2 = geo_asin(geo_clamp(sin_lat2, 0.0 - 1.0, 1.0));
+    let y = geo_sin(bearing) * geo_sin(angular) * geo_cos(lat1);
+    let x = geo_cos(angular) - geo_sin(lat1) * geo_sin(lat2);
+    let lon2 = lon1 + geo_atan2(y, x);
+    return geo_point(geo_rad_to_deg(lat2), geo_rad_to_deg(lon2));
+}
+// Midpoint of the great-circle arc a..b.
+fn geo_midpoint(a: &GeoPoint, b: &GeoPoint) -> GeoPoint {
+    let dlon = geo_deg_to_rad(geo_lon_delta(a.lon, b.lon));
+    let lat1 = geo_deg_to_rad(a.lat);
+    let lat2 = geo_deg_to_rad(b.lat);
+    let bx = geo_cos(lat2) * geo_cos(dlon);
+    let by = geo_cos(lat2) * geo_sin(dlon);
+    let lat3 = geo_atan2(geo_sin(lat1) + geo_sin(lat2),
+        geo_sqrt((geo_cos(lat1) + bx) * (geo_cos(lat1) + bx) + by * by));
+    let lon3 = geo_deg_to_rad(a.lon) + geo_atan2(by, geo_cos(lat1) + bx);
+    return geo_point(geo_rad_to_deg(lat3), geo_rad_to_deg(lon3));
+}
+// Total length of a path through points in order; fewer than two
+// points give 0.
+fn geo_path_length_km(points: &List<GeoPoint>) -> Float {
+    var total: Float = 0.0;
+    var i = 1;
+    while i < points.len() {
+        total = total + geo_haversine_km(&points[i - 1], &points[i]);
+        i = i + 1;
+    }
+    return total;
+}
+// Index of the nearest point to target, or -1 for an empty list.
+// Ties keep the earliest index; NaN distances never win.
+fn geo_nearest(points: &List<GeoPoint>, target: &GeoPoint) -> Int {
+    var best = 0 - 1;
+    var best_km: Float = 0.0;
+    var i = 0;
+    while i < points.len() {
+        let d = geo_haversine_km(&points[i], target);
+        if !geo_is_nan(d) && (best < 0 || d < best_km) {
+            best = i;
+            best_km = d;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn geo_within_radius(center: &GeoPoint, p: &GeoPoint,
+                     radius_km: Float) -> Bool {
+    let d = geo_haversine_km(center, p);
+    return !geo_is_nan(d) && d <= radius_km;
+}
+// Indices of points within radius_km of center, in list order.
+fn geo_filter_radius(points: &List<GeoPoint>, center: &GeoPoint,
+                     radius_km: Float) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < points.len() {
+        if geo_within_radius(center, &points[i], radius_km) {
+            out.push(i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- bounding boxes ----
+
+// Box around center extending radius_km in every direction
+// (latitude span exact on the sphere; longitude span widened by
+// 1/cos(lat) and clamped to the whole world near the poles).
+// min_lon > max_lon means the box crosses the antimeridian.
+fn geo_bbox_around(center: &GeoPoint, radius_km: Float) -> GeoBBox {
+    var r = radius_km;
+    if r < 0.0 {
+        r = 0.0;
+    }
+    let dlat = geo_rad_to_deg(r / GEO_EARTH_RADIUS_KM);
+    var min_lat = center.lat - dlat;
+    var max_lat = center.lat + dlat;
+    var min_lon = 0.0 - 180.0;
+    var max_lon: Float = 180.0;
+    if min_lat > 0.0 - 90.0 && max_lat < 90.0 {
+        let cos_lat = geo_cos(geo_deg_to_rad(center.lat));
+        var dlon: Float = 180.0;
+        if cos_lat > 0.000001 {
+            dlon = dlat / cos_lat;
+        }
+        if dlon < 180.0 {
+            min_lon = geo_normalize_lon(center.lon - dlon);
+            max_lon = geo_normalize_lon(center.lon + dlon);
+            // normalize maps +180 to -180; a box ending exactly at
+            // the antimeridian keeps max_lon = 180 so containment
+            // stays a plain range check.
+            if center.lon + dlon == 180.0 {
+                max_lon = 180.0;
+            }
+        }
+    }
+    if min_lat < 0.0 - 90.0 {
+        min_lat = 0.0 - 90.0;
+    }
+    if max_lat > 90.0 {
+        max_lat = 90.0;
+    }
+    return GeoBBox {
+        min_lat: min_lat, max_lat: max_lat,
+        min_lon: min_lon, max_lon: max_lon
+    };
+}
+fn geo_bbox_contains(box: &GeoBBox, p: &GeoPoint) -> Bool {
+    if geo_is_nan(p.lat) || geo_is_nan(p.lon) {
+        return false;
+    }
+    if p.lat < box.min_lat || p.lat > box.max_lat {
+        return false;
+    }
+    let lon = geo_normalize_lon(p.lon);
+    if box.min_lon <= box.max_lon {
+        return lon >= box.min_lon && lon <= box.max_lon;
+    }
+    // Antimeridian-crossing box.
+    return lon >= box.min_lon || lon <= box.max_lon;
+}
+
+// ---- formatting ----
+
+// Fixed 6-decimal coordinate text, e.g. "30.044400". Rounding is
+// half away from zero; a value that rounds to zero never prints
+// "-0.000000". NaN/infinity print as "nan" / "inf" / "-inf".
+fn geo_format_coord(x: Float) -> String {
+    if geo_is_nan(x) {
+        return "nan";
+    }
+    if x * 2.0 == x && x != 0.0 {
+        if x > 0.0 {
+            return "inf";
+        }
+        return "-inf";
+    }
+    let scaled = geo_abs(x) * 1000000.0 + 0.5;
+    var units = toInt(scaled);
+    // toInt saturates/truncates implementation-side for huge x;
+    // coordinates are small, so this only guards absurd inputs.
+    if scaled > 9007199254740992.0 {
+        units = 0;
+    }
+    let whole = units / 1000000;
+    var frac = units % 1000000;
+    var out = "";
+    if x < 0.0 && units != 0 {
+        out += "-";
+    }
+    out += to_string(whole);
+    out += ".";
+    var digits: List<Int> = [];
+    var i = 0;
+    while i < 6 {
+        digits.push(frac % 10);
+        frac = frac / 10;
+        i = i + 1;
+    }
+    var j = 5;
+    while j >= 0 {
+        out += to_string(digits[j]);
+        j = j - 1;
+    }
+    return out;
+}
+fn geo_point_to_string(p: &GeoPoint) -> String {
+    return geo_format_coord(p.lat) + "," + geo_format_coord(p.lon);
+}

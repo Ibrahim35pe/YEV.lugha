@@ -1,0 +1,432 @@
+// YEV state engine (written in YEV): reactive signals, computed
+// values with automatic dependency tracking, and effects with
+// selective re-running -- the fine-grained reactivity model behind
+// declarative UI state.
+//
+//   var g = state_new();
+//   let count = state_signal(&mut g, 0);
+//   let doubled = state_computed(&mut g,
+//       |gg: &mut StateGraph| -> Int { return state_get(gg, count) * 2; });
+//   let fx = state_effect(&mut g,
+//       |gg: &mut StateGraph| -> Int { return state_get(gg, doubled); });
+//   state_set(&mut g, count, 21);   // effect re-runs, sees 42
+//
+// How it works: while a computed/effect function runs it is the
+// "current observer"; every state_get during that run records a
+// dependency edge. Dependencies are re-collected on every run, so
+// conditional reads subscribe to exactly what was read last time.
+// Setting a signal marks dependent computeds dirty (lazily
+// recomputed on next read, memoised between changes) and schedules
+// dependent effects; effects flush synchronously before state_set
+// returns unless a batch is open. In a diamond (a -> b, a -> c,
+// effect reads b and c) the effect runs once per change and always
+// sees b and c from the same generation: no glitches.
+//
+// Values are Int (Bool rides as 0/1 via state_get_bool /
+// state_set_bool). A heterogeneous graph cannot be typed with one
+// generic parameter, so Int is the cell type; richer state is
+// modelled as several signals, exactly like fields of a struct.
+// There is no global graph: each StateGraph is an explicit value,
+// so independent graphs never interfere. Single-threaded: a graph
+// must not be mutated from two threads at once (channels in the
+// language are the cross-thread tool).
+//
+// Cycles: a computed that (transitively) reads itself returns its
+// previous value (0 before the first evaluation) and increments
+// state_cycle_errors instead of recursing forever.
+
+const STATE_SIGNAL: Int = 0;
+const STATE_COMPUTED: Int = 1;
+const STATE_EFFECT: Int = 2;
+const STATE_DISPOSED: Int = 3;
+
+struct StateGraph {
+    kinds: List<Int>,
+    values: List<Int>,
+    has_value: List<Bool>,
+    dirty: List<Bool>,
+    evaluating: List<Bool>,
+    fns: List<fn(&mut StateGraph) -> Int>,
+    deps: List<List<Int>>,
+    dependents: List<List<Int>>,
+    effect_runs: List<Int>,
+    observer_stack: List<Int>,
+    collecting: List<List<Int>>,
+    pending_effects: List<Int>,
+    batch_depth: Int,
+    flushing: Bool,
+    cycle_errors: Int
+}
+
+fn state_new() -> StateGraph {
+    return StateGraph {
+        kinds: [],
+        values: [],
+        has_value: [],
+        dirty: [],
+        evaluating: [],
+        fns: [],
+        deps: [],
+        dependents: [],
+        effect_runs: [],
+        observer_stack: [],
+        collecting: [],
+        pending_effects: [],
+        batch_depth: 0,
+        flushing: false,
+        cycle_errors: 0
+    };
+}
+fn state_dummy_fn(g: &mut StateGraph) -> Int {
+    return 0;
+}
+fn state_add_node(g: &mut StateGraph, kind: Int, initial: Int,
+                  f: fn(&mut StateGraph) -> Int) -> Int {
+    let id = g.kinds.len();
+    g.kinds.push(kind);
+    g.values.push(initial);
+    g.has_value.push(kind == STATE_SIGNAL);
+    g.dirty.push(kind != STATE_SIGNAL);
+    g.evaluating.push(false);
+    g.fns.push(f);
+    var no_deps: List<Int> = [];
+    g.deps.push(no_deps);
+    var no_dependents: List<Int> = [];
+    g.dependents.push(no_dependents);
+    g.effect_runs.push(0);
+    return id;
+}
+// A writable cell holding `initial`.
+fn state_signal(g: &mut StateGraph, initial: Int) -> Int {
+    return state_add_node(g, STATE_SIGNAL, initial, state_dummy_fn);
+}
+// A derived value. The function runs lazily on first read and is
+// memoised until a dependency changes.
+fn state_computed(g: &mut StateGraph,
+                  f: fn(&mut StateGraph) -> Int) -> Int {
+    return state_add_node(g, STATE_COMPUTED, 0, f);
+}
+// A side-effecting observer. Runs once immediately (collecting its
+// dependencies), then re-runs when any of them changes. The
+// function's return value is kept as the effect's last observed
+// value, readable with state_peek -- handy for tests and for
+// "rendered output" style effects.
+fn state_effect(g: &mut StateGraph,
+                f: fn(&mut StateGraph) -> Int) -> Int {
+    let id = state_add_node(g, STATE_EFFECT, 0, f);
+    state_run_observer(g, id);
+    return id;
+}
+
+fn state_valid(g: &StateGraph, id: Int) -> Bool {
+    return id >= 0 && id < g.kinds.len()
+        && g.kinds[id] != STATE_DISPOSED;
+}
+fn state_node_count(g: &StateGraph) -> Int {
+    return g.kinds.len();
+}
+fn state_kind(g: &StateGraph, id: Int) -> Int {
+    if id < 0 || id >= g.kinds.len() {
+        return 0 - 1;
+    }
+    return g.kinds[id];
+}
+fn state_cycle_errors(g: &StateGraph) -> Int {
+    return g.cycle_errors;
+}
+fn state_dep_count(g: &StateGraph, id: Int) -> Int {
+    if !state_valid(g, id) {
+        return 0;
+    }
+    return g.deps[id].len();
+}
+fn state_dependent_count(g: &StateGraph, id: Int) -> Int {
+    if !state_valid(g, id) {
+        return 0;
+    }
+    return g.dependents[id].len();
+}
+fn state_effect_runs(g: &StateGraph, id: Int) -> Int {
+    if id < 0 || id >= g.kinds.len() {
+        return 0;
+    }
+    return g.effect_runs[id];
+}
+fn state_is_dirty(g: &StateGraph, id: Int) -> Bool {
+    if !state_valid(g, id) {
+        return false;
+    }
+    return g.dirty[id];
+}
+
+fn state_list_contains(xs: &List<Int>, v: Int) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn state_list_remove_value(xs: &mut List<Int>, v: Int) -> Unit {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == v {
+            xs.remove(i);
+            return;
+        }
+        i = i + 1;
+    }
+}
+// Record that the current observer (if any) read `id`.
+fn state_track(g: &mut StateGraph, id: Int) -> Unit {
+    if g.observer_stack.len() == 0 {
+        return;
+    }
+    let top = g.collecting.len() - 1;
+    if !state_list_contains(&g.collecting[top], id) {
+        g.collecting[top].push(id);
+    }
+}
+// Run a computed/effect function with dependency collection and
+// rewire its edges to exactly what this run read.
+fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
+    // Detach old edges first; the run re-adds the ones still read.
+    var i = 0;
+    while i < g.deps[id].len() {
+        let dep = g.deps[id][i];
+        state_list_remove_value(&mut g.dependents[dep], id);
+        i = i + 1;
+    }
+    g.deps[id].clear();
+    g.evaluating[id] = true;
+    g.observer_stack.push(id);
+    var fresh: List<Int> = [];
+    g.collecting.push(fresh);
+    let result = g.fns[id](g);
+    g.observer_stack.pop();
+    var empty_collected: List<Int> = [];
+    let collected = match g.collecting.pop() {
+        Some(v) => v,
+        None => empty_collected,
+    };
+    g.evaluating[id] = false;
+    // Install the collected edges (skip self-edges from cycles).
+    var j = 0;
+    while j < collected.len() {
+        let dep = collected[j];
+        if dep != id && state_valid(g, dep) {
+            g.deps[id].push(dep);
+            if !state_list_contains(&g.dependents[dep], id) {
+                g.dependents[dep].push(id);
+            }
+        }
+        j = j + 1;
+    }
+    g.values[id] = result;
+    g.has_value[id] = true;
+    g.dirty[id] = false;
+    if g.kinds[id] == STATE_EFFECT {
+        g.effect_runs[id] = g.effect_runs[id] + 1;
+    }
+    return result;
+}
+// Read a node, recomputing it first if it is a dirty computed, and
+// recording a dependency for the current observer. Invalid or
+// disposed ids read as 0.
+fn state_get(g: &mut StateGraph, id: Int) -> Int {
+    if !state_valid(g, id) {
+        return 0;
+    }
+    state_track(g, id);
+    if g.kinds[id] == STATE_COMPUTED && g.dirty[id] {
+        if g.evaluating[id] {
+            g.cycle_errors = g.cycle_errors + 1;
+            if g.has_value[id] {
+                return g.values[id];
+            }
+            return 0;
+        }
+        return state_run_observer(g, id);
+    }
+    if g.has_value[id] {
+        return g.values[id];
+    }
+    return 0;
+}
+// Read without recording a dependency (still recomputes a dirty
+// computed, so the value is fresh).
+fn state_peek(g: &mut StateGraph, id: Int) -> Int {
+    if !state_valid(g, id) {
+        return 0;
+    }
+    if g.kinds[id] == STATE_COMPUTED && g.dirty[id]
+        && !g.evaluating[id] {
+        return state_run_observer(g, id);
+    }
+    if g.has_value[id] {
+        return g.values[id];
+    }
+    return 0;
+}
+fn state_get_bool(g: &mut StateGraph, id: Int) -> Bool {
+    return state_get(g, id) != 0;
+}
+// Mark everything downstream of `id`: computeds become dirty
+// (transitively), effects are scheduled once each.
+fn state_propagate(g: &mut StateGraph, id: Int) -> Unit {
+    var stack: List<Int> = [];
+    var i = 0;
+    while i < g.dependents[id].len() {
+        stack.push(g.dependents[id][i]);
+        i = i + 1;
+    }
+    while stack.len() > 0 {
+        let node = match stack.pop() {
+            Some(v) => v,
+            None => 0 - 1,
+        };
+        if node < 0 || !state_valid(g, node) {
+            continue;
+        }
+        if g.kinds[node] == STATE_EFFECT {
+            if !state_list_contains(&g.pending_effects, node) {
+                g.pending_effects.push(node);
+            }
+        } else if g.kinds[node] == STATE_COMPUTED
+            && !g.dirty[node] {
+            g.dirty[node] = true;
+            var j = 0;
+            while j < g.dependents[node].len() {
+                stack.push(g.dependents[node][j]);
+                j = j + 1;
+            }
+        }
+    }
+}
+// Write a signal. Returns false when `id` is not a live signal.
+// Writing the same value is a no-op (no propagation). Effects
+// flush before this returns unless a batch is open or an effect
+// flush is already in progress (writes from inside effects are
+// queued into the running flush).
+fn state_set(g: &mut StateGraph, id: Int, value: Int) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] != STATE_SIGNAL {
+        return false;
+    }
+    if g.has_value[id] && g.values[id] == value {
+        return true;
+    }
+    g.values[id] = value;
+    g.has_value[id] = true;
+    state_propagate(g, id);
+    if g.batch_depth == 0 {
+        state_flush(g);
+    }
+    return true;
+}
+fn state_set_bool(g: &mut StateGraph, id: Int, value: Bool) -> Bool {
+    if value {
+        return state_set(g, id, 1);
+    }
+    return state_set(g, id, 0);
+}
+// state_set with a function of the old value.
+fn state_update(g: &mut StateGraph, id: Int,
+                f: fn(Int) -> Int) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] != STATE_SIGNAL {
+        return false;
+    }
+    return state_set(g, id, f(g.values[id]));
+}
+// Run scheduled effects in scheduling order until none remain.
+// Effects that write signals schedule further effects into the same
+// flush. Returns how many effects ran. Re-entrant calls (from
+// inside an effect) return 0; the outer flush picks the work up.
+fn state_flush(g: &mut StateGraph) -> Int {
+    if g.flushing {
+        return 0;
+    }
+    g.flushing = true;
+    var ran = 0;
+    var iterations = 0;
+    while g.pending_effects.len() > 0 && iterations < 100000 {
+        let id = match g.pending_effects.remove(0) {
+            Some(v) => v,
+            None => 0 - 1,
+        };
+        iterations = iterations + 1;
+        if id >= 0 && state_valid(g, id)
+            && g.kinds[id] == STATE_EFFECT {
+            state_run_observer(g, id);
+            ran = ran + 1;
+        }
+    }
+    g.flushing = false;
+    return ran;
+}
+// Batching: between begin/end, writes propagate dirtiness but
+// effects run once at the outermost end, seeing final values.
+fn state_batch_begin(g: &mut StateGraph) -> Unit {
+    g.batch_depth = g.batch_depth + 1;
+}
+fn state_batch_end(g: &mut StateGraph) -> Int {
+    if g.batch_depth > 0 {
+        g.batch_depth = g.batch_depth - 1;
+    }
+    if g.batch_depth == 0 {
+        return state_flush(g);
+    }
+    return 0;
+}
+fn state_pending_effects(g: &StateGraph) -> Int {
+    return g.pending_effects.len();
+}
+// Detach a node: effects stop running, computeds stop updating,
+// dependents lose the edge. The id is never reused. Disposing a
+// signal leaves its dependents with their last computed values
+// (they are marked dirty so a later read recomputes without it --
+// reading the disposed signal itself gives 0).
+fn state_dispose(g: &mut StateGraph, id: Int) -> Bool {
+    if id < 0 || id >= g.kinds.len()
+        || g.kinds[id] == STATE_DISPOSED {
+        return false;
+    }
+    var i = 0;
+    while i < g.deps[id].len() {
+        let dep = g.deps[id][i];
+        state_list_remove_value(&mut g.dependents[dep], id);
+        i = i + 1;
+    }
+    g.deps[id].clear();
+    var downstream: List<Int> = [];
+    var j = 0;
+    while j < g.dependents[id].len() {
+        downstream.push(g.dependents[id][j]);
+        j = j + 1;
+    }
+    g.dependents[id].clear();
+    g.kinds[id] = STATE_DISPOSED;
+    g.dirty[id] = false;
+    state_list_remove_value(&mut g.pending_effects, id);
+    // Notify downstream as if the value changed.
+    var k = 0;
+    while k < downstream.len() {
+        let node = downstream[k];
+        if state_valid(g, node) {
+            if g.kinds[node] == STATE_EFFECT {
+                if !state_list_contains(&g.pending_effects, node) {
+                    g.pending_effects.push(node);
+                }
+            } else if g.kinds[node] == STATE_COMPUTED {
+                g.dirty[node] = true;
+                state_propagate(g, node);
+            }
+        }
+        k = k + 1;
+    }
+    if g.batch_depth == 0 {
+        state_flush(g);
+    }
+    return true;
+}

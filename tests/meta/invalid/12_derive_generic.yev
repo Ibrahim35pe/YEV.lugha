@@ -1,0 +1,3 @@
+@derive(Debug)
+struct Wrap<T> { value: T }
+fn main() -> Int { return 0; }

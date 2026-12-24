@@ -1,0 +1,2 @@
+fn f(a: Int) -> Int { return a; }
+fn main() -> Int { return f(b: 1); }

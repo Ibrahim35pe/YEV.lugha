@@ -1,0 +1,4435 @@
+use crate::ast::*;
+use crate::diag::{Diagnostic, Span};
+use crate::lexer::{lex, InterpPart, Tok, Token};
+
+pub struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    no_struct_lit: bool,
+    depth: usize,
+    /// `macro name(params) => expr;` definitions seen in this file.
+    /// Macros are expanded in `parse_program` before checking and
+    /// never become items, so they are visible only in the file that
+    /// defines them (documented in docs/GRAMMAR.ebnf).
+    macros: Vec<MacroDecl>,
+    /// Free functions defined in this file: name -> parameters with
+    /// their default values, for named/default argument resolution.
+    fn_sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
+}
+
+/// A macro definition: `macro name(a, b) => template;`. The
+/// template is an expression (a block template works as a
+/// statement). Invocation is `name!(args)`; expansion substitutes
+/// argument expressions for parameter names, renaming every
+/// template-bound name so it cannot capture call-site names.
+#[derive(Clone, Debug)]
+struct MacroDecl {
+    name: String,
+    params: Vec<String>,
+    body: Expr,
+    span: Span,
+}
+
+/// Compile-time reflection forms invoked like macros:
+/// `field_names!(T)`, `field_count!(T)`, `has_field!(T, "f")`,
+/// `variant_names!(E)`, `variant_count!(E)`, `type_name!(T)`.
+const REFLECTION_FORMS: &[&str] = &[
+    "field_names",
+    "field_count",
+    "has_field",
+    "variant_names",
+    "variant_count",
+    "type_name",
+];
+
+/// Hard nesting limit: deeply nested input must produce a diagnostic,
+/// never a stack-overflow abort in the parser/checker/lowering/drop.
+const MAX_DEPTH: usize = 256;
+/// Limit for one left-associative operator chain (AST depth = chain).
+const MAX_CHAIN: usize = 512;
+
+type PResult<T> = Result<T, Diagnostic>;
+
+impl Parser {
+    pub fn new(toks: Vec<Token>) -> Self {
+        Self {
+            toks,
+            pos: 0,
+            no_struct_lit: false,
+            depth: 0,
+            macros: Vec::new(),
+            fn_sigs: std::collections::HashMap::new(),
+        }
+    }
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.pos].tok
+    }
+    fn peek2(&self) -> &Tok {
+        let i = usize::min(self.pos + 1, self.toks.len() - 1);
+        &self.toks[i].tok
+    }
+    fn peek_at(&self, n: usize) -> &Tok {
+        let i = usize::min(self.pos + n, self.toks.len() - 1);
+        &self.toks[i].tok
+    }
+    fn span(&self) -> Span {
+        self.toks[self.pos].span
+    }
+    fn bump(&mut self) -> Token {
+        let t = self.toks[self.pos].clone();
+        if self.pos < self.toks.len() - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+    fn eat(&mut self, tok: &Tok) -> bool {
+        if self.peek() == tok {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    /// Consume a closing `>` of a generic argument list; `>>` counts as
+    /// two closers (nested generics like List<Task<Int>>).
+    fn expect_gt(&mut self) -> PResult<Span> {
+        if *self.peek() == Tok::Shr {
+            let span = self.span();
+            self.toks[self.pos].tok = Tok::Gt;
+            return Ok(span);
+        }
+        self.expect(&Tok::Gt, "`>`")
+    }
+    fn expect(&mut self, tok: &Tok, what: &str) -> PResult<Span> {
+        if self.peek() == tok {
+            Ok(self.bump().span)
+        } else {
+            Err(self.err_expected(what))
+        }
+    }
+    fn err_expected(&self, what: &str) -> Diagnostic {
+        Diagnostic::new(
+            self.span(),
+            "E002",
+            format!("expected {what}, found {}", self.peek().describe()),
+        )
+    }
+    fn ident(&mut self) -> PResult<(String, Span)> {
+        match self.peek().clone() {
+            Tok::Ident(s) => {
+                let sp = self.span();
+                self.bump();
+                Ok((s, sp))
+            }
+            _ => Err(self.err_expected("identifier")),
+        }
+    }
+
+    fn enter(&mut self) -> PResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                format!("nesting too deep (limit {MAX_DEPTH})"),
+            ));
+        }
+        Ok(())
+    }
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+    fn chain_tick(&mut self, chain: &mut usize) -> PResult<()> {
+        *chain += 1;
+        if *chain > MAX_CHAIN {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                format!("operator chain too long (limit {MAX_CHAIN}); split it with parentheses or variables"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn parse_program(&mut self) -> PResult<Program> {
+        let mut items = Vec::new();
+        while *self.peek() != Tok::Eof {
+            let anns = self.parse_annotations()?;
+            if self.at_macro_decl() {
+                if !anns.is_empty() {
+                    return Err(Diagnostic::new(
+                        anns[0].span,
+                        "E205",
+                        "annotations are not supported on a `macro` definition",
+                    ));
+                }
+                self.parse_macro_decl()?;
+            } else if *self.peek() == Tok::Class {
+                items.extend(self.parse_class(anns)?);
+            } else {
+                items.extend(self.parse_item(anns)?);
+            }
+        }
+        let items = self.expand_program(items)?;
+        Ok(Program { items })
+    }
+
+    /// `macro` is a contextual keyword: only `macro name(` at item
+    /// position starts a definition, so `macro` stays usable as an
+    /// ordinary identifier everywhere else.
+    fn at_macro_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "macro")
+            && matches!(self.peek2(), Tok::Ident(_))
+            && *self.peek_at(2) == Tok::LParen
+    }
+
+    fn parse_macro_decl(&mut self) -> PResult<()> {
+        let span = self.bump().span; // `macro`
+        let (name, _) = self.ident()?;
+        self.expect(&Tok::LParen, "`(` after macro name")?;
+        let mut params: Vec<String> = Vec::new();
+        if *self.peek() != Tok::RParen {
+            loop {
+                let (pname, pspan) = self.ident()?;
+                if params.contains(&pname) {
+                    return Err(Diagnostic::new(
+                        pspan,
+                        "E205",
+                        format!("duplicate macro parameter `{pname}`"),
+                    ));
+                }
+                params.push(pname);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Tok::RParen, "`)`")?;
+        self.expect(&Tok::FatArrow, "`=>` before the macro template")?;
+        let body = self.parse_expr()?;
+        self.expect(&Tok::Semi, "`;` after the macro template")?;
+        self.macros.push(MacroDecl {
+            name,
+            params,
+            body,
+            span,
+        });
+        Ok(())
+    }
+
+    /// `@name` / `@name(arg, ...)` where an argument is an
+    /// identifier or a string literal.
+    fn parse_annotations(&mut self) -> PResult<Vec<Annotation>> {
+        let mut anns = Vec::new();
+        while *self.peek() == Tok::At {
+            let span = self.bump().span;
+            let (name, _) = self.ident().map_err(|_| {
+                Diagnostic::new(span, "E205", "expected an annotation name after `@`")
+            })?;
+            let mut args = Vec::new();
+            if self.eat(&Tok::LParen) {
+                if *self.peek() != Tok::RParen {
+                    loop {
+                        match self.peek().clone() {
+                            Tok::Ident(a) => {
+                                let aspan = self.bump().span;
+                                args.push(AnnArg::Ident(a, aspan));
+                            }
+                            Tok::Str(a) => {
+                                let aspan = self.bump().span;
+                                args.push(AnnArg::Str(a, aspan));
+                            }
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    self.span(),
+                                    "E205",
+                                    "annotation arguments must be identifiers or string literals",
+                                ))
+                            }
+                        }
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Tok::RParen, "`)` after annotation arguments")?;
+            }
+            if anns.iter().any(|a: &Annotation| a.name == name) {
+                return Err(Diagnostic::new(
+                    span,
+                    "E205",
+                    format!("duplicate annotation `@{name}`"),
+                ));
+            }
+            anns.push(Annotation { name, args, span });
+        }
+        Ok(anns)
+    }
+
+    /// class Name { fields..., fn methods... } desugars to struct + impl:
+    /// YEV classes are value types with methods, no inheritance hierarchy;
+    /// shared behaviour goes through traits/interfaces.
+    fn parse_class(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        let span = self.expect(&Tok::Class, "`class`")?;
+        let (name, _) = self.ident()?;
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut extra = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let manns = self.parse_annotations()?;
+            if matches!(self.peek(), Tok::Fn | Tok::Async) {
+                let (method, meta) = self.parse_fn(Some(&name), manns)?;
+                methods.push(method);
+                extra.extend(meta);
+            } else if !manns.is_empty() {
+                return Err(Diagnostic::new(
+                    manns[0].span,
+                    "E205",
+                    "annotations on class fields are not supported; annotate the class or a method",
+                ));
+            } else {
+                let (fname, fspan) = self.ident()?;
+                self.expect(&Tok::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                fields.push((fname, ty, fspan));
+                self.eat(&Tok::Comma);
+            }
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        let decl = StructDecl {
+            name: name.clone(),
+            span,
+            type_params: Vec::new(),
+            fields,
+        };
+        let mut items = vec![Item::Struct(decl.clone())];
+        items.extend(derive_items_struct(&decl, &anns)?);
+        items.push(Item::Impl(ImplDecl {
+            type_name: name,
+            trait_name: None,
+            span,
+            methods,
+        }));
+        items.extend(extra);
+        Ok(items)
+    }
+
+    fn parse_item(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        match self.peek() {
+            Tok::Import => {
+                reject_annotations(&anns, "an `import`")?;
+                let span = self.bump().span;
+                match self.peek().clone() {
+                    Tok::Str(path) => {
+                        self.bump();
+                        self.expect(&Tok::Semi, "`;`")?;
+                        Ok(vec![Item::Import(path, span)])
+                    }
+                    _ => Err(self.err_expected("import path string")),
+                }
+            }
+            Tok::Fn | Tok::Async => {
+                let (decl, meta) = self.parse_fn(None, anns)?;
+                let mut items = vec![Item::Fn(decl)];
+                items.extend(meta);
+                Ok(items)
+            }
+            Tok::Struct => self.parse_struct(anns),
+            Tok::Enum => self.parse_enum(anns),
+            Tok::Const => self.parse_const(anns),
+            Tok::Impl => {
+                reject_annotations(&anns, "an `impl` block (annotate its methods)")?;
+                self.parse_impl()
+            }
+            Tok::Trait | Tok::Interface => {
+                reject_annotations(&anns, "a `trait`")?;
+                Ok(vec![Item::Trait(self.parse_trait()?)])
+            }
+            Tok::Type => {
+                reject_annotations(&anns, "a type alias")?;
+                Ok(vec![Item::TypeAlias(self.parse_type_alias()?)])
+            }
+            _ => Err(self.err_expected(
+                "`fn`, `async fn`, `struct`, `enum`, `const`, `impl`, `type`, `macro` or `import`",
+            )),
+        }
+    }
+
+    fn parse_type_params(&mut self) -> PResult<Vec<(String, Option<String>)>> {
+        let mut params = Vec::new();
+        if self.eat(&Tok::Lt) {
+            loop {
+                let (name, _) = self.ident()?;
+                let bound = if self.eat(&Tok::Colon) {
+                    Some(self.ident()?.0)
+                } else {
+                    None
+                };
+                params.push((name, bound));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect_gt()?;
+        }
+        Ok(params)
+    }
+
+    /// `owner` is `Some(type)` for impl/class methods, `None` for a
+    /// free function. Returns the declaration plus synthetic
+    /// `$meta$…` constants recording its annotations for the checker.
+    fn parse_fn(
+        &mut self,
+        owner: Option<&str>,
+        anns: Vec<Annotation>,
+    ) -> PResult<(FnDecl, Vec<Item>)> {
+        // `async fn name(...) -> T` and the specification form
+        // `fn name(...) async -> T` are the same declaration.
+        let async_prefix = self.eat(&Tok::Async);
+        let span = self.expect(&Tok::Fn, "`fn`")?;
+        let (name, _) = self.ident()?;
+        let type_params = self.parse_type_params()?;
+        self.expect(&Tok::LParen, "`(`")?;
+        let mut params = Vec::new();
+        let mut defaults: Vec<(String, Option<Expr>)> = Vec::new();
+        let mut seen_default = false;
+        if *self.peek() != Tok::RParen {
+            loop {
+                let (pname, pspan) = self.ident()?;
+                self.expect(&Tok::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                let default = if self.eat(&Tok::Eq) {
+                    if owner.is_some() {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            "default parameter values are only supported on free functions, not methods",
+                        ));
+                    }
+                    seen_default = true;
+                    Some(self.parse_expr()?)
+                } else {
+                    if seen_default {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            format!(
+                                "parameter `{pname}` has no default but follows a parameter with one; defaulted parameters must come last"
+                            ),
+                        ));
+                    }
+                    None
+                };
+                defaults.push((pname.clone(), default));
+                params.push((pname, ty, pspan));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Tok::RParen, "`)`")?;
+        let async_postfix = self.eat(&Tok::Async);
+        if async_prefix && async_postfix {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "duplicate `async`: write `async fn` or `fn ... async`, not both",
+            ));
+        }
+        self.expect(&Tok::Arrow, "`->`")?;
+        let ret = self.parse_type()?;
+        let body = self.parse_block()?;
+        if owner.is_none() {
+            self.fn_sigs.entry(name.clone()).or_insert(defaults);
+        }
+        let key = match owner {
+            Some(owner) => format!("{owner}${name}"),
+            None => name.clone(),
+        };
+        let meta = fn_annotation_items(&anns, &key, &name)?;
+        Ok((
+            FnDecl {
+                name,
+                is_async: async_prefix || async_postfix,
+                span,
+                type_params,
+                params,
+                ret,
+                body,
+            },
+            meta,
+        ))
+    }
+
+    fn parse_struct(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        let span = self.expect(&Tok::Struct, "`struct`")?;
+        let (name, _) = self.ident()?;
+        let raw_params = self.parse_type_params()?;
+        if raw_params.iter().any(|(_, b)| b.is_some()) {
+            return Err(Diagnostic::new(span, "E002", "trait bounds on struct type parameters are not supported; bound the generic functions that use it"));
+        }
+        let type_params: Vec<String> = raw_params.into_iter().map(|(n, _)| n).collect();
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut fields = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let fann = self.parse_annotations()?;
+            if !fann.is_empty() {
+                return Err(Diagnostic::new(
+                    fann[0].span,
+                    "E205",
+                    "annotations on struct fields are not supported; annotate the struct itself",
+                ));
+            }
+            let (fname, fspan) = self.ident()?;
+            self.expect(&Tok::Colon, "`:`")?;
+            let ty = self.parse_type()?;
+            fields.push((fname, ty, fspan));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        let decl = StructDecl {
+            name,
+            span,
+            type_params,
+            fields,
+        };
+        let mut items = vec![Item::Struct(decl.clone())];
+        items.extend(derive_items_struct(&decl, &anns)?);
+        Ok(items)
+    }
+
+    fn parse_enum(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        let span = self.expect(&Tok::Enum, "`enum`")?;
+        let (name, _) = self.ident()?;
+        let raw_params = self.parse_type_params()?;
+        if raw_params.iter().any(|(_, b)| b.is_some()) {
+            return Err(Diagnostic::new(span, "E002", "trait bounds on enum type parameters are not supported; bound the generic functions that use it"));
+        }
+        let type_params: Vec<String> = raw_params.into_iter().map(|(n, _)| n).collect();
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut variants = Vec::new();
+        loop {
+            let vann = self.parse_annotations()?;
+            if !vann.is_empty() {
+                return Err(Diagnostic::new(
+                    vann[0].span,
+                    "E205",
+                    "annotations on enum variants are not supported; annotate the enum itself",
+                ));
+            }
+            let (vname, vspan) = self.ident()?;
+            let mut tys = Vec::new();
+            if self.eat(&Tok::LParen) {
+                loop {
+                    tys.push(self.parse_type()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen, "`)`")?;
+            }
+            variants.push((vname, tys, vspan));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+            if *self.peek() == Tok::RBrace {
+                break;
+            }
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        let decl = EnumDecl {
+            name,
+            span,
+            type_params,
+            variants,
+        };
+        let mut items = vec![Item::Enum(decl.clone())];
+        items.extend(derive_items_enum(&decl, &anns)?);
+        Ok(items)
+    }
+
+    fn parse_const(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        let span = self.expect(&Tok::Const, "`const`")?;
+        let (name, _) = self.ident()?;
+        self.expect(&Tok::Colon, "`:`")?;
+        let ty = self.parse_type()?;
+        self.expect(&Tok::Eq, "`=`")?;
+        let value = self.parse_expr()?;
+        self.expect(&Tok::Semi, "`;`")?;
+        let mut items = vec![Item::Const(ConstDecl {
+            name: name.clone(),
+            span,
+            ty,
+            value,
+        })];
+        for ann in &anns {
+            match ann.name.as_str() {
+                "deprecated" => {
+                    let msg = deprecated_message(ann)?;
+                    items.push(meta_const("deprecated", &name, &msg, ann.span));
+                }
+                "must_use" | "allow" | "derive" => {
+                    return Err(Diagnostic::new(
+                        ann.span,
+                        "E205",
+                        format!("`@{}` cannot annotate a `const`", ann.name),
+                    ))
+                }
+                other => return Err(unknown_annotation(ann, other)),
+            }
+        }
+        Ok(items)
+    }
+
+    fn parse_impl(&mut self) -> PResult<Vec<Item>> {
+        let span = self.expect(&Tok::Impl, "`impl`")?;
+        let (first, _) = self.ident()?;
+        let (trait_name, type_name) = if self.eat(&Tok::For) {
+            (Some(first), self.ident()?.0)
+        } else {
+            (None, first)
+        };
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut methods = Vec::new();
+        let mut extra = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let anns = self.parse_annotations()?;
+            let (method, meta) = self.parse_fn(Some(&type_name), anns)?;
+            methods.push(method);
+            extra.extend(meta);
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        let mut items = vec![Item::Impl(ImplDecl {
+            type_name,
+            trait_name,
+            span,
+            methods,
+        })];
+        items.extend(extra);
+        Ok(items)
+    }
+
+    fn parse_trait(&mut self) -> PResult<TraitDecl> {
+        let span = if *self.peek() == Tok::Interface {
+            self.expect(&Tok::Interface, "`interface`")?
+        } else {
+            self.expect(&Tok::Trait, "`trait`")?
+        };
+        let (name, _) = self.ident()?;
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut methods = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let manns = self.parse_annotations()?;
+            if !manns.is_empty() {
+                return Err(Diagnostic::new(
+                    manns[0].span,
+                    "E205",
+                    "annotations on trait methods are not supported; annotate the implementation method",
+                ));
+            }
+            let async_prefix = self.eat(&Tok::Async);
+            let mspan = self.expect(&Tok::Fn, "`fn`")?;
+            let (mname, _) = self.ident()?;
+            self.expect(&Tok::LParen, "`(`")?;
+            let mut params = Vec::new();
+            if *self.peek() != Tok::RParen {
+                loop {
+                    let (pname, pspan) = self.ident()?;
+                    self.expect(&Tok::Colon, "`:`")?;
+                    let ty = self.parse_type()?;
+                    if *self.peek() == Tok::Eq {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            "default parameter values are not supported in trait methods",
+                        ));
+                    }
+                    params.push((pname, ty, pspan));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Tok::RParen, "`)`")?;
+            let async_postfix = self.eat(&Tok::Async);
+            if async_prefix && async_postfix {
+                return Err(Diagnostic::new(
+                    mspan,
+                    "E002",
+                    "duplicate `async`: write `async fn` or `fn ... async`, not both",
+                ));
+            }
+            self.expect(&Tok::Arrow, "`->`")?;
+            let ret = self.parse_type()?;
+            self.expect(&Tok::Semi, "`;`")?;
+            methods.push(TraitMethod {
+                name: mname,
+                is_async: async_prefix || async_postfix,
+                span: mspan,
+                params,
+                ret,
+            });
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        Ok(TraitDecl {
+            name,
+            span,
+            methods,
+        })
+    }
+
+    fn parse_type_alias(&mut self) -> PResult<TypeAliasDecl> {
+        let span = self.expect(&Tok::Type, "`type`")?;
+        let (name, _) = self.ident()?;
+        self.expect(&Tok::Eq, "`=`")?;
+        let ty = self.parse_type()?;
+        self.expect(&Tok::Semi, "`;`")?;
+        Ok(TypeAliasDecl { name, span, ty })
+    }
+
+    fn parse_type(&mut self) -> PResult<TypeExpr> {
+        self.enter()?;
+        let r = self.parse_type_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_type_inner(&mut self) -> PResult<TypeExpr> {
+        let span = self.span();
+        if self.eat(&Tok::Async) {
+            // `async fn(A) -> R`: a callable whose call returns
+            // `Task<R>`. Encoded with a `$`-name user code cannot
+            // write; checker/yir/fmt decode it (see GRAMMAR.ebnf).
+            let inner = self.parse_type()?;
+            return match inner {
+                TypeExpr::Fn(..) => Ok(TypeExpr::Generic(
+                    "$async_fn".to_string(),
+                    vec![inner],
+                    span,
+                )),
+                _ => Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "`async` in a type must precede `fn`, as in `async fn(Int) -> Int`",
+                )),
+            };
+        }
+        if self.eat(&Tok::Fn) {
+            self.expect(&Tok::LParen, "`(`")?;
+            let mut params = Vec::new();
+            if *self.peek() != Tok::RParen {
+                loop {
+                    params.push(self.parse_type()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Tok::RParen, "`)`")?;
+            self.expect(&Tok::Arrow, "`->`")?;
+            let ret = self.parse_type()?;
+            return Ok(TypeExpr::Fn(params, Box::new(ret), span));
+        }
+        if self.eat(&Tok::Amp) {
+            let mutable = self.eat(&Tok::Mut);
+            let inner = self.parse_type()?;
+            return Ok(TypeExpr::Ref(mutable, Box::new(inner), span));
+        }
+        if self.eat(&Tok::LParen) {
+            let mut tys = Vec::new();
+            if *self.peek() != Tok::RParen {
+                loop {
+                    tys.push(self.parse_type()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                    if *self.peek() == Tok::RParen {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Tok::RParen, "`)`")?;
+            return Ok(TypeExpr::Tuple(tys, span));
+        }
+        let (name, _) = self.ident()?;
+        match name.as_str() {
+            "Option" => {
+                self.expect(&Tok::Lt, "`<`")?;
+                let inner = self.parse_type()?;
+                self.expect_gt()?;
+                Ok(TypeExpr::Option(Box::new(inner), span))
+            }
+            "Result" => {
+                self.expect(&Tok::Lt, "`<`")?;
+                let ok = self.parse_type()?;
+                self.expect(&Tok::Comma, "`,`")?;
+                let err = self.parse_type()?;
+                self.expect_gt()?;
+                Ok(TypeExpr::Result(Box::new(ok), Box::new(err), span))
+            }
+            "List" => {
+                self.expect(&Tok::Lt, "`<`")?;
+                let inner = self.parse_type()?;
+                self.expect_gt()?;
+                Ok(TypeExpr::List(Box::new(inner), span))
+            }
+            _ => {
+                if self.eat(&Tok::Lt) {
+                    let mut args = Vec::new();
+                    loop {
+                        args.push(self.parse_type()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_gt()?;
+                    Ok(TypeExpr::Generic(name, args, span))
+                } else {
+                    Ok(TypeExpr::Named(name, span))
+                }
+            }
+        }
+    }
+
+    fn parse_block(&mut self) -> PResult<Block> {
+        self.enter()?;
+        let r = self.parse_block_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_block_inner(&mut self) -> PResult<Block> {
+        let span = self.expect(&Tok::LBrace, "`{`")?;
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = false;
+        let mut stmts = Vec::new();
+        let mut tail = None;
+        while *self.peek() != Tok::RBrace {
+            if *self.peek() == Tok::Eof {
+                return Err(self.err_expected("`}`"));
+            }
+            match self.peek() {
+                Tok::Let | Tok::Var => stmts.push(self.parse_let()?),
+                Tok::Return => {
+                    let sp = self.bump().span;
+                    let value = if *self.peek() == Tok::Semi {
+                        None
+                    } else {
+                        Some(self.parse_expr()?)
+                    };
+                    self.expect(&Tok::Semi, "`;`")?;
+                    stmts.push(Stmt::Return(value, sp));
+                }
+                Tok::Break => {
+                    let sp = self.bump().span;
+                    self.expect(&Tok::Semi, "`;`")?;
+                    stmts.push(Stmt::Break(sp));
+                }
+                Tok::Continue => {
+                    let sp = self.bump().span;
+                    self.expect(&Tok::Semi, "`;`")?;
+                    stmts.push(Stmt::Continue(sp));
+                }
+                Tok::If => {
+                    // if-statement, or if-expression as tail / expr-statement
+                    let stmt = self.parse_if_stmt()?;
+                    stmts.push(stmt);
+                }
+                Tok::While => stmts.push(self.parse_while()?),
+                Tok::Loop => {
+                    let sp = self.bump().span;
+                    let body = self.parse_block()?;
+                    stmts.push(Stmt::While {
+                        cond: Expr {
+                            kind: ExprKind::Bool(true),
+                            span: sp,
+                        },
+                        body,
+                        span: sp,
+                    });
+                }
+                Tok::For => stmts.push(self.parse_for()?),
+                Tok::Defer => stmts.push(self.parse_defer()?),
+                Tok::Select => stmts.push(self.parse_select()?),
+                Tok::Guard => stmts.push(self.parse_guard()?),
+                _ => {
+                    let expr = self.parse_expr()?;
+                    let compound = match self.peek() {
+                        Tok::PlusEq => Some(BinOp::Add),
+                        Tok::MinusEq => Some(BinOp::Sub),
+                        Tok::StarEq => Some(BinOp::Mul),
+                        Tok::SlashEq => Some(BinOp::Div),
+                        Tok::PercentEq => Some(BinOp::Mod),
+                        _ => None,
+                    };
+                    if let Some(op) = compound {
+                        let sp = expr.span;
+                        self.bump();
+                        let value = self.parse_expr()?;
+                        self.expect(&Tok::Semi, "`;`")?;
+                        stmts.push(Stmt::Assign {
+                            place: expr,
+                            value,
+                            span: sp,
+                            compound: Some(op),
+                        });
+                    } else if *self.peek() == Tok::Eq {
+                        let sp = expr.span;
+                        self.bump();
+                        let value = self.parse_expr()?;
+                        self.expect(&Tok::Semi, "`;`")?;
+                        stmts.push(Stmt::Assign {
+                            place: expr,
+                            value,
+                            span: sp,
+                            compound: None,
+                        });
+                    } else if self.eat(&Tok::Semi) {
+                        stmts.push(Stmt::Expr(expr));
+                    } else if *self.peek() == Tok::RBrace {
+                        tail = Some(Box::new(expr));
+                    } else {
+                        return Err(self.err_expected("`;` or `}`"));
+                    }
+                }
+            }
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        self.no_struct_lit = saved;
+        Ok(Block { stmts, tail, span })
+    }
+
+    fn parse_let(&mut self) -> PResult<Stmt> {
+        let mutable = *self.peek() == Tok::Var;
+        let span = self.bump().span;
+        if self.eat(&Tok::LParen) {
+            let mut names = Vec::new();
+            loop {
+                if self.eat(&Tok::Underscore) {
+                    names.push("_".to_string());
+                } else {
+                    names.push(self.ident()?.0);
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+                if *self.peek() == Tok::RParen {
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen, "`)`")?;
+            self.expect(&Tok::Eq, "`=`")?;
+            let value = self.parse_expr()?;
+            self.expect(&Tok::Semi, "`;`")?;
+            return Ok(Stmt::LetTuple {
+                names,
+                span,
+                mutable,
+                value,
+            });
+        }
+        let (name, _) = self.ident()?;
+        let ty = if self.eat(&Tok::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(&Tok::Eq, "`=`")?;
+        let value = self.parse_expr()?;
+        self.expect(&Tok::Semi, "`;`")?;
+        Ok(Stmt::Let {
+            name,
+            span,
+            mutable,
+            ty,
+            value,
+        })
+    }
+
+    fn parse_cond(&mut self) -> PResult<Expr> {
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
+        let e = self.parse_expr();
+        self.no_struct_lit = saved;
+        e
+    }
+
+    fn parse_if_stmt(&mut self) -> PResult<Stmt> {
+        self.enter()?;
+        let r = self.parse_if_stmt_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_if_stmt_inner(&mut self) -> PResult<Stmt> {
+        let span = self.expect(&Tok::If, "`if`")?;
+        let cond = self.parse_cond()?;
+        let then = self.parse_block()?;
+        let els = if self.eat(&Tok::Else) {
+            if *self.peek() == Tok::If {
+                Some(Box::new(StmtOrBlock::If(Box::new(self.parse_if_stmt()?))))
+            } else {
+                Some(Box::new(StmtOrBlock::Block(self.parse_block()?)))
+            }
+        } else {
+            None
+        };
+        Ok(Stmt::If {
+            cond,
+            then,
+            els,
+            span,
+        })
+    }
+
+    fn parse_while(&mut self) -> PResult<Stmt> {
+        let span = self.expect(&Tok::While, "`while`")?;
+        let cond = self.parse_cond()?;
+        let body = self.parse_block()?;
+        Ok(Stmt::While { cond, body, span })
+    }
+
+    fn parse_for(&mut self) -> PResult<Stmt> {
+        let span = self.expect(&Tok::For, "`for`")?;
+        let (name, _) = self.ident()?;
+        self.expect(&Tok::In, "`in`")?;
+        let from = self.parse_cond()?;
+        if *self.peek() == Tok::DotDot || *self.peek() == Tok::DotDotEq {
+            let inclusive = *self.peek() == Tok::DotDotEq;
+            self.bump();
+            let to = self.parse_cond()?;
+            let body = self.parse_block()?;
+            Ok(Stmt::For {
+                name,
+                span,
+                from,
+                to,
+                inclusive,
+                body,
+            })
+        } else {
+            let body = self.parse_block()?;
+            Ok(Stmt::ForEach {
+                name,
+                span,
+                iter: from,
+                body,
+            })
+        }
+    }
+
+    /// `defer { ... }` or `defer expr;`: runs at every exit of the
+    /// enclosing block scope, last-registered first (LIFO).
+    fn parse_defer(&mut self) -> PResult<Stmt> {
+        let span = self.expect(&Tok::Defer, "`defer`")?;
+        let block = if *self.peek() == Tok::LBrace {
+            let b = self.parse_block()?;
+            self.eat(&Tok::Semi);
+            b
+        } else {
+            let expr = self.parse_expr()?;
+            self.expect(&Tok::Semi, "`;` after `defer` expression")?;
+            Block {
+                stmts: vec![Stmt::Expr(expr)],
+                tail: None,
+                span,
+            }
+        };
+        Ok(Stmt::Expr(Expr {
+            kind: ExprKind::Defer(block),
+            span,
+        }))
+    }
+
+    /// `guard cond else { ... }`: the else block must diverge
+    /// (return/break/continue), checked by the checker.
+    fn parse_guard(&mut self) -> PResult<Stmt> {
+        let span = self.expect(&Tok::Guard, "`guard`")?;
+        let cond = self.parse_cond()?;
+        self.expect(&Tok::Else, "`else` after `guard` condition")?;
+        let els = self.parse_block()?;
+        self.eat(&Tok::Semi);
+        Ok(Stmt::Expr(Expr {
+            kind: ExprKind::Guard {
+                cond: Box::new(cond),
+                els,
+            },
+            span,
+        }))
+    }
+
+    /// `select { v = ch.recv() => { ... }, timeout(ms) => { ... },
+    /// default => { ... } }`. Arms are blocks; commas between arms
+    /// are optional. `timeout`/`default` are contextual (ordinary
+    /// identifiers elsewhere, and still usable as binding names:
+    /// `timeout = ch.recv() => ...`).
+    fn parse_select(&mut self) -> PResult<Stmt> {
+        let span = self.expect(&Tok::Select, "`select`")?;
+        self.expect(&Tok::LBrace, "`{` after `select`")?;
+        let mut arms = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            if *self.peek() == Tok::Eof {
+                return Err(self.err_expected("`}`"));
+            }
+            let aspan = self.span();
+            let kind = match self.peek().clone() {
+                Tok::Ident(name) if name == "timeout" && *self.peek2() == Tok::LParen => {
+                    self.bump();
+                    self.bump();
+                    let ms = self.parse_expr()?;
+                    self.expect(&Tok::RParen, "`)` after `timeout(...)`")?;
+                    SelectArmKind::Timeout(ms)
+                }
+                Tok::Ident(name) if name == "default" && *self.peek2() == Tok::FatArrow => {
+                    self.bump();
+                    SelectArmKind::Default
+                }
+                Tok::Ident(name) if *self.peek2() == Tok::Eq => {
+                    self.bump();
+                    self.bump();
+                    let channel = self.parse_select_recv()?;
+                    SelectArmKind::Recv {
+                        binding: Some(name),
+                        channel,
+                    }
+                }
+                Tok::Underscore if *self.peek2() == Tok::Eq => {
+                    self.bump();
+                    self.bump();
+                    let channel = self.parse_select_recv()?;
+                    SelectArmKind::Recv {
+                        binding: None,
+                        channel,
+                    }
+                }
+                _ => {
+                    let channel = self.parse_select_recv()?;
+                    SelectArmKind::Recv {
+                        binding: None,
+                        channel,
+                    }
+                }
+            };
+            self.expect(&Tok::FatArrow, "`=>` after select arm")?;
+            if *self.peek() != Tok::LBrace {
+                return Err(self.err_expected("`{` block as select arm body"));
+            }
+            let body = self.parse_block()?;
+            arms.push(SelectArm {
+                kind,
+                body,
+                span: aspan,
+            });
+            self.eat(&Tok::Comma);
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        self.eat(&Tok::Semi);
+        if arms.is_empty() {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "`select` needs at least one arm",
+            ));
+        }
+        Ok(Stmt::Expr(Expr {
+            kind: ExprKind::Select(arms),
+            span,
+        }))
+    }
+
+    /// The receive side of a select arm: an expression of the form
+    /// `channel.recv()`. The shape is validated here so the error
+    /// points at the arm; the channel type is checked later.
+    fn parse_select_recv(&mut self) -> PResult<Expr> {
+        let expr = self.parse_expr()?;
+        let is_recv = match &expr.kind {
+            ExprKind::Call(callee, args) => {
+                args.is_empty() && matches!(&callee.kind, ExprKind::Field(_, m) if m == "recv")
+            }
+            _ => false,
+        };
+        if !is_recv {
+            return Err(Diagnostic::new(
+                expr.span,
+                "E002",
+                "select arm must receive from a channel: `name = channel.recv() => { ... }`",
+            ));
+        }
+        match expr.kind {
+            ExprKind::Call(callee, _) => match callee.kind {
+                ExprKind::Field(channel, _) => Ok(*channel),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn parse_expr(&mut self) -> PResult<Expr> {
+        self.enter()?;
+        let r = self.parse_or();
+        self.leave();
+        r
+    }
+
+    fn parse_or(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_and()?;
+        let mut chain = 0usize;
+        while *self.peek() == Tok::PipePipe {
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_and()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(BinOp::Or, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_bitor()?;
+        let mut chain = 0usize;
+        while *self.peek() == Tok::AmpAmp {
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_bitor()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(BinOp::And, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_bitxor()?;
+        let mut chain = 0usize;
+        while *self.peek() == Tok::Pipe {
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_bitxor()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(BinOp::BitOr, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_bitxor(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_bitand()?;
+        let mut chain = 0usize;
+        while *self.peek() == Tok::Caret {
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_bitand()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(BinOp::BitXor, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_bitand(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_eq()?;
+        let mut chain = 0usize;
+        while *self.peek() == Tok::Amp {
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_eq()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(BinOp::BitAnd, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_eq(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_cmp()?;
+        let mut chain = 0usize;
+        loop {
+            let op = match self.peek() {
+                Tok::EqEq => BinOp::Eq,
+                Tok::NotEq => BinOp::NotEq,
+                _ => break,
+            };
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_cmp()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_shift()?;
+        let mut chain = 0usize;
+        loop {
+            let op = match self.peek() {
+                Tok::Lt => BinOp::Lt,
+                Tok::Le => BinOp::Le,
+                Tok::Gt => BinOp::Gt,
+                Tok::Ge => BinOp::Ge,
+                _ => break,
+            };
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_shift()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_add()?;
+        let mut chain = 0usize;
+        loop {
+            let op = match self.peek() {
+                Tok::Shl => BinOp::Shl,
+                Tok::Shr => BinOp::Shr,
+                _ => break,
+            };
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_add()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_mul()?;
+        let mut chain = 0usize;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => BinOp::Add,
+                Tok::Minus => BinOp::Sub,
+                _ => break,
+            };
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_mul()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
+        loop {
+            let op = match self.peek() {
+                Tok::Star => BinOp::Mul,
+                Tok::Slash => BinOp::Div,
+                Tok::Percent => BinOp::Mod,
+                _ => break,
+            };
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_unary()?;
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> PResult<Expr> {
+        self.enter()?;
+        let r = self.parse_unary_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_unary_inner(&mut self) -> PResult<Expr> {
+        let span = self.span();
+        match self.peek() {
+            Tok::Await => {
+                self.bump();
+                let e = self.parse_unary()?;
+                Ok(Expr {
+                    kind: ExprKind::Await(Box::new(e)),
+                    span,
+                })
+            }
+            Tok::Minus => {
+                self.bump();
+                let e = self.parse_unary()?;
+                Ok(Expr {
+                    kind: ExprKind::Unary(UnOp::Neg, Box::new(e)),
+                    span,
+                })
+            }
+            Tok::Tilde => {
+                self.bump();
+                let e = self.parse_unary()?;
+                Ok(Expr {
+                    kind: ExprKind::Unary(UnOp::BitNot, Box::new(e)),
+                    span,
+                })
+            }
+            Tok::Bang => {
+                self.bump();
+                let e = self.parse_unary()?;
+                Ok(Expr {
+                    kind: ExprKind::Unary(UnOp::Not, Box::new(e)),
+                    span,
+                })
+            }
+            Tok::Amp => {
+                self.bump();
+                let mutable = self.eat(&Tok::Mut);
+                let e = self.parse_unary()?;
+                Ok(Expr {
+                    kind: ExprKind::Unary(
+                        if mutable { UnOp::RefMut } else { UnOp::Ref },
+                        Box::new(e),
+                    ),
+                    span,
+                })
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    /// Call arguments, including named arguments `name: expr`. A
+    /// named argument is encoded as a `$named` struct literal until
+    /// the expansion pass rewrites the call into positional form
+    /// (or rejects it); the marker never reaches the checker.
+    fn parse_call_args(&mut self) -> PResult<Vec<Expr>> {
+        self.expect(&Tok::LParen, "`(`")?;
+        let mut args = Vec::new();
+        if *self.peek() != Tok::RParen {
+            loop {
+                if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon {
+                    let (aname, aspan) = self.ident()?;
+                    self.bump(); // `:`
+                    let value = self.parse_expr()?;
+                    args.push(Expr {
+                        kind: ExprKind::StructLit(
+                            "$named".to_string(),
+                            vec![(aname, value, aspan)],
+                        ),
+                        span: aspan,
+                    });
+                } else {
+                    args.push(self.parse_expr()?);
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+                if *self.peek() == Tok::RParen {
+                    break;
+                }
+            }
+        }
+        self.expect(&Tok::RParen, "`)`")?;
+        Ok(args)
+    }
+
+    fn parse_postfix(&mut self) -> PResult<Expr> {
+        let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
+        loop {
+            self.chain_tick(&mut chain)?;
+            match self.peek() {
+                Tok::LParen => {
+                    let span = self.span();
+                    let args = self.parse_call_args()?;
+                    expr = Expr {
+                        kind: ExprKind::Call(Box::new(expr), args),
+                        span,
+                    };
+                }
+                Tok::LBracket => {
+                    let span = self.bump().span;
+                    let idx = self.parse_expr()?;
+                    self.expect(&Tok::RBracket, "`]`")?;
+                    expr = Expr {
+                        kind: ExprKind::Index(Box::new(expr), Box::new(idx)),
+                        span,
+                    };
+                }
+                Tok::Question => {
+                    let span = self.bump().span;
+                    expr = Expr {
+                        kind: ExprKind::Try(Box::new(expr)),
+                        span,
+                    };
+                }
+                Tok::Dot => {
+                    // field access, but not `..`
+                    let span = self.bump().span;
+                    let field = match self.peek().clone() {
+                        Tok::Int(n) => {
+                            self.bump();
+                            n.to_string()
+                        }
+                        _ => self.ident()?.0,
+                    };
+                    expr = Expr {
+                        kind: ExprKind::Field(Box::new(expr), field),
+                        span,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> PResult<Expr> {
+        let span = self.span();
+        // closure: |x: Int, y| -> Int { ... } | |x| expr | || expr
+        // async closure: async |x: Int| -> Int { ... }
+        let async_closure =
+            *self.peek() == Tok::Async && matches!(self.peek2(), Tok::Pipe | Tok::PipePipe);
+        if async_closure {
+            self.bump();
+        }
+        if matches!(self.peek(), Tok::Pipe | Tok::PipePipe) {
+            let mut params: Vec<(String, Option<TypeExpr>, Span)> = Vec::new();
+            if self.eat(&Tok::PipePipe) {
+                // zero params
+            } else {
+                self.bump(); // |
+                loop {
+                    let (pname, pspan) = self.ident()?;
+                    let ty = if self.eat(&Tok::Colon) {
+                        Some(self.parse_type()?)
+                    } else {
+                        None
+                    };
+                    params.push((pname, ty, pspan));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::Pipe, "`|`")?;
+            }
+            let ret = if self.eat(&Tok::Arrow) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            let body = if *self.peek() == Tok::LBrace {
+                let block = self.parse_block()?;
+                Expr {
+                    kind: ExprKind::Block(block),
+                    span,
+                }
+            } else {
+                self.parse_expr()?
+            };
+            return Ok(Expr {
+                kind: if async_closure {
+                    ExprKind::AsyncLambda {
+                        params,
+                        ret,
+                        body: Box::new(body),
+                    }
+                } else {
+                    ExprKind::Lambda {
+                        params,
+                        ret,
+                        body: Box::new(body),
+                    }
+                },
+                span,
+            });
+        }
+        match self.peek().clone() {
+            Tok::Int(n) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Int(n),
+                    span,
+                })
+            }
+            Tok::Float(n) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Float(n),
+                    span,
+                })
+            }
+            Tok::Str(s) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Str(s),
+                    span,
+                })
+            }
+            Tok::Interp(parts) => {
+                self.bump();
+                let mut acc: Option<Expr> = None;
+                for part in parts {
+                    let piece = match part {
+                        InterpPart::Text(t) => Expr {
+                            kind: ExprKind::Str(t),
+                            span,
+                        },
+                        InterpPart::Expr(src, expr_span) => {
+                            let toks = lex(&src).map_err(|mut e| {
+                                let mut d = e.remove(0);
+                                shift_span(&mut d.span, expr_span);
+                                d
+                            })?;
+                            let mut sub = Parser::new(toks);
+                            sub.depth = self.depth;
+                            let mut inner = sub.parse_expr().map_err(|mut d| {
+                                shift_span(&mut d.span, expr_span);
+                                d
+                            })?;
+                            if *sub.peek() != Tok::Eof {
+                                let mut d = sub.err_expected("`}` (end of f-string expression)");
+                                shift_span(&mut d.span, expr_span);
+                                return Err(d);
+                            }
+                            shift_expr_spans(&mut inner, expr_span);
+                            Expr {
+                                kind: ExprKind::Call(
+                                    Box::new(Expr {
+                                        kind: ExprKind::Name("to_string".into()),
+                                        span,
+                                    }),
+                                    vec![inner],
+                                ),
+                                span,
+                            }
+                        }
+                    };
+                    acc = Some(match acc {
+                        None => piece,
+                        Some(prev) => Expr {
+                            kind: ExprKind::Binary(BinOp::Add, Box::new(prev), Box::new(piece)),
+                            span,
+                        },
+                    });
+                }
+                Ok(acc.unwrap_or(Expr {
+                    kind: ExprKind::Str(String::new()),
+                    span,
+                }))
+            }
+            Tok::True => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Bool(true),
+                    span,
+                })
+            }
+            Tok::False => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Bool(false),
+                    span,
+                })
+            }
+            Tok::LParen => {
+                self.bump();
+                if self.eat(&Tok::RParen) {
+                    return Ok(Expr {
+                        kind: ExprKind::TupleLit(Vec::new()),
+                        span,
+                    });
+                }
+                let first = self.parse_expr()?;
+                if self.eat(&Tok::Comma) {
+                    let mut elems = vec![first];
+                    while *self.peek() != Tok::RParen {
+                        elems.push(self.parse_expr()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RParen, "`)`")?;
+                    return Ok(Expr {
+                        kind: ExprKind::TupleLit(elems),
+                        span,
+                    });
+                }
+                self.expect(&Tok::RParen, "`)`")?;
+                Ok(first)
+            }
+            Tok::LBracket => {
+                self.bump();
+                let mut elems = Vec::new();
+                if *self.peek() != Tok::RBracket {
+                    loop {
+                        elems.push(self.parse_expr()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                        if *self.peek() == Tok::RBracket {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Tok::RBracket, "`]`")?;
+                Ok(Expr {
+                    kind: ExprKind::ListLit(elems),
+                    span,
+                })
+            }
+            Tok::LBrace => {
+                let block = self.parse_block()?;
+                Ok(Expr {
+                    kind: ExprKind::Block(block),
+                    span,
+                })
+            }
+            Tok::If => {
+                self.bump();
+                let cond = self.parse_cond()?;
+                let then = self.parse_block()?;
+                self.expect(&Tok::Else, "`else`")?;
+                let els = self.parse_block()?;
+                Ok(Expr {
+                    kind: ExprKind::If(Box::new(cond), then, els),
+                    span,
+                })
+            }
+            Tok::Match => self.parse_match(),
+            Tok::Ident(name) => {
+                // macro / reflection invocation: name!(args)
+                if *self.peek2() == Tok::Bang && *self.peek_at(2) == Tok::LParen {
+                    self.bump(); // name
+                    self.bump(); // !
+                    let args = self.parse_call_args()?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call(
+                            Box::new(Expr {
+                                kind: ExprKind::Name(format!("$macro${name}")),
+                                span,
+                            }),
+                            args,
+                        ),
+                        span,
+                    });
+                }
+                // struct literal: Ident { field: expr, ... }
+                if !self.no_struct_lit
+                    && *self.peek2() == Tok::LBrace
+                    && name.chars().next().is_some_and(|c| c.is_uppercase())
+                {
+                    // lookahead: `{ ident :` distinguishes from a block
+                    let third = self.toks.get(self.pos + 2).map(|t| &t.tok);
+                    let fourth = self.toks.get(self.pos + 3).map(|t| &t.tok);
+                    if matches!(third, Some(Tok::Ident(_))) && fourth == Some(&Tok::Colon) {
+                        self.bump(); // name
+                        self.bump(); // {
+                        let mut fields = Vec::new();
+                        loop {
+                            let (fname, fspan) = self.ident()?;
+                            self.expect(&Tok::Colon, "`:`")?;
+                            let value = self.parse_expr()?;
+                            fields.push((fname, value, fspan));
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                            if *self.peek() == Tok::RBrace {
+                                break;
+                            }
+                        }
+                        self.expect(&Tok::RBrace, "`}`")?;
+                        return Ok(Expr {
+                            kind: ExprKind::StructLit(name, fields),
+                            span,
+                        });
+                    }
+                }
+                self.bump();
+                if *self.peek() == Tok::ColonColon && matches!(self.peek2(), Tok::Lt) {
+                    self.bump(); // ::
+                    self.bump(); // <
+                    let mut type_args = Vec::new();
+                    loop {
+                        type_args.push(self.parse_type()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_gt()?;
+                    let args = self.parse_call_args()?;
+                    return Ok(Expr {
+                        kind: ExprKind::GenericCall(name, type_args, args),
+                        span,
+                    });
+                }
+                if *self.peek() == Tok::ColonColon {
+                    let mut parts = vec![name];
+                    while self.eat(&Tok::ColonColon) {
+                        let (part, _) = self.ident()?;
+                        parts.push(part);
+                    }
+                    Ok(Expr {
+                        kind: ExprKind::Qualified(parts),
+                        span,
+                    })
+                } else {
+                    Ok(Expr {
+                        kind: ExprKind::Name(name),
+                        span,
+                    })
+                }
+            }
+            _ => Err(self.err_expected("expression")),
+        }
+    }
+
+    fn parse_match(&mut self) -> PResult<Expr> {
+        let span = self.expect(&Tok::Match, "`match`")?;
+        let scrutinee = self.parse_cond()?;
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut arms = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let aspan = self.span();
+            let pattern = self.parse_pattern()?;
+            let guard = if self.eat(&Tok::If) {
+                Some(self.parse_cond()?)
+            } else {
+                None
+            };
+            self.expect(&Tok::FatArrow, "`=>`")?;
+            let body = if *self.peek() == Tok::LBrace {
+                ArmBody::Block(self.parse_block()?)
+            } else {
+                ArmBody::Expr(self.parse_expr()?)
+            };
+            arms.push(Arm {
+                pattern,
+                guard,
+                body,
+                span: aspan,
+            });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        Ok(Expr {
+            kind: ExprKind::Match(Box::new(scrutinee), arms),
+            span,
+        })
+    }
+
+    fn parse_pattern(&mut self) -> PResult<Pattern> {
+        self.enter()?;
+        let r = self.parse_pattern_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_pattern_inner(&mut self) -> PResult<Pattern> {
+        let first = self.parse_pattern_atom()?;
+        if *self.peek() != Tok::Pipe {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.eat(&Tok::Pipe) {
+            alts.push(self.parse_pattern_atom()?);
+        }
+        Ok(Pattern::Or(alts))
+    }
+
+    fn parse_pattern_atom(&mut self) -> PResult<Pattern> {
+        match self.peek().clone() {
+            Tok::LParen => {
+                self.bump();
+                let mut pats = Vec::new();
+                if *self.peek() != Tok::RParen {
+                    loop {
+                        pats.push(self.parse_pattern()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                        if *self.peek() == Tok::RParen {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Tok::RParen, "`)`")?;
+                Ok(Pattern::Tuple(pats))
+            }
+            Tok::Underscore => {
+                self.bump();
+                Ok(Pattern::Wildcard)
+            }
+            Tok::Int(n) => {
+                self.bump();
+                Ok(Pattern::Literal(LitPat::Int(n)))
+            }
+            Tok::Minus => {
+                self.bump();
+                match self.peek().clone() {
+                    Tok::Int(n) => {
+                        self.bump();
+                        Ok(Pattern::Literal(LitPat::Int(-n)))
+                    }
+                    _ => Err(self.err_expected("integer pattern")),
+                }
+            }
+            Tok::Str(s) => {
+                self.bump();
+                Ok(Pattern::Literal(LitPat::Str(s)))
+            }
+            Tok::True => {
+                self.bump();
+                Ok(Pattern::Literal(LitPat::Bool(true)))
+            }
+            Tok::False => {
+                self.bump();
+                Ok(Pattern::Literal(LitPat::Bool(false)))
+            }
+            Tok::Ident(name) => {
+                self.bump();
+                if self.eat(&Tok::LParen) {
+                    let mut bindings = Vec::new();
+                    loop {
+                        if self.eat(&Tok::Underscore) {
+                            bindings.push("_".to_string());
+                        } else {
+                            let (b, _) = self.ident()?;
+                            bindings.push(b);
+                        }
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RParen, "`)`")?;
+                    Ok(Pattern::Variant(name, bindings))
+                } else if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    Ok(Pattern::Variant(name, Vec::new()))
+                } else {
+                    Ok(Pattern::Binding(name))
+                }
+            }
+            _ => Err(self.err_expected("pattern")),
+        }
+    }
+}
+
+// ---- metaprogramming expansion (chapter 14) ----
+//
+// Annotations, `@derive`, macros, compile-time reflection and
+// named/default arguments are expanded here, in the parser, into
+// ordinary items and expressions, before the checker runs. The
+// checker only enforces `@deprecated` / `@must_use` /
+// `@allow(deprecated)`, recorded as synthetic `$meta$…` constants
+// (see ast::Annotation). Everything else has already become plain
+// code by the time checking, YIR lowering and codegen see it, so
+// those stages need no metaprogramming knowledge.
+//
+// Consequences, documented in docs/GRAMMAR.ebnf: macros,
+// reflection and named/default resolution see only declarations in
+// the same file; `yevc fmt`/`doc` print the expanded form of a file
+// that uses these features.
+
+fn unknown_annotation(ann: &Annotation, name: &str) -> Diagnostic {
+    Diagnostic::new(
+        ann.span,
+        "E205",
+        format!(
+            "unknown annotation `@{name}`; known annotations are @deprecated, @must_use, @allow(deprecated) and @derive(...)"
+        ),
+    )
+}
+
+fn reject_annotations(anns: &[Annotation], target: &str) -> PResult<()> {
+    if let Some(ann) = anns.first() {
+        return Err(Diagnostic::new(
+            ann.span,
+            "E205",
+            format!("annotations are not supported on {target}"),
+        ));
+    }
+    Ok(())
+}
+
+fn deprecated_message(ann: &Annotation) -> PResult<String> {
+    match ann.args.as_slice() {
+        [] => Ok(String::new()),
+        [AnnArg::Str(msg, _)] => Ok(msg.clone()),
+        _ => Err(Diagnostic::new(
+            ann.span,
+            "E205",
+            "`@deprecated` takes no argument or one string message: `@deprecated(\"use X instead\")`",
+        )),
+    }
+}
+
+/// Synthetic constant recording annotation enforcement data for the
+/// checker: `$meta$<kind>$<key>` with a String payload.
+fn meta_const(kind: &str, key: &str, msg: &str, span: Span) -> Item {
+    Item::Const(ConstDecl {
+        name: format!("{META_PREFIX}{kind}${key}"),
+        span,
+        ty: TypeExpr::Named("String".to_string(), span),
+        value: Expr {
+            kind: ExprKind::Str(msg.to_string()),
+            span,
+        },
+    })
+}
+
+/// Validate annotations on a function/method and turn them into
+/// `$meta$…` constants. `key` is the checker key: the function name
+/// for a free function, `Type$method` for a method.
+fn fn_annotation_items(anns: &[Annotation], key: &str, display: &str) -> PResult<Vec<Item>> {
+    let mut items = Vec::new();
+    for ann in anns {
+        match ann.name.as_str() {
+            "deprecated" => {
+                let msg = deprecated_message(ann)?;
+                items.push(meta_const("deprecated", key, &msg, ann.span));
+            }
+            "must_use" => {
+                if !ann.args.is_empty() {
+                    return Err(Diagnostic::new(
+                        ann.span,
+                        "E205",
+                        "`@must_use` takes no arguments",
+                    ));
+                }
+                items.push(meta_const("must_use", key, "", ann.span));
+            }
+            "allow" => match ann.args.as_slice() {
+                [AnnArg::Ident(what, _)] if what == "deprecated" => {
+                    items.push(meta_const("allow_deprecated", key, "", ann.span));
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        ann.span,
+                        "E205",
+                        "only `@allow(deprecated)` is supported",
+                    ))
+                }
+            },
+            "derive" => {
+                return Err(Diagnostic::new(
+                    ann.span,
+                    "E205",
+                    format!("`@derive` cannot annotate function `{display}`; derive applies to a struct, enum or class"),
+                ))
+            }
+            other => return Err(unknown_annotation(ann, other)),
+        }
+    }
+    Ok(items)
+}
+
+// ---- derive ----
+
+fn derive_names(anns: &[Annotation], target: &str) -> PResult<Vec<String>> {
+    let mut names = Vec::new();
+    for ann in anns {
+        match ann.name.as_str() {
+            "derive" => {
+                if ann.args.is_empty() {
+                    return Err(Diagnostic::new(
+                        ann.span,
+                        "E205",
+                        "`@derive` needs at least one of Debug, Eq, Clone, Default",
+                    ));
+                }
+                for arg in &ann.args {
+                    match arg {
+                        AnnArg::Ident(what, aspan)
+                            if ["Debug", "Eq", "Clone", "Default"].contains(&what.as_str()) =>
+                        {
+                            if names.contains(what) {
+                                return Err(Diagnostic::new(
+                                    *aspan,
+                                    "E205",
+                                    format!("duplicate `@derive({what})`"),
+                                ));
+                            }
+                            names.push(what.clone());
+                        }
+                        AnnArg::Ident(what, aspan) => {
+                            return Err(Diagnostic::new(
+                                *aspan,
+                                "E205",
+                                format!(
+                                    "unknown derive `{what}`; supported derives are Debug, Eq, Clone, Default"
+                                ),
+                            ))
+                        }
+                        AnnArg::Str(_, aspan) => {
+                            return Err(Diagnostic::new(
+                                *aspan,
+                                "E205",
+                                "`@derive` arguments are identifiers, as in `@derive(Debug, Eq)`",
+                            ))
+                        }
+                    }
+                }
+            }
+            "deprecated" | "must_use" | "allow" => {
+                return Err(Diagnostic::new(
+                    ann.span,
+                    "E205",
+                    format!(
+                        "`@{}` cannot annotate {target}; only `@derive(...)` applies here",
+                        ann.name
+                    ),
+                ))
+            }
+            other => return Err(unknown_annotation(ann, other)),
+        }
+    }
+    Ok(names)
+}
+
+fn ex(kind: ExprKind, span: Span) -> Expr {
+    Expr { kind, span }
+}
+fn name_ex(name: &str, span: Span) -> Expr {
+    ex(ExprKind::Name(name.to_string()), span)
+}
+fn str_ex(s: &str, span: Span) -> Expr {
+    ex(ExprKind::Str(s.to_string()), span)
+}
+fn field_ex(base: Expr, field: &str, span: Span) -> Expr {
+    ex(ExprKind::Field(Box::new(base), field.to_string()), span)
+}
+fn call_ex(callee: Expr, args: Vec<Expr>, span: Span) -> Expr {
+    ex(ExprKind::Call(Box::new(callee), args), span)
+}
+fn method_ex(base: Expr, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+    call_ex(field_ex(base, method, span), args, span)
+}
+fn concat_ex(parts: Vec<Expr>, span: Span) -> Expr {
+    let mut iter = parts.into_iter();
+    let first = iter.next().unwrap_or_else(|| str_ex("", span));
+    iter.fold(first, |acc, part| {
+        ex(
+            ExprKind::Binary(BinOp::Add, Box::new(acc), Box::new(part)),
+            span,
+        )
+    })
+}
+fn named_ty(name: &str, span: Span) -> TypeExpr {
+    TypeExpr::Named(name.to_string(), span)
+}
+fn self_ref_ty(span: Span) -> TypeExpr {
+    TypeExpr::Ref(false, Box::new(named_ty("Self", span)), span)
+}
+
+fn ty_display(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named(n, _) => n.clone(),
+        TypeExpr::Option(t, _) => format!("Option<{}>", ty_display(t)),
+        TypeExpr::Result(a, b, _) => format!("Result<{}, {}>", ty_display(a), ty_display(b)),
+        TypeExpr::List(t, _) => format!("List<{}>", ty_display(t)),
+        TypeExpr::Tuple(ts, _) => format!(
+            "({})",
+            ts.iter().map(ty_display).collect::<Vec<_>>().join(", ")
+        ),
+        TypeExpr::Generic(n, ts, _) => format!(
+            "{n}<{}>",
+            ts.iter().map(ty_display).collect::<Vec<_>>().join(", ")
+        ),
+        TypeExpr::Fn(_, _, _) => "fn".to_string(),
+        TypeExpr::Ref(m, t, _) => format!("&{}{}", if *m { "mut " } else { "" }, ty_display(t)),
+    }
+}
+
+fn derive_unsupported(span: Span, derive: &str, what: &str, ty: &TypeExpr) -> Diagnostic {
+    Diagnostic::new(
+        span,
+        "E205",
+        format!(
+            "`@derive({derive})` does not support {what} of type {}; write the method manually in an `impl` block",
+            ty_display(ty)
+        ),
+    )
+}
+
+fn is_primitive(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named(n, _) if ["Int", "Float", "Bool"].contains(&n.as_str()))
+}
+
+/// Expression rendering `value` (of type `ty`) for `@derive(Debug)`.
+/// `value` must be a pure place expression: it may be duplicated.
+fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+    match ty {
+        TypeExpr::Named(n, _) if ["Int", "Float", "Bool", "String"].contains(&n.as_str()) => {
+            Ok(call_ex(name_ex("to_string", span), vec![value], span))
+        }
+        TypeExpr::Named(_, _) => Ok(method_ex(value, "debug", Vec::new(), span)),
+        TypeExpr::Option(inner, _) if is_primitive(inner) => {
+            let some = concat_ex(
+                vec![
+                    str_ex("Some(", span),
+                    call_ex(name_ex("to_string", span), vec![name_ex("$v", span)], span),
+                    str_ex(")", span),
+                ],
+                span,
+            );
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".to_string(), vec!["$v".to_string()]),
+                            guard: None,
+                            body: ArmBody::Expr(some),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(str_ex("None", span)),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Generic(_, _, _) => Ok(method_ex(value, "debug", Vec::new(), span)),
+        TypeExpr::List(inner, _) => {
+            // { var $out: String = "["; var $i: Int = 0;
+            //   while $i < value.len() {
+            //     if $i > 0 { $out += ", "; }
+            //     $out += debug(value[$i]); $i += 1; }
+            //   $out + "]" }
+            let elem = debug_value(
+                ex(
+                    ExprKind::Index(Box::new(value.clone()), Box::new(name_ex("$i", span))),
+                    span,
+                ),
+                inner,
+                span,
+                what,
+            )?;
+            let body = Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "$out".to_string(),
+                        span,
+                        mutable: true,
+                        ty: Some(named_ty("String", span)),
+                        value: str_ex("[", span),
+                    },
+                    Stmt::Let {
+                        name: "$i".to_string(),
+                        span,
+                        mutable: true,
+                        ty: Some(named_ty("Int", span)),
+                        value: ex(ExprKind::Int(0), span),
+                    },
+                    Stmt::While {
+                        cond: ex(
+                            ExprKind::Binary(
+                                BinOp::Lt,
+                                Box::new(name_ex("$i", span)),
+                                Box::new(method_ex(value, "len", Vec::new(), span)),
+                            ),
+                            span,
+                        ),
+                        body: Block {
+                            stmts: vec![
+                                Stmt::If {
+                                    cond: ex(
+                                        ExprKind::Binary(
+                                            BinOp::Gt,
+                                            Box::new(name_ex("$i", span)),
+                                            Box::new(ex(ExprKind::Int(0), span)),
+                                        ),
+                                        span,
+                                    ),
+                                    then: Block {
+                                        stmts: vec![Stmt::Assign {
+                                            place: name_ex("$out", span),
+                                            value: str_ex(", ", span),
+                                            span,
+                                            compound: Some(BinOp::Add),
+                                        }],
+                                        tail: None,
+                                        span,
+                                    },
+                                    els: None,
+                                    span,
+                                },
+                                Stmt::Assign {
+                                    place: name_ex("$out", span),
+                                    value: elem,
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                                Stmt::Assign {
+                                    place: name_ex("$i", span),
+                                    value: ex(ExprKind::Int(1), span),
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                tail: Some(Box::new(concat_ex(
+                    vec![name_ex("$out", span), str_ex("]", span)],
+                    span,
+                ))),
+                span,
+            };
+            Ok(ex(ExprKind::Block(body), span))
+        }
+        TypeExpr::Tuple(elems, _) => {
+            let mut parts = vec![str_ex("(", span)];
+            for (i, elem_ty) in elems.iter().enumerate() {
+                if i > 0 {
+                    parts.push(str_ex(", ", span));
+                }
+                parts.push(debug_value(
+                    field_ex(value.clone(), &i.to_string(), span),
+                    elem_ty,
+                    span,
+                    what,
+                )?);
+            }
+            parts.push(str_ex(")", span));
+            Ok(concat_ex(parts, span))
+        }
+        TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
+            let arm = |variant: &str, label: &str| Arm {
+                pattern: Pattern::Variant(variant.to_string(), vec!["$v".to_string()]),
+                guard: None,
+                body: ArmBody::Expr(concat_ex(
+                    vec![
+                        str_ex(&format!("{label}("), span),
+                        call_ex(name_ex("to_string", span), vec![name_ex("$v", span)], span),
+                        str_ex(")", span),
+                    ],
+                    span,
+                )),
+                span,
+            };
+            Ok(ex(
+                ExprKind::Match(Box::new(value), vec![arm("Ok", "Ok"), arm("Err", "Err")]),
+                span,
+            ))
+        }
+        _ => Err(derive_unsupported(span, "Debug", what, ty)),
+    }
+}
+
+/// Expression comparing `a` and `b` (both of type `ty`) for
+/// `@derive(Eq)`. Both must be pure place expressions.
+fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+    match ty {
+        TypeExpr::Named(n, _) if ["Int", "Float", "Bool", "String"].contains(&n.as_str()) => Ok(
+            ex(ExprKind::Binary(BinOp::Eq, Box::new(a), Box::new(b)), span),
+        ),
+        TypeExpr::Named(_, _) => Ok(method_ex(
+            a,
+            "eq",
+            vec![ex(ExprKind::Unary(UnOp::Ref, Box::new(b)), span)],
+            span,
+        )),
+        TypeExpr::Option(inner, _) if is_primitive(inner) => {
+            // match a { Some(x) => match b { Some(y) => x == y, _ => false },
+            //           None => match b { None => true, _ => false } }
+            // `b` is a pure place expression, so evaluating it in
+            // both arms is safe.
+            let b_again = b.clone();
+            let some_arm = ex(
+                ExprKind::Match(
+                    Box::new(b),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".to_string(), vec!["$b".to_string()]),
+                            guard: None,
+                            body: ArmBody::Expr(ex(
+                                ExprKind::Binary(
+                                    BinOp::Eq,
+                                    Box::new(name_ex("$a", span)),
+                                    Box::new(name_ex("$b", span)),
+                                ),
+                                span,
+                            )),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Wildcard,
+                            guard: None,
+                            body: ArmBody::Expr(ex(ExprKind::Bool(false), span)),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            );
+            let none_arm = ex(
+                ExprKind::Match(
+                    Box::new(b_again),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(ex(ExprKind::Bool(true), span)),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Wildcard,
+                            guard: None,
+                            body: ArmBody::Expr(ex(ExprKind::Bool(false), span)),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            );
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(a),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".to_string(), vec!["$a".to_string()]),
+                            guard: None,
+                            body: ArmBody::Expr(some_arm),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(none_arm),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Generic(_, _, _) => Ok(method_ex(
+            a,
+            "eq",
+            vec![ex(ExprKind::Unary(UnOp::Ref, Box::new(b)), span)],
+            span,
+        )),
+        TypeExpr::List(inner, _) => {
+            // { var $ok: Bool = a.len() == b.len(); var $i: Int = 0;
+            //   while $ok && $i < a.len() { $ok = eq(a[$i], b[$i]); $i += 1; }
+            //   $ok }
+            let elem = eq_value(
+                ex(
+                    ExprKind::Index(Box::new(a.clone()), Box::new(name_ex("$i", span))),
+                    span,
+                ),
+                ex(
+                    ExprKind::Index(Box::new(b.clone()), Box::new(name_ex("$i", span))),
+                    span,
+                ),
+                inner,
+                span,
+                what,
+            )?;
+            let body = Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "$ok".to_string(),
+                        span,
+                        mutable: true,
+                        ty: Some(named_ty("Bool", span)),
+                        value: ex(
+                            ExprKind::Binary(
+                                BinOp::Eq,
+                                Box::new(method_ex(a.clone(), "len", Vec::new(), span)),
+                                Box::new(method_ex(b, "len", Vec::new(), span)),
+                            ),
+                            span,
+                        ),
+                    },
+                    Stmt::Let {
+                        name: "$i".to_string(),
+                        span,
+                        mutable: true,
+                        ty: Some(named_ty("Int", span)),
+                        value: ex(ExprKind::Int(0), span),
+                    },
+                    Stmt::While {
+                        cond: ex(
+                            ExprKind::Binary(
+                                BinOp::And,
+                                Box::new(name_ex("$ok", span)),
+                                Box::new(ex(
+                                    ExprKind::Binary(
+                                        BinOp::Lt,
+                                        Box::new(name_ex("$i", span)),
+                                        Box::new(method_ex(a, "len", Vec::new(), span)),
+                                    ),
+                                    span,
+                                )),
+                            ),
+                            span,
+                        ),
+                        body: Block {
+                            stmts: vec![
+                                Stmt::Assign {
+                                    place: name_ex("$ok", span),
+                                    value: elem,
+                                    span,
+                                    compound: None,
+                                },
+                                Stmt::Assign {
+                                    place: name_ex("$i", span),
+                                    value: ex(ExprKind::Int(1), span),
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                tail: Some(Box::new(name_ex("$ok", span))),
+                span,
+            };
+            Ok(ex(ExprKind::Block(body), span))
+        }
+        TypeExpr::Tuple(elems, _) => {
+            let mut body = ex(ExprKind::Bool(true), span);
+            for (i, elem_ty) in elems.iter().enumerate() {
+                let cmp = eq_value(
+                    field_ex(a.clone(), &i.to_string(), span),
+                    field_ex(b.clone(), &i.to_string(), span),
+                    elem_ty,
+                    span,
+                    what,
+                )?;
+                body = ex(
+                    ExprKind::Binary(BinOp::And, Box::new(body), Box::new(cmp)),
+                    span,
+                );
+            }
+            Ok(body)
+        }
+        TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
+            let b_again = b.clone();
+            let arm = |variant: &str, other: Expr| Arm {
+                pattern: Pattern::Variant(variant.to_string(), vec!["$a".to_string()]),
+                guard: None,
+                body: ArmBody::Expr(ex(
+                    ExprKind::Match(
+                        Box::new(other),
+                        vec![
+                            Arm {
+                                pattern: Pattern::Variant(
+                                    variant.to_string(),
+                                    vec!["$b".to_string()],
+                                ),
+                                guard: None,
+                                body: ArmBody::Expr(ex(
+                                    ExprKind::Binary(
+                                        BinOp::Eq,
+                                        Box::new(name_ex("$a", span)),
+                                        Box::new(name_ex("$b", span)),
+                                    ),
+                                    span,
+                                )),
+                                span,
+                            },
+                            Arm {
+                                pattern: Pattern::Wildcard,
+                                guard: None,
+                                body: ArmBody::Expr(ex(ExprKind::Bool(false), span)),
+                                span,
+                            },
+                        ],
+                    ),
+                    span,
+                )),
+                span,
+            };
+            Ok(ex(
+                ExprKind::Match(Box::new(a), vec![arm("Ok", b), arm("Err", b_again)]),
+                span,
+            ))
+        }
+        _ => Err(derive_unsupported(span, "Eq", what, ty)),
+    }
+}
+
+/// Expression producing an independent copy of `value` (of type
+/// `ty`) for `@derive(Clone)`. `value` must be a pure place
+/// expression: it may be duplicated.
+fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+    match ty {
+        TypeExpr::Named(n, _) if ["Int", "Float", "Bool"].contains(&n.as_str()) => Ok(value),
+        TypeExpr::Named(n, _) if n == "String" => {
+            let len = method_ex(value.clone(), "len", Vec::new(), span);
+            Ok(method_ex(
+                value,
+                "slice",
+                vec![ex(ExprKind::Int(0), span), len],
+                span,
+            ))
+        }
+        TypeExpr::Named(_, _) => Ok(method_ex(value, "clone", Vec::new(), span)),
+        TypeExpr::List(inner, _) => {
+            // { var $out: List<T> = []; var $i: Int = 0;
+            //   while $i < value.len() { $out.push(clone(value[$i])); $i += 1; }
+            //   $out }
+            let elem = clone_value(
+                ex(
+                    ExprKind::Index(Box::new(value.clone()), Box::new(name_ex("$i", span))),
+                    span,
+                ),
+                inner,
+                span,
+                what,
+            )?;
+            let body = Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "$out".to_string(),
+                        span,
+                        mutable: true,
+                        ty: Some(ty.clone()),
+                        value: ex(ExprKind::ListLit(Vec::new()), span),
+                    },
+                    Stmt::Let {
+                        name: "$i".to_string(),
+                        span,
+                        mutable: true,
+                        ty: Some(named_ty("Int", span)),
+                        value: ex(ExprKind::Int(0), span),
+                    },
+                    Stmt::While {
+                        cond: ex(
+                            ExprKind::Binary(
+                                BinOp::Lt,
+                                Box::new(name_ex("$i", span)),
+                                Box::new(method_ex(value, "len", Vec::new(), span)),
+                            ),
+                            span,
+                        ),
+                        body: Block {
+                            stmts: vec![
+                                Stmt::Expr(method_ex(
+                                    name_ex("$out", span),
+                                    "push",
+                                    vec![elem],
+                                    span,
+                                )),
+                                Stmt::Assign {
+                                    place: name_ex("$i", span),
+                                    value: ex(ExprKind::Int(1), span),
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                tail: Some(Box::new(name_ex("$out", span))),
+                span,
+            };
+            Ok(ex(ExprKind::Block(body), span))
+        }
+        TypeExpr::Option(inner, _) if is_primitive(inner) => Ok(ex(
+            ExprKind::Match(
+                Box::new(value),
+                vec![
+                    Arm {
+                        pattern: Pattern::Variant("Some".to_string(), vec!["$v".to_string()]),
+                        guard: None,
+                        body: ArmBody::Expr(call_ex(
+                            ex(
+                                ExprKind::Qualified(vec!["Option".to_string(), "Some".to_string()]),
+                                span,
+                            ),
+                            vec![name_ex("$v", span)],
+                            span,
+                        )),
+                        span,
+                    },
+                    Arm {
+                        pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                        guard: None,
+                        body: ArmBody::Expr(ex(
+                            ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+                            span,
+                        )),
+                        span,
+                    },
+                ],
+            ),
+            span,
+        )),
+        TypeExpr::Generic(_, _, _) => Ok(method_ex(value, "clone", Vec::new(), span)),
+        TypeExpr::Tuple(elems, _) => {
+            let mut items = Vec::new();
+            for (i, elem_ty) in elems.iter().enumerate() {
+                items.push(clone_value(
+                    field_ex(value.clone(), &i.to_string(), span),
+                    elem_ty,
+                    span,
+                    what,
+                )?);
+            }
+            Ok(ex(ExprKind::TupleLit(items), span))
+        }
+        TypeExpr::Result(ok, err, _) if is_primitive(ok) && is_primitive(err) => {
+            let arm = |variant: &str| Arm {
+                pattern: Pattern::Variant(variant.to_string(), vec!["$v".to_string()]),
+                guard: None,
+                body: ArmBody::Expr(call_ex(
+                    ex(
+                        ExprKind::Qualified(vec!["Result".to_string(), variant.to_string()]),
+                        span,
+                    ),
+                    vec![name_ex("$v", span)],
+                    span,
+                )),
+                span,
+            };
+            Ok(ex(
+                ExprKind::Match(Box::new(value), vec![arm("Ok"), arm("Err")]),
+                span,
+            ))
+        }
+        _ => Err(derive_unsupported(span, "Clone", what, ty)),
+    }
+}
+
+/// Zero value of `ty` for `@derive(Default)`.
+fn default_value(ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
+    match ty {
+        TypeExpr::Named(n, _) => match n.as_str() {
+            "Int" => Ok(ex(ExprKind::Int(0), span)),
+            "Float" => Ok(ex(ExprKind::Float(0.0), span)),
+            "Bool" => Ok(ex(ExprKind::Bool(false), span)),
+            "String" => Ok(str_ex("", span)),
+            "Unit" => Ok(ex(ExprKind::TupleLit(Vec::new()), span)),
+            other => Ok(call_ex(
+                ex(
+                    ExprKind::Qualified(vec![other.to_string(), "default".to_string()]),
+                    span,
+                ),
+                Vec::new(),
+                span,
+            )),
+        },
+        TypeExpr::List(_, _) => Ok(ex(ExprKind::ListLit(Vec::new()), span)),
+        TypeExpr::Option(_, _) => Ok(ex(
+            ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+            span,
+        )),
+        TypeExpr::Tuple(elems, _) => {
+            let mut items = Vec::new();
+            for elem_ty in elems {
+                items.push(default_value(elem_ty, span, what)?);
+            }
+            Ok(ex(ExprKind::TupleLit(items), span))
+        }
+        TypeExpr::Generic(name, _, _) => Ok(call_ex(
+            ex(
+                ExprKind::Qualified(vec![name.clone(), "default".to_string()]),
+                span,
+            ),
+            Vec::new(),
+            span,
+        )),
+        _ => Err(derive_unsupported(span, "Default", what, ty)),
+    }
+}
+
+fn derive_method(
+    name: &str,
+    params: Vec<(String, TypeExpr, Span)>,
+    ret: TypeExpr,
+    body: Expr,
+    span: Span,
+) -> FnDecl {
+    FnDecl {
+        name: name.to_string(),
+        is_async: false,
+        span,
+        type_params: Vec::new(),
+        params,
+        ret,
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(body)),
+            span,
+        },
+    }
+}
+
+fn derive_impl(type_name: &str, methods: Vec<FnDecl>, span: Span) -> Item {
+    Item::Impl(ImplDecl {
+        type_name: type_name.to_string(),
+        trait_name: None,
+        span,
+        methods,
+    })
+}
+
+fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<Item>> {
+    let names = derive_names(anns, &format!("struct `{}`", decl.name))?;
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !decl.type_params.is_empty() {
+        return Err(Diagnostic::new(
+            decl.span,
+            "E205",
+            format!(
+                "`@derive` is not supported on generic struct `{}`; write the methods manually",
+                decl.name
+            ),
+        ));
+    }
+    let span = decl.span;
+    let mut methods = Vec::new();
+    for derive in &names {
+        match derive.as_str() {
+            "Debug" => {
+                let mut parts = vec![str_ex(&format!("{} {{ ", decl.name), span)];
+                for (i, (fname, fty, _)) in decl.fields.iter().enumerate() {
+                    if i > 0 {
+                        parts.push(str_ex(", ", span));
+                    }
+                    parts.push(str_ex(&format!("{fname}: "), span));
+                    parts.push(debug_value(
+                        field_ex(name_ex("self", span), fname, span),
+                        fty,
+                        span,
+                        &format!("field `{fname}`"),
+                    )?);
+                }
+                if decl.fields.is_empty() {
+                    parts = vec![str_ex(&format!("{} {{ }}", decl.name), span)];
+                } else {
+                    parts.push(str_ex(" }", span));
+                }
+                methods.push(derive_method(
+                    "debug",
+                    vec![("self".to_string(), self_ref_ty(span), span)],
+                    named_ty("String", span),
+                    concat_ex(parts, span),
+                    span,
+                ));
+            }
+            "Eq" => {
+                let mut body = ex(ExprKind::Bool(true), span);
+                for (fname, fty, _) in &decl.fields {
+                    let cmp = eq_value(
+                        field_ex(name_ex("self", span), fname, span),
+                        field_ex(name_ex("other", span), fname, span),
+                        fty,
+                        span,
+                        &format!("field `{fname}`"),
+                    )?;
+                    body = ex(
+                        ExprKind::Binary(BinOp::And, Box::new(body), Box::new(cmp)),
+                        span,
+                    );
+                }
+                methods.push(derive_method(
+                    "eq",
+                    vec![
+                        ("self".to_string(), self_ref_ty(span), span),
+                        ("other".to_string(), self_ref_ty(span), span),
+                    ],
+                    named_ty("Bool", span),
+                    body,
+                    span,
+                ));
+            }
+            "Clone" => {
+                let mut fields = Vec::new();
+                for (fname, fty, _) in &decl.fields {
+                    let value = clone_value(
+                        field_ex(name_ex("self", span), fname, span),
+                        fty,
+                        span,
+                        &format!("field `{fname}`"),
+                    )?;
+                    fields.push((fname.clone(), value, span));
+                }
+                methods.push(derive_method(
+                    "clone",
+                    vec![("self".to_string(), self_ref_ty(span), span)],
+                    named_ty("Self", span),
+                    ex(ExprKind::StructLit(decl.name.clone(), fields), span),
+                    span,
+                ));
+            }
+            "Default" => {
+                let mut fields = Vec::new();
+                for (fname, fty, _) in &decl.fields {
+                    let value = default_value(fty, span, &format!("field `{fname}`"))?;
+                    fields.push((fname.clone(), value, span));
+                }
+                methods.push(derive_method(
+                    "default",
+                    Vec::new(),
+                    named_ty("Self", span),
+                    ex(ExprKind::StructLit(decl.name.clone(), fields), span),
+                    span,
+                ));
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(vec![derive_impl(&decl.name, methods, span)])
+}
+
+fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>> {
+    let names = derive_names(anns, &format!("enum `{}`", decl.name))?;
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !decl.type_params.is_empty() {
+        return Err(Diagnostic::new(
+            decl.span,
+            "E205",
+            format!(
+                "`@derive` is not supported on generic enum `{}`; write the methods manually",
+                decl.name
+            ),
+        ));
+    }
+    let span = decl.span;
+    // Payload bindings come out of a borrowed scrutinee, so only
+    // Copy payloads (Int/Float/Bool) can be derived; anything else
+    // is rejected here instead of failing inside generated code.
+    for derive in &names {
+        if derive == "Default" {
+            continue;
+        }
+        for (vname, payload, _) in &decl.variants {
+            for ty in payload {
+                if !is_primitive(ty) {
+                    return Err(Diagnostic::new(
+                        span,
+                        "E205",
+                        format!(
+                            "`@derive({derive})` on enum `{}` does not support variant `{vname}` with a {} payload (only Int/Float/Bool payloads); write the method manually",
+                            decl.name,
+                            ty_display(ty)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let bindings = |payload: &[TypeExpr], prefix: &str| -> Vec<String> {
+        (0..payload.len())
+            .map(|i| format!("${prefix}{i}"))
+            .collect()
+    };
+    let mut methods = Vec::new();
+    for derive in &names {
+        match derive.as_str() {
+            "Debug" => {
+                let mut arms = Vec::new();
+                for (vname, payload, _) in &decl.variants {
+                    let binds = bindings(payload, "v");
+                    let body = if payload.is_empty() {
+                        str_ex(vname, span)
+                    } else {
+                        let mut parts = vec![str_ex(&format!("{vname}("), span)];
+                        for (i, bind) in binds.iter().enumerate() {
+                            if i > 0 {
+                                parts.push(str_ex(", ", span));
+                            }
+                            parts.push(call_ex(
+                                name_ex("to_string", span),
+                                vec![name_ex(bind, span)],
+                                span,
+                            ));
+                        }
+                        parts.push(str_ex(")", span));
+                        concat_ex(parts, span)
+                    };
+                    arms.push(Arm {
+                        pattern: Pattern::Variant(vname.clone(), binds),
+                        guard: None,
+                        body: ArmBody::Expr(body),
+                        span,
+                    });
+                }
+                methods.push(derive_method(
+                    "debug",
+                    vec![("self".to_string(), self_ref_ty(span), span)],
+                    named_ty("String", span),
+                    ex(ExprKind::Match(Box::new(name_ex("self", span)), arms), span),
+                    span,
+                ));
+            }
+            "Eq" => {
+                let mut arms = Vec::new();
+                for (vname, payload, _) in &decl.variants {
+                    let binds = bindings(payload, "a");
+                    let mut cmp = ex(ExprKind::Bool(true), span);
+                    for (i, _) in payload.iter().enumerate() {
+                        cmp = ex(
+                            ExprKind::Binary(
+                                BinOp::And,
+                                Box::new(cmp),
+                                Box::new(ex(
+                                    ExprKind::Binary(
+                                        BinOp::Eq,
+                                        Box::new(name_ex(&format!("$a{i}"), span)),
+                                        Box::new(name_ex(&format!("$b{i}"), span)),
+                                    ),
+                                    span,
+                                )),
+                            ),
+                            span,
+                        );
+                    }
+                    let inner = ex(
+                        ExprKind::Match(
+                            Box::new(name_ex("other", span)),
+                            vec![
+                                Arm {
+                                    pattern: Pattern::Variant(
+                                        vname.clone(),
+                                        bindings(payload, "b"),
+                                    ),
+                                    guard: None,
+                                    body: ArmBody::Expr(cmp),
+                                    span,
+                                },
+                                Arm {
+                                    pattern: Pattern::Wildcard,
+                                    guard: None,
+                                    body: ArmBody::Expr(ex(ExprKind::Bool(false), span)),
+                                    span,
+                                },
+                            ],
+                        ),
+                        span,
+                    );
+                    arms.push(Arm {
+                        pattern: Pattern::Variant(vname.clone(), binds),
+                        guard: None,
+                        body: ArmBody::Expr(inner),
+                        span,
+                    });
+                }
+                methods.push(derive_method(
+                    "eq",
+                    vec![
+                        ("self".to_string(), self_ref_ty(span), span),
+                        ("other".to_string(), self_ref_ty(span), span),
+                    ],
+                    named_ty("Bool", span),
+                    ex(ExprKind::Match(Box::new(name_ex("self", span)), arms), span),
+                    span,
+                ));
+            }
+            "Clone" => {
+                let mut arms = Vec::new();
+                for (vname, payload, _) in &decl.variants {
+                    let binds = bindings(payload, "v");
+                    let body = call_ex(
+                        ex(
+                            ExprKind::Qualified(vec![decl.name.clone(), vname.clone()]),
+                            span,
+                        ),
+                        binds.iter().map(|b| name_ex(b, span)).collect(),
+                        span,
+                    );
+                    arms.push(Arm {
+                        pattern: Pattern::Variant(vname.clone(), binds),
+                        guard: None,
+                        body: ArmBody::Expr(body),
+                        span,
+                    });
+                }
+                methods.push(derive_method(
+                    "clone",
+                    vec![("self".to_string(), self_ref_ty(span), span)],
+                    named_ty("Self", span),
+                    ex(ExprKind::Match(Box::new(name_ex("self", span)), arms), span),
+                    span,
+                ));
+            }
+            "Default" => {
+                // The first variant, with zero payload values.
+                let (vname, payload, _) = &decl.variants[0];
+                let mut args = Vec::new();
+                for ty in payload {
+                    args.push(default_value(
+                        ty,
+                        span,
+                        &format!("variant `{vname}` payload"),
+                    )?);
+                }
+                methods.push(derive_method(
+                    "default",
+                    Vec::new(),
+                    named_ty("Self", span),
+                    call_ex(
+                        ex(
+                            ExprKind::Qualified(vec![decl.name.clone(), vname.clone()]),
+                            span,
+                        ),
+                        args,
+                        span,
+                    ),
+                    span,
+                ));
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(vec![derive_impl(&decl.name, methods, span)])
+}
+
+// ---- AST walker (post-order: children first, then the node) ----
+
+fn map_items(items: &mut [Item], f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResult<()> {
+    for item in items {
+        match item {
+            Item::Fn(decl) => map_block(&mut decl.body, f)?,
+            Item::Impl(decl) => {
+                for method in &mut decl.methods {
+                    map_block(&mut method.body, f)?;
+                }
+            }
+            Item::Const(decl) => map_expr(&mut decl.value, f)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn map_block(block: &mut Block, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResult<()> {
+    for stmt in &mut block.stmts {
+        map_stmt(stmt, f)?;
+    }
+    if let Some(tail) = &mut block.tail {
+        map_expr(tail, f)?;
+    }
+    Ok(())
+}
+
+fn map_stmt(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResult<()> {
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => map_expr(value, f),
+        Stmt::Assign { place, value, .. } => {
+            map_expr(place, f)?;
+            map_expr(value, f)
+        }
+        Stmt::Return(Some(e), _) => map_expr(e, f),
+        Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            map_expr(cond, f)?;
+            map_block(then, f)?;
+            match els {
+                Some(els) => match &mut **els {
+                    StmtOrBlock::Block(b) => map_block(b, f),
+                    StmtOrBlock::If(s) => map_stmt(s, f),
+                },
+                None => Ok(()),
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            map_expr(cond, f)?;
+            map_block(body, f)
+        }
+        Stmt::For { from, to, body, .. } => {
+            map_expr(from, f)?;
+            map_expr(to, f)?;
+            map_block(body, f)
+        }
+        Stmt::ForEach { iter, body, .. } => {
+            map_expr(iter, f)?;
+            map_block(body, f)
+        }
+        Stmt::Expr(e) => map_expr(e, f),
+    }
+}
+
+fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResult<()> {
+    match &mut e.kind {
+        ExprKind::Unary(_, inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Field(inner, _) => map_expr(inner, f)?,
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            map_expr(a, f)?;
+            map_expr(b, f)?;
+        }
+        ExprKind::Call(callee, args) => {
+            map_expr(callee, f)?;
+            for arg in args {
+                map_expr(arg, f)?;
+            }
+        }
+        ExprKind::GenericCall(_, _, args) => {
+            for arg in args {
+                map_expr(arg, f)?;
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, value, _) in fields {
+                map_expr(value, f)?;
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for item in items {
+                map_expr(item, f)?;
+            }
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => map_expr(body, f)?,
+        ExprKind::If(cond, then, els) => {
+            map_expr(cond, f)?;
+            map_block(then, f)?;
+            map_block(els, f)?;
+        }
+        ExprKind::Match(scrutinee, arms) => {
+            map_expr(scrutinee, f)?;
+            for arm in arms {
+                if let Some(guard) = &mut arm.guard {
+                    map_expr(guard, f)?;
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(body) => map_expr(body, f)?,
+                    ArmBody::Block(body) => map_block(body, f)?,
+                }
+            }
+        }
+        ExprKind::Block(block) | ExprKind::Defer(block) => map_block(block, f)?,
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &mut arm.kind {
+                    SelectArmKind::Recv { channel, .. } => map_expr(channel, f)?,
+                    SelectArmKind::Timeout(ms) => map_expr(ms, f)?,
+                    SelectArmKind::Default => {}
+                }
+                map_block(&mut arm.body, f)?;
+            }
+        }
+        ExprKind::Guard { cond, els } => {
+            map_expr(cond, f)?;
+            map_block(els, f)?;
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::Qualified(_) => {}
+    }
+    f(e)
+}
+
+// ---- macro substitution with hygiene for template-bound names ----
+
+struct Subst<'a> {
+    args: &'a std::collections::HashMap<String, Expr>,
+    /// Template-bound name -> fresh name, innermost last.
+    renames: Vec<(String, String)>,
+    counter: &'a mut usize,
+}
+
+impl Subst<'_> {
+    fn fresh(&mut self, name: &str) -> String {
+        *self.counter += 1;
+        format!("$h{}${name}", self.counter)
+    }
+    fn renamed(&self, name: &str) -> Option<String> {
+        self.renames
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, fresh)| fresh.clone())
+    }
+    fn bind(&mut self, name: &str) -> String {
+        if name == "_" {
+            return name.to_string();
+        }
+        let fresh = self.fresh(name);
+        self.renames.push((name.to_string(), fresh.clone()));
+        fresh
+    }
+
+    fn expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Name(name) = &e.kind {
+            if let Some(fresh) = self.renamed(name) {
+                e.kind = ExprKind::Name(fresh);
+                return;
+            }
+            if let Some(arg) = self.args.get(name) {
+                let span = e.span;
+                *e = arg.clone();
+                e.span = span;
+                return;
+            }
+            // A free name in the template resolves at the call site
+            // (documented); only template-bound names are hygienic.
+            return;
+        }
+        match &mut e.kind {
+            ExprKind::Unary(_, inner)
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner)
+            | ExprKind::Field(inner, _) => self.expr(inner),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            ExprKind::Call(callee, args) => {
+                self.expr(callee);
+                for arg in args {
+                    self.expr(arg);
+                }
+            }
+            ExprKind::GenericCall(_, _, args) => {
+                for arg in args {
+                    self.expr(arg);
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, value, _) in fields {
+                    self.expr(value);
+                }
+            }
+            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+                for item in items {
+                    self.expr(item);
+                }
+            }
+            ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
+                let mark = self.renames.len();
+                for (pname, _, _) in params.iter_mut() {
+                    *pname = self.bind(pname);
+                }
+                self.expr(body);
+                self.renames.truncate(mark);
+            }
+            ExprKind::If(cond, then, els) => {
+                self.expr(cond);
+                self.block(then);
+                self.block(els);
+            }
+            ExprKind::Match(scrutinee, arms) => {
+                self.expr(scrutinee);
+                for arm in arms {
+                    let mark = self.renames.len();
+                    let mut bound = Vec::new();
+                    collect_pattern_bindings(&arm.pattern, &mut bound);
+                    for name in &bound {
+                        self.bind(name);
+                    }
+                    rename_pattern(&mut arm.pattern, self);
+                    if let Some(guard) = &mut arm.guard {
+                        self.expr(guard);
+                    }
+                    match &mut arm.body {
+                        ArmBody::Expr(body) => self.expr(body),
+                        ArmBody::Block(body) => self.block(body),
+                    }
+                    self.renames.truncate(mark);
+                }
+            }
+            ExprKind::Block(block) | ExprKind::Defer(block) => self.block(block),
+            ExprKind::Select(arms) => {
+                for arm in arms {
+                    let mark = self.renames.len();
+                    match &mut arm.kind {
+                        SelectArmKind::Recv { binding, channel } => {
+                            self.expr(channel);
+                            if let Some(binding) = binding {
+                                *binding = self.bind(binding);
+                            }
+                        }
+                        SelectArmKind::Timeout(ms) => self.expr(ms),
+                        SelectArmKind::Default => {}
+                    }
+                    self.block(&mut arm.body);
+                    self.renames.truncate(mark);
+                }
+            }
+            ExprKind::Guard { cond, els } => {
+                self.expr(cond);
+                self.block(els);
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Name(_)
+            | ExprKind::Qualified(_) => {}
+        }
+    }
+
+    fn block(&mut self, block: &mut Block) {
+        let mark = self.renames.len();
+        for stmt in &mut block.stmts {
+            self.stmt(stmt);
+        }
+        if let Some(tail) = &mut block.tail {
+            self.expr(tail);
+        }
+        self.renames.truncate(mark);
+    }
+
+    fn stmt(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                self.expr(value);
+                *name = self.bind(name);
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                self.expr(value);
+                for name in names.iter_mut() {
+                    *name = self.bind(name);
+                }
+            }
+            Stmt::Assign { place, value, .. } => {
+                self.expr(place);
+                self.expr(value);
+            }
+            Stmt::Return(Some(e), _) => self.expr(e),
+            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                self.expr(cond);
+                self.block(then);
+                if let Some(els) = els {
+                    match &mut **els {
+                        StmtOrBlock::Block(b) => self.block(b),
+                        StmtOrBlock::If(s) => self.stmt(s),
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            Stmt::For {
+                name,
+                from,
+                to,
+                body,
+                ..
+            } => {
+                self.expr(from);
+                self.expr(to);
+                let mark = self.renames.len();
+                *name = self.bind(name);
+                self.block(body);
+                self.renames.truncate(mark);
+            }
+            Stmt::ForEach {
+                name, iter, body, ..
+            } => {
+                self.expr(iter);
+                let mark = self.renames.len();
+                *name = self.bind(name);
+                self.block(body);
+                self.renames.truncate(mark);
+            }
+            Stmt::Expr(e) => self.expr(e),
+        }
+    }
+}
+
+fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Binding(name) => {
+            if name != "_" && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        Pattern::Variant(_, binds) => {
+            for bind in binds {
+                if bind != "_" && !out.contains(bind) {
+                    out.push(bind.clone());
+                }
+            }
+        }
+        Pattern::Tuple(pats) | Pattern::Or(pats) => {
+            for pat in pats {
+                collect_pattern_bindings(pat, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) => {}
+    }
+}
+
+fn rename_pattern(pattern: &mut Pattern, subst: &mut Subst) {
+    match pattern {
+        Pattern::Binding(name) => {
+            if let Some(fresh) = subst.renamed(name) {
+                *name = fresh;
+            }
+        }
+        Pattern::Variant(_, binds) => {
+            for bind in binds {
+                if let Some(fresh) = subst.renamed(bind) {
+                    *bind = fresh;
+                }
+            }
+        }
+        Pattern::Tuple(pats) | Pattern::Or(pats) => {
+            for pat in pats {
+                rename_pattern(pat, subst);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) => {}
+    }
+}
+
+// ---- expansion driver ----
+
+struct Expander {
+    macros: std::collections::HashMap<String, MacroDecl>,
+    structs: std::collections::HashMap<String, Vec<String>>,
+    enums: std::collections::HashMap<String, Vec<String>>,
+    depth: usize,
+    counter: usize,
+}
+
+const MAX_MACRO_DEPTH: usize = 64;
+
+impl Expander {
+    fn expand_node(&mut self, e: &mut Expr) -> PResult<()> {
+        let (name, args) = match &e.kind {
+            ExprKind::Call(callee, args) => match &callee.kind {
+                ExprKind::Name(name) if name.starts_with("$macro$") => {
+                    (name["$macro$".len()..].to_string(), args.clone())
+                }
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let span = e.span;
+        if args
+            .iter()
+            .any(|a| matches!(&a.kind, ExprKind::StructLit(n, _) if n == "$named"))
+        {
+            return Err(Diagnostic::new(
+                span,
+                "E205",
+                format!("named arguments are not supported in `{name}!(...)` invocations"),
+            ));
+        }
+        if REFLECTION_FORMS.contains(&name.as_str()) {
+            *e = self.reflection(&name, &args, span)?;
+            return Ok(());
+        }
+        let decl = match self.macros.get(&name) {
+            Some(decl) => decl.clone(),
+            None => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E205",
+                    format!(
+                        "unknown macro `{name}!`; define it in this file with `macro {name}(...) => ...;` before use"
+                    ),
+                ))
+            }
+        };
+        if args.len() != decl.params.len() {
+            return Err(Diagnostic::new(
+                span,
+                "E205",
+                format!(
+                    "macro `{name}!` takes {} argument(s), found {}",
+                    decl.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        if self.depth >= MAX_MACRO_DEPTH {
+            return Err(Diagnostic::new(
+                span,
+                "E205",
+                format!(
+                    "macro expansion too deep (limit {MAX_MACRO_DEPTH}); macro `{name}!` probably expands to itself"
+                ),
+            ));
+        }
+        let arg_map: std::collections::HashMap<String, Expr> =
+            decl.params.iter().cloned().zip(args).collect();
+        let mut template = decl.body.clone();
+        // Diagnostics inside an expansion point at the invocation.
+        set_expr_spans(&mut template, span);
+        {
+            let mut subst = Subst {
+                args: &arg_map,
+                renames: Vec::new(),
+                counter: &mut self.counter,
+            };
+            subst.expr(&mut template);
+        }
+        *e = template;
+        self.depth += 1;
+        let result = map_expr(e, &mut |node| self.expand_node(node));
+        self.depth -= 1;
+        result
+    }
+
+    fn reflection(&self, form: &str, args: &[Expr], span: Span) -> PResult<Expr> {
+        let type_name = match args.first() {
+            Some(arg) => match &arg.kind {
+                ExprKind::Name(name) => name.clone(),
+                _ => {
+                    return Err(Diagnostic::new(
+                        arg.span,
+                        "E205",
+                        format!("`{form}!(...)` takes a type name, as in `{form}!(Point)`"),
+                    ))
+                }
+            },
+            None => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E205",
+                    format!("`{form}!(...)` takes a type name, as in `{form}!(Point)`"),
+                ))
+            }
+        };
+        let fields = self.structs.get(&type_name);
+        let variants = self.enums.get(&type_name);
+        let unknown = || {
+            Diagnostic::new(
+                span,
+                "E205",
+                format!(
+                    "reflection cannot see type `{type_name}`; it must be a struct, enum or class defined in the same file"
+                ),
+            )
+        };
+        let string_list = |names: &[String]| {
+            ex(
+                ExprKind::ListLit(names.iter().map(|n| str_ex(n, span)).collect()),
+                span,
+            )
+        };
+        match form {
+            "field_names" | "field_count" | "has_field" => {
+                let fields = match fields {
+                    Some(fields) => fields,
+                    None if variants.is_some() => {
+                        return Err(Diagnostic::new(
+                            span,
+                            "E205",
+                            format!(
+                                "`{type_name}` is an enum; use `variant_names!({type_name})` / `variant_count!({type_name})`"
+                            ),
+                        ))
+                    }
+                    None => return Err(unknown()),
+                };
+                match form {
+                    "field_names" => {
+                        check_reflection_arity(form, args, 1, span)?;
+                        Ok(string_list(fields))
+                    }
+                    "field_count" => {
+                        check_reflection_arity(form, args, 1, span)?;
+                        Ok(ex(ExprKind::Int(fields.len() as i64), span))
+                    }
+                    _ => {
+                        check_reflection_arity(form, args, 2, span)?;
+                        match &args[1].kind {
+                            ExprKind::Str(field) => {
+                                Ok(ex(ExprKind::Bool(fields.iter().any(|f| f == field)), span))
+                            }
+                            _ => Err(Diagnostic::new(
+                                args[1].span,
+                                "E205",
+                                "`has_field!(T, \"field\")` takes a string literal field name",
+                            )),
+                        }
+                    }
+                }
+            }
+            "variant_names" | "variant_count" => {
+                let variants = match variants {
+                    Some(variants) => variants,
+                    None if fields.is_some() => {
+                        return Err(Diagnostic::new(
+                            span,
+                            "E205",
+                            format!(
+                                "`{type_name}` is a struct; use `field_names!({type_name})` / `field_count!({type_name})`"
+                            ),
+                        ))
+                    }
+                    None => return Err(unknown()),
+                };
+                check_reflection_arity(form, args, 1, span)?;
+                if form == "variant_names" {
+                    Ok(string_list(variants))
+                } else {
+                    Ok(ex(ExprKind::Int(variants.len() as i64), span))
+                }
+            }
+            "type_name" => {
+                check_reflection_arity(form, args, 1, span)?;
+                if fields.is_none() && variants.is_none() {
+                    return Err(unknown());
+                }
+                Ok(str_ex(&type_name, span))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn check_reflection_arity(form: &str, args: &[Expr], want: usize, span: Span) -> PResult<()> {
+    if args.len() != want {
+        return Err(Diagnostic::new(
+            span,
+            "E205",
+            format!(
+                "`{form}!(...)` takes {want} argument(s), found {}",
+                args.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn set_expr_spans(e: &mut Expr, span: Span) {
+    e.span = span;
+    match &mut e.kind {
+        ExprKind::Unary(_, inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Field(inner, _) => set_expr_spans(inner, span),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            set_expr_spans(a, span);
+            set_expr_spans(b, span);
+        }
+        ExprKind::Call(callee, args) => {
+            set_expr_spans(callee, span);
+            for arg in args {
+                set_expr_spans(arg, span);
+            }
+        }
+        ExprKind::GenericCall(_, _, args) => {
+            for arg in args {
+                set_expr_spans(arg, span);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, value, fspan) in fields {
+                *fspan = span;
+                set_expr_spans(value, span);
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for item in items {
+                set_expr_spans(item, span);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
+            for (_, _, pspan) in params {
+                *pspan = span;
+            }
+            set_expr_spans(body, span);
+        }
+        ExprKind::If(cond, then, els) => {
+            set_expr_spans(cond, span);
+            set_block_spans(then, span);
+            set_block_spans(els, span);
+        }
+        ExprKind::Match(scrutinee, arms) => {
+            set_expr_spans(scrutinee, span);
+            for arm in arms {
+                arm.span = span;
+                if let Some(guard) = &mut arm.guard {
+                    set_expr_spans(guard, span);
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(body) => set_expr_spans(body, span),
+                    ArmBody::Block(body) => set_block_spans(body, span),
+                }
+            }
+        }
+        ExprKind::Block(block) | ExprKind::Defer(block) => set_block_spans(block, span),
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                arm.span = span;
+                match &mut arm.kind {
+                    SelectArmKind::Recv { channel, .. } => set_expr_spans(channel, span),
+                    SelectArmKind::Timeout(ms) => set_expr_spans(ms, span),
+                    SelectArmKind::Default => {}
+                }
+                set_block_spans(&mut arm.body, span);
+            }
+        }
+        ExprKind::Guard { cond, els } => {
+            set_expr_spans(cond, span);
+            set_block_spans(els, span);
+        }
+        _ => {}
+    }
+}
+
+fn set_block_spans(block: &mut Block, span: Span) {
+    block.span = span;
+    for stmt in &mut block.stmts {
+        set_stmt_spans(stmt, span);
+    }
+    if let Some(tail) = &mut block.tail {
+        set_expr_spans(tail, span);
+    }
+}
+
+fn set_stmt_spans(stmt: &mut Stmt, span: Span) {
+    match stmt {
+        Stmt::Let { span: s, value, .. } | Stmt::LetTuple { span: s, value, .. } => {
+            *s = span;
+            set_expr_spans(value, span);
+        }
+        Stmt::Assign {
+            place,
+            value,
+            span: s,
+            ..
+        } => {
+            *s = span;
+            set_expr_spans(place, span);
+            set_expr_spans(value, span);
+        }
+        Stmt::Return(Some(e), s) => {
+            *s = span;
+            set_expr_spans(e, span);
+        }
+        Stmt::Return(None, s) | Stmt::Break(s) | Stmt::Continue(s) => *s = span,
+        Stmt::If {
+            cond,
+            then,
+            els,
+            span: s,
+        } => {
+            *s = span;
+            set_expr_spans(cond, span);
+            set_block_spans(then, span);
+            if let Some(els) = els {
+                match &mut **els {
+                    StmtOrBlock::Block(b) => set_block_spans(b, span),
+                    StmtOrBlock::If(inner) => set_stmt_spans(inner, span),
+                }
+            }
+        }
+        Stmt::While {
+            cond,
+            body,
+            span: s,
+        } => {
+            *s = span;
+            set_expr_spans(cond, span);
+            set_block_spans(body, span);
+        }
+        Stmt::For {
+            span: s,
+            from,
+            to,
+            body,
+            ..
+        } => {
+            *s = span;
+            set_expr_spans(from, span);
+            set_expr_spans(to, span);
+            set_block_spans(body, span);
+        }
+        Stmt::ForEach {
+            span: s,
+            iter,
+            body,
+            ..
+        } => {
+            *s = span;
+            set_expr_spans(iter, span);
+            set_block_spans(body, span);
+        }
+        Stmt::Expr(e) => set_expr_spans(e, span),
+    }
+}
+
+// ---- named / default arguments ----
+
+fn is_named_arg(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::StructLit(name, _) if name == "$named")
+}
+
+fn resolve_call_args(
+    fname: &str,
+    params: &[(String, Option<Expr>)],
+    args: &mut Vec<Expr>,
+    span: Span,
+) -> PResult<()> {
+    let mut slots: Vec<Option<Expr>> = vec![None; params.len()];
+    let mut positional = 0usize;
+    let mut seen_named = false;
+    for arg in args.drain(..) {
+        if is_named_arg(&arg) {
+            seen_named = true;
+            let (aname, value, aspan) = match arg.kind {
+                ExprKind::StructLit(_, mut fields) => {
+                    let (n, v, s) = fields.remove(0);
+                    (n, v, s)
+                }
+                _ => unreachable!(),
+            };
+            let index = match params.iter().position(|(p, _)| *p == aname) {
+                Some(index) => index,
+                None => {
+                    return Err(Diagnostic::new(
+                        aspan,
+                        "E205",
+                        format!("`{fname}` has no parameter named `{aname}`"),
+                    ))
+                }
+            };
+            if slots[index].is_some() {
+                return Err(Diagnostic::new(
+                    aspan,
+                    "E205",
+                    format!("argument `{aname}` of `{fname}` is given more than once"),
+                ));
+            }
+            slots[index] = Some(value);
+        } else {
+            if seen_named {
+                return Err(Diagnostic::new(
+                    arg.span,
+                    "E205",
+                    "positional arguments cannot follow named arguments",
+                ));
+            }
+            if positional >= params.len() {
+                return Err(Diagnostic::new(
+                    span,
+                    "E205",
+                    format!("`{fname}` takes {} argument(s), found more", params.len()),
+                ));
+            }
+            slots[positional] = Some(arg);
+            positional += 1;
+        }
+    }
+    let mut resolved = Vec::with_capacity(params.len());
+    for ((pname, default), slot) in params.iter().zip(slots) {
+        match (slot, default) {
+            (Some(value), _) => resolved.push(value),
+            (None, Some(default)) => resolved.push(default.clone()),
+            (None, None) => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E205",
+                    format!("missing argument `{pname}` in call to `{fname}`"),
+                ))
+            }
+        }
+    }
+    *args = resolved;
+    Ok(())
+}
+
+fn check_default_const_form(
+    e: &Expr,
+    const_names: &std::collections::HashSet<String>,
+) -> PResult<()> {
+    let ok = match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Qualified(_) => true,
+        ExprKind::Name(name) => const_names.contains(name),
+        ExprKind::Unary(UnOp::Neg | UnOp::Not | UnOp::BitNot, inner) => {
+            return check_default_const_form(inner, const_names)
+        }
+        ExprKind::Binary(_, a, b) => {
+            check_default_const_form(a, const_names)?;
+            return check_default_const_form(b, const_names);
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for item in items {
+                check_default_const_form(item, const_names)?;
+            }
+            true
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(
+            e.span,
+            "E205",
+            "a default parameter value must be a constant expression (literal, same-file `const`, or arithmetic on those); it is inserted at each call site",
+        ))
+    }
+}
+
+impl Parser {
+    /// Expand macros/reflection, then resolve named/default
+    /// arguments, in one parsed file. Runs before checking.
+    fn expand_program(&mut self, mut items: Vec<Item>) -> PResult<Vec<Item>> {
+        // Declared top-level names in this file (for macro collisions
+        // and default-value const references).
+        let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut const_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut structs: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut enums: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for item in &items {
+            match item {
+                Item::Fn(decl) => {
+                    declared.insert(decl.name.clone());
+                }
+                Item::Struct(decl) => {
+                    declared.insert(decl.name.clone());
+                    structs
+                        .entry(decl.name.clone())
+                        .or_insert_with(|| decl.fields.iter().map(|(n, _, _)| n.clone()).collect());
+                }
+                Item::Enum(decl) => {
+                    declared.insert(decl.name.clone());
+                    enums.entry(decl.name.clone()).or_insert_with(|| {
+                        decl.variants.iter().map(|(n, _, _)| n.clone()).collect()
+                    });
+                }
+                Item::Const(decl) => {
+                    if !decl.name.starts_with('$') {
+                        declared.insert(decl.name.clone());
+                        const_names.insert(decl.name.clone());
+                    }
+                }
+                Item::Trait(decl) => {
+                    declared.insert(decl.name.clone());
+                }
+                Item::TypeAlias(decl) => {
+                    declared.insert(decl.name.clone());
+                }
+                Item::Import(..) | Item::Impl(_) => {}
+            }
+        }
+        let mut macros: std::collections::HashMap<String, MacroDecl> =
+            std::collections::HashMap::new();
+        for decl in std::mem::take(&mut self.macros) {
+            if REFLECTION_FORMS.contains(&decl.name.as_str()) {
+                return Err(Diagnostic::new(
+                    decl.span,
+                    "E205",
+                    format!(
+                        "`{}` is a built-in reflection form and cannot be redefined as a macro",
+                        decl.name
+                    ),
+                ));
+            }
+            if declared.contains(&decl.name) {
+                return Err(Diagnostic::new(
+                    decl.span,
+                    "E205",
+                    format!(
+                        "macro `{}` collides with the top-level declaration of the same name in this file",
+                        decl.name
+                    ),
+                ));
+            }
+            if macros.insert(decl.name.clone(), decl.clone()).is_some() {
+                return Err(Diagnostic::new(
+                    decl.span,
+                    "E205",
+                    format!("duplicate macro definition `{}`", decl.name),
+                ));
+            }
+        }
+        let mut expander = Expander {
+            macros,
+            structs,
+            enums,
+            depth: 0,
+            counter: 0,
+        };
+        map_items(&mut items, &mut |node| expander.expand_node(node))?;
+        // Defaults may themselves use macros/reflection.
+        for params in self.fn_sigs.values_mut() {
+            for (_, default) in params.iter_mut() {
+                if let Some(default) = default {
+                    map_expr(default, &mut |node| expander.expand_node(node))?;
+                    check_default_const_form(default, &const_names)?;
+                }
+            }
+        }
+        // Named/default argument resolution.
+        let sigs = self.fn_sigs.clone();
+        map_items(&mut items, &mut |node| {
+            let span = node.span;
+            match &mut node.kind {
+                ExprKind::Call(callee, args) => {
+                    let has_named = args.iter().any(is_named_arg);
+                    match &callee.kind {
+                        ExprKind::Name(name) => {
+                            if let Some(params) = sigs.get(name) {
+                                if has_named || params.iter().any(|(_, d)| d.is_some()) {
+                                    let name = name.clone();
+                                    let params = params.clone();
+                                    resolve_call_args(&name, &params, args, span)?;
+                                }
+                            } else if has_named {
+                                return Err(Diagnostic::new(
+                                    span,
+                                    "E205",
+                                    format!(
+                                        "named arguments are only supported for free functions defined in the same file; `{name}` is not one (builtins, closures and imported functions take positional arguments)"
+                                    ),
+                                ));
+                            }
+                        }
+                        ExprKind::Field(_, method) => {
+                            if has_named {
+                                return Err(Diagnostic::new(
+                                    span,
+                                    "E205",
+                                    format!(
+                                        "named arguments are not supported for method calls (`{method}`); pass arguments positionally"
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {
+                            if has_named {
+                                return Err(Diagnostic::new(
+                                    span,
+                                    "E205",
+                                    "named arguments are only supported for free functions defined in the same file",
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                ExprKind::GenericCall(name, _, args) => {
+                    let has_named = args.iter().any(is_named_arg);
+                    if let Some(params) = sigs.get(name) {
+                        if has_named || params.iter().any(|(_, d)| d.is_some()) {
+                            let name = name.clone();
+                            let params = params.clone();
+                            resolve_call_args(&name, &params, args, span)?;
+                        }
+                    } else if has_named {
+                        return Err(Diagnostic::new(
+                            span,
+                            "E205",
+                            format!(
+                                "named arguments are only supported for free functions defined in the same file; `{name}` is not one"
+                            ),
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        })?;
+        // No expansion marker may survive: a stray one means a named
+        // argument ended up outside a call (e.g. through a macro).
+        map_items(&mut items, &mut |node| {
+            match &node.kind {
+            ExprKind::StructLit(name, _) if name == "$named" => Err(Diagnostic::new(
+                node.span,
+                "E205",
+                "misplaced named argument; `name: value` is only allowed in a call to a free function defined in the same file",
+            )),
+            ExprKind::Name(name) if name.starts_with("$macro$") => Err(Diagnostic::new(
+                node.span,
+                "E205",
+                "unexpanded macro invocation",
+            )),
+            _ => Ok(()),
+        }
+        })?;
+        Ok(items)
+    }
+}
+
+/// Move a span parsed from an f-string fragment to its real location.
+/// `base` is the span of the fragment's first character.
+fn shift_span(span: &mut Span, base: Span) {
+    if span.line <= 1 {
+        span.col += base.col - 1;
+    }
+    span.line += base.line - 1;
+}
+
+fn shift_expr_spans(e: &mut Expr, base: Span) {
+    shift_span(&mut e.span, base);
+    match &mut e.kind {
+        ExprKind::Unary(_, inner) | ExprKind::Try(inner) | ExprKind::Await(inner) => {
+            shift_expr_spans(inner, base)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            shift_expr_spans(a, base);
+            shift_expr_spans(b, base);
+        }
+        ExprKind::Call(callee, args) => {
+            shift_expr_spans(callee, base);
+            for a in args {
+                shift_expr_spans(a, base);
+            }
+        }
+        ExprKind::Field(inner, _) => shift_expr_spans(inner, base),
+        ExprKind::StructLit(_, fields) => {
+            for (_, v, fspan) in fields {
+                shift_span(fspan, base);
+                shift_expr_spans(v, base);
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for i in items {
+                shift_expr_spans(i, base);
+            }
+        }
+        ExprKind::GenericCall(_, _, args) => {
+            for a in args {
+                shift_expr_spans(a, base);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
+            for (_, _, pspan) in params {
+                shift_span(pspan, base);
+            }
+            shift_expr_spans(body, base);
+        }
+        ExprKind::If(cond, then, els) => {
+            shift_expr_spans(cond, base);
+            shift_block_spans(then, base);
+            shift_block_spans(els, base);
+        }
+        ExprKind::Match(scrut, arms) => {
+            shift_expr_spans(scrut, base);
+            for arm in arms {
+                shift_span(&mut arm.span, base);
+                if let Some(g) = &mut arm.guard {
+                    shift_expr_spans(g, base);
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(e) => shift_expr_spans(e, base),
+                    ArmBody::Block(b) => shift_block_spans(b, base),
+                }
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Defer(b) => shift_block_spans(b, base),
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                shift_span(&mut arm.span, base);
+                match &mut arm.kind {
+                    SelectArmKind::Recv { channel, .. } => shift_expr_spans(channel, base),
+                    SelectArmKind::Timeout(ms) => shift_expr_spans(ms, base),
+                    SelectArmKind::Default => {}
+                }
+                shift_block_spans(&mut arm.body, base);
+            }
+        }
+        ExprKind::Guard { cond, els } => {
+            shift_expr_spans(cond, base);
+            shift_block_spans(els, base);
+        }
+        _ => {}
+    }
+}
+
+fn shift_block_spans(b: &mut Block, base: Span) {
+    shift_span(&mut b.span, base);
+    for stmt in &mut b.stmts {
+        shift_stmt_spans(stmt, base);
+    }
+    if let Some(tail) = &mut b.tail {
+        shift_expr_spans(tail, base);
+    }
+}
+
+fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
+    match stmt {
+        Stmt::Let { span, value, .. } | Stmt::LetTuple { span, value, .. } => {
+            shift_span(span, base);
+            shift_expr_spans(value, base);
+        }
+        Stmt::Assign {
+            place, value, span, ..
+        } => {
+            shift_span(span, base);
+            shift_expr_spans(place, base);
+            shift_expr_spans(value, base);
+        }
+        Stmt::Return(Some(e), span) => {
+            shift_span(span, base);
+            shift_expr_spans(e, base);
+        }
+        Stmt::Return(None, span) | Stmt::Break(span) | Stmt::Continue(span) => {
+            shift_span(span, base);
+        }
+        Stmt::If {
+            cond,
+            then,
+            els,
+            span,
+        } => {
+            shift_span(span, base);
+            shift_expr_spans(cond, base);
+            shift_block_spans(then, base);
+            if let Some(e) = els {
+                match &mut **e {
+                    StmtOrBlock::Block(b) => shift_block_spans(b, base),
+                    StmtOrBlock::If(s) => shift_stmt_spans(s, base),
+                }
+            }
+        }
+        Stmt::While { cond, body, span } => {
+            shift_span(span, base);
+            shift_expr_spans(cond, base);
+            shift_block_spans(body, base);
+        }
+        Stmt::For {
+            span,
+            from,
+            to,
+            body,
+            ..
+        } => {
+            shift_span(span, base);
+            shift_expr_spans(from, base);
+            shift_expr_spans(to, base);
+            shift_block_spans(body, base);
+        }
+        Stmt::ForEach {
+            span, iter, body, ..
+        } => {
+            shift_span(span, base);
+            shift_expr_spans(iter, base);
+            shift_block_spans(body, base);
+        }
+        Stmt::Expr(e) => shift_expr_spans(e, base),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    fn parse(src: &str) -> Program {
+        Parser::new(lex(src).unwrap()).parse_program().unwrap()
+    }
+
+    #[test]
+    fn parses_hello() {
+        let p = parse("fn main() -> Int { println(\"hi\"); return 0; }");
+        assert_eq!(p.items.len(), 1);
+    }
+
+    #[test]
+    fn missing_semi_is_e002() {
+        let err = Parser::new(lex("fn main() -> Int { let x = 1 return x; }").unwrap())
+            .parse_program()
+            .unwrap_err();
+        assert_eq!(err.code, "E002");
+    }
+
+    #[test]
+    fn parses_async_defer_select_guard() {
+        let p = parse(
+            "async fn f(x: Int) -> Int { return x; } \
+             fn g() async -> Int { return 1; } \
+             trait T { async fn m(self: Self) -> Int; } \
+             async fn main() -> Int { \
+                 defer { println(1); } \
+                 guard true else { return 1; } \
+                 let ch: Channel<Int> = channel(1); \
+                 select { v = ch.recv() => { println(2); }, \
+                          timeout(5) => { println(3); }, } \
+                 let h: async fn(Int) -> Int = \
+                     async |x: Int| -> Int { return x; }; \
+                 println(await f(1)); \
+                 println(await h(2)); \
+                 return 0; \
+             }",
+        );
+        assert_eq!(p.items.len(), 4);
+        // Both async spellings set the same flag.
+        for item in &p.items[..2] {
+            match item {
+                crate::ast::Item::Fn(f) => assert!(f.is_async),
+                _ => panic!("expected fn"),
+            }
+        }
+    }
+
+    #[test]
+    fn expands_macros_derive_reflection_and_named_args() {
+        let p = parse(
+            "@derive(Debug, Default) struct P { x: Int } \
+             macro twice(v) => v + v; \
+             fn add(a: Int, b: Int = 2) -> Int { return a + b; } \
+             fn main() -> Int { \
+                 let names: List<String> = field_names!(P); \
+                 return twice!(add(b: 3, a: 1)) + field_count!(P); \
+             }",
+        );
+        // struct + derive impl + add + main; the macro is gone.
+        assert_eq!(p.items.len(), 4);
+        assert!(matches!(&p.items[1], Item::Impl(im) if im.methods.len() == 2));
+    }
+
+    #[test]
+    fn metaprogramming_errors_are_e205() {
+        for src in [
+            "@nope fn main() -> Int { return 0; }",
+            "fn main() -> Int { return nope!(1); }",
+            "macro m(x) => m!(x); fn main() -> Int { return m!(1); }",
+            "fn f(a: Int) -> Int { return a; } fn main() -> Int { return f(b: 1); }",
+            "@derive(Hash) struct P { x: Int } fn main() -> Int { return 0; }",
+            "fn main() -> Int { return field_count!(Nope); }",
+        ] {
+            let err = Parser::new(lex(src).unwrap()).parse_program().unwrap_err();
+            assert_eq!(err.code, "E205", "{src}");
+        }
+    }
+
+    #[test]
+    fn struct_lit_vs_if_block() {
+        let p = parse(
+            "struct P { x: Int } fn main() -> Int { let p: P = P { x: 1 }; if p.x > 0 { return 1; } return 0; }",
+        );
+        assert_eq!(p.items.len(), 2);
+    }
+}

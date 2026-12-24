@@ -1,0 +1,78 @@
+type Score = Int;
+struct Point { x: Int, y: Int }
+impl Point {
+    fn norm(self: &Self) -> Int { return self.x * self.x + self.y * self.y; }
+    fn origin() -> Self { return Point { x: 0, y: 0 }; }
+    fn shift(self: &mut Self, dx: Int) -> Unit { self.x += dx; }
+}
+fn parse_positive(s: &String) -> Result<Int, String> {
+    if s.len() == 0 { return Result::Err("empty"); }
+    return Result::Ok(s.byte_at(0) - 48);
+}
+fn run() -> Result<Int, String> {
+    let n: Int = parse_positive(&"7")?;
+    return Result::Ok(n * 6);
+}
+fn maybe(x: Int) -> Option<Int> {
+    if x > 0 { return Option::Some(x); }
+    return Option::None;
+}
+fn unwrap_or_zero(x: Int) -> Option<Int> {
+    let v: Int = maybe(x)?;
+    return Option::Some(v + 1);
+}
+fn main() -> Int {
+    var p: Point = Point::origin();
+    p.shift(3);
+    p.y = 4;
+    println(p.norm());
+    let pair: (Int, String) = (40, "two");
+    println(pair.0);
+    let (a, b) = pair;
+    println(a + 2);
+    println(b);
+    var total: Score = 0;
+    for i in 1..=4 { total += i; }
+    println(total);
+    let xs: List<Int> = [5, 6, 7];
+    var sum: Int = 0;
+    for x in xs { sum += x; }
+    println(sum);
+    var count: Int = 0;
+    loop {
+        count += 1;
+        if count >= 3 { break; }
+    }
+    println(count);
+    println((0xF0 & 0x3C) | 3);
+    println(1 << 10);
+    println(0 - 256 >> 4);
+    println(~0);
+    println(5 ^ 3);
+    match run() {
+        Ok(v) => println(v),
+        Err(e) => println(e),
+    };
+    match unwrap_or_zero(0 - 1) {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    let label: Int = match 3 {
+        1 | 2 => 10,
+        n if n > 2 => 20,
+        _ => 30,
+    };
+    println(label);
+    let t: (Int, Int) = (1, 9);
+    let word: String = match t {
+        (1, y) if y > 5 => "big",
+        (x, _) => "small",
+    };
+    println(word);
+    let name: String = "yev";
+    println(f"lang={name} sum={sum} ok={true} pi={3.5}");
+    var s: String = "a";
+    s += "b";
+    println(s);
+    return 0;
+}

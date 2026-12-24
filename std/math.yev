@@ -1,0 +1,346 @@
+// YEV standard library: math (written in YEV).
+//
+// Overflow policy: Int arithmetic in YEV aborts on overflow, so every
+// function here that can overflow SATURATES to Int::MAX / Int::MIN
+// instead of crashing or wrapping. The one exception is a result that
+// is exactly representable (e.g. pow(-2, 63) == Int::MIN).
+
+const MATH_INT_MAX: Int = 9223372036854775807;
+const MATH_INT_MIN: Int = 0 - 9223372036854775807 - 1;
+
+// Saturating absolute value: abs(Int::MIN) == Int::MAX (the true value
+// 2^63 is not representable).
+fn abs(x: Int) -> Int {
+    if x == MATH_INT_MIN {
+        return MATH_INT_MAX;
+    }
+    if x < 0 {
+        return 0 - x;
+    }
+    return x;
+}
+fn min(a: Int, b: Int) -> Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+fn max(a: Int, b: Int) -> Int {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+// Clamp x into [lo, hi]. Inverted bounds (lo > hi) are swapped, so
+// clamp(x, 10, 0) clamps into [0, 10] instead of returning a bound
+// silently.
+fn clamp(x: Int, lo: Int, hi: Int) -> Int {
+    var low = lo;
+    var high = hi;
+    if low > high {
+        low = hi;
+        high = lo;
+    }
+    return min(max(x, low), high);
+}
+// Checked multiply with saturation; `negative` is the sign of the true
+// product, used to pick the saturation bound.
+fn math_mul_saturating(a: Int, b: Int) -> Int {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    if a == 1 {
+        return b;
+    }
+    if b == 1 {
+        return a;
+    }
+    if a == 0 - 1 {
+        if b == MATH_INT_MIN {
+            return MATH_INT_MAX;
+        }
+        return 0 - b;
+    }
+    if b == 0 - 1 {
+        if a == MATH_INT_MIN {
+            return MATH_INT_MAX;
+        }
+        return 0 - a;
+    }
+    // Compare magnitudes without ever negating Int::MIN: ma/mb are the
+    // magnitudes as non-positive numbers, and the limit likewise.
+    // |a*b| <= LIMIT  iff  |a| <= floor(LIMIT / |b|)
+    //                 iff  ma >= -(floor(LIMIT / |b|)).
+    // LIMIT is 2^63 for a negative result (Int::MIN is reachable) and
+    // 2^63 - 1 for a positive one. |b| >= 2 here, so the division
+    // below cannot overflow.
+    var ma = a;
+    if ma > 0 {
+        ma = 0 - ma;
+    }
+    var mb = b;
+    if mb > 0 {
+        mb = 0 - mb;
+    }
+    let negative = (a < 0) != (b < 0);
+    var limit_neg = MATH_INT_MIN;
+    if !negative {
+        limit_neg = MATH_INT_MIN + 1;
+    }
+    let threshold = 0 - (limit_neg / mb);
+    if ma < threshold {
+        if negative {
+            return MATH_INT_MIN;
+        }
+        return MATH_INT_MAX;
+    }
+    return a * b;
+}
+// Integer power, saturating on overflow (see header).
+// Negative exponents: the exact result is a fraction, so this returns
+// its truncation toward zero: pow(1, -n) == 1, pow(-1, -n) == +-1 by
+// parity, and 0 for every other base (including pow(0, -1), which is
+// undefined mathematically; 0 is the documented policy, no crash).
+// pow(0, 0) == 1.
+fn pow(base: Int, exp: Int) -> Int {
+    if exp < 0 {
+        if base == 1 {
+            return 1;
+        }
+        if base == 0 - 1 {
+            if exp % 2 == 0 {
+                return 1;
+            }
+            return 0 - 1;
+        }
+        return 0;
+    }
+    var result = 1;
+    var factor = base;
+    var e = exp;
+    while e > 0 {
+        if e % 2 == 1 {
+            result = math_mul_saturating(result, factor);
+        }
+        e = e / 2;
+        if e > 0 {
+            factor = math_mul_saturating(factor, factor);
+        }
+    }
+    return result;
+}
+// Greatest common divisor, always >= 0. gcd(0, 0) == 0.
+// gcd(Int::MIN, 0) and gcd(Int::MIN, Int::MIN) are truly 2^63, which
+// is not representable, so they saturate to Int::MAX.
+fn gcd(a: Int, b: Int) -> Int {
+    // Euclidean algorithm on non-positive values so Int::MIN never
+    // needs negating. x % y with x, y <= 0 stays in (-|y|, 0].
+    var x = a;
+    if x > 0 {
+        x = 0 - x;
+    }
+    var y = b;
+    if y > 0 {
+        y = 0 - y;
+    }
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    if x == MATH_INT_MIN {
+        return MATH_INT_MAX;
+    }
+    return 0 - x;
+}
+
+// --- Extended math helpers ---
+fn sign(x: Int) -> Int {
+    if x > 0 {
+        return 1;
+    }
+    if x < 0 {
+        return 0 - 1;
+    }
+    return 0;
+}
+fn is_even(x: Int) -> Bool {
+    return x % 2 == 0;
+}
+fn is_odd(x: Int) -> Bool {
+    return x % 2 != 0;
+}
+// Least common multiple, >= 0; lcm(0, x) is 0. Saturates to Int::MAX
+// when the true value exceeds Int range.
+fn lcm(a: Int, b: Int) -> Int {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let g = gcd(a, b);
+    // a / g is exact. When g saturated (only for Int::MIN inputs) the
+    // division is still safe: Int::MIN / Int::MAX == -1.
+    let reduced = a / g;
+    let product = math_mul_saturating(reduced, b);
+    return abs(product);
+}
+// n! for n >= 0; returns 0 for negative n (documented policy).
+// Saturates to Int::MAX for n >= 21 instead of overflowing.
+fn factorial(n: Int) -> Int {
+    if n < 0 {
+        return 0;
+    }
+    var result = 1;
+    var i = 2;
+    while i <= n {
+        result = math_mul_saturating(result, i);
+        if result == MATH_INT_MAX {
+            return MATH_INT_MAX;
+        }
+        i = i + 1;
+    }
+    return result;
+}
+fn is_prime(n: Int) -> Bool {
+    if n < 2 {
+        return false;
+    }
+    if n == 2 {
+        return true;
+    }
+    if n % 2 == 0 {
+        return false;
+    }
+    var d = 3;
+    while d <= n / d {
+        if n % d == 0 {
+            return false;
+        }
+        d = d + 2;
+    }
+    return true;
+}
+// Float helpers propagate NaN explicitly instead of silently picking
+// an operand, and inverted clamp bounds are swapped (see clamp).
+fn math_is_nan(x: Float) -> Bool {
+    // x != x is the IEEE test. The second clause works around the
+    // current x86 runtime, whose float comparisons report NaN as
+    // "equal to 0 and less than 0" (unordered flags mishandled):
+    // there, NaN is the only value that is < 0, unchanged by
+    // doubling, and whose reciprocal is also < 0 (-Infinity's
+    // reciprocal is -0.0, which is not < 0).
+    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+}
+fn abs_float(x: Float) -> Float {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    return x;
+}
+fn min_float(a: Float, b: Float) -> Float {
+    if math_is_nan(a) || math_is_nan(b) {
+        return a + b;
+    }
+    if a < b {
+        return a;
+    }
+    return b;
+}
+fn max_float(a: Float, b: Float) -> Float {
+    if math_is_nan(a) || math_is_nan(b) {
+        return a + b;
+    }
+    if a > b {
+        return a;
+    }
+    return b;
+}
+fn clamp_float(x: Float, lo: Float, hi: Float) -> Float {
+    if math_is_nan(x) || math_is_nan(lo) || math_is_nan(hi) {
+        return x + lo + hi;
+    }
+    var low = lo;
+    var high = hi;
+    if low > high {
+        low = hi;
+        high = lo;
+    }
+    return min_float(max_float(x, low), high);
+}
+// Integer power of a Float by squaring: O(log |exp|) multiplications,
+// so huge exponents (including Int::MIN) finish immediately and
+// overflow to +-Infinity / underflow to 0 per IEEE-754.
+// pow_float(x, 0) == 1 for every x (including NaN and 0).
+// pow_float(0, negative) == +Infinity; pow_float(-0.0, negative odd)
+// == -Infinity.
+fn pow_float(base: Float, exp: Int) -> Float {
+    if exp == 0 {
+        return 1.0;
+    }
+    var factor = base;
+    var e = exp;
+    var extra = 1.0;
+    if e < 0 {
+        factor = 1.0 / base;
+        // -(exp) would overflow for Int::MIN; peel one factor off and
+        // negate exp + 1 instead, which is always representable.
+        extra = factor;
+        e = 0 - (exp + 1);
+    }
+    var result: Float = 1.0;
+    while e > 0 {
+        if e % 2 == 1 {
+            result = result * factor;
+        }
+        e = e / 2;
+        if e > 0 {
+            factor = factor * factor;
+        }
+    }
+    return result * extra;
+}
+// Square root, accurate to about 1 ulp over the whole Float range:
+// the input is first normalised by powers of 4 into [1, 4) so Newton
+// iteration converges to machine precision regardless of magnitude
+// (the previous absolute-tolerance version stopped far too early for
+// tiny inputs and never converged for huge ones).
+// sqrt_float(negative) == NaN, sqrt_float(NaN) == NaN,
+// sqrt_float(+Infinity) == +Infinity, sqrt_float(-0.0) == -0.0.
+fn sqrt_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if x < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    if x * 2.0 == x {
+        return x;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 20 {
+        let next = (guess + y / guess) / 2.0;
+        if next == guess {
+            i = 20;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return guess * scale;
+}

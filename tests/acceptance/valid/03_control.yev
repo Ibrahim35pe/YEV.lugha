@@ -1,0 +1,12 @@
+fn main() -> Int {
+    var sum: Int = 0;
+    for i in 1..11 {
+        sum = sum + i;
+    }
+    var n: Int = 0;
+    while n < 3 {
+        n = n + 1;
+    }
+    println(sum + n);
+    return 0;
+}

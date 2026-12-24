@@ -1,0 +1,308 @@
+// YEV standard library: sorting and searching (written in YEV).
+// Lists are sorted in place through &mut; search returns an index or -1.
+
+// Byte-wise lexicographic comparison: -1 if a < b, 0 if equal, 1 if a > b.
+fn string_compare(a: &String, b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) < b.byte_at(i) {
+            return 0 - 1;
+        }
+        if a.byte_at(i) > b.byte_at(i) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len() < b.len() {
+        return 0 - 1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+fn sort_swap_ints(xs: &mut List<Int>, i: Int, j: Int) -> Unit {
+    let t = xs[i];
+    xs[i] = xs[j];
+    xs[j] = t;
+}
+// Insertion sort over xs[lo..hi]; the depth-cap fallback below.
+fn sort_ints_insertion(xs: &mut List<Int>, lo: Int, hi: Int) -> Unit {
+    var i = lo + 1;
+    while i <= hi {
+        let value = xs[i];
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= lo {
+            if xs[j] > value {
+                xs[j + 1] = xs[j];
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        xs[j + 1] = value;
+        i = i + 1;
+    }
+}
+// Quicksort (median-of-three pivot) over xs[lo..hi], inclusive
+// bounds. Recursion depth is capped: past the cap the subarray is
+// insertion-sorted, so an adversarial pivot sequence degrades to
+// O(n^2) time instead of overflowing the stack.
+fn sort_ints_range(xs: &mut List<Int>, lo: Int, hi: Int, depth: Int) -> Unit {
+    if lo >= hi {
+        return;
+    }
+    if depth > 64 {
+        sort_ints_insertion(xs, lo, hi);
+        return;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if xs[mid] < xs[lo] {
+        sort_swap_ints(xs, lo, mid);
+    }
+    if xs[hi] < xs[lo] {
+        sort_swap_ints(xs, lo, hi);
+    }
+    if xs[hi] < xs[mid] {
+        sort_swap_ints(xs, mid, hi);
+    }
+    let pivot = xs[mid];
+    var i = lo;
+    var j = hi;
+    var done = false;
+    while !done {
+        while xs[i] < pivot {
+            i = i + 1;
+        }
+        while xs[j] > pivot {
+            j = j - 1;
+        }
+        if i >= j {
+            done = true;
+        } else {
+            sort_swap_ints(xs, i, j);
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    sort_ints_range(xs, lo, j, depth + 1);
+    sort_ints_range(xs, j + 1, hi, depth + 1);
+}
+fn sort_ints(xs: &mut List<Int>) -> Unit {
+    if xs.len() > 1 {
+        sort_ints_range(xs, 0, xs.len() - 1, 0);
+    }
+}
+fn sort_swap_strings(xs: &mut List<String>, i: Int, j: Int) -> Unit {
+    let t = xs[i].slice(0, xs[i].len());
+    xs[i] = xs[j].slice(0, xs[j].len());
+    xs[j] = t;
+}
+fn sort_strings_insertion(xs: &mut List<String>, lo: Int, hi: Int) -> Unit {
+    var i = lo + 1;
+    while i <= hi {
+        let value = xs[i].slice(0, xs[i].len());
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= lo {
+            if string_compare(&xs[j], &value) > 0 {
+                xs[j + 1] = xs[j].slice(0, xs[j].len());
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        xs[j + 1] = value;
+        i = i + 1;
+    }
+}
+fn sort_strings_range(xs: &mut List<String>, lo: Int, hi: Int, depth: Int) -> Unit {
+    if lo >= hi {
+        return;
+    }
+    if depth > 64 {
+        sort_strings_insertion(xs, lo, hi);
+        return;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if string_compare(&xs[mid], &xs[lo]) < 0 {
+        sort_swap_strings(xs, lo, mid);
+    }
+    if string_compare(&xs[hi], &xs[lo]) < 0 {
+        sort_swap_strings(xs, lo, hi);
+    }
+    if string_compare(&xs[hi], &xs[mid]) < 0 {
+        sort_swap_strings(xs, mid, hi);
+    }
+    let pivot = xs[mid].slice(0, xs[mid].len());
+    var i = lo;
+    var j = hi;
+    var done = false;
+    while !done {
+        while string_compare(&xs[i], &pivot) < 0 {
+            i = i + 1;
+        }
+        while string_compare(&xs[j], &pivot) > 0 {
+            j = j - 1;
+        }
+        if i >= j {
+            done = true;
+        } else {
+            sort_swap_strings(xs, i, j);
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    sort_strings_range(xs, lo, j, depth + 1);
+    sort_strings_range(xs, j + 1, hi, depth + 1);
+}
+fn sort_strings(xs: &mut List<String>) -> Unit {
+    if xs.len() > 1 {
+        sort_strings_range(xs, 0, xs.len() - 1, 0);
+    }
+}
+fn reverse_ints(xs: &mut List<Int>) -> Unit {
+    var i = 0;
+    var j = xs.len() - 1;
+    while i < j {
+        sort_swap_ints(xs, i, j);
+        i = i + 1;
+        j = j - 1;
+    }
+}
+fn reverse_strings(xs: &mut List<String>) -> Unit {
+    var i = 0;
+    var j = xs.len() - 1;
+    while i < j {
+        sort_swap_strings(xs, i, j);
+        i = i + 1;
+        j = j - 1;
+    }
+}
+fn sort_ints_desc(xs: &mut List<Int>) -> Unit {
+    sort_ints(xs);
+    reverse_ints(xs);
+}
+fn sort_strings_desc(xs: &mut List<String>) -> Unit {
+    sort_strings(xs);
+    reverse_strings(xs);
+}
+fn is_sorted_ints(xs: &List<Int>) -> Bool {
+    var i = 1;
+    while i < xs.len() {
+        if xs[i] < xs[i - 1] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn is_sorted_strings(xs: &List<String>) -> Bool {
+    var i = 1;
+    while i < xs.len() {
+        if string_compare(&xs[i], &xs[i - 1]) < 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Binary search; xs must be sorted ascending. Index of a match, or -1.
+fn binary_search_int(xs: &List<Int>, target: Int) -> Int {
+    var lo = 0;
+    var hi = xs.len() - 1;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] == target {
+            return mid;
+        }
+        if xs[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return 0 - 1;
+}
+fn binary_search_string(xs: &List<String>, target: &String) -> Int {
+    var lo = 0;
+    var hi = xs.len() - 1;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cmp = string_compare(&xs[mid], target);
+        if cmp == 0 {
+            return mid;
+        }
+        if cmp < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return 0 - 1;
+}
+// Linear search on any list. First matching index, or -1.
+fn index_of_int(xs: &List<Int>, target: Int) -> Int {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == target {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn index_of_string(xs: &List<String>, target: &String) -> Int {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == target {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn contains_int(xs: &List<Int>, target: Int) -> Bool {
+    return index_of_int(xs, target) >= 0;
+}
+fn contains_string(xs: &List<String>, target: &String) -> Bool {
+    return index_of_string(xs, target) >= 0;
+}
+// Sorted copy with duplicates removed (input is not modified).
+fn dedup_ints(xs: &List<Int>) -> List<Int> {
+    var sorted: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        sorted.push(xs[i]);
+        i = i + 1;
+    }
+    sort_ints(&mut sorted);
+    var out: List<Int> = [];
+    var j = 0;
+    while j < sorted.len() {
+        if j == 0 || sorted[j] != sorted[j - 1] {
+            out.push(sorted[j]);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+fn dedup_strings(xs: &List<String>) -> List<String> {
+    var sorted: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        sorted.push(xs[i].slice(0, xs[i].len()));
+        i = i + 1;
+    }
+    sort_strings(&mut sorted);
+    var out: List<String> = [];
+    var j = 0;
+    while j < sorted.len() {
+        if j == 0 || sorted[j] != sorted[j - 1] {
+            out.push(sorted[j].slice(0, sorted[j].len()));
+        }
+        j = j + 1;
+    }
+    return out;
+}

@@ -1,0 +1,39 @@
+interface Greeter {
+    fn greet(self: &Self) -> String;
+}
+class Counter {
+    value: Int,
+    fn new() -> Self { return Counter { value: 0 }; }
+    fn inc(self: &mut Self) -> Unit { self.value += 1; }
+    fn get(self: &Self) -> Int { return self.value; }
+}
+impl Greeter for Counter {
+    fn greet(self: &Self) -> String { return f"count={self.value}"; }
+}
+fn main() -> Int {
+    var c: Counter = Counter::new();
+    c.inc();
+    c.inc();
+    println(c.get());
+    println(c.greet());
+    let t1: Task<Int> = spawn(|| -> Int {
+        var sum: Int = 0;
+        for i in 1..=100 { sum += i; }
+        return sum;
+    });
+    let base: Int = 40;
+    let t2: Task<Int> = spawn(|| -> Int { return base + 2; });
+    println(t1.join());
+    println(t2.join());
+    var tasks: List<Task<Int>> = [];
+    for i in 0..4 {
+        let n: Int = i;
+        tasks.push(spawn(|| -> Int { return n * n; }));
+    }
+    var total: Int = 0;
+    for t in tasks {
+        total += t.join();
+    }
+    println(total);
+    return 0;
+}

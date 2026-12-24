@@ -1,0 +1,366 @@
+// Edge-case regression tests for the std library defects fixed in
+// std/*.yev (overflow policies, O(n^2) string building, strict
+// parsers, escaping, HTTP request handling). Companion to
+// std_extended.yev (146 checks); this file checks the boundaries.
+// Run: ./target/debug/yevc build tests/engines/std_edge.yev -o /tmp/std_edge
+//      /tmp/std_edge   (exit code 0 and "ALL CHECKS PASSED" on success)
+import "../../std/math.yev";
+import "../../std/text.yev";
+import "../../std/kv.yev";
+import "../../std/json.yev";
+import "../../std/sort.yev";
+import "../../std/collections.yev";
+import "../../std/encoding.yev";
+import "../../std/csv.yev";
+import "../../std/hash.yev";
+import "../../std/http.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn opt_str(o: Option<String>) -> String {
+    return match o { Some(v) => v, None => "<none>" };
+}
+fn opt_float_text(o: Option<Float>) -> String {
+    return match o { Some(v) => float_to_string(v), None => "<none>" };
+}
+fn csv_is_err(doc: &String) -> Bool {
+    var is_err = false;
+    let parsed: Result<List<List<String> >, String> = csv_parse(doc);
+    match parsed {
+        Ok(rows) => {
+        },
+        Err(e) => {
+            is_err = true;
+        }
+    };
+    return is_err;
+}
+fn csv_rows(doc: &String) -> List<List<String> > {
+    var out: List<List<String> > = [];
+    let parsed: Result<List<List<String> >, String> = csv_parse(doc);
+    match parsed {
+        Ok(rows) => {
+            out = rows;
+        },
+        Err(e) => {
+        }
+    };
+    return out;
+}
+fn json_is_err(doc: &String) -> Bool {
+    var is_err = false;
+    let parsed: Result<Json, String> = json_parse(doc);
+    match parsed {
+        Ok(v) => {
+        },
+        Err(e) => {
+            is_err = true;
+        }
+    };
+    return is_err;
+}
+fn json_text(doc: &String) -> String {
+    var out = "<err>";
+    let parsed: Result<Json, String> = json_parse(doc);
+    match parsed {
+        Ok(v) => {
+            out = json_stringify(&v);
+        },
+        Err(e) => {
+        }
+    };
+    return out;
+}
+fn scaled(base: Float, tens: Int) -> Float {
+    var value = base;
+    var i = 0;
+    while i < tens {
+        value = value * 10.0;
+        i = i + 1;
+    }
+    while i > tens {
+        value = value / 10.0;
+        i = i - 1;
+    }
+    return value;
+}
+
+fn main() -> Int {
+    var c: Checks = Checks { passed: 0, failed: 0 };
+    let int_max: Int = 9223372036854775807;
+    let int_min: Int = 0 - 9223372036854775807 - 1;
+
+    println("== math edges ==");
+    check_int(&mut c, &"pow neg exp", pow(2, 0 - 3), 0);
+    check_int(&mut c, &"pow -1 neg odd", pow(0 - 1, 0 - 3), 0 - 1);
+    check_int(&mut c, &"pow -1 neg even", pow(0 - 1, 0 - 4), 1);
+    check_int(&mut c, &"pow 0 neg", pow(0, 0 - 1), 0);
+    check_int(&mut c, &"pow saturate", pow(2, 63), int_max);
+    check_int(&mut c, &"pow exact min", pow(0 - 2, 63), int_min);
+    check_int(&mut c, &"pow neg saturate", pow(0 - 2, 65), int_min);
+    check_int(&mut c, &"clamp inverted", clamp(5, 10, 0), 5);
+    check_int(&mut c, &"clamp inverted lo", clamp(0 - 5, 10, 0), 0);
+    check_int(&mut c, &"clamp inverted hi", clamp(15, 10, 0), 10);
+    check_int(&mut c, &"abs min", abs(int_min), int_max);
+    check_int(&mut c, &"gcd min 0", gcd(int_min, 0), int_max);
+    check_int(&mut c, &"gcd min min", gcd(int_min, int_min), int_max);
+    check_int(&mut c, &"gcd min 2", gcd(int_min, 2), 2);
+    check_int(&mut c, &"lcm saturate", lcm(int_max, 2), int_max);
+    check_int(&mut c, &"factorial 20", factorial(20), 2432902008176640000);
+    check_int(&mut c, &"factorial saturate", factorial(21), int_max);
+    check(&mut c, &"sqrt tiny accurate",
+        abs_float(sqrt_float(scaled(3.0, 0 - 300))
+            * sqrt_float(scaled(3.0, 0 - 300)) / scaled(3.0, 0 - 300)
+            - 1.0) < 0.000000000001);
+    check(&mut c, &"sqrt huge accurate",
+        abs_float(sqrt_float(scaled(3.0, 300))
+            * sqrt_float(scaled(3.0, 300)) / scaled(3.0, 300)
+            - 1.0) < 0.000000000001);
+    check(&mut c, &"sqrt subnormal accurate",
+        abs_float(sqrt_float(scaled(1.0, 0 - 320))
+            * sqrt_float(scaled(1.0, 0 - 320)) / scaled(1.0, 0 - 320)
+            - 1.0) < 0.000000001);
+    check_str(&mut c, &"sqrt negative is NaN",
+        float_to_string(sqrt_float(0.0 - 1.0)), &"NaN");
+    check_str(&mut c, &"sqrt inf",
+        float_to_string(sqrt_float(1.0 / 0.0)), &"Infinity");
+    check_str(&mut c, &"pow_float min exp underflow",
+        float_to_string(pow_float(2.0, int_min)), &"0");
+    check_str(&mut c, &"pow_float min exp overflow",
+        float_to_string(pow_float(0.5, int_min)), &"Infinity");
+    check_str(&mut c, &"pow_float -1 min exp",
+        float_to_string(pow_float(0.0 - 1.0, int_min)), &"1");
+    check_str(&mut c, &"clamp_float inverted",
+        float_to_string(clamp_float(5.0, 10.0, 0.0)), &"5");
+    check_str(&mut c, &"clamp_float NaN propagates",
+        float_to_string(clamp_float(0.0 / 0.0, 0.0, 1.0)), &"NaN");
+    var huge_pair: List<Int> = [int_max, int_max];
+    check_str(&mut c, &"average of two max",
+        opt_float_text(list_average_int(&huge_pair)),
+        &"9.2233720369e18");
+    check_int(&mut c, &"sum saturates", list_sum_int(&huge_pair), int_max);
+
+    println("== text edges ==");
+    check_int(&mut c, &"index_of_from negative start",
+        text_index_of_from(&"hello", &"l", 0 - 5), 2);
+    check_int(&mut c, &"index_of_from negative empty needle",
+        text_index_of_from(&"hello", &"", 0 - 5), 0);
+    check_int(&mut c, &"index_of_from past end empty needle",
+        text_index_of_from(&"hello", &"", 99), 0 - 1);
+    check_int(&mut c, &"index_of_from adversarial",
+        text_index_of_from(&"aaaaab", &"aaab", 0), 2);
+    check_str(&mut c, &"float_to_string renormalise",
+        float_to_string(0.0000999999999999), &"1e-4");
+    check_str(&mut c, &"float_to_string boundary carry",
+        float_to_string(9999999999999999.0), &"1e16");
+    var neg_zero: Float = 0.0;
+    neg_zero = neg_zero * (0.0 - 1.0);
+    check_str(&mut c, &"float_to_string -0", float_to_string(neg_zero), &"-0");
+    check_str(&mut c, &"float_to_string NaN",
+        float_to_string(0.0 / 0.0), &"NaN");
+    check_str(&mut c, &"float_to_string inf",
+        float_to_string(1.0 / 0.0), &"Infinity");
+    check_str(&mut c, &"float_to_string -inf",
+        float_to_string(0.0 - 1.0 / 0.0), &"-Infinity");
+    check_str(&mut c, &"parse_float 1e400 none",
+        opt_float_text(parse_float(&"1e400")), &"<none>");
+    check_str(&mut c, &"parse_float 1e401 none",
+        opt_float_text(parse_float(&"1e401")), &"<none>");
+    check_str(&mut c, &"parse_float 9e308 none",
+        opt_float_text(parse_float(&"9e308")), &"<none>");
+    check_str(&mut c, &"parse_float 0e999 zero",
+        opt_float_text(parse_float(&"0e999")), &"0");
+    check_str(&mut c, &"parse_float underflow zero",
+        opt_float_text(parse_float(&"1e-400")), &"0");
+    check_str(&mut c, &"parse_float huge exponent",
+        opt_float_text(parse_float(&"1e999999999999999999")), &"<none>");
+    check_str(&mut c, &"pad_start unicode width",
+        pad_start(&"é", 5, &"0"), &"0000é");
+    check_str(&mut c, &"pad_start unicode pad not split",
+        pad_start(&"x", 4, &"é"), &"éééx");
+    check_str(&mut c, &"pad_end unicode pad not split",
+        pad_end(&"x", 4, &"é"), &"xééé");
+    let big_a: String = repeat(&"a", 100000);
+    check_int(&mut c, &"upper large", upper(&big_a).len(), 100000);
+    check(&mut c, &"contains adversarial linear",
+        !contains(&big_a, &(repeat(&"a", 1000) + "b")));
+    check_int(&mut c, &"replace large",
+        replace(&big_a, &"a", &"bb").len(), 200000);
+    check_int(&mut c, &"join large",
+        join(&split(&big_a, &"a"), &"a").len(), 100000);
+
+    println("== encoding edges ==");
+    check_str(&mut c, &"b64 pad bits rejected",
+        opt_str(base64_decode(&"Zh==")), &"<none>");
+    check_str(&mut c, &"b64 pad bits rejected 1",
+        opt_str(base64_decode(&"Zm9=")), &"<none>");
+    var bad_bytes: List<Int> = [65, 256];
+    check_str(&mut c, &"b64 encode_bytes rejects 256",
+        opt_str(base64_encode_bytes(&bad_bytes)), &"<none>");
+    var neg_bytes: List<Int> = [0 - 1];
+    check_str(&mut c, &"hex encode_bytes rejects -1",
+        opt_str(hex_encode_bytes(&neg_bytes)), &"<none>");
+    check_str(&mut c, &"url encode space and symbols",
+        url_encode(&"hello world!"), &"hello%20world%21");
+    check_str(&mut c, &"url encode reserved",
+        url_encode(&"a/b?c=d&e"), &"a%2Fb%3Fc%3Dd%26e");
+    check_str(&mut c, &"url encode utf8", url_encode(&"é"), &"%C3%A9");
+    check_str(&mut c, &"url encode unreserved",
+        url_encode(&"AZaz09-._~"), &"AZaz09-._~");
+    check_str(&mut c, &"url decode",
+        opt_str(url_decode(&"hello%20world%21")), &"hello world!");
+    check_str(&mut c, &"url decode plus is literal",
+        opt_str(url_decode(&"a+b")), &"a+b");
+    check_str(&mut c, &"url decode truncated",
+        opt_str(url_decode(&"%2")), &"<none>");
+    check_str(&mut c, &"url decode bad hex",
+        opt_str(url_decode(&"%zz")), &"<none>");
+    check_int(&mut c, &"b64 encode large",
+        base64_encode(&repeat(&"x", 60000)).len(), 80000);
+    check_int(&mut c, &"hex encode large",
+        hex_encode(&repeat(&"x", 60000)).len(), 120000);
+
+    println("== csv edges ==");
+    check(&mut c, &"csv quote in unquoted rejected",
+        csv_is_err(&"a,b\"c\n"));
+    check(&mut c, &"csv unterminated quote rejected",
+        csv_is_err(&"\"abc\n"));
+    check(&mut c, &"csv junk after quote rejected",
+        csv_is_err(&"\"abc\"x\n"));
+    let bom_doc: String = byte_string(239) + byte_string(187)
+        + byte_string(191) + "x,y\n";
+    let bom_rows: List<List<String> > = csv_rows(&bom_doc);
+    check_int(&mut c, &"csv BOM stripped rows", bom_rows.len(), 1);
+    check_str(&mut c, &"csv BOM stripped field",
+        bom_rows[0][0].slice(0, bom_rows[0][0].len()), &"x");
+    var empty_row: List<List<String> > = [[]];
+    var format_err = false;
+    let formatted: Result<String, String> = csv_format(&empty_row);
+    match formatted {
+        Ok(text) => {
+        },
+        Err(e) => {
+            format_err = true;
+        }
+    };
+    check(&mut c, &"csv format empty row rejected", format_err);
+
+    println("== json edges ==");
+    let doc: String = "{\"user\":{\"name\":\"nested\"},\"name\":\"top\",\"note\":\"\\\"name\\\": \\\"fake\\\"\",\"n\":42,\"f\":3.5}";
+    check_str(&mut c, &"json_get_string top level only",
+        json_get_string(&doc, &"name"), &"top");
+    check_int(&mut c, &"json_get_int", json_get_int(&doc, &"n"), 42);
+    check_int(&mut c, &"json_get_int non-integer", json_get_int(&doc, &"f"), 0);
+    check(&mut c, &"json_has_key invalid doc",
+        !json_has_key(&"not json", &"name"));
+    check_int(&mut c, &"json_get_int escaped key",
+        json_get_int(&"{\"a\\u0062c\": 7}", &"abc"), 7);
+    check_str(&mut c, &"json backspace formfeed escapes",
+        json_text(&"\"a\\bb\\fc\""), &"\"a\\bb\\fc\"");
+    check_str(&mut c, &"json unicode control escapes",
+        json_text(&"\"\\u0008\\u001f\\u007f\""),
+        &"\"\\b\\u001f\\u007f\"");
+    check(&mut c, &"json 1e400 rejected", json_is_err(&"1e400"));
+    check(&mut c, &"json -1e400 rejected", json_is_err(&"-1e400"));
+    check_str(&mut c, &"json 0e999 is zero", json_text(&"0e999"), &"0");
+
+    println("== kv edges ==");
+    let path = "/tmp/yev-kv-edge.db";
+    write_file(&path, &"");
+    check(&mut c, &"kv put escaped",
+        kv_put(&path, &"a=b", &"x=y\nz\rw\\v"));
+    check_str(&mut c, &"kv get escaped roundtrip",
+        kv_get(&path, &"a=b"), &"x=y\nz\rw\\v");
+    write_file(&path, &"k1=v1\r\n\r\njunkline\nk2=v2\r\n");
+    check_str(&mut c, &"kv CRLF value", kv_get(&path, &"k2"), &"v2");
+    check(&mut c, &"kv delete", kv_delete(&path, &"k1"));
+    var after_delete = "";
+    match read_file(&path) {
+        Ok(content) => {
+            after_delete = content;
+        },
+        Err(e) => {
+        }
+    };
+    check_str(&mut c, &"kv delete preserves blank and junk lines",
+        after_delete, &"\r\njunkline\nk2=v2\r\n");
+    check(&mut c, &"kv delete missing is false",
+        !kv_delete(&path, &"missing"));
+    check(&mut c, &"kv put unwritable is false",
+        !kv_put(&"/nonexistent-dir-xyz/kv.db", &"a", &"1"));
+
+    println("== http edges ==");
+    check_str(&mut c, &"http path strips query",
+        http_request_path(&"GET /hello?x=1 HTTP/1.1\r\n\r\n"), &"/hello");
+    check_str(&mut c, &"http query",
+        http_request_query(&"GET /hello?x=1&y=2 HTTP/1.1\r\n\r\n"),
+        &"x=1&y=2");
+    check_str(&mut c, &"http absolute-form path",
+        http_request_path(
+            &"GET http://example.com/a/b?c=d HTTP/1.1\r\n\r\n"),
+        &"/a/b");
+    check_str(&mut c, &"http malformed path empty",
+        http_request_path(&"garbage"), &"");
+    check_str(&mut c, &"http malformed method empty",
+        http_request_method(&"garbage"), &"");
+    check(&mut c, &"http content-type injection blocked",
+        !contains(
+            &http_response(200, &"text/plain\r\nX-Injected: 1", &"hi"),
+            &"X-Injected"));
+    check(&mut c, &"http invalid status becomes 500",
+        starts_with(&http_response(9999, &"text/plain", &"hi"),
+            &"HTTP/1.1 500"));
+    let req: String = "POST /x HTTP/1.1\r\ncontent-length: 5\r\nX-Test:  v \r\n\r\nhelloEXTRA";
+    check_int(&mut c, &"http content-length", http_content_length(&req), 5);
+    check_str(&mut c, &"http header value case-insensitive",
+        http_header_value(&req, &"x-test"), &"v");
+    check_str(&mut c, &"http body truncated to length",
+        http_request_body(&req), &"hello");
+    check_int(&mut c, &"http content-length invalid",
+        http_content_length(
+            &"POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n"),
+        0 - 2);
+    check_int(&mut c, &"http content-length conflicting",
+        http_content_length(
+            &"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"),
+        0 - 2);
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

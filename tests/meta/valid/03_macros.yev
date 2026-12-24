@@ -1,0 +1,20 @@
+macro twice(x) => x + x;
+macro with_temp(v) => { let temp: Int = v * 10; temp + 1 };
+macro max_of(a, b) => if a > b { a } else { b };
+macro greet(name) => "hi " + name;
+macro log_twice(x) => { println(x); println(x); };
+macro with_lambda(x) => { let f = |n: Int| -> Int { return n + x; }; f(1) };
+macro match_it(v) => match v { Some(n) => n * 2, None => 0 - 1 };
+
+fn main() -> Int {
+    println(twice!(21));
+    let temp: Int = 100;
+    println(with_temp!(4));
+    println(temp);
+    println(max_of!(3, 7));
+    println(greet!("yev"));
+    log_twice!("again");
+    println(with_lambda!(41));
+    println(match_it!(Option::Some(21)));
+    return 0;
+}

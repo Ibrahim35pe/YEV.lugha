@@ -1,0 +1,10 @@
+// Regression: a closure stored in a struct field inside a List
+// inside a struct, extracted through `&mut` and called, used to
+// alias the stored closure box. Dropping the extraction freed the
+// box, so the second extraction segfaulted (exit 139). Moving a
+// non-Copy field out of a borrowed place is E201, however deep
+// the field/index chain; scripts/check_deep.py asserts rejection.
+struct H { name: String, f: fn(String) -> String }
+struct R { hs: List<H> }
+fn call(r: &mut R, x: String) -> String { let g = r.hs[0].f; return g(x); }
+fn main() -> Int { let prefix = "hi "; var r = R { hs: [H { name: "a", f: |x: String| prefix + x }] }; println(call(&mut r, "one")); println(call(&mut r, "two")); return 0; }

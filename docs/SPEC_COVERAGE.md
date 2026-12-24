@@ -1,0 +1,153 @@
+# مصفوفة مطابقة وثيقة YEV — Specification Draft 0.2
+
+لقطة بتاريخ 2026-12-25. الوثيقة
+`docs/YEV_Specification_Draft_0_2_AR.pdf` فيها **31 فصلًا** لا
+30؛ الفصل 31 (الاستقلال التقني) أُضيف في 0.2. قورن كل فصل
+بالمنفذ فعليًا في الكود والوثائق (`docs/NEXT.md` الأحدث، ثم
+`DEEP.md`/`QUALITY.md`/`ROADMAP.md`/`ABI.md`/`YIR.md`) وملفات
+`std/` و`selfhost/` و`studio/` واختبارات `tests/`.
+
+الحالات: **منفذ** = موجود ومختبر على المسار الحقيقي؛
+**جزئي** = جزء حقيقي موجود وجزء من الوثيقة ناقص؛ **ناقص** =
+غير موجود؛ **محظور بيئيًا** = يحتاج بيئة غير متاحة هنا
+(كـmacOS/Xcode). «مُجمَّع فقط» لا يعني «يعمل على جهاز».
+
+تحديث الدمج (2026-12-25): الإضافات التي كُتبت بالتوازي مع هذه
+المصفوفة دُمجت وتُحقق منها كليًا (`scripts/check_spec.py` +
+`check_m0..m9/deep/quality/next` + `cargo test` 33/33 + Studio
+7/7): async/await وdefer وselect/timeout وguard في اللغة،
+توقيع حزم Ed25519 و`sbom`/`audit`/`bench`/`trace`/`profile`/
+`debug` في الأدوات، ثمانية محركات `std/` جديدة
+(animation/state/navigation/accessibility/localization/media/
+observability/graphics3d)، ومترجم ذاتي موسع يترجم نفسه إلى
+Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPEC_WAVE.md`.
+الحالات أدناه تبقى كما هي: هذه الإضافات تنقل بنودًا داخل
+الفصول الجزئية، ولا تجعل أي فصل تقني «منفذًا» كاملًا بمعنى
+الوثيقة، والفصل 14 صار جزئيًا في موجة الإكمال (`docs/COMPLETE_WAVE.md`).
+
+## ملخص الفصول
+
+31 فصلًا: **منفذ 3** (فصول وثائقية بطبيعتها)، **جزئي 28**،
+**ناقص 0**، **محظور بيئيًا 0** على مستوى
+الفصل (iOS بند محظور داخل الفصل 25). لا فصل تقني مكتمل
+بالكامل بمعنى الوثيقة؛ الأقرب للاكتمال: المترجم/الأدوات
+الأساسية والاستضافة الذاتية الجزئية.
+
+## الفصول 1–31
+
+| # | الفصل | الحالة | الدليل | ما ينقص بصراحة |
+|---|---|---|---|---|
+| 1 | ملخص تنفيذي ورؤية | جزئي | لغة AOT بأنواع ثابتة وملكية وأدوات موحدة تعمل (`src/`، `yevc --help`) | async/UI التصريحية/المنصات ليست بمعنى الرؤية الكامل |
+| 2 | دراسة لغات ومنصات مرجعية | منفذ (وثيقي) | الفصل نفسه في الوثيقة | — |
+| 3 | مبادئ تصميم وقرارات معمارية | جزئي | `docs/DECISIONS.md`، ملكية/استعارة، Result/Option | قرارات كثيرة مؤجلة/مبسطة (أعمار، async) |
+| 4 | بنية النظام البيئي | جزئي | مترجم+runtime+std+studio+سجل محلي/HTTP | لا سجل عام، لا منصات كاملة |
+| 5 | ملفات ومشاريع ووحدات واستيراد | جزئي | `.yev`، `yev.toml`، `yev.lock`، `import "path"` و`import "pkg:name"` | لا `.yevi/.yepkg/.yevo/.yevmod/.yres/yev.workspace`، استيراد غني (مجمع/alias/إعادة تصدير/شرطي) وvisibility كاملة غير موجودة |
+| 6 | قواعد ورموز وكلمات محفوظة | جزئي | `docs/GRAMMAR.ebnf`، `src/lexer.rs`، `src/parser.rs`، f-strings، أعداد hex/binary | معرفات Unicode وأعداد octal ولواحق أنواع وقائمة كلمات الوثيقة الضخمة غير كاملة |
+| 7 | نظام الأنواع والقيم والبيانات | جزئي | Int=Int64، Float=Float64، Bool، String، Unit، List، Option، Result، struct/enum/class/trait، generics بـmonomorphization، closures، tuples | لا Int8/16/32/128 ولا UInt ولا Float16/32 ولا Decimal ولا Char/StringView/Bytes/Any/Dynamic ولا Array<T,N>/Map/Set كلغة ولا Slice/Span ولا sealed/record/union |
+| 8 | دوال وإجراءات وتعبيرات | جزئي | دوال، closures وأنواع دوال، `?`، compound assignment، bitwise | لا وسائط مسماة/افتراضية/متغيرة، لا overloading، لا generators/yield، لا operator overloading، لا pipeline |
+| 9 | OOP وواجهات وأنماط | جزئي | struct/enum، `impl`، trait + `impl Trait` + bounds، class كـstruct+impl بلا وراثة، interface كاسم بديل لـtrait | لا وراثة class، لا record/union/actor/extension، لا خصائص getter/setter/computed/lazy، لا constructors/destructors بمعنى الوثيقة |
+| 10 | تحكم وتطابق | جزئي | if/while/loop/for مدى وقائمة ونص، match بحراس وor-patterns وشمولية مفحوصة في Stage 0 | لا labels، لا when/guard كجملة (guard أضيف في موجة الوثيقة)، لا defer في الأساس (أضيف في موجة الوثيقة)، لا iterators كسولة/generators |
+| 11 | ذاكرة وملكية وسلامة | جزئي | فاحص ملكية/استعارة بأكواد مجمدة (`src/checker.rs`)، RAII ضمني، بلا GC افتراضي | محافظ: لا أعمار كاملة/NLL، إرجاع مرجع ممنوع (قرار D4)، تسريبات محافظة في مسارات، لا unsafe مدقق ولا أدوات تسريب كاملة |
+| 12 | أخطاء واستثناءات وعقود | جزئي | Result/Option و`?` وpanic برسائل وخروج 101 | لا throws/try/catch، لا عقود pre/post/invariants |
+| 13 | تزامن ومهام وتدفقات | جزئي | `spawn`/`join`/`Task<T>`، `Channel<T>` MPMC محدودة (`tests/deep/07_channels.yev`) | لا actors/select/timeout/TaskGroup/Stream/Mutex/Atomic بمعنى الوثيقة؛ async/await وselect أضيفا في موجة الوثيقة ومتحقق منهما في الدمج |
+| 14 | ميتابرامجة وماكرو وانعكاس | جزئي | annotations مؤثرة وderive وmacros وreflection وقت ترجمة (`tests/meta/`) | لا procedural macros ولا reflection وقت تشغيل؛ macros/reflection نفس الملف فقط |
+| 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة | لا TLS ولا سجل إنترنت عام؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج؛ لا سياسة yank/ملكية كاملة |
+| 16 | مترجم وIR وتحسين | جزئي | lexer/parser/checker/YIR 0.1 نصي SSA مع verifier إلزامي (`docs/YIR.md`)، `--opt` طي ثوابت وفروع ميتة، backend x86-64 وAArch64 | لا تحسينات الوثيقة الكاملة (inlining/devirtualization/escape/vectorization/LTO/PGO)، لا أوضاع Profile/Sanitized/Reproducible |
+| 17 | نواة وruntime وإدارة موارد | جزئي | runtime syscall فقط بلا libc في المسار الرسمي، مخصص، خيوط/قنوات | لا بيئات Embedded/WASM/Plugin، لا وحدات ديناميكية، لا scheduler بمعنى الوثيقة |
+| 18 | محركات YEV المتخصصة | جزئي | انظر جدول المحركات أدناه | محركات كثيرة برمجية/جزئية، بعضها ناقص |
+| 19 | واجهة تطبيق YEV UI | جزئي | `std/ui.yev` widgets/layout/أحداث poll/render على canvas، `std/gfx.yev` framebuffer وPPM | لا نافذة حقيقية ولا فأرة/لوحة مفاتيح، خط ASCII فقط (العربية `?`)، لا معاينة Studio بصرية، لا virtualization/مقاييس إطار |
+| 20 | مكتبة قياسية وكتالوج دوال | جزئي | 15 ملف `std/` أساسي + 8 بالتوازي؛ انظر جدول المكتبة | كتالوجات الوثيقة أوسع بكثير من المنفذ |
+| 21 | توافق مع أنظمة ولغات أخرى | جزئي | جسر Android NativeActivity وAPK موقّع (`scripts/build_android.py`)، ABI 0 موثق (`docs/ABI.md`) | لا FFI C كامل موثق الاستعمال، لا JVM/JNI ولا Swift/Kotlin bindings، لا WebAssembly؛ APK لم يُتحقق على جهاز/محاكي |
+| 22 | أدوات CLI وYEV Studio | جزئي | `check/emit-yir/emit-asm/emit-asm-aarch64/build/new/fmt/lint/doc/test/publish/add/lsp`، Studio ويب عربي RTL (`studio/`) يحرر ويشغّل بـ`yevc` الحقيقي | `init/run/remove/update/lock/package/clean/doctor/inspect/generate/sign` أضيفت حقيقية في موجة الإكمال؛ Studio بلا مصمم بصري/مصحح/عارض حزم/رسوم أداء، وبلا sandbox |
+| 23 | اختبار وتصحيح وتحليل وأداء | جزئي | `tests/acceptance`، `tests/deep`، `tests/engines`، `scripts/check_m0..m9/deep/quality/next`، `--debug-map` YDI 0.1 JSON وsymtab | لا مصحح مستقل (breakpoints/watchpoints/خطوات)، لا fuzz/property/UI/snapshot/ABI tests بمعنى الوثيقة؛ bench/trace/profile/debug أضيفت في موجة الوثيقة |
+| 24 | أمان وخصوصية وإتاحة | جزئي | فحص ملكية، بصمات حزم، حدود قنوات/مراجع E203 | لا نموذج صلاحيات least-privilege، لا عزل plugins، لا مخزن أسرار؛ accessibility/localization أضيفا في موجة الوثيقة كمحركي std |
+| 25 | منصات مستهدفة وبناء حزم نهائية | جزئي | Linux x86-64 يعمل؛ AArch64 يُجمَّع ويُربط فقط؛ Android APK يُبنى ويُوقَّع | **iOS محظور بيئيًا** (لا macOS/Xcode هنا)؛ Windows/macOS/Web/WASM/Embedded غير منفذة؛ AArch64/Android لم يعملا على جهاز هنا |
+| 26 | حوكمة وإصدارات وتوافق | جزئي | إصدار `yevc 0.1.0`، ABI 0 مجمد، YIR 0.1 | لا قنوات Stable/Beta/Preview/Nightly، لا سياسة إهمال/ترحيل، لا فحص قانوني للاسم/العلامة |
+| 27 | خارطة طريق ومعايير قبول | جزئي | `docs/ROADMAP.md`: M0–M4 مكتملة/أساسية، M5–M9 قيد التقدم | معايير قبول الوثيقة الكاملة غير مستوفاة |
+| 28 | مخاطر وقرارات مفتوحة | جزئي | مخاطر موثقة في `docs/ROADMAP.md` وحدود صريحة في NEXT/QUALITY | قرارات مفتوحة كثيرة (ترخيص/اسم/منصات) |
+| 29 | مصطلحات | منفذ (وثيقي) | الفصل نفسه | — |
+| 30 | مراجع رسمية | منفذ (وثيقي) | الفصل نفسه | — |
+| 31 | استقلال تقني وسياسة toolchain أصلي | جزئي | frontend/YIR/backend/assembler/linker/ABI خاصون، بلا libc رسميًا؛ `selfhost/` lexer/parser/checker بـYEV ومترجم فرعي واسع يترجم مصدره بنقطة ثبات حرفية (`tests/engines/selfhost_spec_check.py`) | لا مصحح مستقل/YDI كامل، لا disassembler/رابط ديناميكي/وحدات قابلة للربط؛ الاستضافة الذاتية الكاملة غير مكتملة: Stage 0 بـRust ما زال يبني برامج selfhost، والمترجم الذاتي نطاق فرعي لا اللغة كاملة |
+
+## محركات الفصل 18
+
+| المحرك | الحالة | الدليل/الحد |
+|---|---|---|
+| Compiler | جزئي | Stage 0 كامل للغة الحالية؛ selfhost نطاق فرعي واسع بنقطة ثبات |
+| Runtime | جزئي | syscall فقط، خيوط وقنوات؛ بلا بيئات الوثيقة |
+| Memory | جزئي | ملكية/استعارة محافظة، تسريبات محافظة |
+| Task | جزئي | spawn/join/Channel؛ لا actors/TaskGroup |
+| Package | جزئي | محلي/HTTP ببصمات؛ لا عام/TLS |
+| Build | جزئي | `yevc build` ملف/مشروع، Android APK |
+| Diagnostics | جزئي | أكواد مجمدة، LSP تشخيص/hover/تعريف/إكمال |
+| Native Bridge | جزئي | Android NativeActivity؛ لا JVM/Apple |
+| UI | جزئي | `std/ui.yev` على canvas بلا نافذة |
+| Layout | جزئي | vbox/hbox/grid في `std/ui.yev` |
+| Rendering | جزئي | `std/gfx.yev` برمجي + PPM |
+| Animation | جزئي | `std/animation.yev` موجة الوثيقة، متحقق في الدمج |
+| Navigation | جزئي | `std/navigation.yev` موجة الوثيقة، متحقق في الدمج |
+| State | جزئي | `std/state.yev` signals/computed/effects |
+| Resource | جزئي | لا نظام موارد `.yres` |
+| Input | جزئي | إدخال محقون برمجيًا في UI؛ `input()` نصي |
+| Accessibility | جزئي | `std/accessibility.yev` موجة الوثيقة، متحقق في الدمج |
+| Localization | جزئي | `std/localization.yev`؛ خط gfx ما زال ASCII |
+| Network | جزئي | TCP بدائيات، `std/http.yev` HTTP/1.1؛ DNS localhost/IPv4، chunked يرجع 501 صريحًا |
+| Storage | جزئي | ملفات + `std/kv.yev`؛ لا محرك DB |
+| Security | جزئي | SHA-256 في `std/hash.yev`؛ توقيع حزم بالتوازي |
+| Media | جزئي | `std/media.yev` WAV/BMP برمجيًا |
+| Graphics 3D | جزئي | `std/graphics3d.yev` renderer برمجي بلا GPU |
+| Device | جزئي | لا حساسات/جهاز بمعنى الوثيقة |
+| Test | جزئي | `yevc test` وفحوص scripts؛ لا إطار الوثيقة |
+| Observability | جزئي | `std/observability.yev` logging/metrics/tracing |
+| Plugin | جزئي | لا plugins ولا sandbox |
+| ML | جزئي | لا محرك ML |
+| Cloud | جزئي | لا محرك سحابة |
+| Native Backend | جزئي | x86-64 يعمل، AArch64 تجميع فقط |
+| Assembler | جزئي | مجمّع خاص لمجموعة تعليمات `yevc` |
+| Linker | جزئي | رابط ثابت ELF خاص؛ لا ديناميكي/وحدات |
+| ABI | جزئي | ABI 0 مجمد وموثق، mangling وsymtab |
+| Debugger | جزئي | symtab + debug-map فقط؛ `yevc debug` بالتوازي غير متحقق |
+
+عدّ المحركات (34): منفذ 0، جزئي 34، ناقص 0 — الستة الأخيرة
+(Resource/Device/Plugin/ML/Cloud/Debugger) أضيفت في موجة
+الإكمال (`docs/COMPLETE_WAVE.md`). لا محرك مكتمل بمعنى الوثيقة.
+
+## مكتبة الفصل 20
+
+| القسم | الحالة | الموجود |
+|---|---|---|
+| 20.1 `yev.core` | جزئي | builtins طباعة/إدخال/بيئة/وسائط/وقت/ملفات |
+| 20.2 `yev.text` | جزئي | `std/text.yev`، `std/regex.yev` Thompson NFA خطي، `std/encoding.yev` base64/hex/url |
+| 20.3 `yev.collections` | جزئي | `std/collections.yev` maps/sets/stacks/queues لـInt/String، `std/sort.yev` |
+| 20.4 `yev.math` | جزئي | `std/math.yev`، `std/random.yev` xorshift64 غير تشفيري |
+| 20.5 `yev.time` | جزئي | `std/datetime.yev` UTC/ISO بلا قاعدة مناطق زمنية |
+| 20.6 `yev.io` | جزئي | ملفات builtins، `std/csv.yev` |
+| 20.7 `yev.net` | جزئي | TCP + `std/http.yev`؛ حدود DNS/chunked أعلاه |
+| 20.8 `yev.data`/`yev.json` | جزئي | `std/json.yev` |
+| 20.9 `yev.security`/`yev.crypto` | جزئي | `std/hash.yev` SHA-256/FNV/CRC32 فقط |
+| 20.10 `yev.concurrent` | جزئي | spawn/Channel لغةً، لا مكتبة كاملة |
+| 20.11 `yev.storage`/`yev.db` | جزئي | `std/kv.yev` + ملفات؛ لا DB |
+| 20.12 `yev.ui` | جزئي | `std/ui.yev` + `std/gfx.yev` بلا نافذة |
+| 20.13 `yev.graphics` | جزئي | gfx برمجي؛ 3D بالتوازي |
+| 20.14 `yev.device`/`yev.media` | جزئي | `std/media.yev`؛ لا device |
+| 20.15 `yev.log`/`yev.test` | جزئي | observability بالتوازي؛ لا std test |
+| 20.16 `yev.localization` | جزئي | `std/localization.yev` |
+| 20.17 حزم مستقبلية ai/ml/game/audio/video/geo/vision/server/cloud | جزئي | `std/db/geo/game/audio/vision/server/ml/cloud.yev` موجة الإكمال | لا ai/video كحزم مستقلة |
+
+## ما تبقى باختصار (إجابة سؤال «باقي الوثيقة»)
+
+1. **اللغة**: أنواع الوثيقة العددية/النصية الكاملة، وسائط
+   مسماة/افتراضية، overloading، generators، وراثة/خصائص،
+   عقود، وميتابرامجة أوسع (الفصل 14 جزئي منذ موجة الإكمال).
+2. **التزامن**: actors وTaskGroup/Stream/Mutex/Atomic
+   وcancellation؛ async/select قيد الدمج بالتوازي.
+3. **المنصات**: iOS محظور بيئيًا هنا، Windows/macOS/WASM/
+   Embedded ناقصة، AArch64/Android بلا تحقق جهاز.
+4. **الأدوات**: مصحح مستقل، Studio بصري، سجل عام بـTLS،
+   تحسينات مترجم كاملة، Studio بصري.
+5. **الاستضافة الذاتية**: المترجم الذاتي الآن واسع ويترجم
+   مصدره بنقطة ثبات، لكنه نطاق فرعي؛ الكاملة تحتاج أن يترجم
+   اللغة كلها (Float/closures/generics/impl/trait/class/
+   imports/spawn/TCP) وأن يبني Stage 0 نفسه أو يحل محله.
+6. **المحركات/المكتبة**: لا محرك ناقص صراحة منذ موجة الإكمال، والكل
+   جزئي برمجي غالبًا بلا نافذة/GPU/جهاز حقيقي.

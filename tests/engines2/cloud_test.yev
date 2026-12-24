@@ -1,0 +1,227 @@
+// Cloud engine test (std/cloud.yev): a real local HTTP server
+// (spawned thread, TCP) exercising health, signed POST verified
+// server-side, 500-then-200 retry, chunked responses, 404
+// no-retry, connect-failure retries, URL parsing and the HMAC
+// test vector. Ports 18751 (server) / 18752 (nothing listening).
+// Run: ./target/debug/yevc build tests/engines2/cloud_test.yev
+//        -o /tmp/cloud_test && /tmp/cloud_test
+import "../../std/cloud.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn parse_uint(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+// Serves exactly 6 connections, in the order the client makes
+// them: health, signed echo, flaky 500, flaky 200, chunked, 404.
+fn serve_test_cloud() -> Bool {
+    let server: Int = tcp_listen(18751);
+    if server < 0 {
+        return false;
+    }
+    var served = 0;
+    while served < 6 {
+        let client: Int = tcp_accept(server);
+        if client < 0 {
+            tcp_close(server);
+            return false;
+        }
+        let read = http_read_request(client);
+        let request = read.text;
+        let path = http_request_path(&request);
+        var response = "";
+        if path == "/health" {
+            response = http_response(200, &"text/plain", &"ok");
+        } else if path == "/echo" {
+            let body = http_request_body(&request);
+            let api_key = http_header_value(&request, &"X-Api-Key");
+            let stamp = http_header_value(&request,
+                                          &"X-Yev-Timestamp");
+            let signature = http_header_value(&request,
+                                              &"X-Yev-Signature");
+            var given = "";
+            if signature.starts_with(&"sha256=") {
+                given = signature.slice(7, signature.len());
+            }
+            let valid = api_key == "test-key"
+                && cloud_signature_valid(&"test-secret", &"POST",
+                    &"/echo", parse_uint(&stamp), &body, &given);
+            if valid {
+                var created = "created:";
+                created += body;
+                response = http_response(201, &"text/plain",
+                                         &created);
+            } else {
+                response = http_response(401, &"text/plain",
+                                         &"bad signature");
+            }
+        } else if path == "/flaky" && served == 2 {
+            response = http_response(500, &"text/plain", &"boom");
+        } else if path == "/flaky" {
+            response = http_response(200, &"text/plain",
+                                     &"recovered");
+        } else if path == "/chunked" {
+            response = "HTTP/1.1 200 OK\r\n";
+            response += "Transfer-Encoding: chunked\r\n";
+            response += "Connection: close\r\n\r\n";
+            response += "7\r\nchunked\r\n6\r\n-body!\r\n0\r\n\r\n";
+        } else {
+            response = http_response(404, &"text/plain", &"nope");
+        }
+        tcp_send(client, &response);
+        tcp_close(client);
+        served = served + 1;
+    }
+    tcp_close(server);
+    return true;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== cloud ==");
+
+    // HMAC-SHA256 known vector (key / quick brown fox).
+    check_str(&mut c, &"hmac vector",
+              cloud_hmac_sha256_hex(&"key",
+                  &"The quick brown fox jumps over the lazy dog"),
+              &"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+    check(&mut c, &"signature valid",
+          cloud_signature_valid(&"s", &"GET", &"/x", 123, &"",
+              &cloud_sign(&"s", &"GET", &"/x", 123, &"")));
+    check(&mut c, &"signature tampered body",
+          !cloud_signature_valid(&"s", &"GET", &"/x", 123, &"evil",
+              &cloud_sign(&"s", &"GET", &"/x", 123, &"")));
+
+    // URL parsing.
+    let url = cloud_parse_url(&"http://127.0.0.1:8080/api/v1");
+    check(&mut c, &"url ok", url.ok);
+    check_str(&mut c, &"url host",
+              url.host.slice(0, url.host.len()), &"127.0.0.1");
+    check_int(&mut c, &"url port", url.port, 8080);
+    check_str(&mut c, &"url path",
+              url.path.slice(0, url.path.len()), &"/api/v1");
+    check_int(&mut c, &"url default port",
+              cloud_parse_url(&"http://example.com").port, 80);
+    check(&mut c, &"bad url rejected",
+          !cloud_parse_url(&"example.com").ok);
+    check(&mut c, &"bad port rejected",
+          !cloud_parse_url(&"http://h:notaport/").ok);
+    let https = cloud_client_from_url(&"https://example.com/api");
+    check(&mut c, &"https refused, not downgraded", !https.ok);
+    check(&mut c, &"https error explains",
+          https.error.contains(&"https"));
+    let from_url = cloud_client_from_url(&"http://127.0.0.1:18751");
+    check(&mut c, &"client from url", from_url.ok);
+    check_int(&mut c, &"client port", from_url.client.port, 18751);
+
+    check(&mut c, &"retry 500", cloud_should_retry(500));
+    check(&mut c, &"retry 429", cloud_should_retry(429));
+    check(&mut c, &"retry connect failure", cloud_should_retry(0));
+    check(&mut c, &"no retry 404", !cloud_should_retry(404));
+    check(&mut c, &"no retry 200", !cloud_should_retry(200));
+
+    // Live server.
+    let server_task: Task<Bool> = spawn(|| -> Bool {
+        return serve_test_cloud();
+    });
+    sleep_ms(150);
+    var client = cloud_client_new(&"127.0.0.1", 18751);
+    cloud_configure(&mut client, &"test-key", &"test-secret", 2, 10);
+
+    check(&mut c, &"health", cloud_health(&mut client, &"/health"));
+
+    let echo = cloud_post(&mut client, &"/echo", &"payload-1");
+    check(&mut c, &"signed post ok", echo.ok);
+    check_int(&mut c, &"signed post status", echo.status, 201);
+    check_str(&mut c, &"signed post body",
+              echo.body.slice(0, echo.body.len()),
+              &"created:payload-1");
+    check_int(&mut c, &"signed post attempts", echo.attempts, 1);
+
+    let flaky = cloud_get(&mut client, &"/flaky");
+    check(&mut c, &"flaky eventually ok", flaky.ok);
+    check_str(&mut c, &"flaky body",
+              flaky.body.slice(0, flaky.body.len()), &"recovered");
+    check_int(&mut c, &"flaky attempts", flaky.attempts, 2);
+
+    let chunked = cloud_get(&mut client, &"/chunked");
+    check(&mut c, &"chunked ok", chunked.ok);
+    check_str(&mut c, &"chunked body decoded",
+              chunked.body.slice(0, chunked.body.len()),
+              &"chunked-body!");
+
+    let missing = cloud_get(&mut client, &"/missing");
+    check(&mut c, &"404 not ok", !missing.ok);
+    check_int(&mut c, &"404 status", missing.status, 404);
+    check_int(&mut c, &"404 not retried", missing.attempts, 1);
+    check(&mut c, &"server finished", server_task.join());
+
+    // Connect failure: retried, then reported honestly.
+    var dead = cloud_client_new(&"127.0.0.1", 18752);
+    cloud_configure(&mut dead, &"", &"", 2, 1);
+    let failed = cloud_get(&mut dead, &"/health");
+    check(&mut c, &"connect failure not ok", !failed.ok);
+    check_int(&mut c, &"connect failure status", failed.status, 0);
+    check_int(&mut c, &"connect failure attempts", failed.attempts, 3);
+    check(&mut c, &"connect failure error",
+          failed.error.contains(&"connect"));
+
+    // Invalid requests never reach the network.
+    let bad_path = cloud_get(&mut client, &"no-slash");
+    check_int(&mut c, &"bad path attempts", bad_path.attempts, 0);
+    check_int(&mut c, &"put bad path attempts",
+              cloud_put(&mut client, &"no-slash", &"x").attempts, 0);
+    check_int(&mut c, &"delete bad path attempts",
+              cloud_delete(&mut client, &"no-slash").attempts, 0);
+    check_int(&mut c, &"requests counted", client.requests, 5);
+    check_int(&mut c, &"retries counted", client.retries, 1);
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

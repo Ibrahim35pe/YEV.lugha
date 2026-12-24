@@ -1,0 +1,734 @@
+// YEV graphics 3D engine (written in YEV): vectors, 4x4 matrices,
+// perspective camera, triangle meshes, and a software renderer
+// (backface culling, painter's-algorithm depth sort, flat
+// shading) drawing onto the std/gfx.yev canvas.
+//
+// This is a CPU renderer: no GPU, no window. It exists so 3D
+// scenes can be built, transformed and rendered to pixels/PPM in
+// pure YEV today; a future GPU backend would consume the same
+// mesh/camera types. Conventions: right-handed coordinates, Y up,
+// camera looks down -Z in view space, matrices are row-major
+// and transform column vectors (v' = M * v).
+// Angles are degrees at the API surface.
+//
+// Mesh winding: triangles are counter-clockwise when viewed from
+// the front (outside) face; the renderer culls back faces by
+// screen-space signed area, so inward-wound triangles disappear
+// (pass wireframe=true to see every edge regardless).
+
+import "gfx.yev";
+
+const G3_PI: Float = 3.141592653589793;
+
+struct Vec3 {
+    x: Float,
+    y: Float,
+    z: Float
+}
+// Sixteen named fields, not List<Float>: Float elements in a List
+// do not round-trip in the current compiler, Float struct fields
+// do. m<row><col>, row-major.
+struct Mat4 {
+    m00: Float, m01: Float, m02: Float, m03: Float,
+    m10: Float, m11: Float, m12: Float, m13: Float,
+    m20: Float, m21: Float, m22: Float, m23: Float,
+    m30: Float, m31: Float, m32: Float, m33: Float
+}
+struct G3Mesh {
+    vertices: List<Vec3>,
+    indices: List<Int>,
+    colors: List<Int>
+}
+struct G3Camera {
+    eye: Vec3,
+    target: Vec3,
+    up: Vec3,
+    fov_y_deg: Float,
+    near: Float,
+    far: Float
+}
+struct G3Projected {
+    x: Int,
+    y: Int,
+    depth_milli: Int,
+    visible: Bool
+}
+
+// ---- scalar helpers ----
+
+fn g3_sin(x: Float) -> Float {
+    let two_pi = 2.0 * G3_PI;
+    var r = x;
+    while r > G3_PI {
+        r = r - two_pi;
+    }
+    while r < 0.0 - G3_PI {
+        r = r + two_pi;
+    }
+    let r2 = r * r;
+    var term = r;
+    var sum = r;
+    var n = 1;
+    while n <= 7 {
+        let denom = toFloat((2 * n) * (2 * n + 1));
+        term = 0.0 - term * r2 / denom;
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+fn g3_cos(x: Float) -> Float {
+    return g3_sin(x + G3_PI / 2.0);
+}
+fn g3_tan(x: Float) -> Float {
+    let c = g3_cos(x);
+    if c == 0.0 {
+        return 0.0;
+    }
+    return g3_sin(x) / c;
+}
+fn g3_sqrt(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 16 {
+        let next = (guess + y / guess) / 2.0;
+        if next == guess {
+            i = 16;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return guess * scale;
+}
+fn g3_deg_to_rad(deg: Float) -> Float {
+    return deg * G3_PI / 180.0;
+}
+fn g3_rad_to_deg(rad: Float) -> Float {
+    return rad * 180.0 / G3_PI;
+}
+fn g3_abs_float(x: Float) -> Float {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+
+// ---- vectors ----
+
+fn g3_vec(x: Float, y: Float, z: Float) -> Vec3 {
+    return Vec3 { x: x, y: y, z: z };
+}
+fn g3_vec_zero() -> Vec3 {
+    return Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+}
+fn g3_vec_add(a: &Vec3, b: &Vec3) -> Vec3 {
+    return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+}
+fn g3_vec_sub(a: &Vec3, b: &Vec3) -> Vec3 {
+    return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z };
+}
+fn g3_vec_scale(a: &Vec3, s: Float) -> Vec3 {
+    return Vec3 { x: a.x * s, y: a.y * s, z: a.z * s };
+}
+fn g3_vec_negate(a: &Vec3) -> Vec3 {
+    return Vec3 { x: 0.0 - a.x, y: 0.0 - a.y, z: 0.0 - a.z };
+}
+fn g3_vec_dot(a: &Vec3, b: &Vec3) -> Float {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+fn g3_vec_cross(a: &Vec3, b: &Vec3) -> Vec3 {
+    return Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    };
+}
+fn g3_vec_length_squared(a: &Vec3) -> Float {
+    return g3_vec_dot(a, a);
+}
+fn g3_vec_length(a: &Vec3) -> Float {
+    return g3_sqrt(g3_vec_length_squared(a));
+}
+// Unit vector in the same direction; the zero vector stays zero
+// (documented, no NaN).
+fn g3_vec_normalize(a: &Vec3) -> Vec3 {
+    let len = g3_vec_length(a);
+    if len == 0.0 {
+        return g3_vec_zero();
+    }
+    return g3_vec_scale(a, 1.0 / len);
+}
+fn g3_vec_distance(a: &Vec3, b: &Vec3) -> Float {
+    return g3_vec_length(&g3_vec_sub(a, b));
+}
+fn g3_vec_lerp(a: &Vec3, b: &Vec3, t: Float) -> Vec3 {
+    return Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t
+    };
+}
+// Reflect incident vector d about unit normal n: d - 2(d.n)n.
+fn g3_vec_reflect(d: &Vec3, n: &Vec3) -> Vec3 {
+    let two_dot = 2.0 * g3_vec_dot(d, n);
+    return Vec3 {
+        x: d.x - two_dot * n.x,
+        y: d.y - two_dot * n.y,
+        z: d.z - two_dot * n.z
+    };
+}
+
+// ---- matrices (row-major, v' = M * v) ----
+
+fn g3_mat_new(m00: Float, m01: Float, m02: Float, m03: Float,
+              m10: Float, m11: Float, m12: Float, m13: Float,
+              m20: Float, m21: Float, m22: Float, m23: Float,
+              m30: Float, m31: Float, m32: Float,
+              m33: Float) -> Mat4 {
+    return Mat4 {
+        m00: m00, m01: m01, m02: m02, m03: m03,
+        m10: m10, m11: m11, m12: m12, m13: m13,
+        m20: m20, m21: m21, m22: m22, m23: m23,
+        m30: m30, m31: m31, m32: m32, m33: m33
+    };
+}
+fn g3_mat_identity() -> Mat4 {
+    return g3_mat_new(
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0);
+}
+fn g3_mat_get(mat: &Mat4, row: Int, col: Int) -> Float {
+    if row == 0 {
+        if col == 0 {
+            return mat.m00;
+        }
+        if col == 1 {
+            return mat.m01;
+        }
+        if col == 2 {
+            return mat.m02;
+        }
+        if col == 3 {
+            return mat.m03;
+        }
+    }
+    if row == 1 {
+        if col == 0 {
+            return mat.m10;
+        }
+        if col == 1 {
+            return mat.m11;
+        }
+        if col == 2 {
+            return mat.m12;
+        }
+        if col == 3 {
+            return mat.m13;
+        }
+    }
+    if row == 2 {
+        if col == 0 {
+            return mat.m20;
+        }
+        if col == 1 {
+            return mat.m21;
+        }
+        if col == 2 {
+            return mat.m22;
+        }
+        if col == 3 {
+            return mat.m23;
+        }
+    }
+    if row == 3 {
+        if col == 0 {
+            return mat.m30;
+        }
+        if col == 1 {
+            return mat.m31;
+        }
+        if col == 2 {
+            return mat.m32;
+        }
+        if col == 3 {
+            return mat.m33;
+        }
+    }
+    return 0.0;
+}
+// a * b: applying the result to a vector applies b first, then a.
+fn g3_mat_multiply(a: &Mat4, b: &Mat4) -> Mat4 {
+    return g3_mat_new(
+        a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20
+            + a.m03 * b.m30,
+        a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21
+            + a.m03 * b.m31,
+        a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22
+            + a.m03 * b.m32,
+        a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23
+            + a.m03 * b.m33,
+        a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20
+            + a.m13 * b.m30,
+        a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21
+            + a.m13 * b.m31,
+        a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22
+            + a.m13 * b.m32,
+        a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23
+            + a.m13 * b.m33,
+        a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20
+            + a.m23 * b.m30,
+        a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21
+            + a.m23 * b.m31,
+        a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22
+            + a.m23 * b.m32,
+        a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23
+            + a.m23 * b.m33,
+        a.m30 * b.m00 + a.m31 * b.m10 + a.m32 * b.m20
+            + a.m33 * b.m30,
+        a.m30 * b.m01 + a.m31 * b.m11 + a.m32 * b.m21
+            + a.m33 * b.m31,
+        a.m30 * b.m02 + a.m31 * b.m12 + a.m32 * b.m22
+            + a.m33 * b.m32,
+        a.m30 * b.m03 + a.m31 * b.m13 + a.m32 * b.m23
+            + a.m33 * b.m33);
+}
+fn g3_mat_translation(x: Float, y: Float, z: Float) -> Mat4 {
+    return g3_mat_new(
+        1.0, 0.0, 0.0, x,
+        0.0, 1.0, 0.0, y,
+        0.0, 0.0, 1.0, z,
+        0.0, 0.0, 0.0, 1.0);
+}
+fn g3_mat_scaling(x: Float, y: Float, z: Float) -> Mat4 {
+    return g3_mat_new(
+        x, 0.0, 0.0, 0.0,
+        0.0, y, 0.0, 0.0,
+        0.0, 0.0, z, 0.0,
+        0.0, 0.0, 0.0, 1.0);
+}
+fn g3_mat_rotation_x(deg: Float) -> Mat4 {
+    let rad = g3_deg_to_rad(deg);
+    let c = g3_cos(rad);
+    let s = g3_sin(rad);
+    return g3_mat_new(
+        1.0, 0.0, 0.0, 0.0,
+        0.0, c, 0.0 - s, 0.0,
+        0.0, s, c, 0.0,
+        0.0, 0.0, 0.0, 1.0);
+}
+fn g3_mat_rotation_y(deg: Float) -> Mat4 {
+    let rad = g3_deg_to_rad(deg);
+    let c = g3_cos(rad);
+    let s = g3_sin(rad);
+    return g3_mat_new(
+        c, 0.0, s, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0 - s, 0.0, c, 0.0,
+        0.0, 0.0, 0.0, 1.0);
+}
+fn g3_mat_rotation_z(deg: Float) -> Mat4 {
+    let rad = g3_deg_to_rad(deg);
+    let c = g3_cos(rad);
+    let s = g3_sin(rad);
+    return g3_mat_new(
+        c, 0.0 - s, 0.0, 0.0,
+        s, c, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0);
+}
+// OpenGL-style perspective projection. Degenerate parameters
+// (fov outside 1..179, aspect <= 0, near <= 0, far <= near) are
+// clamped to sane values instead of producing infinities.
+fn g3_mat_perspective(fov_y_deg: Float, aspect: Float,
+                      near: Float, far: Float) -> Mat4 {
+    var fov = fov_y_deg;
+    if fov < 1.0 {
+        fov = 1.0;
+    }
+    if fov > 179.0 {
+        fov = 179.0;
+    }
+    var asp = aspect;
+    if asp <= 0.0 {
+        asp = 1.0;
+    }
+    var n = near;
+    if n <= 0.0 {
+        n = 0.1;
+    }
+    var f = far;
+    if f <= n {
+        f = n + 1.0;
+    }
+    let focal = 1.0 / g3_tan(g3_deg_to_rad(fov) / 2.0);
+    return g3_mat_new(
+        focal / asp, 0.0, 0.0, 0.0,
+        0.0, focal, 0.0, 0.0,
+        0.0, 0.0, (f + n) / (n - f), 2.0 * f * n / (n - f),
+        0.0, 0.0, 0.0 - 1.0, 0.0);
+}
+// View matrix looking from eye toward target with the given up
+// hint. eye == target or up parallel to the view direction falls
+// back to a -Z view from eye.
+fn g3_mat_look_at(eye: &Vec3, target: &Vec3, up: &Vec3) -> Mat4 {
+    var forward = g3_vec_normalize(&g3_vec_sub(target, eye));
+    if g3_vec_length_squared(&forward) == 0.0 {
+        forward = g3_vec(0.0, 0.0, 0.0 - 1.0);
+    }
+    var right = g3_vec_cross(&forward, up);
+    if g3_vec_length_squared(&right) == 0.0 {
+        right = g3_vec(1.0, 0.0, 0.0);
+    }
+    right = g3_vec_normalize(&right);
+    let true_up = g3_vec_cross(&right, &forward);
+    return g3_mat_new(
+        right.x, right.y, right.z,
+        0.0 - g3_vec_dot(&right, eye),
+        true_up.x, true_up.y, true_up.z,
+        0.0 - g3_vec_dot(&true_up, eye),
+        0.0 - forward.x, 0.0 - forward.y, 0.0 - forward.z,
+        g3_vec_dot(&forward, eye),
+        0.0, 0.0, 0.0, 1.0);
+}
+// Transform a point (w = 1, perspective divide when w != 0/1).
+fn g3_mat_transform_point(mat: &Mat4, p: &Vec3) -> Vec3 {
+    let x = mat.m00 * p.x + mat.m01 * p.y + mat.m02 * p.z
+        + mat.m03;
+    let y = mat.m10 * p.x + mat.m11 * p.y + mat.m12 * p.z
+        + mat.m13;
+    let z = mat.m20 * p.x + mat.m21 * p.y + mat.m22 * p.z
+        + mat.m23;
+    let w = mat.m30 * p.x + mat.m31 * p.y + mat.m32 * p.z
+        + mat.m33;
+    if w != 0.0 && w != 1.0 {
+        return Vec3 { x: x / w, y: y / w, z: z / w };
+    }
+    return Vec3 { x: x, y: y, z: z };
+}
+// Transform a direction (w = 0: translation ignored, no divide).
+fn g3_mat_transform_direction(mat: &Mat4, d: &Vec3) -> Vec3 {
+    return Vec3 {
+        x: mat.m00 * d.x + mat.m01 * d.y + mat.m02 * d.z,
+        y: mat.m10 * d.x + mat.m11 * d.y + mat.m12 * d.z,
+        z: mat.m20 * d.x + mat.m21 * d.y + mat.m22 * d.z
+    };
+}
+
+// ---- mesh ----
+
+fn g3_mesh_new() -> G3Mesh {
+    return G3Mesh { vertices: [], indices: [], colors: [] };
+}
+fn g3_mesh_add_vertex(mesh: &mut G3Mesh, v: Vec3) -> Int {
+    let at = mesh.vertices.len();
+    mesh.vertices.push(v);
+    return at;
+}
+// Add a triangle by vertex indices; out-of-range indices are
+// rejected (false). Colour is packed 0xRRGGBB.
+fn g3_mesh_add_triangle(mesh: &mut G3Mesh, a: Int, b: Int, c: Int,
+                        color: Int) -> Bool {
+    if a < 0 || b < 0 || c < 0
+        || a >= mesh.vertices.len()
+        || b >= mesh.vertices.len()
+        || c >= mesh.vertices.len() {
+        return false;
+    }
+    mesh.indices.push(a);
+    mesh.indices.push(b);
+    mesh.indices.push(c);
+    mesh.colors.push(color & 16777215);
+    return true;
+}
+// Convenience: add three fresh vertices and one triangle.
+fn g3_mesh_add_face(mesh: &mut G3Mesh, a: Vec3, b: Vec3, c: Vec3,
+                    color: Int) -> Bool {
+    let ia = g3_mesh_add_vertex(mesh, a);
+    let ib = g3_mesh_add_vertex(mesh, b);
+    let ic = g3_mesh_add_vertex(mesh, c);
+    return g3_mesh_add_triangle(mesh, ia, ib, ic, color);
+}
+fn g3_mesh_vertex_count(mesh: &G3Mesh) -> Int {
+    return mesh.vertices.len();
+}
+fn g3_mesh_triangle_count(mesh: &G3Mesh) -> Int {
+    return mesh.colors.len();
+}
+// Axis-aligned cube centred on the origin, side `size`, with a
+// distinct colour per face (front/back/left/right/top/bottom).
+// Faces are wound counter-clockwise seen from outside.
+fn g3_cube(size: Float) -> G3Mesh {
+    var mesh = g3_mesh_new();
+    let h = size / 2.0;
+    let n = 0.0 - h;
+    // 8 corners
+    g3_mesh_add_vertex(&mut mesh, g3_vec(n, n, n));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(h, n, n));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(h, h, n));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(n, h, n));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(n, n, h));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(h, n, h));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(h, h, h));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(n, h, h));
+    // front (+Z): 4 5 6, 4 6 7
+    g3_mesh_add_triangle(&mut mesh, 4, 5, 6, GFX_RED);
+    g3_mesh_add_triangle(&mut mesh, 4, 6, 7, GFX_RED);
+    // back (-Z): 1 0 3, 1 3 2
+    g3_mesh_add_triangle(&mut mesh, 1, 0, 3, GFX_GREEN);
+    g3_mesh_add_triangle(&mut mesh, 1, 3, 2, GFX_GREEN);
+    // right (+X): 5 1 2, 5 2 6
+    g3_mesh_add_triangle(&mut mesh, 5, 1, 2, GFX_BLUE);
+    g3_mesh_add_triangle(&mut mesh, 5, 2, 6, GFX_BLUE);
+    // left (-X): 0 4 7, 0 7 3
+    g3_mesh_add_triangle(&mut mesh, 0, 4, 7, GFX_YELLOW);
+    g3_mesh_add_triangle(&mut mesh, 0, 7, 3, GFX_YELLOW);
+    // top (+Y): 7 6 2, 7 2 3
+    g3_mesh_add_triangle(&mut mesh, 7, 6, 2, GFX_CYAN);
+    g3_mesh_add_triangle(&mut mesh, 7, 2, 3, GFX_CYAN);
+    // bottom (-Y): 0 1 5, 0 5 4
+    g3_mesh_add_triangle(&mut mesh, 0, 1, 5, GFX_MAGENTA);
+    g3_mesh_add_triangle(&mut mesh, 0, 5, 4, GFX_MAGENTA);
+    return mesh;
+}
+// Square pyramid: base side `size` in the XZ plane at y=0, apex
+// at height above the centre.
+fn g3_pyramid(size: Float, height: Float) -> G3Mesh {
+    var mesh = g3_mesh_new();
+    let h = size / 2.0;
+    let n = 0.0 - h;
+    g3_mesh_add_vertex(&mut mesh, g3_vec(n, 0.0, n));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(h, 0.0, n));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(h, 0.0, h));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(n, 0.0, h));
+    g3_mesh_add_vertex(&mut mesh, g3_vec(0.0, height, 0.0));
+    g3_mesh_add_triangle(&mut mesh, 3, 2, 4, GFX_RED);
+    g3_mesh_add_triangle(&mut mesh, 2, 1, 4, GFX_GREEN);
+    g3_mesh_add_triangle(&mut mesh, 1, 0, 4, GFX_BLUE);
+    g3_mesh_add_triangle(&mut mesh, 0, 3, 4, GFX_YELLOW);
+    g3_mesh_add_triangle(&mut mesh, 0, 1, 2, GFX_GRAY);
+    g3_mesh_add_triangle(&mut mesh, 0, 2, 3, GFX_GRAY);
+    return mesh;
+}
+// New mesh with every vertex transformed; indices/colours copied.
+fn g3_mesh_transform(mesh: &G3Mesh, mat: &Mat4) -> G3Mesh {
+    var out = g3_mesh_new();
+    var i = 0;
+    while i < mesh.vertices.len() {
+        out.vertices.push(
+            g3_mat_transform_point(mat, &mesh.vertices[i]));
+        i = i + 1;
+    }
+    var j = 0;
+    while j < mesh.indices.len() {
+        out.indices.push(mesh.indices[j]);
+        j = j + 1;
+    }
+    var k = 0;
+    while k < mesh.colors.len() {
+        out.colors.push(mesh.colors[k]);
+        k = k + 1;
+    }
+    return out;
+}
+// Face normal (unit) of triangle t; zero for degenerate input.
+fn g3_mesh_face_normal(mesh: &G3Mesh, t: Int) -> Vec3 {
+    if t < 0 || t >= mesh.colors.len() {
+        return g3_vec_zero();
+    }
+    let a = &mesh.vertices[mesh.indices[t * 3]];
+    let b = &mesh.vertices[mesh.indices[t * 3 + 1]];
+    let c = &mesh.vertices[mesh.indices[t * 3 + 2]];
+    let edge1 = g3_vec_sub(b, a);
+    let edge2 = g3_vec_sub(c, a);
+    return g3_vec_normalize(&g3_vec_cross(&edge1, &edge2));
+}
+
+// ---- camera + renderer ----
+
+fn g3_camera_new(eye: Vec3, target: Vec3) -> G3Camera {
+    return G3Camera {
+        eye: eye,
+        target: target,
+        up: g3_vec(0.0, 1.0, 0.0),
+        fov_y_deg: 60.0,
+        near: 0.1,
+        far: 100.0
+    };
+}
+fn g3_view_projection(camera: &G3Camera, aspect: Float) -> Mat4 {
+    let view = g3_mat_look_at(&camera.eye, &camera.target,
+                              &camera.up);
+    let proj = g3_mat_perspective(camera.fov_y_deg, aspect,
+                                  camera.near, camera.far);
+    return g3_mat_multiply(&proj, &view);
+}
+// Project a world point to canvas pixels. visible is false when
+// the point is behind the camera or outside the near/far range;
+// x/y are still returned (clamped to a wide range) for callers
+// that draw markers.
+fn g3_project(camera: &G3Camera, canvas_w: Int, canvas_h: Int,
+              point: &Vec3) -> G3Projected {
+    var aspect: Float = 1.0;
+    if canvas_h > 0 {
+        aspect = toFloat(canvas_w) / toFloat(canvas_h);
+    }
+    let vp = g3_view_projection(camera, aspect);
+    let clip_x = vp.m00 * point.x + vp.m01 * point.y
+        + vp.m02 * point.z + vp.m03;
+    let clip_y = vp.m10 * point.x + vp.m11 * point.y
+        + vp.m12 * point.z + vp.m13;
+    let clip_z = vp.m20 * point.x + vp.m21 * point.y
+        + vp.m22 * point.z + vp.m23;
+    let clip_w = vp.m30 * point.x + vp.m31 * point.y
+        + vp.m32 * point.z + vp.m33;
+    if clip_w <= 0.0 {
+        return G3Projected {
+            x: 0 - 100000,
+            y: 0 - 100000,
+            depth_milli: 0,
+            visible: false
+        };
+    }
+    let ndc_x = clip_x / clip_w;
+    let ndc_y = clip_y / clip_w;
+    let ndc_z = clip_z / clip_w;
+    let sx = (ndc_x + 1.0) / 2.0 * toFloat(canvas_w - 1);
+    let sy = (1.0 - ndc_y) / 2.0 * toFloat(canvas_h - 1);
+    return G3Projected {
+        x: g3_round_to_int(sx),
+        y: g3_round_to_int(sy),
+        depth_milli: g3_round_to_int(ndc_z * 1000.0),
+        visible: ndc_z >= 0.0 - 1.0 && ndc_z <= 1.0
+    };
+}
+fn g3_round_to_int(v: Float) -> Int {
+    if v >= 0.0 {
+        return toInt(v + 0.5);
+    }
+    return toInt(v - 0.5);
+}
+// Flat-shade a colour: ambient 25% + diffuse from light_dir
+// (direction TO the light, need not be unit).
+fn g3_shade_color(color: Int, normal: &Vec3,
+                  light_dir: &Vec3) -> Int {
+    let n = g3_vec_normalize(normal);
+    let l = g3_vec_normalize(light_dir);
+    var diffuse = g3_vec_dot(&n, &l);
+    if diffuse < 0.0 {
+        diffuse = 0.0;
+    }
+    let intensity = 0.25 + 0.75 * diffuse;
+    let r = g3_round_to_int(
+        toFloat(gfx_red_of(color)) * intensity);
+    let g = g3_round_to_int(
+        toFloat(gfx_green_of(color)) * intensity);
+    let b = g3_round_to_int(
+        toFloat(gfx_blue_of(color)) * intensity);
+    return gfx_rgb(r, g, b);
+}
+// Render a mesh onto the canvas. Triangles with any vertex behind
+// the camera are skipped whole (no near-plane clipping -- keep
+// geometry in front of the near plane). Returns how many
+// triangles were drawn. The canvas is NOT cleared first.
+fn g3_render(canvas: &mut GfxCanvas, mesh: &G3Mesh,
+             camera: &G3Camera, light_dir: &Vec3,
+             wireframe: Bool) -> Int {
+    if canvas.is_empty() || mesh.colors.len() == 0 {
+        return 0;
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    // Project every vertex once.
+    var screen_x: List<Int> = [];
+    var screen_y: List<Int> = [];
+    var depth: List<Int> = [];
+    var in_front: List<Bool> = [];
+    var i = 0;
+    while i < mesh.vertices.len() {
+        let p = g3_project(camera, w, h, &mesh.vertices[i]);
+        screen_x.push(p.x);
+        screen_y.push(p.y);
+        depth.push(p.depth_milli);
+        in_front.push(p.visible);
+        i = i + 1;
+    }
+    // Collect drawable triangles with average depth, far first.
+    var order: List<Int> = [];
+    var avg_depth: List<Int> = [];
+    var t = 0;
+    while t < mesh.colors.len() {
+        let a = mesh.indices[t * 3];
+        let b = mesh.indices[t * 3 + 1];
+        let c = mesh.indices[t * 3 + 2];
+        if in_front[a] && in_front[b] && in_front[c] {
+            let area2 = (screen_x[b] - screen_x[a])
+                * (screen_y[c] - screen_y[a])
+                - (screen_y[b] - screen_y[a])
+                * (screen_x[c] - screen_x[a]);
+            // Screen y grows down, so a front face (CCW in world
+            // viewed from outside) has negative signed area here.
+            if wireframe || area2 < 0 {
+                order.push(t);
+                avg_depth.push(
+                    (depth[a] + depth[b] + depth[c]) / 3);
+            }
+        }
+        t = t + 1;
+    }
+    // Insertion sort by depth descending (far drawn first).
+    var s = 1;
+    while s < order.len() {
+        var k = s;
+        while k > 0 && avg_depth[k] > avg_depth[k - 1] {
+            let tmp_t = order[k];
+            order[k] = order[k - 1];
+            order[k - 1] = tmp_t;
+            let tmp_d = avg_depth[k];
+            avg_depth[k] = avg_depth[k - 1];
+            avg_depth[k - 1] = tmp_d;
+            k = k - 1;
+        }
+        s = s + 1;
+    }
+    var drawn = 0;
+    var o = 0;
+    while o < order.len() {
+        let tri = order[o];
+        let a = mesh.indices[tri * 3];
+        let b = mesh.indices[tri * 3 + 1];
+        let c = mesh.indices[tri * 3 + 2];
+        if wireframe {
+            let color = mesh.colors[tri];
+            canvas.draw_triangle(screen_x[a], screen_y[a],
+                                 screen_x[b], screen_y[b],
+                                 screen_x[c], screen_y[c], color);
+        } else {
+            let normal = g3_mesh_face_normal(mesh, tri);
+            let shaded = g3_shade_color(mesh.colors[tri],
+                                        &normal, light_dir);
+            canvas.fill_triangle(screen_x[a], screen_y[a],
+                                 screen_x[b], screen_y[b],
+                                 screen_x[c], screen_y[c],
+                                 shaded);
+        }
+        drawn = drawn + 1;
+        o = o + 1;
+    }
+    return drawn;
+}

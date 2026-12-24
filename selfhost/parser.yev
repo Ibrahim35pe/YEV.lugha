@@ -1,0 +1,2676 @@
+// YEV Stage 1 (M5): a parser for YEV, written in YEV itself.
+// Usage: parser <file.yev> [--compact]
+// Prints the AST as a stable S-expression (pretty-printed by default,
+// one line with --compact). The grammar mirrors src/parser.rs /
+// docs/GRAMMAR.ebnf including the deep-wave extensions: impl/trait/
+// interface/class/type-alias items, generics with trait bounds and
+// turbofish calls, closures, tuples (types, literals, destructuring,
+// patterns, .0 fields), f-strings, compound assignment, loop,
+// for-each, inclusive ranges, bitwise/shift operators, `?`, and
+// match guards / or-patterns. It does not type-check (that is
+// checker.yev); see README.md.
+//
+// S-expression format (stable; atoms are bare unless quoted):
+//   (program ITEM...)
+//   (import "path")
+//   (fn NAME [(type-params (NAME [BOUND])...)] (params (NAME TYPE)...)
+//       TYPE BLOCK)
+//   (struct NAME [(type-params (NAME)...)] (field NAME TYPE)...)
+//   (enum NAME [(type-params (NAME)...)] (variant NAME TYPE...)...)
+//   (const NAME TYPE EXPR)
+//   (type-alias NAME TYPE)
+//   (impl TYPE (fn ...)...) | (impl-for TRAIT TYPE (fn ...)..)
+//   (trait NAME (method NAME (params (NAME TYPE)...) TYPE)...)
+//   (interface NAME (method ...)...)   ; keyword preserved
+//   (class NAME (field NAME TYPE)|(fn ...)...)  ; source order kept,
+//       not desugared to struct+impl the way the Rust parser does
+//   TYPE  = Int | Bool | Float | String | Unit | NAME
+//         | (Option TYPE) | (Result TYPE TYPE) | (List TYPE)
+//         | (generic NAME TYPE...) | (tuple-type TYPE...)
+//         | (& TYPE) | (&mut TYPE) | (fn-type (params TYPE...) TYPE)
+//   BLOCK = (block STMT... [(tail EXPR)])
+//   STMT  = (let NAME TYPE|_ EXPR) | (var NAME TYPE|_ EXPR)
+//         | (let-tuple (names NAME...) EXPR)
+//         | (var-tuple (names NAME...) EXPR)
+//         | (assign EXPR EXPR) | (assign-op OP EXPR EXPR)
+//         | (return [EXPR]) | (break) | (continue)
+//         | (if EXPR BLOCK [BLOCK|(if ...)]) | (while EXPR BLOCK)
+//         | (loop BLOCK) | (for NAME EXPR EXPR BLOCK)
+//         | (for-inclusive NAME EXPR EXPR BLOCK)
+//         | (for-each NAME EXPR BLOCK) | (expr-stmt EXPR)
+//   EXPR  = (int N) | (float TEXT) | (str "TEXT") | (bool true|false)
+//         | (fstr (str "TEXT")|(interp EXPR)...)
+//         | (name NAME) | (qualified NAME NAME...)
+//         | (generic-call NAME (type-args TYPE...) EXPR...)
+//         | (closure (params (NAME TYPE|_)...) TYPE|_ EXPR|BLOCK)
+//         | (tuple EXPR...)
+//         | (unary -|!|~ EXPR) | (ref EXPR) | (ref-mut EXPR)
+//         | (binary OP EXPR EXPR) | (call EXPR EXPR...) | (try EXPR)
+//         | (field EXPR NAME|INDEX) | (index EXPR EXPR)
+//         | (struct-lit NAME (NAME EXPR)...)
+//         | (list EXPR...) | (if-expr EXPR BLOCK BLOCK)
+//         | (match EXPR (arm PATTERN [(guard EXPR)] EXPR|BLOCK)...)
+//         | BLOCK
+//   PATTERN = (wildcard) | (binding NAME) | (variant NAME NAME...)
+//         | (tuple-pat PATTERN...) | (or PATTERN...)
+//         | (lit-int N) | (lit-str "TEXT") | (lit-bool true|false)
+// Integer literals are normalized to decimal (0xFF -> (int 255)).
+// String literals are decoded, then re-escaped canonically.
+//
+// Nesting depth is capped (MAX_DEPTH): input nested deeper than
+// that is a clean "error: ... nesting deeper than ..." with exit 1,
+// never a stack-overflow segfault. The pretty-printer likewise
+// falls back to compact output past a depth cap, so a long
+// left-deep expression chain cannot overflow it either.
+//
+// Implementation note: YEV has no tuples and recursive enum payloads
+// would fight the ownership checker, so each parse function returns
+// a Res { text, pos } pair (the S-expression built so far and the
+// next byte offset). Tokens are lexed on demand from the source.
+
+struct Res {
+    text: String,
+    pos: Int
+}
+
+struct Tok {
+    kind: Int,
+    text: String,
+    start: Int,
+    end: Int
+}
+
+// Token kinds.
+const K_EOF: Int = 0;
+const K_IDENT: Int = 1;
+const K_INT: Int = 2;
+const K_FLOAT: Int = 3;
+const K_STRING: Int = 4;
+const K_KEYWORD: Int = 5;
+const K_SYMBOL: Int = 6;
+const K_FSTRING: Int = 7;
+
+// ---------- small helpers ----------
+
+fn dup(s: &String) -> String {
+    return "" + s;
+}
+
+// Comparing through a &String parameter avoids moving the owner;
+// routing the comparison through a &String parameter does not.
+fn str_eq(a: &String, b: &String) -> Bool {
+    return a == b;
+}
+
+fn is_space(b: Int) -> Bool {
+    return b == 32 || b == 10 || b == 9 || b == 13;
+}
+
+fn is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+
+fn is_alpha(b: Int) -> Bool {
+    // Bytes >= 128 are UTF-8 lead/continuation bytes; treating them as
+    // identifier bytes keeps non-ASCII identifiers intact (byte-based).
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128;
+}
+
+fn is_alnum(b: Int) -> Bool {
+    return is_alpha(b) || is_digit(b);
+}
+
+fn is_upper(b: Int) -> Bool {
+    return b >= 65 && b <= 90;
+}
+
+fn is_keyword(word: &String) -> Bool {
+    return word == "fn" || word == "struct" || word == "enum"
+        || word == "const" || word == "let" || word == "var"
+        || word == "if" || word == "else" || word == "while"
+        || word == "for" || word == "in" || word == "return"
+        || word == "break" || word == "continue" || word == "match"
+        || word == "mut" || word == "import" || word == "true"
+        || word == "false" || word == "class" || word == "interface"
+        || word == "trait" || word == "impl" || word == "loop"
+        || word == "type";
+}
+
+fn is_reserved_later(word: &String) -> Bool {
+    return word == "async" || word == "await" || word == "actor"
+        || word == "module" || word == "pub" || word == "unsafe"
+        || word == "throws" || word == "try";
+}
+
+// Maximum nesting depth for blocks, expressions and types. Each
+// level costs roughly a dozen stack frames in this recursive
+// descent parser; 256 levels stays far below the observed
+// stack-overflow point (~800 nested parentheses) while accepting
+// any plausible hand-written program.
+const MAX_DEPTH: Int = 256;
+
+fn int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    var value: Int = n;
+    var negative: Bool = false;
+    if value < 0 {
+        negative = true;
+        value = 0 - value;
+    }
+    let digits: String = "0123456789";
+    var out: String = "";
+    while value > 0 {
+        let d: Int = value % 10;
+        out = digits.slice(d, d + 1) + out;
+        value = value / 10;
+    }
+    if negative {
+        out = "-" + out;
+    }
+    return out;
+}
+
+// ---------- errors ----------
+
+fn print_error(src: &String, pos: Int, msg: &String) -> Unit {
+    var line: Int = 1;
+    var col: Int = 1;
+    var i: Int = 0;
+    let limit: Int = if pos < src.len() { pos } else { src.len() };
+    while i < limit {
+        if src.byte_at(i) == 10 {
+            line = line + 1;
+            col = 1;
+        } else {
+            col = col + 1;
+        }
+        i = i + 1;
+    }
+    eprint("error: ");
+    eprint(line);
+    eprint(":");
+    eprint(col);
+    eprint(": ");
+    eprintln(msg);
+}
+
+fn die_res(src: &String, pos: Int, msg: &String) -> Res {
+    print_error(src, pos, msg);
+    exit(1);
+    return Res { text: "", pos: pos };
+}
+
+fn die_int(src: &String, pos: Int, msg: &String) -> Int {
+    print_error(src, pos, msg);
+    exit(1);
+    return pos;
+}
+
+fn check_depth(src: &String, pos: Int, depth: Int) -> Int {
+    if depth > MAX_DEPTH {
+        var msg: String = "nesting deeper than ";
+        msg = msg + int_to_string(MAX_DEPTH);
+        msg = msg + " levels";
+        return die_int(src, pos, &msg);
+    }
+    return depth;
+}
+
+// ---------- lexer (on demand) ----------
+
+fn skip_space(src: &String, pos: Int) -> Int {
+    var i: Int = pos;
+    let n: Int = src.len();
+    var scanning: Bool = true;
+    while scanning {
+        if i < n && is_space(src.byte_at(i)) {
+            i = i + 1;
+        } else if i + 1 < n && src.byte_at(i) == 47 && src.byte_at(i + 1) == 47 {
+            while i < n && src.byte_at(i) != 10 {
+                i = i + 1;
+            }
+        } else if i + 1 < n && src.byte_at(i) == 47 && src.byte_at(i + 1) == 42 {
+            let start: Int = i;
+            i = i + 2;
+            var closed: Bool = false;
+            while i + 1 < n && !closed {
+                if src.byte_at(i) == 42 && src.byte_at(i + 1) == 47 {
+                    i = i + 2;
+                    closed = true;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if !closed {
+                return die_int(src, start, &"unterminated block comment");
+            }
+        } else {
+            scanning = false;
+        }
+    }
+    return i;
+}
+
+fn lex_string(src: &String, start: Int) -> Tok {
+    // start points at the opening quote; text is the decoded value.
+    let n: Int = src.len();
+    var i: Int = start + 1;
+    var pieces: List<String> = [];
+    var closed: Bool = false;
+    while i < n && !closed {
+        let b: Int = src.byte_at(i);
+        if b == 34 {
+            i = i + 1;
+            closed = true;
+        } else if b == 10 {
+            return Tok { kind: K_EOF, text: "", start: start,
+                         end: die_int(src, start, &"unterminated string literal") };
+        } else if b == 92 {
+            if i + 1 >= n {
+                return Tok { kind: K_EOF, text: "", start: start,
+                             end: die_int(src, start, &"unterminated string literal") };
+            }
+            let e: Int = src.byte_at(i + 1);
+            if e == 34 {
+                pieces.push("\"");
+            } else if e == 92 {
+                pieces.push("\\");
+            } else if e == 110 {
+                pieces.push("\n");
+            } else if e == 116 {
+                pieces.push("\t");
+            } else if e == 114 {
+                pieces.push("\r");
+            } else if e == 48 {
+                pieces.push("\0");
+            } else {
+                var msg: String = "invalid escape sequence `\\";
+                msg = msg + src.slice(i + 1, i + 2);
+                msg = msg + "`";
+                return Tok { kind: K_EOF, text: "", start: start,
+                             end: die_int(src, i, &msg) };
+            }
+            i = i + 2;
+        } else {
+            let run_start: Int = i;
+            var scanning: Bool = true;
+            while scanning && i < n {
+                let c: Int = src.byte_at(i);
+                if c == 34 || c == 10 || c == 92 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(src.slice(run_start, i));
+        }
+    }
+    if !closed {
+        return Tok { kind: K_EOF, text: "", start: start,
+                     end: die_int(src, start, &"unterminated string literal") };
+    }
+    return Tok { kind: K_STRING, text: join_pieces(pieces), start: start, end: i };
+}
+
+// Scan an f-string starting at the `f` of f"..."; returns the offset
+// just past the closing quote. Mirrors src/lexer.rs: {{ and }} are
+// literal braces, {expr} nests by brace depth with string literals
+// inside the expression not affecting depth, and the same escape
+// set as plain strings applies to the text parts.
+fn scan_fstring_end(src: &String, start: Int) -> Int {
+    let n: Int = src.len();
+    var i: Int = start + 2;
+    while i < n {
+        let b: Int = src.byte_at(i);
+        if b == 34 {
+            return i + 1;
+        }
+        if b == 10 {
+            return die_int(src, start, &"unterminated interpolated string");
+        }
+        if b == 92 {
+            if i + 1 >= n {
+                return die_int(src, start, &"unterminated interpolated string");
+            }
+            let e: Int = src.byte_at(i + 1);
+            if e != 34 && e != 92 && e != 110 && e != 116 && e != 114
+                && e != 48 {
+                var msg: String = "invalid escape sequence `\\";
+                msg = msg + src.slice(i + 1, i + 2);
+                msg = msg + "`";
+                return die_int(src, i, &msg);
+            }
+            i = i + 2;
+        } else if b == 123 && i + 1 < n && src.byte_at(i + 1) == 123 {
+            i = i + 2;
+        } else if b == 125 && i + 1 < n && src.byte_at(i + 1) == 125 {
+            i = i + 2;
+        } else if b == 123 {
+            i = i + 1;
+            var depth: Int = 1;
+            var in_str: Bool = false;
+            while i < n && depth > 0 {
+                let c: Int = src.byte_at(i);
+                if in_str {
+                    if c == 92 {
+                        i = i + 1;
+                    } else if c == 34 {
+                        in_str = false;
+                    }
+                } else if c == 34 {
+                    in_str = true;
+                } else if c == 123 {
+                    depth = depth + 1;
+                } else if c == 125 {
+                    depth = depth - 1;
+                }
+                i = i + 1;
+            }
+            if depth > 0 {
+                return die_int(src, start,
+                               &"unterminated f-string expression");
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return die_int(src, start, &"unterminated interpolated string");
+}
+
+fn lex_at(src: &String, pos: Int) -> Tok {
+    let n: Int = src.len();
+    let start: Int = skip_space(src, pos);
+    if start >= n {
+        return Tok { kind: K_EOF, text: "", start: start, end: start };
+    }
+    let b: Int = src.byte_at(start);
+    if b == 102 && start + 1 < n && src.byte_at(start + 1) == 34 {
+        // Interpolated string: the token spans the whole f"...";
+        // parse_fstring re-scans it and parses each {expr} in place.
+        let end: Int = scan_fstring_end(src, start);
+        return Tok { kind: K_FSTRING, text: "", start: start, end: end };
+    }
+    if is_alpha(b) {
+        var i: Int = start;
+        while i < n && is_alnum(src.byte_at(i)) {
+            i = i + 1;
+        }
+        let word: String = src.slice(start, i);
+        if str_eq(&word, &"_") {
+            return Tok { kind: K_SYMBOL, text: dup(&word), start: start, end: i };
+        }
+        if is_reserved_later(&word) {
+            var msg: String = "`";
+            msg = msg + &word;
+            msg = msg + "` is reserved for a later YEV version";
+            return Tok { kind: K_EOF, text: "", start: start,
+                         end: die_int(src, start, &msg) };
+        }
+        let kind: Int = if is_keyword(&word) { K_KEYWORD } else { K_IDENT };
+        return Tok { kind: kind, text: word, start: start, end: i };
+    }
+    if is_digit(b) {
+        var i: Int = start;
+        if b == 48 && i + 1 < n
+            && (src.byte_at(i + 1) == 120 || src.byte_at(i + 1) == 98) {
+            i = i + 2;
+            while i < n && (is_alnum(src.byte_at(i))) {
+                i = i + 1;
+            }
+            return Tok { kind: K_INT, text: src.slice(start, i), start: start, end: i };
+        }
+        while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95) {
+            i = i + 1;
+        }
+        var is_float: Bool = false;
+        // Fraction, but not the `1..11` range.
+        if i < n && src.byte_at(i) == 46 && i + 1 < n && is_digit(src.byte_at(i + 1)) {
+            is_float = true;
+            i = i + 1;
+            while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95) {
+                i = i + 1;
+            }
+        }
+        // Exponent: 1.0e308, 1e16, 2.5e-3.
+        if i < n && (src.byte_at(i) == 101 || src.byte_at(i) == 69) {
+            var j: Int = i + 1;
+            if j < n && (src.byte_at(j) == 43 || src.byte_at(j) == 45) {
+                j = j + 1;
+            }
+            if j < n && is_digit(src.byte_at(j)) {
+                is_float = true;
+                i = j;
+                while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95) {
+                    i = i + 1;
+                }
+            }
+        }
+        if is_float {
+            return Tok { kind: K_FLOAT, text: src.slice(start, i), start: start, end: i };
+        }
+        return Tok { kind: K_INT, text: src.slice(start, i), start: start, end: i };
+    }
+    if b == 34 {
+        return lex_string(src, start);
+    }
+    if start + 2 < n {
+        let three: String = src.slice(start, start + 3);
+        if str_eq(&three, &"..=") || str_eq(&three, &"<<=")
+            || str_eq(&three, &">>=") {
+            return Tok { kind: K_SYMBOL, text: three, start: start, end: start + 3 };
+        }
+    }
+    if start + 1 < n {
+        let two: String = src.slice(start, start + 2);
+        if str_eq(&two, &"->") || str_eq(&two, &"=>") || str_eq(&two, &"==") || str_eq(&two, &"!=")
+            || str_eq(&two, &"<=") || str_eq(&two, &">=") || str_eq(&two, &"&&") || str_eq(&two, &"||")
+            || str_eq(&two, &"::") || str_eq(&two, &"..") || str_eq(&two, &"+=")
+            || str_eq(&two, &"-=") || str_eq(&two, &"*=") || str_eq(&two, &"/=")
+            || str_eq(&two, &"%=") || str_eq(&two, &"&=") || str_eq(&two, &"|=")
+            || str_eq(&two, &"^=") || str_eq(&two, &"<<") || str_eq(&two, &">>") {
+            return Tok { kind: K_SYMBOL, text: two, start: start, end: start + 2 };
+        }
+    }
+    let one: String = src.slice(start, start + 1);
+    if str_eq(&one, &"(") || str_eq(&one, &")") || str_eq(&one, &"{") || str_eq(&one, &"}")
+        || str_eq(&one, &"[") || str_eq(&one, &"]") || str_eq(&one, &",") || str_eq(&one, &";")
+        || str_eq(&one, &":") || str_eq(&one, &".") || str_eq(&one, &"=") || str_eq(&one, &"<")
+        || str_eq(&one, &">") || str_eq(&one, &"+") || str_eq(&one, &"-") || str_eq(&one, &"*")
+        || str_eq(&one, &"/") || str_eq(&one, &"%") || str_eq(&one, &"!") || str_eq(&one, &"&")
+        || str_eq(&one, &"|") || str_eq(&one, &"^") || str_eq(&one, &"~")
+        || str_eq(&one, &"?") {
+        return Tok { kind: K_SYMBOL, text: dup(&one), start: start, end: start + 1 };
+    }
+    var msg: String = "invalid character `";
+    msg = msg + &one;
+    msg = msg + "`";
+    return Tok { kind: K_EOF, text: "", start: start,
+                 end: die_int(src, start, &msg) };
+}
+
+fn peek(src: &String, pos: Int) -> Tok {
+    return lex_at(src, pos);
+}
+
+fn peek_n(src: &String, pos: Int, ahead: Int) -> Tok {
+    var tok: Tok = lex_at(src, pos);
+    var i: Int = 0;
+    while i < ahead {
+        let next_pos: Int = tok.end;
+        tok = lex_at(src, next_pos);
+        i = i + 1;
+    }
+    return tok;
+}
+
+// Byte-compare src[start..start+text.len()] with text, no allocation.
+fn bytes_match(src: &String, start: Int, text: &String) -> Bool {
+    if start + text.len() > src.len() {
+        return false;
+    }
+    var i: Int = 0;
+    while i < text.len() {
+        if src.byte_at(start + i) != text.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// True when the next token is exactly `text` (a keyword or symbol).
+// Only keywords/symbols match, so a string literal ";" can never be
+// mistaken for a semicolon, and longest-match is honoured: "=" does
+// not match the first half of "==", "<" not of "<=" or "<<", a
+// keyword not a prefix of a longer identifier.
+// This deliberately avoids lexing a Tok (which allocates its text):
+// the parser asks at_text many times per token, and with the
+// current runtime allocator those allocations OOM on large files.
+fn at_text(src: &String, pos: Int, text: &String) -> Bool {
+    let start: Int = skip_space(src, pos);
+    if !bytes_match(src, start, text) {
+        return false;
+    }
+    let after: Int = start + text.len();
+    if text.len() > 0 && is_alpha(text.byte_at(0)) {
+        // Keyword: must not continue as an identifier, and must be a
+        // keyword rather than an identifier with the same spelling
+        // (all callers pass keywords here).
+        if after < src.len() && is_alnum(src.byte_at(after)) {
+            return false;
+        }
+        return is_keyword(text) || str_eq(text, &"_");
+    }
+    // Symbol: reject when a longer symbol starts here.
+    if after < src.len() {
+        let next: Int = src.byte_at(after);
+        let first: Int = text.byte_at(0);
+        if text.len() == 1 {
+            // Two-byte symbols starting with this byte.
+            if next == 61 && (first == 61 || first == 33 || first == 60
+                || first == 62 || first == 43 || first == 45
+                || first == 42 || first == 47 || first == 37
+                || first == 38 || first == 124 || first == 94) {
+                return false;
+            }
+            if first == 45 && next == 62 {
+                return false;
+            }
+            if first == 61 && next == 62 {
+                return false;
+            }
+            if first == 38 && next == 38 {
+                return false;
+            }
+            if first == 124 && next == 124 {
+                return false;
+            }
+            if first == 58 && next == 58 {
+                return false;
+            }
+            if first == 46 && next == 46 {
+                return false;
+            }
+            if first == 60 && next == 60 {
+                return false;
+            }
+            if first == 62 && next == 62 {
+                return false;
+            }
+        }
+        if text.len() == 2 && next == 61 {
+            // Three-byte symbols: ..= <<= >>=
+            if str_eq(text, &"..") || str_eq(text, &"<<")
+                || str_eq(text, &">>") {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn at_kind(src: &String, pos: Int, kind: Int) -> Bool {
+    let tok: Tok = peek(src, pos);
+    return tok.kind == kind;
+}
+
+fn eat(src: &String, pos: Int, text: &String) -> Int {
+    if at_text(src, pos, text) {
+        return skip_space(src, pos) + text.len();
+    }
+    // Nested generics close with ">>", lexed as one shift token;
+    // eating a single ">" consumes half of it.
+    if str_eq(text, &">") {
+        let start: Int = skip_space(src, pos);
+        if bytes_match(src, start, &">>") {
+            return start + 1;
+        }
+    }
+    return pos;
+}
+
+fn describe(tok: &Tok) -> String {
+    if tok.kind == K_EOF {
+        return "end of file";
+    }
+    if tok.kind == K_IDENT {
+        var out: String = "identifier `";
+        out = out + &tok.text;
+        out = out + "`";
+        return out;
+    }
+    if tok.kind == K_INT {
+        var out: String = "integer `";
+        out = out + &tok.text;
+        out = out + "`";
+        return out;
+    }
+    if tok.kind == K_FLOAT {
+        var out: String = "float `";
+        out = out + &tok.text;
+        out = out + "`";
+        return out;
+    }
+    if tok.kind == K_STRING {
+        return "string literal";
+    }
+    if tok.kind == K_FSTRING {
+        return "interpolated string";
+    }
+    var out: String = "`";
+    out = out + &tok.text;
+    out = out + "`";
+    return out;
+}
+
+fn expected_die(src: &String, pos: Int, what: &String) -> Int {
+    let tok: Tok = peek(src, pos);
+    var msg: String = "expected ";
+    msg = msg + what;
+    msg = msg + ", found ";
+    msg = msg + describe(&tok);
+    return die_int(src, tok.start, &msg);
+}
+
+fn expect(src: &String, pos: Int, text: &String) -> Int {
+    let end: Int = eat(src, pos, text);
+    if end != pos {
+        return end;
+    }
+    var what: String = "`";
+    what = what + text;
+    what = what + "`";
+    return expected_die(src, pos, &what);
+}
+
+fn expect_ident(src: &String, pos: Int) -> Res {
+    let tok: Tok = peek(src, pos);
+    if tok.kind != K_IDENT {
+        return Res { text: "", pos: expected_die(src, pos, &"identifier") };
+    }
+    let end: Int = tok.end;
+    return Res { text: tok.text, pos: end };
+}
+
+// ---------- literal values ----------
+
+fn digit_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+fn int_value(src: &String, tok: &Tok) -> Int {
+    let text: &String = &tok.text;
+    var radix: Int = 10;
+    var i: Int = 0;
+    if text.len() > 2 && text.byte_at(0) == 48 && text.byte_at(1) == 120 {
+        radix = 16;
+        i = 2;
+    } else if text.len() > 2 && text.byte_at(0) == 48 && text.byte_at(1) == 98 {
+        radix = 2;
+        i = 2;
+    }
+    var value: Int = 0;
+    var any: Bool = false;
+    while i < text.len() {
+        let b: Int = text.byte_at(i);
+        if b != 95 {
+            let d: Int = digit_value(b);
+            if d < 0 || d >= radix {
+                var msg: String = "invalid integer literal `";
+                msg = msg + text;
+                msg = msg + "`";
+                return die_int(src, tok.start, &msg);
+            }
+            if value > (9223372036854775807 - d) / radix {
+                var msg: String = "integer literal `";
+                msg = msg + text;
+                msg = msg + "` is out of range for Int";
+                return die_int(src, tok.start, &msg);
+            }
+            value = value * radix + d;
+            any = true;
+        }
+        i = i + 1;
+    }
+    if !any {
+        var msg: String = "invalid integer literal `";
+        msg = msg + text;
+        msg = msg + "`";
+        return die_int(src, tok.start, &msg);
+    }
+    return value;
+}
+
+fn float_text(tok: &Tok) -> String {
+    var out: String = "";
+    var i: Int = 0;
+    while i < tok.text.len() {
+        if tok.text.byte_at(i) != 95 {
+            out = out + tok.text.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn quoted(s: &String) -> String {
+    var pieces: List<String> = ["\""];
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if b == 34 {
+            pieces.push("\\\"");
+            i = i + 1;
+        } else if b == 92 {
+            pieces.push("\\\\");
+            i = i + 1;
+        } else if b == 10 {
+            pieces.push("\\n");
+            i = i + 1;
+        } else if b == 9 {
+            pieces.push("\\t");
+            i = i + 1;
+        } else if b == 13 {
+            pieces.push("\\r");
+            i = i + 1;
+        } else if b == 0 {
+            pieces.push("\\0");
+            i = i + 1;
+        } else {
+            let run_start: Int = i;
+            var scanning: Bool = true;
+            while scanning && i < s.len() {
+                let c: Int = s.byte_at(i);
+                if c == 34 || c == 92 || c == 10 || c == 9 || c == 13
+                    || c == 0 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(run_start, i));
+        }
+    }
+    pieces.push("\"");
+    return join_pieces(pieces);
+}
+
+// ---------- types ----------
+
+fn parse_type(src: &String, pos: Int, depth: Int) -> Res {
+    check_depth(src, pos, depth);
+    var p: Int = pos;
+    let amp_end: Int = eat(src, p, &"&");
+    if amp_end != p {
+        p = amp_end;
+        let mut_end: Int = eat(src, p, &"mut");
+        var head: String = "(& ";
+        if mut_end != p {
+            head = "(&mut ";
+            p = mut_end;
+        }
+        var inner: Res = parse_type(src, p, depth + 1);
+        p = inner.pos;
+        var out: String = head;
+        out = out + inner.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    if at_text(src, p, &"fn") {
+        p = expect(src, p, &"fn");
+        p = expect(src, p, &"(");
+        var pieces: List<String> = ["(fn-type (params"];
+        if !at_text(src, p, &")") {
+            var more_params: Bool = true;
+            while more_params {
+                var param_r: Res = parse_type(src, p, depth + 1);
+                p = param_r.pos;
+                pieces.push(" ");
+                pieces.push(param_r.text);
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more_params = false;
+                } else {
+                    p = comma_end;
+                }
+            }
+        }
+        p = expect(src, p, &")");
+        pieces.push(") ");
+        p = expect(src, p, &"->");
+        var ret_r: Res = parse_type(src, p, depth + 1);
+        p = ret_r.pos;
+        pieces.push(ret_r.text);
+        pieces.push(")");
+        return Res { text: join_pieces(pieces), pos: p };
+    }
+    if at_text(src, p, &"(") {
+        // Tuple type: (A, B), (A,), () -- always a tuple, as in Rust.
+        p = expect(src, p, &"(");
+        var pieces: List<String> = ["(tuple-type"];
+        if !at_text(src, p, &")") {
+            var more_types: Bool = true;
+            while more_types {
+                var elem_r: Res = parse_type(src, p, depth + 1);
+                p = elem_r.pos;
+                pieces.push(" ");
+                pieces.push(elem_r.text);
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more_types = false;
+                } else {
+                    p = comma_end;
+                    if at_text(src, p, &")") {
+                        more_types = false;
+                    }
+                }
+            }
+        }
+        p = expect(src, p, &")");
+        pieces.push(")");
+        return Res { text: join_pieces(pieces), pos: p };
+    }
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    let is_option: Bool = str_eq(&name_r.text, &"Option");
+    let is_result: Bool = str_eq(&name_r.text, &"Result");
+    let is_list: Bool = str_eq(&name_r.text, &"List");
+    if is_option {
+        p = expect(src, p, &"<");
+        var inner: Res = parse_type(src, p, depth + 1);
+        p = inner.pos;
+        p = expect(src, p, &">");
+        var out: String = "(Option ";
+        out = out + inner.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    if is_result {
+        p = expect(src, p, &"<");
+        var ok_r: Res = parse_type(src, p, depth + 1);
+        p = ok_r.pos;
+        p = expect(src, p, &",");
+        var err_r: Res = parse_type(src, p, depth + 1);
+        p = err_r.pos;
+        p = expect(src, p, &">");
+        var out: String = "(Result ";
+        out = out + ok_r.text;
+        out = out + " ";
+        out = out + err_r.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    if is_list {
+        p = expect(src, p, &"<");
+        var inner: Res = parse_type(src, p, depth + 1);
+        p = inner.pos;
+        p = expect(src, p, &">");
+        var out: String = "(List ";
+        out = out + inner.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    let lt_end: Int = eat(src, p, &"<");
+    if lt_end != p {
+        // Generic type: Box<Int>, Task<Int>, Map<String, Int>, ...
+        p = lt_end;
+        var pieces: List<String> = ["(generic ", dup(&name_r.text)];
+        var more_args: Bool = true;
+        while more_args {
+            var arg_r: Res = parse_type(src, p, depth + 1);
+            p = arg_r.pos;
+            pieces.push(" ");
+            pieces.push(arg_r.text);
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end == p {
+                more_args = false;
+            } else {
+                p = comma_end;
+            }
+        }
+        p = expect(src, p, &">");
+        pieces.push(")");
+        return Res { text: join_pieces(pieces), pos: p };
+    }
+    return Res { text: name_r.text, pos: p };
+}
+
+// Optional <T, U: Bound> after a fn/struct/enum name. Returns text
+// "" when absent, else " (type-params (T) (U Bound))" (leading space
+// included so callers can append unconditionally). Bounds on struct
+// and enum parameters are rejected, mirroring src/parser.rs.
+fn parse_type_params(src: &String, pos: Int, allow_bounds: Bool,
+                     owner: &String) -> Res {
+    let lt_end: Int = eat(src, pos, &"<");
+    if lt_end == pos {
+        return Res { text: "", pos: pos };
+    }
+    var p: Int = lt_end;
+    var pieces: List<String> = [" (type-params"];
+    var more: Bool = true;
+    while more {
+        var name_r: Res = expect_ident(src, p);
+        p = name_r.pos;
+        pieces.push(" (");
+        pieces.push(name_r.text);
+        let colon_end: Int = eat(src, p, &":");
+        if colon_end != p {
+            if !allow_bounds {
+                var msg: String = "trait bounds on ";
+                msg = msg + owner;
+                msg = msg + " type parameters are not supported; ";
+                msg = msg + "bound the generic functions that use it";
+                return Res { text: "", pos: die_int(src, p, &msg) };
+            }
+            p = colon_end;
+            var bound_r: Res = expect_ident(src, p);
+            p = bound_r.pos;
+            pieces.push(" ");
+            pieces.push(bound_r.text);
+        }
+        pieces.push(")");
+        let comma_end: Int = eat(src, p, &",");
+        if comma_end == p {
+            more = false;
+        } else {
+            p = comma_end;
+        }
+    }
+    p = expect(src, p, &">");
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+// ---------- items ----------
+
+fn parse_program(src: &String, pos: Int) -> Res {
+    var p: Int = pos;
+    var pieces: List<String> = ["(program"];
+    while !at_kind(src, p, K_EOF) {
+        var item: Res = parse_item(src, p);
+        p = item.pos;
+        pieces.push(" ");
+        pieces.push(item.text);
+    }
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn parse_item(src: &String, pos: Int) -> Res {
+    if at_text(src, pos, &"import") {
+        var p: Int = expect(src, pos, &"import");
+        let tok: Tok = peek(src, p);
+        if tok.kind != K_STRING {
+            return Res { text: "", pos: expected_die(src, p, &"import path string") };
+        }
+        let path: String = quoted(&tok.text);
+        p = tok.end;
+        p = expect(src, p, &";");
+        var out: String = "(import ";
+        out = out + path;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    if at_text(src, pos, &"fn") {
+        return parse_fn(src, pos);
+    }
+    if at_text(src, pos, &"struct") {
+        return parse_struct(src, pos);
+    }
+    if at_text(src, pos, &"enum") {
+        return parse_enum(src, pos);
+    }
+    if at_text(src, pos, &"const") {
+        return parse_const(src, pos);
+    }
+    if at_text(src, pos, &"impl") {
+        return parse_impl(src, pos);
+    }
+    if at_text(src, pos, &"trait") || at_text(src, pos, &"interface") {
+        return parse_trait(src, pos);
+    }
+    if at_text(src, pos, &"class") {
+        return parse_class(src, pos);
+    }
+    if at_text(src, pos, &"type") {
+        return parse_type_alias(src, pos);
+    }
+    return Res { text: "",
+                 pos: expected_die(src, pos, &"`fn`, `struct`, `enum`, `const`, `impl`, `trait`, `interface`, `class`, `type` or `import`") };
+}
+
+fn parse_fn(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"fn");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    var out: String = "(fn ";
+    out = out + name_r.text;
+    var tp_r: Res = parse_type_params(src, p, true, &"fn");
+    p = tp_r.pos;
+    out = out + tp_r.text;
+    out = out + " (params";
+    p = expect(src, p, &"(");
+    if !at_text(src, p, &")") {
+        var more: Bool = true;
+        while more {
+            var param_r: Res = expect_ident(src, p);
+            p = param_r.pos;
+            p = expect(src, p, &":");
+            var type_r: Res = parse_type(src, p, 1);
+            p = type_r.pos;
+            out = out + " (";
+            out = out + param_r.text;
+            out = out + " ";
+            out = out + type_r.text;
+            out = out + ")";
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+            }
+        }
+    }
+    p = expect(src, p, &")");
+    out = out + ")";
+    p = expect(src, p, &"->");
+    var ret_r: Res = parse_type(src, p, 1);
+    p = ret_r.pos;
+    out = out + " ";
+    out = out + ret_r.text;
+    var body_r: Res = parse_block(src, p, 1);
+    p = body_r.pos;
+    out = out + " ";
+    out = out + body_r.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_struct(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"struct");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    var out: String = "(struct ";
+    out = out + name_r.text;
+    var tp_r: Res = parse_type_params(src, p, false, &"struct");
+    p = tp_r.pos;
+    out = out + tp_r.text;
+    p = expect(src, p, &"{");
+    var done: Bool = false;
+    while !done && !at_text(src, p, &"}") {
+        var field_r: Res = expect_ident(src, p);
+        p = field_r.pos;
+        p = expect(src, p, &":");
+        var type_r: Res = parse_type(src, p, 1);
+        p = type_r.pos;
+        out = out + " (field ";
+        out = out + field_r.text;
+        out = out + " ";
+        out = out + type_r.text;
+        out = out + ")";
+        let comma_end: Int = eat(src, p, &",");
+        if comma_end == p {
+            done = true;
+        } else {
+            p = comma_end;
+        }
+    }
+    p = expect(src, p, &"}");
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_enum(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"enum");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    var out: String = "(enum ";
+    out = out + name_r.text;
+    var tp_r: Res = parse_type_params(src, p, false, &"enum");
+    p = tp_r.pos;
+    out = out + tp_r.text;
+    p = expect(src, p, &"{");
+    var more: Bool = true;
+    while more {
+        var variant_r: Res = expect_ident(src, p);
+        p = variant_r.pos;
+        out = out + " (variant ";
+        out = out + variant_r.text;
+        let paren_end: Int = eat(src, p, &"(");
+        if paren_end != p {
+            p = paren_end;
+            var more_types: Bool = true;
+            while more_types {
+                var type_r: Res = parse_type(src, p, 1);
+                p = type_r.pos;
+                out = out + " ";
+                out = out + type_r.text;
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more_types = false;
+                } else {
+                    p = comma_end;
+                }
+            }
+            p = expect(src, p, &")");
+        }
+        out = out + ")";
+        let comma_end: Int = eat(src, p, &",");
+        if comma_end == p {
+            more = false;
+        } else {
+            p = comma_end;
+            if at_text(src, p, &"}") {
+                more = false;
+            }
+        }
+    }
+    p = expect(src, p, &"}");
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_const(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"const");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    p = expect(src, p, &":");
+    var type_r: Res = parse_type(src, p, 1);
+    p = type_r.pos;
+    p = expect(src, p, &"=");
+    var value_r: Res = parse_expr(src, p, false, 1);
+    p = value_r.pos;
+    p = expect(src, p, &";");
+    var out: String = "(const ";
+    out = out + name_r.text;
+    out = out + " ";
+    out = out + type_r.text;
+    out = out + " ";
+    out = out + value_r.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_impl(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"impl");
+    var first_r: Res = expect_ident(src, p);
+    p = first_r.pos;
+    var pieces: List<String> = [];
+    let for_end: Int = eat(src, p, &"for");
+    if for_end != p {
+        p = for_end;
+        var type_r: Res = expect_ident(src, p);
+        p = type_r.pos;
+        pieces.push("(impl-for ");
+        pieces.push(first_r.text);
+        pieces.push(" ");
+        pieces.push(type_r.text);
+    } else {
+        pieces.push("(impl ");
+        pieces.push(first_r.text);
+    }
+    p = expect(src, p, &"{");
+    while !at_text(src, p, &"}") {
+        var method_r: Res = parse_fn(src, p);
+        p = method_r.pos;
+        pieces.push(" ");
+        pieces.push(method_r.text);
+    }
+    p = expect(src, p, &"}");
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn parse_trait(src: &String, pos: Int) -> Res {
+    var head: String = "(trait ";
+    var p: Int = pos;
+    if at_text(src, p, &"interface") {
+        head = "(interface ";
+        p = expect(src, p, &"interface");
+    } else {
+        p = expect(src, p, &"trait");
+    }
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    var pieces: List<String> = [head, name_r.text];
+    p = expect(src, p, &"{");
+    while !at_text(src, p, &"}") {
+        p = expect(src, p, &"fn");
+        var method_r: Res = expect_ident(src, p);
+        p = method_r.pos;
+        pieces.push(" (method ");
+        pieces.push(method_r.text);
+        pieces.push(" (params");
+        p = expect(src, p, &"(");
+        if !at_text(src, p, &")") {
+            var more: Bool = true;
+            while more {
+                var param_r: Res = expect_ident(src, p);
+                p = param_r.pos;
+                p = expect(src, p, &":");
+                var type_r: Res = parse_type(src, p, 1);
+                p = type_r.pos;
+                pieces.push(" (");
+                pieces.push(param_r.text);
+                pieces.push(" ");
+                pieces.push(type_r.text);
+                pieces.push(")");
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                }
+            }
+        }
+        p = expect(src, p, &")");
+        pieces.push(")");
+        p = expect(src, p, &"->");
+        var ret_r: Res = parse_type(src, p, 1);
+        p = ret_r.pos;
+        pieces.push(" ");
+        pieces.push(ret_r.text);
+        pieces.push(")");
+        p = expect(src, p, &";");
+    }
+    p = expect(src, p, &"}");
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn parse_class(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"class");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    var pieces: List<String> = ["(class ", name_r.text];
+    p = expect(src, p, &"{");
+    while !at_text(src, p, &"}") {
+        if at_text(src, p, &"fn") {
+            var method_r: Res = parse_fn(src, p);
+            p = method_r.pos;
+            pieces.push(" ");
+            pieces.push(method_r.text);
+        } else {
+            var field_r: Res = expect_ident(src, p);
+            p = field_r.pos;
+            p = expect(src, p, &":");
+            var type_r: Res = parse_type(src, p, 1);
+            p = type_r.pos;
+            pieces.push(" (field ");
+            pieces.push(field_r.text);
+            pieces.push(" ");
+            pieces.push(type_r.text);
+            pieces.push(")");
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end != p {
+                p = comma_end;
+            }
+        }
+    }
+    p = expect(src, p, &"}");
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn parse_type_alias(src: &String, pos: Int) -> Res {
+    var p: Int = expect(src, pos, &"type");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    p = expect(src, p, &"=");
+    var type_r: Res = parse_type(src, p, 1);
+    p = type_r.pos;
+    p = expect(src, p, &";");
+    var out: String = "(type-alias ";
+    out = out + name_r.text;
+    out = out + " ";
+    out = out + type_r.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+// ---------- blocks and statements ----------
+
+fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
+    check_depth(src, pos, depth);
+    var p: Int = expect(src, pos, &"{");
+    var pieces: List<String> = ["(block"];
+    var done: Bool = false;
+    while !done {
+        if at_text(src, p, &"}") {
+            done = true;
+        } else if at_kind(src, p, K_EOF) {
+            return Res { text: "", pos: expected_die(src, p, &"`}`") };
+        } else if at_text(src, p, &"let") || at_text(src, p, &"var") {
+            var stmt_r: Res = parse_let(src, p, depth);
+            p = stmt_r.pos;
+            pieces.push(" ");
+            pieces.push(stmt_r.text);
+        } else if at_text(src, p, &"return") {
+            p = expect(src, p, &"return");
+            let semi_end: Int = eat(src, p, &";");
+            if semi_end != p {
+                p = semi_end;
+                pieces.push(" (return)");
+            } else {
+                var value_r: Res = parse_expr(src, p, false, depth + 1);
+                p = value_r.pos;
+                p = expect(src, p, &";");
+                pieces.push(" (return ");
+                pieces.push(value_r.text);
+                pieces.push(")");
+            }
+        } else if at_text(src, p, &"break") {
+            p = expect(src, p, &"break");
+            p = expect(src, p, &";");
+            pieces.push(" (break)");
+        } else if at_text(src, p, &"continue") {
+            p = expect(src, p, &"continue");
+            p = expect(src, p, &";");
+            pieces.push(" (continue)");
+        } else if at_text(src, p, &"if") {
+            var stmt_r: Res = parse_if_stmt(src, p, depth);
+            p = stmt_r.pos;
+            pieces.push(" ");
+            pieces.push(stmt_r.text);
+        } else if at_text(src, p, &"loop") {
+            p = expect(src, p, &"loop");
+            var body_r: Res = parse_block(src, p, depth + 1);
+            p = body_r.pos;
+            pieces.push(" (loop ");
+            pieces.push(body_r.text);
+            pieces.push(")");
+        } else if at_text(src, p, &"while") {
+            var stmt_r: Res = parse_while(src, p, depth);
+            p = stmt_r.pos;
+            pieces.push(" ");
+            pieces.push(stmt_r.text);
+        } else if at_text(src, p, &"for") {
+            var stmt_r: Res = parse_for(src, p, depth);
+            p = stmt_r.pos;
+            pieces.push(" ");
+            pieces.push(stmt_r.text);
+        } else {
+            var expr_r: Res = parse_expr(src, p, false, depth + 1);
+            p = expr_r.pos;
+            var assign_op: String = "";
+            if at_text(src, p, &"+=") {
+                assign_op = "+=";
+            } else if at_text(src, p, &"-=") {
+                assign_op = "-=";
+            } else if at_text(src, p, &"*=") {
+                assign_op = "*=";
+            } else if at_text(src, p, &"/=") {
+                assign_op = "/=";
+            } else if at_text(src, p, &"%=") {
+                assign_op = "%=";
+            } else if at_text(src, p, &"<<=") {
+                assign_op = "<<=";
+            } else if at_text(src, p, &">>=") {
+                assign_op = ">>=";
+            } else if at_text(src, p, &"&=") {
+                assign_op = "&=";
+            } else if at_text(src, p, &"|=") {
+                assign_op = "|=";
+            } else if at_text(src, p, &"^=") {
+                assign_op = "^=";
+            }
+            if assign_op.len() > 0 {
+                p = expect(src, p, &assign_op);
+                var value_r: Res = parse_expr(src, p, false, depth + 1);
+                p = value_r.pos;
+                p = expect(src, p, &";");
+                pieces.push(" (assign-op ");
+                pieces.push(assign_op);
+                pieces.push(" ");
+                pieces.push(expr_r.text);
+                pieces.push(" ");
+                pieces.push(value_r.text);
+                pieces.push(")");
+            } else if eat(src, p, &"=") != p {
+                p = eat(src, p, &"=");
+                var value_r: Res = parse_expr(src, p, false, depth + 1);
+                p = value_r.pos;
+                p = expect(src, p, &";");
+                pieces.push(" (assign ");
+                pieces.push(expr_r.text);
+                pieces.push(" ");
+                pieces.push(value_r.text);
+                pieces.push(")");
+            } else {
+                let semi_end: Int = eat(src, p, &";");
+                if semi_end != p {
+                    p = semi_end;
+                    pieces.push(" (expr-stmt ");
+                    pieces.push(expr_r.text);
+                    pieces.push(")");
+                } else if at_text(src, p, &"}") {
+                    pieces.push(" (tail ");
+                    pieces.push(expr_r.text);
+                    pieces.push(")");
+                    done = true;
+                } else {
+                    return Res { text: "",
+                                 pos: expected_die(src, p, &"`;` or `}`") };
+                }
+            }
+        }
+    }
+    p = expect(src, p, &"}");
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn parse_let(src: &String, pos: Int, depth: Int) -> Res {
+    var head: String = "(let ";
+    var p: Int = pos;
+    if at_text(src, p, &"var") {
+        head = "(var ";
+        p = expect(src, p, &"var");
+    } else {
+        p = expect(src, p, &"let");
+    }
+    if at_text(src, p, &"(") {
+        // let (a, b, _) = expr;  (trailing comma allowed)
+        p = expect(src, p, &"(");
+        var pieces: List<String> = [];
+        if str_eq(&head, &"(var ") {
+            pieces.push("(var-tuple (names");
+        } else {
+            pieces.push("(let-tuple (names");
+        }
+        var more_names: Bool = true;
+        while more_names {
+            if at_text(src, p, &"_") {
+                p = expect(src, p, &"_");
+                pieces.push(" _");
+            } else {
+                var name_r: Res = expect_ident(src, p);
+                p = name_r.pos;
+                pieces.push(" ");
+                pieces.push(name_r.text);
+            }
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end == p {
+                more_names = false;
+            } else {
+                p = comma_end;
+                if at_text(src, p, &")") {
+                    more_names = false;
+                }
+            }
+        }
+        p = expect(src, p, &")");
+        pieces.push(") ");
+        p = expect(src, p, &"=");
+        var value_r: Res = parse_expr(src, p, false, depth + 1);
+        p = value_r.pos;
+        p = expect(src, p, &";");
+        pieces.push(value_r.text);
+        pieces.push(")");
+        return Res { text: join_pieces(pieces), pos: p };
+    }
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    var type_text: String = "_";
+    let colon_end: Int = eat(src, p, &":");
+    if colon_end != p {
+        p = colon_end;
+        var type_r: Res = parse_type(src, p, depth + 1);
+        p = type_r.pos;
+        type_text = type_r.text;
+    }
+    p = expect(src, p, &"=");
+    var value_r: Res = parse_expr(src, p, false, depth + 1);
+    p = value_r.pos;
+    p = expect(src, p, &";");
+    var out: String = head;
+    out = out + name_r.text;
+    out = out + " ";
+    out = out + type_text;
+    out = out + " ";
+    out = out + value_r.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_if_stmt(src: &String, pos: Int, depth: Int) -> Res {
+    check_depth(src, pos, depth);
+    var p: Int = expect(src, pos, &"if");
+    var cond_r: Res = parse_expr(src, p, true, depth + 1);
+    p = cond_r.pos;
+    var then_r: Res = parse_block(src, p, depth + 1);
+    p = then_r.pos;
+    var out: String = "(if ";
+    out = out + cond_r.text;
+    out = out + " ";
+    out = out + then_r.text;
+    let else_end: Int = eat(src, p, &"else");
+    if else_end != p {
+        p = else_end;
+        var else_r: Res = if at_text(src, p, &"if") {
+            parse_if_stmt(src, p, depth + 1)
+        } else {
+            parse_block(src, p, depth + 1)
+        };
+        p = else_r.pos;
+        out = out + " ";
+        out = out + else_r.text;
+    }
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_while(src: &String, pos: Int, depth: Int) -> Res {
+    var p: Int = expect(src, pos, &"while");
+    var cond_r: Res = parse_expr(src, p, true, depth + 1);
+    p = cond_r.pos;
+    var body_r: Res = parse_block(src, p, depth + 1);
+    p = body_r.pos;
+    var out: String = "(while ";
+    out = out + cond_r.text;
+    out = out + " ";
+    out = out + body_r.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_for(src: &String, pos: Int, depth: Int) -> Res {
+    var p: Int = expect(src, pos, &"for");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    p = expect(src, p, &"in");
+    var from_r: Res = parse_expr(src, p, true, depth + 1);
+    p = from_r.pos;
+    if !at_text(src, p, &"..") && !at_text(src, p, &"..=") {
+        // for x in iterable { ... }
+        var body_r: Res = parse_block(src, p, depth + 1);
+        p = body_r.pos;
+        var out: String = "(for-each ";
+        out = out + name_r.text;
+        out = out + " ";
+        out = out + from_r.text;
+        out = out + " ";
+        out = out + body_r.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    var head: String = "(for ";
+    let inclusive_end: Int = eat(src, p, &"..=");
+    if inclusive_end != p {
+        head = "(for-inclusive ";
+        p = inclusive_end;
+    } else {
+        p = expect(src, p, &"..");
+    }
+    var to_r: Res = parse_expr(src, p, true, depth + 1);
+    p = to_r.pos;
+    var body_r: Res = parse_block(src, p, depth + 1);
+    p = body_r.pos;
+    var out: String = head;
+    out = out + name_r.text;
+    out = out + " ";
+    out = out + from_r.text;
+    out = out + " ";
+    out = out + to_r.text;
+    out = out + " ";
+    out = out + body_r.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+// ---------- expressions ----------
+// `ns` is the Rust parser's no_struct_lit flag: struct literals are
+// not allowed in if/while/for/match conditions. Blocks reset it.
+// `depth` counts nesting of blocks/expressions/types and is capped
+// by check_depth (see MAX_DEPTH).
+
+// Join owned pieces pairwise: O(total log pieces) copied bytes.
+// Building AST text by repeated concatenation is O(n^2) and OOMs on
+// long inputs (a 5000-term expression chain, a block with thousands
+// of statements), so every unbounded accumulation below collects
+// pieces and joins them once.
+fn join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i: Int = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// Left-deep binary chain text from operands and operators:
+// operands[0] op[0] operands[1] op[1] operands[2] becomes
+// (binary op[1] (binary op[0] operands[0] operands[1]) operands[2]).
+// Built from pieces so a long chain is not quadratic.
+fn binary_chain(ops: &List<String>, operands: &List<String>) -> String {
+    if operands.len() == 1 {
+        return operands[0].slice(0, operands[0].len());
+    }
+    var pieces: List<String> = [];
+    var i: Int = ops.len() - 1;
+    while i >= 0 {
+        pieces.push("(binary " + &ops[i] + " ");
+        i = i - 1;
+    }
+    pieces.push(operands[0].slice(0, operands[0].len()));
+    var j: Int = 1;
+    while j < operands.len() {
+        pieces.push(" " + &operands[j] + ")");
+        j = j + 1;
+    }
+    return join_pieces(pieces);
+}
+
+fn parse_expr(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    return parse_or(src, pos, ns, depth);
+}
+
+fn parse_or(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_and(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    while at_text(src, p, &"||") {
+        p = expect(src, p, &"||");
+        var rhs: Res = parse_and(src, p, ns, depth);
+        p = rhs.pos;
+        ops.push("||");
+        operands.push(rhs.text);
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_and(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_bitor(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    while at_text(src, p, &"&&") {
+        p = expect(src, p, &"&&");
+        var rhs: Res = parse_bitor(src, p, ns, depth);
+        p = rhs.pos;
+        ops.push("&&");
+        operands.push(rhs.text);
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_bitor(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_bitxor(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    while at_text(src, p, &"|") {
+        p = expect(src, p, &"|");
+        var rhs: Res = parse_bitxor(src, p, ns, depth);
+        p = rhs.pos;
+        ops.push("|");
+        operands.push(rhs.text);
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_bitxor(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_bitand(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    while at_text(src, p, &"^") {
+        p = expect(src, p, &"^");
+        var rhs: Res = parse_bitand(src, p, ns, depth);
+        p = rhs.pos;
+        ops.push("^");
+        operands.push(rhs.text);
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_bitand(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_eq(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    while at_text(src, p, &"&") {
+        p = expect(src, p, &"&");
+        var rhs: Res = parse_eq(src, p, ns, depth);
+        p = rhs.pos;
+        ops.push("&");
+        operands.push(rhs.text);
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_eq(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_cmp(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    var more: Bool = true;
+    while more {
+        var op: String = "";
+        if at_text(src, p, &"==") {
+            op = "==";
+        } else if at_text(src, p, &"!=") {
+            op = "!=";
+        }
+        if op.len() == 0 {
+            more = false;
+        } else {
+            p = expect(src, p, &op);
+            var rhs: Res = parse_cmp(src, p, ns, depth);
+            p = rhs.pos;
+            ops.push(op);
+            operands.push(rhs.text);
+        }
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_cmp(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_shift(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    var more: Bool = true;
+    while more {
+        var op: String = "";
+        if at_text(src, p, &"<=") {
+            op = "<=";
+        } else if at_text(src, p, &">=") {
+            op = ">=";
+        } else if at_text(src, p, &"<") {
+            op = "<";
+        } else if at_text(src, p, &">") {
+            op = ">";
+        }
+        if op.len() == 0 {
+            more = false;
+        } else {
+            p = expect(src, p, &op);
+            var rhs: Res = parse_shift(src, p, ns, depth);
+            p = rhs.pos;
+            ops.push(op);
+            operands.push(rhs.text);
+        }
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_shift(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_add(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    var more: Bool = true;
+    while more {
+        var op: String = "";
+        if at_text(src, p, &"<<") {
+            op = "<<";
+        } else if at_text(src, p, &">>") {
+            op = ">>";
+        }
+        if op.len() == 0 {
+            more = false;
+        } else {
+            p = expect(src, p, &op);
+            var rhs: Res = parse_add(src, p, ns, depth);
+            p = rhs.pos;
+            ops.push(op);
+            operands.push(rhs.text);
+        }
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_add(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_mul(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    var more: Bool = true;
+    while more {
+        var op: String = "";
+        if at_text(src, p, &"+") {
+            op = "+";
+        } else if at_text(src, p, &"-") {
+            op = "-";
+        }
+        if op.len() == 0 {
+            more = false;
+        } else {
+            p = expect(src, p, &op);
+            var rhs: Res = parse_mul(src, p, ns, depth);
+            p = rhs.pos;
+            ops.push(op);
+            operands.push(rhs.text);
+        }
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_mul(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var operands: List<String> = [];
+    var ops: List<String> = [];
+    var lhs: Res = parse_unary(src, pos, ns, depth);
+    var p: Int = lhs.pos;
+    operands.push(lhs.text);
+    var more: Bool = true;
+    while more {
+        var op: String = "";
+        if at_text(src, p, &"*") {
+            op = "*";
+        } else if at_text(src, p, &"/") {
+            op = "/";
+        } else if at_text(src, p, &"%") {
+            op = "%";
+        }
+        if op.len() == 0 {
+            more = false;
+        } else {
+            p = expect(src, p, &op);
+            var rhs: Res = parse_unary(src, p, ns, depth);
+            p = rhs.pos;
+            ops.push(op);
+            operands.push(rhs.text);
+        }
+    }
+    return Res { text: binary_chain(&ops, &operands), pos: p };
+}
+
+fn parse_unary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    check_depth(src, pos, depth);
+    var head: String = "";
+    var p: Int = pos;
+    if at_text(src, p, &"-") {
+        head = "(unary - ";
+        p = expect(src, p, &"-");
+    } else if at_text(src, p, &"!") {
+        head = "(unary ! ";
+        p = expect(src, p, &"!");
+    } else if at_text(src, p, &"~") {
+        head = "(unary ~ ";
+        p = expect(src, p, &"~");
+    } else if at_text(src, p, &"&") {
+        p = expect(src, p, &"&");
+        let mut_end: Int = eat(src, p, &"mut");
+        if mut_end != p {
+            head = "(ref-mut ";
+            p = mut_end;
+        } else {
+            head = "(ref ";
+        }
+    }
+    if head.len() == 0 {
+        return parse_postfix(src, pos, ns, depth);
+    }
+    var inner: Res = parse_unary(src, p, ns, depth + 1);
+    p = inner.pos;
+    var out: String = head;
+    out = out + inner.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
+fn parse_postfix(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var base: Res = parse_primary(src, pos, ns, depth);
+    var p: Int = base.pos;
+    let base_text: String = base.text;
+    // Each wrap adds one prefix and one suffix around the base text;
+    // collecting them keeps a long a.b.c().d[e]... chain linear
+    // instead of copying the accumulated text at every step.
+    var prefixes: List<String> = [];
+    var suffixes: List<String> = [];
+    var more: Bool = true;
+    while more {
+        if at_text(src, p, &"(") {
+            p = expect(src, p, &"(");
+            var arg_pieces: List<String> = [];
+            if !at_text(src, p, &")") {
+                var more_args: Bool = true;
+                while more_args {
+                    var arg_r: Res = parse_expr(src, p, ns, depth + 1);
+                    p = arg_r.pos;
+                    arg_pieces.push(" ");
+                    arg_pieces.push(arg_r.text);
+                    let comma_end: Int = eat(src, p, &",");
+                    if comma_end == p {
+                        more_args = false;
+                    } else {
+                        p = comma_end;
+                    }
+                }
+            }
+            p = expect(src, p, &")");
+            prefixes.push("(call ");
+            suffixes.push(join_pieces(arg_pieces) + ")");
+        } else if at_text(src, p, &"[") {
+            p = expect(src, p, &"[");
+            var index_r: Res = parse_expr(src, p, ns, depth + 1);
+            p = index_r.pos;
+            p = expect(src, p, &"]");
+            prefixes.push("(index ");
+            suffixes.push(" " + index_r.text + ")");
+        } else if at_text(src, p, &"?") {
+            p = expect(src, p, &"?");
+            prefixes.push("(try ");
+            suffixes.push(")");
+        } else if at_text(src, p, &".") {
+            p = expect(src, p, &".");
+            let field_tok: Tok = peek(src, p);
+            var field_text: String = "";
+            if field_tok.kind == K_INT {
+                field_text = int_to_string(int_value(src, &field_tok));
+                p = field_tok.end;
+            } else {
+                var field_r: Res = expect_ident(src, p);
+                p = field_r.pos;
+                field_text = field_r.text;
+            }
+            prefixes.push("(field ");
+            suffixes.push(" " + field_text + ")");
+        } else {
+            more = false;
+        }
+    }
+    if prefixes.len() == 0 {
+        return Res { text: base_text.slice(0, base_text.len()), pos: p };
+    }
+    var pieces: List<String> = [];
+    var i: Int = prefixes.len() - 1;
+    while i >= 0 {
+        pieces.push(prefixes[i].slice(0, prefixes[i].len()));
+        i = i - 1;
+    }
+    pieces.push(base_text.slice(0, base_text.len()));
+    var j: Int = 0;
+    while j < suffixes.len() {
+        pieces.push(suffixes[j].slice(0, suffixes[j].len()));
+        j = j + 1;
+    }
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn is_struct_lit_start(src: &String, pos: Int) -> Bool {
+    // Uppercase ident, then `{`, then `ident :` (mirrors src/parser.rs).
+    let name_tok: Tok = peek(src, pos);
+    if name_tok.kind != K_IDENT || name_tok.text.len() == 0 {
+        return false;
+    }
+    if !is_upper(name_tok.text.byte_at(0)) {
+        return false;
+    }
+    let brace_tok: Tok = peek_n(src, pos, 1);
+    if brace_tok.kind != K_SYMBOL || !str_eq(&brace_tok.text, &"{") {
+        return false;
+    }
+    let field_tok: Tok = peek_n(src, pos, 2);
+    if field_tok.kind != K_IDENT {
+        return false;
+    }
+    let colon_tok: Tok = peek_n(src, pos, 3);
+    return colon_tok.kind == K_SYMBOL && str_eq(&colon_tok.text, &":");
+}
+
+fn parse_primary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    check_depth(src, pos, depth);
+    let tok: Tok = peek(src, pos);
+    if tok.kind == K_FSTRING {
+        return parse_fstring(src, tok.start, depth);
+    }
+    if at_text(src, pos, &"||") || at_text(src, pos, &"|") {
+        return parse_closure(src, pos, ns, depth);
+    }
+    if tok.kind == K_INT {
+        var out: String = "(int ";
+        out = out + int_to_string(int_value(src, &tok));
+        out = out + ")";
+        return Res { text: out, pos: tok.end };
+    }
+    if tok.kind == K_FLOAT {
+        var out: String = "(float ";
+        out = out + float_text(&tok);
+        out = out + ")";
+        return Res { text: out, pos: tok.end };
+    }
+    if tok.kind == K_STRING {
+        var out: String = "(str ";
+        out = out + quoted(&tok.text);
+        out = out + ")";
+        return Res { text: out, pos: tok.end };
+    }
+    if at_text(src, pos, &"true") {
+        return Res { text: "(bool true)", pos: expect(src, pos, &"true") };
+    }
+    if at_text(src, pos, &"false") {
+        return Res { text: "(bool false)", pos: expect(src, pos, &"false") };
+    }
+    if at_text(src, pos, &"(") {
+        var p: Int = expect(src, pos, &"(");
+        if at_text(src, p, &")") {
+            p = expect(src, p, &")");
+            return Res { text: "(tuple)", pos: p };
+        }
+        var inner: Res = parse_expr(src, p, ns, depth + 1);
+        p = inner.pos;
+        let inner_text: String = dup(&inner.text);
+        let comma_end: Int = eat(src, p, &",");
+        if comma_end == p {
+            p = expect(src, p, &")");
+            return Res { text: dup(&inner_text), pos: p };
+        }
+        // Tuple literal: (a, b), (a, b,), (a,)
+        p = comma_end;
+        var pieces: List<String> = ["(tuple ", inner_text];
+        var more: Bool = !at_text(src, p, &")");
+        while more {
+            var elem_r: Res = parse_expr(src, p, ns, depth + 1);
+            p = elem_r.pos;
+            pieces.push(" ");
+            pieces.push(elem_r.text);
+            let next_comma: Int = eat(src, p, &",");
+            if next_comma == p {
+                more = false;
+            } else {
+                p = next_comma;
+                if at_text(src, p, &")") {
+                    more = false;
+                }
+            }
+        }
+        p = expect(src, p, &")");
+        pieces.push(")");
+        return Res { text: join_pieces(pieces), pos: p };
+    }
+    if at_text(src, pos, &"[") {
+        var p: Int = expect(src, pos, &"[");
+        var out: String = "(list";
+        if !at_text(src, p, &"]") {
+            var more: Bool = true;
+            while more {
+                var elem_r: Res = parse_expr(src, p, ns, depth + 1);
+                p = elem_r.pos;
+                out = out + " ";
+                out = out + elem_r.text;
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                    if at_text(src, p, &"]") {
+                        more = false;
+                    }
+                }
+            }
+        }
+        p = expect(src, p, &"]");
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    if at_text(src, pos, &"{") {
+        return parse_block(src, pos, depth + 1);
+    }
+    if at_text(src, pos, &"if") {
+        var p: Int = expect(src, pos, &"if");
+        var cond_r: Res = parse_expr(src, p, true, depth + 1);
+        p = cond_r.pos;
+        var then_r: Res = parse_block(src, p, depth + 1);
+        p = then_r.pos;
+        p = expect(src, p, &"else");
+        var else_r: Res = parse_block(src, p, depth + 1);
+        p = else_r.pos;
+        var out: String = "(if-expr ";
+        out = out + cond_r.text;
+        out = out + " ";
+        out = out + then_r.text;
+        out = out + " ";
+        out = out + else_r.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    if at_text(src, pos, &"match") {
+        return parse_match(src, pos, ns, depth + 1);
+    }
+    if tok.kind == K_IDENT {
+        if !ns && is_struct_lit_start(src, pos) {
+            var name_r: Res = expect_ident(src, pos);
+            var p: Int = name_r.pos;
+            p = expect(src, p, &"{");
+            var out: String = "(struct-lit ";
+            out = out + name_r.text;
+            var more: Bool = true;
+            while more {
+                var field_r: Res = expect_ident(src, p);
+                p = field_r.pos;
+                p = expect(src, p, &":");
+                var value_r: Res = parse_expr(src, p, ns, depth + 1);
+                p = value_r.pos;
+                out = out + " (";
+                out = out + field_r.text;
+                out = out + " ";
+                out = out + value_r.text;
+                out = out + ")";
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                    if at_text(src, p, &"}") {
+                        more = false;
+                    }
+                }
+            }
+            p = expect(src, p, &"}");
+            out = out + ")";
+            return Res { text: out, pos: p };
+        }
+        var name_r: Res = expect_ident(src, pos);
+        var p: Int = name_r.pos;
+        var out: String = "";
+        if at_text(src, p, &"::")
+            && at_text(src, expect(src, p, &"::"), &"<") {
+            // Turbofish: id::<Int>(x)
+            p = expect(src, p, &"::");
+            p = expect(src, p, &"<");
+            var pieces: List<String> = ["(generic-call ", dup(&name_r.text),
+                                        " (type-args"];
+            var more_types: Bool = true;
+            while more_types {
+                var type_r: Res = parse_type(src, p, depth + 1);
+                p = type_r.pos;
+                pieces.push(" ");
+                pieces.push(type_r.text);
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more_types = false;
+                } else {
+                    p = comma_end;
+                }
+            }
+            p = expect(src, p, &">");
+            pieces.push(")");
+            p = expect(src, p, &"(");
+            if !at_text(src, p, &")") {
+                var more_args: Bool = true;
+                while more_args {
+                    var arg_r: Res = parse_expr(src, p, ns, depth + 1);
+                    p = arg_r.pos;
+                    pieces.push(" ");
+                    pieces.push(arg_r.text);
+                    let comma_end: Int = eat(src, p, &",");
+                    if comma_end == p {
+                        more_args = false;
+                    } else {
+                        p = comma_end;
+                    }
+                }
+            }
+            p = expect(src, p, &")");
+            pieces.push(")");
+            return Res { text: join_pieces(pieces), pos: p };
+        }
+        if at_text(src, p, &"::") {
+            out = "(qualified ";
+            out = out + name_r.text;
+            while at_text(src, p, &"::") {
+                p = expect(src, p, &"::");
+                var part_r: Res = expect_ident(src, p);
+                p = part_r.pos;
+                out = out + " ";
+                out = out + part_r.text;
+            }
+            out = out + ")";
+        } else {
+            out = "(name ";
+            out = out + name_r.text;
+            out = out + ")";
+        }
+        return Res { text: out, pos: p };
+    }
+    return Res { text: "", pos: expected_die(src, pos, &"expression") };
+}
+
+fn parse_closure(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var p: Int = pos;
+    var pieces: List<String> = ["(closure (params"];
+    let empty_end: Int = eat(src, p, &"||");
+    if empty_end != p {
+        p = empty_end;
+    } else {
+        p = expect(src, p, &"|");
+        var more: Bool = true;
+        while more {
+            var param_r: Res = expect_ident(src, p);
+            p = param_r.pos;
+            var type_text: String = "_";
+            let colon_end: Int = eat(src, p, &":");
+            if colon_end != p {
+                p = colon_end;
+                var type_r: Res = parse_type(src, p, depth + 1);
+                p = type_r.pos;
+                type_text = type_r.text;
+            }
+            pieces.push(" (");
+            pieces.push(param_r.text);
+            pieces.push(" ");
+            pieces.push(type_text);
+            pieces.push(")");
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+            }
+        }
+        p = expect(src, p, &"|");
+    }
+    pieces.push(") ");
+    var ret_text: String = "_";
+    let arrow_end: Int = eat(src, p, &"->");
+    if arrow_end != p {
+        p = arrow_end;
+        var ret_r: Res = parse_type(src, p, depth + 1);
+        p = ret_r.pos;
+        ret_text = ret_r.text;
+    }
+    pieces.push(ret_text);
+    pieces.push(" ");
+    var body_r: Res = if at_text(src, p, &"{") {
+        parse_block(src, p, depth + 1)
+    } else {
+        parse_expr(src, p, ns, depth + 1)
+    };
+    p = body_r.pos;
+    pieces.push(body_r.text);
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+// f"...{expr}..." -> (fstr (str "text") (interp EXPR) ...)
+// Text parts are decoded (escapes, {{, }}) then re-escaped by
+// quoted(); each {expr} is parsed in place in the original source,
+// so error positions inside it are real.
+fn parse_fstring(src: &String, pos: Int, depth: Int) -> Res {
+    check_depth(src, pos, depth);
+    let n: Int = src.len();
+    var i: Int = pos + 2;
+    var pieces: List<String> = ["(fstr"];
+    var text: String = "";
+    var parts: Int = 0;
+    var closed: Bool = false;
+    while i < n && !closed {
+        let b: Int = src.byte_at(i);
+        if b == 34 {
+            i = i + 1;
+            closed = true;
+        } else if b == 92 {
+            let e: Int = src.byte_at(i + 1);
+            if e == 34 {
+                text = text + "\"";
+            } else if e == 92 {
+                text = text + "\\";
+            } else if e == 110 {
+                text = text + "\n";
+            } else if e == 116 {
+                text = text + "\t";
+            } else if e == 114 {
+                text = text + "\r";
+            } else {
+                text = text + "\0";
+            }
+            i = i + 2;
+        } else if b == 123 && i + 1 < n && src.byte_at(i + 1) == 123 {
+            text = text + "{";
+            i = i + 2;
+        } else if b == 125 && i + 1 < n && src.byte_at(i + 1) == 125 {
+            text = text + "}";
+            i = i + 2;
+        } else if b == 123 {
+            if text.len() > 0 {
+                pieces.push(" (str ");
+                pieces.push(quoted(&text));
+                pieces.push(")");
+                parts = parts + 1;
+                text = "";
+            }
+            var expr_r: Res = parse_expr(src, i + 1, false, depth + 1);
+            i = expr_r.pos;
+            i = expect(src, i, &"}");
+            pieces.push(" (interp ");
+            pieces.push(expr_r.text);
+            pieces.push(")");
+            parts = parts + 1;
+        } else {
+            let run_start: Int = i;
+            var scanning: Bool = true;
+            while scanning && i < n {
+                let c: Int = src.byte_at(i);
+                if c == 34 || c == 92 || c == 123 {
+                    scanning = false;
+                } else if c == 125 && i + 1 < n
+                    && src.byte_at(i + 1) == 125 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            text = text + src.slice(run_start, i);
+        }
+    }
+    if !closed {
+        return Res { text: "",
+                     pos: die_int(src, pos,
+                                  &"unterminated interpolated string") };
+    }
+    if text.len() > 0 || parts == 0 {
+        pieces.push(" (str ");
+        pieces.push(quoted(&text));
+        pieces.push(")");
+    }
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: i };
+}
+
+fn parse_match(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+    var p: Int = expect(src, pos, &"match");
+    var scrut_r: Res = parse_expr(src, p, true, depth + 1);
+    p = scrut_r.pos;
+    p = expect(src, p, &"{");
+    var pieces: List<String> = ["(match "];
+    pieces.push(scrut_r.text);
+    var done: Bool = false;
+    while !done && !at_text(src, p, &"}") {
+        var pattern_r: Res = parse_pattern(src, p, depth + 1);
+        p = pattern_r.pos;
+        var guard_text: String = "";
+        let if_end: Int = eat(src, p, &"if");
+        if if_end != p {
+            p = if_end;
+            var guard_r: Res = parse_expr(src, p, true, depth + 1);
+            p = guard_r.pos;
+            guard_text = " (guard " + guard_r.text + ")";
+        }
+        p = expect(src, p, &"=>");
+        var body_r: Res = if at_text(src, p, &"{") {
+            parse_block(src, p, depth + 1)
+        } else {
+            parse_expr(src, p, ns, depth + 1)
+        };
+        p = body_r.pos;
+        pieces.push(" (arm ");
+        pieces.push(pattern_r.text);
+        pieces.push(guard_text);
+        pieces.push(" ");
+        pieces.push(body_r.text);
+        pieces.push(")");
+        let comma_end: Int = eat(src, p, &",");
+        if comma_end == p {
+            done = true;
+        } else {
+            p = comma_end;
+        }
+    }
+    p = expect(src, p, &"}");
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn parse_pattern(src: &String, pos: Int, depth: Int) -> Res {
+    check_depth(src, pos, depth);
+    var first_r: Res = parse_pattern_atom(src, pos, depth);
+    var p: Int = first_r.pos;
+    let first_text: String = dup(&first_r.text);
+    if !at_text(src, p, &"|") {
+        return Res { text: dup(&first_text), pos: p };
+    }
+    var pieces: List<String> = ["(or ", first_text];
+    while at_text(src, p, &"|") {
+        p = expect(src, p, &"|");
+        var alt_r: Res = parse_pattern_atom(src, p, depth);
+        p = alt_r.pos;
+        pieces.push(" ");
+        pieces.push(alt_r.text);
+    }
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
+fn parse_pattern_atom(src: &String, pos: Int, depth: Int) -> Res {
+    let tok: Tok = peek(src, pos);
+    if at_text(src, pos, &"(") {
+        var p: Int = expect(src, pos, &"(");
+        var pieces: List<String> = ["(tuple-pat"];
+        if !at_text(src, p, &")") {
+            var more: Bool = true;
+            while more {
+                var elem_r: Res = parse_pattern(src, p, depth + 1);
+                p = elem_r.pos;
+                pieces.push(" ");
+                pieces.push(elem_r.text);
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                    if at_text(src, p, &")") {
+                        more = false;
+                    }
+                }
+            }
+        }
+        p = expect(src, p, &")");
+        pieces.push(")");
+        return Res { text: join_pieces(pieces), pos: p };
+    }
+    if at_text(src, pos, &"_") {
+        return Res { text: "(wildcard)", pos: expect(src, pos, &"_") };
+    }
+    if tok.kind == K_INT {
+        var out: String = "(lit-int ";
+        out = out + int_to_string(int_value(src, &tok));
+        out = out + ")";
+        return Res { text: out, pos: tok.end };
+    }
+    if at_text(src, pos, &"-") {
+        var p: Int = expect(src, pos, &"-");
+        let num_tok: Tok = peek(src, p);
+        if num_tok.kind != K_INT {
+            return Res { text: "",
+                         pos: expected_die(src, p, &"integer pattern") };
+        }
+        var out: String = "(lit-int -";
+        out = out + int_to_string(int_value(src, &num_tok));
+        out = out + ")";
+        return Res { text: out, pos: num_tok.end };
+    }
+    if tok.kind == K_STRING {
+        var out: String = "(lit-str ";
+        out = out + quoted(&tok.text);
+        out = out + ")";
+        return Res { text: out, pos: tok.end };
+    }
+    if at_text(src, pos, &"true") {
+        return Res { text: "(lit-bool true)", pos: expect(src, pos, &"true") };
+    }
+    if at_text(src, pos, &"false") {
+        return Res { text: "(lit-bool false)", pos: expect(src, pos, &"false") };
+    }
+    if tok.kind == K_IDENT {
+        let upper: Bool = tok.text.len() > 0 && is_upper(tok.text.byte_at(0));
+        var name_r: Res = expect_ident(src, pos);
+        var p: Int = name_r.pos;
+        let paren_end: Int = eat(src, p, &"(");
+        var out: String = "";
+        if paren_end != p {
+            p = paren_end;
+            out = "(variant ";
+            out = out + name_r.text;
+            var more: Bool = true;
+            while more {
+                if at_text(src, p, &"_") {
+                    p = expect(src, p, &"_");
+                    out = out + " _";
+                } else {
+                    var bind_r: Res = expect_ident(src, p);
+                    p = bind_r.pos;
+                    out = out + " ";
+                    out = out + bind_r.text;
+                }
+                let comma_end: Int = eat(src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                }
+            }
+            p = expect(src, p, &")");
+            out = out + ")";
+        } else if upper {
+            out = "(variant ";
+            out = out + name_r.text;
+            out = out + ")";
+        } else {
+            out = "(binding ";
+            out = out + name_r.text;
+            out = out + ")";
+        }
+        return Res { text: out, pos: p };
+    }
+    return Res { text: "", pos: expected_die(src, pos, &"pattern") };
+}
+
+// ---------- pretty printing ----------
+
+fn print_indent(n: Int) -> Unit {
+    var i: Int = 0;
+    while i < n {
+        print(" ");
+        i = i + 1;
+    }
+}
+
+fn node_end(s: &String, pos: Int) -> Int {
+    var depth: Int = 0;
+    var i: Int = pos;
+    var in_string: Bool = false;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if in_string {
+            if b == 92 {
+                i = i + 1;
+            } else if b == 34 {
+                in_string = false;
+            }
+        } else if b == 34 {
+            in_string = true;
+        } else if b == 40 {
+            depth = depth + 1;
+        } else if b == 41 {
+            depth = depth - 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return s.len() - 1;
+}
+
+fn print_node(s: &String, pos: Int, indent: Int, depth: Int) -> Int {
+    let end: Int = node_end(s, pos);
+    if end - pos + 1 <= 72 || depth > 64 {
+        print(s.slice(pos, end + 1));
+        return end + 1;
+    }
+    print("(");
+    var p: Int = pos + 1;
+    let head_start: Int = p;
+    while p < s.len() && s.byte_at(p) != 32 && s.byte_at(p) != 40
+        && s.byte_at(p) != 41 {
+        p = p + 1;
+    }
+    print(s.slice(head_start, p));
+    var done: Bool = false;
+    while !done {
+        while p < s.len() && s.byte_at(p) == 32 {
+            p = p + 1;
+        }
+        if p >= s.len() || s.byte_at(p) == 41 {
+            print(")");
+            p = p + 1;
+            done = true;
+        } else if s.byte_at(p) == 40 {
+            print("\n");
+            print_indent(indent + 2);
+            p = print_node(s, p, indent + 2, depth + 1);
+        } else {
+            let atom_start: Int = p;
+            if s.byte_at(p) == 34 {
+                p = p + 1;
+                var in_string: Bool = true;
+                while p < s.len() && in_string {
+                    if s.byte_at(p) == 92 {
+                        p = p + 2;
+                    } else if s.byte_at(p) == 34 {
+                        p = p + 1;
+                        in_string = false;
+                    } else {
+                        p = p + 1;
+                    }
+                }
+            } else {
+                while p < s.len() && s.byte_at(p) != 32
+                    && s.byte_at(p) != 40 && s.byte_at(p) != 41 {
+                    p = p + 1;
+                }
+            }
+            print(" ");
+            print(s.slice(atom_start, p));
+        }
+    }
+    return p;
+}
+
+fn main() -> Int {
+    if arg_count() < 2 {
+        eprintln("usage: parser <file.yev> [--compact]");
+        return 2;
+    }
+    var compact: Bool = false;
+    if arg_count() >= 3 {
+        let flag: String = arg(2);
+        if str_eq(&flag, &"--compact") {
+            compact = true;
+        } else {
+            eprintln("usage: parser <file.yev> [--compact]");
+            return 2;
+        }
+    }
+    let path: String = arg(1);
+    let source: String = match read_file(&path) {
+        Ok(text) => text,
+        Err(message) => {
+            eprintln(message);
+            exit(1)
+        }
+    };
+    let result: Res = parse_program(&source, 0);
+    if compact {
+        println(&result.text);
+    } else {
+        print_node(&result.text, 0, 0, 0);
+        println("");
+    }
+    return 0;
+}

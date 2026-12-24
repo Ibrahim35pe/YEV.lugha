@@ -1,0 +1,13 @@
+import "../../std/http.yev";
+fn handler(request: String) -> String {
+    let path: String = http_request_path(&request);
+    if path == "/hello" {
+        return http_response(200, &"text/plain", &"Hello from YEV HTTP");
+    }
+    return http_response(404, &"text/plain", &"not found");
+}
+fn main() -> Int {
+    let ok: Bool = http_serve_once(18741, handler);
+    if ok { return 0; }
+    return 1;
+}

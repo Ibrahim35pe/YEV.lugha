@@ -1,0 +1,24 @@
+== db ==
+name | score
+ibrahim | 9.5
+laila	X
+Y | 9.5
+ERROR: no such table: nope
+== geo ==
+cairo->alex km: 179.984646
+== game ==
+@   
+   E
+== audio ==
+sine peak: 16383
+== vision ==
+sobel at step: 255
+     
+  @@@
+  @@@
+  @@@
+     
+== server ==
+hello ibrahim
+checks passed: 120
+ALL CHECKS PASSED

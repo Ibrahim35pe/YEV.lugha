@@ -1,0 +1,3982 @@
+//! YIR 0.1 lowering (M2): AST -> structured YIR -> text + verifier.
+//! Temps are SSA (%n defined once); locals are slots (alloc/store/load),
+//! which keeps control flow simple while the verifier enforces the
+//! frozen rules that are checkable at this stage.
+
+use crate::ast::*;
+use crate::checker::{Checker, Type};
+use crate::diag::Span;
+use std::collections::{HashMap, HashSet};
+
+pub type Temp = usize;
+pub type Local = usize;
+
+#[derive(Clone, Debug)]
+pub enum Inst {
+    Label(String),
+    ConstInt(Temp, i64),
+    ConstFloat(Temp, f64),
+    ConstBool(Temp, bool),
+    ConstStr(Temp, String),
+    LoadLocal(Temp, Local),
+    StoreLocal(Local, Temp),
+    AddrLocal(Temp, Local),
+    Bin(Temp, BinOp, Temp, Temp, Type),
+    Neg(Temp, Temp, Type),
+    Not(Temp, Temp),
+    ToFloat(Temp, Temp),
+    ToInt(Temp, Temp),
+    Call(Temp, String, Vec<Temp>, Vec<Type>, Type),
+    FnAddr(Temp, String),
+    CallIndirect(Temp, Temp, Vec<Temp>, Vec<Type>, Type),
+    RtCall(Temp, &'static str, Vec<Temp>, Type),
+    AllocBox(Temp, usize), // zeroed heap box of N 8-byte slots
+    FieldLoad(Temp, Temp, usize, Type),
+    FieldStore(Temp, usize, Temp),
+    FieldAddr(Temp, Temp, usize),
+    DropLocal(Local, Type),
+    Br(String),
+    BrCond(Temp, String, String),
+    Ret(Option<Temp>, Type),
+}
+
+#[derive(Clone, Debug)]
+pub struct YirFn {
+    pub name: String,
+    pub line: usize,
+    pub params: Vec<(Local, Type)>,
+    pub ret: Type,
+    pub locals: Vec<Type>,
+    pub temp_types: HashMap<Temp, Type>,
+    pub insts: Vec<Inst>,
+}
+
+#[derive(Clone, Debug)]
+pub struct YirModule {
+    pub fns: Vec<YirFn>,
+}
+
+pub fn yir_type(ty: &Type) -> &'static str {
+    match ty {
+        Type::Int => "i64",
+        Type::Float => "f64",
+        Type::Bool => "bool",
+        Type::Unit | Type::Never => "unit",
+        Type::Ref(_, _) => "ref",
+        _ => "ptr",
+    }
+}
+
+impl YirModule {
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("; yir 0.1\ntarget x86_64-unknown-linux-gnu\n");
+        for f in &self.fns {
+            out.push('\n');
+            let params: Vec<String> = f
+                .params
+                .iter()
+                .map(|(l, t)| format!("{} %l{}", yir_type(t), l))
+                .collect();
+            out.push_str(&format!(
+                "fn @{}({}) -> {} {{\n",
+                f.name,
+                params.join(", "),
+                yir_type(&f.ret)
+            ));
+            for inst in &f.insts {
+                out.push_str(&inst_text(inst, &f.temp_types));
+                out.push('\n');
+            }
+            out.push_str("}\n");
+        }
+        out
+    }
+
+    /// Verifier for the frozen YIR rules checkable on structured YIR:
+    /// SSA single definition, use after definition (program order),
+    /// block terminators, checked arithmetic only (by construction),
+    /// runtime-call whitelist, no returning a `ref`.
+    pub fn verify(&self) -> Result<(), String> {
+        const RT_WHITELIST: &[&str] = &[
+            "yev_rt_string_from",
+            "yev_rt_string_concat",
+            "yev_rt_string_eq",
+            "yev_rt_string_len",
+            "yev_rt_list_new",
+            "yev_rt_list_push",
+            "yev_rt_list_len",
+            "yev_rt_list_get",
+            "yev_rt_list_set",
+            "yev_rt_list_elem_ptr",
+            "yev_rt_print_int",
+            "yev_rt_print_float",
+            "yev_rt_print_bool",
+            "yev_rt_print_string",
+            "yev_rt_panic",
+            "yev_rt_drop_string",
+            "yev_rt_drop_list",
+            "yev_rt_drop_box",
+            "yev_rt_read_file",
+            "yev_rt_tcp_connect",
+            "yev_rt_tcp_send",
+            "yev_rt_tcp_recv",
+            "yev_rt_tcp_close",
+            "yev_rt_write_file",
+            "yev_rt_arg_count",
+            "yev_rt_arg",
+            "yev_rt_exit",
+            "yev_rt_string_byte_at",
+            "yev_rt_string_slice",
+            "yev_rt_eprint_int",
+            "yev_rt_eprint_float",
+            "yev_rt_eprint_bool",
+            "yev_rt_eprint_string",
+            "yev_rt_int_to_string",
+            "yev_rt_float_to_string",
+            "yev_rt_bool_to_string",
+            "yev_rt_string_clone",
+            "yev_rt_input",
+            "yev_rt_env",
+            "yev_rt_time_ms",
+            "yev_rt_sleep_ms",
+            "yev_rt_file_exists",
+            "yev_rt_append_file",
+            "yev_rt_remove_file",
+            "yev_rt_char_string",
+            "yev_rt_byte_string",
+            "yev_rt_tcp_listen",
+            "yev_rt_tcp_accept",
+            "yev_rt_list_pop",
+            "yev_rt_list_get_opt",
+            "yev_rt_list_remove",
+            "yev_rt_list_insert",
+            "yev_rt_list_clear",
+            "yev_rt_list_contains_int",
+            "yev_rt_list_contains_string",
+            "yev_rt_string_contains",
+            "yev_rt_string_starts_with",
+            "yev_rt_string_ends_with",
+            "yev_rt_string_trim",
+            "yev_rt_string_upper",
+            "yev_rt_string_lower",
+            "yev_rt_string_repeat",
+            "yev_rt_spawn",
+            "yev_rt_join",
+            "yev_rt_string_cmp",
+            "yev_rt_spawn_float",
+            "yev_rt_join_float",
+            "yev_rt_channel_new",
+            "yev_rt_channel_send",
+            "yev_rt_channel_send_float",
+            "yev_rt_channel_try_send",
+            "yev_rt_channel_try_send_float",
+            "yev_rt_channel_recv",
+            "yev_rt_channel_try_recv",
+            "yev_rt_channel_close",
+            "yev_rt_channel_is_closed",
+            "yev_rt_channel_len",
+            "yev_rt_channel_capacity",
+        ];
+        for f in &self.fns {
+            if matches!(f.ret, Type::Ref(_, _)) {
+                return Err(format!("fn @{} returns a ref", f.name));
+            }
+            let mut defined: HashSet<Temp> = HashSet::new();
+            let mut need_terminator = true;
+            for inst in &f.insts {
+                let (def, uses) = inst_def_uses(inst);
+                for u in uses {
+                    if !defined.contains(&u) {
+                        return Err(format!("fn @{}: use of undefined %{}", f.name, u));
+                    }
+                }
+                if let Some(d) = def {
+                    if !defined.insert(d) {
+                        return Err(format!("fn @{}: %{} defined twice", f.name, d));
+                    }
+                }
+                match inst {
+                    Inst::Label(_) => {
+                        if need_terminator {
+                            // previous block fell through into a label: only
+                            // allowed for the entry label at the very start
+                            if defined.is_empty() {
+                                // entry
+                            } else {
+                                return Err(format!(
+                                    "fn @{}: block without terminator before label",
+                                    f.name
+                                ));
+                            }
+                        }
+                        need_terminator = true;
+                    }
+                    Inst::Br(_) | Inst::BrCond(..) | Inst::Ret(..) => {
+                        need_terminator = false;
+                    }
+                    Inst::RtCall(_, name, _, _) => {
+                        if !RT_WHITELIST.contains(name) {
+                            return Err(format!(
+                                "fn @{}: runtime call @{name} not whitelisted",
+                                f.name
+                            ));
+                        }
+                        need_terminator = true;
+                    }
+                    _ => {
+                        need_terminator = true;
+                    }
+                }
+            }
+            if need_terminator {
+                return Err(format!("fn @{}: last block has no terminator", f.name));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn inst_def_uses(inst: &Inst) -> (Option<Temp>, Vec<Temp>) {
+    match inst {
+        Inst::Label(_) | Inst::Br(_) | Inst::DropLocal(..) => (None, vec![]),
+        Inst::ConstInt(t, _)
+        | Inst::ConstFloat(t, _)
+        | Inst::ConstBool(t, _)
+        | Inst::ConstStr(t, _)
+        | Inst::LoadLocal(t, _)
+        | Inst::AddrLocal(t, _)
+        | Inst::FnAddr(t, _)
+        | Inst::AllocBox(t, _) => (Some(*t), vec![]),
+        Inst::StoreLocal(_, t) => (None, vec![*t]),
+        Inst::Bin(t, _, a, b, _) => (Some(*t), vec![*a, *b]),
+        Inst::Neg(t, a, _) | Inst::Not(t, a) | Inst::ToFloat(t, a) | Inst::ToInt(t, a) => {
+            (Some(*t), vec![*a])
+        }
+        Inst::Call(t, _, args, _, _) => (Some(*t), args.clone()),
+        Inst::CallIndirect(t, callee, args, _, _) => {
+            let mut uses = vec![*callee];
+            uses.extend(args.iter().copied());
+            (Some(*t), uses)
+        }
+        Inst::RtCall(t, _, args, _) => (Some(*t), args.clone()),
+        Inst::FieldLoad(t, base, _, _) => (Some(*t), vec![*base]),
+        Inst::FieldStore(base, _, val) => (None, vec![*base, *val]),
+        Inst::FieldAddr(t, base, _) => (Some(*t), vec![*base]),
+        Inst::BrCond(c, _, _) => (None, vec![*c]),
+        Inst::Ret(t, _) => (None, t.iter().copied().collect()),
+    }
+}
+
+fn inst_text(inst: &Inst, temp_types: &HashMap<Temp, Type>) -> String {
+    let ty = |t: &Temp| temp_types.get(t).map(|x| yir_type(x)).unwrap_or("ptr");
+    match inst {
+        Inst::Label(l) => format!("{l}:"),
+        Inst::ConstInt(t, n) => format!("  %{t} = const i64 {n}"),
+        Inst::ConstFloat(t, n) => format!("  %{t} = const f64 {n}"),
+        Inst::ConstBool(t, b) => format!("  %{t} = const bool {b}"),
+        Inst::ConstStr(t, s) => format!("  %{t} = const.str {s:?}"),
+        Inst::LoadLocal(t, l) => format!("  %{t} = load {} %l{l}", ty(t)),
+        Inst::StoreLocal(l, t) => format!("  store {} %{t}, %l{l}", ty(t)),
+        Inst::AddrLocal(t, l) => format!("  %{t} = borrow %l{l}"),
+        Inst::Bin(t, op, a, b, operand_ty) => {
+            let name = match (op, operand_ty) {
+                (BinOp::Add, Type::Int) => "add.checked",
+                (BinOp::Sub, Type::Int) => "sub.checked",
+                (BinOp::Mul, Type::Int) => "mul.checked",
+                (BinOp::Div, Type::Int) => "div.checked",
+                (BinOp::Mod, Type::Int) => "rem.checked",
+                (BinOp::Add, Type::Float) => "fadd",
+                (BinOp::Sub, Type::Float) => "fsub",
+                (BinOp::Mul, Type::Float) => "fmul",
+                (BinOp::Div, Type::Float) => "fdiv",
+                (BinOp::Eq, _) => "cmp.eq",
+                (BinOp::NotEq, _) => "cmp.ne",
+                (BinOp::Lt, _) => "cmp.lt",
+                (BinOp::Le, _) => "cmp.le",
+                (BinOp::Gt, _) => "cmp.gt",
+                (BinOp::Ge, _) => "cmp.ge",
+                (BinOp::And, _) => "and",
+                (BinOp::Or, _) => "or",
+                (BinOp::BitAnd, _) => "bitand",
+                (BinOp::BitOr, _) => "bitor",
+                (BinOp::BitXor, _) => "bitxor",
+                (BinOp::Shl, _) => "shl",
+                (BinOp::Shr, _) => "shr.checked",
+                _ => "binop",
+            };
+            format!("  %{t} = {name} {} %{a}, %{b}", yir_type(operand_ty))
+        }
+        Inst::Neg(t, a, operand_ty) => {
+            let name = if *operand_ty == Type::Float {
+                "fneg"
+            } else {
+                "neg.checked"
+            };
+            format!("  %{t} = {name} {} %{a}", yir_type(operand_ty))
+        }
+        Inst::Not(t, a) => format!("  %{t} = not bool %{a}"),
+        Inst::ToFloat(t, a) => format!("  %{t} = i64.to.f64 %{a}"),
+        Inst::ToInt(t, a) => format!("  %{t} = f64.to.i64 %{a}"),
+        Inst::Call(t, name, args, _, ret) => {
+            let args: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
+            format!(
+                "  %{t} = call @{name}({}) -> {}",
+                args.join(", "),
+                yir_type(ret)
+            )
+        }
+        Inst::RtCall(t, name, args, ret) => {
+            let args: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
+            format!(
+                "  %{t} = call.rt @{name}({}) -> {}",
+                args.join(", "),
+                yir_type(ret)
+            )
+        }
+        Inst::AllocBox(t, slots) => format!("  %{t} = alloc {slots}"),
+        Inst::FnAddr(t, name) => format!("  %{t} = fn.addr @{name}"),
+        Inst::CallIndirect(t, callee, args, _, ret) => {
+            let args: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
+            format!(
+                "  %{t} = call.indirect %{callee}({}) -> {}",
+                args.join(", "),
+                yir_type(ret)
+            )
+        }
+        Inst::FieldLoad(t, base, idx, fty) => {
+            format!("  %{t} = field.load {} %{base}, {idx}", yir_type(fty))
+        }
+        Inst::FieldStore(base, idx, val) => format!("  field.store %{base}, {idx}, %{val}"),
+        Inst::FieldAddr(t, base, idx) => format!("  %{t} = field.ptr %{base}, {idx}"),
+        Inst::DropLocal(l, ty) => format!("  drop {} %l{l}", yir_type(ty)),
+        Inst::Br(l) => format!("  br {l}"),
+        Inst::BrCond(c, a, b) => format!("  br.cond bool %{c}, {a}, {b}"),
+        Inst::Ret(Some(t), rty) => format!("  ret {} %{t}", yir_type(rty)),
+        Inst::Ret(None, _) => "  ret unit".to_string(),
+    }
+}
+
+// ---------- lowering ----------
+
+#[derive(Clone)]
+struct LocalInfo {
+    id: Local,
+    ty: Type,
+    moved: bool,
+    drop_owned: bool,
+}
+
+enum PreparedPlace {
+    Local {
+        name: String,
+        id: Local,
+        ty: Type,
+        drop_owned: bool,
+        moved: bool,
+    },
+    Field {
+        base_t: Temp,
+        idx: usize,
+        ty: Type,
+    },
+    Index {
+        base_t: Temp,
+        idx_t: Temp,
+        ty: Type,
+    },
+    Invalid,
+}
+
+impl PreparedPlace {
+    fn ty(&self) -> Type {
+        match self {
+            PreparedPlace::Local { ty, .. }
+            | PreparedPlace::Field { ty, .. }
+            | PreparedPlace::Index { ty, .. } => ty.clone(),
+            PreparedPlace::Invalid => Type::Error,
+        }
+    }
+}
+
+struct Lower<'a> {
+    checker: &'a mut Checker,
+    subst: HashMap<String, Type>,
+    const_exprs: HashMap<String, Expr>,
+    insts: Vec<Inst>,
+    locals: Vec<Type>,
+    temp_types: HashMap<Temp, Type>,
+    next_temp: Temp,
+    next_label: usize,
+    scopes: Vec<HashMap<String, LocalInfo>>,
+    ret_ty: Type,
+    self_type: Option<String>,
+    /// (continue, break, defer-frame depth of the loop body block)
+    loops: Vec<(String, String, usize)>,
+    /// Deferred blocks per enclosing block scope, in registration
+    /// order; they run LIFO at every exit of that scope.
+    defers: Vec<Vec<Block>>,
+    /// True while emitting a defer body at an exit point, so a
+    /// (checker-rejected) return/break/`?` inside it cannot make
+    /// lowering re-emit the same defers forever.
+    emitting_defer: bool,
+    async_counter: usize,
+    lifted: Vec<YirFn>,
+    lambda_counter: usize,
+    fn_key: String,
+    capture_env: Option<(Local, HashMap<String, (usize, Type)>)>,
+    const_depth: usize,
+}
+
+/// Body of an async spawn wrapper: direct-call `key` (a function or
+/// method key, or a captured closure name) with the captured
+/// argument names, without spawning again.
+fn direct_call_expr(key: &str, names: &[String]) -> Expr {
+    Expr {
+        kind: ExprKind::Call(
+            Box::new(Expr {
+                kind: ExprKind::Name(format!("$asyncdirect${key}")),
+                span: Span::default(),
+            }),
+            names
+                .iter()
+                .map(|n| Expr {
+                    kind: ExprKind::Name(n.clone()),
+                    span: Span::default(),
+                })
+                .collect(),
+        ),
+        span: Span::default(),
+    }
+}
+
+pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
+    let const_exprs: HashMap<String, Expr> = prog
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Const(c) => Some((c.name.clone(), c.value.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut fns = Vec::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
+                let (f, lifted) = lower_fn(
+                    f,
+                    &f.name,
+                    None,
+                    checker,
+                    &const_exprs,
+                    HashMap::new(),
+                    Vec::new(),
+                );
+                fns.push(f);
+                fns.extend(lifted);
+            }
+            Item::Impl(im) => {
+                if checker.struct_templates.contains_key(&im.type_name)
+                    || checker.enum_templates.contains_key(&im.type_name)
+                    || im.type_name == "Channel"
+                    || im.type_name == "Task"
+                {
+                    continue;
+                }
+                for m in &im.methods {
+                    let key = format!("{}${}", im.type_name, m.name);
+                    let (f, lifted) = lower_fn(
+                        m,
+                        &key,
+                        Some(im.type_name.clone()),
+                        checker,
+                        &const_exprs,
+                        HashMap::new(),
+                        Vec::new(),
+                    );
+                    fns.push(f);
+                    fns.extend(lifted);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut idx = 0;
+    while idx < checker.instantiations.len() {
+        let (decl, mangled, subst) = checker.instantiations[idx].clone();
+        idx += 1;
+        if fns.iter().any(|f| f.name == mangled) {
+            continue;
+        }
+        let (f, lifted) = lower_fn(
+            &decl,
+            &mangled,
+            None,
+            checker,
+            &const_exprs,
+            subst,
+            Vec::new(),
+        );
+        fns.push(f);
+        fns.extend(lifted);
+    }
+    YirModule { fns }
+}
+
+fn lower_fn(
+    f: &FnDecl,
+    key: &str,
+    self_type: Option<String>,
+    checker: &mut Checker,
+    const_exprs: &HashMap<String, Expr>,
+    subst: HashMap<String, Type>,
+    captures: Vec<(String, Type, bool)>,
+) -> (YirFn, Vec<YirFn>) {
+    let sig = checker
+        .fns
+        .get(key)
+        .cloned()
+        .unwrap_or(crate::checker::FnSig {
+            params: f.params.iter().map(|_| Type::Error).collect(),
+            ret: Type::Error,
+            is_async: f.is_async,
+        });
+    let mut lo = Lower {
+        checker,
+        subst,
+        const_exprs: const_exprs.clone(),
+        insts: Vec::new(),
+        locals: Vec::new(),
+        temp_types: HashMap::new(),
+        next_temp: 1,
+        next_label: 0,
+        scopes: vec![HashMap::new()],
+        ret_ty: sig.ret.clone(),
+        self_type,
+        loops: Vec::new(),
+        defers: Vec::new(),
+        emitting_defer: false,
+        async_counter: 0,
+        lifted: Vec::new(),
+        lambda_counter: 0,
+        fn_key: key.to_string(),
+        capture_env: None,
+        const_depth: 0,
+    };
+    lo.emit(Inst::Label("entry".into()));
+    let mut params = Vec::new();
+    for ((pname, _, _), pty) in f.params.iter().zip(sig.params.iter()) {
+        let id = lo.new_local(pty.clone());
+        params.push((id, pty.clone()));
+        lo.scopes.last_mut().unwrap().insert(
+            pname.clone(),
+            LocalInfo {
+                id,
+                ty: pty.clone(),
+                moved: false,
+                drop_owned: !matches!(pty, Type::Ref(_, _)),
+            },
+        );
+    }
+    if !captures.is_empty() {
+        let env_id = params[0].0;
+        let mut cap_map: HashMap<String, (usize, Type)> = HashMap::new();
+        let env_t = lo.temp(Type::Int);
+        lo.emit(Inst::LoadLocal(env_t, env_id));
+        for (i, (name, ty, _mutable)) in captures.iter().enumerate() {
+            let id = lo.new_local(ty.clone());
+            let t = lo.temp(ty.clone());
+            lo.emit(Inst::FieldLoad(t, env_t, i + 1, ty.clone()));
+            lo.emit(Inst::StoreLocal(id, t));
+            lo.scopes.last_mut().unwrap().insert(
+                name.clone(),
+                LocalInfo {
+                    id,
+                    ty: ty.clone(),
+                    moved: false,
+                    drop_owned: false,
+                },
+            );
+            cap_map.insert(name.clone(), (i + 1, ty.clone()));
+        }
+        lo.capture_env = Some((env_id, cap_map));
+    }
+    let tail = lo.block(&f.body, Some(&sig.ret));
+    // drop owned params/locals not moved, then return tail value
+    lo.drop_scope_locals(0);
+    match tail {
+        Some(t) => lo.emit(Inst::Ret(Some(t), sig.ret.clone())),
+        None => {
+            if sig.ret == Type::Unit {
+                lo.emit(Inst::Ret(None, Type::Unit));
+            } else {
+                // checker proved a return exists on all paths; this is unreachable
+                let t = lo.temp(sig.ret.clone());
+                lo.emit(Inst::ConstInt(t, 0));
+                lo.emit(Inst::Ret(Some(t), sig.ret.clone()));
+            }
+        }
+    }
+    let lifted = std::mem::take(&mut lo.lifted);
+    (
+        YirFn {
+            name: key.to_string(),
+            line: f.span.line,
+            params,
+            ret: sig.ret,
+            locals: lo.locals,
+            temp_types: lo.temp_types,
+            insts: lo.insts,
+        },
+        lifted,
+    )
+}
+
+impl<'a> Lower<'a> {
+    fn emit(&mut self, inst: Inst) {
+        self.insts.push(inst);
+    }
+    fn temp(&mut self, ty: Type) -> Temp {
+        let t = self.next_temp;
+        self.next_temp += 1;
+        self.temp_types.insert(t, ty);
+        t
+    }
+    fn label(&mut self, hint: &str) -> String {
+        self.next_label += 1;
+        format!("{hint}{}", self.next_label)
+    }
+    fn new_local(&mut self, ty: Type) -> Local {
+        self.locals.push(ty);
+        self.locals.len() - 1
+    }
+    fn lookup(&self, name: &str) -> Option<LocalInfo> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+    fn mark_moved(&mut self, name: &str) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(v) = scope.get_mut(name) {
+                v.moved = true;
+                return;
+            }
+        }
+    }
+    fn snapshot_moved(&self) -> HashMap<Local, bool> {
+        let mut m = HashMap::new();
+        for scope in &self.scopes {
+            for v in scope.values() {
+                m.insert(v.id, v.moved);
+            }
+        }
+        m
+    }
+    fn restore_moved(&mut self, snap: &HashMap<Local, bool>) {
+        for scope in &mut self.scopes {
+            for v in scope.values_mut() {
+                if let Some(m) = snap.get(&v.id) {
+                    v.moved = *m;
+                }
+            }
+        }
+    }
+    fn merge_moved(&mut self, a: &HashMap<Local, bool>, b: &HashMap<Local, bool>) {
+        for scope in &mut self.scopes {
+            for v in scope.values_mut() {
+                v.moved = a.get(&v.id).copied().unwrap_or(v.moved)
+                    || b.get(&v.id).copied().unwrap_or(v.moved);
+            }
+        }
+    }
+    fn drop_scope_locals(&mut self, scope_idx: usize) {
+        let mut locals: Vec<LocalInfo> = self.scopes[scope_idx].values().cloned().collect();
+        locals.sort_by_key(|v| std::cmp::Reverse(v.id));
+        for v in locals {
+            if v.drop_owned && !v.moved && !self.checker.is_copy(&v.ty) {
+                self.emit(Inst::DropLocal(v.id, v.ty.clone()));
+            }
+        }
+    }
+    fn drop_all_scopes(&mut self, except_root: Option<&str>) {
+        for idx in (0..self.scopes.len()).rev() {
+            let mut locals: Vec<(String, LocalInfo)> = self.scopes[idx]
+                .iter()
+                .map(|(n, v)| (n.clone(), v.clone()))
+                .collect();
+            locals.sort_by_key(|(_, v)| std::cmp::Reverse(v.id));
+            for (name, v) in locals {
+                if Some(name.as_str()) == except_root {
+                    continue;
+                }
+                if v.drop_owned && !v.moved && !self.checker.is_copy(&v.ty) {
+                    self.emit(Inst::DropLocal(v.id, v.ty.clone()));
+                }
+            }
+        }
+    }
+
+    /// Emit the deferred blocks of frames `from..`, innermost frame
+    /// first, LIFO within a frame. The frames stay registered:
+    /// this is called on one exit path (return/break/continue/`?`),
+    /// and the fallthrough path must still emit them at block exit.
+    /// Moved-state is restored afterwards so later lowering (drops)
+    /// is unaffected by what the defer body did.
+    fn run_defers_from(&mut self, from: usize) {
+        // While emitting a defer body, only that body's own frame
+        // (nested defers) may run; re-running outer frames from a
+        // return/break/`?` inside the defer would recurse forever
+        // (the checker rejects those, this is belt and braces).
+        if from >= self.defers.len() || (self.emitting_defer && from + 1 < self.defers.len()) {
+            return;
+        }
+        let frames: Vec<Vec<Block>> = self.defers[from..].to_vec();
+        if frames.iter().all(|f| f.is_empty()) {
+            return;
+        }
+        let saved_moved = self.snapshot_moved();
+        self.emitting_defer = true;
+        for frame in frames.iter().rev() {
+            for block in frame.iter().rev() {
+                self.block(block, None);
+            }
+        }
+        self.emitting_defer = false;
+        self.restore_moved(&saved_moved);
+    }
+
+    fn run_all_defers(&mut self) {
+        self.run_defers_from(0);
+    }
+
+    fn block(&mut self, block: &Block, expected: Option<&Type>) -> Option<Temp> {
+        self.block_with_ty(block, expected).0
+    }
+
+    fn block_with_ty(&mut self, block: &Block, expected: Option<&Type>) -> (Option<Temp>, Type) {
+        self.scopes.push(HashMap::new());
+        self.defers.push(Vec::new());
+        for stmt in &block.stmts {
+            self.stmt(stmt);
+        }
+        let (tail, ty) = match &block.tail {
+            Some(tail) => {
+                let (t, ty) = self.expr(tail, expected);
+                (Some(t), ty)
+            }
+            None => {
+                if block.stmts.iter().any(|s| matches!(s, Stmt::Return(_, _))) {
+                    (None, Type::Never)
+                } else {
+                    (None, Type::Unit)
+                }
+            }
+        };
+        // Scope exit: the tail value is already computed; defers
+        // run next (they may still read this scope's locals), then
+        // owned locals drop. On return/break/continue/`?` paths the
+        // defers were already emitted at that exit point, and this
+        // fallthrough emission is on the other path.
+        let frame = self.defers.len() - 1;
+        self.run_defers_from(frame);
+        self.defers.pop();
+        let scope_idx = self.scopes.len() - 1;
+        self.drop_scope_locals(scope_idx);
+        self.scopes.pop();
+        (tail, ty)
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable: _,
+                ty,
+                value,
+                ..
+            } => {
+                let declared = ty.as_ref().map(|t| self.resolve(t));
+                let (temp, got) = self.expr(value, declared.as_ref());
+                let final_ty = declared.unwrap_or(got);
+                let id = self.new_local(final_ty.clone());
+                self.emit(Inst::StoreLocal(id, temp));
+                self.scopes.last_mut().unwrap().insert(
+                    name.clone(),
+                    LocalInfo {
+                        id,
+                        moved: false,
+                        drop_owned: !matches!(final_ty, Type::Ref(_, _)),
+                        ty: final_ty,
+                    },
+                );
+            }
+            Stmt::Assign {
+                place,
+                value,
+                compound,
+                ..
+            } => {
+                // The place (base and index) is evaluated exactly
+                // once, before the right-hand side.
+                let prepared = self.prepare_place(place);
+                let place_ty = prepared.ty();
+                match compound {
+                    None => {
+                        let (temp, _) = self.expr(value, Some(&place_ty));
+                        self.store_prepared(&prepared, temp);
+                    }
+                    Some(op) => {
+                        let old = self.load_prepared(&prepared);
+                        let operand_ty = place_ty.deref_ty();
+                        let (rhs, _) = self.expr(value, Some(&operand_ty));
+                        let result = if operand_ty == Type::Str && *op == BinOp::Add {
+                            let t = self.temp(Type::Str);
+                            self.emit(Inst::RtCall(
+                                t,
+                                "yev_rt_string_concat",
+                                vec![old, rhs],
+                                Type::Str,
+                            ));
+                            t
+                        } else {
+                            let t = self.temp(operand_ty.clone());
+                            self.emit(Inst::Bin(t, *op, old, rhs, operand_ty));
+                            t
+                        };
+                        self.store_prepared(&prepared, result);
+                    }
+                }
+            }
+            Stmt::Return(value, _) => {
+                let except = value.as_ref().and_then(|e| match &e.kind {
+                    ExprKind::Name(n) => Some(n.clone()),
+                    _ => None,
+                });
+                let temp = value.as_ref().map(|e| {
+                    let expected = self.ret_ty.clone();
+                    self.expr(e, Some(&expected)).0
+                });
+                // Return value computed; defers run before drops.
+                self.run_all_defers();
+                self.drop_all_scopes(except.as_deref());
+                self.emit(Inst::Ret(temp, self.ret_ty.clone()));
+                // dead block after return so following code has a label
+                let l = self.label("after_ret");
+                self.emit(Inst::Label(l));
+            }
+            Stmt::Break(_) => {
+                if let Some((_, brk, defer_depth)) = self.loops.last().cloned() {
+                    self.run_defers_from(defer_depth);
+                    self.emit(Inst::Br(brk));
+                    let l = self.label("after_break");
+                    self.emit(Inst::Label(l));
+                }
+            }
+            Stmt::Continue(_) => {
+                if let Some((cont, _, defer_depth)) = self.loops.last().cloned() {
+                    self.run_defers_from(defer_depth);
+                    self.emit(Inst::Br(cont));
+                    let l = self.label("after_cont");
+                    self.emit(Inst::Label(l));
+                }
+            }
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                let (c, _) = self.expr(cond, Some(&Type::Bool));
+                let then_l = self.label("then");
+                let else_l = self.label("else");
+                let end_l = self.label("endif");
+                self.emit(Inst::BrCond(c, then_l.clone(), else_l.clone()));
+                let before = self.snapshot_moved();
+                self.emit(Inst::Label(then_l));
+                self.block(then, None);
+                let after_then = self.snapshot_moved();
+                self.emit(Inst::Br(end_l.clone()));
+                self.restore_moved(&before);
+                self.emit(Inst::Label(else_l));
+                if let Some(els) = els {
+                    match &**els {
+                        StmtOrBlock::Block(b) => {
+                            self.block(b, None);
+                        }
+                        StmtOrBlock::If(s) => self.stmt(s),
+                    }
+                }
+                let after_else = self.snapshot_moved();
+                self.merge_moved(&after_then, &after_else);
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+            }
+            Stmt::While { cond, body, .. } => {
+                let cond_l = self.label("while_cond");
+                let body_l = self.label("while_body");
+                let end_l = self.label("while_end");
+                self.emit(Inst::Br(cond_l.clone()));
+                self.emit(Inst::Label(cond_l.clone()));
+                let (c, _) = self.expr(cond, Some(&Type::Bool));
+                self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(body_l));
+                self.loops
+                    .push((cond_l.clone(), end_l.clone(), self.defers.len()));
+                self.block(body, None);
+                self.loops.pop();
+                self.emit(Inst::Br(cond_l));
+                self.emit(Inst::Label(end_l));
+            }
+            Stmt::For {
+                name,
+                from,
+                to,
+                inclusive,
+                body,
+                ..
+            } => {
+                let (from_t, _) = self.expr(from, Some(&Type::Int));
+                let (to_t, _) = self.expr(to, Some(&Type::Int));
+                let var_id = self.new_local(Type::Int);
+                let end_id = self.new_local(Type::Int);
+                self.emit(Inst::StoreLocal(var_id, from_t));
+                self.emit(Inst::StoreLocal(end_id, to_t));
+                let cond_l = self.label("for_cond");
+                let body_l = self.label("for_body");
+                let inc_l = self.label("for_inc");
+                let end_l = self.label("for_end");
+                self.emit(Inst::Br(cond_l.clone()));
+                self.emit(Inst::Label(cond_l.clone()));
+                let cur = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(cur, var_id));
+                let end = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(end, end_id));
+                let c = self.temp(Type::Bool);
+                self.emit(Inst::Bin(
+                    c,
+                    if *inclusive { BinOp::Le } else { BinOp::Lt },
+                    cur,
+                    end,
+                    Type::Int,
+                ));
+                self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(body_l));
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(
+                    name.clone(),
+                    LocalInfo {
+                        id: var_id,
+                        ty: Type::Int,
+                        moved: false,
+                        drop_owned: false,
+                    },
+                );
+                self.loops
+                    .push((inc_l.clone(), end_l.clone(), self.defers.len()));
+                self.block(body, None);
+                self.loops.pop();
+                self.scopes.pop();
+                self.emit(Inst::Br(inc_l.clone()));
+                self.emit(Inst::Label(inc_l));
+                if *inclusive {
+                    let cur0 = self.temp(Type::Int);
+                    self.emit(Inst::LoadLocal(cur0, var_id));
+                    let end0 = self.temp(Type::Int);
+                    self.emit(Inst::LoadLocal(end0, end_id));
+                    let done = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(done, BinOp::Eq, cur0, end0, Type::Int));
+                    let inc2_l = self.label("for_inc2");
+                    self.emit(Inst::BrCond(done, end_l.clone(), inc2_l.clone()));
+                    self.emit(Inst::Label(inc2_l));
+                }
+                let cur2 = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(cur2, var_id));
+                let one = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(one, 1));
+                let next = self.temp(Type::Int);
+                self.emit(Inst::Bin(next, BinOp::Add, cur2, one, Type::Int));
+                self.emit(Inst::StoreLocal(var_id, next));
+                self.emit(Inst::Br(cond_l));
+                self.emit(Inst::Label(end_l));
+            }
+            Stmt::ForEach {
+                name, iter, body, ..
+            } => {
+                let (iter_t, iter_ty) = self.expr_borrowed(iter);
+                let (elem_ty, is_string) = match iter_ty.deref_ty() {
+                    Type::List(e) => (*e, false),
+                    Type::Str => (Type::Int, true),
+                    _ => (Type::Error, false),
+                };
+                let idx_id = self.new_local(Type::Int);
+                let zero = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(zero, 0));
+                self.emit(Inst::StoreLocal(idx_id, zero));
+                let cond_l = self.label("foreach_cond");
+                let body_l = self.label("foreach_body");
+                let inc_l = self.label("foreach_inc");
+                let end_l = self.label("foreach_end");
+                self.emit(Inst::Br(cond_l.clone()));
+                self.emit(Inst::Label(cond_l.clone()));
+                let len_t = self.temp(Type::Int);
+                self.emit(Inst::RtCall(
+                    len_t,
+                    if is_string {
+                        "yev_rt_string_len"
+                    } else {
+                        "yev_rt_list_len"
+                    },
+                    vec![iter_t],
+                    Type::Int,
+                ));
+                let idx_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t, idx_id));
+                let c = self.temp(Type::Bool);
+                self.emit(Inst::Bin(c, BinOp::Lt, idx_t, len_t, Type::Int));
+                self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(body_l));
+                let idx_t2 = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t2, idx_id));
+                let elem_t = self.temp(elem_ty.clone());
+                self.emit(Inst::RtCall(
+                    elem_t,
+                    if is_string {
+                        "yev_rt_string_byte_at"
+                    } else {
+                        "yev_rt_list_get"
+                    },
+                    vec![iter_t, idx_t2],
+                    elem_ty.clone(),
+                ));
+                let elem_id = self.new_local(elem_ty.clone());
+                self.emit(Inst::StoreLocal(elem_id, elem_t));
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(
+                    name.clone(),
+                    LocalInfo {
+                        id: elem_id,
+                        ty: elem_ty,
+                        moved: false,
+                        drop_owned: false,
+                    },
+                );
+                self.loops
+                    .push((inc_l.clone(), end_l.clone(), self.defers.len()));
+                self.block(body, None);
+                self.loops.pop();
+                self.scopes.pop();
+                self.emit(Inst::Br(inc_l.clone()));
+                self.emit(Inst::Label(inc_l));
+                let cur = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(cur, idx_id));
+                let one = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(one, 1));
+                let next = self.temp(Type::Int);
+                self.emit(Inst::Bin(next, BinOp::Add, cur, one, Type::Int));
+                self.emit(Inst::StoreLocal(idx_id, next));
+                self.emit(Inst::Br(cond_l));
+                self.emit(Inst::Label(end_l));
+            }
+            Stmt::LetTuple {
+                names,
+                mutable: _,
+                value,
+                ..
+            } => {
+                let (vt, vty) = self.expr(value, None);
+                let ts = match vty {
+                    Type::Tuple(ts) => ts,
+                    _ => Vec::new(),
+                };
+                for (i, name) in names.iter().enumerate() {
+                    if name == "_" {
+                        continue;
+                    }
+                    let ety = ts.get(i).cloned().unwrap_or(Type::Error);
+                    let et = self.temp(ety.clone());
+                    self.emit(Inst::FieldLoad(et, vt, i, ety.clone()));
+                    let id = self.new_local(ety.clone());
+                    self.emit(Inst::StoreLocal(id, et));
+                    self.scopes.last_mut().unwrap().insert(
+                        name.clone(),
+                        LocalInfo {
+                            id,
+                            ty: ety,
+                            moved: false,
+                            drop_owned: true,
+                        },
+                    );
+                }
+            }
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Defer(block) => {
+                    if let Some(frame) = self.defers.last_mut() {
+                        frame.push(block.clone());
+                    }
+                }
+                ExprKind::Select(arms) => self.select_stmt(arms),
+                ExprKind::Guard { cond, els } => {
+                    let (c, _) = self.expr(cond, Some(&Type::Bool));
+                    let els_l = self.label("guard_else");
+                    let end_l = self.label("guard_end");
+                    self.emit(Inst::BrCond(c, end_l.clone(), els_l.clone()));
+                    self.emit(Inst::Label(els_l));
+                    self.block(els, None);
+                    self.emit(Inst::Br(end_l.clone()));
+                    self.emit(Inst::Label(end_l));
+                }
+                _ => {
+                    self.expr(e, None);
+                }
+            },
+        }
+    }
+
+    /// `select` lowering: poll each channel with `try_recv` in
+    /// written order (first ready arm wins; not randomized), sleep
+    /// 1ms between polls. A closed-and-drained channel is ready
+    /// with `None`. `timeout(ms)` uses the wall clock (`time_ms`);
+    /// `default` fires after the first poll if nothing was ready.
+    /// Channel and timeout expressions are evaluated once on entry.
+    /// `break`/`continue` inside an arm still target the enclosing
+    /// loop (the poll loop is not pushed on the loops stack).
+    fn select_stmt(&mut self, arms: &[SelectArm]) {
+        struct ArmInfo {
+            chan_local: Option<Local>,
+            elem: Option<Type>,
+            val_local: Option<Local>,
+            label: String,
+        }
+        let end_l = self.label("select_end");
+        let poll_l = self.label("select_poll");
+        let mut infos: Vec<ArmInfo> = Vec::new();
+        let mut deadline_local: Option<Local> = None;
+        let mut timeout_label: Option<String> = None;
+        let mut default_label: Option<String> = None;
+        for arm in arms {
+            let label = self.label("select_arm");
+            match &arm.kind {
+                SelectArmKind::Recv { channel, .. } => {
+                    let (ct, cty) = self.expr_borrowed(channel);
+                    let elem = match cty.deref_ty() {
+                        Type::Named(name) => crate::checker::Checker::channel_elem(&name)
+                            .map(|e| crate::checker::subst_type(&e, &self.subst))
+                            .unwrap_or(Type::Int),
+                        _ => Type::Int,
+                    };
+                    let chan_ty = self.checker.channel_type(&elem);
+                    let chan_local = self.new_local(chan_ty);
+                    self.emit(Inst::StoreLocal(chan_local, ct));
+                    let val_local = self.new_local(Type::Option(Box::new(elem.clone())));
+                    infos.push(ArmInfo {
+                        chan_local: Some(chan_local),
+                        elem: Some(elem),
+                        val_local: Some(val_local),
+                        label,
+                    });
+                }
+                SelectArmKind::Timeout(ms) => {
+                    let (mt, _) = self.expr(ms, Some(&Type::Int));
+                    let now = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(now, "yev_rt_time_ms", vec![], Type::Int));
+                    // deadline = now + max(ms, 0)
+                    let dl = self.new_local(Type::Int);
+                    self.emit(Inst::StoreLocal(dl, now));
+                    let zero = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(zero, 0));
+                    let positive = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(positive, BinOp::Gt, mt, zero, Type::Int));
+                    let add_l = self.label("select_deadline_add");
+                    let done_l = self.label("select_deadline_done");
+                    self.emit(Inst::BrCond(positive, add_l.clone(), done_l.clone()));
+                    self.emit(Inst::Label(add_l));
+                    let deadline = self.temp(Type::Int);
+                    self.emit(Inst::Bin(deadline, BinOp::Add, now, mt, Type::Int));
+                    self.emit(Inst::StoreLocal(dl, deadline));
+                    self.emit(Inst::Br(done_l.clone()));
+                    self.emit(Inst::Label(done_l));
+                    deadline_local = Some(dl);
+                    timeout_label = Some(label.clone());
+                    infos.push(ArmInfo {
+                        chan_local: None,
+                        elem: None,
+                        val_local: None,
+                        label,
+                    });
+                }
+                SelectArmKind::Default => {
+                    default_label = Some(label.clone());
+                    infos.push(ArmInfo {
+                        chan_local: None,
+                        elem: None,
+                        val_local: None,
+                        label,
+                    });
+                }
+            }
+        }
+        self.emit(Inst::Br(poll_l.clone()));
+        self.emit(Inst::Label(poll_l.clone()));
+        for info in &infos {
+            let (Some(chan_local), Some(elem), Some(val_local)) =
+                (info.chan_local, &info.elem, info.val_local)
+            else {
+                continue;
+            };
+            let opt_ty = Type::Option(Box::new(elem.clone()));
+            let next_l = self.label("select_next");
+            let closed_l = self.label("select_closed_check");
+            let recheck_l = self.label("select_recheck");
+            // try_recv; Some -> arm
+            let chan_t = self.temp(Type::Int);
+            self.emit(Inst::LoadLocal(chan_t, chan_local));
+            let val_t = self.temp(opt_ty.clone());
+            self.emit(Inst::RtCall(
+                val_t,
+                "yev_rt_channel_try_recv",
+                vec![chan_t],
+                opt_ty.clone(),
+            ));
+            self.emit(Inst::StoreLocal(val_local, val_t));
+            let tag = self.temp(Type::Int);
+            self.emit(Inst::FieldLoad(tag, val_t, 0, Type::Int));
+            let one = self.temp(Type::Int);
+            self.emit(Inst::ConstInt(one, 1));
+            let is_some = self.temp(Type::Bool);
+            self.emit(Inst::Bin(is_some, BinOp::Eq, tag, one, Type::Int));
+            self.emit(Inst::BrCond(is_some, info.label.clone(), closed_l.clone()));
+            // Empty: closed-and-drained is ready with None. Recheck
+            // with a second try_recv so a value sent just before the
+            // close is delivered instead of a spurious None.
+            self.emit(Inst::Label(closed_l));
+            let chan_t2 = self.temp(Type::Int);
+            self.emit(Inst::LoadLocal(chan_t2, chan_local));
+            let closed = self.temp(Type::Bool);
+            self.emit(Inst::RtCall(
+                closed,
+                "yev_rt_channel_is_closed",
+                vec![chan_t2],
+                Type::Bool,
+            ));
+            self.emit(Inst::BrCond(closed, recheck_l.clone(), next_l.clone()));
+            self.emit(Inst::Label(recheck_l));
+            let chan_t3 = self.temp(Type::Int);
+            self.emit(Inst::LoadLocal(chan_t3, chan_local));
+            let val_t2 = self.temp(opt_ty.clone());
+            self.emit(Inst::RtCall(
+                val_t2,
+                "yev_rt_channel_try_recv",
+                vec![chan_t3],
+                opt_ty,
+            ));
+            self.emit(Inst::StoreLocal(val_local, val_t2));
+            self.emit(Inst::Br(info.label.clone()));
+            self.emit(Inst::Label(next_l));
+        }
+        if let Some(default_l) = &default_label {
+            self.emit(Inst::Br(default_l.clone()));
+        } else {
+            if let (Some(dl), Some(timeout_l)) = (deadline_local, &timeout_label) {
+                let now = self.temp(Type::Int);
+                self.emit(Inst::RtCall(now, "yev_rt_time_ms", vec![], Type::Int));
+                let deadline = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(deadline, dl));
+                let expired = self.temp(Type::Bool);
+                self.emit(Inst::Bin(expired, BinOp::Ge, now, deadline, Type::Int));
+                let sleep_l = self.label("select_sleep");
+                self.emit(Inst::BrCond(expired, timeout_l.clone(), sleep_l.clone()));
+                self.emit(Inst::Label(sleep_l));
+            }
+            let one_ms = self.temp(Type::Int);
+            self.emit(Inst::ConstInt(one_ms, 1));
+            let slept = self.temp(Type::Unit);
+            self.emit(Inst::RtCall(
+                slept,
+                "yev_rt_sleep_ms",
+                vec![one_ms],
+                Type::Unit,
+            ));
+            self.emit(Inst::Br(poll_l));
+        }
+        let before = self.snapshot_moved();
+        let mut merged: Option<HashMap<Local, bool>> = None;
+        for (arm, info) in arms.iter().zip(infos.iter()) {
+            self.restore_moved(&before);
+            self.emit(Inst::Label(info.label.clone()));
+            self.scopes.push(HashMap::new());
+            if let (SelectArmKind::Recv { binding, .. }, Some(elem), Some(val_local)) =
+                (&arm.kind, &info.elem, info.val_local)
+            {
+                let opt_ty = Type::Option(Box::new(elem.clone()));
+                match binding {
+                    Some(name) => {
+                        self.scopes.last_mut().unwrap().insert(
+                            name.clone(),
+                            LocalInfo {
+                                id: val_local,
+                                ty: opt_ty,
+                                moved: false,
+                                drop_owned: true,
+                            },
+                        );
+                    }
+                    None => {
+                        self.emit(Inst::DropLocal(val_local, opt_ty));
+                    }
+                }
+            }
+            self.block(&arm.body, None);
+            let scope_idx = self.scopes.len() - 1;
+            self.drop_scope_locals(scope_idx);
+            self.scopes.pop();
+            self.emit(Inst::Br(end_l.clone()));
+            let after = self.snapshot_moved();
+            merged = Some(match merged {
+                None => after,
+                Some(mut m) => {
+                    for (id, moved) in after {
+                        let entry = m.entry(id).or_insert(false);
+                        *entry = *entry || moved;
+                    }
+                    m
+                }
+            });
+        }
+        if let Some(m) = merged {
+            self.restore_moved(&m);
+        }
+        self.emit(Inst::Label(end_l));
+    }
+
+    /// Evaluate an assignment place (base and index) exactly once.
+    fn prepare_place(&mut self, place: &Expr) -> PreparedPlace {
+        match &place.kind {
+            ExprKind::Name(name) => match self.lookup(name) {
+                Some(v) => PreparedPlace::Local {
+                    name: name.clone(),
+                    id: v.id,
+                    ty: v.ty,
+                    drop_owned: v.drop_owned,
+                    moved: v.moved,
+                },
+                None => PreparedPlace::Invalid,
+            },
+            ExprKind::Field(base, field) => {
+                let (base_t, base_ty) = self.expr_borrowed(base);
+                let derefed = base_ty.deref_ty();
+                if let Type::Tuple(ts) = &derefed {
+                    if let Ok(idx) = field.parse::<usize>() {
+                        if let Some(fty) = ts.get(idx).cloned() {
+                            return PreparedPlace::Field {
+                                base_t,
+                                idx,
+                                ty: fty,
+                            };
+                        }
+                    }
+                }
+                if let Type::Named(sname) = &derefed {
+                    if let Some(info) = self.checker.structs.get(sname).cloned() {
+                        if let Some((idx, (_, fty))) = info
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == field)
+                        {
+                            return PreparedPlace::Field {
+                                base_t,
+                                idx,
+                                ty: fty.clone(),
+                            };
+                        }
+                    }
+                }
+                PreparedPlace::Invalid
+            }
+            ExprKind::Index(base, idx) => {
+                let (base_t, base_ty) = self.expr_borrowed(base);
+                let (idx_t, _) = self.expr(idx, Some(&Type::Int));
+                let elem = match base_ty.deref_ty() {
+                    Type::List(elem) => *elem,
+                    _ => Type::Error,
+                };
+                PreparedPlace::Index {
+                    base_t,
+                    idx_t,
+                    ty: elem,
+                }
+            }
+            _ => PreparedPlace::Invalid,
+        }
+    }
+
+    fn load_prepared(&mut self, prepared: &PreparedPlace) -> Temp {
+        let ty = prepared.ty().deref_ty();
+        match prepared {
+            PreparedPlace::Local { id, .. } => {
+                let t = self.temp(ty);
+                self.emit(Inst::LoadLocal(t, *id));
+                t
+            }
+            PreparedPlace::Field { base_t, idx, .. } => {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::FieldLoad(t, *base_t, *idx, ty));
+                t
+            }
+            PreparedPlace::Index { base_t, idx_t, .. } => {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::RtCall(
+                    t,
+                    "yev_rt_list_get",
+                    vec![*base_t, *idx_t],
+                    ty,
+                ));
+                t
+            }
+            PreparedPlace::Invalid => {
+                let t = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(t, 0));
+                t
+            }
+        }
+    }
+
+    fn store_prepared(&mut self, prepared: &PreparedPlace, temp: Temp) {
+        match prepared {
+            PreparedPlace::Local {
+                name,
+                id,
+                ty,
+                drop_owned,
+                moved,
+            } => {
+                // If the RHS moved the old value out, it owns it now;
+                // dropping here would double-free.
+                let now_moved = self.lookup(name).map(|v| v.moved).unwrap_or(*moved);
+                if *drop_owned && !now_moved && !self.checker.is_copy(ty) {
+                    self.emit(Inst::DropLocal(*id, ty.clone()));
+                }
+                self.emit(Inst::StoreLocal(*id, temp));
+                if let Some((env_id, cap_map)) = self.capture_env.clone() {
+                    if let Some((idx, _)) = cap_map.get(name) {
+                        let env_t = self.temp(Type::Int);
+                        self.emit(Inst::LoadLocal(env_t, env_id));
+                        self.emit(Inst::FieldStore(env_t, *idx, temp));
+                    }
+                }
+                for scope in self.scopes.iter_mut().rev() {
+                    if let Some(var) = scope.get_mut(name) {
+                        var.moved = false;
+                        break;
+                    }
+                }
+            }
+            PreparedPlace::Field { base_t, idx, .. } => {
+                self.emit(Inst::FieldStore(*base_t, *idx, temp));
+            }
+            PreparedPlace::Index { base_t, idx_t, .. } => {
+                let t = self.temp(Type::Unit);
+                self.emit(Inst::RtCall(
+                    t,
+                    "yev_rt_list_set",
+                    vec![*base_t, *idx_t, temp],
+                    Type::Unit,
+                ));
+            }
+            PreparedPlace::Invalid => {}
+        }
+    }
+
+    fn resolve(&mut self, te: &TypeExpr) -> Type {
+        // checker already validated; resolve without diagnostics
+        match te {
+            TypeExpr::Named(name, _) => match name.as_str() {
+                "Bool" => Type::Bool,
+                "Int" => Type::Int,
+                "Float" => Type::Float,
+                "String" => Type::Str,
+                "Unit" => Type::Unit,
+                "Self" => match &self.self_type {
+                    Some(owner) => self.resolve_named(owner),
+                    None => Type::Error,
+                },
+                _ => self.resolve_named(name),
+            },
+            TypeExpr::Option(t, _) => Type::Option(Box::new(self.resolve(t))),
+            TypeExpr::Result(a, b, _) => {
+                Type::Result(Box::new(self.resolve(a)), Box::new(self.resolve(b)))
+            }
+            TypeExpr::List(t, _) => Type::List(Box::new(self.resolve(t))),
+            TypeExpr::Ref(m, t, _) => Type::Ref(*m, Box::new(self.resolve(t))),
+            TypeExpr::Tuple(ts, _) => {
+                let resolved: Vec<Type> = ts.iter().map(|t| self.resolve(t)).collect();
+                Type::Tuple(resolved)
+            }
+            TypeExpr::Generic(name, args, span) if name == "$async_fn" => match args.first() {
+                Some(TypeExpr::Fn(params, ret, _)) => {
+                    let ps: Vec<Type> = params.iter().map(|t| self.resolve(t)).collect();
+                    let r = self.resolve(ret);
+                    Type::Fn(true, ps, Box::new(r))
+                }
+                _ => Type::Error,
+            },
+            TypeExpr::Generic(name, args, span) => {
+                let arg_tys: Vec<Type> = args.iter().map(|a| self.resolve(a)).collect();
+                self.checker.instantiate_named(name, &arg_tys, *span)
+            }
+            TypeExpr::Fn(params, ret, _) => {
+                let ps: Vec<Type> = params.iter().map(|t| self.resolve(t)).collect();
+                let r = self.resolve(ret);
+                Type::Fn(false, ps, Box::new(r))
+            }
+        }
+    }
+
+    fn resolve_named(&self, name: &str) -> Type {
+        if let Some(t) = self.subst.get(name) {
+            return t.clone();
+        }
+        match name {
+            "Bool" => Type::Bool,
+            "Int" => Type::Int,
+            "Float" => Type::Float,
+            "String" => Type::Str,
+            "Unit" => Type::Unit,
+            _ => match self.checker.aliases.get(name) {
+                Some(t) => t.clone(),
+                None => Type::Named(name.to_string()),
+            },
+        }
+    }
+
+    fn expr_borrowed(&mut self, e: &Expr) -> (Temp, Type) {
+        match &e.kind {
+            ExprKind::Name(name) => {
+                if let Some(v) = self.lookup(name) {
+                    let t = self.temp(v.ty.clone());
+                    self.emit(Inst::LoadLocal(t, v.id));
+                    return (t, v.ty);
+                }
+                self.expr(e, None)
+            }
+            ExprKind::Field(base, field) => {
+                let (base_t, base_ty) = self.expr_borrowed(base);
+                if let Type::Tuple(ts) = base_ty.deref_ty() {
+                    if let Ok(idx) = field.parse::<usize>() {
+                        if let Some(fty) = ts.get(idx).cloned() {
+                            let t = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
+                            return (t, fty);
+                        }
+                    }
+                }
+                if let Type::Named(sname) = base_ty.deref_ty() {
+                    if let Some(info) = self.checker.structs.get(&sname).cloned() {
+                        if let Some((idx, (_, fty))) = info
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == field)
+                        {
+                            let fty = fty.clone();
+                            let t = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
+                            return (t, fty);
+                        }
+                    }
+                }
+                self.expr(e, None)
+            }
+            ExprKind::Index(base, idx) => {
+                let (base_t, base_ty) = self.expr_borrowed(base);
+                let (idx_t, _) = self.expr(idx, Some(&Type::Int));
+                let elem = match base_ty.deref_ty() {
+                    Type::List(elem) => *elem,
+                    _ => Type::Error,
+                };
+                let t = self.temp(elem.clone());
+                self.emit(Inst::RtCall(
+                    t,
+                    "yev_rt_list_get",
+                    vec![base_t, idx_t],
+                    elem.clone(),
+                ));
+                (t, elem)
+            }
+            _ => self.expr(e, None),
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> (Temp, Type) {
+        match &e.kind {
+            ExprKind::Int(n) => {
+                let t = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(t, *n));
+                (t, Type::Int)
+            }
+            ExprKind::Float(n) => {
+                let t = self.temp(Type::Float);
+                self.emit(Inst::ConstFloat(t, *n));
+                (t, Type::Float)
+            }
+            ExprKind::Bool(b) => {
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::ConstBool(t, *b));
+                (t, Type::Bool)
+            }
+            ExprKind::Str(s) => {
+                let t = self.temp(Type::Str);
+                self.emit(Inst::ConstStr(t, s.clone()));
+                (t, Type::Str)
+            }
+            ExprKind::Name(name) => {
+                if let Some(v) = self.lookup(name) {
+                    let t = self.temp(v.ty.clone());
+                    self.emit(Inst::LoadLocal(t, v.id));
+                    if !self.checker.is_copy(&v.ty) {
+                        self.mark_moved(name);
+                    }
+                    (t, v.ty)
+                } else if let Some(const_expr) = self.const_exprs.get(name).cloned() {
+                    if self.const_depth >= 256 {
+                        let t = self.temp(Type::Error);
+                        self.emit(Inst::ConstInt(t, 0));
+                        return (t, Type::Error);
+                    }
+                    let const_ty = self.checker.consts.get(name).cloned();
+                    self.const_depth += 1;
+                    let result = self.expr(&const_expr, expected.or(const_ty.as_ref()));
+                    self.const_depth -= 1;
+                    result
+                } else if matches!(expected, Some(Type::Fn(_, _, _)))
+                    && self.checker.fns.contains_key(name)
+                {
+                    self.fn_value(name, expected.unwrap().clone())
+                } else {
+                    let t = self.temp(Type::Error);
+                    self.emit(Inst::ConstInt(t, 0));
+                    (t, Type::Error)
+                }
+            }
+            ExprKind::Qualified(parts) => self.qualified(parts, &[], expected),
+            ExprKind::Unary(op, inner) => match op {
+                UnOp::Neg => {
+                    let (a, ty) = self.expr_borrowed(inner);
+                    let ty = ty.deref_ty();
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::Neg(t, a, ty.clone()));
+                    (t, ty)
+                }
+                UnOp::BitNot => {
+                    let (a, _) = self.expr_borrowed(inner);
+                    let neg_one = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(neg_one, -1));
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::Bin(t, BinOp::BitXor, a, neg_one, Type::Int));
+                    (t, Type::Int)
+                }
+                UnOp::Not => {
+                    let (a, _) = self.expr_borrowed(inner);
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Not(t, a));
+                    (t, Type::Bool)
+                }
+                UnOp::Ref | UnOp::RefMut => {
+                    let is_mut = *op == UnOp::RefMut;
+                    let (t, inner_ty) = self.borrow_of(inner);
+                    let ref_ty = Type::Ref(is_mut, Box::new(inner_ty));
+                    self.temp_types.insert(t, ref_ty.clone());
+                    (t, ref_ty)
+                }
+            },
+            ExprKind::Binary(op, lhs, rhs) => self.binary(*op, lhs, rhs),
+            ExprKind::Call(callee, args) => self.call(e.span, callee, args, expected),
+            ExprKind::GenericCall(name, _, args) => self.generic_call(e.span, name, args),
+            ExprKind::Lambda { params, ret, body } => {
+                self.lambda_expr(e.span, false, params, ret.as_ref(), body, expected)
+            }
+            ExprKind::AsyncLambda { params, ret, body } => {
+                self.lambda_expr(e.span, true, params, ret.as_ref(), body, expected)
+            }
+            ExprKind::Await(inner) => {
+                // Thread-backed await: join the task, blocking the
+                // current thread. On a plain value it is identity.
+                let (t, ty) = self.expr(inner, None);
+                match &ty {
+                    Type::Named(name) => match crate::checker::Checker::task_elem(name) {
+                        Some(elem) => {
+                            let elem = crate::checker::subst_type(&elem, &self.subst);
+                            if let Some(root) = crate::checker::root_name(inner) {
+                                self.mark_moved(&root);
+                            }
+                            let handle_t = self.temp(Type::Int);
+                            self.emit(Inst::FieldLoad(handle_t, t, 0, Type::Int));
+                            let joined = self.temp(elem.clone());
+                            let rt = if elem == Type::Float {
+                                "yev_rt_join_float"
+                            } else {
+                                "yev_rt_join"
+                            };
+                            self.emit(Inst::RtCall(joined, rt, vec![handle_t], elem.clone()));
+                            (joined, elem)
+                        }
+                        None => (t, ty),
+                    },
+                    _ => (t, ty),
+                }
+            }
+            ExprKind::Defer(block) => {
+                // Statement position is handled in stmt(); the
+                // checker rejects defer as a value.
+                if let Some(frame) = self.defers.last_mut() {
+                    frame.push(block.clone());
+                }
+                let t = self.temp(Type::Unit);
+                self.emit(Inst::ConstInt(t, 0));
+                (t, Type::Unit)
+            }
+            ExprKind::Select(arms) => {
+                self.select_stmt(arms);
+                let t = self.temp(Type::Unit);
+                self.emit(Inst::ConstInt(t, 0));
+                (t, Type::Unit)
+            }
+            ExprKind::Guard { cond, els } => {
+                let (c, _) = self.expr(cond, Some(&Type::Bool));
+                let els_l = self.label("guard_else");
+                let end_l = self.label("guard_end");
+                self.emit(Inst::BrCond(c, end_l.clone(), els_l.clone()));
+                self.emit(Inst::Label(els_l));
+                self.block(els, None);
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let t = self.temp(Type::Unit);
+                self.emit(Inst::ConstInt(t, 0));
+                (t, Type::Unit)
+            }
+            ExprKind::Field(base, field) => {
+                let (base_t, base_ty) = self.expr_borrowed(base);
+                let derefed = base_ty.deref_ty();
+                if let Type::Tuple(ts) = &derefed {
+                    if let Ok(idx) = field.parse::<usize>() {
+                        if let Some(fty) = ts.get(idx).cloned() {
+                            let t = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
+                            if !self.checker.is_copy(&fty) && !matches!(base_ty, Type::Ref(_, _)) {
+                                if let Some(root) = crate::checker::root_name(base) {
+                                    self.mark_moved(&root);
+                                }
+                            }
+                            return (t, fty);
+                        }
+                    }
+                }
+                if let Type::Named(sname) = &derefed {
+                    if let Some(info) = self.checker.structs.get(sname).cloned() {
+                        if let Some((idx, (_, fty))) = info
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == field)
+                        {
+                            let fty = fty.clone();
+                            let t = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
+                            if !self.checker.is_copy(&fty) && !matches!(base_ty, Type::Ref(_, _)) {
+                                if let Some(root) = crate::checker::root_name(base) {
+                                    self.mark_moved(&root);
+                                }
+                            }
+                            return (t, fty);
+                        }
+                    }
+                }
+                let t = self.temp(Type::Error);
+                self.emit(Inst::ConstInt(t, 0));
+                (t, Type::Error)
+            }
+            ExprKind::Index(base, idx) => {
+                let (base_t, base_ty) = self.expr_borrowed(base);
+                let (idx_t, _) = self.expr(idx, Some(&Type::Int));
+                let elem = match base_ty.deref_ty() {
+                    Type::List(elem) => *elem,
+                    _ => Type::Error,
+                };
+                let t = self.temp(elem.clone());
+                self.emit(Inst::RtCall(
+                    t,
+                    "yev_rt_list_get",
+                    vec![base_t, idx_t],
+                    elem.clone(),
+                ));
+                (t, elem)
+            }
+            ExprKind::StructLit(name, fields) => {
+                let concrete = if self.checker.structs.contains_key(name) {
+                    name.clone()
+                } else if let Some(Type::Named(n)) = expected
+                    .filter(|t| matches!(t, Type::Named(n) if n.starts_with(&format!("{name}$"))))
+                {
+                    n.clone()
+                } else {
+                    // Infer type arguments from field guesses before
+                    // evaluating anything, so empty-list/None fields
+                    // still get their concrete expected type.
+                    let tpl = self.checker.struct_templates.get(name).cloned().unwrap();
+                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    let saved = std::mem::replace(
+                        &mut self.subst,
+                        tpl.type_params
+                            .iter()
+                            .map(|n| (n.clone(), Type::Param(n.clone())))
+                            .collect(),
+                    );
+                    for (fname, value, _) in fields {
+                        if let Some((_, fty, _)) = tpl.fields.iter().find(|(n, _, _)| n == fname) {
+                            let pattern = self.resolve(fty);
+                            if let Some(actual) = self.guess_ty(value) {
+                                crate::checker::Checker::unify(&pattern, &actual, &mut subst);
+                            }
+                        }
+                    }
+                    self.subst = saved;
+                    let arg_tys: Vec<Type> = tpl
+                        .type_params
+                        .iter()
+                        .map(|n| subst.get(n).cloned().unwrap_or(Type::Int))
+                        .collect();
+                    match self.checker.instantiate_named(name, &arg_tys, e.span) {
+                        Type::Named(n) => n,
+                        _ => name.clone(),
+                    }
+                };
+                let info = self.checker.structs.get(&concrete).cloned().unwrap();
+                let mut values: Vec<(usize, Temp)> = Vec::new();
+                for (fname, value, _) in fields {
+                    if let Some((idx, (_, fty))) = info
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _))| n == fname)
+                    {
+                        let fty = fty.clone();
+                        let (vt, _) = self.expr(value, Some(&fty));
+                        values.push((idx, vt));
+                    }
+                }
+                let box_t = self.temp(Type::Named(concrete.clone()));
+                self.emit(Inst::AllocBox(box_t, info.fields.len().max(1)));
+                for (idx, vt) in values {
+                    self.emit(Inst::FieldStore(box_t, idx, vt));
+                }
+                (box_t, Type::Named(concrete))
+            }
+            ExprKind::ListLit(elems) => {
+                let expected_elem = match expected {
+                    Some(Type::List(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let list_t = self.temp(Type::List(Box::new(
+                    expected_elem.clone().unwrap_or(Type::Int),
+                )));
+                self.emit(Inst::RtCall(
+                    list_t,
+                    "yev_rt_list_new",
+                    vec![],
+                    Type::List(Box::new(expected_elem.clone().unwrap_or(Type::Int))),
+                ));
+                // Element type comes from the expected type or from
+                // the first element's actual type — never a guess.
+                let mut elem_ty = expected_elem;
+                for elem in elems {
+                    let (vt, vty) = self.expr(elem, elem_ty.as_ref());
+                    if elem_ty.is_none() {
+                        elem_ty = Some(vty);
+                    }
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_list_push",
+                        vec![list_t, vt],
+                        Type::Unit,
+                    ));
+                }
+                let elem_ty = elem_ty.unwrap_or(Type::Int);
+                let list_ty = Type::List(Box::new(elem_ty));
+                self.temp_types.insert(list_t, list_ty.clone());
+                (list_t, list_ty)
+            }
+            ExprKind::TupleLit(elems) => {
+                let expected_ts = match expected {
+                    Some(Type::Tuple(ts)) => Some(ts.clone()),
+                    _ => None,
+                };
+                let mut ts = Vec::new();
+                let mut temps = Vec::new();
+                for (i, elem) in elems.iter().enumerate() {
+                    let exp = expected_ts.as_ref().and_then(|v| v.get(i));
+                    let (vt, vty) = self.expr(elem, exp);
+                    ts.push(vty);
+                    temps.push(vt);
+                }
+                let ty = Type::Tuple(ts);
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, temps.len().max(1)));
+                for (i, vt) in temps.into_iter().enumerate() {
+                    self.emit(Inst::FieldStore(box_t, i, vt));
+                }
+                (box_t, ty)
+            }
+            ExprKind::Try(inner) => {
+                let inner_expected = match &self.ret_ty {
+                    Type::Option(_) | Type::Result(_, _) => Some(self.ret_ty.clone()),
+                    _ => None,
+                };
+                let (scrut_t, scrut_ty) = self.expr(inner, inner_expected.as_ref());
+                let (value_ty, err_tag) = match &scrut_ty {
+                    Type::Option(v) => ((**v).clone(), 0i64),
+                    Type::Result(v, _) => ((**v).clone(), 1i64),
+                    _ => (Type::Error, 0),
+                };
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, scrut_t, 0, Type::Int));
+                let want = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(want, err_tag));
+                let is_err = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_err, BinOp::Eq, tag, want, Type::Int));
+                let err_l = self.label("try_err");
+                let ok_l = self.label("try_ok");
+                self.emit(Inst::BrCond(is_err, err_l.clone(), ok_l.clone()));
+                self.emit(Inst::Label(err_l));
+                // rebuild the error value in the function's return type
+                let ret_ty = self.ret_ty.clone();
+                let box_t = self.temp(ret_ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                let tag2 = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(tag2, err_tag));
+                self.emit(Inst::FieldStore(box_t, 0, tag2));
+                if matches!(scrut_ty, Type::Result(_, _)) {
+                    let payload = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(payload, scrut_t, 1, Type::Int));
+                    self.emit(Inst::FieldStore(box_t, 1, payload));
+                }
+                self.run_all_defers();
+                self.drop_all_scopes(None);
+                self.emit(Inst::Ret(Some(box_t), ret_ty));
+                self.emit(Inst::Label(ok_l));
+                let t = self.temp(value_ty.clone());
+                self.emit(Inst::FieldLoad(t, scrut_t, 1, value_ty.clone()));
+                (t, value_ty)
+            }
+            ExprKind::If(cond, then, els) => {
+                let result_id = self.new_local(Type::Int);
+                let zero = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(zero, 0));
+                self.emit(Inst::StoreLocal(result_id, zero));
+                let (c, _) = self.expr(cond, Some(&Type::Bool));
+                let then_l = self.label("if_then");
+                let else_l = self.label("if_else");
+                let end_l = self.label("if_end");
+                self.emit(Inst::BrCond(c, then_l.clone(), else_l.clone()));
+                let before = self.snapshot_moved();
+                self.emit(Inst::Label(then_l));
+                let (then_t, then_ty) = self.block_with_ty(then, expected);
+                if let Some(t) = then_t {
+                    self.emit(Inst::StoreLocal(result_id, t));
+                }
+                let after_then = self.snapshot_moved();
+                self.emit(Inst::Br(end_l.clone()));
+                self.restore_moved(&before);
+                self.emit(Inst::Label(else_l));
+                // Without an expected type, the then-branch's actual
+                // type is the result type (unless it diverges).
+                let else_expected = match expected {
+                    Some(t) => Some(t.clone()),
+                    None if then_ty != Type::Never => Some(then_ty.clone()),
+                    None => None,
+                };
+                let (else_t, else_ty) = self.block_with_ty(els, else_expected.as_ref());
+                if let Some(t) = else_t {
+                    self.emit(Inst::StoreLocal(result_id, t));
+                }
+                let after_else = self.snapshot_moved();
+                self.merge_moved(&after_then, &after_else);
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let result_ty = match expected {
+                    Some(t) => t.clone(),
+                    None if then_ty != Type::Never => then_ty,
+                    None => else_ty,
+                };
+                self.locals[result_id] = result_ty.clone();
+                let t = self.temp(result_ty.clone());
+                self.emit(Inst::LoadLocal(t, result_id));
+                (t, result_ty)
+            }
+            ExprKind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, expected),
+            ExprKind::Block(block) => {
+                let ty = expected.cloned().unwrap_or(Type::Unit);
+                match self.block(block, expected) {
+                    Some(t) => {
+                        let got = self.temp_types.get(&t).cloned().unwrap_or(ty);
+                        (t, got)
+                    }
+                    None => {
+                        let t = self.temp(Type::Unit);
+                        self.emit(Inst::ConstInt(t, 0));
+                        (t, Type::Unit)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Best-effort type without emitting code, mirroring the
+    /// checker's inference for generic struct/enum literals.
+    fn guess_ty(&mut self, e: &Expr) -> Option<Type> {
+        match &e.kind {
+            ExprKind::Int(_) => Some(Type::Int),
+            ExprKind::Float(_) => Some(Type::Float),
+            ExprKind::Str(_) => Some(Type::Str),
+            ExprKind::Bool(_) => Some(Type::Bool),
+            ExprKind::Name(name) => self
+                .lookup(name)
+                .map(|v| v.ty)
+                .or_else(|| self.checker.consts.get(name).cloned()),
+            ExprKind::ListLit(items) => items
+                .first()
+                .and_then(|i| self.guess_ty(i))
+                .map(|t| Type::List(Box::new(t))),
+            ExprKind::TupleLit(items) => {
+                let mut ts = Vec::new();
+                for i in items {
+                    ts.push(self.guess_ty(i)?);
+                }
+                Some(Type::Tuple(ts))
+            }
+            ExprKind::StructLit(name, _) => {
+                if self.checker.structs.contains_key(name) {
+                    Some(Type::Named(name.clone()))
+                } else {
+                    None
+                }
+            }
+            ExprKind::Unary(op, inner) => match op {
+                UnOp::Ref => self
+                    .guess_ty(inner)
+                    .map(|t| Type::Ref(false, Box::new(t.deref_ty()))),
+                UnOp::RefMut => self
+                    .guess_ty(inner)
+                    .map(|t| Type::Ref(true, Box::new(t.deref_ty()))),
+                UnOp::Neg => self.guess_ty(inner).map(|t| t.deref_ty()),
+                UnOp::Not => Some(Type::Bool),
+                UnOp::BitNot => Some(Type::Int),
+            },
+            ExprKind::Binary(op, lhs, _) => match op {
+                BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge => Some(Type::Bool),
+                _ => self.guess_ty(lhs).map(|t| t.deref_ty()),
+            },
+            ExprKind::If(_, then, els) => self
+                .guess_block_ty(then)
+                .filter(|t| *t != Type::Never)
+                .or_else(|| self.guess_block_ty(els)),
+            ExprKind::Match(_, arms) => arms.iter().find_map(|arm| match &arm.body {
+                ArmBody::Expr(e) => self.guess_ty(e).filter(|t| *t != Type::Never),
+                ArmBody::Block(b) => self.guess_block_ty(b).filter(|t| *t != Type::Never),
+            }),
+            ExprKind::Block(b) => self.guess_block_ty(b),
+            ExprKind::Try(inner) => match self.guess_ty(inner)? {
+                Type::Option(t) => Some(*t),
+                Type::Result(t, _) => Some(*t),
+                _ => None,
+            },
+            ExprKind::Await(inner) => match self.guess_ty(inner)? {
+                Type::Named(name) => {
+                    crate::checker::Checker::task_elem(&name).or(Some(Type::Named(name)))
+                }
+                other => Some(other),
+            },
+            ExprKind::Field(base, field) => {
+                let bt = self.guess_ty(base)?.deref_ty();
+                match bt {
+                    Type::Tuple(ts) => field.parse::<usize>().ok().and_then(|i| ts.get(i).cloned()),
+                    Type::Named(name) => self.checker.structs.get(&name).and_then(|info| {
+                        info.fields
+                            .iter()
+                            .find(|(n, _)| n == field)
+                            .map(|(_, t)| t.clone())
+                    }),
+                    _ => None,
+                }
+            }
+            ExprKind::Index(base, _) => match self.guess_ty(base)?.deref_ty() {
+                Type::List(elem) => Some(*elem),
+                _ => None,
+            },
+            ExprKind::Call(callee, args) => match &callee.kind {
+                ExprKind::Qualified(parts) if parts.len() == 2 => {
+                    match (parts[0].as_str(), parts[1].as_str()) {
+                        ("Option", "Some") => self
+                            .guess_ty(args.first()?)
+                            .map(|t| Type::Option(Box::new(t))),
+                        _ => {
+                            if self.checker.enums.contains_key(&parts[0]) {
+                                Some(Type::Named(parts[0].clone()))
+                            } else if let Some((key, _)) = self
+                                .checker
+                                .methods
+                                .get(&(parts[0].clone(), parts[1].clone()))
+                            {
+                                self.checker.fns.get(key).map(|s| {
+                                    if s.is_async {
+                                        crate::checker::task_type_of(&s.ret)
+                                    } else {
+                                        s.ret.clone()
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+                ExprKind::Field(base, method) => {
+                    let bt = self.guess_ty(base)?.deref_ty();
+                    let owner = match &bt {
+                        Type::Named(n) => n.clone(),
+                        Type::Str => "String".to_string(),
+                        Type::List(_) => "List".to_string(),
+                        Type::Int => "Int".to_string(),
+                        Type::Float => "Float".to_string(),
+                        Type::Bool => "Bool".to_string(),
+                        Type::Option(_) => "Option".to_string(),
+                        Type::Result(_, _) => "Result".to_string(),
+                        Type::Tuple(_) => "Tuple".to_string(),
+                        _ => return None,
+                    };
+                    let base_owner = owner.split('$').next().unwrap_or(&owner).to_string();
+                    for candidate in [&owner, &base_owner] {
+                        if let Some((key, _)) = self
+                            .checker
+                            .methods
+                            .get(&(candidate.clone(), method.clone()))
+                        {
+                            if let Some(sig) = self.checker.fns.get(key) {
+                                return Some(if sig.is_async {
+                                    crate::checker::task_type_of(&sig.ret)
+                                } else {
+                                    sig.ret.clone()
+                                });
+                            }
+                        }
+                    }
+                    match (&bt, method.as_str()) {
+                        (Type::Named(name), "join") if name.starts_with("Task$") => {
+                            crate::checker::generic_instance(name)
+                                .and_then(|(_, tys)| tys.into_iter().next())
+                        }
+                        (Type::Named(name), "send") | (Type::Named(name), "try_send")
+                            if name.starts_with("Channel$") =>
+                        {
+                            crate::checker::Checker::channel_elem(name)
+                                .map(|elem| Type::Result(Box::new(Type::Unit), Box::new(elem)))
+                        }
+                        (Type::Named(name), "recv") | (Type::Named(name), "try_recv")
+                            if name.starts_with("Channel$") =>
+                        {
+                            crate::checker::Checker::channel_elem(name)
+                                .map(|elem| Type::Option(Box::new(elem)))
+                        }
+                        (Type::Named(name), "close") | (Type::Named(name), "is_closed")
+                            if name.starts_with("Channel$") =>
+                        {
+                            Some(Type::Bool)
+                        }
+                        (Type::Named(name), "len") | (Type::Named(name), "capacity")
+                            if name.starts_with("Channel$") =>
+                        {
+                            Some(Type::Int)
+                        }
+                        (Type::List(elem), "pop")
+                        | (Type::List(elem), "get")
+                        | (Type::List(elem), "remove") => Some(Type::Option(elem.clone())),
+                        (Type::List(_), "len") | (Type::Str, "len") => Some(Type::Int),
+                        (Type::Str, _) => Some(Type::Str),
+                        _ => None,
+                    }
+                }
+                ExprKind::Name(name) => {
+                    if let Some(v) = self.lookup(name) {
+                        if let Type::Fn(is_async, _, ret) = v.ty {
+                            return Some(if is_async {
+                                crate::checker::task_type_of(&ret)
+                            } else {
+                                *ret
+                            });
+                        }
+                    }
+                    match name.as_str() {
+                        "to_string" | "input" | "arg" | "char_string" | "byte_string"
+                        | "tcp_recv" => Some(Type::Str),
+                        "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
+                            Some(Type::Unit)
+                        }
+                        "panic" | "exit" => Some(Type::Never),
+                        "read_file" => Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str))),
+                        "env" => Some(Type::Option(Box::new(Type::Str))),
+                        "toFloat" => Some(Type::Float),
+                        _ => self.checker.fns.get(name).map(|s| {
+                            if s.is_async {
+                                crate::checker::task_type_of(&s.ret)
+                            } else {
+                                s.ret.clone()
+                            }
+                        }),
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn guess_block_ty(&mut self, b: &Block) -> Option<Type> {
+        match &b.tail {
+            Some(tail) => self.guess_ty(tail),
+            None => Some(Type::Unit),
+        }
+    }
+
+    /// A borrow is represented by the value itself: heap values by
+    /// their pointer (so `&mut` mutation is visible to the owner),
+    /// scalars by their bits (so `&Int` reads as the Int). There is
+    /// no dereference-assignment syntax, so no address is needed.
+    fn borrow_of(&mut self, inner: &Expr) -> (Temp, Type) {
+        let (t, ty) = self.expr_borrowed(inner);
+        (t, ty.deref_ty())
+    }
+
+    fn binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> (Temp, Type) {
+        match op {
+            BinOp::And | BinOp::Or => {
+                let result_id = self.new_local(Type::Bool);
+                let (lt, _) = self.expr(lhs, Some(&Type::Bool));
+                self.emit(Inst::StoreLocal(result_id, lt));
+                let rhs_l = self.label("logic_rhs");
+                let end_l = self.label("logic_end");
+                if op == BinOp::And {
+                    self.emit(Inst::BrCond(lt, rhs_l.clone(), end_l.clone()));
+                } else {
+                    self.emit(Inst::BrCond(lt, end_l.clone(), rhs_l.clone()));
+                }
+                self.emit(Inst::Label(rhs_l));
+                let (rt, _) = self.expr(rhs, Some(&Type::Bool));
+                self.emit(Inst::StoreLocal(result_id, rt));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::LoadLocal(t, result_id));
+                (t, Type::Bool)
+            }
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let (lt, lty) = self.expr_borrowed(lhs);
+                let (rt, _) = self.expr_borrowed(rhs);
+                let operand_ty = lty.deref_ty();
+                if operand_ty == Type::Str
+                    && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                {
+                    let cmp = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(
+                        cmp,
+                        "yev_rt_string_cmp",
+                        vec![lt, rt],
+                        Type::Int,
+                    ));
+                    let zero = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(zero, 0));
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(t, op, cmp, zero, Type::Int));
+                    (t, Type::Bool)
+                } else if operand_ty == Type::Str && matches!(op, BinOp::Eq | BinOp::NotEq) {
+                    let eq = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(
+                        eq,
+                        "yev_rt_string_eq",
+                        vec![lt, rt],
+                        Type::Bool,
+                    ));
+                    if op == BinOp::Eq {
+                        (eq, Type::Bool)
+                    } else {
+                        let t = self.temp(Type::Bool);
+                        self.emit(Inst::Not(t, eq));
+                        (t, Type::Bool)
+                    }
+                } else {
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(t, op, lt, rt, operand_ty));
+                    (t, Type::Bool)
+                }
+            }
+            _ => {
+                let (lt, lty) = self.expr_borrowed(lhs);
+                let operand_ty = lty.deref_ty();
+                let (rt, _) = self.expr_borrowed(rhs);
+                if operand_ty == Type::Str && op == BinOp::Add {
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_string_concat",
+                        vec![lt, rt],
+                        Type::Str,
+                    ));
+                    return (t, Type::Str);
+                }
+                let t = self.temp(operand_ty.clone());
+                self.emit(Inst::Bin(t, op, lt, rt, operand_ty.clone()));
+                (t, operand_ty)
+            }
+        }
+    }
+
+    /// Lower a method of a generic type for one concrete owner
+    /// (`impl Box` used as `Box<Int>`), once. Returns the concrete
+    /// function key and signature.
+    fn ensure_method_lowered(
+        &mut self,
+        decl_owner: &str,
+        method: &str,
+        concrete_owner: &str,
+    ) -> Option<(String, crate::checker::FnSig)> {
+        let (decl_key, _) = self
+            .checker
+            .methods
+            .get(&(decl_owner.to_string(), method.to_string()))
+            .cloned()?;
+        let raw_sig = self.checker.fns.get(&decl_key).cloned()?;
+        if decl_owner == concrete_owner
+            && !crate::checker::type_contains_param(&raw_sig.ret)
+            && !raw_sig
+                .params
+                .iter()
+                .any(crate::checker::type_contains_param)
+        {
+            return Some((decl_key, raw_sig));
+        }
+        let concrete_key = format!("{concrete_owner}${method}");
+        if let Some(sig) = self.checker.fns.get(&concrete_key).cloned() {
+            return Some((concrete_key, sig));
+        }
+        let decl = self
+            .checker
+            .method_decls
+            .get(&(decl_owner.to_string(), method.to_string()))
+            .cloned()?;
+        let arg_tys = crate::checker::generic_instance(concrete_owner)
+            .map(|(_, tys)| tys)
+            .unwrap_or_default();
+        let subst: HashMap<String, Type> = self
+            .checker
+            .impl_type_params_pub(decl_owner)
+            .into_iter()
+            .zip(arg_tys)
+            .collect();
+        let sig = crate::checker::FnSig {
+            params: raw_sig
+                .params
+                .iter()
+                .map(|t| crate::checker::subst_type(t, &subst))
+                .collect(),
+            ret: crate::checker::subst_type(&raw_sig.ret, &subst),
+            is_async: raw_sig.is_async,
+        };
+        // Register before lowering so recursive calls find the sig.
+        self.checker.fns.insert(concrete_key.clone(), sig.clone());
+        let const_exprs = self.const_exprs.clone();
+        let (lifted_fn, nested) = lower_fn(
+            &decl,
+            &concrete_key,
+            Some(concrete_owner.to_string()),
+            self.checker,
+            &const_exprs,
+            subst,
+            Vec::new(),
+        );
+        self.lifted.push(lifted_fn);
+        self.lifted.extend(nested);
+        Some((concrete_key, sig))
+    }
+
+    fn qualified(
+        &mut self,
+        parts: &[String],
+        args: &[Expr],
+        expected: Option<&Type>,
+    ) -> (Temp, Type) {
+        let (owner, variant) = (&parts[0], &parts[1]);
+        match (owner.as_str(), variant.as_str()) {
+            ("Option", "Some") => {
+                let expected_inner = match expected {
+                    Some(Type::Option(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let (vt, vty) = self.expr(&args[0], expected_inner.as_ref());
+                let inner_ty = expected_inner.unwrap_or(vty);
+                let ty = Type::Option(Box::new(inner_ty));
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(tag, 1));
+                self.emit(Inst::FieldStore(box_t, 0, tag));
+                self.emit(Inst::FieldStore(box_t, 1, vt));
+                (box_t, ty)
+            }
+            ("Option", "None") => {
+                let ty = expected
+                    .cloned()
+                    .unwrap_or(Type::Option(Box::new(Type::Int)));
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(tag, 0));
+                self.emit(Inst::FieldStore(box_t, 0, tag));
+                (box_t, ty)
+            }
+            ("Result", "Ok") | ("Result", "Err") => {
+                let (expected_ok, expected_err) = match expected {
+                    Some(Type::Result(a, b)) => (Some((**a).clone()), Some((**b).clone())),
+                    _ => (None, None),
+                };
+                let payload_expected = if variant == "Ok" {
+                    expected_ok.clone()
+                } else {
+                    expected_err.clone()
+                };
+                let (vt, vty) = self.expr(&args[0], payload_expected.as_ref());
+                let ty = if variant == "Ok" {
+                    Type::Result(
+                        Box::new(expected_ok.unwrap_or(vty)),
+                        Box::new(expected_err.unwrap_or(Type::Str)),
+                    )
+                } else {
+                    Type::Result(
+                        Box::new(expected_ok.unwrap_or(Type::Int)),
+                        Box::new(expected_err.unwrap_or(vty)),
+                    )
+                };
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(tag, if variant == "Ok" { 0 } else { 1 }));
+                self.emit(Inst::FieldStore(box_t, 0, tag));
+                self.emit(Inst::FieldStore(box_t, 1, vt));
+                (box_t, ty)
+            }
+            _ => {
+                if self
+                    .checker
+                    .methods
+                    .contains_key(&(owner.clone(), variant.clone()))
+                {
+                    // An async associated fn's expected type is
+                    // `Task<Owner<..>>`; unwrap for owner inference.
+                    let expected_owned;
+                    let expected = match expected {
+                        Some(Type::Named(n)) if crate::checker::Checker::task_elem(n).is_some() => {
+                            expected_owned = crate::checker::Checker::task_elem(n);
+                            expected_owned.as_ref()
+                        }
+                        other => other,
+                    };
+                    let concrete_owner = match expected {
+                        Some(Type::Named(n)) if n.starts_with(&format!("{owner}$")) => n.clone(),
+                        _ => owner.clone(),
+                    };
+                    if let Some((key, sig)) =
+                        self.ensure_method_lowered(owner, variant, &concrete_owner)
+                    {
+                        let mut arg_temps = Vec::new();
+                        for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                            arg_temps.push(self.expr(arg, Some(pty)).0);
+                        }
+                        if sig.is_async {
+                            let captures: Vec<(Temp, Type)> = arg_temps
+                                .into_iter()
+                                .zip(sig.params.iter().cloned())
+                                .collect();
+                            let ret = sig.ret.clone();
+                            return self.spawn_wrapped(captures, ret, |names| {
+                                direct_call_expr(&key, names)
+                            });
+                        }
+                        let t = self.temp(sig.ret.clone());
+                        self.emit(Inst::Call(
+                            t,
+                            key,
+                            arg_temps,
+                            sig.params.clone(),
+                            sig.ret.clone(),
+                        ));
+                        return (t, sig.ret);
+                    }
+                }
+                let concrete_owner = match expected {
+                    Some(Type::Named(n)) if n == owner || n.starts_with(&format!("{owner}$")) => {
+                        n.clone()
+                    }
+                    _ if self.checker.enum_templates.contains_key(owner) => {
+                        let tpl = self.checker.enum_templates.get(owner).cloned().unwrap();
+                        let mut subst: HashMap<String, Type> = HashMap::new();
+                        let saved = std::mem::replace(
+                            &mut self.subst,
+                            tpl.type_params
+                                .iter()
+                                .map(|n| (n.clone(), Type::Param(n.clone())))
+                                .collect(),
+                        );
+                        if let Some((_, payload, _)) =
+                            tpl.variants.iter().find(|(n, _, _)| n == variant)
+                        {
+                            let payload = payload.clone();
+                            for (arg, pty) in args.iter().zip(payload.iter()) {
+                                let pattern = self.resolve(pty);
+                                if let Some(actual) = self.guess_ty(arg) {
+                                    crate::checker::Checker::unify(&pattern, &actual, &mut subst);
+                                }
+                            }
+                        }
+                        self.subst = saved;
+                        let arg_tys: Vec<Type> = tpl
+                            .type_params
+                            .iter()
+                            .map(|n| subst.get(n).cloned().unwrap_or(Type::Int))
+                            .collect();
+                        match self
+                            .checker
+                            .instantiate_named(owner, &arg_tys, Span::default())
+                        {
+                            Type::Named(n) => n,
+                            _ => owner.clone(),
+                        }
+                    }
+                    _ => owner.clone(),
+                };
+                let info = self.checker.enums.get(&concrete_owner).cloned().unwrap();
+                let (tag_idx, payload) = info
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| n == variant)
+                    .map(|(i, (_, p))| (i, p.clone()))
+                    .unwrap();
+                let mut values = Vec::new();
+                for (arg, pty) in args.iter().zip(payload.iter()) {
+                    values.push(self.expr(arg, Some(pty)).0);
+                }
+                let ty = Type::Named(concrete_owner);
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, payload.len() + 1));
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(tag, tag_idx as i64));
+                self.emit(Inst::FieldStore(box_t, 0, tag));
+                for (i, vt) in values.into_iter().enumerate() {
+                    self.emit(Inst::FieldStore(box_t, i + 1, vt));
+                }
+                (box_t, ty)
+            }
+        }
+    }
+
+    fn closure_box(
+        &mut self,
+        lifted_name: &str,
+        captures: &[(String, Type, bool)],
+        fn_ty: Type,
+    ) -> (Temp, Type) {
+        let box_t = self.temp(fn_ty.clone());
+        self.emit(Inst::AllocBox(box_t, captures.len() + 1));
+        let addr = self.temp(Type::Int);
+        self.emit(Inst::FnAddr(addr, lifted_name.to_string()));
+        self.emit(Inst::FieldStore(box_t, 0, addr));
+        for (i, (name, ty, _)) in captures.iter().enumerate() {
+            let vt = if let Some(v) = self.lookup(name) {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(t, v.id));
+                if !self.checker.is_copy(ty) {
+                    self.mark_moved(name);
+                }
+                t
+            } else {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::ConstInt(t, 0));
+                t
+            };
+            self.emit(Inst::FieldStore(box_t, i + 1, vt));
+        }
+        (box_t, fn_ty)
+    }
+
+    fn fn_value(&mut self, name: &str, fn_ty: Type) -> (Temp, Type) {
+        let sig = self.checker.fns.get(name).cloned().unwrap();
+        self.lambda_counter += 1;
+        let wrapper = format!("$fnval${}${}${}", self.fn_key, name, self.lambda_counter);
+        let mut params: Vec<(String, TypeExpr, Span)> = vec![(
+            "$env".to_string(),
+            TypeExpr::Named("Int".into(), Span::default()),
+            Span::default(),
+        )];
+        let mut call_args = Vec::new();
+        for (i, _) in sig.params.iter().enumerate() {
+            let pname = format!("$a{i}");
+            params.push((
+                pname.clone(),
+                TypeExpr::Named("Int".into(), Span::default()),
+                Span::default(),
+            ));
+            call_args.push(Expr {
+                kind: ExprKind::Name(pname),
+                span: Span::default(),
+            });
+        }
+        let decl = FnDecl {
+            name: wrapper.clone(),
+            is_async: false,
+            span: Span::default(),
+            type_params: Vec::new(),
+            params,
+            ret: TypeExpr::Named("Int".into(), Span::default()),
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(Expr {
+                    kind: ExprKind::Call(
+                        Box::new(Expr {
+                            // For an async fn, direct-call the body:
+                            // the spawn happens when the fn *value*
+                            // is called, not again inside the wrapper.
+                            kind: ExprKind::Name(if sig.is_async {
+                                format!("$asyncdirect${name}")
+                            } else {
+                                name.to_string()
+                            }),
+                            span: Span::default(),
+                        }),
+                        call_args,
+                    ),
+                    span: Span::default(),
+                })),
+                span: Span::default(),
+            },
+        };
+        let mut wrapper_params = vec![Type::Int];
+        wrapper_params.extend(sig.params.iter().cloned());
+        self.checker.fns.insert(
+            wrapper.clone(),
+            crate::checker::FnSig {
+                params: wrapper_params,
+                ret: sig.ret.clone(),
+                is_async: false,
+            },
+        );
+        let const_exprs = self.const_exprs.clone();
+        let subst = self.subst.clone();
+        let (lifted_fn, nested) = lower_fn(
+            &decl,
+            &wrapper,
+            None,
+            self.checker,
+            &const_exprs,
+            subst,
+            Vec::new(),
+        );
+        self.lifted.push(lifted_fn);
+        self.lifted.extend(nested);
+        self.closure_box(&wrapper, &[], fn_ty)
+    }
+
+    fn lambda_expr(
+        &mut self,
+        span: Span,
+        is_async: bool,
+        params: &[(String, Option<TypeExpr>, Span)],
+        ret: Option<&TypeExpr>,
+        body: &Expr,
+        expected: Option<&Type>,
+    ) -> (Temp, Type) {
+        let expected_fn = match expected {
+            Some(Type::Fn(_, p, r)) => Some((p.clone(), (**r).clone())),
+            _ => None,
+        };
+        let mut param_tys: Vec<Type> = Vec::new();
+        for (i, (_, pty, _)) in params.iter().enumerate() {
+            let ty = match pty {
+                Some(t) => self.resolve(t),
+                None => expected_fn
+                    .as_ref()
+                    .and_then(|(p, _)| p.get(i))
+                    .cloned()
+                    .unwrap_or(Type::Int),
+            };
+            param_tys.push(ty);
+        }
+        let ret_ty = match ret {
+            Some(t) => self.resolve(t),
+            None => expected_fn
+                .as_ref()
+                .map(|(_, r)| r.clone())
+                .unwrap_or(Type::Unit),
+        };
+        let captures = self
+            .checker
+            .lambda_captures
+            .get(&(span.line, span.col))
+            .cloned()
+            .unwrap_or_default();
+        self.lambda_counter += 1;
+        let lifted_name = format!("$lambda${}${}", self.fn_key, self.lambda_counter);
+        let mut decl_params: Vec<(String, TypeExpr, Span)> = vec![(
+            "$env".to_string(),
+            TypeExpr::Named("Int".into(), span),
+            span,
+        )];
+        for (pname, _, pspan) in params {
+            decl_params.push((pname.clone(), TypeExpr::Named("Int".into(), *pspan), *pspan));
+        }
+        let body_block = match &body.kind {
+            ExprKind::Block(b) => b.clone(),
+            _ => Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(body.clone())),
+                span: body.span,
+            },
+        };
+        let decl = FnDecl {
+            name: lifted_name.clone(),
+            is_async: false,
+            span,
+            type_params: Vec::new(),
+            params: decl_params,
+            ret: TypeExpr::Named("Int".into(), span),
+            body: body_block,
+        };
+        let mut sig_params = vec![Type::Int];
+        sig_params.extend(param_tys.iter().cloned());
+        self.checker.fns.insert(
+            lifted_name.clone(),
+            crate::checker::FnSig {
+                params: sig_params,
+                ret: ret_ty.clone(),
+                is_async: false,
+            },
+        );
+        let const_exprs = self.const_exprs.clone();
+        let subst = self.subst.clone();
+        let (lifted_fn, nested) = lower_fn(
+            &decl,
+            &lifted_name,
+            None,
+            self.checker,
+            &const_exprs,
+            subst,
+            captures.clone(),
+        );
+        self.lifted.push(lifted_fn);
+        self.lifted.extend(nested);
+        let fn_ty = Type::Fn(is_async, param_tys, Box::new(ret_ty));
+        self.closure_box(&lifted_name, &captures, fn_ty)
+    }
+
+    /// Spawn a closure box on a thread; returns the `Task<ret>` box.
+    fn spawn_box(&mut self, closure_t: Temp, ret: Type) -> (Temp, Type) {
+        let encoded = format!("Task${}", crate::checker::type_code(&ret));
+        crate::checker::register_generic_instance(&encoded, "Task", std::slice::from_ref(&ret));
+        let handle_t = self.temp(Type::Int);
+        let rt = if ret == Type::Float {
+            "yev_rt_spawn_float"
+        } else {
+            "yev_rt_spawn"
+        };
+        self.emit(Inst::RtCall(handle_t, rt, vec![closure_t], Type::Int));
+        let ty = Type::Named(encoded);
+        let box_t = self.temp(ty.clone());
+        self.emit(Inst::AllocBox(box_t, 1));
+        self.emit(Inst::FieldStore(box_t, 0, handle_t));
+        (box_t, ty)
+    }
+
+    /// Lower an async call: argument values (already evaluated in
+    /// the caller) are captured into a fresh closure whose body
+    /// direct-calls the async function/method/closure, and that
+    /// closure is spawned immediately. The call therefore returns
+    /// `Task<ret>` and the body runs concurrently on its own
+    /// thread; `await`/`.join()` blocks the awaiting thread.
+    /// `make_body` receives the capture names in order.
+    fn spawn_wrapped(
+        &mut self,
+        captures: Vec<(Temp, Type)>,
+        ret: Type,
+        make_body: impl FnOnce(&[String]) -> Expr,
+    ) -> (Temp, Type) {
+        self.async_counter += 1;
+        let counter = self.async_counter;
+        let mut cap_names: Vec<(String, Type, bool)> = Vec::new();
+        for (i, (t, ty)) in captures.iter().enumerate() {
+            let name = format!("$asyncarg{counter}${i}");
+            let id = self.new_local(ty.clone());
+            self.emit(Inst::StoreLocal(id, *t));
+            self.scopes.last_mut().unwrap().insert(
+                name.clone(),
+                LocalInfo {
+                    id,
+                    ty: ty.clone(),
+                    moved: false,
+                    drop_owned: false,
+                },
+            );
+            cap_names.push((name, ty.clone(), false));
+        }
+        let names: Vec<String> = cap_names.iter().map(|(n, _, _)| n.clone()).collect();
+        let body = make_body(&names);
+        let wrapper = format!("$async${}${}", self.fn_key, counter);
+        let decl = FnDecl {
+            name: wrapper.clone(),
+            is_async: false,
+            span: Span::default(),
+            type_params: Vec::new(),
+            params: vec![(
+                "$env".to_string(),
+                TypeExpr::Named("Int".into(), Span::default()),
+                Span::default(),
+            )],
+            ret: TypeExpr::Named("Int".into(), Span::default()),
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(body)),
+                span: Span::default(),
+            },
+        };
+        self.checker.fns.insert(
+            wrapper.clone(),
+            crate::checker::FnSig {
+                params: vec![Type::Int],
+                ret: ret.clone(),
+                is_async: false,
+            },
+        );
+        let const_exprs = self.const_exprs.clone();
+        let subst = self.subst.clone();
+        let (lifted_fn, nested) = lower_fn(
+            &decl,
+            &wrapper,
+            None,
+            self.checker,
+            &const_exprs,
+            subst,
+            cap_names.clone(),
+        );
+        self.lifted.push(lifted_fn);
+        self.lifted.extend(nested);
+        let fn_ty = Type::Fn(false, Vec::new(), Box::new(ret.clone()));
+        let (closure_t, _) = self.closure_box(&wrapper, &cap_names, fn_ty);
+        self.spawn_box(closure_t, ret)
+    }
+
+    /// Lower `channel(capacity)` for a known element type.
+    fn channel_new(&mut self, elem: Type, args: &[Expr]) -> (Temp, Type) {
+        let cap_t = self.expr(&args[0], Some(&Type::Int)).0;
+        let ty = self.checker.channel_type(&elem);
+        let t = self.temp(ty.clone());
+        self.emit(Inst::RtCall(
+            t,
+            "yev_rt_channel_new",
+            vec![cap_t],
+            ty.clone(),
+        ));
+        (t, ty)
+    }
+
+    fn generic_call(&mut self, span: Span, name: &str, args: &[Expr]) -> (Temp, Type) {
+        let (template, arg_tys) = self
+            .checker
+            .call_instantiations
+            .get(&(span.line, span.col))
+            .cloned()
+            .unwrap_or_else(|| (name.to_string(), Vec::new()));
+        if template == "channel" {
+            let elem = arg_tys
+                .first()
+                .map(|t| crate::checker::subst_type(t, &self.subst))
+                .unwrap_or(Type::Int);
+            return self.channel_new(elem, args);
+        }
+        let concrete_tys: Vec<Type> = arg_tys
+            .iter()
+            .map(|t| crate::checker::subst_type(t, &self.subst))
+            .collect();
+        let mangled = format!(
+            "{}${}",
+            template,
+            concrete_tys
+                .iter()
+                .map(crate::checker::type_code)
+                .collect::<Vec<_>>()
+                .join("$")
+        );
+        if !self.checker.fns.contains_key(&mangled) {
+            if let Some(tpl) = self.checker.generic_fns.get(&template).cloned() {
+                let subst: HashMap<String, Type> = tpl
+                    .type_params
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .zip(concrete_tys.iter().cloned())
+                    .collect();
+                let template_sig = self.checker.fns.get(&template).cloned().unwrap();
+                let sig = crate::checker::FnSig {
+                    params: template_sig
+                        .params
+                        .iter()
+                        .map(|t| crate::checker::subst_type(t, &subst))
+                        .collect(),
+                    ret: crate::checker::subst_type(&template_sig.ret, &subst),
+                    is_async: template_sig.is_async,
+                };
+                self.checker.fns.insert(mangled.clone(), sig);
+                if self.checker.instantiations.len() < 512 {
+                    self.checker
+                        .instantiations
+                        .push((tpl, mangled.clone(), subst));
+                }
+            }
+        }
+        let sig = self.checker.fns.get(&mangled).cloned().unwrap();
+        let mut arg_temps = Vec::new();
+        for (arg, pty) in args.iter().zip(sig.params.iter()) {
+            arg_temps.push(self.expr(arg, Some(pty)).0);
+        }
+        if sig.is_async {
+            let captures: Vec<(Temp, Type)> = arg_temps
+                .into_iter()
+                .zip(sig.params.iter().cloned())
+                .collect();
+            let ret = sig.ret.clone();
+            return self.spawn_wrapped(captures, ret, |names| direct_call_expr(&mangled, names));
+        }
+        let t = self.temp(sig.ret.clone());
+        self.emit(Inst::Call(
+            t,
+            mangled,
+            arg_temps,
+            sig.params.clone(),
+            sig.ret.clone(),
+        ));
+        (t, sig.ret)
+    }
+
+    fn call(
+        &mut self,
+        span: Span,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&Type>,
+    ) -> (Temp, Type) {
+        // `$asyncdirect$<key>`: body of an async spawn wrapper (or
+        // async fn-value wrapper) direct-calling the underlying
+        // function/method/captured closure without spawning again.
+        if let ExprKind::Name(name) = &callee.kind {
+            if let Some(target) = name.strip_prefix("$asyncdirect$") {
+                let target = target.to_string();
+                if let Some(v) = self.lookup(&target) {
+                    if let Type::Fn(_, params, ret) = v.ty.clone() {
+                        let callee_t = self.temp(v.ty.clone());
+                        self.emit(Inst::LoadLocal(callee_t, v.id));
+                        let mut arg_temps = Vec::new();
+                        for (arg, pty) in args.iter().zip(params.iter()) {
+                            arg_temps.push(self.expr(arg, Some(pty)).0);
+                        }
+                        let mut arg_tys = vec![Type::Int];
+                        arg_tys.extend(params.iter().cloned());
+                        let t = self.temp((*ret).clone());
+                        self.emit(Inst::CallIndirect(
+                            t,
+                            callee_t,
+                            arg_temps,
+                            arg_tys,
+                            (*ret).clone(),
+                        ));
+                        return (t, *ret);
+                    }
+                }
+                let sig = self.checker.fns.get(&target).cloned().unwrap();
+                let mut arg_temps = Vec::new();
+                for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                    arg_temps.push(self.expr(arg, Some(pty)).0);
+                }
+                let t = self.temp(sig.ret.clone());
+                self.emit(Inst::Call(
+                    t,
+                    target,
+                    arg_temps,
+                    sig.params.clone(),
+                    sig.ret.clone(),
+                ));
+                return (t, sig.ret);
+            }
+        }
+        if let ExprKind::Field(base, method) = &callee.kind {
+            // The receiver is evaluated exactly once; dispatch uses
+            // its actual type.
+            let (base_t, base_ty) = self.expr_borrowed(base);
+            let owner = match base_ty.deref_ty() {
+                Type::Named(n) => Some(n),
+                Type::Str => Some("String".to_string()),
+                Type::List(_) => Some("List".to_string()),
+                Type::Int => Some("Int".to_string()),
+                Type::Float => Some("Float".to_string()),
+                Type::Bool => Some("Bool".to_string()),
+                Type::Option(_) => Some("Option".to_string()),
+                Type::Result(_, _) => Some("Result".to_string()),
+                Type::Tuple(_) => Some("Tuple".to_string()),
+                Type::Unit => Some("Unit".to_string()),
+                Type::Fn(_, _, _) => Some("Fn".to_string()),
+                _ => None,
+            };
+            if let Some(owner) = owner {
+                let base_owner = owner.split('$').next().unwrap_or(&owner).to_string();
+                let decl_owner = if self
+                    .checker
+                    .methods
+                    .contains_key(&(owner.clone(), method.clone()))
+                {
+                    Some(owner.clone())
+                } else if self
+                    .checker
+                    .methods
+                    .contains_key(&(base_owner.clone(), method.clone()))
+                {
+                    Some(base_owner)
+                } else {
+                    None
+                };
+                if let Some(decl_owner) = decl_owner {
+                    let (_, has_self) = self
+                        .checker
+                        .methods
+                        .get(&(decl_owner.clone(), method.clone()))
+                        .cloned()
+                        .unwrap();
+                    if has_self {
+                        if let Some((key, sig)) =
+                            self.ensure_method_lowered(&decl_owner, method, &owner)
+                        {
+                            let self_ty = sig.params.first().cloned().unwrap_or(Type::Unit);
+                            self.temp_types.insert(base_t, self_ty.clone());
+                            if !matches!(self_ty, Type::Ref(_, _))
+                                && !self.checker.is_copy(&base_ty.deref_ty())
+                            {
+                                if let Some(root) = crate::checker::root_name(base) {
+                                    self.mark_moved(&root);
+                                }
+                            }
+                            let mut arg_temps = vec![base_t];
+                            for (arg, pty) in args.iter().zip(sig.params.iter().skip(1)) {
+                                arg_temps.push(self.expr(arg, Some(pty)).0);
+                            }
+                            if sig.is_async {
+                                let captures: Vec<(Temp, Type)> = arg_temps
+                                    .into_iter()
+                                    .zip(sig.params.iter().cloned())
+                                    .collect();
+                                let ret = sig.ret.clone();
+                                return self.spawn_wrapped(captures, ret, |names| {
+                                    direct_call_expr(&key, names)
+                                });
+                            }
+                            let t = self.temp(sig.ret.clone());
+                            self.emit(Inst::Call(
+                                t,
+                                key,
+                                arg_temps,
+                                sig.params.clone(),
+                                sig.ret.clone(),
+                            ));
+                            return (t, sig.ret);
+                        }
+                    }
+                }
+            }
+            // Channel methods (user methods on other types were
+            // already dispatched above; `impl Channel` cannot
+            // redefine these names).
+            if let Type::Named(owner_name) = base_ty.deref_ty() {
+                if let Some(elem) = crate::checker::Checker::channel_elem(&owner_name) {
+                    let elem = crate::checker::subst_type(&elem, &self.subst);
+                    match method.as_str() {
+                        "send" | "try_send" => {
+                            let (vt, _) = self.expr(&args[0], Some(&elem));
+                            let ty = Type::Result(Box::new(Type::Unit), Box::new(elem.clone()));
+                            let rt = match (method.as_str(), &elem) {
+                                ("send", Type::Float) => "yev_rt_channel_send_float",
+                                ("send", _) => "yev_rt_channel_send",
+                                (_, Type::Float) => "yev_rt_channel_try_send_float",
+                                _ => "yev_rt_channel_try_send",
+                            };
+                            let t = self.temp(ty.clone());
+                            self.emit(Inst::RtCall(t, rt, vec![base_t, vt], ty.clone()));
+                            return (t, ty);
+                        }
+                        "recv" | "try_recv" => {
+                            let ty = Type::Option(Box::new(elem));
+                            let rt = if method == "recv" {
+                                "yev_rt_channel_recv"
+                            } else {
+                                "yev_rt_channel_try_recv"
+                            };
+                            let t = self.temp(ty.clone());
+                            self.emit(Inst::RtCall(t, rt, vec![base_t], ty.clone()));
+                            return (t, ty);
+                        }
+                        "close" | "is_closed" => {
+                            let rt = if method == "close" {
+                                "yev_rt_channel_close"
+                            } else {
+                                "yev_rt_channel_is_closed"
+                            };
+                            let t = self.temp(Type::Bool);
+                            self.emit(Inst::RtCall(t, rt, vec![base_t], Type::Bool));
+                            return (t, Type::Bool);
+                        }
+                        "len" | "capacity" => {
+                            let rt = if method == "len" {
+                                "yev_rt_channel_len"
+                            } else {
+                                "yev_rt_channel_capacity"
+                            };
+                            let t = self.temp(Type::Int);
+                            self.emit(Inst::RtCall(t, rt, vec![base_t], Type::Int));
+                            return (t, Type::Int);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match method.as_str() {
+                "push" => {
+                    let elem = match base_ty.deref_ty() {
+                        Type::List(e) => *e,
+                        _ => Type::Int,
+                    };
+                    let (vt, _) = self.expr(&args[0], Some(&elem));
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_list_push",
+                        vec![base_t, vt],
+                        Type::Unit,
+                    ));
+                    return (t, Type::Unit);
+                }
+                "byte_at" => {
+                    let (idx_t, _) = self.expr(&args[0], Some(&Type::Int));
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_string_byte_at",
+                        vec![base_t, idx_t],
+                        Type::Int,
+                    ));
+                    return (t, Type::Int);
+                }
+                "slice" => {
+                    let (a, _) = self.expr(&args[0], Some(&Type::Int));
+                    let (b, _) = self.expr(&args[1], Some(&Type::Int));
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_string_slice",
+                        vec![base_t, a, b],
+                        Type::Str,
+                    ));
+                    return (t, Type::Str);
+                }
+                "join" => {
+                    let owner_name = match base_ty.deref_ty() {
+                        Type::Named(n) => n,
+                        _ => String::new(),
+                    };
+                    let elem = match crate::checker::generic_instance(&owner_name) {
+                        Some((_, a)) if a.len() == 1 => a[0].clone(),
+                        _ => Type::Int,
+                    };
+                    if let Some(root) = crate::checker::root_name(base) {
+                        self.mark_moved(&root);
+                    }
+                    let handle_t = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(handle_t, base_t, 0, Type::Int));
+                    let t = self.temp(elem.clone());
+                    let rt = if elem == Type::Float {
+                        "yev_rt_join_float"
+                    } else {
+                        "yev_rt_join"
+                    };
+                    self.emit(Inst::RtCall(t, rt, vec![handle_t], elem.clone()));
+                    return (t, elem);
+                }
+                "pop" | "get" | "remove" => {
+                    let elem = match base_ty.deref_ty() {
+                        Type::List(e) => *e,
+                        _ => Type::Int,
+                    };
+                    let ty = Type::Option(Box::new(elem));
+                    let mut call_args = vec![base_t];
+                    if method != "pop" {
+                        call_args.push(self.expr(&args[0], Some(&Type::Int)).0);
+                    }
+                    let rt = match method.as_str() {
+                        "pop" => "yev_rt_list_pop",
+                        "get" => "yev_rt_list_get_opt",
+                        _ => "yev_rt_list_remove",
+                    };
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, rt, call_args, ty.clone()));
+                    return (t, ty);
+                }
+                "insert" => {
+                    let elem = match base_ty.deref_ty() {
+                        Type::List(e) => *e,
+                        _ => Type::Int,
+                    };
+                    let idx_t = self.expr(&args[0], Some(&Type::Int)).0;
+                    let vt = self.expr(&args[1], Some(&elem)).0;
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_list_insert",
+                        vec![base_t, idx_t, vt],
+                        Type::Unit,
+                    ));
+                    return (t, Type::Unit);
+                }
+                "clear" => {
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_list_clear",
+                        vec![base_t],
+                        Type::Unit,
+                    ));
+                    return (t, Type::Unit);
+                }
+                "contains" if matches!(base_ty.deref_ty(), Type::List(_)) => {
+                    let elem = match base_ty.deref_ty() {
+                        Type::List(e) => *e,
+                        _ => Type::Int,
+                    };
+                    let vt = self.expr_borrowed(&args[0]).0;
+                    let rt = if elem == Type::Str {
+                        "yev_rt_list_contains_string"
+                    } else {
+                        "yev_rt_list_contains_int"
+                    };
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, rt, vec![base_t, vt], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "is_empty" => {
+                    let rt = if base_ty.deref_ty() == Type::Str {
+                        "yev_rt_string_len"
+                    } else {
+                        "yev_rt_list_len"
+                    };
+                    let len_t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(len_t, rt, vec![base_t], Type::Int));
+                    let zero = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(zero, 0));
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(t, BinOp::Eq, len_t, zero, Type::Int));
+                    return (t, Type::Bool);
+                }
+                "contains" | "starts_with" | "ends_with" => {
+                    let nt = self.expr_borrowed(&args[0]).0;
+                    let rt = match method.as_str() {
+                        "contains" => "yev_rt_string_contains",
+                        "starts_with" => "yev_rt_string_starts_with",
+                        _ => "yev_rt_string_ends_with",
+                    };
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, rt, vec![base_t, nt], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "trim" | "upper" | "lower" => {
+                    let rt = match method.as_str() {
+                        "trim" => "yev_rt_string_trim",
+                        "upper" => "yev_rt_string_upper",
+                        _ => "yev_rt_string_lower",
+                    };
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(t, rt, vec![base_t], Type::Str));
+                    return (t, Type::Str);
+                }
+                "repeat" => {
+                    let nt = self.expr(&args[0], Some(&Type::Int)).0;
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_string_repeat",
+                        vec![base_t, nt],
+                        Type::Str,
+                    ));
+                    return (t, Type::Str);
+                }
+                "len" => {
+                    let rt = if base_ty.deref_ty() == Type::Str {
+                        "yev_rt_string_len"
+                    } else {
+                        "yev_rt_list_len"
+                    };
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(t, rt, vec![base_t], Type::Int));
+                    return (t, Type::Int);
+                }
+                _ => {}
+            }
+        }
+        if let ExprKind::Qualified(parts) = &callee.kind {
+            return self.qualified(parts, args, expected);
+        }
+        if let ExprKind::Name(name) = &callee.kind {
+            if let Some(v) = self.lookup(name) {
+                if let Type::Fn(is_async, params, ret) = v.ty.clone() {
+                    let callee_t = self.temp(v.ty.clone());
+                    self.emit(Inst::LoadLocal(callee_t, v.id));
+                    let mut arg_temps = Vec::new();
+                    for (arg, pty) in args.iter().zip(params.iter()) {
+                        arg_temps.push(self.expr(arg, Some(pty)).0);
+                    }
+                    if is_async {
+                        let mut captures = vec![(callee_t, v.ty.clone())];
+                        captures.extend(arg_temps.into_iter().zip(params.iter().cloned()));
+                        return self.spawn_wrapped(captures, (*ret).clone(), |names| {
+                            direct_call_expr(&names[0], &names[1..])
+                        });
+                    }
+                    let mut arg_tys = vec![Type::Int];
+                    arg_tys.extend(params.iter().cloned());
+                    let t = self.temp((*ret).clone());
+                    self.emit(Inst::CallIndirect(
+                        t,
+                        callee_t,
+                        arg_temps,
+                        arg_tys,
+                        (*ret).clone(),
+                    ));
+                    return (t, *ret);
+                }
+            }
+            if self.checker.generic_fns.contains_key(name) {
+                return self.generic_call(span, name, args);
+            }
+            match name.as_str() {
+                "to_string" => {
+                    let (at, aty) = self.expr_borrowed(&args[0]);
+                    let rt = match aty.deref_ty() {
+                        Type::Int => "yev_rt_int_to_string",
+                        Type::Float => "yev_rt_float_to_string",
+                        Type::Bool => "yev_rt_bool_to_string",
+                        _ => "yev_rt_string_clone",
+                    };
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(t, rt, vec![at], Type::Str));
+                    return (t, Type::Str);
+                }
+                "print" | "println" | "eprint" | "eprintln" => {
+                    let newline = name == "println" || name == "eprintln";
+                    let to_stderr = name.starts_with('e');
+                    let (at, aty) = self.expr_borrowed(&args[0]);
+                    let nl = self.temp(Type::Bool);
+                    self.emit(Inst::ConstBool(nl, newline));
+                    let rt = match (aty.deref_ty(), to_stderr) {
+                        (Type::Int, false) => "yev_rt_print_int",
+                        (Type::Float, false) => "yev_rt_print_float",
+                        (Type::Bool, false) => "yev_rt_print_bool",
+                        (_, false) => "yev_rt_print_string",
+                        (Type::Int, true) => "yev_rt_eprint_int",
+                        (Type::Float, true) => "yev_rt_eprint_float",
+                        (Type::Bool, true) => "yev_rt_eprint_bool",
+                        (_, true) => "yev_rt_eprint_string",
+                    };
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(t, rt, vec![at, nl], Type::Unit));
+                    return (t, Type::Unit);
+                }
+                "panic" => {
+                    let (at, _) = self.expr(&args[0], None);
+                    let t = self.temp(Type::Never);
+                    self.emit(Inst::RtCall(t, "yev_rt_panic", vec![at], Type::Never));
+                    return (t, Type::Never);
+                }
+                "read_file" => {
+                    let (at, _) = self.expr(&args[0], None);
+                    let ty = Type::Result(Box::new(Type::Str), Box::new(Type::Str));
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, "yev_rt_read_file", vec![at], ty.clone()));
+                    return (t, ty);
+                }
+                "write_file" => {
+                    let (a, _) = self.expr(&args[0], None);
+                    let (b, _) = self.expr(&args[1], None);
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, "yev_rt_write_file", vec![a, b], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "tcp_connect" => {
+                    let (a, _) = self.expr(&args[0], None);
+                    let (b, _) = self.expr(&args[1], Some(&Type::Int));
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(t, "yev_rt_tcp_connect", vec![a, b], Type::Int));
+                    return (t, Type::Int);
+                }
+                "tcp_send" => {
+                    let (a, _) = self.expr(&args[0], Some(&Type::Int));
+                    let (b, _) = self.expr(&args[1], None);
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, "yev_rt_tcp_send", vec![a, b], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "tcp_recv" => {
+                    let (a, _) = self.expr(&args[0], Some(&Type::Int));
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(t, "yev_rt_tcp_recv", vec![a], Type::Str));
+                    return (t, Type::Str);
+                }
+                "tcp_close" => {
+                    let (a, _) = self.expr(&args[0], Some(&Type::Int));
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, "yev_rt_tcp_close", vec![a], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "arg_count" => {
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(t, "yev_rt_arg_count", vec![], Type::Int));
+                    return (t, Type::Int);
+                }
+                "arg" => {
+                    let (at, _) = self.expr(&args[0], Some(&Type::Int));
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(t, "yev_rt_arg", vec![at], Type::Str));
+                    return (t, Type::Str);
+                }
+                "exit" => {
+                    let (at, _) = self.expr(&args[0], Some(&Type::Int));
+                    let t = self.temp(Type::Never);
+                    self.emit(Inst::RtCall(t, "yev_rt_exit", vec![at], Type::Never));
+                    return (t, Type::Never);
+                }
+                "toFloat" => {
+                    let (at, _) = self.expr(&args[0], Some(&Type::Int));
+                    let t = self.temp(Type::Float);
+                    self.emit(Inst::ToFloat(t, at));
+                    return (t, Type::Float);
+                }
+                "toInt" => {
+                    let (at, _) = self.expr(&args[0], Some(&Type::Float));
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::ToInt(t, at));
+                    return (t, Type::Int);
+                }
+                "input" => {
+                    let t = self.temp(Type::Str);
+                    self.emit(Inst::RtCall(t, "yev_rt_input", vec![], Type::Str));
+                    return (t, Type::Str);
+                }
+                "time_ms" => {
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(t, "yev_rt_time_ms", vec![], Type::Int));
+                    return (t, Type::Int);
+                }
+                "env" => {
+                    let at = self.expr_borrowed(&args[0]).0;
+                    let ty = Type::Option(Box::new(Type::Str));
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, "yev_rt_env", vec![at], ty.clone()));
+                    return (t, ty);
+                }
+                "sleep_ms" | "tcp_listen" | "tcp_accept" | "char_string" | "byte_string" => {
+                    let at = self.expr(&args[0], Some(&Type::Int)).0;
+                    let (rt, ty) = match name.as_str() {
+                        "sleep_ms" => ("yev_rt_sleep_ms", Type::Unit),
+                        "tcp_listen" => ("yev_rt_tcp_listen", Type::Int),
+                        "tcp_accept" => ("yev_rt_tcp_accept", Type::Int),
+                        "byte_string" => ("yev_rt_byte_string", Type::Str),
+                        _ => ("yev_rt_char_string", Type::Str),
+                    };
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, rt, vec![at], ty.clone()));
+                    return (t, ty);
+                }
+                "file_exists" | "remove_file" => {
+                    let at = self.expr_borrowed(&args[0]).0;
+                    let rt = if name == "file_exists" {
+                        "yev_rt_file_exists"
+                    } else {
+                        "yev_rt_remove_file"
+                    };
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, rt, vec![at], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "channel" => {
+                    let elem = self
+                        .checker
+                        .call_instantiations
+                        .get(&(span.line, span.col))
+                        .and_then(|(_, tys)| tys.first().cloned())
+                        .map(|t| crate::checker::subst_type(&t, &self.subst))
+                        .or_else(|| match expected {
+                            Some(Type::Named(n)) => crate::checker::Checker::channel_elem(n),
+                            _ => None,
+                        })
+                        .unwrap_or(Type::Int);
+                    return self.channel_new(elem, args);
+                }
+                "spawn" => {
+                    let (ct, cty) = self.expr(&args[0], None);
+                    let ret = match cty {
+                        Type::Fn(_, _, r) => *r,
+                        _ => Type::Int,
+                    };
+                    return self.spawn_box(ct, ret);
+                }
+                "append_file" => {
+                    let a = self.expr_borrowed(&args[0]).0;
+                    let b = self.expr_borrowed(&args[1]).0;
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_append_file",
+                        vec![a, b],
+                        Type::Bool,
+                    ));
+                    return (t, Type::Bool);
+                }
+                _ => {}
+            }
+            let sig = self.checker.fns.get(name).cloned().unwrap();
+            let mut arg_temps = Vec::new();
+            for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                let (at, _) = self.expr(arg, Some(pty));
+                arg_temps.push(at);
+            }
+            if sig.is_async {
+                let captures: Vec<(Temp, Type)> = arg_temps
+                    .into_iter()
+                    .zip(sig.params.iter().cloned())
+                    .collect();
+                let ret = sig.ret.clone();
+                let key = name.clone();
+                return self.spawn_wrapped(captures, ret, |names| direct_call_expr(&key, names));
+            }
+            let t = self.temp(sig.ret.clone());
+            self.emit(Inst::Call(
+                t,
+                name.clone(),
+                arg_temps,
+                sig.params.clone(),
+                sig.ret.clone(),
+            ));
+            return (t, sig.ret);
+        }
+        let (callee_t, callee_ty) = self.expr_borrowed(callee);
+        if let Type::Fn(is_async, params, ret) = callee_ty.clone() {
+            let mut arg_temps = Vec::new();
+            for (arg, pty) in args.iter().zip(params.iter()) {
+                arg_temps.push(self.expr(arg, Some(pty)).0);
+            }
+            if is_async {
+                let mut captures = vec![(callee_t, callee_ty)];
+                captures.extend(arg_temps.into_iter().zip(params.iter().cloned()));
+                return self.spawn_wrapped(captures, (*ret).clone(), |names| {
+                    direct_call_expr(&names[0], &names[1..])
+                });
+            }
+            let mut arg_tys = vec![Type::Int];
+            arg_tys.extend(params.iter().cloned());
+            let t = self.temp((*ret).clone());
+            self.emit(Inst::CallIndirect(
+                t,
+                callee_t,
+                arg_temps,
+                arg_tys,
+                (*ret).clone(),
+            ));
+            return (t, *ret);
+        }
+        let t = self.temp(Type::Error);
+        self.emit(Inst::ConstInt(t, 0));
+        (t, Type::Error)
+    }
+
+    /// Variant tags in declaration order (Option: None=0, Some=1;
+    /// Result: Ok=0, Err=1).
+    fn variants_of_ty(&self, ty: &Type) -> Vec<(String, Vec<Type>)> {
+        match ty.deref_ty() {
+            Type::Option(t) => vec![("None".into(), vec![]), ("Some".into(), vec![*t])],
+            Type::Result(a, b) => vec![("Ok".into(), vec![*a]), ("Err".into(), vec![*b])],
+            Type::Named(name) => self
+                .checker
+                .enums
+                .get(&name)
+                .map(|e| e.variants.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Condition temp for a pattern, or None if it always matches.
+    fn pattern_cond(
+        &mut self,
+        pattern: &Pattern,
+        scrut_t: Temp,
+        scrut_ty: &Type,
+        variants: &[(String, Vec<Type>)],
+    ) -> Option<Temp> {
+        match pattern {
+            Pattern::Wildcard | Pattern::Binding(_) => None,
+            Pattern::Variant(vname, _) => {
+                let tag_idx = variants.iter().position(|(n, _)| n == vname).unwrap_or(0);
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, scrut_t, 0, Type::Int));
+                let want = self.temp(Type::Int);
+                self.emit(Inst::ConstInt(want, tag_idx as i64));
+                let c = self.temp(Type::Bool);
+                self.emit(Inst::Bin(c, BinOp::Eq, tag, want, Type::Int));
+                Some(c)
+            }
+            Pattern::Literal(lit) => {
+                let want = match lit {
+                    LitPat::Int(n) => {
+                        let t = self.temp(Type::Int);
+                        self.emit(Inst::ConstInt(t, *n));
+                        t
+                    }
+                    LitPat::Bool(b) => {
+                        let t = self.temp(Type::Bool);
+                        self.emit(Inst::ConstBool(t, *b));
+                        t
+                    }
+                    LitPat::Str(s) => {
+                        let t = self.temp(Type::Str);
+                        self.emit(Inst::ConstStr(t, s.clone()));
+                        t
+                    }
+                };
+                if scrut_ty.deref_ty() == Type::Str {
+                    let eq = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(
+                        eq,
+                        "yev_rt_string_eq",
+                        vec![scrut_t, want],
+                        Type::Bool,
+                    ));
+                    Some(eq)
+                } else {
+                    let c = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(c, BinOp::Eq, scrut_t, want, scrut_ty.deref_ty()));
+                    Some(c)
+                }
+            }
+            Pattern::Tuple(pats) => {
+                let ts = match scrut_ty.deref_ty() {
+                    Type::Tuple(ts) => ts,
+                    _ => Vec::new(),
+                };
+                let mut acc: Option<Temp> = None;
+                for (i, pat) in pats.iter().enumerate() {
+                    let ety = ts.get(i).cloned().unwrap_or(Type::Error);
+                    let et = self.temp(ety.clone());
+                    self.emit(Inst::FieldLoad(et, scrut_t, i, ety.clone()));
+                    let sub_variants = self.variants_of_ty(&ety);
+                    if let Some(c) = self.pattern_cond(pat, et, &ety, &sub_variants) {
+                        acc = Some(match acc {
+                            None => c,
+                            Some(prev) => {
+                                let t = self.temp(Type::Bool);
+                                self.emit(Inst::Bin(t, BinOp::And, prev, c, Type::Bool));
+                                t
+                            }
+                        });
+                    }
+                }
+                acc
+            }
+            Pattern::Or(alts) => {
+                let mut acc: Option<Temp> = None;
+                for alt in alts {
+                    {
+                        let c = self.pattern_cond(alt, scrut_t, scrut_ty, variants)?;
+                        {
+                            acc = Some(match acc {
+                                None => c,
+                                Some(prev) => {
+                                    let t = self.temp(Type::Bool);
+                                    self.emit(Inst::Bin(t, BinOp::Or, prev, c, Type::Bool));
+                                    t
+                                }
+                            });
+                        }
+                    }
+                }
+                acc
+            }
+        }
+    }
+
+    fn pattern_binding_types(
+        &self,
+        pattern: &Pattern,
+        scrut_ty: &Type,
+        variants: &[(String, Vec<Type>)],
+        out: &mut Vec<(String, Type)>,
+    ) {
+        match pattern {
+            Pattern::Binding(name) => out.push((name.clone(), scrut_ty.deref_ty())),
+            Pattern::Variant(vname, bindings) => {
+                if let Some((_, payload)) = variants.iter().find(|(n, _)| n == vname) {
+                    for (b, pty) in bindings.iter().zip(payload.iter()) {
+                        if b != "_" {
+                            out.push((b.clone(), pty.clone()));
+                        }
+                    }
+                }
+            }
+            Pattern::Tuple(pats) => {
+                let ts = match scrut_ty.deref_ty() {
+                    Type::Tuple(ts) => ts,
+                    _ => Vec::new(),
+                };
+                for (i, pat) in pats.iter().enumerate() {
+                    let ety = ts.get(i).cloned().unwrap_or(Type::Error);
+                    let sub_variants = self.variants_of_ty(&ety);
+                    self.pattern_binding_types(pat, &ety, &sub_variants, out);
+                }
+            }
+            Pattern::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    self.pattern_binding_types(first, scrut_ty, variants, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Store pattern bindings into preallocated locals. Or-pattern
+    /// alternatives extract conditionally, so bindings come from
+    /// whichever alternative actually matched.
+    fn extract_pattern(
+        &mut self,
+        pattern: &Pattern,
+        scrut_t: Temp,
+        scrut_ty: &Type,
+        variants: &[(String, Vec<Type>)],
+        locals: &HashMap<String, Local>,
+    ) {
+        match pattern {
+            Pattern::Binding(name) => {
+                if let Some(id) = locals.get(name) {
+                    self.emit(Inst::StoreLocal(*id, scrut_t));
+                }
+            }
+            Pattern::Variant(vname, bindings) => {
+                if let Some((_, payload)) = variants.iter().find(|(n, _)| n == vname).cloned() {
+                    for (j, (b, pty)) in bindings.iter().zip(payload.iter()).enumerate() {
+                        if b != "_" {
+                            if let Some(id) = locals.get(b) {
+                                let vt = self.temp(pty.clone());
+                                self.emit(Inst::FieldLoad(vt, scrut_t, j + 1, pty.clone()));
+                                self.emit(Inst::StoreLocal(*id, vt));
+                            }
+                        }
+                    }
+                }
+            }
+            Pattern::Tuple(pats) => {
+                let ts = match scrut_ty.deref_ty() {
+                    Type::Tuple(ts) => ts,
+                    _ => Vec::new(),
+                };
+                for (i, pat) in pats.iter().enumerate() {
+                    let ety = ts.get(i).cloned().unwrap_or(Type::Error);
+                    let et = self.temp(ety.clone());
+                    self.emit(Inst::FieldLoad(et, scrut_t, i, ety.clone()));
+                    let sub_variants = self.variants_of_ty(&ety);
+                    self.extract_pattern(pat, et, &ety, &sub_variants, locals);
+                }
+            }
+            Pattern::Or(alts) => {
+                let done_l = self.label("or_done");
+                for (i, alt) in alts.iter().enumerate() {
+                    let last = i + 1 == alts.len();
+                    match self.pattern_cond(alt, scrut_t, scrut_ty, variants) {
+                        None => {
+                            self.extract_pattern(alt, scrut_t, scrut_ty, variants, locals);
+                            break;
+                        }
+                        Some(c) => {
+                            let take_l = self.label("or_take");
+                            let next_l = if last {
+                                done_l.clone()
+                            } else {
+                                self.label("or_next")
+                            };
+                            self.emit(Inst::BrCond(c, take_l.clone(), next_l.clone()));
+                            self.emit(Inst::Label(take_l));
+                            self.extract_pattern(alt, scrut_t, scrut_ty, variants, locals);
+                            self.emit(Inst::Br(done_l.clone()));
+                            if !last {
+                                self.emit(Inst::Label(next_l));
+                            }
+                        }
+                    }
+                }
+                self.emit(Inst::Label(done_l));
+            }
+            _ => {}
+        }
+    }
+
+    fn match_expr(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[Arm],
+        expected: Option<&Type>,
+    ) -> (Temp, Type) {
+        let borrowed = match &scrutinee.kind {
+            ExprKind::Unary(UnOp::Ref | UnOp::RefMut, _) => true,
+            _ => match crate::checker::root_name(scrutinee) {
+                Some(root) => self
+                    .lookup(&root)
+                    .map(|v| matches!(v.ty, Type::Ref(_, _)))
+                    .unwrap_or(false),
+                None => false,
+            },
+        };
+        let (scrut_t, scrut_raw) = if borrowed {
+            self.expr_borrowed(scrutinee)
+        } else {
+            self.expr(scrutinee, None)
+        };
+        let scrut_ty = scrut_raw.deref_ty();
+        let result_id = self.new_local(Type::Int);
+        let zero = self.temp(Type::Int);
+        self.emit(Inst::ConstInt(zero, 0));
+        self.emit(Inst::StoreLocal(result_id, zero));
+        let end_l = self.label("match_end");
+        let variants = self.variants_of_ty(&scrut_ty);
+        let before = self.snapshot_moved();
+        let mut arm_states = Vec::new();
+        let mut result_ty: Option<Type> = expected.cloned();
+        for arm in arms {
+            self.restore_moved(&before);
+            let arm_l = self.label("arm");
+            let next_l = self.label("arm_next");
+            let cond = self.pattern_cond(&arm.pattern, scrut_t, &scrut_ty, &variants);
+            match (cond, &arm.guard) {
+                (Some(c), Some(_)) => {
+                    let guard_l = self.label("arm_guard");
+                    self.emit(Inst::BrCond(c, guard_l.clone(), next_l.clone()));
+                    self.emit(Inst::Label(guard_l));
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants);
+                    let (g, _) = self.expr(arm.guard.as_ref().unwrap(), Some(&Type::Bool));
+                    self.scopes.pop();
+                    self.emit(Inst::BrCond(g, arm_l.clone(), next_l.clone()));
+                }
+                (Some(c), None) => self.emit(Inst::BrCond(c, arm_l.clone(), next_l.clone())),
+                (None, Some(guard)) => {
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants);
+                    let (g, _) = self.expr(guard, Some(&Type::Bool));
+                    self.scopes.pop();
+                    self.emit(Inst::BrCond(g, arm_l.clone(), next_l.clone()));
+                }
+                (None, None) => self.emit(Inst::Br(arm_l.clone())),
+            }
+            self.emit(Inst::Label(arm_l));
+            self.scopes.push(HashMap::new());
+            self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants);
+            let (arm_temp, arm_ty) = match &arm.body {
+                ArmBody::Expr(e) => {
+                    let (t, ty) = self.expr(e, result_ty.as_ref());
+                    (Some(t), ty)
+                }
+                ArmBody::Block(b) => self.block_with_ty(b, result_ty.as_ref()),
+            };
+            if result_ty.is_none() && arm_ty != Type::Never {
+                result_ty = Some(arm_ty);
+            }
+            if let Some(t) = arm_temp {
+                self.emit(Inst::StoreLocal(result_id, t));
+            }
+            let scope_idx = self.scopes.len() - 1;
+            self.drop_scope_locals(scope_idx);
+            self.scopes.pop();
+            arm_states.push(self.snapshot_moved());
+            self.emit(Inst::Br(end_l.clone()));
+            self.emit(Inst::Label(next_l));
+        }
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        self.restore_moved(&before);
+        for state in &arm_states {
+            let current = self.snapshot_moved();
+            self.merge_moved(&current, state);
+        }
+        let result_ty = result_ty.unwrap_or(Type::Unit);
+        self.locals[result_id] = result_ty.clone();
+        let t = self.temp(result_ty.clone());
+        self.emit(Inst::LoadLocal(t, result_id));
+        (t, result_ty)
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        scrut_t: Temp,
+        scrut_ty: &Type,
+        variants: &[(String, Vec<Type>)],
+    ) {
+        let mut binding_types = Vec::new();
+        self.pattern_binding_types(pattern, scrut_ty, variants, &mut binding_types);
+        let mut locals: HashMap<String, Local> = HashMap::new();
+        for (name, ty) in &binding_types {
+            let id = self.new_local(ty.clone());
+            let zero = self.temp(ty.clone());
+            self.emit(Inst::ConstInt(zero, 0));
+            self.emit(Inst::StoreLocal(id, zero));
+            locals.insert(name.clone(), id);
+            self.scopes.last_mut().unwrap().insert(
+                name.clone(),
+                LocalInfo {
+                    id,
+                    ty: ty.clone(),
+                    moved: false,
+                    drop_owned: true,
+                },
+            );
+        }
+        self.extract_pattern(pattern, scrut_t, scrut_ty, variants, &locals);
+    }
+}
+
+impl Type {
+    pub fn deref_ty(&self) -> Type {
+        match self {
+            Type::Ref(_, inner) => (**inner).clone(),
+            other => other.clone(),
+        }
+    }
+}

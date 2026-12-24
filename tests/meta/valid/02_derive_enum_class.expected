@@ -1,0 +1,6 @@
+Circle(5)
+Square
+Circle(0)
+true
+false
+Counter { value: 2 }

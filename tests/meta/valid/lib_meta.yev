@@ -1,0 +1,5 @@
+@derive(Debug, Default)
+struct Widget { size: Int }
+
+@deprecated("use widget_size_v2")
+fn widget_size(w: &Widget) -> Int { return w.size; }

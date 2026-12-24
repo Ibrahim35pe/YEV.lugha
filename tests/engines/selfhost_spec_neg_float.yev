@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let x: Float = 1.5;
+    println(x);
+    return 0;
+}

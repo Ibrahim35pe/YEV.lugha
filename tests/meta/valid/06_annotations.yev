@@ -1,0 +1,14 @@
+@deprecated("use greet instead")
+fn old_greet(name: String) -> String { return "hi " + name; }
+
+@allow(deprecated)
+fn legacy() -> String { return old_greet("legacy"); }
+
+@must_use
+fn compute(x: Int) -> Int { return x * 2; }
+
+fn main() -> Int {
+    println(legacy());
+    println(compute(21));
+    return 0;
+}

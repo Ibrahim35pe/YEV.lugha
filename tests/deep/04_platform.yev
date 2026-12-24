@@ -1,0 +1,55 @@
+import "../../std/http.yev";
+fn main() -> Int {
+    var xs: List<Int> = [3, 1, 2];
+    xs.insert(1, 9);
+    println(xs.len());
+    println(xs.contains(9));
+    match xs.pop() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    match xs.get(10) {
+        Some(v) => println(v),
+        None => println("oob-none"),
+    };
+    match xs.remove(0) {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    println(xs.len());
+    xs.clear();
+    println(xs.is_empty());
+    let words: List<String> = ["yev", "db"];
+    println(words.contains("db"));
+    let s: String = "  Hello YEV  ";
+    println(s.trim());
+    println(s.trim().upper());
+    println("AbC".lower());
+    println("yev-lang".contains(&"lang"));
+    println("yev-lang".starts_with(&"yev"));
+    println("yev-lang".ends_with(&"lang"));
+    println("ab".repeat(3));
+    println("".is_empty());
+    println(char_string(65));
+    match env(&"YEV_TEST_VALUE") {
+        Some(v) => println(v),
+        None => println("no-env"),
+    };
+    let t0: Int = time_ms();
+    sleep_ms(5);
+    let t1: Int = time_ms();
+    println(t1 >= t0);
+    println(t0 > 1000000000000);
+    println(write_file(&"/tmp/yev-wave4.txt", &"hello"));
+    println(append_file(&"/tmp/yev-wave4.txt", &" world"));
+    println(file_exists(&"/tmp/yev-wave4.txt"));
+    match read_file(&"/tmp/yev-wave4.txt") {
+        Ok(c) => println(c),
+        Err(e) => println(e),
+    };
+    println(remove_file(&"/tmp/yev-wave4.txt"));
+    println(file_exists(&"/tmp/yev-wave4.txt"));
+    println(http_request_method(&"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"));
+    println(http_request_path(&"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"));
+    return 0;
+}

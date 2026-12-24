@@ -1,0 +1,15 @@
+@derive(Debug, Eq, Clone, Default)
+struct User { name: String, age: Int, tags: List<String>, score: Option<Int> }
+
+fn main() -> Int {
+    let u: User = User { name: "ib", age: 30, tags: ["a", "b"], score: Option::Some(9) };
+    println(u.debug());
+    var v: User = u.clone();
+    v.tags.push("c");
+    println(u.tags.len());
+    println(v.tags.len());
+    println(u.eq(&u));
+    println(u.eq(&v));
+    println(User::default().debug());
+    return 0;
+}

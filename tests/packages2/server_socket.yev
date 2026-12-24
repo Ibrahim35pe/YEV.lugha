@@ -1,0 +1,42 @@
+// Real-socket server test: serves exactly 6 requests on port
+// 18931, then exits 0. Driven by run_tests.py with raw sockets
+// (including a fragmented POST body). Routes:
+//   GET  /hello/:name   -> "hello <name>"        (auth required)
+//   POST /echo          -> JSON echo of the body (auth required)
+//   GET  /public        -> "public"              (no auth)
+// Middleware: everything except /public needs X-Token: secret.
+import "../../std/server.yev";
+
+fn sock_hello(req: ServerRequest) -> ServerResponse {
+    return server_ok(&("hello " + server_param(&req, &"name")));
+}
+fn sock_echo(req: ServerRequest) -> ServerResponse {
+    return server_json(201, &("{\"echo\":\"" + req.body + "\"}"));
+}
+fn sock_public(req: ServerRequest) -> ServerResponse {
+    return server_ok(&"public");
+}
+fn sock_auth(req: ServerRequest) -> Option<ServerResponse> {
+    if req.path == "/public" {
+        return Option::None;
+    }
+    if server_header(&req, &"X-Token") == "secret" {
+        return Option::None;
+    }
+    return Option::Some(server_text(401, &"unauthorized"));
+}
+fn main() -> Int {
+    var srv = server_new();
+    server_use(&mut srv, sock_auth);
+    server_get(&mut srv, &"/hello/:name", sock_hello);
+    server_post(&mut srv, &"/echo", sock_echo);
+    server_get(&mut srv, &"/public", sock_public);
+    println("listening on 18931");
+    let ok = server_serve_n(&srv, 18931, 6);
+    if ok {
+        println("served 6 requests");
+        return 0;
+    }
+    println("serve failed");
+    return 1;
+}

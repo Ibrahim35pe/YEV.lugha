@@ -1,0 +1,9 @@
+import "lib_meta.yev";
+
+@allow(deprecated)
+fn main() -> Int {
+    let w: Widget = Widget::default();
+    println(w.debug());
+    println(widget_size(&w));
+    return 0;
+}

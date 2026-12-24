@@ -1,0 +1,1 @@
+error[E205]: use of deprecated function `old_fn`: use new_fn

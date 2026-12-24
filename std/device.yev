@@ -1,0 +1,392 @@
+// YEV device engine (written in YEV): reads the real machine the
+// program is running on -- CPU, memory, uptime, load, hostname,
+// kernel and OS name -- from Linux /proc and /etc/os-release, plus
+// the process environment. Nothing is invented: a value that
+// cannot be read is -1 (numbers) or "" (text), so callers can
+// tell "unknown" from a real zero.
+//
+// Honest scope: this is host/system information on Linux. There
+// are no sensors (battery, GPS, accelerometer), no display or
+// input devices, and no non-Linux backend yet; on a system
+// without /proc every reading reports unknown.
+
+struct DeviceInfo {
+    cpu_count: Int,
+    cpu_model: String,
+    mem_total_kb: Int,
+    mem_available_kb: Int,
+    mem_free_kb: Int,
+    uptime_seconds: Int,
+    load1_milli: Int,
+    load5_milli: Int,
+    load15_milli: Int,
+    hostname: String,
+    kernel_release: String,
+    os_name: String
+}
+
+fn device_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+// Whole file as text, "" when unreadable. /proc files report size
+// 0 but read_file reads to EOF, so they work.
+fn device_read(path: &String) -> String {
+    match read_file(path) {
+        Ok(content) => {
+            return content;
+        },
+        Err(e) => {
+            return "";
+        }
+    };
+}
+fn device_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+fn device_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && device_is_space(s.byte_at(start)) {
+        start = start + 1;
+    }
+    while end > start && device_is_space(s.byte_at(end - 1)) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+// First line of a file, trimmed (hostname / kernel release).
+fn device_first_line(path: &String) -> String {
+    let content = device_read(path);
+    var end = 0;
+    while end < content.len() && content.byte_at(end) != 10 {
+        end = end + 1;
+    }
+    let line = content.slice(0, end);
+    return device_trim(&line);
+}
+// Parse an unsigned integer starting at or after `from`, skipping
+// leading spaces/tabs/colons. -1 when no digits are found. Stops
+// at the first non-digit (so "1234 kB" parses as 1234).
+fn device_parse_uint_from(s: &String, from: Int) -> Int {
+    var i = from;
+    while i < s.len() && (s.byte_at(i) == 32 || s.byte_at(i) == 9
+        || s.byte_at(i) == 58) {
+        i = i + 1;
+    }
+    if i >= s.len() || s.byte_at(i) < 48 || s.byte_at(i) > 57 {
+        return 0 - 1;
+    }
+    var value = 0;
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        // Saturate instead of overflowing on absurd inputs.
+        if value > 922337203685477580 {
+            value = 9223372036854775807;
+        } else {
+            value = value * 10 + (s.byte_at(i) - 48);
+        }
+        i = i + 1;
+    }
+    return value;
+}
+// Parse a decimal like "0.44" or "2932.71" at/after `from` into
+// milli-units (440, 2932710), truncating past 3 fraction digits.
+// -1 when malformed. Used for load averages and uptime so no
+// Float rounding hides in the readings.
+fn device_parse_milli_from(s: &String, from: Int) -> Int {
+    var i = from;
+    while i < s.len() && device_is_space(s.byte_at(i)) {
+        i = i + 1;
+    }
+    let whole = device_parse_uint_from(s, i);
+    if whole < 0 {
+        return 0 - 1;
+    }
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        i = i + 1;
+    }
+    var frac_milli = 0;
+    if i < s.len() && s.byte_at(i) == 46 {
+        i = i + 1;
+        var place = 100;
+        while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+            if place > 0 {
+                frac_milli = frac_milli + (s.byte_at(i) - 48) * place;
+                place = place / 10;
+            }
+            i = i + 1;
+        }
+    }
+    if whole > 9223372036854775 {
+        return 9223372036854775807;
+    }
+    return whole * 1000 + frac_milli;
+}
+// Value after "label:" on its own line (meminfo / cpuinfo style),
+// trimmed; "" when the label is absent. The label must start a
+// line, so "MemTotal" never matches inside another word.
+fn device_label_value(content: &String, label: &String) -> String {
+    var line_start = 0;
+    while line_start < content.len() {
+        var line_end = line_start;
+        while line_end < content.len() && content.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        if line_end - line_start > label.len()
+            && content.slice(line_start, line_start + label.len()) == label {
+            var i = line_start + label.len();
+            while i < line_end && (content.byte_at(i) == 32
+                || content.byte_at(i) == 9) {
+                i = i + 1;
+            }
+            if i < line_end && content.byte_at(i) == 58 {
+                let raw = content.slice(i + 1, line_end);
+                return device_trim(&raw);
+            }
+        }
+        line_start = line_end + 1;
+    }
+    return "";
+}
+fn device_meminfo_kb(label: &String) -> Int {
+    let content = device_read(&"/proc/meminfo");
+    if content.len() == 0 {
+        return 0 - 1;
+    }
+    let value = device_label_value(&content, label);
+    if value.len() == 0 {
+        return 0 - 1;
+    }
+    return device_parse_uint_from(&value, 0);
+}
+fn device_mem_total_kb() -> Int {
+    return device_meminfo_kb(&"MemTotal");
+}
+fn device_mem_available_kb() -> Int {
+    return device_meminfo_kb(&"MemAvailable");
+}
+fn device_mem_free_kb() -> Int {
+    return device_meminfo_kb(&"MemFree");
+}
+// Used memory as per-mille of total (0..1000), from
+// MemAvailable (the kernel's own estimate of what can be used
+// without swapping). -1 when unknown.
+fn device_mem_used_per_mille() -> Int {
+    let total = device_mem_total_kb();
+    let available = device_mem_available_kb();
+    if total <= 0 || available < 0 {
+        return 0 - 1;
+    }
+    var used = total - available;
+    if used < 0 {
+        used = 0;
+    }
+    return used * 1000 / total;
+}
+// Logical CPUs: "processor" entries in /proc/cpuinfo, falling
+// back to cpuN lines in /proc/stat. -1 when neither is readable.
+fn device_cpu_count() -> Int {
+    let info = device_read(&"/proc/cpuinfo");
+    if info.len() > 0 {
+        var count = 0;
+        var line_start = 0;
+        while line_start < info.len() {
+            var line_end = line_start;
+            while line_end < info.len() && info.byte_at(line_end) != 10 {
+                line_end = line_end + 1;
+            }
+            if line_end - line_start >= 9
+                && info.slice(line_start, line_start + 9) == "processor" {
+                count = count + 1;
+            }
+            line_start = line_end + 1;
+        }
+        if count > 0 {
+            return count;
+        }
+    }
+    let stat = device_read(&"/proc/stat");
+    if stat.len() > 0 {
+        var count = 0;
+        var line_start = 0;
+        while line_start < stat.len() {
+            var line_end = line_start;
+            while line_end < stat.len() && stat.byte_at(line_end) != 10 {
+                line_end = line_end + 1;
+            }
+            // "cpu0 ", "cpu1 ", ... but not the aggregate "cpu ".
+            if line_end - line_start > 4
+                && stat.slice(line_start, line_start + 3) == "cpu"
+                && stat.byte_at(line_start + 3) >= 48
+                && stat.byte_at(line_start + 3) <= 57 {
+                count = count + 1;
+            }
+            line_start = line_end + 1;
+        }
+        if count > 0 {
+            return count;
+        }
+    }
+    return 0 - 1;
+}
+fn device_cpu_model() -> String {
+    let info = device_read(&"/proc/cpuinfo");
+    if info.len() == 0 {
+        return "";
+    }
+    let model = device_label_value(&info, &"model name");
+    if model.len() > 0 {
+        return model;
+    }
+    // ARM /proc/cpuinfo has no "model name"; "Model" or "Hardware"
+    // are the closest real fields there.
+    let arm_model = device_label_value(&info, &"Model");
+    if arm_model.len() > 0 {
+        return arm_model;
+    }
+    return device_label_value(&info, &"Hardware");
+}
+// Seconds since boot (floor), from /proc/uptime. -1 unknown.
+fn device_uptime_seconds() -> Int {
+    let content = device_read(&"/proc/uptime");
+    if content.len() == 0 {
+        return 0 - 1;
+    }
+    let milli = device_parse_milli_from(&content, 0);
+    if milli < 0 {
+        return 0 - 1;
+    }
+    return milli / 1000;
+}
+// Load average in milli-units: which is 1, 5 or 15 (minutes);
+// anything else, or an unreadable /proc/loadavg, gives -1.
+fn device_load_milli(which: Int) -> Int {
+    var field = 0 - 1;
+    if which == 1 { field = 0; }
+    if which == 5 { field = 1; }
+    if which == 15 { field = 2; }
+    if field < 0 {
+        return 0 - 1;
+    }
+    let content = device_read(&"/proc/loadavg");
+    if content.len() == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    var seen = 0;
+    while seen < field {
+        while i < content.len() && !device_is_space(content.byte_at(i)) {
+            i = i + 1;
+        }
+        while i < content.len() && device_is_space(content.byte_at(i)) {
+            i = i + 1;
+        }
+        seen = seen + 1;
+    }
+    return device_parse_milli_from(&content, i);
+}
+fn device_hostname() -> String {
+    let name = device_first_line(&"/proc/sys/kernel/hostname");
+    if name.len() > 0 {
+        return name;
+    }
+    return device_first_line(&"/etc/hostname");
+}
+fn device_kernel_release() -> String {
+    return device_first_line(&"/proc/sys/kernel/osrelease");
+}
+// PRETTY_NAME from /etc/os-release (quotes stripped), else NAME.
+fn device_os_name() -> String {
+    let content = device_read(&"/etc/os-release");
+    if content.len() == 0 {
+        return "";
+    }
+    var keys: List<String> = ["PRETTY_NAME", "NAME"];
+    var k = 0;
+    while k < keys.len() {
+        var line_start = 0;
+        while line_start < content.len() {
+            var line_end = line_start;
+            while line_end < content.len()
+                && content.byte_at(line_end) != 10 {
+                line_end = line_end + 1;
+            }
+            let key = &keys[k];
+            if line_end - line_start > key.len()
+                && content.slice(line_start, line_start + key.len()) == key
+                && content.byte_at(line_start + key.len()) == 61 {
+                var value = content.slice(line_start + key.len() + 1,
+                                          line_end);
+                value = device_trim(&value);
+                if value.len() >= 2 && value.byte_at(0) == 34
+                    && value.byte_at(value.len() - 1) == 34 {
+                    value = value.slice(1, value.len() - 1);
+                }
+                if value.len() > 0 {
+                    return value;
+                }
+            }
+            line_start = line_end + 1;
+        }
+        k = k + 1;
+    }
+    return "";
+}
+// Environment of this process (the env builtin, named here so
+// device code has one obvious entry point).
+fn device_env(name: &String) -> Option<String> {
+    return env(name);
+}
+fn device_env_or(name: &String, fallback: &String) -> String {
+    match env(name) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return device_copy(fallback);
+        }
+    };
+}
+fn device_now_ms() -> Int {
+    return time_ms();
+}
+// One snapshot of everything above. Each field is read fresh;
+// fields are not guaranteed mutually simultaneous.
+fn device_info() -> DeviceInfo {
+    return DeviceInfo {
+        cpu_count: device_cpu_count(),
+        cpu_model: device_cpu_model(),
+        mem_total_kb: device_mem_total_kb(),
+        mem_available_kb: device_mem_available_kb(),
+        mem_free_kb: device_mem_free_kb(),
+        uptime_seconds: device_uptime_seconds(),
+        load1_milli: device_load_milli(1),
+        load5_milli: device_load_milli(5),
+        load15_milli: device_load_milli(15),
+        hostname: device_hostname(),
+        kernel_release: device_kernel_release(),
+        os_name: device_os_name()
+    };
+}
+fn device_summary() -> String {
+    let info = device_info();
+    var out = "cpu_count=";
+    out += to_string(info.cpu_count);
+    out += "\ncpu_model=";
+    out += &info.cpu_model;
+    out += "\nmem_total_kb=";
+    out += to_string(info.mem_total_kb);
+    out += "\nmem_available_kb=";
+    out += to_string(info.mem_available_kb);
+    out += "\nuptime_seconds=";
+    out += to_string(info.uptime_seconds);
+    out += "\nload1_milli=";
+    out += to_string(info.load1_milli);
+    out += "\nhostname=";
+    out += &info.hostname;
+    out += "\nkernel=";
+    out += &info.kernel_release;
+    out += "\nos=";
+    out += &info.os_name;
+    out += "\n";
+    return out;
+}

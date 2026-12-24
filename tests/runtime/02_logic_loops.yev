@@ -1,0 +1,25 @@
+fn side() -> Bool {
+    println("side");
+    return true;
+}
+
+fn main() -> Int {
+    let a: Bool = false && side();
+    let b: Bool = true || side();
+    var sum: Int = 0;
+    for i in 0..10 {
+        if i == 3 {
+            continue;
+        }
+        if i == 7 {
+            break;
+        }
+        sum = sum + i;
+    }
+    println(a);
+    println(b);
+    println(sum);
+    let label: String = if sum > 10 { "big" } else { "small" };
+    println(label);
+    return 0;
+}

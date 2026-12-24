@@ -1,0 +1,4 @@
+# Signing keys are generated locally and kept across builds so APK
+# updates install over previous ones; never commit them.
+debug.keystore
+*.keystore

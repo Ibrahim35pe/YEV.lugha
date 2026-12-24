@@ -1,0 +1,8 @@
+fn f(a: &mut List<Int>, b: &List<Int>) -> Unit {
+}
+
+fn main() -> Int {
+    var xs: List<Int> = [1];
+    f(&mut xs, &xs);
+    return 0;
+}

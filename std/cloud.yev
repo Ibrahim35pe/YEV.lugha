@@ -1,0 +1,639 @@
+// YEV cloud engine (written in YEV): an HTTP/1.1 client for
+// simple cloud-style services, over the TCP syscalls, with
+// bounded retries (exponential backoff) and HMAC-SHA256 request
+// signing. Responses may be Content-Length or chunked; both are
+// decoded. One request per connection (Connection: close).
+//
+// Signing: when a secret is configured, every request carries
+//   X-Yev-Timestamp: <unix ms>
+//   X-Yev-Signature: sha256=<HMAC-SHA256 hex>
+// over the canonical string "METHOD\nPATH\nTIMESTAMP\nBODY"
+// (cloud_canonical), so a server holding the same secret can
+// verify method, path, freshness and body. An API key, when set,
+// is sent as X-Api-Key.
+//
+// Honest limits: plain HTTP only -- there is no TLS in the
+// runtime, so https:// URLs are rejected explicitly rather than
+// silently downgraded; do not send secrets over untrusted
+// networks. There is also no socket timeout builtin, so a peer
+// that accepts and then never answers can block a request; the
+// retry policy covers connect failures, empty replies, 429 and
+// 5xx, which are the failures a client can actually observe here.
+
+import "hash.yev";
+import "http.yev";
+
+struct CloudClient {
+    host: String,
+    port: Int,
+    base_path: String,
+    api_key: String,
+    secret: String,
+    max_retries: Int,
+    backoff_ms: Int,
+    requests: Int,
+    retries: Int
+}
+struct CloudResponse {
+    ok: Bool,
+    status: Int,
+    body: String,
+    error: String,
+    attempts: Int
+}
+struct CloudUrl {
+    ok: Bool,
+    host: String,
+    port: Int,
+    path: String,
+    tls: Bool,
+    error: String
+}
+struct CloudClientResult {
+    ok: Bool,
+    client: CloudClient,
+    error: String
+}
+
+fn cloud_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cloud_client_new(host: &String, port: Int) -> CloudClient {
+    return CloudClient {
+        host: cloud_copy(host), port: port, base_path: "",
+        api_key: "", secret: "",
+        max_retries: 2, backoff_ms: 50,
+        requests: 0, retries: 0
+    };
+}
+// Configure credentials and retry policy. max_retries is clamped
+// to 0..10 and backoff_ms to 0..60000; values outside are clamped,
+// not silently kept.
+fn cloud_configure(client: &mut CloudClient, api_key: &String,
+                   secret: &String, max_retries: Int,
+                   backoff_ms: Int) -> Unit {
+    client.api_key = cloud_copy(api_key);
+    client.secret = cloud_copy(secret);
+    var retries = max_retries;
+    if retries < 0 { retries = 0; }
+    if retries > 10 { retries = 10; }
+    client.max_retries = retries;
+    var backoff = backoff_ms;
+    if backoff < 0 { backoff = 0; }
+    if backoff > 60000 { backoff = 60000; }
+    client.backoff_ms = backoff;
+}
+
+// ---------- URL parsing ----------
+fn cloud_parse_url(url: &String) -> CloudUrl {
+    var rest = "";
+    var tls = false;
+    var default_port = 80;
+    if url.starts_with(&"http://") {
+        rest = url.slice(7, url.len());
+    } else if url.starts_with(&"https://") {
+        rest = url.slice(8, url.len());
+        tls = true;
+        default_port = 443;
+    } else {
+        return CloudUrl {
+            ok: false, host: "", port: 0, path: "", tls: false,
+            error: "url must start with http:// or https://"
+        };
+    }
+    var authority_end = 0;
+    while authority_end < rest.len() && rest.byte_at(authority_end) != 47 {
+        authority_end = authority_end + 1;
+    }
+    let authority = rest.slice(0, authority_end);
+    var path = "/";
+    if authority_end < rest.len() {
+        path = rest.slice(authority_end, rest.len());
+    }
+    if authority.len() == 0 {
+        return CloudUrl {
+            ok: false, host: "", port: 0, path: "", tls: tls,
+            error: "url has no host"
+        };
+    }
+    var colon = 0 - 1;
+    var i = 0;
+    while i < authority.len() {
+        if authority.byte_at(i) == 58 {
+            colon = i;
+        }
+        i = i + 1;
+    }
+    var host = cloud_copy(&authority);
+    var port = default_port;
+    if colon >= 0 {
+        host = authority.slice(0, colon);
+        let port_text = authority.slice(colon + 1, authority.len());
+        if port_text.len() == 0 {
+            return CloudUrl {
+                ok: false, host: "", port: 0, path: "", tls: tls,
+                error: "url has an empty port"
+            };
+        }
+        port = 0;
+        i = 0;
+        while i < port_text.len() {
+            let b = port_text.byte_at(i);
+            if b < 48 || b > 57 {
+                return CloudUrl {
+                    ok: false, host: "", port: 0, path: "", tls: tls,
+                    error: "url port is not a number"
+                };
+            }
+            port = port * 10 + (b - 48);
+            if port > 65535 {
+                return CloudUrl {
+                    ok: false, host: "", port: 0, path: "", tls: tls,
+                    error: "url port out of range"
+                };
+            }
+            i = i + 1;
+        }
+        if port == 0 {
+            return CloudUrl {
+                ok: false, host: "", port: 0, path: "", tls: tls,
+                error: "url port out of range"
+            };
+        }
+    }
+    if host.len() == 0 {
+        return CloudUrl {
+            ok: false, host: "", port: 0, path: "", tls: tls,
+            error: "url has no host"
+        };
+    }
+    return CloudUrl {
+        ok: true, host: host, port: port, path: path, tls: tls,
+        error: ""
+    };
+}
+// Client for a base URL like http://127.0.0.1:8080/api . https is
+// refused (no TLS in the runtime), never downgraded to http.
+fn cloud_client_from_url(url: &String) -> CloudClientResult {
+    let parsed = cloud_parse_url(url);
+    if !parsed.ok {
+        return CloudClientResult {
+            ok: false, client: cloud_client_new(&"", 0),
+            error: cloud_copy(&parsed.error)
+        };
+    }
+    if parsed.tls {
+        return CloudClientResult {
+            ok: false, client: cloud_client_new(&"", 0),
+            error: "https is not supported (no TLS in the runtime)"
+        };
+    }
+    var client = cloud_client_new(&parsed.host, parsed.port);
+    if parsed.path != "/" {
+        client.base_path = cloud_copy(&parsed.path);
+    }
+    return CloudClientResult { ok: true, client: client, error: "" };
+}
+
+// ---------- HMAC-SHA256 signing ----------
+fn cloud_hex_bytes(bytes: &List<Int>) -> String {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        out += digits.slice(bytes[i] / 16, bytes[i] / 16 + 1);
+        out += digits.slice(bytes[i] % 16, bytes[i] % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+// HMAC-SHA256 (RFC 2104) as lowercase hex.
+fn cloud_hmac_sha256_hex(secret: &String, message: &String) -> String {
+    var key: List<Int> = [];
+    var i = 0;
+    if secret.len() > 64 {
+        key = sha256_digest(secret);
+    } else {
+        while i < secret.len() {
+            key.push(secret.byte_at(i));
+            i = i + 1;
+        }
+    }
+    while key.len() < 64 {
+        key.push(0);
+    }
+    var inner = "";
+    var outer = "";
+    i = 0;
+    while i < 64 {
+        inner += byte_string(key[i] ^ 54);
+        outer += byte_string(key[i] ^ 92);
+        i = i + 1;
+    }
+    inner += message;
+    let inner_digest = sha256_digest(&inner);
+    i = 0;
+    while i < inner_digest.len() {
+        outer += byte_string(inner_digest[i]);
+        i = i + 1;
+    }
+    return cloud_hex_bytes(&sha256_digest(&outer));
+}
+fn cloud_canonical(method: &String, path: &String, timestamp: Int,
+                   body: &String) -> String {
+    var out = cloud_copy(method);
+    out += "\n";
+    out += path;
+    out += "\n";
+    out += to_string(timestamp);
+    out += "\n";
+    out += body;
+    return out;
+}
+fn cloud_sign(secret: &String, method: &String, path: &String,
+              timestamp: Int, body: &String) -> String {
+    let canonical = cloud_canonical(method, path, timestamp, body);
+    return cloud_hmac_sha256_hex(secret, &canonical);
+}
+// Length-checked comparison that does not exit at the first
+// differing byte.
+fn cloud_signature_valid(secret: &String, method: &String,
+                         path: &String, timestamp: Int,
+                         body: &String, signature: &String) -> Bool {
+    let expected = cloud_sign(secret, method, path, timestamp, body);
+    if expected.len() != signature.len() {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < expected.len() {
+        diff = diff | (expected.byte_at(i) ^ signature.byte_at(i));
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// ---------- request/response ----------
+fn cloud_header_safe(value: &String) -> Bool {
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b < 33 || b > 126 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn cloud_method_valid(method: &String) -> Bool {
+    if method.len() == 0 || method.len() > 16 {
+        return false;
+    }
+    var i = 0;
+    while i < method.len() {
+        let b = method.byte_at(i);
+        if b < 65 || b > 90 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Retryable: no response at all (status 0), 429, or 5xx. Other
+// 4xx are the caller's fault and are returned immediately.
+fn cloud_should_retry(status: Int) -> Bool {
+    return status == 0 || status == 429 || status >= 500;
+}
+fn cloud_full_path(client: &CloudClient, path: &String) -> String {
+    if client.base_path.len() == 0 {
+        return cloud_copy(path);
+    }
+    var base = cloud_copy(&client.base_path);
+    if base.ends_with(&"/") {
+        base = base.slice(0, base.len() - 1);
+    }
+    return base + path;
+}
+fn cloud_build_request(client: &CloudClient, method: &String,
+                       path: &String, body: &String,
+                       timestamp: Int) -> String {
+    var out = cloud_copy(method);
+    out += " ";
+    out += path;
+    out += " HTTP/1.1\r\nHost: ";
+    out += &client.host;
+    out += ":";
+    out += to_string(client.port);
+    out += "\r\nConnection: close\r\n";
+    if client.api_key.len() > 0 {
+        out += "X-Api-Key: ";
+        out += &client.api_key;
+        out += "\r\n";
+    }
+    if client.secret.len() > 0 {
+        out += "X-Yev-Timestamp: ";
+        out += to_string(timestamp);
+        out += "\r\nX-Yev-Signature: sha256=";
+        out += cloud_sign(&client.secret, method, path, timestamp, body);
+        out += "\r\n";
+    }
+    if body.len() > 0 || method == &"POST" || method == &"PUT"
+        || method == &"PATCH" {
+        out += "Content-Type: application/octet-stream\r\n";
+        out += "Content-Length: ";
+        out += to_string(body.len());
+        out += "\r\n";
+    }
+    out += "\r\n";
+    out += body;
+    return out;
+}
+// Status code from a response's first line; 0 when malformed.
+fn cloud_response_status(raw: &String) -> Int {
+    var i = 0;
+    while i < raw.len() && raw.byte_at(i) != 32
+        && raw.byte_at(i) != 10 {
+        i = i + 1;
+    }
+    if i >= raw.len() || raw.byte_at(i) != 32 {
+        return 0;
+    }
+    i = i + 1;
+    var status = 0;
+    var digits = 0;
+    while i < raw.len() && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+        status = status * 10 + (raw.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits != 3 {
+        return 0;
+    }
+    return status;
+}
+fn cloud_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    return 0 - 1;
+}
+struct CloudChunked {
+    complete: Bool,
+    valid: Bool,
+    body: String
+}
+// Decode a chunked body. complete=false means more bytes could
+// still finish it; valid=false means it is malformed for good.
+fn cloud_decode_chunked(raw: &String) -> CloudChunked {
+    var pieces: List<String> = [];
+    var i = 0;
+    loop {
+        var line_end = i;
+        while line_end < raw.len() && raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        if line_end >= raw.len() {
+            return CloudChunked {
+                complete: false, valid: true, body: ""
+            };
+        }
+        var size_end = line_end;
+        if size_end > i && raw.byte_at(size_end - 1) == 13 {
+            size_end = size_end - 1;
+        }
+        // Chunk extensions (";name=value") are skipped.
+        var size = 0;
+        var digits = 0;
+        var j = i;
+        var bad = false;
+        while j < size_end && raw.byte_at(j) != 59 {
+            let v = cloud_hex_value(raw.byte_at(j));
+            if v < 0 {
+                bad = true;
+            } else {
+                size = size * 16 + v;
+                digits = digits + 1;
+                if size > 16777216 {
+                    bad = true;
+                }
+            }
+            j = j + 1;
+        }
+        if bad || digits == 0 {
+            return CloudChunked {
+                complete: false, valid: false, body: ""
+            };
+        }
+        let data_start = line_end + 1;
+        if size == 0 {
+            // Terminal chunk; trailers (if any) end at a blank
+            // line, but the body is already complete here.
+            return CloudChunked {
+                complete: true, valid: true,
+                body: http_join_chunks(&pieces)
+            };
+        }
+        if data_start + size > raw.len() {
+            return CloudChunked {
+                complete: false, valid: true, body: ""
+            };
+        }
+        pieces.push(raw.slice(data_start, data_start + size));
+        i = data_start + size;
+        // Chunk data is followed by CRLF (tolerate bare LF).
+        if i < raw.len() && raw.byte_at(i) == 13 {
+            i = i + 1;
+        }
+        if i >= raw.len() {
+            return CloudChunked {
+                complete: false, valid: true, body: ""
+            };
+        }
+        if raw.byte_at(i) != 10 {
+            return CloudChunked {
+                complete: false, valid: false, body: ""
+            };
+        }
+        i = i + 1;
+    }
+    return CloudChunked { complete: false, valid: false, body: "" };
+}
+// Body of a complete raw response; chunked decoded, otherwise
+// Content-Length honoured, otherwise everything after headers.
+fn cloud_response_body(raw: &String) -> String {
+    let header_end = http_header_end(raw);
+    if header_end < 0 {
+        return "";
+    }
+    let rest = raw.slice(header_end, raw.len());
+    let encoding = http_header_value(raw, &"Transfer-Encoding");
+    if encoding.contains(&"chunked") || encoding.contains(&"Chunked") {
+        let decoded = cloud_decode_chunked(&rest);
+        if decoded.valid {
+            return decoded.body;
+        }
+        return "";
+    }
+    let length = http_content_length(raw);
+    if length >= 0 && length < rest.len() {
+        return rest.slice(0, length);
+    }
+    return rest;
+}
+fn cloud_response_complete(raw: &String) -> Bool {
+    let header_end = http_header_end(raw);
+    if header_end < 0 {
+        return false;
+    }
+    let encoding = http_header_value(raw, &"Transfer-Encoding");
+    if encoding.contains(&"chunked") || encoding.contains(&"Chunked") {
+        let rest = raw.slice(header_end, raw.len());
+        let decoded = cloud_decode_chunked(&rest);
+        return decoded.complete || !decoded.valid;
+    }
+    let length = http_content_length(raw);
+    if length >= 0 {
+        return raw.len() >= header_end + length;
+    }
+    return false;
+}
+// One attempt. status 0 + error when no usable response arrived.
+fn cloud_attempt(client: &CloudClient, method: &String,
+                 path: &String, body: &String) -> CloudResponse {
+    let fd: Int = tcp_connect(&client.host, client.port);
+    if fd < 0 {
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "connect failed", attempts: 1
+        };
+    }
+    let request = cloud_build_request(client, method, path, body,
+                                      time_ms());
+    if !tcp_send(fd, &request) {
+        tcp_close(fd);
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "send failed", attempts: 1
+        };
+    }
+    var chunks: List<String> = [];
+    var raw = "";
+    var done = false;
+    while !done {
+        let chunk: String = tcp_recv(fd);
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            chunks.push(chunk);
+            raw = http_join_chunks(&chunks);
+            if raw.len() > 33554432 {
+                done = true;
+            } else if cloud_response_complete(&raw) {
+                done = true;
+            }
+        }
+    }
+    tcp_close(fd);
+    if raw.len() == 0 {
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "empty response", attempts: 1
+        };
+    }
+    let status = cloud_response_status(&raw);
+    if status == 0 {
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "malformed response", attempts: 1
+        };
+    }
+    return CloudResponse {
+        ok: status >= 200 && status < 300,
+        status: status,
+        body: cloud_response_body(&raw),
+        error: "",
+        attempts: 1
+    };
+}
+// Full request with the client's retry policy. ok means a 2xx
+// status; a final 4xx/5xx is returned as-is (ok=false, status
+// set, body preserved) rather than hidden behind an error.
+fn cloud_request(client: &mut CloudClient, method: &String,
+                 path: &String, body: &String) -> CloudResponse {
+    if !cloud_method_valid(method) {
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "invalid method", attempts: 0
+        };
+    }
+    if path.len() == 0 || !path.starts_with(&"/")
+        || !cloud_header_safe(path) {
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "invalid path (must start with / and contain no spaces)",
+            attempts: 0
+        };
+    }
+    if client.host.len() == 0 || !cloud_header_safe(&client.host)
+        || client.port < 1 || client.port > 65535 {
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "invalid host or port", attempts: 0
+        };
+    }
+    if client.api_key.len() > 0 && !cloud_header_safe(&client.api_key) {
+        return CloudResponse {
+            ok: false, status: 0, body: "",
+            error: "invalid api key", attempts: 0
+        };
+    }
+    let full_path = cloud_full_path(client, path);
+    client.requests = client.requests + 1;
+    var attempt = 0;
+    loop {
+        var response = cloud_attempt(client, method, &full_path, body);
+        response.attempts = attempt + 1;
+        if !cloud_should_retry(response.status)
+            || attempt >= client.max_retries {
+            return response;
+        }
+        client.retries = client.retries + 1;
+        var wait = client.backoff_ms;
+        var doublings = attempt;
+        while doublings > 0 && wait < 5000 {
+            wait = wait * 2;
+            doublings = doublings - 1;
+        }
+        if wait > 5000 {
+            wait = 5000;
+        }
+        if wait > 0 {
+            sleep_ms(wait);
+        }
+        attempt = attempt + 1;
+    }
+    return CloudResponse {
+        ok: false, status: 0, body: "", error: "unreachable",
+        attempts: 0
+    };
+}
+fn cloud_get(client: &mut CloudClient, path: &String) -> CloudResponse {
+    return cloud_request(client, &"GET", path, &"");
+}
+fn cloud_post(client: &mut CloudClient, path: &String,
+              body: &String) -> CloudResponse {
+    return cloud_request(client, &"POST", path, body);
+}
+fn cloud_put(client: &mut CloudClient, path: &String,
+             body: &String) -> CloudResponse {
+    return cloud_request(client, &"PUT", path, body);
+}
+fn cloud_delete(client: &mut CloudClient,
+                path: &String) -> CloudResponse {
+    return cloud_request(client, &"DELETE", path, &"");
+}
+// True when GET path answers 2xx (with the retry policy applied).
+fn cloud_health(client: &mut CloudClient, path: &String) -> Bool {
+    let response = cloud_get(client, path);
+    return response.ok;
+}

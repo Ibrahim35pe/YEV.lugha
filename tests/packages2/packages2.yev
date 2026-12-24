@@ -1,0 +1,674 @@
+// Chapter 20.17 packages test: db / geo / game / audio / vision /
+// server (dispatch level; the real socket is driven separately by
+// server_socket.yev + run_tests.py). Self-checking: prints the
+// key results, then "ALL CHECKS PASSED", exit 0. Any failure
+// prints FAIL lines and exits 1.
+// Run: ./target/debug/yevc build tests/packages2/packages2.yev -o /tmp/packages2
+//      /tmp/packages2
+import "../../std/db.yev";
+import "../../std/geo.yev";
+import "../../std/game.yev";
+import "../../std/audio.yev";
+import "../../std/vision.yev";
+import "../../std/server.yev";
+
+struct PkgChecks {
+    passed: Int,
+    failed: Int
+}
+fn pkg_check(c: &mut PkgChecks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn pkg_check_int(c: &mut PkgChecks, name: &String, got: Int,
+                 want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn pkg_check_str(c: &mut PkgChecks, name: &String, got: String,
+                 want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn pkg_check_near(c: &mut PkgChecks, name: &String, got: Float,
+                  want: Float, tol: Float) -> Unit {
+    var diff = got - want;
+    if diff < 0.0 {
+        diff = 0.0 - diff;
+    }
+    if diff <= tol {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+
+// ---- server handlers used by the dispatch checks ----
+fn pkg_hello(req: ServerRequest) -> ServerResponse {
+    return server_ok(&("hello " + server_param(&req, &"name")));
+}
+fn pkg_echo(req: ServerRequest) -> ServerResponse {
+    return server_json(201, &("{\"echo\":\"" + req.body + "\"}"));
+}
+fn pkg_files(req: ServerRequest) -> ServerResponse {
+    return server_ok(&("file:" + server_param(&req, &"*")));
+}
+fn pkg_auth(req: ServerRequest) -> Option<ServerResponse> {
+    if server_header(&req, &"X-Token") == "secret" {
+        return Option::None;
+    }
+    if req.path == "/public" {
+        return Option::None;
+    }
+    return Option::Some(server_text(401, &"unauthorized"));
+}
+fn pkg_public(req: ServerRequest) -> ServerResponse {
+    let q = server_query_param(&req, &"q");
+    return server_ok(&("public q=" + q));
+}
+// ---- game update used by the loop checks ----
+fn pkg_game_update(world: &mut GameWorld, tick: Int) -> Bool {
+    let player = game_nearest(world, 0.0, 0.0, GAME_KIND_PLAYER);
+    if player >= 0 {
+        game_apply_impulse(world, player, 1.0, 0.0);
+    }
+    return tick <= 5;
+}
+
+fn main() -> Int {
+    var c = PkgChecks { passed: 0, failed: 0 };
+
+    // ================= db =================
+    println("== db ==");
+    var db = db_new();
+    pkg_check(&mut c, &"db create", db_create_table(&mut db, &"users",
+        ["id", "name", "score", "vip"]));
+    pkg_check(&mut c, &"db create dup rejected",
+        !db_create_table(&mut db, &"users", ["id"]));
+    pkg_check(&mut c, &"db create dup col rejected",
+        !db_create_table(&mut db, &"bad", ["a", "a"]));
+    db_insert(&mut db, &"users",
+        [db_int(1), db_text(&"ibrahim"), db_float(9.5), db_bool(true)]);
+    db_insert(&mut db, &"users",
+        [db_int(2), db_text(&"sara"), db_float(7.25), db_bool(false)]);
+    db_insert(&mut db, &"users",
+        [db_int(3), db_text(&"omar"), db_int(9), db_null()]);
+    db_insert(&mut db, &"users",
+        [db_int(4), db_text(&"laila\tX\nY"), db_float(9.5), db_bool(true)]);
+    pkg_check(&mut c, &"db wrong width rejected",
+        !db_insert(&mut db, &"users", [db_int(5)]));
+    pkg_check_int(&mut c, &"db row count", db_row_count(&db, &"users"), 4);
+    // SELECT name, score WHERE score >= 9 ORDER BY score DESC LIMIT 2
+    let q = db_limit(db_order_by(
+        db_where(db_select_cols(db_query(&"users"), ["name", "score"]),
+            &"score", DB_OP_GE, db_float(9.0)),
+        &"score", true), 2);
+    let top = db_run(&db, &q);
+    println(db_result_to_string(&top));
+    pkg_check(&mut c, &"db query ok", top.ok);
+    pkg_check_int(&mut c, &"db query rows", top.rows.len(), 2);
+    pkg_check_str(&mut c, &"db query first",
+        db_value_to_string(&top.rows[0][0]), &"ibrahim");
+    // Stable order: the two 9.5 rows keep insertion order.
+    let q2 = db_order_by(db_query(&"users"), &"score", false);
+    let sorted = db_run(&db, &q2);
+    pkg_check_str(&mut c, &"db order asc first",
+        db_value_to_string(&sorted.rows[0][1]), &"sara");
+    pkg_check_str(&mut c, &"db order asc last",
+        db_value_to_string(&sorted.rows[3][1]), &"laila\tX\nY");
+    let q3 = db_offset(db_limit(db_order_by(db_query(&"users"),
+        &"id", false), 1), 2);
+    let page = db_run(&db, &q3);
+    pkg_check_int(&mut c, &"db offset/limit",
+        match db_get_cell(&db, &"users", 2, &"id") {
+            Some(v) => v.i, None => 0 - 1
+        }, 3);
+    pkg_check_str(&mut c, &"db page row",
+        db_value_to_string(&page.rows[0][1]), &"omar");
+    pkg_check_int(&mut c, &"db contains count",
+        db_count_where(&db, &"users", &"name", DB_OP_CONTAINS,
+            db_text(&"a")), 4);
+    pkg_check_int(&mut c, &"db update",
+        db_update_where(&mut db, &"users", &"id", DB_OP_EQ, db_int(2),
+            &"score", db_float(10.0)), 1);
+    pkg_check_int(&mut c, &"db delete",
+        db_delete_where(&mut db, &"users", &"vip", DB_OP_EQ,
+            db_bool(false)), 1);
+    pkg_check_int(&mut c, &"db after delete",
+        db_row_count(&db, &"users"), 3);
+    let bad = db_select_all(&db, &"nope");
+    pkg_check(&mut c, &"db missing table error", !bad.ok);
+    println(db_result_to_string(&bad));
+    let bad_col = db_run(&db,
+        &db_where(db_query(&"users"), &"nope", DB_OP_EQ, db_int(1)));
+    pkg_check(&mut c, &"db missing column error", !bad_col.ok);
+    // Persistence round-trip, incl. escapes and exact floats.
+    db_insert(&mut db, &"users",
+        [db_int(0 - 9223372036854775807 - 1), db_text(&"min"),
+         db_float(1.0 / 3.0), db_bool(false)]);
+    pkg_check(&mut c, &"db save",
+        db_save(&db, &"/tmp/yev-packages2.yevdb"));
+    match db_load(&"/tmp/yev-packages2.yevdb") {
+        Some(db2) => {
+            pkg_check_int(&mut c, &"db loaded rows",
+                db_row_count(&db2, &"users"), 4);
+            let all = db_select_all(&db2, &"users");
+            pkg_check_str(&mut c, &"db loaded escape",
+                db_value_to_string(&all.rows[2][1]), &"laila\tX\nY");
+            let third = db_get_cell(&db2, &"users", 3, &"score");
+            pkg_check(&mut c, &"db float exact roundtrip",
+                match third {
+                    Some(v) => v.f == 1.0 / 3.0, None => false
+                });
+            let min_id = db_get_cell(&db2, &"users", 3, &"id");
+            pkg_check(&mut c, &"db int min roundtrip",
+                match min_id {
+                    Some(v) => v.i == 0 - 9223372036854775807 - 1,
+                    None => false
+                });
+        },
+        None => {
+            pkg_check(&mut c, &"db load", false);
+        }
+    };
+    pkg_check(&mut c, &"db malformed rejected",
+        match db_deserialize(&"YEVDB1\nROW\tI1\n") {
+            Some(v) => false, None => true
+        });
+    // Special floats survive serialisation too.
+    var db3 = db_new();
+    db_create_table(&mut db3, &"f", ["v"]);
+    db_insert(&mut db3, &"f", [db_float(1.0 / 0.0)]);
+    db_insert(&mut db3, &"f", [db_float(0.0 / 0.0)]);
+    db_insert(&mut db3, &"f", [db_float(0.0 - 0.0)]);
+    match db_deserialize(&db_serialize(&db3)) {
+        Some(db4) => {
+            let inf = db_get_cell(&db4, &"f", 0, &"v");
+            pkg_check(&mut c, &"db inf roundtrip", match inf {
+                Some(v) => v.f * 2.0 == v.f && v.f > 0.0, None => false
+            });
+            let nan = db_get_cell(&db4, &"f", 1, &"v");
+            pkg_check(&mut c, &"db nan roundtrip", match nan {
+                Some(v) => db_is_nan(v.f), None => false
+            });
+        },
+        None => {
+            pkg_check(&mut c, &"db special floats load", false);
+        }
+    };
+    pkg_check_str(&mut c, &"db huge float display",
+        db_value_to_string(&db_float(150000000000000000000.0)), &"1.500000e20");
+    pkg_check(&mut c, &"db bad header rejected",
+        match db_deserialize(&"NOPE\n") {
+            Some(v) => false, None => true
+        });
+
+    // ================= geo =================
+    println("== geo ==");
+    let cairo = geo_point(30.0444, 31.2357);
+    let alex = geo_point(31.2001, 29.9187);
+    let dist = geo_haversine_km(&cairo, &alex);
+    print("cairo->alex km: ");
+    println(dist);
+    pkg_check_near(&mut c, &"geo cairo-alex", dist, 179.98, 0.5);
+    pkg_check_near(&mut c, &"geo bearing",
+        geo_bearing_deg(&cairo, &alex), 315.89, 0.5);
+    let origin = geo_point(0.0, 0.0);
+    let east1 = geo_point(0.0, 1.0);
+    pkg_check_near(&mut c, &"geo equator degree",
+        geo_haversine_km(&origin, &east1), 111.195, 0.01);
+    let antipode = geo_point(0.0, 180.0);
+    pkg_check_near(&mut c, &"geo antipodal",
+        geo_haversine_km(&origin, &antipode), 20015.11, 0.5);
+    let west_edge = geo_point(0.0, 179.0);
+    let east_edge = geo_point(0.0, 0.0 - 179.0);
+    pkg_check_near(&mut c, &"geo antimeridian",
+        geo_haversine_km(&west_edge, &east_edge), 222.39, 0.01);
+    let dest = geo_destination(&cairo, 45.0, 100.0);
+    pkg_check_near(&mut c, &"geo destination roundtrip",
+        geo_haversine_km(&cairo, &dest), 100.0, 0.01);
+    let mid = geo_midpoint(&origin, &east1);
+    pkg_check_near(&mut c, &"geo midpoint lon", mid.lon, 0.5, 0.0001);
+    var cities: List<GeoPoint> = [];
+    cities.push(alex);
+    cities.push(cairo);
+    pkg_check_int(&mut c, &"geo nearest",
+        geo_nearest(&cities, &geo_point(30.0, 31.2)), 1);
+    pkg_check_near(&mut c, &"geo normalize lon",
+        geo_normalize_lon(190.0), 0.0 - 170.0, 0.0001);
+    pkg_check_near(&mut c, &"geo clamp lat",
+        geo_point(120.0, 0.0).lat, 90.0, 0.0001);
+    let box = geo_bbox_around(&geo_point(0.0, 179.5), 100.0);
+    pkg_check(&mut c, &"geo bbox antimeridian contains",
+        geo_bbox_contains(&box, &geo_point(0.0, 0.0 - 179.8)));
+    pkg_check(&mut c, &"geo bbox excludes far",
+        !geo_bbox_contains(&box, &geo_point(0.0, 170.0)));
+    pkg_check_str(&mut c, &"geo format",
+        geo_point_to_string(&cairo), &"30.044400,31.235700");
+    pkg_check(&mut c, &"geo within radius",
+        geo_within_radius(&cairo, &alex, 200.0)
+            && !geo_within_radius(&cairo, &alex, 100.0));
+
+    // ================= game =================
+    println("== game ==");
+    var world = game_world_new(100.0, 100.0);
+    game_world_seed(&mut world, 42);
+    let player = game_spawn(&mut world, GAME_KIND_PLAYER,
+        0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 3);
+    let enemy = game_spawn(&mut world, GAME_KIND_ENEMY,
+        5.0, 5.0, 0.0, 0.0, 10.0, 10.0, 2);
+    let pickup = game_spawn(&mut world, GAME_KIND_PICKUP,
+        50.0, 50.0, 0.0, 0.0, 4.0, 4.0, 1);
+    game_set_score_value(&mut world, pickup, 25);
+    let pairs = game_colliding_pairs(&world);
+    pkg_check_int(&mut c, &"game collision pairs", pairs.len(), 2);
+    pkg_check(&mut c, &"game pair ids",
+        pairs[0] == player && pairs[1] == enemy);
+    pkg_check_int(&mut c, &"game collect",
+        game_collect(&mut world, pickup), 25);
+    pkg_check_int(&mut c, &"game double collect",
+        game_collect(&mut world, pickup), 0);
+    pkg_check_int(&mut c, &"game score", world.score, 25);
+    pkg_check_int(&mut c, &"game damage",
+        game_damage(&mut world, enemy, 2), 0);
+    pkg_check(&mut c, &"game enemy dead", !game_is_alive(&world, enemy));
+    // Bounce: at the right wall moving right.
+    game_teleport(&mut world, player, 90.0, 0.0);
+    game_set_velocity(&mut world, player, 20.0, 0.0);
+    game_step(&mut world, 1.0);
+    match game_get(&world, player) {
+        Some(e) => {
+            pkg_check_near(&mut c, &"game bounce x", e.x, 90.0, 0.001);
+            pkg_check_near(&mut c, &"game bounce vx", e.vx, 0.0 - 20.0, 0.001);
+        },
+        None => {
+            pkg_check(&mut c, &"game get player", false);
+        }
+    };
+    // Gravity.
+    var gworld = game_world_new(100.0, 1000.0);
+    gworld.gravity = 10.0;
+    let ball = game_spawn(&mut gworld, GAME_KIND_CUSTOM,
+        0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 1);
+    game_step(&mut gworld, 0.5);
+    match game_get(&gworld, ball) {
+        Some(e) => {
+            pkg_check_near(&mut c, &"game gravity vy", e.vy, 5.0, 0.001);
+            pkg_check_near(&mut c, &"game gravity y", e.y, 2.5, 0.001);
+        },
+        None => {
+            pkg_check(&mut c, &"game get ball", false);
+        }
+    };
+    // Loop: 5 ticks of impulse+step from rest, dt=1:
+    // vx after ticks 1..5, x = 1+2+3+4+5 = 15 (plus bounce clamp
+    // never reached: world is wide).
+    var lworld = game_world_new(10000.0, 100.0);
+    let runner = game_spawn(&mut lworld, GAME_KIND_PLAYER,
+        0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 1);
+    let ran = game_run(&mut lworld, 100, 1.0, pkg_game_update);
+    pkg_check_int(&mut c, &"game loop ticks", ran, 5);
+    match game_get(&lworld, runner) {
+        Some(e) => {
+            pkg_check_near(&mut c, &"game loop x", e.x, 15.0, 0.001);
+        },
+        None => {
+            pkg_check(&mut c, &"game get runner", false);
+        }
+    };
+    let timed = game_run_timed(&mut lworld, 3, 200, pkg_game_update);
+    pkg_check_int(&mut c, &"game timed loop", timed, 3);
+    // Deterministic RNG.
+    var w1 = game_world_new(10.0, 10.0);
+    var w2 = game_world_new(10.0, 10.0);
+    game_world_seed(&mut w1, 7);
+    game_world_seed(&mut w2, 7);
+    pkg_check(&mut c, &"game rng deterministic",
+        game_rand_range(&mut w1, 0, 1000000)
+            == game_rand_range(&mut w2, 0, 1000000));
+    // ASCII render.
+    var rworld = game_world_new(40.0, 20.0);
+    game_spawn(&mut rworld, GAME_KIND_PLAYER, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 1);
+    game_spawn(&mut rworld, GAME_KIND_ENEMY, 30.0, 10.0, 0.0, 0.0, 10.0, 10.0, 1);
+    let art = game_render_ascii(&rworld, 4, 2);
+    println(art);
+    pkg_check_str(&mut c, &"game render", art, &"@   \n   E");
+
+    // Walls do not move, even with velocity and gravity.
+    var wworld = game_world_new(100.0, 100.0);
+    wworld.gravity = 50.0;
+    let wall = game_spawn(&mut wworld, GAME_KIND_WALL,
+        10.0, 10.0, 5.0, 5.0, 10.0, 10.0, 99);
+    game_step(&mut wworld, 1.0);
+    match game_get(&wworld, wall) {
+        Some(e) => {
+            pkg_check(&mut c, &"game wall static", e.x == 10.0 && e.y == 10.0);
+        },
+        None => {
+            pkg_check(&mut c, &"game get wall", false);
+        }
+    };
+
+    // ================= audio =================
+    println("== audio ==");
+    let tone = audio_tone(440.0, 100, 8000, 500, AUDIO_WAVE_SINE);
+    pkg_check_int(&mut c, &"audio frames", audio_frames(&tone), 800);
+    pkg_check_int(&mut c, &"audio duration", audio_duration_ms(&tone), 100);
+    let peak = audio_peak(&tone);
+    print("sine peak: ");
+    println(peak);
+    pkg_check(&mut c, &"audio sine peak",
+        peak > 16000 && peak <= 16384);
+    let rms = audio_rms(&tone);
+    pkg_check(&mut c, &"audio sine rms", rms > 11000 && rms < 12000);
+    let square = audio_tone(100.0, 10, 8000, 1000, AUDIO_WAVE_SQUARE);
+    pkg_check_int(&mut c, &"audio square peak", audio_peak(&square), 32767);
+    pkg_check_near(&mut c, &"audio note A4", audio_note_freq(69), 440.0, 0.001);
+    pkg_check_near(&mut c, &"audio note C4",
+        audio_note_freq(60), 261.626, 0.01);
+    let mixed = audio_mix(&tone, &tone, 500, 500);
+    pkg_check_int(&mut c, &"audio mix peak", audio_peak(&mixed), peak);
+    let quiet = audio_gain(&tone, 100);
+    pkg_check(&mut c, &"audio gain", audio_peak(&quiet) < peak / 5);
+    let env = audio_envelope(&tone, 50, 0, 1000, 0);
+    pkg_check_int(&mut c, &"audio envelope start", env.samples[0], 0);
+    let melody = audio_melody(&[60, 64, 67, 0 - 1, 72], 50, 8000,
+        500, AUDIO_WAVE_TRIANGLE);
+    pkg_check_int(&mut c, &"audio melody ms",
+        audio_duration_ms(&melody), 250);
+    let stereo = audio_stereo(&tone, &tone);
+    pkg_check_int(&mut c, &"audio stereo frames",
+        audio_frames(&stereo), 800);
+    let left = audio_channel(&stereo, 0);
+    pkg_check(&mut c, &"audio channel roundtrip",
+        left.samples[10] == tone.samples[10]);
+    pkg_check(&mut c, &"audio wav save",
+        audio_wav_save(&"/tmp/yev-packages2.wav", &melody));
+    match audio_wav_load(&"/tmp/yev-packages2.wav") {
+        Some(back) => {
+            pkg_check_int(&mut c, &"audio wav rate", back.sample_rate, 8000);
+            pkg_check_int(&mut c, &"audio wav frames",
+                audio_frames(&back), audio_frames(&melody));
+            pkg_check(&mut c, &"audio wav sample exact",
+                back.samples[100] == melody.samples[100]);
+        },
+        None => {
+            pkg_check(&mut c, &"audio wav load", false);
+        }
+    };
+    pkg_check(&mut c, &"audio wav garbage rejected",
+        match audio_wav_decode(&"not a wav file at all........") {
+            Some(v) => false, None => true
+        });
+    // 8-bit WAV decoding (unsigned, centred on 128): hand-build
+    // a 4-sample file: 128, 255, 0, 192 -> 0, 32512, -32768, 16384.
+    var wav8 = "RIFF" + audio_u32le(36 + 4) + "WAVEfmt "
+        + audio_u32le(16) + audio_u16le(1) + audio_u16le(1)
+        + audio_u32le(8000) + audio_u32le(8000) + audio_u16le(1)
+        + audio_u16le(8) + "data" + audio_u32le(4)
+        + byte_string(128) + byte_string(255)
+        + byte_string(0) + byte_string(192);
+    match audio_wav_decode(&wav8) {
+        Some(back8) => {
+            pkg_check(&mut c, &"audio wav 8-bit",
+                back8.samples[0] == 0 && back8.samples[1] == 32512
+                    && back8.samples[2] == 0 - 32768
+                    && back8.samples[3] == 16384);
+        },
+        None => {
+            pkg_check(&mut c, &"audio wav 8-bit decode", false);
+        }
+    };
+    let normalized = audio_normalize(&quiet, 1000);
+    pkg_check(&mut c, &"audio normalize",
+        audio_peak(&normalized) > 32000);
+
+    // ================= vision =================
+    println("== vision ==");
+    var rows: List<List<Int> > = [];
+    rows.push([0, 0, 0, 0, 0]);
+    rows.push([0, 0, 255, 255, 255]);
+    rows.push([0, 0, 255, 255, 255]);
+    rows.push([0, 0, 255, 255, 255]);
+    rows.push([0, 0, 0, 0, 0]);
+    let img = vision_from_rows(&rows);
+    pkg_check_int(&mut c, &"vision width", img.width, 5);
+    pkg_check_int(&mut c, &"vision get", vision_get(&img, 2, 2), 255);
+    pkg_check_int(&mut c, &"vision get oob", vision_get(&img, 9, 9), 0 - 1);
+    let binary = vision_threshold(&img, 128);
+    pkg_check_int(&mut c, &"vision threshold on",
+        vision_get(&binary, 4, 2), 255);
+    pkg_check_int(&mut c, &"vision threshold off",
+        vision_get(&binary, 0, 2), 0);
+    let edges = vision_edge_sobel(&img);
+    print("sobel at step: ");
+    println(vision_get(&edges, 1, 2));
+    pkg_check_int(&mut c, &"vision sobel step",
+        vision_get(&edges, 1, 2), 255);
+    pkg_check_int(&mut c, &"vision sobel flat",
+        vision_get(&edges, 4, 2), 0);
+    var dot_rows: List<List<Int> > = [];
+    dot_rows.push([0, 0, 0]);
+    dot_rows.push([0, 90, 0]);
+    dot_rows.push([0, 0, 0]);
+    let dot = vision_from_rows(&dot_rows);
+    let blurred = vision_blur_box(&dot, 1);
+    pkg_check_int(&mut c, &"vision box blur centre",
+        vision_get(&blurred, 1, 1), 10);
+    let gauss = vision_blur_gaussian3(&dot);
+    pkg_check_int(&mut c, &"vision gaussian centre",
+        vision_get(&gauss, 1, 1), 23);
+    pkg_check_int(&mut c, &"vision mean", vision_mean(&dot), 10);
+    let hist = vision_histogram(&dot);
+    pkg_check_int(&mut c, &"vision histogram", hist[0], 8);
+    let otsu = vision_otsu_threshold(&img);
+    pkg_check(&mut c, &"vision otsu range", otsu >= 1 && otsu <= 255);
+    let otsu_bin = vision_binarize_otsu(&img);
+    pkg_check_int(&mut c, &"vision otsu binarize",
+        vision_get(&otsu_bin, 2, 2), 255);
+    let inverted = vision_invert(&dot);
+    pkg_check_int(&mut c, &"vision invert",
+        vision_get(&inverted, 1, 1), 165);
+    let bright = vision_brightness(&dot, 300);
+    pkg_check_int(&mut c, &"vision brightness clamp",
+        vision_get(&bright, 1, 1), 255);
+    let flipped = vision_flip_horizontal(&img);
+    pkg_check_int(&mut c, &"vision flip", vision_get(&flipped, 0, 2), 255);
+    let rotated = vision_rotate90(&img);
+    pkg_check(&mut c, &"vision rotate dims",
+        rotated.width == 5 && rotated.height == 5);
+    let cropped = vision_crop(&img, 2, 1, 3, 3);
+    pkg_check_int(&mut c, &"vision crop mean", vision_mean(&cropped), 255);
+    let small = vision_resize_nearest(&img, 10, 10);
+    pkg_check_int(&mut c, &"vision resize", small.width, 10);
+    pkg_check_int(&mut c, &"vision luma white",
+        vision_luma(255, 255, 255), 255);
+    let art2 = vision_to_ascii(&binary);
+    println(art2);
+    pkg_check_str(&mut c, &"vision ascii", art2,
+        &"     \n  @@@\n  @@@\n  @@@\n     ");
+    pkg_check(&mut c, &"vision pgm save",
+        vision_save_pgm(&"/tmp/yev-packages2.pgm", &img));
+    match vision_load_pgm(&"/tmp/yev-packages2.pgm") {
+        Some(back) => {
+            pkg_check(&mut c, &"vision pgm roundtrip",
+                back.width == 5 && vision_get(&back, 2, 2) == 255
+                    && vision_get(&back, 0, 0) == 0);
+        },
+        None => {
+            pkg_check(&mut c, &"vision pgm load", false);
+        }
+    };
+    match vision_pgm_decode(&"P2\n# comment\n2 2\n100\n0 50 100 25\n") {
+        Some(p2) => {
+            pkg_check_int(&mut c, &"vision pgm P2 scale",
+                vision_get(&p2, 1, 0), 128);
+        },
+        None => {
+            pkg_check(&mut c, &"vision pgm P2", false);
+        }
+    };
+
+    // 16-bit PGM (maxval 65535) scales down to 0..255.
+    var pgm16 = "P5\n2 1\n65535\n" + byte_string(255)
+        + byte_string(255) + byte_string(128) + byte_string(0);
+    match vision_pgm_decode(&pgm16) {
+        Some(p16) => {
+            pkg_check(&mut c, &"vision pgm 16-bit",
+                vision_get(&p16, 0, 0) == 255
+                    && vision_get(&p16, 1, 0) == 128);
+        },
+        None => {
+            pkg_check(&mut c, &"vision pgm 16-bit decode", false);
+        }
+    };
+
+    // ================= server (dispatch) =================
+    println("== server ==");
+    var srv = server_new();
+    server_use(&mut srv, pkg_auth);
+    server_get(&mut srv, &"/hello/:name", pkg_hello);
+    server_post(&mut srv, &"/echo", pkg_echo);
+    server_get(&mut srv, &"/files/*", pkg_files);
+    server_get(&mut srv, &"/public", pkg_public);
+    pkg_check_int(&mut c, &"server routes", server_route_count(&srv), 4);
+    match server_parse_request(
+        &"GET /hello/ibrahim HTTP/1.1\r\nHost: x\r\nX-Token: secret\r\n\r\n") {
+        Some(req) => {
+            let resp = server_dispatch(&srv, req);
+            pkg_check_int(&mut c, &"server hello status", resp.status, 200);
+            println(resp.body.slice(0, resp.body.len()));
+            pkg_check_str(&mut c, &"server hello body",
+                resp.body, &"hello ibrahim");
+        },
+        None => {
+            pkg_check(&mut c, &"server parse hello", false);
+        }
+    };
+    match server_parse_request(
+        &"GET /hello/ibrahim HTTP/1.1\r\nHost: x\r\n\r\n") {
+        Some(req) => {
+            let resp = server_dispatch(&srv, req);
+            pkg_check_int(&mut c, &"server middleware 401",
+                resp.status, 401);
+        },
+        None => {
+            pkg_check(&mut c, &"server parse noauth", false);
+        }
+    };
+    match server_parse_request(
+        &"POST /echo HTTP/1.1\r\nX-Token: secret\r\nContent-Length: 5\r\n\r\nhello") {
+        Some(req) => {
+            let resp = server_dispatch(&srv, req);
+            pkg_check_int(&mut c, &"server echo status", resp.status, 201);
+            pkg_check_str(&mut c, &"server echo body",
+                resp.body, &"{\"echo\":\"hello\"}");
+        },
+        None => {
+            pkg_check(&mut c, &"server parse echo", false);
+        }
+    };
+    match server_parse_request(
+        &"GET /files/a/b.txt HTTP/1.1\r\nX-Token: secret\r\n\r\n") {
+        Some(req) => {
+            let resp = server_dispatch(&srv, req);
+            pkg_check_str(&mut c, &"server wildcard",
+                resp.body, &"file:a/b.txt");
+        },
+        None => {
+            pkg_check(&mut c, &"server parse files", false);
+        }
+    };
+    match server_parse_request(
+        &"GET /public?q=hello+world%21 HTTP/1.1\r\n\r\n") {
+        Some(req) => {
+            let resp = server_dispatch(&srv, req);
+            pkg_check_str(&mut c, &"server query decode",
+                resp.body, &"public q=hello world!");
+        },
+        None => {
+            pkg_check(&mut c, &"server parse public", false);
+        }
+    };
+    match server_parse_request(
+        &"GET /missing HTTP/1.1\r\nX-Token: secret\r\n\r\n") {
+        Some(req) => {
+            pkg_check_int(&mut c, &"server 404",
+                server_dispatch(&srv, req).status, 404);
+        },
+        None => {
+            pkg_check(&mut c, &"server parse missing", false);
+        }
+    };
+    match server_parse_request(
+        &"DELETE /echo HTTP/1.1\r\nX-Token: secret\r\n\r\n") {
+        Some(req) => {
+            pkg_check_int(&mut c, &"server 405",
+                server_dispatch(&srv, req).status, 405);
+        },
+        None => {
+            pkg_check(&mut c, &"server parse delete", false);
+        }
+    };
+    // Root route and trailing-slash equivalence.
+    var srv2 = server_new();
+    server_get(&mut srv2, &"/", pkg_public);
+    server_get(&mut srv2, &"/hello/:name", pkg_hello);
+    match server_parse_request(&"GET / HTTP/1.1\r\n\r\n") {
+        Some(req) => {
+            pkg_check_int(&mut c, &"server root route",
+                server_dispatch(&srv2, req).status, 200);
+        },
+        None => {
+            pkg_check(&mut c, &"server parse root", false);
+        }
+    };
+    match server_parse_request(&"GET /hello/bob/ HTTP/1.1\r\n\r\n") {
+        Some(req) => {
+            pkg_check_str(&mut c, &"server trailing slash",
+                server_dispatch(&srv2, req).body, &"hello bob");
+        },
+        None => {
+            pkg_check(&mut c, &"server parse slash", false);
+        }
+    };
+    var resp2 = server_ok(&"hi");
+    pkg_check(&mut c, &"server header ok",
+        server_response_header(&mut resp2, &"X-Test", &"yes"));
+    pkg_check(&mut c, &"server header injection rejected",
+        !server_response_header(&mut resp2, &"X-Bad", &"a\r\nInjected: 1"));
+    let wire = server_format_response(&resp2);
+    pkg_check(&mut c, &"server wire content-length",
+        db_contains(&wire, &"Content-Length: 2"));
+    pkg_check(&mut c, &"server wire extra header",
+        db_contains(&wire, &"X-Test: yes"));
+
+    print("checks passed: ");
+    println(c.passed);
+    if c.failed > 0 {
+        print("checks FAILED: ");
+        println(c.failed);
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

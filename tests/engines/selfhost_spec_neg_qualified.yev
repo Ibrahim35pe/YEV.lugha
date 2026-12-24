@@ -1,0 +1,11 @@
+enum Shape { Circle(Int), Dot }
+fn area(s: Shape) -> Int {
+    return match s {
+        Shape::Circle(r) => r,
+        Shape::Dot => 1
+    };
+}
+fn main() -> Int {
+    println(area(Shape::Dot));
+    return 0;
+}

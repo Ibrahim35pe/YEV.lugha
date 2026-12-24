@@ -1,0 +1,244 @@
+// Channels: bounded MPMC queue between threads.
+// send -> Result<Unit, T> (Err returns the value), recv -> Option<T>
+// (None once closed and drained), close is idempotent and wakes
+// blocked senders/receivers.
+struct Job {
+    id: Int,
+    label: String,
+}
+
+fn relay<T>(ch: Channel<T>, value: T) -> Bool {
+    match ch.send(value) {
+        Ok(u) => {
+            return true;
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+fn main() -> Int {
+    // Basic FIFO, capacity/len, try_send on full, close semantics.
+    let ch: Channel<Int> = channel(2);
+    println(ch.capacity());
+    println(ch.len());
+    ch.send(10);
+    ch.send(20);
+    println(ch.len());
+    match ch.try_send(30) {
+        Ok(u) => println("ok"),
+        Err(v) => println(v),
+    };
+    match ch.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    match ch.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    match ch.try_recv() {
+        Some(v) => println(v),
+        None => println("empty"),
+    };
+    println(ch.is_closed());
+    println(ch.close());
+    println(ch.close());
+    match ch.send(99) {
+        Ok(u) => println("ok"),
+        Err(v) => println(v),
+    };
+    match ch.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    // Producer/consumer with backpressure (capacity 4, 1000 items).
+    let pipe: Channel<Int> = channel(4);
+    let producer: Task<Int> = spawn(|| -> Int {
+    var i: Int = 0;
+    while i < 1000 {
+        pipe.send(i);
+        i += 1;
+    }
+    pipe.close();
+    return i;
+});
+    var sum: Int = 0;
+    var count: Int = 0;
+    var expect: Int = 0;
+    var ordered: Bool = true;
+    var done: Bool = false;
+    while !done {
+        match pipe.recv() {
+            Some(v) => {
+                if v != expect {
+                    ordered = false;
+                }
+                expect += 1;
+                sum += v;
+                count += 1;
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    println(count);
+    println(sum);
+    println(ordered);
+    println(producer.join());
+    // Strings allocated concurrently on both sides.
+    let words: Channel<String> = channel(2);
+    let word_producer: Task<Int> = spawn(|| -> Int {
+    var i: Int = 0;
+    while i < 200 {
+        words.send("item-" + to_string(i) + "-xxxxxxxxxxxxxxxxxxxx");
+        i += 1;
+    }
+    words.close();
+    return i;
+});
+    var total_len: Int = 0;
+    var last: String = "";
+    done = false;
+    while !done {
+        match words.recv() {
+            Some(w) => {
+                total_len += w.len();
+                last = w + "!";
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    println(word_producer.join());
+    println(total_len);
+    println(last);
+    // Other element types: Float, struct via generic relay, tuple, list.
+    let floats = channel::<Float>(2);
+    floats.send(1.5);
+    floats.send(0.0 - 2.25);
+    match floats.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    match floats.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    let jobs: Channel<Job> = channel(1);
+    println(relay(jobs, Job { id: 7, label: "build" }));
+    match jobs.recv() {
+        Some(j) => println(to_string(j.id) + ":" + to_string(j.label)),
+        None => println("none"),
+    };
+    let pairs: Channel<(Int, String)> = channel(1);
+    pairs.send((3, "three"));
+    match pairs.recv() {
+        Some(t) => println(to_string(t.0) + ":" + to_string(t.1)),
+        None => println("none"),
+    };
+    let lists: Channel<List<Int>> = channel(1);
+    var xs: List<Int> = [1, 2, 3];
+    lists.send(xs);
+    match lists.recv() {
+        Some(ys) => println(ys[0] + ys[1] + ys[2]),
+        None => println("none"),
+    };
+    // MPMC: 4 producers x 250, 3 consumers, exactly-once delivery.
+    let shared: Channel<Int> = channel(8);
+    var producers: List<Task<Int>> = [];
+    var p: Int = 0;
+    while p < 4 {
+        let base: Int = p * 250;
+        producers.push(spawn(|| -> Int {
+    var i: Int = 0;
+    while i < 250 {
+        shared.send(base + i);
+        i += 1;
+    }
+    return i;
+}));
+        p += 1;
+    }
+    var consumers: List<Task<(Int, Int)>> = [];
+    var c: Int = 0;
+    while c < 3 {
+        consumers.push(spawn(|| -> (Int, Int) {
+    var got: Int = 0;
+    var total: Int = 0;
+    var finished: Bool = false;
+    while !finished {
+        match shared.recv() {
+            Some(v) => {
+                got += 1;
+                total += v;
+            },
+            None => {
+                finished = true;
+            },
+        };
+    }
+    return (got, total);
+}));
+        c += 1;
+    }
+    var sent: Int = 0;
+    for t in producers {
+        sent += t.join();
+    }
+    shared.close();
+    var received: Int = 0;
+    var received_sum: Int = 0;
+    for t in consumers {
+        let r: (Int, Int) = t.join();
+        received += r.0;
+        received_sum += r.1;
+    }
+    println(sent);
+    println(received);
+    println(received_sum);
+    // A blocked sender is woken by close and gets its value back;
+    // queued values still drain before recv returns None.
+    let small: Channel<Int> = channel(1);
+    small.send(1);
+    let blocked: Task<Int> = spawn(|| -> Int {
+    match small.send(42) {
+        Ok(u) => {
+            return 0 - 1;
+        },
+        Err(v) => {
+            return v;
+        },
+    };
+});
+    sleep_ms(50);
+    println(small.close());
+    println(blocked.join());
+    match small.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    match small.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    // A blocked receiver is woken by close with None.
+    let empty: Channel<String> = channel(1);
+    let waiter: Task<Int> = spawn(|| -> Int {
+    match empty.recv() {
+        Some(v) => {
+            return 1;
+        },
+        None => {
+            return 0;
+        },
+    };
+});
+    sleep_ms(50);
+    empty.close();
+    println(waiter.join());
+    return 0;
+}

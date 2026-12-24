@@ -1,0 +1,15 @@
+fn handler(request: String) -> String {
+    return request;
+}
+fn serve(handler: fn(String) -> String) -> Int {
+    var x: Int = 1;
+    x += 2;
+    x <<= 3;
+    for i in 0..=9 {
+        println(i);
+    }
+    loop {
+        break;
+    }
+    return x;
+}

@@ -1,0 +1,316 @@
+// YEV data engine: append-only file key-value store (written in YEV).
+//
+// Format: one "key=value" line per put; get returns the latest value.
+// Keys and values are escaped on write (\\, \=, \n, \r, \0), so keys
+// may contain '=' and values may contain '=' and newlines and still
+// round-trip. Unrecognised escape sequences in a file are kept
+// literally, so plain legacy lines keep working unless they contain
+// one of the recognised sequences (e.g. a legacy value with a literal
+// backslash-n is now read as a newline; rewrite such entries).
+// CRLF line endings are accepted on read. Blank lines and lines
+// without an unescaped '=' are ignored on read and preserved
+// verbatim by kv_delete.
+
+fn kv_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn kv_escape(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 92 {
+            pieces.push("\\\\");
+            i = i + 1;
+        } else if b == 61 {
+            pieces.push("\\=");
+            i = i + 1;
+        } else if b == 10 {
+            pieces.push("\\n");
+            i = i + 1;
+        } else if b == 13 {
+            pieces.push("\\r");
+            i = i + 1;
+        } else if b == 0 {
+            pieces.push("\\0");
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                let c = s.byte_at(i);
+                if c == 92 || c == 61 || c == 10 || c == 13 || c == 0 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    return kv_join_pieces(pieces);
+}
+fn kv_unescape(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 92 && i + 1 < s.len() {
+            let e = s.byte_at(i + 1);
+            if e == 92 {
+                pieces.push("\\");
+                i = i + 2;
+            } else if e == 61 {
+                pieces.push("=");
+                i = i + 2;
+            } else if e == 110 {
+                pieces.push("\n");
+                i = i + 2;
+            } else if e == 114 {
+                pieces.push("\r");
+                i = i + 2;
+            } else if e == 48 {
+                pieces.push("\0");
+                i = i + 2;
+            } else {
+                // Unknown escape: keep both bytes literally.
+                pieces.push(s.slice(i, i + 2));
+                i = i + 2;
+            }
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                if s.byte_at(i) == 92 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if i == start {
+                // Trailing lone backslash.
+                pieces.push(s.slice(i, i + 1));
+                i = i + 1;
+            } else {
+                pieces.push(s.slice(start, i));
+            }
+        }
+    }
+    return kv_join_pieces(pieces);
+}
+
+struct KvEntry {
+    key: String,
+    value: String,
+    valid: Bool
+}
+// Parse one line (without its newline; a trailing CR is stripped).
+// valid is false for blank lines and lines with no unescaped '='.
+fn kv_parse_line(line: &String) -> KvEntry {
+    var end = line.len();
+    if end > 0 && line.byte_at(end - 1) == 13 {
+        end = end - 1;
+    }
+    var eq = 0 - 1;
+    var i = 0;
+    while i < end && eq < 0 {
+        let b = line.byte_at(i);
+        if b == 92 {
+            i = i + 2;
+        } else if b == 61 {
+            eq = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if eq < 0 {
+        return KvEntry { key: "", value: "", valid: false };
+    }
+    let raw_key = line.slice(0, eq);
+    let raw_value = line.slice(eq + 1, end);
+    return KvEntry {
+        key: kv_unescape(&raw_key),
+        value: kv_unescape(&raw_value),
+        valid: true
+    };
+}
+// Visit every line of content, calling the logic inline in each
+// public function (Stage 0 closures cannot capture mutably through
+// the borrow checker in all the ways needed here, so the scan is
+// spelled out per function over this shared line splitter).
+fn kv_lines(content: &String) -> List<String> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < content.len() {
+        if content.byte_at(i) == 10 {
+            lines.push(content.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < content.len() {
+        lines.push(content.slice(start, content.len()));
+    }
+    return lines;
+}
+
+// Append one entry. Returns false when the file cannot be written.
+// The existing file is only read to check whether it ends with a
+// newline (so appending never merges into the last line); it is not
+// rewritten, so put is O(entry) written bytes, not O(file).
+fn kv_put(path: &String, key: &String, value: &String) -> Bool {
+    var prefix = "";
+    match read_file(path) {
+        Ok(content) => {
+            if content.len() > 0 && content.byte_at(content.len() - 1) != 10 {
+                prefix = "\n";
+            }
+        },
+        Err(e) => {
+            prefix = "";
+        }
+    };
+    let line = prefix + kv_escape(key) + "=" + kv_escape(value) + "\n";
+    return append_file(path, &line);
+}
+// Latest value for key, or None when absent / file unreadable.
+// (kv_get below keeps the older ""-for-missing convention.)
+fn kv_get_opt(path: &String, key: &String) -> Option<String> {
+    var result: Option<String> = Option::None;
+    match read_file(path) {
+        Ok(content) => {
+            let lines = kv_lines(&content);
+            var i = 0;
+            while i < lines.len() {
+                let entry = kv_parse_line(&lines[i]);
+                if entry.valid && &entry.key == key {
+                    result = Option::Some(entry.value.slice(0, entry.value.len()));
+                }
+                i = i + 1;
+            }
+        },
+        Err(e) => {
+        }
+    };
+    return result;
+}
+fn kv_get(path: &String, key: &String) -> String {
+    return match kv_get_opt(path, key) {
+        Some(value) => value,
+        None => ""
+    };
+}
+// True when the key has any entry in the store.
+fn kv_has(path: &String, key: &String) -> Bool {
+    var found = false;
+    match read_file(path) {
+        Ok(content) => {
+            let lines = kv_lines(&content);
+            var i = 0;
+            while i < lines.len() {
+                let entry = kv_parse_line(&lines[i]);
+                if entry.valid && &entry.key == key {
+                    found = true;
+                }
+                i = i + 1;
+            }
+        },
+        Err(e) => {
+        }
+    };
+    return found;
+}
+// Removes every entry for key by rewriting the file without them.
+// Blank lines and unrecognised lines are preserved verbatim, and
+// when nothing matches the file is not touched at all.
+// Returns true only when at least one entry was removed AND the
+// rewrite succeeded; a failed write returns false (the entries are
+// still there), never a silent success.
+fn kv_delete(path: &String, key: &String) -> Bool {
+    var removed = false;
+    var write_ok = false;
+    match read_file(path) {
+        Ok(content) => {
+            var pieces: List<String> = [];
+            var start = 0;
+            var i = 0;
+            while i < content.len() {
+                if content.byte_at(i) == 10 {
+                    let line = content.slice(start, i);
+                    let entry = kv_parse_line(&line);
+                    if entry.valid && &entry.key == key {
+                        removed = true;
+                    } else {
+                        pieces.push(line);
+                        pieces.push("\n");
+                    }
+                    start = i + 1;
+                }
+                i = i + 1;
+            }
+            if start < content.len() {
+                let line = content.slice(start, content.len());
+                let entry = kv_parse_line(&line);
+                if entry.valid && &entry.key == key {
+                    removed = true;
+                } else {
+                    pieces.push(line);
+                }
+            }
+            if removed {
+                let kept = kv_join_pieces(pieces);
+                write_ok = write_file(path, &kept);
+            }
+        },
+        Err(e) => {
+        }
+    };
+    return removed && write_ok;
+}
+// Distinct keys in first-seen order.
+fn kv_keys(path: &String) -> List<String> {
+    var keys: List<String> = [];
+    match read_file(path) {
+        Ok(content) => {
+            let lines = kv_lines(&content);
+            var i = 0;
+            while i < lines.len() {
+                let entry = kv_parse_line(&lines[i]);
+                if entry.valid {
+                    var seen = false;
+                    var j = 0;
+                    while j < keys.len() {
+                        if &keys[j] == &entry.key {
+                            seen = true;
+                        }
+                        j = j + 1;
+                    }
+                    if !seen {
+                        keys.push(entry.key.slice(0, entry.key.len()));
+                    }
+                }
+                i = i + 1;
+            }
+        },
+        Err(e) => {
+        }
+    };
+    return keys;
+}

@@ -1,0 +1,928 @@
+// YEV standard library: regular expressions (written in YEV).
+//
+// Engine: the pattern compiles to a Thompson NFA and matching
+// simulates all states in parallel, so match time is linear in
+// text length x pattern size -- there is no backtracking and no
+// catastrophic exponential case (unlike PCRE-style engines).
+// Semantics are leftmost-longest (POSIX-like): regex_search finds
+// the earliest start, and for that start the longest end. Lazy
+// quantifiers (*?, +?, ??) are accepted syntactically but, under
+// longest-match semantics, behave like their greedy forms.
+//
+// Supported: literals, '.' (any byte except newline), character
+// classes [a-z] [^...] with ranges and escapes, predefined classes
+// \d \w \s \D \W \S (also inside [...] ), anchors ^ $ (start/end
+// of the whole text; $ does not match before a trailing newline),
+// alternation |, groups (...) and (?:...), quantifiers * + ?
+// {m} {m,} {m,n}, escapes \n \t \r \f \v \0 and \<punct> as the
+// literal byte. Matching is byte-based: UTF-8 text matches byte by
+// byte, so '.' consumes one byte of a multi-byte character.
+// Not supported: capture extraction, backreferences, lookaround,
+// word boundaries \b, flags inside the pattern (use
+// regex_compile_ci for case-insensitive). Invalid patterns compile
+// to None -- never a crash, never a silently different pattern.
+
+const REGEX_CHAR: Int = 0;
+const REGEX_ANY: Int = 1;
+const REGEX_CLASS: Int = 2;
+const REGEX_SPLIT: Int = 3;
+const REGEX_ASSERT_START: Int = 4;
+const REGEX_ASSERT_END: Int = 5;
+const REGEX_MATCH: Int = 6;
+const REGEX_EPSILON: Int = 7;
+// Bounds so a hostile pattern cannot allocate without limit:
+// {m,n} counts are capped, total NFA states are capped, group
+// nesting depth is capped. Exceeding any cap = invalid pattern.
+const REGEX_MAX_STATES: Int = 20000;
+const REGEX_MAX_REPEAT: Int = 1000;
+const REGEX_MAX_DEPTH: Int = 200;
+
+struct Regex {
+    kinds: List<Int>,
+    chars: List<Int>,
+    out1: List<Int>,
+    out2: List<Int>,
+    // Each class is a 32-byte bitmap: bit (byte % 8) of byte
+    // (byte / 8) says whether that byte is in the class.
+    classes: List<String>,
+    start: Int
+}
+
+struct RegexParser {
+    pat: String,
+    pos: Int,
+    ok: Bool,
+    ci: Bool,
+    depth: Int,
+    kinds: List<Int>,
+    chars: List<Int>,
+    out1: List<Int>,
+    out2: List<Int>,
+    classes: List<String>
+}
+
+fn regex_new_state(p: &mut RegexParser, kind: Int, ch: Int) -> Int {
+    if p.kinds.len() >= REGEX_MAX_STATES {
+        p.ok = false;
+        return 0;
+    }
+    p.kinds.push(kind);
+    p.chars.push(ch);
+    p.out1.push(0 - 1);
+    p.out2.push(0 - 1);
+    return p.kinds.len() - 1;
+}
+// Dangling-out lists encode (state, slot) as state * 2 + slot,
+// slot 0 = out1, slot 1 = out2.
+fn regex_patch(p: &mut RegexParser, outs: &List<Int>,
+               target: Int) -> Unit {
+    var i = 0;
+    while i < outs.len() {
+        let state = outs[i] / 2;
+        if outs[i] % 2 == 0 {
+            p.out1[state] = target;
+        } else {
+            p.out2[state] = target;
+        }
+        i = i + 1;
+    }
+}
+fn regex_copy_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn regex_peek(p: &RegexParser) -> Int {
+    if p.pos >= p.pat.len() {
+        return 0 - 1;
+    }
+    return p.pat.byte_at(p.pos);
+}
+
+// --- Character classes ---
+fn regex_class_bits_new() -> List<Int> {
+    var bits: List<Int> = [];
+    var i = 0;
+    while i < 256 {
+        bits.push(0);
+        i = i + 1;
+    }
+    return bits;
+}
+fn regex_class_add(bits: &mut List<Int>, lo: Int, hi: Int) -> Unit {
+    var c = lo;
+    while c <= hi && c < 256 {
+        if c >= 0 {
+            bits[c] = 1;
+        }
+        c = c + 1;
+    }
+}
+fn regex_class_add_predefined(bits: &mut List<Int>,
+                              code: Int) -> Bool {
+    // code is the byte after the backslash: d/w/s/D/W/S.
+    var base: List<Int> = regex_class_bits_new();
+    var negate = false;
+    if code == 100 || code == 68 {
+        regex_class_add(&mut base, 48, 57);
+        negate = code == 68;
+    } else if code == 119 || code == 87 {
+        regex_class_add(&mut base, 48, 57);
+        regex_class_add(&mut base, 65, 90);
+        regex_class_add(&mut base, 97, 122);
+        regex_class_add(&mut base, 95, 95);
+        negate = code == 87;
+    } else if code == 115 || code == 83 {
+        regex_class_add(&mut base, 9, 13);
+        regex_class_add(&mut base, 32, 32);
+        negate = code == 83;
+    } else {
+        return false;
+    }
+    var i = 0;
+    while i < 256 {
+        var member = base[i] == 1;
+        if negate {
+            member = !member;
+        }
+        if member {
+            bits[i] = 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn regex_class_encode(p: &mut RegexParser,
+                      bits: &List<Int>) -> Int {
+    var bytes = "";
+    var i = 0;
+    while i < 32 {
+        var byte = 0;
+        var k = 0;
+        while k < 8 {
+            if bits[i * 8 + k] == 1 {
+                byte = byte | (1 << k);
+            }
+            k = k + 1;
+        }
+        bytes += byte_string(byte);
+        i = i + 1;
+    }
+    p.classes.push(bytes);
+    return p.classes.len() - 1;
+}
+fn regex_class_contains(class_bytes: &String, byte: Int) -> Bool {
+    if byte < 0 || byte > 255 {
+        return false;
+    }
+    return ((class_bytes.byte_at(byte / 8) >> (byte % 8)) & 1) == 1;
+}
+// Case-insensitive mirroring: add the opposite case of every
+// ASCII letter already in the set.
+fn regex_class_mirror_case(bits: &mut List<Int>) -> Unit {
+    var c = 65;
+    while c <= 90 {
+        if bits[c] == 1 {
+            bits[c + 32] = 1;
+        }
+        if bits[c + 32] == 1 {
+            bits[c] = 1;
+        }
+        c = c + 1;
+    }
+}
+// A state matching one literal byte (a 2-member class when
+// case-insensitive and the byte is an ASCII letter).
+fn regex_literal_state(p: &mut RegexParser, byte: Int) -> Int {
+    if p.ci && ((byte >= 65 && byte <= 90)
+        || (byte >= 97 && byte <= 122)) {
+        var bits = regex_class_bits_new();
+        regex_class_add(&mut bits, byte, byte);
+        regex_class_mirror_case(&mut bits);
+        let class_at = regex_class_encode(p, &bits);
+        return regex_new_state(p, REGEX_CLASS, class_at);
+    }
+    return regex_new_state(p, REGEX_CHAR, byte);
+}
+
+// --- Parser: alt := concat ('|' concat)* ---
+// Each parse function returns a fragment (start_state, outs).
+fn regex_parse_alt(p: &mut RegexParser) -> (Int, List<Int>) {
+    let (first_start, first_outs) = regex_parse_concat(p);
+    var start = first_start;
+    var outs: List<Int> = first_outs;
+    while p.ok && regex_peek(p) == 124 {
+        p.pos = p.pos + 1;
+        let (other_start, other_outs) = regex_parse_concat(p);
+        let split = regex_new_state(p, REGEX_SPLIT, 0);
+        p.out1[split] = start;
+        p.out2[split] = other_start;
+        start = split;
+        var merged: List<Int> = outs;
+        var i = 0;
+        while i < other_outs.len() {
+            merged.push(other_outs[i]);
+            i = i + 1;
+        }
+        outs = merged;
+    }
+    return (start, outs);
+}
+fn regex_parse_concat(p: &mut RegexParser) -> (Int, List<Int>) {
+    var start = 0 - 1;
+    var outs: List<Int> = [];
+    while p.ok {
+        let b = regex_peek(p);
+        if b < 0 || b == 124 || b == 41 {
+            break;
+        }
+        let (frag_start, frag_outs) = regex_parse_repeat(p);
+        if !p.ok {
+            break;
+        }
+        if start < 0 {
+            start = frag_start;
+        } else {
+            regex_patch(p, &outs, frag_start);
+        }
+        outs = frag_outs;
+    }
+    if start < 0 {
+        // Empty concatenation matches the empty string.
+        let eps = regex_new_state(p, REGEX_EPSILON, 0);
+        start = eps;
+        outs = [eps * 2];
+    }
+    return (start, outs);
+}
+// Apply *, +, or ? to a fragment.
+fn regex_apply_quantifier(p: &mut RegexParser, start: Int,
+                          outs: List<Int>,
+                          quant: Int) -> (Int, List<Int>) {
+    if quant == 42 {
+        // star: split loops back
+        let split = regex_new_state(p, REGEX_SPLIT, 0);
+        p.out1[split] = start;
+        regex_patch(p, &outs, split);
+        return (split, [split * 2 + 1]);
+    }
+    if quant == 43 {
+        // plus: fragment then optional loop
+        let split = regex_new_state(p, REGEX_SPLIT, 0);
+        p.out1[split] = start;
+        regex_patch(p, &outs, split);
+        return (start, [split * 2 + 1]);
+    }
+    // question: split may skip the fragment
+    let split = regex_new_state(p, REGEX_SPLIT, 0);
+    p.out1[split] = start;
+    var merged: List<Int> = outs;
+    merged.push(split * 2 + 1);
+    return (split, merged);
+}
+fn regex_parse_repeat(p: &mut RegexParser) -> (Int, List<Int>) {
+    let atom_start = p.pos;
+    let (start, outs) = regex_parse_atom(p);
+    if !p.ok {
+        return (start, regex_copy_ints(&outs));
+    }
+    let b = regex_peek(p);
+    if b == 42 || b == 43 || b == 63 {
+        p.pos = p.pos + 1;
+        // Lazy marker: accepted, same meaning under
+        // leftmost-longest semantics.
+        if regex_peek(p) == 63 {
+            p.pos = p.pos + 1;
+        }
+        return regex_apply_quantifier(p, start,
+                                     regex_copy_ints(&outs), b);
+    }
+    if b == 123 && p.pos + 1 < p.pat.len()
+        && p.pat.byte_at(p.pos + 1) >= 48
+        && p.pat.byte_at(p.pos + 1) <= 57 {
+        // {m}, {m,}, {m,n}: re-parse the atom the required number
+        // of times (the first parse above becomes unreachable
+        // states, which simulation never visits). Counts are
+        // capped; {0} matches empty.
+        p.pos = p.pos + 1;
+        var min_count = 0;
+        while regex_peek(p) >= 48 && regex_peek(p) <= 57 {
+            min_count = min_count * 10 + (regex_peek(p) - 48);
+            if min_count > REGEX_MAX_REPEAT {
+                p.ok = false;
+                return (start, regex_copy_ints(&outs));
+            }
+            p.pos = p.pos + 1;
+        }
+        var max_count = min_count;
+        if regex_peek(p) == 44 {
+            p.pos = p.pos + 1;
+            if regex_peek(p) >= 48 && regex_peek(p) <= 57 {
+                max_count = 0;
+                while regex_peek(p) >= 48 && regex_peek(p) <= 57 {
+                    max_count = max_count * 10 + (regex_peek(p) - 48);
+                    if max_count > REGEX_MAX_REPEAT {
+                        p.ok = false;
+                        return (start, regex_copy_ints(&outs));
+                    }
+                    p.pos = p.pos + 1;
+                }
+            } else {
+                max_count = 0 - 1;
+            }
+        }
+        if regex_peek(p) != 125 {
+            p.ok = false;
+            return (start, regex_copy_ints(&outs));
+        }
+        p.pos = p.pos + 1;
+        if regex_peek(p) == 63 {
+            p.pos = p.pos + 1;
+        }
+        if max_count >= 0 && max_count < min_count {
+            p.ok = false;
+            return (start, regex_copy_ints(&outs));
+        }
+        let after_quant = p.pos;
+        var result_start = 0 - 1;
+        var result_outs: List<Int> = [];
+        var copies = 0;
+        var total_copies = min_count;
+        if max_count < 0 {
+            total_copies = min_count + 1;
+        } else {
+            total_copies = max_count;
+        }
+        while copies < total_copies && p.ok {
+            p.pos = atom_start;
+            let (copy_start, copy_outs) = regex_parse_atom(p);
+            if !p.ok {
+                return (start, regex_copy_ints(&outs));
+            }
+            var frag_start = copy_start;
+            var frag_outs: List<Int> = copy_outs;
+            if copies >= min_count {
+                if max_count < 0 {
+                    // The unbounded tail is a star.
+                    let (s2, o2) = regex_apply_quantifier(
+                        p, frag_start, frag_outs, 42);
+                    frag_start = s2;
+                    frag_outs = o2;
+                } else {
+                    let (s2, o2) = regex_apply_quantifier(
+                        p, frag_start, frag_outs, 63);
+                    frag_start = s2;
+                    frag_outs = o2;
+                }
+            }
+            if result_start < 0 {
+                result_start = frag_start;
+            } else {
+                regex_patch(p, &result_outs, frag_start);
+            }
+            result_outs = frag_outs;
+            copies = copies + 1;
+        }
+        p.pos = after_quant;
+        if result_start < 0 {
+            let eps = regex_new_state(p, REGEX_EPSILON, 0);
+            return (eps, [eps * 2]);
+        }
+        return (result_start, result_outs);
+    }
+    return (start, regex_copy_ints(&outs));
+}
+fn regex_parse_atom(p: &mut RegexParser) -> (Int, List<Int>) {
+    let b = regex_peek(p);
+    if b < 0 {
+        p.ok = false;
+        let eps = regex_new_state(p, REGEX_EPSILON, 0);
+        return (eps, [eps * 2]);
+    }
+    if b == 40 {
+        // Group; (?:...) non-capturing accepted, captures are not
+        // extracted either way.
+        p.pos = p.pos + 1;
+        if regex_peek(p) == 63 {
+            if p.pos + 1 < p.pat.len()
+                && p.pat.byte_at(p.pos + 1) == 58 {
+                p.pos = p.pos + 2;
+            } else {
+                p.ok = false;
+                let eps = regex_new_state(p, REGEX_EPSILON, 0);
+                return (eps, [eps * 2]);
+            }
+        }
+        p.depth = p.depth + 1;
+        if p.depth > REGEX_MAX_DEPTH {
+            p.ok = false;
+            let eps = regex_new_state(p, REGEX_EPSILON, 0);
+            return (eps, [eps * 2]);
+        }
+        let (start, outs) = regex_parse_alt(p);
+        p.depth = p.depth - 1;
+        if regex_peek(p) != 41 {
+            p.ok = false;
+        } else {
+            p.pos = p.pos + 1;
+        }
+        return (start, outs);
+    }
+    if b == 91 {
+        return regex_parse_class(p);
+    }
+    if b == 46 {
+        p.pos = p.pos + 1;
+        let state = regex_new_state(p, REGEX_ANY, 0);
+        return (state, [state * 2]);
+    }
+    if b == 94 {
+        p.pos = p.pos + 1;
+        let state = regex_new_state(p, REGEX_ASSERT_START, 0);
+        return (state, [state * 2]);
+    }
+    if b == 36 {
+        p.pos = p.pos + 1;
+        let state = regex_new_state(p, REGEX_ASSERT_END, 0);
+        return (state, [state * 2]);
+    }
+    if b == 92 {
+        p.pos = p.pos + 1;
+        let e = regex_peek(p);
+        if e < 0 {
+            p.ok = false;
+            let eps = regex_new_state(p, REGEX_EPSILON, 0);
+            return (eps, [eps * 2]);
+        }
+        p.pos = p.pos + 1;
+        if e == 100 || e == 68 || e == 119 || e == 87 || e == 115
+            || e == 83 {
+            var bits = regex_class_bits_new();
+            regex_class_add_predefined(&mut bits, e);
+            if p.ci {
+                regex_class_mirror_case(&mut bits);
+            }
+            let class_at = regex_class_encode(p, &bits);
+            let state = regex_new_state(p, REGEX_CLASS, class_at);
+            return (state, [state * 2]);
+        }
+        var literal = e;
+        if e == 110 {
+            literal = 10;
+        } else if e == 116 {
+            literal = 9;
+        } else if e == 114 {
+            literal = 13;
+        } else if e == 102 {
+            literal = 12;
+        } else if e == 118 {
+            literal = 11;
+        } else if e == 48 {
+            literal = 0;
+        } else if (e >= 65 && e <= 90) || (e >= 97 && e <= 122)
+            || (e >= 48 && e <= 57) {
+            // Unknown alphanumeric escape (\b, \1, \x...): invalid
+            // rather than silently literal.
+            p.ok = false;
+            let eps = regex_new_state(p, REGEX_EPSILON, 0);
+            return (eps, [eps * 2]);
+        }
+        let state = regex_literal_state(p, literal);
+        return (state, [state * 2]);
+    }
+    if b == 42 || b == 43 || b == 63 {
+        // Quantifier with nothing before it.
+        p.ok = false;
+        let eps = regex_new_state(p, REGEX_EPSILON, 0);
+        return (eps, [eps * 2]);
+    }
+    p.pos = p.pos + 1;
+    let state = regex_literal_state(p, b);
+    return (state, [state * 2]);
+}
+// '[' already peeked. Handles negation, ranges, escapes, and a
+// literal ']' or '-' at the edges.
+fn regex_parse_class(p: &mut RegexParser) -> (Int, List<Int>) {
+    p.pos = p.pos + 1;
+    var negate = false;
+    if regex_peek(p) == 94 {
+        negate = true;
+        p.pos = p.pos + 1;
+    }
+    var bits = regex_class_bits_new();
+    var first = true;
+    var closed = false;
+    while p.ok && !closed {
+        let b = regex_peek(p);
+        if b < 0 {
+            p.ok = false;
+            break;
+        }
+        if b == 93 && !first {
+            p.pos = p.pos + 1;
+            closed = true;
+            break;
+        }
+        first = false;
+        // One class item: either a predefined class (\d etc.) or
+        // a single byte possibly starting a range.
+        var lo = 0 - 1;
+        if b == 92 {
+            p.pos = p.pos + 1;
+            let e = regex_peek(p);
+            if e < 0 {
+                p.ok = false;
+                break;
+            }
+            p.pos = p.pos + 1;
+            if e == 100 || e == 68 || e == 119 || e == 87
+                || e == 115 || e == 83 {
+                regex_class_add_predefined(&mut bits, e);
+                continue;
+            }
+            if e == 110 {
+                lo = 10;
+            } else if e == 116 {
+                lo = 9;
+            } else if e == 114 {
+                lo = 13;
+            } else if e == 102 {
+                lo = 12;
+            } else if e == 118 {
+                lo = 11;
+            } else if e == 48 {
+                lo = 0;
+            } else if (e >= 65 && e <= 90) || (e >= 97 && e <= 122)
+                || (e >= 48 && e <= 57) {
+                p.ok = false;
+                break;
+            } else {
+                lo = e;
+            }
+        } else {
+            lo = b;
+            p.pos = p.pos + 1;
+        }
+        // Range? '-' followed by something other than ']'.
+        if regex_peek(p) == 45 && p.pos + 1 < p.pat.len()
+            && p.pat.byte_at(p.pos + 1) != 93 {
+            p.pos = p.pos + 1;
+            var hi = regex_peek(p);
+            if hi == 92 {
+                p.pos = p.pos + 1;
+                let e = regex_peek(p);
+                if e < 0 || e == 100 || e == 68 || e == 119
+                    || e == 87 || e == 115 || e == 83 {
+                    p.ok = false;
+                    break;
+                }
+                p.pos = p.pos + 1;
+                hi = e;
+                if e == 110 {
+                    hi = 10;
+                } else if e == 116 {
+                    hi = 9;
+                } else if e == 114 {
+                    hi = 13;
+                } else if e == 102 {
+                    hi = 12;
+                } else if e == 118 {
+                    hi = 11;
+                } else if e == 48 {
+                    hi = 0;
+                }
+            } else {
+                p.pos = p.pos + 1;
+            }
+            if hi < lo {
+                p.ok = false;
+                break;
+            }
+            regex_class_add(&mut bits, lo, hi);
+        } else {
+            regex_class_add(&mut bits, lo, lo);
+        }
+    }
+    if !closed {
+        p.ok = false;
+    }
+    if p.ci {
+        regex_class_mirror_case(&mut bits);
+    }
+    if negate {
+        var i = 0;
+        while i < 256 {
+            bits[i] = 1 - bits[i];
+            i = i + 1;
+        }
+    }
+    let class_at = regex_class_encode(p, &bits);
+    let state = regex_new_state(p, REGEX_CLASS, class_at);
+    return (state, [state * 2]);
+}
+
+// Compile a pattern; None when invalid. Case-sensitive.
+fn regex_compile(pattern: &String) -> Option<Regex> {
+    return regex_compile_mode(pattern, false);
+}
+// Compile case-insensitively (ASCII letters).
+fn regex_compile_ci(pattern: &String) -> Option<Regex> {
+    return regex_compile_mode(pattern, true);
+}
+fn regex_compile_mode(pattern: &String, ci: Bool) -> Option<Regex> {
+    var p = RegexParser {
+        pat: pattern.slice(0, pattern.len()),
+        pos: 0,
+        ok: true,
+        ci: ci,
+        depth: 0,
+        kinds: [],
+        chars: [],
+        out1: [],
+        out2: [],
+        classes: []
+    };
+    let (start, outs) = regex_parse_alt(&mut p);
+    if !p.ok || p.pos != p.pat.len() {
+        return Option::None;
+    }
+    let accept = regex_new_state(&mut p, REGEX_MATCH, 0);
+    if !p.ok {
+        return Option::None;
+    }
+    regex_patch(&mut p, &outs, accept);
+    var classes: List<String> = [];
+    var i = 0;
+    while i < p.classes.len() {
+        classes.push(p.classes[i].slice(0, p.classes[i].len()));
+        i = i + 1;
+    }
+    return Option::Some(Regex {
+        kinds: regex_copy_ints(&p.kinds),
+        chars: regex_copy_ints(&p.chars),
+        out1: regex_copy_ints(&p.out1),
+        out2: regex_copy_ints(&p.out2),
+        classes: classes,
+        start: start
+    });
+}
+fn regex_is_valid(pattern: &String) -> Bool {
+    match regex_compile(pattern) {
+        Some(re) => {
+            return true;
+        },
+        None => {
+            return false;
+        },
+    };
+}
+
+// --- Simulation ---
+// Epsilon closure: add `state` and everything reachable without
+// consuming input (splits, epsilons, satisfied assertions) to the
+// set. `seen` is generation-stamped by the caller.
+fn regex_add_state(re: &Regex, set: &mut List<Int>,
+                   seen: &mut List<Int>, generation: Int,
+                   state: Int, pos: Int, text_len: Int) -> Unit {
+    // Explicit stack: closure size is bounded by state count, not
+    // call depth (star loops would recurse forever naively).
+    var stack: List<Int> = [state];
+    while stack.len() > 0 {
+        let at = match stack.pop() {
+            Some(v) => v,
+            None => 0 - 1,
+        };
+        if at < 0 || seen[at] == generation {
+            continue;
+        }
+        seen[at] = generation;
+        let kind = re.kinds[at];
+        if kind == REGEX_SPLIT {
+            stack.push(re.out1[at]);
+            stack.push(re.out2[at]);
+        } else if kind == REGEX_EPSILON {
+            stack.push(re.out1[at]);
+        } else if kind == REGEX_ASSERT_START {
+            if pos == 0 {
+                stack.push(re.out1[at]);
+            }
+        } else if kind == REGEX_ASSERT_END {
+            if pos == text_len {
+                stack.push(re.out1[at]);
+            }
+        } else {
+            set.push(at);
+        }
+    }
+}
+fn regex_state_matches(re: &Regex, state: Int, byte: Int) -> Bool {
+    let kind = re.kinds[state];
+    if kind == REGEX_CHAR {
+        return re.chars[state] == byte;
+    }
+    if kind == REGEX_ANY {
+        return byte != 10;
+    }
+    if kind == REGEX_CLASS {
+        return regex_class_contains(&re.classes[re.chars[state]],
+                                    byte);
+    }
+    return false;
+}
+fn regex_set_has_match(re: &Regex, set: &List<Int>) -> Bool {
+    var i = 0;
+    while i < set.len() {
+        if re.kinds[set[i]] == REGEX_MATCH {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Simulate from a fixed start position; returns the longest end
+// position at which the pattern matched, or -1. When full is
+// true, only a match consuming to text end counts (checked by
+// the caller through the returned end).
+fn regex_simulate_from(re: &Regex, text: &String,
+                       start_pos: Int) -> Int {
+    var seen: List<Int> = [];
+    var i = 0;
+    while i < re.kinds.len() {
+        seen.push(0);
+        i = i + 1;
+    }
+    var generation = 1;
+    var current: List<Int> = [];
+    regex_add_state(re, &mut current, &mut seen, generation,
+                    re.start, start_pos, text.len());
+    var longest = 0 - 1;
+    if regex_set_has_match(re, &current) {
+        longest = start_pos;
+    }
+    var pos = start_pos;
+    while pos < text.len() && current.len() > 0 {
+        let byte = text.byte_at(pos);
+        generation = generation + 1;
+        var next: List<Int> = [];
+        var k = 0;
+        while k < current.len() {
+            let state = current[k];
+            if regex_state_matches(re, state, byte) {
+                regex_add_state(re, &mut next, &mut seen,
+                                generation, re.out1[state],
+                                pos + 1, text.len());
+            }
+            k = k + 1;
+        }
+        current = next;
+        pos = pos + 1;
+        if regex_set_has_match(re, &current) {
+            longest = pos;
+        }
+    }
+    return longest;
+}
+// True when the pattern matches the ENTIRE text.
+fn regex_full_match(re: &Regex, text: &String) -> Bool {
+    return regex_simulate_from(re, text, 0) == text.len();
+}
+// Leftmost-longest search: (start, end) byte span, end exclusive,
+// or None. Worst case O(text^2 x states) because each start
+// position simulates separately; fine for typical inputs, stated
+// plainly for very large texts.
+fn regex_search(re: &Regex, text: &String) -> Option<(Int, Int)> {
+    var start = 0;
+    while start <= text.len() {
+        let end = regex_simulate_from(re, text, start);
+        if end >= 0 {
+            return Option::Some((start, end));
+        }
+        start = start + 1;
+    }
+    return Option::None;
+}
+// All non-overlapping matches as flattened [s0, e0, s1, e1, ...]
+// byte spans. An empty match advances the scan by one byte so the
+// loop always terminates.
+fn regex_find_all(re: &Regex, text: &String) -> List<Int> {
+    var spans: List<Int> = [];
+    var pos = 0;
+    var done = false;
+    while !done && pos <= text.len() {
+        var found_start = 0 - 1;
+        var found_end = 0 - 1;
+        var start = pos;
+        while start <= text.len() && found_start < 0 {
+            let end = regex_simulate_from(re, text, start);
+            if end >= 0 {
+                found_start = start;
+                found_end = end;
+            }
+            start = start + 1;
+        }
+        if found_start < 0 {
+            done = true;
+        } else {
+            spans.push(found_start);
+            spans.push(found_end);
+            if found_end > found_start {
+                pos = found_end;
+            } else {
+                pos = found_end + 1;
+            }
+        }
+    }
+    return spans;
+}
+// Replace every non-overlapping match. In the replacement, "$0"
+// or "$&" inserts the whole match and "$$" a literal '$'; a '$'
+// before anything else is literal. (No capture groups, so $1 etc.
+// are not special.)
+fn regex_replace_all(re: &Regex, text: &String,
+                     replacement: &String) -> String {
+    let spans = regex_find_all(re, text);
+    var pieces: List<String> = [];
+    var pos = 0;
+    var i = 0;
+    while i + 1 < spans.len() {
+        let s = spans[i];
+        let e = spans[i + 1];
+        if s > pos {
+            pieces.push(text.slice(pos, s));
+        }
+        var j = 0;
+        while j < replacement.len() {
+            let b = replacement.byte_at(j);
+            if b == 36 && j + 1 < replacement.len() {
+                let n = replacement.byte_at(j + 1);
+                if n == 48 || n == 38 {
+                    if e > s {
+                        pieces.push(text.slice(s, e));
+                    }
+                    j = j + 2;
+                } else if n == 36 {
+                    pieces.push("$");
+                    j = j + 2;
+                } else {
+                    pieces.push(replacement.slice(j, j + 1));
+                    j = j + 1;
+                }
+            } else {
+                pieces.push(replacement.slice(j, j + 1));
+                j = j + 1;
+            }
+        }
+        pos = e;
+        i = i + 2;
+    }
+    if pos < text.len() {
+        pieces.push(text.slice(pos, text.len()));
+    }
+    // Pairwise join (same pattern as std/text).
+    var cur: List<String> = pieces;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var k = 0;
+        while k < cur.len() {
+            if k + 1 < cur.len() {
+                next.push(&cur[k] + &cur[k + 1]);
+            } else {
+                next.push(cur[k].slice(0, cur[k].len()));
+            }
+            k = k + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// One-shot conveniences (compile each call; invalid pattern gives
+// false / None).
+fn regex_match_str(pattern: &String, text: &String) -> Bool {
+    match regex_compile(pattern) {
+        Some(re) => {
+            return regex_full_match(&re, text);
+        },
+        None => {
+            return false;
+        },
+    };
+}
+fn regex_search_str(pattern: &String,
+                    text: &String) -> Option<(Int, Int)> {
+    match regex_compile(pattern) {
+        Some(re) => {
+            return regex_search(&re, text);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}

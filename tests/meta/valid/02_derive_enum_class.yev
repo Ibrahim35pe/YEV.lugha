@@ -1,0 +1,20 @@
+@derive(Debug, Eq, Clone, Default)
+enum Shape { Circle(Int), Square }
+
+@derive(Debug, Default)
+class Counter { value: Int
+    fn inc(self: &mut Self) -> Unit { self.value += 1; }
+}
+
+fn main() -> Int {
+    println(Shape::Circle(5).debug());
+    println(Shape::Square.clone().debug());
+    println(Shape::default().debug());
+    println(Shape::Circle(5).eq(&Shape::Circle(5)));
+    println(Shape::Circle(5).eq(&Shape::Square));
+    var c: Counter = Counter::default();
+    c.inc();
+    c.inc();
+    println(c.debug());
+    return 0;
+}

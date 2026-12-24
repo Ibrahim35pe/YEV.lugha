@@ -1,0 +1,614 @@
+// YEV standard library: text helpers (byte-based, written in YEV).
+//
+// Performance note: building a String by concatenating one character
+// at a time is O(n^2) in copied bytes (and, with the current runtime
+// allocator, runs out of memory around a few hundred KB). The helpers
+// below therefore collect pieces in a List<String> and join them
+// pairwise (O(n log n) copied bytes), slice whole runs at once, or
+// delegate to the runtime's linear-time String methods where the
+// semantics are identical (upper/lower are ASCII-only both here and
+// in the runtime).
+
+// Join owned pieces pairwise. Each level copies the total output
+// once, so total copying is O(n log pieces), never O(n^2).
+fn text_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+fn starts_with(s: &String, prefix: &String) -> Bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn ends_with(s: &String, suffix: &String) -> Bool {
+    if suffix.len() > s.len() {
+        return false;
+    }
+    let offset = s.len() - suffix.len();
+    var i = 0;
+    while i < suffix.len() {
+        if s.byte_at(offset + i) != suffix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// First index of needle in s at or after start, or -1.
+// A negative start is clamped to 0 (it never indexes before the
+// string and is never returned). An empty needle matches at the
+// clamped start, or -1 when start is past the end.
+// Knuth-Morris-Pratt: O(s.len() + needle.len()) byte comparisons and
+// no slicing, so adversarial inputs ("aaaa...ab" in "aaaa...a") stay
+// linear instead of quadratic.
+fn text_index_of_from(s: &String, needle: &String, start: Int) -> Int {
+    var from = start;
+    if from < 0 {
+        from = 0;
+    }
+    if needle.len() == 0 {
+        if from <= s.len() {
+            return from;
+        }
+        return 0 - 1;
+    }
+    if from > s.len() - needle.len() {
+        return 0 - 1;
+    }
+    // KMP prefix function for needle.
+    var fail: List<Int> = [0];
+    var k = 0;
+    var i = 1;
+    while i < needle.len() {
+        while k > 0 && needle.byte_at(i) != needle.byte_at(k) {
+            k = fail[k - 1];
+        }
+        if needle.byte_at(i) == needle.byte_at(k) {
+            k = k + 1;
+        }
+        fail.push(k);
+        i = i + 1;
+    }
+    var matched = 0;
+    var pos = from;
+    while pos < s.len() {
+        while matched > 0 && s.byte_at(pos) != needle.byte_at(matched) {
+            matched = fail[matched - 1];
+        }
+        if s.byte_at(pos) == needle.byte_at(matched) {
+            matched = matched + 1;
+            if matched == needle.len() {
+                return pos - needle.len() + 1;
+            }
+        }
+        pos = pos + 1;
+    }
+    return 0 - 1;
+}
+fn index_of(s: &String, needle: &String) -> Int {
+    return text_index_of_from(s, needle, 0);
+}
+fn contains(s: &String, needle: &String) -> Bool {
+    return text_index_of_from(s, needle, 0) >= 0;
+}
+// `times` <= 0 gives "". Built by doubling, so total copying is
+// O(output length), not O(times * output length).
+fn repeat(s: &String, times: Int) -> String {
+    if times <= 0 || s.len() == 0 {
+        return "";
+    }
+    var result = "";
+    var chunk = s.slice(0, s.len());
+    var remaining = times;
+    while remaining > 0 {
+        if remaining % 2 == 1 {
+            result = result + &chunk;
+        }
+        remaining = remaining / 2;
+        if remaining > 0 {
+            chunk = &chunk + &chunk;
+        }
+    }
+    return result;
+}
+fn count_byte(s: &String, b: Int) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == b {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// --- Extended text helpers (byte-based; ASCII case/space handling) ---
+
+fn text_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+fn trim_start(s: &String) -> String {
+    var i = 0;
+    while i < s.len() && text_is_space(s.byte_at(i)) {
+        i = i + 1;
+    }
+    return s.slice(i, s.len());
+}
+fn trim_end(s: &String) -> String {
+    var end = s.len();
+    while end > 0 && text_is_space(s.byte_at(end - 1)) {
+        end = end - 1;
+    }
+    return s.slice(0, end);
+}
+fn trim(s: &String) -> String {
+    var start = 0;
+    while start < s.len() && text_is_space(s.byte_at(start)) {
+        start = start + 1;
+    }
+    var end = s.len();
+    while end > start && text_is_space(s.byte_at(end - 1)) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+// Split on every occurrence of sep. Empty sep returns [s].
+// "a,,b," split "," -> ["a", "", "b", ""]; "" split "," -> [""].
+fn split(s: &String, sep: &String) -> List<String> {
+    var out: List<String> = [];
+    if sep.len() == 0 {
+        out.push(s.slice(0, s.len()));
+    } else {
+        var start = 0;
+        var done = false;
+        while !done {
+            let at = text_index_of_from(s, sep, start);
+            if at < 0 {
+                out.push(s.slice(start, s.len()));
+                done = true;
+            } else {
+                out.push(s.slice(start, at));
+                start = at + sep.len();
+            }
+        }
+    }
+    return out;
+}
+fn join(parts: &List<String>, sep: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < parts.len() {
+        if i > 0 && sep.len() > 0 {
+            pieces.push(sep.slice(0, sep.len()));
+        }
+        if parts[i].len() > 0 {
+            pieces.push(parts[i].slice(0, parts[i].len()));
+        }
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+// ASCII-only case mapping; bytes outside a-z/A-Z (including UTF-8)
+// pass through unchanged. Delegates to the runtime's linear-time
+// method, whose semantics are exactly this (verified: "straße" ->
+// "STRAßE"); a YEV-level per-character rebuild is O(n log n) copied
+// bytes and OOMs on multi-hundred-KB strings with the current
+// allocator.
+fn upper(s: &String) -> String {
+    return s.upper();
+}
+fn lower(s: &String) -> String {
+    return s.lower();
+}
+// Replace every non-overlapping occurrence. Empty `from` returns a
+// copy of s. Unchanged runs are sliced once and all pieces are
+// joined pairwise.
+fn replace(s: &String, from: &String, to: &String) -> String {
+    if from.len() == 0 {
+        return s.slice(0, s.len());
+    }
+    var pieces: List<String> = [];
+    var start = 0;
+    var done = false;
+    while !done {
+        let at = text_index_of_from(s, from, start);
+        if at < 0 {
+            if start < s.len() {
+                pieces.push(s.slice(start, s.len()));
+            }
+            done = true;
+        } else {
+            if at > start {
+                pieces.push(s.slice(start, at));
+            }
+            if to.len() > 0 {
+                pieces.push(to.slice(0, to.len()));
+            }
+            start = at + from.len();
+        }
+    }
+    return text_join_pieces(pieces);
+}
+// Strict integer parse: optional +/-, digits only, no spaces.
+// None on empty/invalid input or overflow beyond Int range.
+fn parse_int(s: &String) -> Option<Int> {
+    if s.len() == 0 {
+        return Option::None;
+    }
+    var i = 0;
+    var negative = false;
+    if s.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    } else if s.byte_at(0) == 43 {
+        i = 1;
+    }
+    if i >= s.len() {
+        return Option::None;
+    }
+    // Accumulate as a negative number so Int::MIN magnitude is reachable.
+    var acc = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return Option::None;
+        }
+        let digit = b - 48;
+        if acc < 0 - 922337203685477580 {
+            return Option::None;
+        }
+        if acc == 0 - 922337203685477580 && digit > 8 {
+            return Option::None;
+        }
+        acc = acc * 10 - digit;
+        i = i + 1;
+    }
+    if negative {
+        return Option::Some(acc);
+    }
+    if acc == 0 - 9223372036854775807 - 1 {
+        return Option::None;
+    }
+    return Option::Some(0 - acc);
+}
+fn int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var out = "";
+    var x = n;
+    while x != 0 {
+        var d = x % 10;
+        if d < 0 {
+            d = 0 - d;
+        }
+        out = digits.slice(d, d + 1) + out;
+        x = x / 10;
+    }
+    if n < 0 {
+        out = "-" + out;
+    }
+    return out;
+}
+// Decimal float parse: [+-]digits[.digits][(e|E)[+-]digits]; ".5" also
+// accepted. None on invalid input or on overflow to Infinity, so
+// "1e400" and "1e401" are both None (previously the first silently
+// became Infinity and the second was rejected). Underflow toward
+// zero is Some(0.0) / a subnormal, per IEEE-754; a zero mantissa is
+// Some(0.0) for any exponent. Absurdly long exponents saturate
+// internally instead of overflowing Int.
+fn parse_float(s: &String) -> Option<Float> {
+    if s.len() == 0 {
+        return Option::None;
+    }
+    var i = 0;
+    var negative = false;
+    if s.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    } else if s.byte_at(0) == 43 {
+        i = 1;
+    }
+    var value: Float = 0.0;
+    var digits = 0;
+    var any_nonzero = false;
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        if s.byte_at(i) != 48 {
+            any_nonzero = true;
+        }
+        value = value * 10.0 + toFloat(s.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if i < s.len() && s.byte_at(i) == 46 {
+        i = i + 1;
+        var place: Float = 0.1;
+        while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+            if s.byte_at(i) != 48 {
+                any_nonzero = true;
+            }
+            value = value + toFloat(s.byte_at(i) - 48) * place;
+            place = place / 10.0;
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    if digits == 0 {
+        return Option::None;
+    }
+    if i < s.len() && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_negative = false;
+        if i < s.len() && s.byte_at(i) == 45 {
+            exp_negative = true;
+            i = i + 1;
+        } else if i < s.len() && s.byte_at(i) == 43 {
+            i = i + 1;
+        }
+        if i >= s.len() {
+            return Option::None;
+        }
+        var exp = 0;
+        var exp_digits = 0;
+        while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+            if exp < 100000 {
+                exp = exp * 10 + (s.byte_at(i) - 48);
+            }
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 {
+            return Option::None;
+        }
+        if any_nonzero {
+            var k = 0;
+            while k < exp {
+                if exp_negative {
+                    value = value / 10.0;
+                    if value == 0.0 {
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                } else {
+                    value = value * 10.0;
+                    if value * 2.0 == value {
+                        // Overflowed to Infinity: reject below without
+                        // looping over a huge exponent.
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+    }
+    if i != s.len() {
+        return Option::None;
+    }
+    if value != 0.0 && value * 2.0 == value {
+        return Option::None;
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return Option::Some(value);
+}
+// Up to 10 fractional digits (rounded, trailing zeros trimmed);
+// scientific notation outside [0.0001, 10^16), with the mantissa
+// renormalised when rounding carries it to 10 (0.0000999999999999
+// prints "1e-4", never "10e-5"). -0.0 prints "-0"; NaN and the
+// infinities print "NaN" / "Infinity" / "-Infinity".
+// Not a shortest round-trip representation.
+fn text_is_nan(x: Float) -> Bool {
+    // See math.math_is_nan: IEEE test plus a workaround for the
+    // current runtime's unordered-comparison behaviour.
+    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+}
+fn float_to_string(x: Float) -> String {
+    if text_is_nan(x) {
+        return "NaN";
+    }
+    if x > 0.0 && x * 2.0 == x {
+        return "Infinity";
+    }
+    if x < 0.0 && x * 2.0 == x {
+        return "-Infinity";
+    }
+    if x == 0.0 {
+        if 1.0 / x < 0.0 {
+            return "-0";
+        }
+        return "0";
+    }
+    var negative = false;
+    var ax = x;
+    if x < 0.0 {
+        negative = true;
+        ax = 0.0 - x;
+    }
+    if ax >= 10000000000000000.0 || ax < 0.0001 {
+        var exp = 0;
+        var mantissa = ax;
+        while mantissa >= 10.0 {
+            mantissa = mantissa / 10.0;
+            exp = exp + 1;
+        }
+        while mantissa < 1.0 {
+            mantissa = mantissa * 10.0;
+            exp = exp - 1;
+        }
+        var mantissa_text = float_to_string(mantissa);
+        if mantissa_text == "10" {
+            mantissa_text = "1";
+            exp = exp + 1;
+        }
+        var sci = "";
+        if negative {
+            sci = "-";
+        }
+        sci = sci + mantissa_text + "e" + int_to_string(exp);
+        return sci;
+    }
+    var int_part = toInt(ax);
+    var frac = ax - toFloat(int_part);
+    var frac_digits: List<Int> = [];
+    var i = 0;
+    while i < 11 {
+        frac = frac * 10.0;
+        var d = toInt(frac);
+        if d < 0 {
+            d = 0;
+        }
+        if d > 9 {
+            d = 9;
+        }
+        frac_digits.push(d);
+        frac = frac - toFloat(d);
+        i = i + 1;
+    }
+    // Round to 10 digits using the 11th, with carry.
+    if frac_digits[10] >= 5 {
+        var pos = 9;
+        var carry = 1;
+        while pos >= 0 && carry == 1 {
+            if frac_digits[pos] == 9 {
+                frac_digits[pos] = 0;
+                pos = pos - 1;
+            } else {
+                frac_digits[pos] = frac_digits[pos] + 1;
+                carry = 0;
+            }
+        }
+        if carry == 1 {
+            int_part = int_part + 1;
+        }
+    }
+    if int_part >= 10000000000000000 {
+        // Rounding carried across the scientific-notation boundary.
+        if negative {
+            return "-1e16";
+        }
+        return "1e16";
+    }
+    var last = 9;
+    while last >= 0 && frac_digits[last] == 0 {
+        last = last - 1;
+    }
+    var out = "";
+    if negative {
+        out = "-";
+    }
+    out = out + int_to_string(int_part);
+    if last >= 0 {
+        let digits = "0123456789";
+        out = out + ".";
+        var j = 0;
+        while j <= last {
+            out = out + digits.slice(frac_digits[j], frac_digits[j] + 1);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+// --- Unicode-aware padding ---
+// Width counts Unicode code points, not bytes, and padding is built
+// from whole code points of `pad` (cycled), so a multi-byte pad
+// character is never cut in half. Invalid UTF-8 bytes each count as
+// one code point and are copied whole.
+// (Previously width was bytes and the pad was truncated by bytes,
+// which could split a UTF-8 sequence.)
+fn text_codepoint_len(s: &String, at: Int) -> Int {
+    let b = s.byte_at(at);
+    var want = 1;
+    if b >= 194 && b <= 223 {
+        want = 2;
+    } else if b >= 224 && b <= 239 {
+        want = 3;
+    } else if b >= 240 && b <= 244 {
+        want = 4;
+    }
+    if at + want > s.len() {
+        return 1;
+    }
+    var i = 1;
+    while i < want {
+        let c = s.byte_at(at + i);
+        if c < 128 || c > 191 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return want;
+}
+fn text_codepoint_count(s: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < s.len() {
+        i = i + text_codepoint_len(s, i);
+        count = count + 1;
+    }
+    return count;
+}
+fn text_padding(need: Int, pad: &String) -> String {
+    var pieces: List<String> = [];
+    if pad.len() > 0 && need > 0 {
+        var made = 0;
+        var at = 0;
+        while made < need {
+            let step = text_codepoint_len(pad, at);
+            pieces.push(pad.slice(at, at + step));
+            at = at + step;
+            if at >= pad.len() {
+                at = 0;
+            }
+            made = made + 1;
+        }
+    }
+    return text_join_pieces(pieces);
+}
+fn pad_start(s: &String, width: Int, pad: &String) -> String {
+    let have = text_codepoint_count(s);
+    if have >= width {
+        return s.slice(0, s.len());
+    }
+    var pieces: List<String> = [text_padding(width - have, pad)];
+    pieces.push(s.slice(0, s.len()));
+    return text_join_pieces(pieces);
+}
+fn pad_end(s: &String, width: Int, pad: &String) -> String {
+    let have = text_codepoint_count(s);
+    if have >= width {
+        return s.slice(0, s.len());
+    }
+    var pieces: List<String> = [s.slice(0, s.len())];
+    pieces.push(text_padding(width - have, pad));
+    return text_join_pieces(pieces);
+}

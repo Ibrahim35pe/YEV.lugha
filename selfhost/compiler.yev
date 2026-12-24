@@ -1,0 +1,4496 @@
+// YEV Stage 1 (M5): a compiler for a large subset of YEV, written
+// in YEV itself. It emits x86-64 assembly (Intel syntax, the same
+// dialect `yevc emit-asm` produces) with its own _start and runtime
+// routines, syscall-only, no libc.
+//
+// Usage: compiler <file.yev> [out.s]
+//   Without out.s the assembly is printed to stdout; with out.s it
+//   is written to that file. Assemble and link with either:
+//     cc -nostdlib -static out.s -o out
+//     as out.s -o out.o && ld out.o -o out
+//   (yevc has no CLI to assemble arbitrary .s files; its assembler
+//   is internal. See README.md.)
+//
+// Supported subset (anything else is a compile error here, even if
+// full YEV accepts it). The subset deliberately includes everything
+// this file itself uses, so the compiler compiles its own source:
+//   - Top level: fn (up to 12 parameters, mutual recursion allowed:
+//     signatures are collected in a first pass), struct, enum with
+//     payloads, const with an Int/Bool/String literal value.
+//     fn main() -> Int is required; its value is the exit code.
+//   - Types: Int, Bool, String, Unit, List<T>, Option<T>,
+//     Result<T, E>, declared struct/enum types, and &T / &mut T
+//     (borrows are erased: the value itself is passed; ownership
+//     and borrow checking are NOT done here, see checker.yev).
+//   - let/var with optional type annotation, assignment and
+//     compound assignment (+= -= *= /= %=) to variables, struct
+//     fields and list elements; shadowing in nested blocks.
+//   - if/else (statement and expression), while, loop,
+//     for i in a..b / a..=b, for x in list, for b in string
+//     (byte values, as in full YEV), return, break, continue,
+//     block expressions with a tail value.
+//   - match as expression or statement: variant patterns with
+//     bindings, wildcard, binding, Int/Bool/String literal
+//     patterns, or-patterns, guards. Exhaustiveness is not
+//     checked here; no arm matching is a runtime panic (101).
+//     Qualified patterns (Enum::Variant) are rejected, as in
+//     Stage 0; construction may be qualified.
+//   - Expressions: checked Int arithmetic (+ - * / %, overflow
+//     and division by zero exit 101), bitwise & | ^ ~ << >>
+//     (shift amount checked), comparisons, String concatenation
+//     and equality/ordering, && || short-circuit, unary - ! ~,
+//     & / &mut, postfix ? on Option/Result, list literals,
+//     struct literals, enum construction (Type::Variant(..) and
+//     bare Some/None/Ok/Err), field access, indexing (bounds
+//     checked), f-strings with Int/Bool/String interpolation.
+//   - String methods: len, byte_at, slice, contains, starts_with,
+//     ends_with, is_empty, trim, upper, lower, repeat.
+//     List methods: len, is_empty, push, pop, get, remove,
+//     insert, clear, contains (Int/Bool/String elements).
+//     push/insert/clear need a variable receiver (the list header
+//     pointer in its slot may be replaced when it grows).
+//   - Builtins: print/println/eprint/eprintln (Int/Bool/String),
+//     to_string, panic, exit, arg_count, arg, env, input,
+//     read_file, write_file, append_file, file_exists,
+//     remove_file, time_ms, sleep_ms, char_string, byte_string.
+// Not supported: Float, closures, generics on user declarations,
+// impl/trait/interface/class, tuples, import, methods on user
+// types, spawn/channels, TCP builtins, type aliases.
+// Values are one 8-byte slot; String/List/struct/enum values are
+// pointers to heap boxes allocated from a bump allocator (never
+// freed; a 256 MiB arena). This representation is private to
+// programs compiled by this compiler, not YEV ABI 0.
+
+struct Res {
+    text: String,
+    pos: Int,
+    ty: Int
+}
+
+struct Tok {
+    kind: Int,
+    text: String,
+    start: Int,
+    end: Int
+}
+
+// Type registry. Type ids 0..3 are Int/Bool/String/Unit.
+// kind: 0 prim, 1 List, 2 Option, 3 Result, 4 struct, 5 enum.
+// aux1/aux2: element / payload / Ok / Err type ids.
+// off/cnt: struct fields in fld_*, enum variants in varnt_*.
+struct Ctx {
+    names: List<String>,
+    slots: List<Int>,
+    muts: List<Int>,
+    var_tys: List<Int>,
+    count: Int,
+    next_slot: Int,
+    max_slot: Int,
+    label: Int,
+    fns: List<String>,
+    fn_params: List<Int>,
+    fn_ret: List<Int>,
+    fn_poff: List<Int>,
+    ptys: List<Int>,
+    fn_count: Int,
+    strs: List<String>,
+    tys_kind: List<Int>,
+    tys_aux1: List<Int>,
+    tys_aux2: List<Int>,
+    tys_name: List<String>,
+    tys_off: List<Int>,
+    tys_cnt: List<Int>,
+    fld_name: List<String>,
+    fld_ty: List<Int>,
+    varnt_name: List<String>,
+    varnt_off: List<Int>,
+    varnt_cnt: List<Int>,
+    pay_ty: List<Int>,
+    const_names: List<String>,
+    const_tys: List<Int>,
+    const_vals: List<String>,
+    cur_ret: Int,
+    want: Int,
+    cur_ret_label: Int,
+    cur_brk: Int,
+    cur_cont: Int,
+    recv_var: Int,
+    cache_pos: Int,
+    cache_kind: Int,
+    cache_text: String,
+    cache_start: Int,
+    cache_end: Int
+}
+
+const K_EOF: Int = 0;
+const K_IDENT: Int = 1;
+const K_INT: Int = 2;
+const K_STRING: Int = 3;
+const K_KEYWORD: Int = 4;
+const K_SYMBOL: Int = 5;
+
+const TY_INT: Int = 0;
+const TY_BOOL: Int = 1;
+const TY_STRING: Int = 2;
+const TY_UNIT: Int = 3;
+
+fn dup(s: &String) -> String {
+    return "" + s;
+}
+
+fn str_eq(a: &String, b: &String) -> Bool {
+    return a == b;
+}
+
+fn is_space(b: Int) -> Bool {
+    return b == 32 || b == 10 || b == 9 || b == 13;
+}
+
+fn is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+
+fn is_alpha(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128;
+}
+
+fn is_alnum(b: Int) -> Bool {
+    return is_alpha(b) || is_digit(b);
+}
+
+fn is_keyword(word: &String) -> Bool {
+    return word == "fn" || word == "struct" || word == "enum"
+        || word == "const" || word == "let" || word == "var"
+        || word == "if" || word == "else" || word == "while"
+        || word == "for" || word == "in" || word == "return"
+        || word == "break" || word == "continue" || word == "match"
+        || word == "mut" || word == "import" || word == "true"
+        || word == "false" || word == "impl" || word == "trait"
+        || word == "interface" || word == "class" || word == "type"
+        || word == "loop" || word == "pub";
+}
+
+fn int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    var value: Int = n;
+    var negative: Bool = false;
+    if value < 0 {
+        negative = true;
+        value = 0 - value;
+    }
+    let digits: String = "0123456789";
+    var out: String = "";
+    while value > 0 {
+        let d: Int = value % 10;
+        out = digits.slice(d, d + 1) + out;
+        value = value / 10;
+    }
+    if negative {
+        out = "-" + out;
+    }
+    return out;
+}
+
+fn print_error(src: &String, pos: Int, msg: &String) -> Unit {
+    var line: Int = 1;
+    var col: Int = 1;
+    var i: Int = 0;
+    let limit: Int = if pos < src.len() { pos } else { src.len() };
+    while i < limit {
+        if src.byte_at(i) == 10 {
+            line = line + 1;
+            col = 1;
+        } else {
+            col = col + 1;
+        }
+        i = i + 1;
+    }
+    eprint("error: ");
+    eprint(line);
+    eprint(":");
+    eprint(col);
+    eprint(": ");
+    eprintln(msg);
+}
+
+fn die_res(src: &String, pos: Int, msg: &String) -> Res {
+    print_error(src, pos, msg);
+    exit(1);
+    return Res { text: "", pos: pos, ty: 0 };
+}
+
+fn die_int(src: &String, pos: Int, msg: &String) -> Int {
+    print_error(src, pos, msg);
+    exit(1);
+    return pos;
+}
+
+fn subset_die(src: &String, pos: Int, what: &String) -> Res {
+    var msg: String = "compiler subset: ";
+    msg = msg + what;
+    msg = msg + " is not supported";
+    return die_res(src, pos, &msg);
+}
+
+// ---------- lexer (on demand) ----------
+
+fn skip_space(src: &String, pos: Int) -> Int {
+    var i: Int = pos;
+    let n: Int = src.len();
+    var scanning: Bool = true;
+    while scanning {
+        if i < n && is_space(src.byte_at(i)) {
+            i = i + 1;
+        } else if i + 1 < n && src.byte_at(i) == 47 && src.byte_at(i + 1) == 47 {
+            while i < n && src.byte_at(i) != 10 {
+                i = i + 1;
+            }
+        } else if i + 1 < n && src.byte_at(i) == 47 && src.byte_at(i + 1) == 42 {
+            let start: Int = i;
+            i = i + 2;
+            var closed: Bool = false;
+            while i + 1 < n && !closed {
+                if src.byte_at(i) == 42 && src.byte_at(i + 1) == 47 {
+                    i = i + 2;
+                    closed = true;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if !closed {
+                return die_int(src, start, &"unterminated block comment");
+            }
+        } else {
+            scanning = false;
+        }
+    }
+    return i;
+}
+
+fn lex_string(src: &String, start: Int) -> Tok {
+    // Segment-based: literal runs are sliced once, only escapes
+    // force a concatenation (per-char concat was quadratic).
+    let n: Int = src.len();
+    var i: Int = start + 1;
+    var seg: Int = i;
+    var value: String = "";
+    var closed: Bool = false;
+    while i < n && !closed {
+        let b: Int = src.byte_at(i);
+        if b == 34 {
+            value = value + src.slice(seg, i);
+            i = i + 1;
+            closed = true;
+        } else if b == 10 {
+            return Tok { kind: K_EOF, text: "", start: start,
+                         end: die_int(src, start, &"unterminated string literal") };
+        } else if b == 92 {
+            if i + 1 >= n {
+                return Tok { kind: K_EOF, text: "", start: start,
+                             end: die_int(src, start, &"unterminated string literal") };
+            }
+            value = value + src.slice(seg, i);
+            let e: Int = src.byte_at(i + 1);
+            if e == 34 {
+                value = value + "\"";
+            } else if e == 92 {
+                value = value + "\\";
+            } else if e == 110 {
+                value = value + "\n";
+            } else if e == 116 {
+                value = value + "\t";
+            } else if e == 114 {
+                value = value + "\r";
+            } else if e == 48 {
+                value = value + "\0";
+            } else {
+                return Tok { kind: K_EOF, text: "", start: start,
+                             end: die_int(src, i, &"invalid escape sequence") };
+            }
+            i = i + 2;
+            seg = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if !closed {
+        return Tok { kind: K_EOF, text: "", start: start,
+                     end: die_int(src, start, &"unterminated string literal") };
+    }
+    return Tok { kind: K_STRING, text: value, start: start, end: i };
+}
+
+fn lex_at(src: &String, pos: Int) -> Tok {
+    let n: Int = src.len();
+    let start: Int = skip_space(src, pos);
+    if start >= n {
+        return Tok { kind: K_EOF, text: "", start: start, end: start };
+    }
+    let b: Int = src.byte_at(start);
+    if is_alpha(b) {
+        var i: Int = start;
+        while i < n && is_alnum(src.byte_at(i)) {
+            i = i + 1;
+        }
+        let word: String = src.slice(start, i);
+        let kind: Int = if is_keyword(&word) { K_KEYWORD } else { K_IDENT };
+        return Tok { kind: kind, text: word, start: start, end: i };
+    }
+    if is_digit(b) {
+        var i: Int = start;
+        if b == 48 && i + 1 < n
+            && (src.byte_at(i + 1) == 120 || src.byte_at(i + 1) == 98) {
+            i = i + 2;
+            while i < n && is_alnum(src.byte_at(i)) {
+                i = i + 1;
+            }
+            return Tok { kind: K_INT, text: src.slice(start, i), start: start, end: i };
+        }
+        while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95) {
+            i = i + 1;
+        }
+        if i < n && src.byte_at(i) == 46 && i + 1 < n && is_digit(src.byte_at(i + 1)) {
+            return Tok { kind: K_EOF, text: "", start: start,
+                         end: die_int(src, start,
+                                      &"compiler subset: Float literals are not supported") };
+        }
+        return Tok { kind: K_INT, text: src.slice(start, i), start: start, end: i };
+    }
+    if b == 34 {
+        return lex_string(src, start);
+    }
+    if start + 2 < n {
+        let three: String = src.slice(start, start + 3);
+        if str_eq(&three, &"..=") {
+            return Tok { kind: K_SYMBOL, text: three, start: start, end: start + 3 };
+        }
+    }
+    if start + 1 < n {
+        let two: String = src.slice(start, start + 2);
+        if str_eq(&two, &"->") || str_eq(&two, &"=>") || str_eq(&two, &"==")
+            || str_eq(&two, &"!=") || str_eq(&two, &"<=") || str_eq(&two, &">=")
+            || str_eq(&two, &"&&") || str_eq(&two, &"||")
+            || str_eq(&two, &"::") || str_eq(&two, &"..")
+            || str_eq(&two, &"+=") || str_eq(&two, &"-=")
+            || str_eq(&two, &"*=") || str_eq(&two, &"/=")
+            || str_eq(&two, &"%=") || str_eq(&two, &"<<")
+            || str_eq(&two, &">>") {
+            return Tok { kind: K_SYMBOL, text: two, start: start, end: start + 2 };
+        }
+    }
+    let one: String = src.slice(start, start + 1);
+    if str_eq(&one, &"(") || str_eq(&one, &")") || str_eq(&one, &"{")
+        || str_eq(&one, &"}") || str_eq(&one, &"[") || str_eq(&one, &"]")
+        || str_eq(&one, &",") || str_eq(&one, &";") || str_eq(&one, &":")
+        || str_eq(&one, &".") || str_eq(&one, &"=") || str_eq(&one, &"<")
+        || str_eq(&one, &">") || str_eq(&one, &"+") || str_eq(&one, &"-")
+        || str_eq(&one, &"*") || str_eq(&one, &"/") || str_eq(&one, &"%")
+        || str_eq(&one, &"!") || str_eq(&one, &"&") || str_eq(&one, &"|")
+        || str_eq(&one, &"^") || str_eq(&one, &"~") || str_eq(&one, &"?") {
+        return Tok { kind: K_SYMBOL, text: dup(&one), start: start, end: start + 1 };
+    }
+    var msg: String = "invalid character `";
+    msg = msg + &one;
+    msg = msg + "`";
+    return Tok { kind: K_EOF, text: "", start: start,
+                 end: die_int(src, start, &msg) };
+}
+
+// Token cache: the same position is peeked many times (every
+// at_text check re-lexed it), which made compiling large files
+// quadratic in allocations. One cached token is enough because
+// checks cluster on the current position.
+fn fill_cache(ctx: &mut Ctx, src: &String, pos: Int) -> Unit {
+    if ctx.cache_pos != pos {
+        let tok: Tok = lex_at(src, pos);
+        ctx.cache_pos = pos;
+        ctx.cache_kind = tok.kind;
+        ctx.cache_start = tok.start;
+        ctx.cache_end = tok.end;
+        ctx.cache_text = tok.text;
+    }
+}
+
+fn peek(ctx: &mut Ctx, src: &String, pos: Int) -> Tok {
+    fill_cache(ctx, src, pos);
+    return Tok { kind: ctx.cache_kind, text: dup(&ctx.cache_text),
+                 start: ctx.cache_start, end: ctx.cache_end };
+}
+
+fn peek2(ctx: &mut Ctx, src: &String, pos: Int) -> Tok {
+    fill_cache(ctx, src, pos);
+    let end: Int = ctx.cache_end;
+    return peek(ctx, src, end);
+}
+
+fn at_text(ctx: &mut Ctx, src: &String, pos: Int, text: &String) -> Bool {
+    fill_cache(ctx, src, pos);
+    if ctx.cache_kind != K_KEYWORD && ctx.cache_kind != K_SYMBOL {
+        return false;
+    }
+    return str_eq(&ctx.cache_text, text);
+}
+
+fn at_kind(ctx: &mut Ctx, src: &String, pos: Int, kind: Int) -> Bool {
+    fill_cache(ctx, src, pos);
+    return ctx.cache_kind == kind;
+}
+
+fn eat(ctx: &mut Ctx, src: &String, pos: Int, text: &String) -> Int {
+    fill_cache(ctx, src, pos);
+    if (ctx.cache_kind == K_KEYWORD || ctx.cache_kind == K_SYMBOL)
+        && str_eq(&ctx.cache_text, text) {
+        return ctx.cache_end;
+    }
+    return pos;
+}
+
+fn expected_die(ctx: &mut Ctx, src: &String, pos: Int,
+                what: &String) -> Int {
+    fill_cache(ctx, src, pos);
+    var msg: String = "expected ";
+    msg = msg + what;
+    msg = msg + ", found ";
+    if ctx.cache_kind == K_EOF {
+        msg = msg + "end of file";
+    } else if ctx.cache_kind == K_STRING {
+        msg = msg + "string literal";
+    } else {
+        msg = msg + "`";
+        msg = msg + &ctx.cache_text;
+        msg = msg + "`";
+    }
+    return die_int(src, ctx.cache_start, &msg);
+}
+
+fn expect(ctx: &mut Ctx, src: &String, pos: Int, text: &String) -> Int {
+    fill_cache(ctx, src, pos);
+    if (ctx.cache_kind == K_KEYWORD || ctx.cache_kind == K_SYMBOL)
+        && str_eq(&ctx.cache_text, text) {
+        return ctx.cache_end;
+    }
+    var what: String = "`";
+    what = what + text;
+    what = what + "`";
+    return expected_die(ctx, src, pos, &what);
+}
+
+fn expect_ident(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    fill_cache(ctx, src, pos);
+    if ctx.cache_kind != K_IDENT {
+        return Res { text: "", ty: 0,
+                     pos: expected_die(ctx, src, pos, &"identifier") };
+    }
+    let end: Int = ctx.cache_end;
+    let text: String = dup(&ctx.cache_text);
+    return Res { text: text, pos: end, ty: 0 };
+}
+
+fn digit_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+fn int_value(src: &String, tok: &Tok) -> Int {
+    let text: &String = &tok.text;
+    var radix: Int = 10;
+    var i: Int = 0;
+    if text.len() > 2 && text.byte_at(0) == 48 && text.byte_at(1) == 120 {
+        radix = 16;
+        i = 2;
+    } else if text.len() > 2 && text.byte_at(0) == 48 && text.byte_at(1) == 98 {
+        radix = 2;
+        i = 2;
+    }
+    var value: Int = 0;
+    var any: Bool = false;
+    while i < text.len() {
+        let b: Int = text.byte_at(i);
+        if b != 95 {
+            let d: Int = digit_value(b);
+            if d < 0 || d >= radix {
+                var msg: String = "invalid integer literal `";
+                msg = msg + text;
+                msg = msg + "`";
+                return die_int(src, tok.start, &msg);
+            }
+            if value > (9223372036854775807 - d) / radix {
+                return die_int(src, tok.start, &"integer literal out of range for Int");
+            }
+            value = value * radix + d;
+            any = true;
+        }
+        i = i + 1;
+    }
+    if !any {
+        return die_int(src, tok.start, &"invalid integer literal");
+    }
+    return value;
+}
+
+// ---------- type registry ----------
+
+fn add_type(ctx: &mut Ctx, kind: Int, aux1: Int, aux2: Int,
+            name: &String) -> Int {
+    let id: Int = ctx.tys_kind.len();
+    ctx.tys_kind.push(kind);
+    ctx.tys_aux1.push(aux1);
+    ctx.tys_aux2.push(aux2);
+    ctx.tys_name.push(dup(name));
+    ctx.tys_off.push(0);
+    ctx.tys_cnt.push(0);
+    return id;
+}
+
+fn init_types(ctx: &mut Ctx) -> Unit {
+    add_type(ctx, 0, 0, 0, &"Int");
+    add_type(ctx, 0, 0, 0, &"Bool");
+    add_type(ctx, 0, 0, 0, &"String");
+    add_type(ctx, 0, 0, 0, &"Unit");
+}
+
+fn composite_ty(ctx: &mut Ctx, kind: Int, aux1: Int, aux2: Int) -> Int {
+    var i: Int = 0;
+    while i < ctx.tys_kind.len() {
+        if ctx.tys_kind[i] == kind && ctx.tys_aux1[i] == aux1
+            && ctx.tys_aux2[i] == aux2 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return add_type(ctx, kind, aux1, aux2, &"");
+}
+
+fn list_ty(ctx: &mut Ctx, elem: Int) -> Int {
+    return composite_ty(ctx, 1, elem, 0);
+}
+
+fn option_ty(ctx: &mut Ctx, elem: Int) -> Int {
+    return composite_ty(ctx, 2, elem, 0);
+}
+
+fn result_ty(ctx: &mut Ctx, ok: Int, err: Int) -> Int {
+    return composite_ty(ctx, 3, ok, err);
+}
+
+fn find_named_type(ctx: &mut Ctx, name: &String) -> Int {
+    var i: Int = 0;
+    while i < ctx.tys_kind.len() {
+        if (ctx.tys_kind[i] == 4 || ctx.tys_kind[i] == 5)
+            && str_eq(&ctx.tys_name[i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn type_name(ctx: &mut Ctx, ty: Int) -> String {
+    if ty < 0 {
+        return "?";
+    }
+    let kind: Int = ctx.tys_kind[ty];
+    if kind == 0 || kind == 4 || kind == 5 {
+        return dup(&ctx.tys_name[ty]);
+    }
+    if kind == 1 {
+        var out: String = "List<";
+        out = out + type_name(ctx, ctx.tys_aux1[ty]);
+        out = out + ">";
+        return out;
+    }
+    if kind == 2 {
+        var out: String = "Option<";
+        out = out + type_name(ctx, ctx.tys_aux1[ty]);
+        out = out + ">";
+        return out;
+    }
+    var out: String = "Result<";
+    out = out + type_name(ctx, ctx.tys_aux1[ty]);
+    out = out + ", ";
+    out = out + type_name(ctx, ctx.tys_aux2[ty]);
+    out = out + ">";
+    return out;
+}
+
+fn check_ty(ctx: &mut Ctx, src: &String, pos: Int, got: Int,
+            want: Int, what: &String) -> Unit {
+    if got != want {
+        var msg: String = "type mismatch in ";
+        msg = msg + what;
+        msg = msg + ": expected ";
+        msg = msg + type_name(ctx, want);
+        msg = msg + ", found ";
+        msg = msg + type_name(ctx, got);
+        die_int(src, pos, &msg);
+    }
+}
+
+// Parses a type; Res.ty is the type id, Res.pos is past it.
+// A leading & / &mut is accepted and erased (see header).
+fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var p: Int = pos;
+    if at_text(ctx, src, p, &"&") {
+        p = expect(ctx, src, p, &"&");
+        p = eat(ctx, src, p, &"mut");
+        return parse_type(ctx, src, p);
+    }
+    let tok: Tok = peek(ctx, src, p);
+    if tok.kind != K_IDENT {
+        if at_text(ctx, src, p, &"(") {
+            return subset_die(src, p, &"tuple types");
+        }
+        return Res { text: "", ty: 0, pos: expected_die(ctx, src, p, &"type") };
+    }
+    let name: String = dup(&tok.text);
+    p = tok.end;
+    if str_eq(&name, &"Int") {
+        return Res { text: "", pos: p, ty: TY_INT };
+    }
+    if str_eq(&name, &"Bool") {
+        return Res { text: "", pos: p, ty: TY_BOOL };
+    }
+    if str_eq(&name, &"String") {
+        return Res { text: "", pos: p, ty: TY_STRING };
+    }
+    if str_eq(&name, &"Unit") {
+        return Res { text: "", pos: p, ty: TY_UNIT };
+    }
+    if str_eq(&name, &"Float") {
+        return subset_die(src, pos, &"Float");
+    }
+    if str_eq(&name, &"List") || str_eq(&name, &"Option") {
+        p = expect(ctx, src, p, &"<");
+        var elem: Res = parse_type(ctx, src, p);
+        p = expect(ctx, src, elem.pos, &">");
+        let ty: Int = if str_eq(&name, &"List") {
+            list_ty(ctx, elem.ty)
+        } else {
+            option_ty(ctx, elem.ty)
+        };
+        return Res { text: "", pos: p, ty: ty };
+    }
+    if str_eq(&name, &"Result") {
+        p = expect(ctx, src, p, &"<");
+        var ok: Res = parse_type(ctx, src, p);
+        p = expect(ctx, src, ok.pos, &",");
+        var err: Res = parse_type(ctx, src, p);
+        p = expect(ctx, src, err.pos, &">");
+        return Res { text: "", pos: p, ty: result_ty(ctx, ok.ty, err.ty) };
+    }
+    let named: Int = find_named_type(ctx, &name);
+    if named < 0 {
+        var msg: String = "unknown type `";
+        msg = msg + &name;
+        msg = msg + "`";
+        return die_res(src, pos, &msg);
+    }
+    if at_text(ctx, src, p, &"<") {
+        return subset_die(src, pos, &"generic user types");
+    }
+    return Res { text: "", pos: p, ty: named };
+}
+
+// True when the type at pos is written &mut T (for parameters).
+fn type_is_mut_borrow(ctx: &mut Ctx, src: &String, pos: Int) -> Bool {
+    if !at_text(ctx, src, pos, &"&") {
+        return false;
+    }
+    let second: Tok = peek2(ctx, src, pos);
+    return second.kind == K_KEYWORD && str_eq(&second.text, &"mut");
+}
+
+// ---------- variables, functions, consts ----------
+
+// muts: 0 immutable, 1 var, 2 &mut parameter (fields/elements
+// may be assigned through it, the name itself may not).
+fn add_var(ctx: &mut Ctx, name: &String, mutable: Int, ty: Int) -> Int {
+    let slot: Int = ctx.next_slot;
+    if ctx.count < ctx.names.len() {
+        ctx.names[ctx.count] = dup(name);
+        ctx.slots[ctx.count] = slot;
+        ctx.muts[ctx.count] = mutable;
+        ctx.var_tys[ctx.count] = ty;
+    } else {
+        ctx.names.push(dup(name));
+        ctx.slots.push(slot);
+        ctx.muts.push(mutable);
+        ctx.var_tys.push(ty);
+    }
+    ctx.count = ctx.count + 1;
+    ctx.next_slot = ctx.next_slot + 1;
+    if slot > ctx.max_slot {
+        ctx.max_slot = slot;
+    }
+    return slot;
+}
+
+fn find_var(ctx: &mut Ctx, name: &String) -> Int {
+    var i: Int = ctx.count - 1;
+    while i >= 0 {
+        if str_eq(&ctx.names[i], name) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn find_fn(ctx: &mut Ctx, name: &String) -> Int {
+    var i: Int = 0;
+    while i < ctx.fn_count {
+        if str_eq(&ctx.fns[i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn find_const(ctx: &mut Ctx, name: &String) -> Int {
+    var i: Int = 0;
+    while i < ctx.const_names.len() {
+        if str_eq(&ctx.const_names[i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn new_label(ctx: &mut Ctx) -> Int {
+    ctx.label = ctx.label + 1;
+    return ctx.label;
+}
+
+fn label_text(id: Int) -> String {
+    var out: String = ".L";
+    out = out + int_to_string(id);
+    return out;
+}
+
+fn slot_ref(slot: Int) -> String {
+    var out: String = "[rbp - ";
+    out = out + int_to_string(slot * 8);
+    out = out + "]";
+    return out;
+}
+
+fn reg_name(i: Int) -> String {
+    if i == 0 {
+        return "rdi";
+    }
+    if i == 1 {
+        return "rsi";
+    }
+    if i == 2 {
+        return "rdx";
+    }
+    if i == 3 {
+        return "rcx";
+    }
+    if i == 4 {
+        return "r8";
+    }
+    return "r9";
+}
+
+fn fn_label(name: &String) -> String {
+    if str_eq(name, &"main") {
+        return "main";
+    }
+    var out: String = "yev_user_";
+    out = out + name;
+    return out;
+}
+
+// Registers a string literal (deduplicated) and returns code that
+// loads its address into rax. The data is [len][bytes...].
+fn string_literal_code(ctx: &mut Ctx, value: &String) -> String {
+    var i: Int = 0;
+    var index: Int = 0 - 1;
+    while i < ctx.strs.len() {
+        if str_eq(&ctx.strs[i], value) {
+            index = i;
+            i = ctx.strs.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if index < 0 {
+        index = ctx.strs.len();
+        ctx.strs.push(dup(value));
+    }
+    var out: String = "    lea rax, [rip + .Lstr";
+    out = out + int_to_string(index);
+    out = out + "]\n";
+    return out;
+}
+
+fn string_data_asm(ctx: &mut Ctx) -> String {
+    if ctx.strs.len() == 0 {
+        return "";
+    }
+    var parts: List<String> = [];
+    parts.push("    .section .rodata\n");
+    var i: Int = 0;
+    while i < ctx.strs.len() {
+        parts.push(".Lstr");
+        parts.push(int_to_string(i));
+        parts.push(": .quad ");
+        parts.push(int_to_string(ctx.strs[i].len()));
+        parts.push("\n    .byte ");
+        if ctx.strs[i].len() == 0 {
+            parts.push("0");
+        }
+        var j: Int = 0;
+        while j < ctx.strs[i].len() {
+            if j > 0 {
+                parts.push(", ");
+            }
+            parts.push(int_to_string(ctx.strs[i].byte_at(j)));
+            j = j + 1;
+        }
+        parts.push("\n");
+        i = i + 1;
+    }
+    return join_texts(&parts);
+}
+
+// ---------- runtime emitted into every output ----------
+// String: [len][bytes]  List: [len][cap][elems]
+// enum/Option/Result: [tag][payload...]  struct: [fields...]
+
+fn runtime_asm() -> String {
+    var parts: List<String> = [];
+    parts.push("yev_init:\n");
+    parts.push("    mov [rip + yev_argc], rdi\n");
+    parts.push("    mov [rip + yev_argv], rsi\n");
+    parts.push("    lea rax, [rdi + 1]\n");
+    parts.push("    lea rax, [rsi + rax * 8]\n");
+    parts.push("    mov [rip + yev_envp], rax\n");
+    parts.push("    mov rax, 9\n    xor edi, edi\n");
+    parts.push("    mov rsi, 268435456\n    mov rdx, 3\n");
+    parts.push("    mov r10, 34\n    mov r8, -1\n    xor r9d, r9d\n");
+    parts.push("    syscall\n    test rax, rax\n    js yev_oom\n");
+    parts.push("    mov [rip + yev_heap_ptr], rax\n");
+    parts.push("    add rax, 268435456\n");
+    parts.push("    mov [rip + yev_heap_end], rax\n    ret\n");
+    // alloc: rdi = size, returns zeroed block in rax
+    parts.push("yev_alloc:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push("    add rbx, 15\n    and rbx, -16\n");
+    parts.push("    cmp rbx, 16\n    jae .Lyev_al_size\n    mov rbx, 16\n");
+    parts.push(".Lyev_al_size:\n    mov rax, [rip + yev_heap_ptr]\n");
+    parts.push("    lea rcx, [rax + rbx]\n");
+    parts.push("    cmp rcx, [rip + yev_heap_end]\n    ja yev_oom\n");
+    parts.push("    mov [rip + yev_heap_ptr], rcx\n");
+    parts.push("    mov r8, rax\n    mov rdi, rax\n    mov rcx, rbx\n");
+    parts.push("    xor eax, eax\n    rep stosb\n    mov rax, r8\n");
+    parts.push("    pop rbx\n    ret\n");
+    parts.push("yev_write_all:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n");
+    parts.push(".Lyev_wa_loop:\n");
+    parts.push("    test r13, r13\n    jz .Lyev_wa_done\n");
+    parts.push("    mov rax, 1\n    mov rdi, rbx\n    mov rsi, r12\n");
+    parts.push("    mov rdx, r13\n    syscall\n");
+    parts.push("    test rax, rax\n    jle .Lyev_wa_done\n");
+    parts.push("    add r12, rax\n    sub r13, rax\n    jmp .Lyev_wa_loop\n");
+    parts.push(".Lyev_wa_done:\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // print_int: rdi = value, rsi = newline flag, rdx = fd
+    parts.push("yev_print_int:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n    sub rsp, 40\n");
+    parts.push("    mov rbx, rsi\n    mov r13, rdx\n    lea r12, [rsp + 40]\n");
+    parts.push("    mov rax, rdi\n    xor r8d, r8d\n");
+    parts.push("    test rax, rax\n    jns .Lyev_pi_digits\n");
+    parts.push("    mov r8, 1\n    neg rax\n");
+    parts.push(".Lyev_pi_digits:\n    mov rcx, 10\n");
+    parts.push(".Lyev_pi_loop:\n");
+    parts.push("    xor edx, edx\n    div rcx\n    add dl, 48\n");
+    parts.push("    dec r12\n    mov [r12], dl\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_pi_loop\n");
+    parts.push("    test r8, r8\n    jz .Lyev_pi_write\n");
+    parts.push("    dec r12\n    mov byte ptr [r12], 45\n");
+    parts.push(".Lyev_pi_write:\n");
+    parts.push("    lea rdx, [rsp + 40]\n    sub rdx, r12\n");
+    parts.push("    mov rdi, r13\n    mov rsi, r12\n    call yev_write_all\n");
+    parts.push("    test rbx, rbx\n    jz .Lyev_pi_done\n");
+    parts.push("    lea rsi, [rip + .Lyev_newline]\n");
+    parts.push("    mov rdi, r13\n    mov rdx, 1\n    call yev_write_all\n");
+    parts.push(".Lyev_pi_done:\n");
+    parts.push("    add rsp, 40\n    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // print_str: rdi = string ptr, rsi = newline flag, rdx = fd
+    parts.push("yev_print_str:\n");
+    parts.push("    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rsi\n    mov r12, rdx\n");
+    parts.push("    mov rdx, [rdi]\n    lea rsi, [rdi + 8]\n");
+    parts.push("    mov rdi, r12\n    call yev_write_all\n");
+    parts.push("    test rbx, rbx\n    jz .Lyev_ps_done\n");
+    parts.push("    lea rsi, [rip + .Lyev_newline]\n");
+    parts.push("    mov rdi, r12\n    mov rdx, 1\n    call yev_write_all\n");
+    parts.push(".Lyev_ps_done:\n    pop r12\n    pop rbx\n    ret\n");
+    parts.push("yev_print_bool:\n");
+    parts.push("    test rdi, rdi\n    jz .Lyev_pb_false\n");
+    parts.push("    lea rdi, [rip + .Lyev_true_str]\n    jmp yev_print_str\n");
+    parts.push(".Lyev_pb_false:\n");
+    parts.push("    lea rdi, [rip + .Lyev_false_str]\n    jmp yev_print_str\n");
+    parts.push("yev_bool_to_string:\n");
+    parts.push("    test rdi, rdi\n    jz .Lyev_bts_false\n");
+    parts.push("    lea rax, [rip + .Lyev_true_str]\n    ret\n");
+    parts.push(".Lyev_bts_false:\n");
+    parts.push("    lea rax, [rip + .Lyev_false_str]\n    ret\n");
+    // fatal exits, all code 101 like full YEV
+    parts.push("yev_overflow:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_overflow]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("yev_div_zero:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_div_zero]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("yev_bounds:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_bounds]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 30\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("yev_shift_panic:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_shift]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 31\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("yev_match_panic:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_match]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 27\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("yev_no_value:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_no_value]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 19\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("yev_oom:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_oom]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 20\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("yev_panic_msg:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_panic]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 11\n    call yev_write_all\n");
+    parts.push("    mov rdx, [rbx]\n    lea rsi, [rbx + 8]\n");
+    parts.push("    mov rdi, 2\n    call yev_write_all\n");
+    parts.push("    lea rsi, [rip + .Lyev_newline]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 1\n    call yev_write_all\n");
+    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    // enum_make: rdi = tag, rsi = payload
+    parts.push("yev_enum_make:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, 16\n");
+    parts.push("    call yev_alloc\n");
+    parts.push("    mov [rax], rbx\n    mov [rax + 8], r12\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // str_concat
+    parts.push("yev_str_concat:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n");
+    parts.push("    mov rdi, [rbx]\n    add rdi, [r12]\n    add rdi, 8\n");
+    parts.push("    call yev_alloc\n    mov r13, rax\n");
+    parts.push("    mov rcx, [rbx]\n    add rcx, [r12]\n    mov [r13], rcx\n");
+    parts.push("    lea rsi, [rbx + 8]\n    lea rdi, [r13 + 8]\n");
+    parts.push("    mov rcx, [rbx]\n    rep movsb\n");
+    parts.push("    lea rsi, [r12 + 8]\n    mov rcx, [r12]\n    rep movsb\n");
+    parts.push("    mov rax, r13\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // str_cmp: -1 / 0 / 1
+    parts.push("yev_str_cmp:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    xor r8d, r8d\n");
+    parts.push("    mov rcx, [rbx]\n    cmp rcx, [r12]\n    jbe .Lyev_sc_loop\n");
+    parts.push("    mov rcx, [r12]\n");
+    parts.push(".Lyev_sc_loop:\n    cmp r8, rcx\n    jae .Lyev_sc_len\n");
+    parts.push("    movzx eax, byte ptr [rbx + r8 + 8]\n");
+    parts.push("    movzx edx, byte ptr [r12 + r8 + 8]\n");
+    parts.push("    cmp eax, edx\n    jb .Lyev_sc_less\n");
+    parts.push("    ja .Lyev_sc_greater\n    inc r8\n    jmp .Lyev_sc_loop\n");
+    parts.push(".Lyev_sc_len:\n    mov rax, [rbx]\n    cmp rax, [r12]\n");
+    parts.push("    jb .Lyev_sc_less\n    ja .Lyev_sc_greater\n");
+    parts.push("    xor eax, eax\n    jmp .Lyev_sc_done\n");
+    parts.push(".Lyev_sc_less:\n    mov rax, -1\n    jmp .Lyev_sc_done\n");
+    parts.push(".Lyev_sc_greater:\n    mov rax, 1\n");
+    parts.push(".Lyev_sc_done:\n    pop r12\n    pop rbx\n    ret\n");
+    parts.push("yev_str_eq:\n    call yev_str_cmp\n");
+    parts.push("    test rax, rax\n    sete al\n    movzx eax, al\n    ret\n");
+    // str_slice: rdi = s, rsi = a, rdx = b
+    parts.push("yev_str_slice:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n");
+    parts.push("    test r12, r12\n    js yev_bounds\n");
+    parts.push("    cmp r13, [rbx]\n    ja yev_bounds\n");
+    parts.push("    cmp r12, r13\n    jg yev_bounds\n");
+    parts.push("    lea rdi, [r13 + 8]\n    sub rdi, r12\n    call yev_alloc\n");
+    parts.push("    mov r8, rax\n    mov rcx, r13\n    sub rcx, r12\n");
+    parts.push("    mov [r8], rcx\n");
+    parts.push("    lea rsi, [rbx + r12 + 8]\n    lea rdi, [r8 + 8]\n");
+    parts.push("    rep movsb\n    mov rax, r8\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // str_search: rdi = hay, rsi = needle, rdx = 0 contains,
+    // 1 starts_with, 2 ends_with
+    parts.push("yev_str_search:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    push r14\n    push r15\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n");
+    parts.push("    mov rax, [r12]\n    cmp rax, [rbx]\n    ja .Lyev_ss_no\n");
+    parts.push("    cmp r13, 1\n    je .Lyev_ss_start\n");
+    parts.push("    cmp r13, 2\n    je .Lyev_ss_end\n");
+    parts.push("    mov r15, [rbx]\n    sub r15, [r12]\n    xor r14d, r14d\n");
+    parts.push(".Lyev_ss_loop:\n    cmp r14, r15\n    ja .Lyev_ss_no\n");
+    parts.push("    call .Lyev_str_at\n    test rax, rax\n    jnz .Lyev_ss_yes\n");
+    parts.push("    inc r14\n    jmp .Lyev_ss_loop\n");
+    parts.push(".Lyev_ss_start:\n    xor r14d, r14d\n");
+    parts.push("    call .Lyev_str_at\n    jmp .Lyev_ss_done\n");
+    parts.push(".Lyev_ss_end:\n    mov r14, [rbx]\n    sub r14, [r12]\n");
+    parts.push("    call .Lyev_str_at\n    jmp .Lyev_ss_done\n");
+    parts.push(".Lyev_ss_no:\n    xor eax, eax\n    jmp .Lyev_ss_done\n");
+    parts.push(".Lyev_ss_yes:\n    mov rax, 1\n");
+    parts.push(".Lyev_ss_done:\n");
+    parts.push("    pop r15\n    pop r14\n    pop r13\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // compare needle r12 at hay rbx offset r14; returns 1/0
+    parts.push(".Lyev_str_at:\n    xor r8d, r8d\n");
+    parts.push(".Lyev_sa_loop:\n    cmp r8, [r12]\n    jae .Lyev_sa_yes\n");
+    parts.push("    lea rcx, [rbx + r14]\n");
+    parts.push("    movzx eax, byte ptr [rcx + r8 + 8]\n");
+    parts.push("    movzx edx, byte ptr [r12 + r8 + 8]\n");
+    parts.push("    cmp eax, edx\n    jne .Lyev_sa_no\n");
+    parts.push("    inc r8\n    jmp .Lyev_sa_loop\n");
+    parts.push(".Lyev_sa_yes:\n    mov rax, 1\n    ret\n");
+    parts.push(".Lyev_sa_no:\n    xor eax, eax\n    ret\n");
+    // str_repeat: rdi = s, rsi = n (n <= 0 gives empty, as yevc)
+    parts.push("yev_str_repeat:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n    push r14\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n");
+    parts.push("    test r12, r12\n    jle .Lyev_sr_empty\n");
+    parts.push("    cmp r12, 16777216\n    ja yev_oom\n");
+    parts.push("    mov rax, [rbx]\n    imul rax, r12\n    mov r13, rax\n");
+    parts.push("    lea rdi, [rax + 8]\n    call yev_alloc\n    mov r14, rax\n");
+    parts.push("    mov [r14], r13\n    lea rdi, [r14 + 8]\n");
+    parts.push(".Lyev_sr_loop:\n    test r12, r12\n    jz .Lyev_sr_done\n");
+    parts.push("    lea rsi, [rbx + 8]\n    mov rcx, [rbx]\n    rep movsb\n");
+    parts.push("    dec r12\n    jmp .Lyev_sr_loop\n");
+    parts.push(".Lyev_sr_done:\n    mov rax, r14\n    jmp .Lyev_sr_ret\n");
+    parts.push(".Lyev_sr_empty:\n    lea rax, [rip + .Lyev_empty_str]\n");
+    parts.push(".Lyev_sr_ret:\n");
+    parts.push("    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // str_case: rdi = s, rsi = 0 upper, 1 lower
+    parts.push("yev_str_case:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n");
+    parts.push("    mov rdi, [rbx]\n    add rdi, 8\n    call yev_alloc\n");
+    parts.push("    mov r13, rax\n    mov rcx, [rbx]\n    mov [r13], rcx\n");
+    parts.push("    lea rsi, [rbx + 8]\n    lea rdi, [r13 + 8]\n    rep movsb\n");
+    parts.push("    xor r8d, r8d\n");
+    parts.push(".Lyev_scase_loop:\n    cmp r8, [r13]\n    jae .Lyev_scase_done\n");
+    parts.push("    movzx eax, byte ptr [r13 + r8 + 8]\n");
+    parts.push("    test r12, r12\n    jnz .Lyev_scase_lower\n");
+    parts.push("    cmp eax, 97\n    jb .Lyev_scase_next\n");
+    parts.push("    cmp eax, 122\n    ja .Lyev_scase_next\n");
+    parts.push("    sub eax, 32\n    jmp .Lyev_scase_store\n");
+    parts.push(".Lyev_scase_lower:\n");
+    parts.push("    cmp eax, 65\n    jb .Lyev_scase_next\n");
+    parts.push("    cmp eax, 90\n    ja .Lyev_scase_next\n");
+    parts.push("    add eax, 32\n");
+    parts.push(".Lyev_scase_store:\n    mov [r13 + r8 + 8], al\n");
+    parts.push(".Lyev_scase_next:\n    inc r8\n    jmp .Lyev_scase_loop\n");
+    parts.push(".Lyev_scase_done:\n    mov rax, r13\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // str_trim
+    parts.push("yev_str_trim:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    xor r12d, r12d\n    mov r13, [rbx]\n");
+    parts.push(".Lyev_st_head:\n    cmp r12, r13\n    jae .Lyev_st_tail\n");
+    parts.push("    movzx eax, byte ptr [rbx + r12 + 8]\n");
+    parts.push("    call .Lyev_is_ws\n    test rax, rax\n    jz .Lyev_st_tail\n");
+    parts.push("    inc r12\n    jmp .Lyev_st_head\n");
+    parts.push(".Lyev_st_tail:\n    cmp r13, r12\n    jbe .Lyev_st_done\n");
+    parts.push("    movzx eax, byte ptr [rbx + r13 + 7]\n");
+    parts.push("    call .Lyev_is_ws\n    test rax, rax\n    jz .Lyev_st_done\n");
+    parts.push("    dec r13\n    jmp .Lyev_st_tail\n");
+    parts.push(".Lyev_st_done:\n");
+    parts.push("    mov rdi, rbx\n    mov rsi, r12\n    mov rdx, r13\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n");
+    parts.push("    jmp yev_str_slice\n");
+    parts.push(".Lyev_is_ws:\n");
+    parts.push("    cmp eax, 32\n    je .Lyev_ws_yes\n");
+    parts.push("    cmp eax, 9\n    je .Lyev_ws_yes\n");
+    parts.push("    cmp eax, 10\n    je .Lyev_ws_yes\n");
+    parts.push("    cmp eax, 13\n    je .Lyev_ws_yes\n");
+    parts.push("    xor eax, eax\n    ret\n");
+    parts.push(".Lyev_ws_yes:\n    mov rax, 1\n    ret\n");
+    // int_to_string
+    parts.push("yev_int_to_string:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n    sub rsp, 40\n");
+    parts.push("    lea r12, [rsp + 40]\n    mov rax, rdi\n    xor ebx, ebx\n");
+    parts.push("    test rax, rax\n    jns .Lyev_its_digits\n");
+    parts.push("    mov rbx, 1\n    neg rax\n");
+    parts.push(".Lyev_its_digits:\n    mov rcx, 10\n");
+    parts.push(".Lyev_its_loop:\n");
+    parts.push("    xor edx, edx\n    div rcx\n    add dl, 48\n");
+    parts.push("    dec r12\n    mov [r12], dl\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_its_loop\n");
+    parts.push("    test rbx, rbx\n    jz .Lyev_its_alloc\n");
+    parts.push("    dec r12\n    mov byte ptr [r12], 45\n");
+    parts.push(".Lyev_its_alloc:\n");
+    parts.push("    lea r13, [rsp + 40]\n    sub r13, r12\n");
+    parts.push("    lea rdi, [r13 + 8]\n    call yev_alloc\n");
+    parts.push("    mov [rax], r13\n");
+    parts.push("    mov r8, rax\n    lea rdi, [rax + 8]\n");
+    parts.push("    mov rsi, r12\n    mov rcx, r13\n    rep movsb\n");
+    parts.push("    mov rax, r8\n");
+    parts.push("    add rsp, 40\n    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // list_push: rdi = list cell, rsi = value
+    parts.push("yev_list_push:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov rax, [rbx]\n");
+    parts.push("    mov rcx, [rax]\n    cmp rcx, [rax + 8]\n");
+    parts.push("    jb .Lyev_lp_append\n");
+    parts.push("    mov r13, [rax + 8]\n    test r13, r13\n");
+    parts.push("    jnz .Lyev_lp_double\n    mov r13, 4\n    jmp .Lyev_lp_grow\n");
+    parts.push(".Lyev_lp_double:\n    add r13, r13\n");
+    parts.push(".Lyev_lp_grow:\n");
+    parts.push("    lea rdi, [r13 * 8 + 16]\n    call yev_alloc\n");
+    parts.push("    mov rcx, [rbx]\n");
+    parts.push("    mov r8, rax\n    mov rdi, rax\n    mov rsi, rcx\n");
+    parts.push("    mov rcx, [rcx]\n    lea rcx, [rcx * 8 + 16]\n");
+    parts.push("    rep movsb\n    mov rax, r8\n");
+    parts.push("    mov [rax + 8], r13\n    mov [rbx], rax\n");
+    parts.push(".Lyev_lp_append:\n");
+    parts.push("    mov rcx, [rax]\n    mov [rax + rcx * 8 + 16], r12\n");
+    parts.push("    inc rcx\n    mov [rax], rcx\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // list_insert: rdi = list cell, rsi = index, rdx = value
+    parts.push("yev_list_insert:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n");
+    parts.push("    mov rax, [rbx]\n    cmp r12, [rax]\n    ja yev_bounds\n");
+    parts.push("    mov rdi, rbx\n    xor esi, esi\n    call yev_list_push\n");
+    parts.push("    mov rax, [rbx]\n    mov rcx, [rax]\n    dec rcx\n");
+    parts.push(".Lyev_li_loop:\n    cmp rcx, r12\n    jbe .Lyev_li_done\n");
+    parts.push("    mov rdx, [rax + rcx * 8 + 8]\n");
+    parts.push("    mov [rax + rcx * 8 + 16], rdx\n");
+    parts.push("    dec rcx\n    jmp .Lyev_li_loop\n");
+    parts.push(".Lyev_li_done:\n    mov [rax + r12 * 8 + 16], r13\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // list_pop_raw: rax = value, rdx = found flag
+    parts.push("yev_list_pop_raw:\n");
+    parts.push("    mov rdi, [rdi]\n    mov rcx, [rdi]\n    test rcx, rcx\n    jz .Lyev_lpop_none\n");
+    parts.push("    dec rcx\n    mov [rdi], rcx\n");
+    parts.push("    mov rax, [rdi + rcx * 8 + 16]\n    mov rdx, 1\n    ret\n");
+    parts.push(".Lyev_lpop_none:\n    xor eax, eax\n    xor edx, edx\n    ret\n");
+    parts.push("yev_list_get_raw:\n");
+    parts.push("    mov rdi, [rdi]\n    cmp rsi, [rdi]\n    jae .Lyev_lpop_none\n");
+    parts.push("    mov rax, [rdi + rsi * 8 + 16]\n    mov rdx, 1\n    ret\n");
+    parts.push("yev_list_remove_raw:\n");
+    parts.push("    mov rdi, [rdi]\n    cmp rsi, [rdi]\n    jae .Lyev_lpop_none\n");
+    parts.push("    mov rax, [rdi + rsi * 8 + 16]\n");
+    parts.push("    mov rcx, rsi\n    mov rdx, [rdi]\n    dec rdx\n");
+    parts.push(".Lyev_lrem_loop:\n    cmp rcx, rdx\n    jae .Lyev_lrem_done\n");
+    parts.push("    mov r8, [rdi + rcx * 8 + 24]\n");
+    parts.push("    mov [rdi + rcx * 8 + 16], r8\n");
+    parts.push("    inc rcx\n    jmp .Lyev_lrem_loop\n");
+    parts.push(".Lyev_lrem_done:\n    mov [rdi], rdx\n    mov rdx, 1\n    ret\n");
+    parts.push("yev_list_contains_int:\n    mov rdi, [rdi]\n    xor r8d, r8d\n");
+    parts.push(".Lyev_lci_loop:\n    cmp r8, [rdi]\n    jae .Lyev_lci_no\n");
+    parts.push("    cmp [rdi + r8 * 8 + 16], rsi\n    je .Lyev_lci_yes\n");
+    parts.push("    inc r8\n    jmp .Lyev_lci_loop\n");
+    parts.push(".Lyev_lci_yes:\n    mov rax, 1\n    ret\n");
+    parts.push(".Lyev_lci_no:\n    xor eax, eax\n    ret\n");
+    parts.push("yev_list_contains_str:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, [rdi]\n    mov r12, rsi\n    xor r13d, r13d\n");
+    parts.push(".Lyev_lcs_loop:\n    cmp r13, [rbx]\n    jae .Lyev_lcs_no\n");
+    parts.push("    mov rdi, [rbx + r13 * 8 + 16]\n    mov rsi, r12\n");
+    parts.push("    call yev_str_eq\n    test rax, rax\n    jnz .Lyev_lcs_yes\n");
+    parts.push("    inc r13\n    jmp .Lyev_lcs_loop\n");
+    parts.push(".Lyev_lcs_yes:\n    mov rax, 1\n    jmp .Lyev_lcs_done\n");
+    parts.push(".Lyev_lcs_no:\n    xor eax, eax\n");
+    parts.push(".Lyev_lcs_done:\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // str_cstr: NUL-terminated copy of the bytes
+    parts.push("yev_str_cstr:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push("    mov rdi, [rbx]\n    inc rdi\n    call yev_alloc\n");
+    parts.push("    mov r8, rax\n    mov rdi, rax\n");
+    parts.push("    lea rsi, [rbx + 8]\n    mov rcx, [rbx]\n    rep movsb\n");
+    parts.push("    mov rax, r8\n    pop rbx\n    ret\n");
+    // cstr_to_string
+    parts.push("yev_cstr_to_string:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    xor r12d, r12d\n");
+    parts.push(".Lyev_cts_len:\n    cmp byte ptr [rbx + r12], 0\n");
+    parts.push("    je .Lyev_cts_alloc\n    inc r12\n    jmp .Lyev_cts_len\n");
+    parts.push(".Lyev_cts_alloc:\n");
+    parts.push("    lea rdi, [r12 + 8]\n    call yev_alloc\n");
+    parts.push("    mov [rax], r12\n    mov r8, rax\n");
+    parts.push("    lea rdi, [rax + 8]\n    mov rsi, rbx\n    mov rcx, r12\n");
+    parts.push("    rep movsb\n    mov rax, r8\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // read_file: Result<String, String>, Ok tag 0, Err tag 1
+    parts.push("yev_read_file:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    push r14\n    push r15\n");
+    parts.push("    call yev_str_cstr\n    mov rdi, rax\n");
+    parts.push("    mov rax, 2\n    xor esi, esi\n    xor edx, edx\n    syscall\n");
+    parts.push("    test rax, rax\n    js .Lyev_rf_err\n    mov rbx, rax\n");
+    parts.push("    mov r12, 65536\n    xor r13d, r13d\n");
+    parts.push("    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r14, rax\n");
+    parts.push(".Lyev_rf_loop:\n    cmp r13, r12\n    jb .Lyev_rf_read\n");
+    parts.push("    add r12, r12\n    lea rdi, [r12 + 8]\n    call yev_alloc\n");
+    parts.push("    mov r15, rax\n    lea rdi, [rax + 8]\n");
+    parts.push("    lea rsi, [r14 + 8]\n    mov rcx, r13\n    rep movsb\n");
+    parts.push("    mov r14, r15\n");
+    parts.push(".Lyev_rf_read:\n");
+    parts.push("    mov rax, 0\n    mov rdi, rbx\n");
+    parts.push("    lea rsi, [r14 + r13 + 8]\n");
+    parts.push("    mov rdx, r12\n    sub rdx, r13\n    syscall\n");
+    parts.push("    test rax, rax\n    js .Lyev_rf_err_close\n");
+    parts.push("    jz .Lyev_rf_done\n    add r13, rax\n    jmp .Lyev_rf_loop\n");
+    parts.push(".Lyev_rf_done:\n");
+    parts.push("    mov rax, 3\n    mov rdi, rbx\n    syscall\n");
+    parts.push("    mov [r14], r13\n");
+    parts.push("    xor edi, edi\n    mov rsi, r14\n    call yev_enum_make\n");
+    parts.push("    jmp .Lyev_rf_ret\n");
+    parts.push(".Lyev_rf_err_close:\n");
+    parts.push("    mov rax, 3\n    mov rdi, rbx\n    syscall\n");
+    parts.push(".Lyev_rf_err:\n");
+    parts.push("    mov rdi, 1\n    lea rsi, [rip + .Lyev_read_err]\n");
+    parts.push("    call yev_enum_make\n");
+    parts.push(".Lyev_rf_ret:\n");
+    parts.push("    pop r15\n    pop r14\n    pop r13\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // write_file: rdi = path, rsi = content, rdx = append flag
+    parts.push("yev_write_file:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov r12, rsi\n    mov r13, 577\n");
+    parts.push("    test rdx, rdx\n    jz .Lyev_wf_open\n    mov r13, 1089\n");
+    parts.push(".Lyev_wf_open:\n    call yev_str_cstr\n    mov rdi, rax\n");
+    parts.push("    mov rax, 2\n    mov rsi, r13\n    mov rdx, 420\n    syscall\n");
+    parts.push("    test rax, rax\n    js .Lyev_wf_no\n    mov rbx, rax\n");
+    parts.push("    mov rdi, rbx\n    lea rsi, [r12 + 8]\n    mov rdx, [r12]\n");
+    parts.push("    call yev_write_all\n");
+    parts.push("    mov rax, 3\n    mov rdi, rbx\n    syscall\n");
+    parts.push("    mov rax, 1\n    jmp .Lyev_wf_done\n");
+    parts.push(".Lyev_wf_no:\n    xor eax, eax\n");
+    parts.push(".Lyev_wf_done:\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    parts.push("yev_file_exists:\n    call yev_str_cstr\n    mov rdi, rax\n");
+    parts.push("    mov rax, 21\n    xor esi, esi\n    syscall\n");
+    parts.push("    test rax, rax\n    sete al\n    movzx eax, al\n    ret\n");
+    parts.push("yev_remove_file:\n    call yev_str_cstr\n    mov rdi, rax\n");
+    parts.push("    mov rax, 87\n    syscall\n");
+    parts.push("    test rax, rax\n    sete al\n    movzx eax, al\n    ret\n");
+    // env: Option<String>, Some tag 1, None tag 0
+    parts.push("yev_env:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, [rip + yev_envp]\n");
+    parts.push(".Lyev_env_loop:\n    mov r13, [r12]\n    test r13, r13\n");
+    parts.push("    jz .Lyev_env_none\n    xor ecx, ecx\n");
+    parts.push(".Lyev_env_cmp:\n    cmp rcx, [rbx]\n    jae .Lyev_env_eq\n");
+    parts.push("    movzx eax, byte ptr [r13 + rcx]\n");
+    parts.push("    movzx edx, byte ptr [rbx + rcx + 8]\n");
+    parts.push("    cmp eax, edx\n    jne .Lyev_env_next\n");
+    parts.push("    inc rcx\n    jmp .Lyev_env_cmp\n");
+    parts.push(".Lyev_env_eq:\n    cmp byte ptr [r13 + rcx], 61\n");
+    parts.push("    jne .Lyev_env_next\n");
+    parts.push("    lea rdi, [r13 + rcx + 1]\n    call yev_cstr_to_string\n");
+    parts.push("    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n");
+    parts.push("    jmp .Lyev_env_done\n");
+    parts.push(".Lyev_env_next:\n    add r12, 8\n    jmp .Lyev_env_loop\n");
+    parts.push(".Lyev_env_none:\n");
+    parts.push("    xor edi, edi\n    xor esi, esi\n    call yev_enum_make\n");
+    parts.push(".Lyev_env_done:\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    parts.push("yev_arg:\n    cmp rdi, [rip + yev_argc]\n");
+    parts.push("    jae .Lyev_arg_empty\n");
+    parts.push("    mov rax, [rip + yev_argv]\n");
+    parts.push("    mov rdi, [rax + rdi * 8]\n");
+    parts.push("    jmp yev_cstr_to_string\n");
+    parts.push(".Lyev_arg_empty:\n");
+    parts.push("    lea rax, [rip + .Lyev_empty_str]\n    ret\n");
+    // input: one line from stdin, newline and CR stripped
+    parts.push("yev_input:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n");
+    parts.push("    mov rbx, 256\n    xor r12d, r12d\n");
+    parts.push("    lea rdi, [rbx + 8]\n    call yev_alloc\n    mov r13, rax\n");
+    parts.push(".Lyev_in_loop:\n    cmp r12, rbx\n    jb .Lyev_in_read\n");
+    parts.push("    add rbx, rbx\n    lea rdi, [rbx + 8]\n    call yev_alloc\n");
+    parts.push("    mov r8, rax\n    lea rdi, [rax + 8]\n");
+    parts.push("    lea rsi, [r13 + 8]\n    mov rcx, r12\n    rep movsb\n");
+    parts.push("    mov r13, r8\n");
+    parts.push(".Lyev_in_read:\n");
+    parts.push("    mov rax, 0\n    xor edi, edi\n");
+    parts.push("    lea rsi, [r13 + r12 + 8]\n    mov rdx, 1\n    syscall\n");
+    parts.push("    test rax, rax\n    jle .Lyev_in_done\n");
+    parts.push("    cmp byte ptr [r13 + r12 + 8], 10\n    je .Lyev_in_done\n");
+    parts.push("    inc r12\n    jmp .Lyev_in_loop\n");
+    parts.push(".Lyev_in_done:\n");
+    parts.push("    test r12, r12\n    jz .Lyev_in_store\n");
+    parts.push("    cmp byte ptr [r13 + r12 + 7], 13\n    jne .Lyev_in_store\n");
+    parts.push("    dec r12\n");
+    parts.push(".Lyev_in_store:\n    mov [r13], r12\n    mov rax, r13\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    parts.push("yev_time_ms:\n    sub rsp, 32\n");
+    parts.push("    mov rax, 228\n    xor edi, edi\n    mov rsi, rsp\n    syscall\n");
+    parts.push("    mov rax, [rsp]\n    imul rax, rax, 1000\n");
+    parts.push("    mov rcx, rax\n    mov rax, [rsp + 8]\n");
+    parts.push("    xor edx, edx\n    mov r8, 1000000\n    div r8\n");
+    parts.push("    add rax, rcx\n    add rsp, 32\n    ret\n");
+    parts.push("yev_sleep_ms:\n    test rdi, rdi\n    jle .Lyev_sleep_done\n");
+    parts.push("    sub rsp, 32\n    mov rax, rdi\n    xor edx, edx\n");
+    parts.push("    mov rcx, 1000\n    div rcx\n");
+    parts.push("    mov [rsp], rax\n    imul rdx, rdx, 1000000\n");
+    parts.push("    mov [rsp + 8], rdx\n");
+    parts.push("    mov rax, 35\n    mov rdi, rsp\n    xor esi, esi\n    syscall\n");
+    parts.push("    add rsp, 32\n");
+    parts.push(".Lyev_sleep_done:\n    ret\n");
+    // char_string: UTF-8, invalid code points become U+FFFD
+    parts.push("yev_char_string:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n");
+    parts.push("    test rbx, rbx\n    js .Lyev_cs_bad\n");
+    parts.push("    cmp rbx, 1114111\n    ja .Lyev_cs_bad\n");
+    parts.push("    cmp rbx, 55296\n    jb .Lyev_cs_ok\n");
+    parts.push("    cmp rbx, 57343\n    jbe .Lyev_cs_bad\n");
+    parts.push("    jmp .Lyev_cs_ok\n");
+    parts.push(".Lyev_cs_bad:\n    mov rbx, 65533\n");
+    parts.push(".Lyev_cs_ok:\n    mov rdi, 16\n    call yev_alloc\n");
+    parts.push("    mov r12, rax\n");
+    parts.push("    cmp rbx, 128\n    jb .Lyev_cs_1\n");
+    parts.push("    cmp rbx, 2048\n    jb .Lyev_cs_2\n");
+    parts.push("    cmp rbx, 65536\n    jb .Lyev_cs_3\n");
+    parts.push("    mov qword ptr [r12], 4\n");
+    parts.push("    mov rax, rbx\n    shr rax, 18\n    or rax, 240\n");
+    parts.push("    mov [r12 + 8], al\n");
+    parts.push("    mov rax, rbx\n    shr rax, 12\n    and rax, 63\n    or rax, 128\n");
+    parts.push("    mov [r12 + 9], al\n");
+    parts.push("    mov rax, rbx\n    shr rax, 6\n    and rax, 63\n    or rax, 128\n");
+    parts.push("    mov [r12 + 10], al\n");
+    parts.push("    mov rax, rbx\n    and rax, 63\n    or rax, 128\n");
+    parts.push("    mov [r12 + 11], al\n    jmp .Lyev_cs_done\n");
+    parts.push(".Lyev_cs_3:\n    mov qword ptr [r12], 3\n");
+    parts.push("    mov rax, rbx\n    shr rax, 12\n    or rax, 224\n");
+    parts.push("    mov [r12 + 8], al\n");
+    parts.push("    mov rax, rbx\n    shr rax, 6\n    and rax, 63\n    or rax, 128\n");
+    parts.push("    mov [r12 + 9], al\n");
+    parts.push("    mov rax, rbx\n    and rax, 63\n    or rax, 128\n");
+    parts.push("    mov [r12 + 10], al\n    jmp .Lyev_cs_done\n");
+    parts.push(".Lyev_cs_2:\n    mov qword ptr [r12], 2\n");
+    parts.push("    mov rax, rbx\n    shr rax, 6\n    or rax, 192\n");
+    parts.push("    mov [r12 + 8], al\n");
+    parts.push("    mov rax, rbx\n    and rax, 63\n    or rax, 128\n");
+    parts.push("    mov [r12 + 9], al\n    jmp .Lyev_cs_done\n");
+    parts.push(".Lyev_cs_1:\n    mov qword ptr [r12], 1\n");
+    parts.push("    mov [r12 + 8], bl\n");
+    parts.push(".Lyev_cs_done:\n    mov rax, r12\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    parts.push("yev_byte_string:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push("    mov rdi, 16\n    call yev_alloc\n");
+    parts.push("    mov qword ptr [rax], 1\n    mov [rax + 8], bl\n");
+    parts.push("    pop rbx\n    ret\n");
+    parts.push("    .section .rodata\n");
+    parts.push(".Lyev_newline: .byte 10\n");
+    parts.push(".Lyev_msg_overflow: .asciz \"yev: integer overflow\\n\"\n");
+    parts.push(".Lyev_msg_div_zero: .asciz \"yev: division by zero\\n\"\n");
+    parts.push(".Lyev_msg_bounds: .asciz \"yev: list index out of bounds\\n\"\n");
+    parts.push(".Lyev_msg_shift: .asciz \"yev: shift amount out of range\\n\"\n");
+    parts.push(".Lyev_msg_match: .asciz \"yev: match: no arm matched\\n\"\n");
+    parts.push(".Lyev_msg_oom: .asciz \"yev: out of memory\\n\"\n");
+    parts.push(".Lyev_msg_no_value: .asciz \"yev: missing value\\n\"\n");
+    parts.push(".Lyev_msg_panic: .asciz \"yev panic: \"\n");
+    parts.push(".Lyev_true_str: .quad 4\n    .byte 116, 114, 117, 101\n");
+    parts.push(".Lyev_false_str: .quad 5\n    .byte 102, 97, 108, 115, 101\n");
+    parts.push(".Lyev_empty_str: .quad 0\n    .byte 0\n");
+    parts.push(".Lyev_read_err: .quad 16\n");
+    parts.push("    .byte 99, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100");
+    parts.push(", 32, 102, 105, 108, 101\n");
+    parts.push("    .section .bss\n");
+    parts.push("yev_heap_ptr: .quad 0\nyev_heap_end: .quad 0\n");
+    parts.push("yev_argc: .quad 0\nyev_argv: .quad 0\nyev_envp: .quad 0\n");
+    return join_texts(&parts);
+}
+
+// ---------- first pass: declarations ----------
+
+// Byte-scan skipping: prescan passes skip whole bodies without
+// lexing every token (token lexing allocates; three passes over
+// a large file made compiling it quadratic in the allocator).
+// Strings and comments are honoured so braces inside them do
+// not count.
+fn skip_balanced(ctx: &mut Ctx, src: &String, pos: Int, open: &String,
+                 close: &String) -> Int {
+    var p: Int = expect(ctx, src, pos, open);
+    let open_b: Int = open.byte_at(0);
+    let close_b: Int = close.byte_at(0);
+    var depth: Int = 1;
+    let n: Int = src.len();
+    while depth > 0 {
+        if p >= n {
+            return expected_die(ctx, src, p, close);
+        }
+        let b: Int = src.byte_at(p);
+        if b == 34 {
+            p = p + 1;
+            var in_string: Bool = true;
+            while p < n && in_string {
+                let c: Int = src.byte_at(p);
+                if c == 92 {
+                    p = p + 2;
+                } else if c == 34 {
+                    p = p + 1;
+                    in_string = false;
+                } else {
+                    p = p + 1;
+                }
+            }
+        } else if b == 47 && p + 1 < n && src.byte_at(p + 1) == 47 {
+            while p < n && src.byte_at(p) != 10 {
+                p = p + 1;
+            }
+        } else if b == 47 && p + 1 < n && src.byte_at(p + 1) == 42 {
+            p = p + 2;
+            var in_comment: Bool = true;
+            while p + 1 < n && in_comment {
+                if src.byte_at(p) == 42 && src.byte_at(p + 1) == 47 {
+                    p = p + 2;
+                    in_comment = false;
+                } else {
+                    p = p + 1;
+                }
+            }
+        } else {
+            if b == open_b {
+                depth = depth + 1;
+            } else if b == close_b {
+                depth = depth - 1;
+            }
+            p = p + 1;
+        }
+    }
+    ctx.cache_pos = 0 - 1;
+    return p;
+}
+
+fn skip_to_semi(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
+    var p: Int = pos;
+    let n: Int = src.len();
+    while p < n && src.byte_at(p) != 59 {
+        if src.byte_at(p) == 34 {
+            p = p + 1;
+            var in_string: Bool = true;
+            while p < n && in_string {
+                let c: Int = src.byte_at(p);
+                if c == 92 {
+                    p = p + 2;
+                } else if c == 34 {
+                    p = p + 1;
+                    in_string = false;
+                } else {
+                    p = p + 1;
+                }
+            }
+        } else {
+            p = p + 1;
+        }
+    }
+    if p >= n {
+        return expected_die(ctx, src, p, &"`;`");
+    }
+    ctx.cache_pos = 0 - 1;
+    return p + 1;
+}
+
+// Tree join: pairwise concatenation keeps total copying at
+// O(total log parts) instead of quadratic.
+fn join_texts(parts: &List<String>) -> String {
+    if parts.len() == 0 {
+        return "";
+    }
+    var level: List<String> = [];
+    var i: Int = 0;
+    while i < parts.len() {
+        level.push(dup(&parts[i]));
+        i = i + 1;
+    }
+    while level.len() > 1 {
+        var next: List<String> = [];
+        var j: Int = 0;
+        while j < level.len() {
+            if j + 1 < level.len() {
+                next.push(level[j] + &level[j + 1]);
+            } else {
+                next.push(dup(&level[j]));
+            }
+            j = j + 2;
+        }
+        level = next;
+    }
+    return dup(&level[0]);
+}
+
+fn check_new_name(ctx: &mut Ctx, src: &String, pos: Int,
+                  name: &String) -> Unit {
+    if find_fn(ctx, name) >= 0 || find_const(ctx, name) >= 0
+        || find_named_type(ctx, name) >= 0 {
+        var msg: String = "duplicate declaration `";
+        msg = msg + name;
+        msg = msg + "`";
+        die_int(src, pos, &msg);
+    }
+}
+
+// mode 0 registers struct/enum names only (so later declarations
+// may reference them); mode 1 fills fields/variants and registers
+// functions and consts.
+fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
+    var p: Int = 0;
+    while !at_kind(ctx, src, p, K_EOF) {
+        p = eat(ctx, src, p, &"pub");
+        if at_text(ctx, src, p, &"fn") {
+            p = prescan_fn(ctx, src, p, mode);
+        } else if at_text(ctx, src, p, &"struct") {
+            p = prescan_struct(ctx, src, p, mode);
+        } else if at_text(ctx, src, p, &"enum") {
+            p = prescan_enum(ctx, src, p, mode);
+        } else if at_text(ctx, src, p, &"const") {
+            p = prescan_const(ctx, src, p, mode);
+        } else if at_text(ctx, src, p, &"import") {
+            subset_die(src, p, &"import");
+            p = p + 1;
+        } else if at_text(ctx, src, p, &"impl") || at_text(ctx, src, p, &"trait")
+            || at_text(ctx, src, p, &"interface") || at_text(ctx, src, p, &"class")
+            || at_text(ctx, src, p, &"type") {
+            let tok: Tok = peek(ctx, src, p);
+            var what: String = "`";
+            what = what + &tok.text;
+            what = what + "` declarations";
+            subset_die(src, p, &what);
+            p = p + 1;
+        } else {
+            expected_die(ctx, src, p, &"`fn`, `struct`, `enum` or `const`");
+            p = p + 1;
+        }
+    }
+}
+
+fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
+    var p: Int = expect(ctx, src, pos, &"fn");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    if at_text(ctx, src, p, &"<") {
+        subset_die(src, pos, &"generic functions");
+    }
+    if mode == 0 {
+        p = skip_balanced(ctx, src, p, &"(", &")");
+        while !at_text(ctx, src, p, &"{") {
+            let tok: Tok = peek(ctx, src, p);
+            if tok.kind == K_EOF {
+                return expected_die(ctx, src, p, &"`{`");
+            }
+            p = tok.end;
+        }
+        return skip_balanced(ctx, src, p, &"{", &"}");
+    }
+    check_new_name(ctx, src, pos, &name_r.text);
+    var param_tys: List<Int> = [];
+    p = expect(ctx, src, p, &"(");
+    if !at_text(ctx, src, p, &")") {
+        var more: Bool = true;
+        while more {
+            var param_r: Res = expect_ident(ctx, src, p);
+            p = expect(ctx, src, param_r.pos, &":");
+            var ty_r: Res = parse_type(ctx, src, p);
+            p = ty_r.pos;
+            param_tys.push(ty_r.ty);
+            let comma_end: Int = eat(ctx, src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+                if at_text(ctx, src, p, &")") {
+                    more = false;
+                }
+            }
+        }
+    }
+    p = expect(ctx, src, p, &")");
+    if param_tys.len() > 12 {
+        subset_die(src, pos, &"more than 12 parameters");
+    }
+    var ret_ty: Int = TY_UNIT;
+    let arrow_end: Int = eat(ctx, src, p, &"->");
+    if arrow_end != p {
+        var ret_r: Res = parse_type(ctx, src, arrow_end);
+        p = ret_r.pos;
+        ret_ty = ret_r.ty;
+    }
+    let poff: Int = ctx.ptys.len();
+    var i: Int = 0;
+    while i < param_tys.len() {
+        ctx.ptys.push(param_tys[i]);
+        i = i + 1;
+    }
+    if ctx.fn_count < ctx.fns.len() {
+        ctx.fns[ctx.fn_count] = dup(&name_r.text);
+        ctx.fn_params[ctx.fn_count] = param_tys.len();
+        ctx.fn_ret[ctx.fn_count] = ret_ty;
+        ctx.fn_poff[ctx.fn_count] = poff;
+    } else {
+        ctx.fns.push(dup(&name_r.text));
+        ctx.fn_params.push(param_tys.len());
+        ctx.fn_ret.push(ret_ty);
+        ctx.fn_poff.push(poff);
+    }
+    ctx.fn_count = ctx.fn_count + 1;
+    return skip_balanced(ctx, src, p, &"{", &"}");
+}
+
+fn prescan_struct(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
+    var p: Int = expect(ctx, src, pos, &"struct");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    if at_text(ctx, src, p, &"<") {
+        subset_die(src, pos, &"generic structs");
+    }
+    if mode == 0 {
+        check_new_name(ctx, src, pos, &name_r.text);
+        add_type(ctx, 4, 0, 0, &name_r.text);
+        return skip_balanced(ctx, src, p, &"{", &"}");
+    }
+    let ty: Int = find_named_type(ctx, &name_r.text);
+    ctx.tys_off[ty] = ctx.fld_name.len();
+    var count: Int = 0;
+    p = expect(ctx, src, p, &"{");
+    while !at_text(ctx, src, p, &"}") {
+        var field_r: Res = expect_ident(ctx, src, p);
+        p = expect(ctx, src, field_r.pos, &":");
+        var ty_r: Res = parse_type(ctx, src, p);
+        p = ty_r.pos;
+        var i: Int = 0;
+        while i < count {
+            if str_eq(&ctx.fld_name[ctx.tys_off[ty] + i], &field_r.text) {
+                var msg: String = "duplicate field `";
+                msg = msg + &field_r.text;
+                msg = msg + "`";
+                die_int(src, pos, &msg);
+            }
+            i = i + 1;
+        }
+        ctx.fld_name.push(dup(&field_r.text));
+        ctx.fld_ty.push(ty_r.ty);
+        count = count + 1;
+        p = eat(ctx, src, p, &",");
+    }
+    p = expect(ctx, src, p, &"}");
+    ctx.tys_cnt[ty] = count;
+    return p;
+}
+
+fn prescan_enum(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
+    var p: Int = expect(ctx, src, pos, &"enum");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    if at_text(ctx, src, p, &"<") {
+        subset_die(src, pos, &"generic enums");
+    }
+    if mode == 0 {
+        check_new_name(ctx, src, pos, &name_r.text);
+        add_type(ctx, 5, 0, 0, &name_r.text);
+        return skip_balanced(ctx, src, p, &"{", &"}");
+    }
+    let ty: Int = find_named_type(ctx, &name_r.text);
+    ctx.tys_off[ty] = ctx.varnt_name.len();
+    var count: Int = 0;
+    p = expect(ctx, src, p, &"{");
+    while !at_text(ctx, src, p, &"}") {
+        var var_r: Res = expect_ident(ctx, src, p);
+        p = var_r.pos;
+        var i: Int = 0;
+        while i < count {
+            if str_eq(&ctx.varnt_name[ctx.tys_off[ty] + i], &var_r.text) {
+                var msg: String = "duplicate variant `";
+                msg = msg + &var_r.text;
+                msg = msg + "`";
+                die_int(src, pos, &msg);
+            }
+            i = i + 1;
+        }
+        ctx.varnt_name.push(dup(&var_r.text));
+        ctx.varnt_off.push(ctx.pay_ty.len());
+        var payloads: Int = 0;
+        if at_text(ctx, src, p, &"(") {
+            p = expect(ctx, src, p, &"(");
+            if !at_text(ctx, src, p, &")") {
+                var more: Bool = true;
+                while more {
+                    var ty_r: Res = parse_type(ctx, src, p);
+                    p = ty_r.pos;
+                    ctx.pay_ty.push(ty_r.ty);
+                    payloads = payloads + 1;
+                    let comma_end: Int = eat(ctx, src, p, &",");
+                    if comma_end == p {
+                        more = false;
+                    } else {
+                        p = comma_end;
+                        if at_text(ctx, src, p, &")") {
+                            more = false;
+                        }
+                    }
+                }
+            }
+            p = expect(ctx, src, p, &")");
+        }
+        ctx.varnt_cnt.push(payloads);
+        count = count + 1;
+        p = eat(ctx, src, p, &",");
+    }
+    p = expect(ctx, src, p, &"}");
+    ctx.tys_cnt[ty] = count;
+    return p;
+}
+
+fn prescan_const(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
+    if mode == 0 {
+        return skip_to_semi(ctx, src, pos);
+    }
+    var p: Int = expect(ctx, src, pos, &"const");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    check_new_name(ctx, src, pos, &name_r.text);
+    p = expect(ctx, src, p, &":");
+    var ty_r: Res = parse_type(ctx, src, p);
+    p = expect(ctx, src, ty_r.pos, &"=");
+    var value: String = "";
+    var value_ty: Int = TY_UNIT;
+    let tok: Tok = peek(ctx, src, p);
+    if tok.kind == K_STRING {
+        value = dup(&tok.text);
+        value_ty = TY_STRING;
+        p = tok.end;
+    } else if at_text(ctx, src, p, &"true") || at_text(ctx, src, p, &"false") {
+        value = if at_text(ctx, src, p, &"true") { "1" } else { "0" };
+        value_ty = TY_BOOL;
+        p = peek(ctx, src, p).end;
+    } else {
+        var negative: Bool = false;
+        let minus_end: Int = eat(ctx, src, p, &"-");
+        if minus_end != p {
+            negative = true;
+            p = minus_end;
+        }
+        let num: Tok = peek(ctx, src, p);
+        if num.kind != K_INT {
+            subset_die(src, pos, &"const values other than literals");
+        }
+        let magnitude: Int = int_value(src, &num);
+        value = int_to_string(if negative { 0 - magnitude } else { magnitude });
+        value_ty = TY_INT;
+        p = num.end;
+    }
+    p = expect(ctx, src, p, &";");
+    check_ty(ctx, src, pos, value_ty, ty_r.ty, &"const value");
+    ctx.const_names.push(dup(&name_r.text));
+    ctx.const_tys.push(ty_r.ty);
+    ctx.const_vals.push(value);
+    return p;
+}
+
+// ---------- program and functions ----------
+
+fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    init_types(ctx);
+    prescan(ctx, src, 0);
+    prescan(ctx, src, 1);
+    let main_idx: Int = find_fn(ctx, &"main");
+    if main_idx < 0 {
+        return die_res(src, pos, &"missing `fn main() -> Int`");
+    }
+    if ctx.fn_params[main_idx] != 0 || ctx.fn_ret[main_idx] != TY_INT {
+        return die_res(src, pos, &"`fn main` must be `fn main() -> Int`");
+    }
+    var p: Int = pos;
+    var parts: List<String> = [];
+    parts.push("    .intel_syntax noprefix\n    .text\n");
+    parts.push("    .globl _start\n_start:\n");
+    parts.push("    mov rdi, [rsp]\n    lea rsi, [rsp + 8]\n");
+    parts.push("    call yev_init\n");
+    parts.push("    call main\n    mov rdi, rax\n");
+    parts.push("    mov rax, 60\n    syscall\n");
+    while !at_kind(ctx, src, p, K_EOF) {
+        p = eat(ctx, src, p, &"pub");
+        if at_text(ctx, src, p, &"fn") {
+            var fn_r: Res = compile_fn(ctx, src, p);
+            p = fn_r.pos;
+            parts.push(fn_r.text);
+        } else if at_text(ctx, src, p, &"struct") || at_text(ctx, src, p, &"enum") {
+            let kw: Tok = peek(ctx, src, p);
+            p = kw.end;
+            var name_r: Res = expect_ident(ctx, src, p);
+            p = skip_balanced(ctx, src, name_r.pos, &"{", &"}");
+        } else if at_text(ctx, src, p, &"const") {
+            p = skip_to_semi(ctx, src, p);
+        } else {
+            return Res { text: "", ty: 0,
+                         pos: expected_die(ctx, src, p, &"`fn`") };
+        }
+    }
+    parts.push(runtime_asm());
+    parts.push(string_data_asm(ctx));
+    return Res { text: join_texts(&parts), pos: p, ty: TY_UNIT };
+}
+
+fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"fn");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    let fn_idx: Int = find_fn(ctx, &name_r.text);
+    let ret_ty: Int = ctx.fn_ret[fn_idx];
+    let poff: Int = ctx.fn_poff[fn_idx];
+    var param_names: List<String> = [];
+    var param_muts: List<Int> = [];
+    p = expect(ctx, src, p, &"(");
+    if !at_text(ctx, src, p, &")") {
+        var more: Bool = true;
+        while more {
+            var param_r: Res = expect_ident(ctx, src, p);
+            p = expect(ctx, src, param_r.pos, &":");
+            let mutable: Int = if type_is_mut_borrow(ctx, src, p) { 2 } else { 0 };
+            var ty_r: Res = parse_type(ctx, src, p);
+            p = ty_r.pos;
+            param_names.push(dup(&param_r.text));
+            param_muts.push(mutable);
+            let comma_end: Int = eat(ctx, src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+                if at_text(ctx, src, p, &")") {
+                    more = false;
+                }
+            }
+        }
+    }
+    p = expect(ctx, src, p, &")");
+    let arrow_end: Int = eat(ctx, src, p, &"->");
+    if arrow_end != p {
+        var ret_r: Res = parse_type(ctx, src, arrow_end);
+        p = ret_r.pos;
+    }
+    ctx.count = 0;
+    ctx.next_slot = 1;
+    ctx.max_slot = 0;
+    ctx.cur_ret = ret_ty;
+    ctx.cur_brk = 0;
+    ctx.cur_cont = 0;
+    var prologue: String = "";
+    var i: Int = 0;
+    while i < param_names.len() {
+        let slot: Int = add_var(ctx, &param_names[i], param_muts[i],
+                                ctx.ptys[poff + i]);
+        if i < 6 {
+            prologue = prologue + "    mov ";
+            prologue = prologue + slot_ref(slot);
+            prologue = prologue + ", ";
+            prologue = prologue + reg_name(i);
+            prologue = prologue + "\n";
+        } else {
+            prologue = prologue + "    mov rax, [rbp + ";
+            prologue = prologue + int_to_string(16 + (i - 6) * 8);
+            prologue = prologue + "]\n    mov ";
+            prologue = prologue + slot_ref(slot);
+            prologue = prologue + ", rax\n";
+        }
+        i = i + 1;
+    }
+    let ret_label: Int = new_label(ctx);
+    ctx.cur_ret_label = ret_label;
+    var body_r: Res = compile_block(ctx, src, p, 0, 0, ret_label, 1);
+    p = body_r.pos;
+    if body_r.ty >= 0 {
+        check_ty(ctx, src, pos, body_r.ty, ret_ty, &"function tail value");
+    }
+    let frame: Int = ((ctx.max_slot * 8 + 15) / 16) * 16;
+    var out: String = fn_label(&name_r.text);
+    out = out + ":\n    push rbp\n    mov rbp, rsp\n";
+    out = out + "    sub rsp, ";
+    out = out + int_to_string(frame);
+    out = out + "\n";
+    out = out + prologue;
+    out = out + body_r.text;
+    if body_r.ty < 0 {
+        out = out + "    mov rax, 0\n";
+    }
+    out = out + label_text(ret_label);
+    out = out + ":\n    leave\n    ret\n";
+    return Res { text: out, pos: p, ty: ret_ty };
+}
+
+// ---------- blocks and statements ----------
+// compile_stmt returns ty -2 for a plain statement, or the tail
+// expression type (>= 0). compile_block returns the tail type or
+// -1 when the block has no tail value. mode 1 keeps the tail
+// value in rax; mode 0 discards it.
+
+fn compile_block(ctx: &mut Ctx, src: &String, pos: Int,
+                 brk: Int, cont: Int, ret_label: Int, mode: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"{");
+    let saved_count: Int = ctx.count;
+    let saved_next: Int = ctx.next_slot;
+    // Nested block/if/match expressions find the enclosing
+    // loop's break/continue labels through ctx.
+    let saved_brk: Int = ctx.cur_brk;
+    let saved_cont: Int = ctx.cur_cont;
+    ctx.cur_brk = brk;
+    ctx.cur_cont = cont;
+    var parts: List<String> = [];
+    var tail_ty: Int = 0 - 1;
+    while !at_text(ctx, src, p, &"}") {
+        if at_kind(ctx, src, p, K_EOF) {
+            return Res { text: "", ty: 0,
+                         pos: expected_die(ctx, src, p, &"`}`") };
+        }
+        var stmt_r: Res = compile_stmt(ctx, src, p, brk, cont, ret_label);
+        p = stmt_r.pos;
+        let stmt_ty: Int = stmt_r.ty;
+        parts.push(stmt_r.text);
+        if stmt_ty >= 0 {
+            tail_ty = stmt_ty;
+            if !at_text(ctx, src, p, &"}") {
+                return die_res(src, p,
+                               &"expression statement needs `;`");
+            }
+        }
+    }
+    p = expect(ctx, src, p, &"}");
+    ctx.count = saved_count;
+    ctx.next_slot = saved_next;
+    ctx.cur_brk = saved_brk;
+    ctx.cur_cont = saved_cont;
+    let out: String = join_texts(&parts);
+    if mode == 0 {
+        return Res { text: dup(&out), pos: p, ty: 0 - 1 };
+    }
+    return Res { text: out, pos: p, ty: tail_ty };
+}
+
+fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
+                brk: Int, cont: Int, ret_label: Int) -> Res {
+    if at_text(ctx, src, pos, &"let") || at_text(ctx, src, pos, &"var") {
+        var mutable: Int = 0;
+        var p: Int = pos;
+        if at_text(ctx, src, p, &"var") {
+            mutable = 1;
+            p = expect(ctx, src, p, &"var");
+        } else {
+            p = expect(ctx, src, p, &"let");
+        }
+        if at_text(ctx, src, p, &"(") {
+            return subset_die(src, pos, &"tuple destructuring");
+        }
+        var name_r: Res = expect_ident(ctx, src, p);
+        p = name_r.pos;
+        var ann_ty: Int = 0 - 1;
+        let colon_end: Int = eat(ctx, src, p, &":");
+        if colon_end != p {
+            var ty_r: Res = parse_type(ctx, src, colon_end);
+            p = ty_r.pos;
+            ann_ty = ty_r.ty;
+        }
+        p = expect(ctx, src, p, &"=");
+        ctx.want = ann_ty;
+        var value_r: Res = compile_expr(ctx, src, p);
+        ctx.want = 0 - 1;
+        p = expect(ctx, src, value_r.pos, &";");
+        if ann_ty >= 0 {
+            check_ty(ctx, src, pos, value_r.ty, ann_ty, &"binding");
+        }
+        let slot: Int = add_var(ctx, &name_r.text, mutable, value_r.ty);
+        var out: String = value_r.text;
+        out = out + "    mov ";
+        out = out + slot_ref(slot);
+        out = out + ", rax\n";
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if at_text(ctx, src, pos, &"return") {
+        var p: Int = expect(ctx, src, pos, &"return");
+        var out: String = "";
+        let semi_end: Int = eat(ctx, src, p, &";");
+        if semi_end != p {
+            p = semi_end;
+            check_ty(ctx, src, pos, TY_UNIT, ctx.cur_ret, &"return value");
+            out = out + "    mov rax, 0\n";
+        } else {
+            ctx.want = ctx.cur_ret;
+            var value_r: Res = compile_expr(ctx, src, p);
+            ctx.want = 0 - 1;
+            p = expect(ctx, src, value_r.pos, &";");
+            check_ty(ctx, src, pos, value_r.ty, ctx.cur_ret,
+                     &"return value");
+            out = out + value_r.text;
+        }
+        out = out + "    jmp ";
+        out = out + label_text(ret_label);
+        out = out + "\n";
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if at_text(ctx, src, pos, &"break") {
+        var p: Int = expect(ctx, src, pos, &"break");
+        p = expect(ctx, src, p, &";");
+        if brk == 0 {
+            return die_res(src, pos, &"`break` outside a loop");
+        }
+        var out: String = "    jmp ";
+        out = out + label_text(brk);
+        out = out + "\n";
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if at_text(ctx, src, pos, &"continue") {
+        var p: Int = expect(ctx, src, pos, &"continue");
+        p = expect(ctx, src, p, &";");
+        if cont == 0 {
+            return die_res(src, pos, &"`continue` outside a loop");
+        }
+        var out: String = "    jmp ";
+        out = out + label_text(cont);
+        out = out + "\n";
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if at_text(ctx, src, pos, &"if") {
+        var if_r: Res = compile_if_stmt(ctx, src, pos, brk, cont, ret_label);
+        let if_end: Int = if_r.pos;
+        return Res { text: if_r.text, pos: if_end, ty: 0 - 2 };
+    }
+    if at_text(ctx, src, pos, &"while") {
+        var p: Int = expect(ctx, src, pos, &"while");
+        let cond_label: Int = new_label(ctx);
+        let end_label: Int = new_label(ctx);
+        var out: String = label_text(cond_label);
+        out = out + ":\n";
+        ctx.want = 0 - 1;
+        var cond_r: Res = compile_expr(ctx, src, p);
+        p = cond_r.pos;
+        check_ty(ctx, src, pos, cond_r.ty, TY_BOOL, &"while condition");
+        out = out + cond_r.text;
+        out = out + "    test rax, rax\n    je ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        var body_r: Res = compile_block(ctx, src, p, end_label,
+                                        cond_label, ret_label, 0);
+        p = body_r.pos;
+        out = out + body_r.text;
+        out = out + "    jmp ";
+        out = out + label_text(cond_label);
+        out = out + "\n";
+        out = out + label_text(end_label);
+        out = out + ":\n";
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if at_text(ctx, src, pos, &"loop") {
+        var p: Int = expect(ctx, src, pos, &"loop");
+        let start_label: Int = new_label(ctx);
+        let end_label: Int = new_label(ctx);
+        var out: String = label_text(start_label);
+        out = out + ":\n";
+        var body_r: Res = compile_block(ctx, src, p, end_label,
+                                        start_label, ret_label, 0);
+        p = body_r.pos;
+        out = out + body_r.text;
+        out = out + "    jmp ";
+        out = out + label_text(start_label);
+        out = out + "\n";
+        out = out + label_text(end_label);
+        out = out + ":\n";
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if at_text(ctx, src, pos, &"for") {
+        return compile_for(ctx, src, pos, ret_label);
+    }
+    if scan_place_assign(ctx, src, pos) >= 0 {
+        var assign_r: Res = compile_place_assign(ctx, src, pos);
+        let assign_end: Int = assign_r.pos;
+        return Res { text: assign_r.text, pos: assign_end, ty: 0 - 2 };
+    }
+    ctx.want = 0 - 1;
+    var expr_r: Res = compile_expr(ctx, src, pos);
+    var p: Int = expr_r.pos;
+    let semi_end: Int = eat(ctx, src, p, &";");
+    if semi_end != p {
+        return Res { text: dup(&expr_r.text), pos: semi_end, ty: 0 - 2 };
+    }
+    let expr_ty: Int = expr_r.ty;
+    return Res { text: expr_r.text, pos: p, ty: expr_ty };
+}
+
+fn compile_if_stmt(ctx: &mut Ctx, src: &String, pos: Int,
+                   brk: Int, cont: Int, ret_label: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"if");
+    ctx.want = 0 - 1;
+    var cond_r: Res = compile_expr(ctx, src, p);
+    p = cond_r.pos;
+    check_ty(ctx, src, pos, cond_r.ty, TY_BOOL, &"if condition");
+    let else_label: Int = new_label(ctx);
+    let end_label: Int = new_label(ctx);
+    var out: String = cond_r.text;
+    out = out + "    test rax, rax\n    je ";
+    out = out + label_text(else_label);
+    out = out + "\n";
+    var then_r: Res = compile_block(ctx, src, p, brk, cont, ret_label, 0);
+    p = then_r.pos;
+    out = out + then_r.text;
+    let else_end: Int = eat(ctx, src, p, &"else");
+    if else_end != p {
+        p = else_end;
+        out = out + "    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        out = out + label_text(else_label);
+        out = out + ":\n";
+        var else_r: Res = if at_text(ctx, src, p, &"if") {
+            compile_if_stmt(ctx, src, p, brk, cont, ret_label)
+        } else {
+            compile_block(ctx, src, p, brk, cont, ret_label, 0)
+        };
+        p = else_r.pos;
+        out = out + else_r.text;
+        out = out + label_text(end_label);
+        out = out + ":\n";
+    } else {
+        out = out + label_text(else_label);
+        out = out + ":\n";
+    }
+    return Res { text: out, pos: p, ty: TY_UNIT };
+}
+
+fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
+               ret_label: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"for");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = expect(ctx, src, name_r.pos, &"in");
+    let saved_count: Int = ctx.count;
+    let saved_next: Int = ctx.next_slot;
+    ctx.want = 0 - 1;
+    var from_r: Res = compile_expr(ctx, src, p);
+    p = from_r.pos;
+    let from_ty: Int = from_r.ty;
+    if at_text(ctx, src, p, &"..") || at_text(ctx, src, p, &"..=") {
+        let inclusive: Bool = at_text(ctx, src, p, &"..=");
+        check_ty(ctx, src, pos, from_ty, TY_INT, &"range start");
+        p = peek(ctx, src, p).end;
+        let var_slot: Int = add_var(ctx, &name_r.text, 0, TY_INT);
+        let end_slot: Int = add_var(ctx, &"", 0, TY_INT);
+        ctx.want = 0 - 1;
+        var to_r: Res = compile_expr(ctx, src, p);
+        p = to_r.pos;
+        check_ty(ctx, src, pos, to_r.ty, TY_INT, &"range end");
+        let cond_label: Int = new_label(ctx);
+        let inc_label: Int = new_label(ctx);
+        let end_label: Int = new_label(ctx);
+        var out: String = dup(&from_r.text);
+        out = out + "    mov ";
+        out = out + slot_ref(var_slot);
+        out = out + ", rax\n";
+        out = out + to_r.text;
+        out = out + "    mov ";
+        out = out + slot_ref(end_slot);
+        out = out + ", rax\n";
+        out = out + label_text(cond_label);
+        out = out + ":\n    mov rax, ";
+        out = out + slot_ref(var_slot);
+        out = out + "\n    cmp rax, ";
+        out = out + slot_ref(end_slot);
+        out = out + if inclusive { "\n    jg " } else { "\n    jge " };
+        out = out + label_text(end_label);
+        out = out + "\n";
+        var body_r: Res = compile_block(ctx, src, p, end_label,
+                                        inc_label, ret_label, 0);
+        p = body_r.pos;
+        out = out + body_r.text;
+        out = out + label_text(inc_label);
+        out = out + ":\n    mov rax, ";
+        out = out + slot_ref(var_slot);
+        out = out + "\n    cmp rax, ";
+        out = out + slot_ref(end_slot);
+        out = out + "\n    je ";
+        out = out + label_text(end_label);
+        out = out + "\n    add rax, 1\n    jo yev_overflow\n    mov ";
+        out = out + slot_ref(var_slot);
+        out = out + ", rax\n    jmp ";
+        out = out + label_text(cond_label);
+        out = out + "\n";
+        out = out + label_text(end_label);
+        out = out + ":\n";
+        ctx.count = saved_count;
+        ctx.next_slot = saved_next;
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    // for x in list / string (string yields byte values)
+    let is_list: Bool = ctx.tys_kind[from_ty] == 1;
+    if !is_list && from_ty != TY_STRING {
+        var msg: String = "type mismatch in for loop: expected List or ";
+        msg = msg + "String, found ";
+        msg = msg + type_name(ctx, from_ty);
+        return die_res(src, pos, &msg);
+    }
+    let elem_ty: Int = if is_list { ctx.tys_aux1[from_ty] } else { TY_INT };
+    let coll_slot: Int = add_var(ctx, &"", 0, from_ty);
+    let idx_slot: Int = add_var(ctx, &"", 0, TY_INT);
+    let var_slot: Int = add_var(ctx, &name_r.text, 0, elem_ty);
+    let cond_label: Int = new_label(ctx);
+    let inc_label: Int = new_label(ctx);
+    let end_label: Int = new_label(ctx);
+    var out: String = from_r.text;
+    out = out + "    mov ";
+    out = out + slot_ref(coll_slot);
+    out = out + ", rax\n    mov qword ptr ";
+    out = out + slot_ref(idx_slot);
+    out = out + ", 0\n";
+    out = out + label_text(cond_label);
+    out = out + ":\n    mov rax, ";
+    out = out + slot_ref(coll_slot);
+    if is_list {
+        out = out + "\n    mov rax, [rax]";
+    }
+    out = out + "\n    mov rcx, [rax]\n    cmp ";
+    out = out + slot_ref(idx_slot);
+    out = out + ", rcx\n    jae ";
+    out = out + label_text(end_label);
+    out = out + "\n    mov rcx, ";
+    out = out + slot_ref(idx_slot);
+    if is_list {
+        out = out + "\n    mov rax, [rax + rcx * 8 + 16]\n";
+    } else {
+        out = out + "\n    movzx eax, byte ptr [rax + rcx + 8]\n";
+    }
+    out = out + "    mov ";
+    out = out + slot_ref(var_slot);
+    out = out + ", rax\n";
+    var body_r: Res = compile_block(ctx, src, p, end_label,
+                                    inc_label, ret_label, 0);
+    p = body_r.pos;
+    out = out + body_r.text;
+    out = out + label_text(inc_label);
+    out = out + ":\n    add qword ptr ";
+    out = out + slot_ref(idx_slot);
+    out = out + ", 1\n    jmp ";
+    out = out + label_text(cond_label);
+    out = out + "\n";
+    out = out + label_text(end_label);
+    out = out + ":\n";
+    ctx.count = saved_count;
+    ctx.next_slot = saved_next;
+    return Res { text: out, pos: p, ty: 0 - 2 };
+}
+
+// ---------- assignment to places ----------
+
+// Returns the position of the assignment operator when the
+// statement is `place = ...` / `place += ...`, else -1. A place
+// is a name followed by .field / [index] steps.
+fn scan_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
+    let first: Tok = peek(ctx, src, pos);
+    if first.kind != K_IDENT {
+        return 0 - 1;
+    }
+    var p: Int = first.end;
+    var scanning: Bool = true;
+    while scanning {
+        if at_text(ctx, src, p, &".") {
+            let name_tok: Tok = peek2(ctx, src, p);
+            if name_tok.kind != K_IDENT {
+                return 0 - 1;
+            }
+            p = name_tok.end;
+        } else if at_text(ctx, src, p, &"[") {
+            p = skip_balanced(ctx, src, p, &"[", &"]");
+        } else {
+            scanning = false;
+        }
+    }
+    if at_text(ctx, src, p, &"=") || at_text(ctx, src, p, &"+=")
+        || at_text(ctx, src, p, &"-=") || at_text(ctx, src, p, &"*=")
+        || at_text(ctx, src, p, &"/=") || at_text(ctx, src, p, &"%=") {
+        return p;
+    }
+    return 0 - 1;
+}
+
+fn struct_field(ctx: &mut Ctx, src: &String, pos: Int, ty: Int,
+                name: &String) -> Int {
+    // Returns the field index within the struct, or dies.
+    if ctx.tys_kind[ty] != 4 {
+        var msg: String = "field access on non-struct type ";
+        msg = msg + type_name(ctx, ty);
+        return die_int(src, pos, &msg);
+    }
+    var i: Int = 0;
+    while i < ctx.tys_cnt[ty] {
+        if str_eq(&ctx.fld_name[ctx.tys_off[ty] + i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    var msg: String = "unknown field `";
+    msg = msg + name;
+    msg = msg + "` on ";
+    msg = msg + type_name(ctx, ty);
+    return die_int(src, pos, &msg);
+}
+
+fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var name_r: Res = expect_ident(ctx, src, pos);
+    var p: Int = name_r.pos;
+    let var_idx: Int = find_var(ctx, &name_r.text);
+    if var_idx < 0 {
+        var msg: String = "unknown name `";
+        msg = msg + &name_r.text;
+        msg = msg + "`";
+        return die_res(src, pos, &msg);
+    }
+    var step_kind: List<Int> = [];
+    var step_name: List<String> = [];
+    var step_pos: List<Int> = [];
+    var scanning: Bool = true;
+    while scanning {
+        if at_text(ctx, src, p, &".") {
+            p = expect(ctx, src, p, &".");
+            var field_r: Res = expect_ident(ctx, src, p);
+            p = field_r.pos;
+            step_kind.push(0);
+            step_name.push(dup(&field_r.text));
+            step_pos.push(pos);
+        } else if at_text(ctx, src, p, &"[") {
+            p = expect(ctx, src, p, &"[");
+            step_kind.push(1);
+            step_name.push("");
+            step_pos.push(p);
+            p = skip_balanced(ctx, src, p - 1, &"[", &"]");
+        } else {
+            scanning = false;
+        }
+    }
+    let op_tok: Tok = peek(ctx, src, p);
+    let op: String = dup(&op_tok.text);
+    p = op_tok.end;
+    let base_slot: Int = ctx.slots[var_idx];
+    let base_mut: Int = ctx.muts[var_idx];
+    var place_ty: Int = ctx.var_tys[var_idx];
+    if step_kind.len() == 0 {
+        if base_mut != 1 {
+            var msg: String = "cannot assign to immutable `";
+            msg = msg + &name_r.text;
+            msg = msg + "`";
+            return die_res(src, pos, &msg);
+        }
+    } else if base_mut == 0 {
+        var msg: String = "cannot mutate through immutable `";
+        msg = msg + &name_r.text;
+        msg = msg + "`";
+        return die_res(src, pos, &msg);
+    }
+    // Walk the place, leaving its address in rcx (or handling the
+    // plain-variable case directly).
+    var out: String = "";
+    if step_kind.len() > 0 {
+        out = out + "    mov rax, ";
+        out = out + slot_ref(base_slot);
+        out = out + "\n";
+        var i: Int = 0;
+        while i < step_kind.len() {
+            let last: Bool = i == step_kind.len() - 1;
+            if step_kind[i] == 0 {
+                let field_idx: Int = struct_field(ctx, src, pos,
+                                                   place_ty,
+                                                   &step_name[i]);
+                place_ty = ctx.fld_ty[ctx.tys_off[place_ty] + field_idx];
+                if last {
+                    out = out + "    lea rcx, [rax + ";
+                    out = out + int_to_string(field_idx * 8);
+                    out = out + "]\n";
+                } else {
+                    out = out + "    mov rax, [rax + ";
+                    out = out + int_to_string(field_idx * 8);
+                    out = out + "]\n";
+                }
+            } else {
+                if ctx.tys_kind[place_ty] != 1 {
+                    var msg: String = "indexing non-list type ";
+                    msg = msg + type_name(ctx, place_ty);
+                    return die_res(src, pos, &msg);
+                }
+                place_ty = ctx.tys_aux1[place_ty];
+                out = out + "    push rax\n";
+                ctx.want = 0 - 1;
+                var idx_r: Res = compile_expr(ctx, src, step_pos[i]);
+                check_ty(ctx, src, pos, idx_r.ty, TY_INT, &"index");
+                out = out + idx_r.text;
+                out = out + "    pop rcx\n    mov rcx, [rcx]\n";
+                out = out + "    cmp rax, [rcx]\n    jae yev_bounds\n";
+                if last {
+                    out = out + "    lea rcx, [rcx + rax * 8 + 16]\n";
+                } else {
+                    out = out + "    mov rax, [rcx + rax * 8 + 16]\n";
+                }
+            }
+            i = i + 1;
+        }
+        out = out + "    push rcx\n";
+    }
+    ctx.want = place_ty;
+    var value_r: Res = compile_expr(ctx, src, p);
+    ctx.want = 0 - 1;
+    p = expect(ctx, src, value_r.pos, &";");
+    if str_eq(&op, &"=") {
+        check_ty(ctx, src, pos, value_r.ty, place_ty, &"assignment");
+    } else {
+        let base_op: String = op.slice(0, 1);
+        check_binary(ctx, src, pos, &base_op, place_ty, value_r.ty);
+    }
+    out = out + value_r.text;
+    if step_kind.len() == 0 {
+        if str_eq(&op, &"=") {
+            out = out + "    mov ";
+            out = out + slot_ref(base_slot);
+            out = out + ", rax\n";
+        } else {
+            out = out + "    mov rcx, rax\n    mov rax, ";
+            out = out + slot_ref(base_slot);
+            out = out + "\n";
+            out = out + binary_tail(ctx, &op.slice(0, 1), place_ty);
+            out = out + "    mov ";
+            out = out + slot_ref(base_slot);
+            out = out + ", rax\n";
+        }
+    } else if str_eq(&op, &"=") {
+        out = out + "    pop rcx\n    mov [rcx], rax\n";
+    } else {
+        out = out + "    pop rcx\n    mov rdx, [rcx]\n    push rcx\n";
+        out = out + "    mov rcx, rax\n    mov rax, rdx\n";
+        out = out + binary_tail(ctx, &op.slice(0, 1), place_ty);
+        out = out + "    pop rcx\n    mov [rcx], rax\n";
+    }
+    return Res { text: out, pos: p, ty: TY_UNIT };
+}
+
+// ---------- expressions (result in rax) ----------
+
+fn compile_expr(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    return compile_or(ctx, src, pos);
+}
+
+fn compile_or(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var lhs: Res = compile_and(ctx, src, pos);
+    var p: Int = lhs.pos;
+    var lhs_ty: Int = lhs.ty;
+    var out: String = lhs.text;
+    while at_text(ctx, src, p, &"||") {
+        check_ty(ctx, src, pos, lhs_ty, TY_BOOL, &"|| operand");
+        p = expect(ctx, src, p, &"||");
+        let true_label: Int = new_label(ctx);
+        let end_label: Int = new_label(ctx);
+        out = out + "    test rax, rax\n    jnz ";
+        out = out + label_text(true_label);
+        out = out + "\n";
+        ctx.want = 0 - 1;
+        var rhs: Res = compile_and(ctx, src, p);
+        p = rhs.pos;
+        check_ty(ctx, src, pos, rhs.ty, TY_BOOL, &"|| operand");
+        out = out + rhs.text;
+        out = out + "    test rax, rax\n    jnz ";
+        out = out + label_text(true_label);
+        out = out + "\n    mov rax, 0\n    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        out = out + label_text(true_label);
+        out = out + ":\n    mov rax, 1\n";
+        out = out + label_text(end_label);
+        out = out + ":\n";
+        lhs_ty = TY_BOOL;
+    }
+    return Res { text: out, pos: p, ty: lhs_ty };
+}
+
+fn compile_and(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var lhs: Res = compile_binary_level(ctx, src, pos, 0);
+    var p: Int = lhs.pos;
+    var lhs_ty: Int = lhs.ty;
+    var out: String = lhs.text;
+    while at_text(ctx, src, p, &"&&") {
+        check_ty(ctx, src, pos, lhs_ty, TY_BOOL, &"&& operand");
+        p = expect(ctx, src, p, &"&&");
+        let false_label: Int = new_label(ctx);
+        let end_label: Int = new_label(ctx);
+        out = out + "    test rax, rax\n    jz ";
+        out = out + label_text(false_label);
+        out = out + "\n";
+        ctx.want = 0 - 1;
+        var rhs: Res = compile_binary_level(ctx, src, p, 0);
+        p = rhs.pos;
+        check_ty(ctx, src, pos, rhs.ty, TY_BOOL, &"&& operand");
+        out = out + rhs.text;
+        out = out + "    test rax, rax\n    jz ";
+        out = out + label_text(false_label);
+        out = out + "\n    mov rax, 1\n    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        out = out + label_text(false_label);
+        out = out + ":\n    mov rax, 0\n";
+        out = out + label_text(end_label);
+        out = out + ":\n";
+        lhs_ty = TY_BOOL;
+    }
+    return Res { text: out, pos: p, ty: lhs_ty };
+}
+
+// Validates a binary operation and returns the result type.
+fn check_binary(ctx: &mut Ctx, src: &String, pos: Int, op: &String,
+                lhs_ty: Int, rhs_ty: Int) -> Int {
+    if str_eq(op, &"+") && lhs_ty == TY_STRING && rhs_ty == TY_STRING {
+        return TY_STRING;
+    }
+    if str_eq(op, &"==") || str_eq(op, &"!=") {
+        if lhs_ty != rhs_ty {
+            var msg: String = "type mismatch in comparison: ";
+            msg = msg + type_name(ctx, lhs_ty);
+            msg = msg + " vs ";
+            msg = msg + type_name(ctx, rhs_ty);
+            return die_int(src, pos, &msg);
+        }
+        if lhs_ty == TY_INT || lhs_ty == TY_BOOL || lhs_ty == TY_STRING {
+            return TY_BOOL;
+        }
+        subset_die(src, pos, &"equality on composite values");
+        return TY_BOOL;
+    }
+    if str_eq(op, &"<") || str_eq(op, &"<=") || str_eq(op, &">")
+        || str_eq(op, &">=") {
+        if (lhs_ty == TY_INT && rhs_ty == TY_INT)
+            || (lhs_ty == TY_STRING && rhs_ty == TY_STRING) {
+            return TY_BOOL;
+        }
+        var msg: String = "type mismatch in comparison: ";
+        msg = msg + type_name(ctx, lhs_ty);
+        msg = msg + " vs ";
+        msg = msg + type_name(ctx, rhs_ty);
+        return die_int(src, pos, &msg);
+    }
+    if str_eq(op, &"&") || str_eq(op, &"|") || str_eq(op, &"^") {
+        if lhs_ty == TY_INT && rhs_ty == TY_INT {
+            return TY_INT;
+        }
+        if lhs_ty == TY_BOOL && rhs_ty == TY_BOOL {
+            return TY_BOOL;
+        }
+        var msg: String = "type mismatch in bitwise operation: ";
+        msg = msg + type_name(ctx, lhs_ty);
+        msg = msg + " vs ";
+        msg = msg + type_name(ctx, rhs_ty);
+        return die_int(src, pos, &msg);
+    }
+    if lhs_ty == TY_INT && rhs_ty == TY_INT {
+        return TY_INT;
+    }
+    var msg: String = "type mismatch in arithmetic: ";
+    msg = msg + type_name(ctx, lhs_ty);
+    msg = msg + " vs ";
+    msg = msg + type_name(ctx, rhs_ty);
+    return die_int(src, pos, &msg);
+}
+
+fn binary_tail(ctx: &mut Ctx, op: &String, ty: Int) -> String {
+    // rax = lhs, rcx = rhs on entry; result in rax.
+    if ty == TY_STRING {
+        var suffix: String = "";
+        if str_eq(op, &"+") {
+            suffix = "    call yev_str_concat\n";
+        } else if str_eq(op, &"==") {
+            suffix = "    call yev_str_eq\n";
+        } else if str_eq(op, &"!=") {
+            suffix = "    call yev_str_eq\n    xor eax, 1\n";
+        } else {
+            var set_op: String = "setge";
+            if str_eq(op, &"<") {
+                set_op = "setl";
+            } else if str_eq(op, &"<=") {
+                set_op = "setle";
+            } else if str_eq(op, &">") {
+                set_op = "setg";
+            }
+            suffix = "    call yev_str_cmp\n    cmp rax, 0\n    ";
+            suffix = suffix + &set_op;
+            suffix = suffix + " al\n    movzx eax, al\n";
+        }
+        var out: String = "    mov rdi, rax\n    mov rsi, rcx\n";
+        out = out + &suffix;
+        return out;
+    }
+    var out: String = "";
+    if str_eq(op, &"+") {
+        out = out + "    add rax, rcx\n    jo yev_overflow\n";
+    } else if str_eq(op, &"-") {
+        out = out + "    sub rax, rcx\n    jo yev_overflow\n";
+    } else if str_eq(op, &"*") {
+        out = out + "    imul rax, rcx\n    jo yev_overflow\n";
+    } else if str_eq(op, &"/") || str_eq(op, &"%") {
+        let ok_label: Int = new_label(ctx);
+        out = out + "    cmp rcx, 0\n    je yev_div_zero\n";
+        out = out + "    cmp rcx, -1\n    jne ";
+        out = out + label_text(ok_label);
+        out = out + "\n    mov rdx, -9223372036854775808\n";
+        out = out + "    cmp rax, rdx\n    je yev_overflow\n";
+        out = out + label_text(ok_label);
+        out = out + ":\n    cqo\n    idiv rcx\n";
+        if str_eq(op, &"%") {
+            out = out + "    mov rax, rdx\n";
+        }
+    } else if str_eq(op, &"&") {
+        out = out + "    and rax, rcx\n";
+    } else if str_eq(op, &"|") {
+        out = out + "    or rax, rcx\n";
+    } else if str_eq(op, &"^") {
+        out = out + "    xor rax, rcx\n";
+    } else if str_eq(op, &"<<") {
+        out = out + "    cmp rcx, 63\n    ja yev_shift_panic\n";
+        out = out + "    shl rax, cl\n";
+    } else if str_eq(op, &">>") {
+        out = out + "    cmp rcx, 63\n    ja yev_shift_panic\n";
+        out = out + "    sar rax, cl\n";
+    } else {
+        var set_op: String = "sete";
+        if str_eq(op, &"!=") {
+            set_op = "setne";
+        } else if str_eq(op, &"<") {
+            set_op = "setl";
+        } else if str_eq(op, &"<=") {
+            set_op = "setle";
+        } else if str_eq(op, &">") {
+            set_op = "setg";
+        } else if str_eq(op, &">=") {
+            set_op = "setge";
+        }
+        out = out + "    cmp rax, rcx\n    ";
+        out = out + &set_op;
+        out = out + " al\n    movzx eax, al\n";
+    }
+    return out;
+}
+
+fn level_op(ctx: &mut Ctx, src: &String, pos: Int, level: Int) -> String {
+    if level == 0 {
+        if at_text(ctx, src, pos, &"|") {
+            return "|";
+        }
+    } else if level == 1 {
+        if at_text(ctx, src, pos, &"^") {
+            return "^";
+        }
+    } else if level == 2 {
+        if at_text(ctx, src, pos, &"&") {
+            return "&";
+        }
+    } else if level == 3 {
+        if at_text(ctx, src, pos, &"==") {
+            return "==";
+        }
+        if at_text(ctx, src, pos, &"!=") {
+            return "!=";
+        }
+    } else if level == 4 {
+        if at_text(ctx, src, pos, &"<=") {
+            return "<=";
+        }
+        if at_text(ctx, src, pos, &">=") {
+            return ">=";
+        }
+        if at_text(ctx, src, pos, &"<") {
+            return "<";
+        }
+        if at_text(ctx, src, pos, &">") {
+            return ">";
+        }
+    } else if level == 5 {
+        if at_text(ctx, src, pos, &"<<") {
+            return "<<";
+        }
+        if at_text(ctx, src, pos, &">>") {
+            return ">>";
+        }
+    } else if level == 6 {
+        if at_text(ctx, src, pos, &"+") {
+            return "+";
+        }
+        if at_text(ctx, src, pos, &"-") {
+            return "-";
+        }
+    } else {
+        if at_text(ctx, src, pos, &"*") {
+            return "*";
+        }
+        if at_text(ctx, src, pos, &"/") {
+            return "/";
+        }
+        if at_text(ctx, src, pos, &"%") {
+            return "%";
+        }
+    }
+    return "";
+}
+
+fn compile_next_level(ctx: &mut Ctx, src: &String, pos: Int,
+                      level: Int) -> Res {
+    if level >= 7 {
+        return compile_unary(ctx, src, pos);
+    }
+    return compile_binary_level(ctx, src, pos, level + 1);
+}
+
+fn compile_binary_level(ctx: &mut Ctx, src: &String, pos: Int,
+                        level: Int) -> Res {
+    // 0 |, 1 ^, 2 &, 3 ==/!=, 4 comparisons, 5 shifts,
+    // 6 additive, 7 multiplicative
+    var lhs: Res = compile_next_level(ctx, src, pos, level);
+    var p: Int = lhs.pos;
+    var lhs_ty: Int = lhs.ty;
+    var out: String = lhs.text;
+    var more: Bool = true;
+    while more {
+        let op: String = level_op(ctx, src, p, level);
+        if op.len() == 0 {
+            more = false;
+        } else {
+            p = expect(ctx, src, p, &op);
+            out = out + "    push rax\n";
+            ctx.want = 0 - 1;
+            var rhs: Res = compile_next_level(ctx, src, p, level);
+            p = rhs.pos;
+            let result_ty: Int = check_binary(ctx, src, pos, &op,
+                                               lhs_ty, rhs.ty);
+            out = out + rhs.text;
+            out = out + "    mov rcx, rax\n    pop rax\n";
+            out = out + binary_tail(ctx, &op, lhs_ty);
+            lhs_ty = result_ty;
+        }
+    }
+    return Res { text: out, pos: p, ty: lhs_ty };
+}
+
+fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    if at_text(ctx, src, pos, &"-") {
+        let p: Int = expect(ctx, src, pos, &"-");
+        ctx.want = 0 - 1;
+        var inner: Res = compile_unary(ctx, src, p);
+        check_ty(ctx, src, pos, inner.ty, TY_INT, &"unary -");
+        let inner_end: Int = inner.pos;
+        var out: String = inner.text;
+        out = out + "    neg rax\n    jo yev_overflow\n";
+        return Res { text: out, pos: inner_end, ty: TY_INT };
+    }
+    if at_text(ctx, src, pos, &"!") {
+        let p: Int = expect(ctx, src, pos, &"!");
+        ctx.want = 0 - 1;
+        var inner: Res = compile_unary(ctx, src, p);
+        check_ty(ctx, src, pos, inner.ty, TY_BOOL, &"unary !");
+        let inner_end: Int = inner.pos;
+        var out: String = inner.text;
+        out = out + "    test rax, rax\n    sete al\n    movzx eax, al\n";
+        return Res { text: out, pos: inner_end, ty: TY_BOOL };
+    }
+    if at_text(ctx, src, pos, &"~") {
+        let p: Int = expect(ctx, src, pos, &"~");
+        ctx.want = 0 - 1;
+        var inner: Res = compile_unary(ctx, src, p);
+        check_ty(ctx, src, pos, inner.ty, TY_INT, &"unary ~");
+        let inner_end: Int = inner.pos;
+        var out: String = inner.text;
+        out = out + "    not rax\n";
+        return Res { text: out, pos: inner_end, ty: TY_INT };
+    }
+    if at_text(ctx, src, pos, &"&") {
+        // Borrow: erased, the value itself is passed.
+        var p: Int = expect(ctx, src, pos, &"&");
+        p = eat(ctx, src, p, &"mut");
+        return compile_unary(ctx, src, p);
+    }
+    var primary: Res = compile_primary(ctx, src, pos);
+    return compile_postfix(ctx, src, primary);
+}
+
+// ---------- calls, methods, postfix ----------
+
+// Compiles `(arg, ...)` pushing each argument; Res.ty is the
+// argument count. wants[i] >= 0 type-checks argument i.
+fn compile_args(ctx: &mut Ctx, src: &String, pos: Int,
+                wants: &List<Int>, expected: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"(");
+    var out: String = "";
+    var argc: Int = 0;
+    if !at_text(ctx, src, p, &")") {
+        var more: Bool = true;
+        while more {
+            ctx.want = if argc < wants.len() { wants[argc] } else { 0 - 1 };
+            var arg_r: Res = compile_expr(ctx, src, p);
+            ctx.want = 0 - 1;
+            p = arg_r.pos;
+            if argc < wants.len() && wants[argc] >= 0 {
+                check_ty(ctx, src, pos, arg_r.ty, wants[argc],
+                         &"argument");
+            }
+            out = out + arg_r.text;
+            out = out + "    push rax\n";
+            argc = argc + 1;
+            let comma_end: Int = eat(ctx, src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+                if at_text(ctx, src, p, &")") {
+                    more = false;
+                }
+            }
+        }
+    }
+    p = expect(ctx, src, p, &")");
+    if expected >= 0 && argc != expected {
+        var msg: String = "wrong number of arguments: expected ";
+        msg = msg + int_to_string(expected);
+        msg = msg + ", found ";
+        msg = msg + int_to_string(argc);
+        return die_res(src, pos, &msg);
+    }
+    return Res { text: out, pos: p, ty: argc };
+}
+
+fn no_wants() -> List<Int> {
+    let wants: List<Int> = [];
+    return wants;
+}
+
+fn one_want(ty: Int) -> List<Int> {
+    var wants: List<Int> = [];
+    wants.push(ty);
+    return wants;
+}
+
+fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
+    var result: Res = recv;
+    var recv_var: Int = ctx.recv_var;
+    ctx.recv_var = 0 - 1;
+    var first: Bool = true;
+    var more: Bool = true;
+    while more {
+        let p: Int = result.pos;
+        if at_text(ctx, src, p, &".") {
+            let name_tok: Tok = peek2(ctx, src, p);
+            if name_tok.kind != K_IDENT {
+                return subset_die(src, p, &"tuple field access");
+            }
+            let after_name: Int = name_tok.end;
+            if at_text(ctx, src, after_name, &"(") {
+                result = compile_method(ctx, src, result, &name_tok.text,
+                                        after_name, recv_var);
+            } else {
+                let field_idx: Int = struct_field(ctx, src, p, result.ty,
+                                                   &name_tok.text);
+                let field_ty: Int = ctx.fld_ty[ctx.tys_off[result.ty]
+                                               + field_idx];
+                var out: String = result.text;
+                out = out + "    mov rax, [rax + ";
+                out = out + int_to_string(field_idx * 8);
+                out = out + "]\n";
+                result = Res { text: out, pos: after_name, ty: field_ty };
+            }
+        } else if at_text(ctx, src, p, &"[") {
+            recv_var = 0 - 1;
+            if ctx.tys_kind[result.ty] != 1 {
+                if result.ty == TY_STRING {
+                    return subset_die(src, p,
+                                      &"String indexing (use byte_at)");
+                }
+                var msg: String = "indexing non-list type ";
+                msg = msg + type_name(ctx, result.ty);
+                return die_res(src, p, &msg);
+            }
+            let elem_ty: Int = ctx.tys_aux1[result.ty];
+            var out: String = result.text;
+            out = out + "    push rax\n";
+            ctx.want = 0 - 1;
+            var idx_r: Res = compile_expr(ctx, src, expect(ctx, src, p, &"["));
+            check_ty(ctx, src, p, idx_r.ty, TY_INT, &"index");
+            let end: Int = expect(ctx, src, idx_r.pos, &"]");
+            out = out + idx_r.text;
+            out = out + "    pop rcx\n    mov rcx, [rcx]\n";
+            out = out + "    cmp rax, [rcx]\n    jae yev_bounds\n";
+            out = out + "    mov rax, [rcx + rax * 8 + 16]\n";
+            result = Res { text: out, pos: end, ty: elem_ty };
+        } else if at_text(ctx, src, p, &"?") {
+            recv_var = 0 - 1;
+            result = compile_try(ctx, src, result);
+        } else {
+            more = false;
+        }
+        first = false;
+    }
+    return result;
+}
+
+fn compile_try(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
+    let p: Int = expect(ctx, src, recv.pos, &"?");
+    let kind: Int = ctx.tys_kind[recv.ty];
+    if kind != 2 && kind != 3 {
+        var msg: String = "`?` on non-Option/Result type ";
+        msg = msg + type_name(ctx, recv.ty);
+        return die_res(src, recv.pos, &msg);
+    }
+    if ctx.tys_kind[ctx.cur_ret] != kind {
+        return die_res(src, recv.pos,
+                       &"`?` in a function not returning Option/Result");
+    }
+    // Option: None tag 0 propagates. Result: Err tag 1 propagates.
+    let bad_tag: Int = if kind == 2 { 0 } else { 1 };
+    let payload_ty: Int = ctx.tys_aux1[recv.ty];
+    var out: String = recv.text;
+    out = out + "    cmp qword ptr [rax], ";
+    out = out + int_to_string(bad_tag);
+    out = out + "\n    je ";
+    out = out + label_text(ctx.cur_ret_label);
+    out = out + "\n    mov rax, [rax + 8]\n";
+    return Res { text: out, pos: p, ty: payload_ty };
+}
+
+fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
+                  name: &String, paren_pos: Int, recv_var: Int) -> Res {
+    let recv_ty: Int = recv.ty;
+    let recv_code: String = recv.text;
+    if recv_ty == TY_STRING {
+        if str_eq(name, &"len") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rax, [rax]\n";
+            return Res { text: out, pos: args_end, ty: TY_INT };
+        }
+        if str_eq(name, &"is_empty") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    cmp qword ptr [rax], 0\n";
+            out = out + "    sete al\n    movzx eax, al\n";
+            return Res { text: out, pos: args_end, ty: TY_BOOL };
+        }
+        if str_eq(name, &"byte_at") {
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &one_want(TY_INT), 1);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    pop rax\n    pop rcx\n";
+            out = out + "    cmp rax, [rcx]\n    jae yev_bounds\n";
+            out = out + "    movzx eax, byte ptr [rcx + rax + 8]\n";
+            return Res { text: out, pos: args_end, ty: TY_INT };
+        }
+        if str_eq(name, &"slice") {
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var wants: List<Int> = [];
+            wants.push(TY_INT);
+            wants.push(TY_INT);
+            var args: Res = compile_args(ctx, src, paren_pos, &wants, 2);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    pop rdx\n    pop rsi\n    pop rdi\n";
+            out = out + "    call yev_str_slice\n";
+            return Res { text: out, pos: args_end, ty: TY_STRING };
+        }
+        if str_eq(name, &"contains") || str_eq(name, &"starts_with")
+            || str_eq(name, &"ends_with") {
+                var out: String = dup(&recv_code);
+            var mode: Int = 2;
+            if str_eq(name, &"contains") {
+                mode = 0;
+            }
+            if str_eq(name, &"starts_with") {
+                mode = 1;
+            }
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &one_want(TY_STRING), 1);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    pop rsi\n    pop rdi\n    mov rdx, ";
+            out = out + int_to_string(mode);
+            out = out + "\n    call yev_str_search\n";
+            return Res { text: out, pos: args_end, ty: TY_BOOL };
+        }
+        if str_eq(name, &"trim") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    call yev_str_trim\n";
+            return Res { text: out, pos: args_end, ty: TY_STRING };
+        }
+        if str_eq(name, &"upper") || str_eq(name, &"lower") {
+            var out: String = dup(&recv_code);
+            let mode: Int = if str_eq(name, &"upper") { 0 } else { 1 };
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    mov rsi, ";
+            out = out + int_to_string(mode);
+            out = out + "\n    call yev_str_case\n";
+            return Res { text: out, pos: args_end, ty: TY_STRING };
+        }
+        if str_eq(name, &"repeat") {
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &one_want(TY_INT), 1);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    pop rsi\n    pop rdi\n";
+            out = out + "    call yev_str_repeat\n";
+            return Res { text: out, pos: args_end, ty: TY_STRING };
+        }
+        var msg: String = "String method `";
+        msg = msg + name;
+        msg = msg + "`";
+        return subset_die(src, paren_pos, &msg);
+    }
+    if ctx.tys_kind[recv_ty] == 1 {
+        let elem_ty: Int = ctx.tys_aux1[recv_ty];
+        if str_eq(name, &"len") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rax, [rax]\n    mov rax, [rax]\n";
+            return Res { text: out, pos: args_end, ty: TY_INT };
+        }
+        if str_eq(name, &"is_empty") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rax, [rax]\n";
+            out = out + "    cmp qword ptr [rax], 0\n";
+            out = out + "    sete al\n    movzx eax, al\n";
+            return Res { text: out, pos: args_end, ty: TY_BOOL };
+        }
+        if str_eq(name, &"push") || str_eq(name, &"insert")
+            || str_eq(name, &"clear") {
+            // The list cell makes growth alias-visible, so the
+            // receiver may be any list expression; only a plain
+            // immutable variable is rejected here (full borrow
+            // checking is checker.yev's job).
+            if recv_var >= 0 && ctx.muts[recv_var] == 0 {
+                var msg: String = "cannot mutate immutable `";
+                msg = msg + &ctx.names[recv_var];
+                msg = msg + "`";
+                return die_res(src, paren_pos, &msg);
+            }
+            if str_eq(name, &"clear") {
+                var out: String = dup(&recv_code);
+                var args: Res = compile_args(ctx, src, paren_pos,
+                                             &no_wants(), 0);
+                let args_end: Int = args.pos;
+                out = out + args.text;
+                out = out + "    mov rax, [rax]\n";
+                out = out + "    mov qword ptr [rax], 0\n";
+                out = out + "    mov rax, 0\n";
+                return Res { text: out, pos: args_end, ty: TY_UNIT };
+            }
+            if str_eq(name, &"push") {
+                var out: String = dup(&recv_code);
+                out = out + "    push rax\n";
+                var args: Res = compile_args(ctx, src, paren_pos,
+                                             &one_want(elem_ty), 1);
+                let args_end: Int = args.pos;
+                out = out + args.text;
+                out = out + "    pop rsi\n    pop rdi\n";
+                out = out + "    call yev_list_push\n";
+                out = out + "    mov rax, 0\n";
+                return Res { text: out, pos: args_end, ty: TY_UNIT };
+            }
+            var wants: List<Int> = [];
+            wants.push(TY_INT);
+            wants.push(elem_ty);
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos, &wants, 2);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    pop rdx\n    pop rsi\n    pop rdi\n";
+            out = out + "    call yev_list_insert\n";
+            out = out + "    mov rax, 0\n";
+            return Res { text: out, pos: args_end, ty: TY_UNIT };
+        }
+        if str_eq(name, &"pop") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    call yev_list_pop_raw\n";
+            out = out + "    mov rsi, rax\n    mov rdi, rdx\n";
+            out = out + "    call yev_enum_make\n";
+            return Res { text: out, pos: args_end,
+                         ty: option_ty(ctx, elem_ty) };
+        }
+        if str_eq(name, &"get") || str_eq(name, &"remove") {
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &one_want(TY_INT), 1);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    pop rsi\n    pop rdi\n";
+            if str_eq(name, &"get") {
+                out = out + "    call yev_list_get_raw\n";
+            } else {
+                out = out + "    call yev_list_remove_raw\n";
+            }
+            out = out + "    mov rsi, rax\n    mov rdi, rdx\n";
+            out = out + "    call yev_enum_make\n";
+            return Res { text: out, pos: args_end,
+                         ty: option_ty(ctx, elem_ty) };
+        }
+        if str_eq(name, &"contains") {
+            var out: String = dup(&recv_code);
+            if elem_ty != TY_INT && elem_ty != TY_BOOL
+                && elem_ty != TY_STRING {
+                return subset_die(src, paren_pos,
+                                  &"contains on this element type");
+            }
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &one_want(elem_ty), 1);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    pop rsi\n    pop rdi\n";
+            if elem_ty == TY_STRING {
+                out = out + "    call yev_list_contains_str\n";
+            } else {
+                out = out + "    call yev_list_contains_int\n";
+            }
+            return Res { text: out, pos: args_end, ty: TY_BOOL };
+        }
+        var msg: String = "List method `";
+        msg = msg + name;
+        msg = msg + "`";
+        return subset_die(src, paren_pos, &msg);
+    }
+    var msg: String = "methods on ";
+    msg = msg + type_name(ctx, recv_ty);
+    msg = msg + " (impl blocks)";
+    return subset_die(src, paren_pos, &msg);
+}
+
+// ---------- primary expressions and constructors ----------
+
+fn enum_max_payload(ctx: &mut Ctx, ty: Int) -> Int {
+    var best: Int = 0;
+    var i: Int = 0;
+    while i < ctx.tys_cnt[ty] {
+        let cnt: Int = ctx.varnt_cnt[ctx.tys_off[ty] + i];
+        if cnt > best {
+            best = cnt;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+// Builds an enum/Option/Result value. paren_pos < 0 means no
+// argument list (a payload-less variant written bare).
+fn construct_enum(ctx: &mut Ctx, src: &String, pos: Int, ty: Int,
+                  tag: Int, payload_tys: &List<Int>, max_payload: Int,
+                  paren_pos: Int) -> Res {
+    var out: String = "";
+    var end: Int = pos;
+    if paren_pos >= 0 {
+        var args: Res = compile_args(ctx, src, paren_pos, payload_tys,
+                                     payload_tys.len());
+        let args_end: Int = args.pos;
+        out = out + args.text;
+        end = args.pos;
+    } else if payload_tys.len() > 0 {
+        return die_res(src, pos, &"variant needs arguments");
+    }
+    out = out + "    mov rdi, ";
+    out = out + int_to_string((1 + max_payload) * 8);
+    out = out + "\n    call yev_alloc\n";
+    out = out + "    mov qword ptr [rax], ";
+    out = out + int_to_string(tag);
+    out = out + "\n";
+    var i: Int = payload_tys.len() - 1;
+    while i >= 0 {
+        out = out + "    pop rcx\n    mov [rax + ";
+        out = out + int_to_string((1 + i) * 8);
+        out = out + "], rcx\n";
+        i = i - 1;
+    }
+    return Res { text: out, pos: end, ty: ty };
+}
+
+fn variant_index(ctx: &mut Ctx, ty: Int, name: &String) -> Int {
+    var i: Int = 0;
+    while i < ctx.tys_cnt[ty] {
+        if str_eq(&ctx.varnt_name[ctx.tys_off[ty] + i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn variant_payload_tys(ctx: &mut Ctx, ty: Int, variant: Int) -> List<Int> {
+    var tys: List<Int> = [];
+    let off: Int = ctx.varnt_off[ctx.tys_off[ty] + variant];
+    let cnt: Int = ctx.varnt_cnt[ctx.tys_off[ty] + variant];
+    var i: Int = 0;
+    while i < cnt {
+        tys.push(ctx.pay_ty[off + i]);
+        i = i + 1;
+    }
+    return tys;
+}
+
+fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
+                     type_name_text: &String, after_colons: Int) -> Res {
+    var var_r: Res = expect_ident(ctx, src, after_colons);
+    let p: Int = var_r.pos;
+    let has_paren: Bool = at_text(ctx, src, p, &"(");
+    let paren_pos: Int = if has_paren { p } else { 0 - 1 };
+    let end_pos: Int = if has_paren { p } else { var_r.pos };
+    if str_eq(type_name_text, &"Option") {
+        let want: Int = ctx.want;
+        if want < 0 || ctx.tys_kind[want] != 2 {
+            return die_res(src, pos,
+                           &"cannot infer Option type here; annotate it");
+        }
+        if str_eq(&var_r.text, &"Some") {
+            return construct_enum(ctx, src, end_pos, want, 1,
+                                  &one_want(ctx.tys_aux1[want]), 1,
+                                  paren_pos);
+        }
+        if str_eq(&var_r.text, &"None") {
+            return construct_enum(ctx, src, end_pos, want, 0,
+                                  &no_wants(), 1, paren_pos);
+        }
+    }
+    if str_eq(type_name_text, &"Result") {
+        let want: Int = ctx.want;
+        if want < 0 || ctx.tys_kind[want] != 3 {
+            return die_res(src, pos,
+                           &"cannot infer Result type here; annotate it");
+        }
+        if str_eq(&var_r.text, &"Ok") {
+            return construct_enum(ctx, src, end_pos, want, 0,
+                                  &one_want(ctx.tys_aux1[want]), 1,
+                                  paren_pos);
+        }
+        if str_eq(&var_r.text, &"Err") {
+            return construct_enum(ctx, src, end_pos, want, 1,
+                                  &one_want(ctx.tys_aux2[want]), 1,
+                                  paren_pos);
+        }
+    }
+    let ty: Int = find_named_type(ctx, type_name_text);
+    if ty < 0 {
+        var msg: String = "unknown type `";
+        msg = msg + type_name_text;
+        msg = msg + "`";
+        return die_res(src, pos, &msg);
+    }
+    if ctx.tys_kind[ty] != 5 {
+        return subset_die(src, pos, &"associated functions");
+    }
+    let variant: Int = variant_index(ctx, ty, &var_r.text);
+    if variant < 0 {
+        var msg: String = "unknown variant `";
+        msg = msg + &var_r.text;
+        msg = msg + "` on ";
+        msg = msg + type_name_text;
+        return die_res(src, pos, &msg);
+    }
+    let payloads: List<Int> = variant_payload_tys(ctx, ty, variant);
+    return construct_enum(ctx, src, end_pos, ty, variant, &payloads,
+                          enum_max_payload(ctx, ty), paren_pos);
+}
+
+fn compile_struct_literal(ctx: &mut Ctx, src: &String, pos: Int,
+                          ty: Int, brace_pos: Int) -> Res {
+    var p: Int = expect(ctx, src, brace_pos, &"{");
+    var seen: List<Int> = [];
+    var i: Int = 0;
+    while i < ctx.tys_cnt[ty] {
+        seen.push(0);
+        i = i + 1;
+    }
+    var field_order: List<Int> = [];
+    var out: String = "";
+    while !at_text(ctx, src, p, &"}") {
+        var field_r: Res = expect_ident(ctx, src, p);
+        p = expect(ctx, src, field_r.pos, &":");
+        let field_idx: Int = struct_field(ctx, src, pos, ty, &field_r.text);
+        if seen[field_idx] != 0 {
+            var msg: String = "duplicate field `";
+            msg = msg + &field_r.text;
+            msg = msg + "` in struct literal";
+            return die_res(src, pos, &msg);
+        }
+        seen[field_idx] = 1;
+        field_order.push(field_idx);
+        ctx.want = ctx.fld_ty[ctx.tys_off[ty] + field_idx];
+        var value_r: Res = compile_expr(ctx, src, p);
+        ctx.want = 0 - 1;
+        p = value_r.pos;
+        check_ty(ctx, src, pos, value_r.ty,
+                 ctx.fld_ty[ctx.tys_off[ty] + field_idx], &"field value");
+        out = out + value_r.text;
+        out = out + "    push rax\n";
+        p = eat(ctx, src, p, &",");
+    }
+    p = expect(ctx, src, p, &"}");
+    i = 0;
+    while i < ctx.tys_cnt[ty] {
+        if seen[i] == 0 {
+            var msg: String = "missing field `";
+            msg = msg + &ctx.fld_name[ctx.tys_off[ty] + i];
+            msg = msg + "` in struct literal";
+            return die_res(src, pos, &msg);
+        }
+        i = i + 1;
+    }
+    out = out + "    mov rdi, ";
+    out = out + int_to_string(ctx.tys_cnt[ty] * 8);
+    out = out + "\n    call yev_alloc\n";
+    var j: Int = field_order.len() - 1;
+    while j >= 0 {
+        out = out + "    pop rcx\n    mov [rax + ";
+        out = out + int_to_string(field_order[j] * 8);
+        out = out + "], rcx\n";
+        j = j - 1;
+    }
+    return Res { text: out, pos: p, ty: ty };
+}
+
+fn compile_list_literal(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    let want: Int = ctx.want;
+    ctx.want = 0 - 1;
+    var p: Int = expect(ctx, src, pos, &"[");
+    var out: String = "";
+    var elem_ty: Int = 0 - 1;
+    if want >= 0 && ctx.tys_kind[want] == 1 {
+        elem_ty = ctx.tys_aux1[want];
+    }
+    var count: Int = 0;
+    if !at_text(ctx, src, p, &"]") {
+        var more: Bool = true;
+        while more {
+            ctx.want = elem_ty;
+            var elem_r: Res = compile_expr(ctx, src, p);
+            ctx.want = 0 - 1;
+            p = elem_r.pos;
+            if elem_ty < 0 {
+                elem_ty = elem_r.ty;
+            } else {
+                check_ty(ctx, src, pos, elem_r.ty, elem_ty,
+                         &"list element");
+            }
+            out = out + elem_r.text;
+            out = out + "    push rax\n";
+            count = count + 1;
+            let comma_end: Int = eat(ctx, src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+                if at_text(ctx, src, p, &"]") {
+                    more = false;
+                }
+            }
+        }
+    }
+    p = expect(ctx, src, p, &"]");
+    if elem_ty < 0 {
+        return die_res(src, pos,
+                       &"cannot infer empty list type; annotate it");
+    }
+    out = out + "    mov rdi, ";
+    out = out + int_to_string(16 + count * 8);
+    out = out + "\n    call yev_alloc\n";
+    out = out + "    mov qword ptr [rax], ";
+    out = out + int_to_string(count);
+    out = out + "\n    mov qword ptr [rax + 8], ";
+    out = out + int_to_string(count);
+    out = out + "\n";
+    var i: Int = count - 1;
+    while i >= 0 {
+        out = out + "    pop rcx\n    mov [rax + ";
+        out = out + int_to_string(16 + i * 8);
+        out = out + "], rcx\n";
+        i = i - 1;
+    }
+    // Wrap the header in a cell so growth is alias-visible.
+    out = out + "    push rax\n    mov rdi, 8\n    call yev_alloc\n";
+    out = out + "    pop rcx\n    mov [rax], rcx\n";
+    return Res { text: out, pos: p, ty: list_ty(ctx, elem_ty) };
+}
+
+fn compile_if_expr(ctx: &mut Ctx, src: &String, pos: Int,
+                   brk: Int, cont: Int, ret_label: Int) -> Res {
+    let want: Int = ctx.want;
+    ctx.want = 0 - 1;
+    var p: Int = expect(ctx, src, pos, &"if");
+    var cond_r: Res = compile_expr(ctx, src, p);
+    p = cond_r.pos;
+    check_ty(ctx, src, pos, cond_r.ty, TY_BOOL, &"if condition");
+    let else_label: Int = new_label(ctx);
+    let end_label: Int = new_label(ctx);
+    var then_r: Res = compile_block(ctx, src, p, brk, cont, ret_label, 1);
+    p = then_r.pos;
+    let else_end: Int = eat(ctx, src, p, &"else");
+    if else_end == p {
+        return die_res(src, pos, &"if expression needs an else branch");
+    }
+    p = else_end;
+    ctx.want = want;
+    var else_r: Res = if at_text(ctx, src, p, &"if") {
+        compile_if_expr(ctx, src, p, brk, cont, ret_label)
+    } else {
+        compile_block(ctx, src, p, brk, cont, ret_label, 1)
+    };
+    ctx.want = 0 - 1;
+    p = else_r.pos;
+    var result_ty: Int = want;
+    if result_ty < 0 {
+        if then_r.ty >= 0 && then_r.ty != TY_UNIT {
+            result_ty = then_r.ty;
+        } else if else_r.ty >= 0 {
+            result_ty = else_r.ty;
+        } else {
+            result_ty = TY_UNIT;
+        }
+    }
+    if then_r.ty >= 0 && then_r.ty != TY_UNIT {
+        check_ty(ctx, src, pos, then_r.ty, result_ty, &"if branch");
+    }
+    if else_r.ty >= 0 && else_r.ty != TY_UNIT {
+        check_ty(ctx, src, pos, else_r.ty, result_ty, &"if branch");
+    }
+    var out: String = cond_r.text;
+    out = out + "    test rax, rax\n    je ";
+    out = out + label_text(else_label);
+    out = out + "\n";
+    out = out + then_r.text;
+    if result_ty != TY_UNIT && (then_r.ty < 0 || then_r.ty == TY_UNIT) {
+        out = out + "    call yev_no_value\n";
+    }
+    out = out + "    jmp ";
+    out = out + label_text(end_label);
+    out = out + "\n";
+    out = out + label_text(else_label);
+    out = out + ":\n";
+    out = out + else_r.text;
+    if result_ty != TY_UNIT && (else_r.ty < 0 || else_r.ty == TY_UNIT) {
+        out = out + "    call yev_no_value\n";
+    }
+    out = out + label_text(end_label);
+    out = out + ":\n";
+    return Res { text: out, pos: p, ty: result_ty };
+}
+
+fn compile_fstring(ctx: &mut Ctx, src: &String, pos: Int,
+                   quote_pos: Int) -> Res {
+    // pos is at `f`, quote_pos at the opening quote.
+    var i: Int = quote_pos + 1;
+    let n: Int = src.len();
+    var out: String = string_literal_code(ctx, &"");
+    var literal: String = "";
+    var closed: Bool = false;
+    while i < n && !closed {
+        let b: Int = src.byte_at(i);
+        if b == 34 {
+            i = i + 1;
+            closed = true;
+        } else if b == 10 {
+            return die_res(src, pos, &"unterminated f-string");
+        } else if b == 123 && i + 1 < n && src.byte_at(i + 1) == 123 {
+            literal = literal + "{";
+            i = i + 2;
+        } else if b == 125 && i + 1 < n && src.byte_at(i + 1) == 125 {
+            literal = literal + "}";
+            i = i + 2;
+        } else if b == 123 {
+            if literal.len() > 0 {
+                out = out + "    push rax\n";
+                out = out + string_literal_code(ctx, &literal);
+                out = out + "    mov rsi, rax\n    pop rdi\n";
+                out = out + "    call yev_str_concat\n";
+                literal = "";
+            }
+            ctx.want = 0 - 1;
+            var expr_r: Res = compile_expr(ctx, src, i + 1);
+            i = expect(ctx, src, expr_r.pos, &"}");
+            out = out + "    push rax\n";
+            out = out + expr_r.text;
+            if expr_r.ty == TY_INT {
+                out = out + "    mov rdi, rax\n";
+                out = out + "    call yev_int_to_string\n";
+            } else if expr_r.ty == TY_BOOL {
+                out = out + "    mov rdi, rax\n";
+                out = out + "    call yev_bool_to_string\n";
+            } else if expr_r.ty != TY_STRING {
+                var msg: String = "f-string interpolation of ";
+                msg = msg + type_name(ctx, expr_r.ty);
+                return subset_die(src, pos, &msg);
+            }
+            out = out + "    mov rsi, rax\n    pop rdi\n";
+            out = out + "    call yev_str_concat\n";
+        } else if b == 92 {
+            if i + 1 >= n {
+                return die_res(src, pos, &"unterminated f-string");
+            }
+            let e: Int = src.byte_at(i + 1);
+            if e == 34 {
+                literal = literal + "\"";
+            } else if e == 92 {
+                literal = literal + "\\";
+            } else if e == 110 {
+                literal = literal + "\n";
+            } else if e == 116 {
+                literal = literal + "\t";
+            } else if e == 114 {
+                literal = literal + "\r";
+            } else if e == 123 {
+                literal = literal + "{";
+            } else if e == 125 {
+                literal = literal + "}";
+            } else {
+                return die_res(src, i, &"invalid escape sequence");
+            }
+            i = i + 2;
+        } else {
+            literal = literal + src.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    if !closed {
+        return die_res(src, pos, &"unterminated f-string");
+    }
+    if literal.len() > 0 {
+        out = out + "    push rax\n";
+        out = out + string_literal_code(ctx, &literal);
+        out = out + "    mov rsi, rax\n    pop rdi\n";
+        out = out + "    call yev_str_concat\n";
+    }
+    return Res { text: out, pos: i, ty: TY_STRING };
+}
+
+fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    ctx.recv_var = 0 - 1;
+    let tok: Tok = peek(ctx, src, pos);
+    if tok.kind == K_INT {
+        var out: String = "    mov rax, ";
+        out = out + int_to_string(int_value(src, &tok));
+        out = out + "\n";
+        return Res { text: out, pos: tok.end, ty: TY_INT };
+    }
+    if at_text(ctx, src, pos, &"true") {
+        return Res { text: "    mov rax, 1\n",
+                     pos: expect(ctx, src, pos, &"true"), ty: TY_BOOL };
+    }
+    if at_text(ctx, src, pos, &"false") {
+        return Res { text: "    mov rax, 0\n",
+                     pos: expect(ctx, src, pos, &"false"), ty: TY_BOOL };
+    }
+    if tok.kind == K_STRING {
+        let code: String = string_literal_code(ctx, &tok.text);
+        return Res { text: code, pos: tok.end, ty: TY_STRING };
+    }
+    if at_text(ctx, src, pos, &"(") {
+        var p: Int = expect(ctx, src, pos, &"(");
+        if at_text(ctx, src, p, &")") {
+            return Res { text: "    mov rax, 0\n",
+                         pos: expect(ctx, src, p, &")"), ty: TY_UNIT };
+        }
+        var inner: Res = compile_expr(ctx, src, p);
+        p = inner.pos;
+        if at_text(ctx, src, p, &",") {
+            return subset_die(src, pos, &"tuples");
+        }
+        p = expect(ctx, src, p, &")");
+        let inner_ty: Int = inner.ty;
+        return Res { text: inner.text, pos: p, ty: inner_ty };
+    }
+    if at_text(ctx, src, pos, &"[") {
+        return compile_list_literal(ctx, src, pos);
+    }
+    if at_text(ctx, src, pos, &"{") {
+        var block_r: Res = compile_block(ctx, src, pos, ctx.cur_brk,
+                                         ctx.cur_cont,
+                                         ctx.cur_ret_label, 1);
+        if block_r.ty < 0 {
+            var out: String = dup(&block_r.text);
+            out = out + "    mov rax, 0\n";
+            return Res { text: out, pos: block_r.pos, ty: TY_UNIT };
+        }
+        return block_r;
+    }
+    if at_text(ctx, src, pos, &"if") {
+        return compile_if_expr(ctx, src, pos, ctx.cur_brk,
+                               ctx.cur_cont, ctx.cur_ret_label);
+    }
+    if at_text(ctx, src, pos, &"match") {
+        return compile_match(ctx, src, pos);
+    }
+    if at_text(ctx, src, pos, &"|") {
+        return subset_die(src, pos, &"closures");
+    }
+    if tok.kind == K_IDENT {
+        let name: String = dup(&tok.text);
+        let p: Int = tok.end;
+        if str_eq(&name, &"f") && p < src.len() && src.byte_at(p) == 34 {
+            return compile_fstring(ctx, src, pos, p);
+        }
+        if at_text(ctx, src, p, &"::") {
+            let colons_end: Int = expect(ctx, src, p, &"::");
+            return compile_qualified(ctx, src, pos, &name, colons_end);
+        }
+        if at_text(ctx, src, p, &"(") {
+            return compile_call(ctx, src, pos, &name, p);
+        }
+        let named_ty: Int = find_named_type(ctx, &name);
+        if named_ty >= 0 && ctx.tys_kind[named_ty] == 4
+            && at_text(ctx, src, p, &"{") {
+            return compile_struct_literal(ctx, src, pos, named_ty, p);
+        }
+        if str_eq(&name, &"None") && find_var(ctx, &name) < 0 {
+            let want: Int = ctx.want;
+            if want < 0 || ctx.tys_kind[want] != 2 {
+                return die_res(src, pos,
+                               &"cannot infer Option type here; annotate it");
+            }
+            return construct_enum(ctx, src, p, want, 0, &no_wants(),
+                                  1, 0 - 1);
+        }
+        let var_idx: Int = find_var(ctx, &name);
+        if var_idx >= 0 {
+            ctx.recv_var = var_idx;
+            var out: String = "    mov rax, ";
+            out = out + slot_ref(ctx.slots[var_idx]);
+            out = out + "\n";
+            return Res { text: out, pos: p, ty: ctx.var_tys[var_idx] };
+        }
+        let const_idx: Int = find_const(ctx, &name);
+        if const_idx >= 0 {
+            let const_ty: Int = ctx.const_tys[const_idx];
+            if const_ty == TY_STRING {
+                let const_val: String = dup(&ctx.const_vals[const_idx]);
+                let code: String = string_literal_code(ctx, &const_val);
+                return Res { text: code, pos: p, ty: TY_STRING };
+            }
+            var out: String = "    mov rax, ";
+            out = out + &ctx.const_vals[const_idx];
+            out = out + "\n";
+            return Res { text: out, pos: p, ty: const_ty };
+        }
+        if find_fn(ctx, &name) >= 0 {
+            return subset_die(src, pos, &"function values");
+        }
+        var msg: String = "unknown name `";
+        msg = msg + &name;
+        msg = msg + "`";
+        return die_res(src, pos, &msg);
+    }
+    return Res { text: "", ty: 0,
+                 pos: expected_die(ctx, src, pos, &"expression") };
+}
+
+// ---------- match ----------
+
+// Compiles one pattern: test code jumping to fail_label on
+// mismatch, appending bindings (name, type, payload byte offset;
+// offset -1 binds the whole scrutinee).
+fn compile_pattern(ctx: &mut Ctx, src: &String, pos: Int,
+                   scrut_slot: Int, scrut_ty: Int, fail_label: Int,
+                   bind_names: &mut List<String>,
+                   bind_tys: &mut List<Int>,
+                   bind_offs: &mut List<Int>) -> Res {
+    let tok: Tok = peek(ctx, src, pos);
+    if tok.kind == K_IDENT && str_eq(&tok.text, &"_") {
+        return Res { text: "", pos: tok.end, ty: scrut_ty };
+    }
+    if tok.kind == K_INT || at_text(ctx, src, pos, &"-")
+        || tok.kind == K_STRING || at_text(ctx, src, pos, &"true")
+        || at_text(ctx, src, pos, &"false") {
+        var p: Int = pos;
+        var out: String = "    mov rax, ";
+        out = out + slot_ref(scrut_slot);
+        out = out + "\n";
+        if tok.kind == K_STRING {
+            check_ty(ctx, src, pos, scrut_ty, TY_STRING,
+                     &"match pattern");
+            out = out + "    mov rdi, rax\n";
+            out = out + string_literal_code(ctx, &tok.text);
+            out = out + "    mov rsi, rax\n    call yev_str_eq\n";
+            out = out + "    test rax, rax\n    je ";
+            out = out + label_text(fail_label);
+            out = out + "\n";
+            p = tok.end;
+        } else {
+            var value: Int = 0;
+            if at_text(ctx, src, p, &"true") {
+                check_ty(ctx, src, pos, scrut_ty, TY_BOOL,
+                         &"match pattern");
+                value = 1;
+                p = expect(ctx, src, p, &"true");
+            } else if at_text(ctx, src, p, &"false") {
+                check_ty(ctx, src, pos, scrut_ty, TY_BOOL,
+                         &"match pattern");
+                value = 0;
+                p = expect(ctx, src, p, &"false");
+            } else {
+                check_ty(ctx, src, pos, scrut_ty, TY_INT,
+                         &"match pattern");
+                var negative: Bool = false;
+                let minus_end: Int = eat(ctx, src, p, &"-");
+                if minus_end != p {
+                    negative = true;
+                    p = minus_end;
+                }
+                let num: Tok = peek(ctx, src, p);
+                if num.kind != K_INT {
+                    return Res { text: "", ty: 0,
+                                 pos: expected_die(ctx, src, p, &"pattern") };
+                }
+                let magnitude: Int = int_value(src, &num);
+                value = if negative { 0 - magnitude } else { magnitude };
+                p = num.end;
+            }
+            out = out + "    cmp rax, ";
+            out = out + int_to_string(value);
+            out = out + "\n    jne ";
+            out = out + label_text(fail_label);
+            out = out + "\n";
+        }
+        return Res { text: out, pos: p, ty: scrut_ty };
+    }
+    if tok.kind == K_IDENT {
+        let name: String = dup(&tok.text);
+        var p: Int = tok.end;
+        // Stage 0 rejects qualified variant patterns; match it
+        // instead of silently accepting a wider language.
+        if at_text(ctx, src, p, &"::") {
+            return die_res(src, pos,
+                           &"qualified variant pattern; write the bare variant name");
+        }
+        // Variant pattern of the scrutinee enum/Option/Result.
+        if is_variant_name(ctx, scrut_ty, &name)
+            && (at_text(ctx, src, p, &"(") || variant_is_bare(ctx, scrut_ty,
+                                                         &name)) {
+            return compile_variant_pattern(ctx, src, pos, scrut_slot,
+                                           scrut_ty, &name, p,
+                                           fail_label, bind_names,
+                                           bind_tys, bind_offs);
+        }
+        // Binding pattern.
+        bind_names.push(dup(&name));
+        bind_tys.push(scrut_ty);
+        bind_offs.push(0 - 1);
+        return Res { text: "", pos: p, ty: scrut_ty };
+    }
+    if at_text(ctx, src, pos, &"(") {
+        return subset_die(src, pos, &"tuple patterns");
+    }
+    return Res { text: "", ty: 0,
+                 pos: expected_die(ctx, src, pos, &"pattern") };
+}
+
+fn is_variant_name(ctx: &mut Ctx, ty: Int, name: &String) -> Bool {
+    let kind: Int = ctx.tys_kind[ty];
+    if kind == 2 {
+        return str_eq(name, &"Some") || str_eq(name, &"None");
+    }
+    if kind == 3 {
+        return str_eq(name, &"Ok") || str_eq(name, &"Err");
+    }
+    if kind == 5 {
+        return variant_index(ctx, ty, name) >= 0;
+    }
+    return false;
+}
+
+fn variant_is_bare(ctx: &mut Ctx, ty: Int, name: &String) -> Bool {
+    let kind: Int = ctx.tys_kind[ty];
+    if kind == 2 {
+        return str_eq(name, &"None");
+    }
+    if kind == 5 {
+        let variant: Int = variant_index(ctx, ty, name);
+        if variant < 0 {
+            return false;
+        }
+        return ctx.varnt_cnt[ctx.tys_off[ty] + variant] == 0;
+    }
+    return false;
+}
+
+fn compile_variant_pattern(ctx: &mut Ctx, src: &String, pos: Int,
+                           scrut_slot: Int, scrut_ty: Int,
+                           name: &String, after_name: Int,
+                           fail_label: Int,
+                           bind_names: &mut List<String>,
+                           bind_tys: &mut List<Int>,
+                           bind_offs: &mut List<Int>) -> Res {
+    let kind: Int = ctx.tys_kind[scrut_ty];
+    var tag: Int = 0;
+    var payload_tys: List<Int> = [];
+    if kind == 2 {
+        if str_eq(name, &"Some") {
+            tag = 1;
+            payload_tys.push(ctx.tys_aux1[scrut_ty]);
+        } else if str_eq(name, &"None") {
+            tag = 0;
+        } else {
+            return die_res(src, pos, &"unknown Option variant");
+        }
+    } else if kind == 3 {
+        if str_eq(name, &"Ok") {
+            tag = 0;
+            payload_tys.push(ctx.tys_aux1[scrut_ty]);
+        } else if str_eq(name, &"Err") {
+            tag = 1;
+            payload_tys.push(ctx.tys_aux2[scrut_ty]);
+        } else {
+            return die_res(src, pos, &"unknown Result variant");
+        }
+    } else if kind == 5 {
+        let variant: Int = variant_index(ctx, scrut_ty, name);
+        if variant < 0 {
+            var msg: String = "unknown variant `";
+            msg = msg + name;
+            msg = msg + "`";
+            return die_res(src, pos, &msg);
+        }
+        tag = variant;
+        payload_tys = variant_payload_tys(ctx, scrut_ty, variant);
+    } else {
+        var msg: String = "variant pattern on non-enum type ";
+        msg = msg + type_name(ctx, scrut_ty);
+        return die_res(src, pos, &msg);
+    }
+    var out: String = "    mov rax, ";
+    out = out + slot_ref(scrut_slot);
+    out = out + "\n    cmp qword ptr [rax], ";
+    out = out + int_to_string(tag);
+    out = out + "\n    jne ";
+    out = out + label_text(fail_label);
+    out = out + "\n";
+    var p: Int = after_name;
+    if at_text(ctx, src, p, &"(") {
+        p = expect(ctx, src, p, &"(");
+        var i: Int = 0;
+        if !at_text(ctx, src, p, &")") {
+            var more: Bool = true;
+            while more {
+                if i >= payload_tys.len() {
+                    return die_res(src, pos,
+                                   &"too many pattern bindings");
+                }
+                var sub_names: List<String> = [];
+                var sub_tys: List<Int> = [];
+                var sub_offs: List<Int> = [];
+                // Payload patterns are bindings, `_`, or literals;
+                // compile them against a temp slot holding the
+                // payload value.
+                let temp_slot: Int = add_var(ctx, &"", 0,
+                                             payload_tys[i]);
+                out = out + "    mov rax, ";
+                out = out + slot_ref(scrut_slot);
+                out = out + "\n    mov rax, [rax + ";
+                out = out + int_to_string((1 + i) * 8);
+                out = out + "]\n    mov ";
+                out = out + slot_ref(temp_slot);
+                out = out + ", rax\n";
+                var sub_r: Res = compile_pattern(ctx, src, p, temp_slot,
+                                                 payload_tys[i],
+                                                 fail_label, &mut sub_names,
+                                                 &mut sub_tys,
+                                                 &mut sub_offs);
+                p = sub_r.pos;
+                out = out + sub_r.text;
+                var j: Int = 0;
+                while j < sub_names.len() {
+                    if sub_offs[j] != 0 - 1 {
+                        return subset_die(src, pos,
+                                          &"nested variant patterns");
+                    }
+                    bind_names.push(dup(&sub_names[j]));
+                    bind_tys.push(sub_tys[j]);
+                    bind_offs.push((1 + i) * 8);
+                    j = j + 1;
+                }
+                i = i + 1;
+                let comma_end: Int = eat(ctx, src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                    if at_text(ctx, src, p, &")") {
+                        more = false;
+                    }
+                }
+            }
+        }
+        p = expect(ctx, src, p, &")");
+        if i != payload_tys.len() {
+            return die_res(src, pos, &"wrong number of pattern bindings");
+        }
+    } else if payload_tys.len() > 0 {
+        return die_res(src, pos, &"variant pattern needs bindings");
+    }
+    return Res { text: out, pos: p, ty: scrut_ty };
+}
+
+fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    let want: Int = ctx.want;
+    ctx.want = 0 - 1;
+    var p: Int = expect(ctx, src, pos, &"match");
+    var scrut_r: Res = compile_expr(ctx, src, p);
+    p = scrut_r.pos;
+    let scrut_ty: Int = scrut_r.ty;
+    let scrut_slot: Int = add_var(ctx, &"", 0, scrut_ty);
+    var head: String = scrut_r.text;
+    head = head + "    mov ";
+    head = head + slot_ref(scrut_slot);
+    head = head + ", rax\n";
+    p = expect(ctx, src, p, &"{");
+    var arm_pres: List<String> = [];
+    var arm_bodies: List<String> = [];
+    var arm_tys: List<Int> = [];
+    var arm_next_labels: List<Int> = [];
+    let end_label: Int = new_label(ctx);
+    while !at_text(ctx, src, p, &"}") {
+        if at_kind(ctx, src, p, K_EOF) {
+            return Res { text: "", ty: 0,
+                         pos: expected_die(ctx, src, p, &"`}`") };
+        }
+        let next_label: Int = new_label(ctx);
+        let body_label: Int = new_label(ctx);
+        var alt_pres: List<String> = [];
+        var alt_fails: List<Int> = [];
+        var bind_names: List<String> = [];
+        var bind_tys: List<Int> = [];
+        var bind_offs: List<Int> = [];
+        var alt_index: Int = 0;
+        var more_alts: Bool = true;
+        while more_alts {
+            var alt_names: List<String> = [];
+            var alt_tys: List<Int> = [];
+            var alt_offs: List<Int> = [];
+            let alt_fail: Int = new_label(ctx);
+            var pat_r: Res = compile_pattern(ctx, src, p, scrut_slot,
+                                             scrut_ty, alt_fail,
+                                             &mut alt_names, &mut alt_tys,
+                                             &mut alt_offs);
+            p = pat_r.pos;
+            alt_pres.push(pat_r.text);
+            alt_fails.push(alt_fail);
+            if alt_index == 0 {
+                var j: Int = 0;
+                while j < alt_names.len() {
+                    bind_names.push(dup(&alt_names[j]));
+                    bind_tys.push(alt_tys[j]);
+                    bind_offs.push(alt_offs[j]);
+                    j = j + 1;
+                }
+            } else {
+                if alt_names.len() != bind_names.len() {
+                    return die_res(src, pos,
+                                   &"or-pattern bindings differ");
+                }
+                var j: Int = 0;
+                while j < alt_names.len() {
+                    if !str_eq(&alt_names[j], &bind_names[j])
+                        || alt_offs[j] != bind_offs[j] {
+                        return subset_die(
+                            src, pos,
+                            &"or-patterns binding different payloads");
+                    }
+                    j = j + 1;
+                }
+            }
+            alt_index = alt_index + 1;
+            if at_text(ctx, src, p, &"|") {
+                p = expect(ctx, src, p, &"|");
+            } else {
+                more_alts = false;
+            }
+        }
+        var pre: String = "";
+        var a: Int = 0;
+        while a < alt_pres.len() {
+            pre = pre + &alt_pres[a];
+            pre = pre + "    jmp ";
+            pre = pre + label_text(body_label);
+            pre = pre + "\n";
+            pre = pre + label_text(alt_fails[a]);
+            pre = pre + ":\n";
+            a = a + 1;
+        }
+        pre = pre + "    jmp ";
+        pre = pre + label_text(next_label);
+        pre = pre + "\n";
+        pre = pre + label_text(body_label);
+        pre = pre + ":\n";
+        // Bindings into scope for guard and body.
+        let saved_count: Int = ctx.count;
+        let saved_next: Int = ctx.next_slot;
+        var j: Int = 0;
+        while j < bind_names.len() {
+            let slot: Int = add_var(ctx, &bind_names[j], 0, bind_tys[j]);
+            if bind_offs[j] < 0 {
+                pre = pre + "    mov rax, ";
+                pre = pre + slot_ref(scrut_slot);
+                pre = pre + "\n    mov ";
+                pre = pre + slot_ref(slot);
+                pre = pre + ", rax\n";
+            } else {
+                pre = pre + "    mov rax, ";
+                pre = pre + slot_ref(scrut_slot);
+                pre = pre + "\n    mov rax, [rax + ";
+                pre = pre + int_to_string(bind_offs[j]);
+                pre = pre + "]\n    mov ";
+                pre = pre + slot_ref(slot);
+                pre = pre + ", rax\n";
+            }
+            j = j + 1;
+        }
+        if at_text(ctx, src, p, &"if") {
+            p = expect(ctx, src, p, &"if");
+            ctx.want = 0 - 1;
+            var guard_r: Res = compile_expr(ctx, src, p);
+            p = guard_r.pos;
+            check_ty(ctx, src, pos, guard_r.ty, TY_BOOL, &"match guard");
+            pre = pre + guard_r.text;
+            pre = pre + "    test rax, rax\n    je ";
+            pre = pre + label_text(next_label);
+            pre = pre + "\n";
+        }
+        p = expect(ctx, src, p, &"=>");
+        ctx.want = want;
+        var body_r: Res = if at_text(ctx, src, p, &"{") {
+            compile_block(ctx, src, p, ctx.cur_brk, ctx.cur_cont,
+                          ctx.cur_ret_label, 1)
+        } else {
+            compile_expr(ctx, src, p)
+        };
+        ctx.want = 0 - 1;
+        p = body_r.pos;
+        p = eat(ctx, src, p, &",");
+        ctx.count = saved_count;
+        ctx.next_slot = saved_next;
+        let body_ty: Int = body_r.ty;
+        arm_pres.push(pre);
+        arm_bodies.push(body_r.text);
+        arm_tys.push(body_ty);
+        arm_next_labels.push(next_label);
+    }
+    p = expect(ctx, src, p, &"}");
+    if arm_tys.len() == 0 {
+        return die_res(src, pos, &"match with no arms");
+    }
+    var result_ty: Int = want;
+    if result_ty < 0 {
+        var i: Int = 0;
+        while i < arm_tys.len() && result_ty < 0 {
+            if arm_tys[i] >= 0 && arm_tys[i] != TY_UNIT {
+                result_ty = arm_tys[i];
+            }
+            i = i + 1;
+        }
+        if result_ty < 0 {
+            result_ty = TY_UNIT;
+        }
+    }
+    var out: String = head;
+    var i: Int = 0;
+    while i < arm_tys.len() {
+            if arm_tys[i] >= 0 && arm_tys[i] != TY_UNIT {
+                check_ty(ctx, src, pos, arm_tys[i], result_ty,
+                         &"match arm");
+            }
+            out = out + &arm_pres[i];
+            out = out + &arm_bodies[i];
+            if result_ty != TY_UNIT
+                && (arm_tys[i] < 0 || arm_tys[i] == TY_UNIT) {
+                out = out + "    call yev_no_value\n";
+            }
+            out = out + "    jmp ";
+            out = out + label_text(end_label);
+            out = out + "\n";
+            out = out + label_text(arm_next_labels[i]);
+            out = out + ":\n";
+        i = i + 1;
+    }
+    out = out + "    call yev_match_panic\n";
+    out = out + label_text(end_label);
+    out = out + ":\n";
+    return Res { text: out, pos: p, ty: result_ty };
+}
+
+// ---------- function calls and builtins ----------
+
+fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
+                name: &String, paren_pos: Int) -> Res {
+    // Bare Some/Ok/Err construction.
+    if str_eq(name, &"Some") || str_eq(name, &"Ok")
+        || str_eq(name, &"Err") {
+        let want: Int = ctx.want;
+        if str_eq(name, &"Some") {
+            if want >= 0 && ctx.tys_kind[want] == 2 {
+                return construct_enum(ctx, src, paren_pos, want, 1,
+                                      &one_want(ctx.tys_aux1[want]), 1,
+                                      paren_pos);
+            }
+            // Infer Option<T> from the payload.
+            var p: Int = expect(ctx, src, paren_pos, &"(");
+            ctx.want = 0 - 1;
+            var arg_r: Res = compile_expr(ctx, src, p);
+            p = expect(ctx, src, arg_r.pos, &")");
+            let arg_ty: Int = arg_r.ty;
+            var out: String = arg_r.text;
+            out = out + "    push rax\n    mov rdi, 16\n";
+            out = out + "    call yev_alloc\n";
+            out = out + "    mov qword ptr [rax], 1\n";
+            out = out + "    pop rcx\n    mov [rax + 8], rcx\n";
+            return Res { text: out, pos: p,
+                         ty: option_ty(ctx, arg_ty) };
+        }
+        if want < 0 || ctx.tys_kind[want] != 3 {
+            return die_res(src, pos,
+                           &"cannot infer Result type here; annotate it");
+        }
+        if str_eq(name, &"Ok") {
+            return construct_enum(ctx, src, paren_pos, want, 0,
+                                  &one_want(ctx.tys_aux1[want]), 1,
+                                  paren_pos);
+        }
+        return construct_enum(ctx, src, paren_pos, want, 1,
+                              &one_want(ctx.tys_aux2[want]), 1,
+                              paren_pos);
+    }
+    let fn_idx: Int = find_fn(ctx, name);
+    if fn_idx >= 0 {
+        var wants: List<Int> = [];
+        var i: Int = 0;
+        while i < ctx.fn_params[fn_idx] {
+            wants.push(ctx.ptys[ctx.fn_poff[fn_idx] + i]);
+            i = i + 1;
+        }
+        var args: Res = compile_args(ctx, src, paren_pos, &wants,
+                                     ctx.fn_params[fn_idx]);
+        let args_end: Int = args.pos;
+        let argc: Int = args.ty;
+        var out: String = args.text;
+        // Arguments were pushed left to right, so arg i sits at
+        // [rsp + 8*(argc-1-i)]. Load the first six into registers
+        // and reverse the remaining slots so arg 6 is at [rsp]
+        // for the call (System V stack arguments).
+        var j: Int = 0;
+        while j < argc && j < 6 {
+            out = out + "    mov ";
+            out = out + reg_name(j);
+            out = out + ", [rsp + ";
+            out = out + int_to_string((argc - 1 - j) * 8);
+            out = out + "]\n";
+            j = j + 1;
+        }
+        var lo: Int = 6;
+        var hi: Int = argc - 1;
+        while lo < hi {
+            out = out + "    mov r10, [rsp + ";
+            out = out + int_to_string((argc - 1 - lo) * 8);
+            out = out + "]\n    mov r11, [rsp + ";
+            out = out + int_to_string((argc - 1 - hi) * 8);
+            out = out + "]\n    mov [rsp + ";
+            out = out + int_to_string((argc - 1 - lo) * 8);
+            out = out + "], r11\n    mov [rsp + ";
+            out = out + int_to_string((argc - 1 - hi) * 8);
+            out = out + "], r10\n";
+            lo = lo + 1;
+            hi = hi - 1;
+        }
+        out = out + "    call ";
+        out = out + fn_label(name);
+        out = out + "\n";
+        if argc > 0 {
+            out = out + "    add rsp, ";
+            out = out + int_to_string(argc * 8);
+            out = out + "\n";
+        }
+        return Res { text: out, pos: args_end, ty: ctx.fn_ret[fn_idx] };
+    }
+    if str_eq(name, &"print") || str_eq(name, &"println")
+        || str_eq(name, &"eprint") || str_eq(name, &"eprintln") {
+        let newline: Int = if str_eq(name, &"println")
+            || str_eq(name, &"eprintln") { 1 } else { 0 };
+        let fd: Int = if str_eq(name, &"eprint")
+            || str_eq(name, &"eprintln") { 2 } else { 1 };
+        var p: Int = expect(ctx, src, paren_pos, &"(");
+        ctx.want = 0 - 1;
+        var arg_r: Res = compile_expr(ctx, src, p);
+        p = expect(ctx, src, arg_r.pos, &")");
+        let arg_ty: Int = arg_r.ty;
+        var out: String = arg_r.text;
+        out = out + "    mov rdi, rax\n    mov rsi, ";
+        out = out + int_to_string(newline);
+        out = out + "\n    mov rdx, ";
+        out = out + int_to_string(fd);
+        out = out + "\n";
+        if arg_ty == TY_INT {
+            out = out + "    call yev_print_int\n";
+        } else if arg_ty == TY_BOOL {
+            out = out + "    call yev_print_bool\n";
+        } else if arg_ty == TY_STRING {
+            out = out + "    call yev_print_str\n";
+        } else {
+            var msg: String = "printing ";
+            msg = msg + type_name(ctx, arg_ty);
+            return subset_die(src, pos, &msg);
+        }
+        out = out + "    mov rax, 0\n";
+        return Res { text: out, pos: p, ty: TY_UNIT };
+    }
+    if str_eq(name, &"to_string") {
+        var p: Int = expect(ctx, src, paren_pos, &"(");
+        ctx.want = 0 - 1;
+        var arg_r: Res = compile_expr(ctx, src, p);
+        p = expect(ctx, src, arg_r.pos, &")");
+        let arg_ty: Int = arg_r.ty;
+        var out: String = arg_r.text;
+        if arg_ty == TY_INT {
+            out = out + "    mov rdi, rax\n    call yev_int_to_string\n";
+        } else if arg_ty == TY_BOOL {
+            out = out + "    mov rdi, rax\n    call yev_bool_to_string\n";
+        } else if arg_ty != TY_STRING {
+            var msg: String = "to_string on ";
+            msg = msg + type_name(ctx, arg_ty);
+            return subset_die(src, pos, &msg);
+        }
+        return Res { text: out, pos: p, ty: TY_STRING };
+    }
+    if str_eq(name, &"panic") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_STRING), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n    call yev_panic_msg\n";
+        out = out + "    mov rax, 0\n";
+        return Res { text: out, pos: args_end, ty: TY_UNIT };
+    }
+    if str_eq(name, &"exit") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_INT), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n    mov rax, 60\n    syscall\n";
+        out = out + "    mov rax, 0\n";
+        return Res { text: out, pos: args_end, ty: TY_UNIT };
+    }
+    if str_eq(name, &"arg_count") {
+        var args: Res = compile_args(ctx, src, paren_pos, &no_wants(), 0);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    mov rax, [rip + yev_argc]\n";
+        return Res { text: out, pos: args_end, ty: TY_INT };
+    }
+    if str_eq(name, &"arg") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_INT), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n    call yev_arg\n";
+        return Res { text: out, pos: args_end, ty: TY_STRING };
+    }
+    if str_eq(name, &"env") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_STRING), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n    call yev_env\n";
+        return Res { text: out, pos: args_end,
+                     ty: option_ty(ctx, TY_STRING) };
+    }
+    if str_eq(name, &"input") {
+        var args: Res = compile_args(ctx, src, paren_pos, &no_wants(), 0);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    call yev_input\n";
+        return Res { text: out, pos: args_end, ty: TY_STRING };
+    }
+    if str_eq(name, &"read_file") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_STRING), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n    call yev_read_file\n";
+        return Res { text: out, pos: args_end,
+                     ty: result_ty(ctx, TY_STRING, TY_STRING) };
+    }
+    if str_eq(name, &"write_file") || str_eq(name, &"append_file") {
+        let append: Int = if str_eq(name, &"append_file") { 1 } else { 0 };
+        var wants: List<Int> = [];
+        wants.push(TY_STRING);
+        wants.push(TY_STRING);
+        var args: Res = compile_args(ctx, src, paren_pos, &wants, 2);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rsi\n    pop rdi\n    mov rdx, ";
+        out = out + int_to_string(append);
+        out = out + "\n    call yev_write_file\n";
+        return Res { text: out, pos: args_end, ty: TY_BOOL };
+    }
+    if str_eq(name, &"file_exists") || str_eq(name, &"remove_file") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_STRING), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n";
+        if str_eq(name, &"file_exists") {
+            out = out + "    call yev_file_exists\n";
+        } else {
+            out = out + "    call yev_remove_file\n";
+        }
+        return Res { text: out, pos: args_end, ty: TY_BOOL };
+    }
+    if str_eq(name, &"time_ms") {
+        var args: Res = compile_args(ctx, src, paren_pos, &no_wants(), 0);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    call yev_time_ms\n";
+        return Res { text: out, pos: args_end, ty: TY_INT };
+    }
+    if str_eq(name, &"sleep_ms") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_INT), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n    call yev_sleep_ms\n";
+        out = out + "    mov rax, 0\n";
+        return Res { text: out, pos: args_end, ty: TY_UNIT };
+    }
+    if str_eq(name, &"char_string") || str_eq(name, &"byte_string") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_INT), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n";
+        if str_eq(name, &"char_string") {
+            out = out + "    call yev_char_string\n";
+        } else {
+            out = out + "    call yev_byte_string\n";
+        }
+        return Res { text: out, pos: args_end, ty: TY_STRING };
+    }
+    if str_eq(name, &"spawn") || str_eq(name, &"channel")
+        || str_eq(name, &"tcp_connect") || str_eq(name, &"tcp_send")
+        || str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
+        || str_eq(name, &"tcp_listen") || str_eq(name, &"tcp_accept") {
+        var msg: String = "builtin `";
+        msg = msg + name;
+        msg = msg + "`";
+        return subset_die(src, pos, &msg);
+    }
+    var msg: String = "unknown function `";
+    msg = msg + name;
+    msg = msg + "`";
+    return die_res(src, pos, &msg);
+}
+
+fn main() -> Int {
+    if arg_count() < 2 {
+        eprintln("usage: compiler <file.yev> [out.s]");
+        return 2;
+    }
+    let path: String = arg(1);
+    let source: String = match read_file(&path) {
+        Ok(text) => text,
+        Err(message) => {
+            eprintln(message);
+            exit(1)
+        }
+    };
+    var ctx: Ctx = Ctx {
+        names: [],
+        slots: [],
+        muts: [],
+        var_tys: [],
+        count: 0,
+        next_slot: 1,
+        max_slot: 0,
+        label: 0,
+        fns: [],
+        fn_params: [],
+        fn_ret: [],
+        fn_poff: [],
+        ptys: [],
+        fn_count: 0,
+        strs: [],
+        tys_kind: [],
+        tys_aux1: [],
+        tys_aux2: [],
+        tys_name: [],
+        tys_off: [],
+        tys_cnt: [],
+        fld_name: [],
+        fld_ty: [],
+        varnt_name: [],
+        varnt_off: [],
+        varnt_cnt: [],
+        pay_ty: [],
+        const_names: [],
+        const_tys: [],
+        const_vals: [],
+        cur_ret: 0,
+        want: 0 - 1,
+        cur_ret_label: 0,
+        cur_brk: 0,
+        cur_cont: 0,
+        recv_var: 0 - 1,
+        cache_pos: 0 - 1,
+        cache_kind: 0,
+        cache_text: "",
+        cache_start: 0,
+        cache_end: 0
+    };
+    let result: Res = compile_program(&mut ctx, &source, 0);
+    if arg_count() >= 3 {
+        let out_path: String = arg(2);
+        if write_file(&out_path, &result.text) {
+            return 0;
+        }
+        eprintln("error: cannot write output file");
+        return 1;
+    }
+    print(&result.text);
+    return 0;
+}

@@ -1,0 +1,1 @@
+(program (fn handler (params (request String)) String (block (return (name request)))) (fn serve (params (handler (fn-type (params String) String))) Int (block (var x Int (int 1)) (assign-op += (name x) (int 2)) (assign-op <<= (name x) (int 3)) (for-inclusive i (int 0) (int 9) (block (expr-stmt (call (name println) (name i))))) (loop (block (break))) (return (name x)))))

@@ -1,0 +1,13 @@
+// Expected stdout: YEV / 3
+fn shout(s: &String) -> Unit {
+    println(s);
+}
+
+fn main() -> Int {
+    let name: String = "YEV";
+    shout(&name);
+    var items: List<Int> = [1, 2];
+    items.push(3);
+    println(items.len());
+    return 0;
+}

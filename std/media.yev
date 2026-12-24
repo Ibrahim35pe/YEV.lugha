@@ -1,0 +1,870 @@
+// YEV media engine (written in YEV): audio synthesis and analysis,
+// WAV encode/decode, BMP image encode/decode, and image operations
+// on the gfx canvas.
+//
+// Audio is 16-bit PCM samples in List<Int> (range -32768..32767).
+// Tones (sine/square/saw/triangle/noise), ADSR envelopes, mixing,
+// fades and normalisation are pure functions over sample lists;
+// media_wav_encode/decode convert to/from real RIFF/WAVE bytes
+// (8-bit and 16-bit PCM, any channel count, extra chunks skipped)
+// that any player can open, and media_wav_save/load go through
+// files. There is no audio device here: playback is a platform
+// backend's job, this layer produces and inspects the samples.
+//
+// Images ride on std/gfx.yev canvases. BMP is 24-bit uncompressed
+// (the universally readable variant); decoding also accepts
+// 32-bit and top-down rows. Image ops return new canvases and
+// never mutate their input.
+
+import "gfx.yev";
+
+const MEDIA_WAVE_SINE: Int = 0;
+const MEDIA_WAVE_SQUARE: Int = 1;
+const MEDIA_WAVE_SAW: Int = 2;
+const MEDIA_WAVE_TRIANGLE: Int = 3;
+const MEDIA_WAVE_NOISE: Int = 4;
+
+const MEDIA_SAMPLE_MAX: Int = 32767;
+const MEDIA_SAMPLE_MIN: Int = 0 - 32768;
+
+struct WavData {
+    sample_rate: Int,
+    channels: Int,
+    bits_per_sample: Int,
+    samples: List<Int>
+}
+
+// ---- helpers ----
+
+fn media_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn media_clamp_sample(v: Int) -> Int {
+    if v > MEDIA_SAMPLE_MAX {
+        return MEDIA_SAMPLE_MAX;
+    }
+    if v < MEDIA_SAMPLE_MIN {
+        return MEDIA_SAMPLE_MIN;
+    }
+    return v;
+}
+fn media_abs_int(v: Int) -> Int {
+    if v < 0 {
+        return 0 - v;
+    }
+    return v;
+}
+// Sine by range reduction + Taylor (same approach as
+// std/animation.yev, kept local so media only depends on gfx).
+fn media_sin(x: Float) -> Float {
+    let pi: Float = 3.141592653589793;
+    let two_pi = 2.0 * pi;
+    var r = x;
+    while r > pi {
+        r = r - two_pi;
+    }
+    while r < 0.0 - pi {
+        r = r + two_pi;
+    }
+    let r2 = r * r;
+    var term = r;
+    var sum = r;
+    var n = 1;
+    while n <= 7 {
+        let denom = toFloat((2 * n) * (2 * n + 1));
+        term = 0.0 - term * r2 / denom;
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+fn media_sqrt(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 16 {
+        let next = (guess + y / guess) / 2.0;
+        if next == guess {
+            i = 16;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return guess * scale;
+}
+
+// ---- synthesis ----
+
+// One tone, mono. volume_per_mille 0..1000 of full scale (clamped).
+// Noise uses a deterministic LCG seeded by frequency_hz so renders
+// are reproducible; freq <= 0 or duration <= 0 gives silence of the
+// requested length (or empty). sample_rate <= 0 gives empty.
+fn media_tone(frequency_hz: Int, duration_ms: Int,
+              sample_rate: Int, volume_per_mille: Int,
+              wave_kind: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var count = 0;
+    if sample_rate > 0 && duration_ms > 0 {
+        count = sample_rate * duration_ms / 1000;
+    }
+    var volume = volume_per_mille;
+    if volume < 0 {
+        volume = 0;
+    }
+    if volume > 1000 {
+        volume = 1000;
+    }
+    let amplitude = toFloat(MEDIA_SAMPLE_MAX)
+        * toFloat(volume) / 1000.0;
+    var noise_state = frequency_hz;
+    if noise_state == 0 {
+        noise_state = 12345;
+    }
+    var i = 0;
+    while i < count {
+        var unit: Float = 0.0;
+        if wave_kind == MEDIA_WAVE_NOISE {
+            noise_state = (noise_state * 1103515245 + 12345)
+                & 2147483647;
+            unit = toFloat(noise_state) / 1073741824.0 - 1.0;
+        } else if frequency_hz > 0 {
+            let phase = toFloat(i) * toFloat(frequency_hz)
+                / toFloat(sample_rate);
+            let frac = phase - toFloat(toInt(phase));
+            if wave_kind == MEDIA_WAVE_SQUARE {
+                if frac < 0.5 {
+                    unit = 1.0;
+                } else {
+                    unit = 0.0 - 1.0;
+                }
+            } else if wave_kind == MEDIA_WAVE_SAW {
+                unit = 2.0 * frac - 1.0;
+            } else if wave_kind == MEDIA_WAVE_TRIANGLE {
+                if frac < 0.5 {
+                    unit = 4.0 * frac - 1.0;
+                } else {
+                    unit = 3.0 - 4.0 * frac;
+                }
+            } else {
+                unit = media_sin(
+                    2.0 * 3.141592653589793 * phase);
+            }
+        }
+        out.push(media_clamp_sample(toInt(unit * amplitude)));
+        i = i + 1;
+    }
+    return out;
+}
+// Silence of a duration.
+fn media_silence(duration_ms: Int, sample_rate: Int) -> List<Int> {
+    return media_tone(0, duration_ms, sample_rate, 0,
+                      MEDIA_WAVE_SINE);
+}
+// Concatenate sample lists (a melody from tones).
+fn media_concat(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.len() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    var j = 0;
+    while j < b.len() {
+        out.push(b[j]);
+        j = j + 1;
+    }
+    return out;
+}
+// Mix two tracks sample-wise with per-mille gains, hard-clamped.
+// Result length is the longer track; missing samples are silence.
+fn media_mix(a: &List<Int>, b: &List<Int>, gain_a_per_mille: Int,
+             gain_b_per_mille: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var count = a.len();
+    if b.len() > count {
+        count = b.len();
+    }
+    var i = 0;
+    while i < count {
+        var va = 0;
+        var vb = 0;
+        if i < a.len() {
+            va = a[i];
+        }
+        if i < b.len() {
+            vb = b[i];
+        }
+        out.push(media_clamp_sample(
+            (va * gain_a_per_mille + vb * gain_b_per_mille)
+                / 1000));
+        i = i + 1;
+    }
+    return out;
+}
+// Scale every sample by a per-mille gain, clamped.
+fn media_gain(samples: &List<Int>, gain_per_mille: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < samples.len() {
+        out.push(media_clamp_sample(
+            samples[i] * gain_per_mille / 1000));
+        i = i + 1;
+    }
+    return out;
+}
+// ADSR envelope: linear attack to full, decay to sustain level,
+// hold, then release to zero over the final release_ms. Segment
+// lengths are clamped to the sample length in order.
+fn media_envelope(samples: &List<Int>, attack_ms: Int,
+                  decay_ms: Int, sustain_per_mille: Int,
+                  release_ms: Int,
+                  sample_rate: Int) -> List<Int> {
+    var out: List<Int> = [];
+    let count = samples.len();
+    if count == 0 || sample_rate <= 0 {
+        var i = 0;
+        while i < count {
+            out.push(samples[i]);
+            i = i + 1;
+        }
+    } else {
+    var sustain = sustain_per_mille;
+    if sustain < 0 {
+        sustain = 0;
+    }
+    if sustain > 1000 {
+        sustain = 1000;
+    }
+    var attack = sample_rate * attack_ms / 1000;
+    var decay = sample_rate * decay_ms / 1000;
+    var release = sample_rate * release_ms / 1000;
+    if attack < 0 {
+        attack = 0;
+    }
+    if decay < 0 {
+        decay = 0;
+    }
+    if release < 0 {
+        release = 0;
+    }
+    if attack > count {
+        attack = count;
+    }
+    if attack + decay > count {
+        decay = count - attack;
+    }
+    if release > count {
+        release = count;
+    }
+    var i = 0;
+    while i < count {
+        var level: Float = toFloat(sustain) / 1000.0;
+        if i < attack {
+            level = toFloat(i + 1) / toFloat(attack);
+        } else if i < attack + decay {
+            let t = toFloat(i - attack + 1) / toFloat(decay);
+            level = 1.0 - (1.0 - toFloat(sustain) / 1000.0) * t;
+        }
+        if release > 0 && i >= count - release {
+            let t = toFloat(count - i) / toFloat(release);
+            level = level * t;
+        }
+        out.push(media_clamp_sample(
+            toInt(toFloat(samples[i]) * level)));
+        i = i + 1;
+    }
+    }
+    return out;
+}
+fn media_fade_in(samples: &List<Int>, fade_ms: Int,
+                 sample_rate: Int) -> List<Int> {
+    return media_envelope(samples, fade_ms, 0, 1000, 0,
+                          sample_rate);
+}
+fn media_fade_out(samples: &List<Int>, fade_ms: Int,
+                  sample_rate: Int) -> List<Int> {
+    return media_envelope(samples, 0, 0, 1000, fade_ms,
+                          sample_rate);
+}
+
+// ---- analysis ----
+
+fn media_peak(samples: &List<Int>) -> Int {
+    var peak = 0;
+    var i = 0;
+    while i < samples.len() {
+        let a = media_abs_int(samples[i]);
+        if a > peak {
+            peak = a;
+        }
+        i = i + 1;
+    }
+    return peak;
+}
+// Root-mean-square level (0 for empty).
+fn media_rms(samples: &List<Int>) -> Int {
+    if samples.len() == 0 {
+        return 0;
+    }
+    var sum: Float = 0.0;
+    var i = 0;
+    while i < samples.len() {
+        let v = toFloat(samples[i]);
+        sum = sum + v * v;
+        i = i + 1;
+    }
+    return toInt(media_sqrt(sum / toFloat(samples.len())) + 0.5);
+}
+fn media_is_silent(samples: &List<Int>, threshold: Int) -> Bool {
+    return media_peak(samples) <= threshold;
+}
+fn media_zero_crossings(samples: &List<Int>) -> Int {
+    var crossings = 0;
+    var i = 1;
+    while i < samples.len() {
+        if (samples[i - 1] < 0 && samples[i] >= 0)
+            || (samples[i - 1] >= 0 && samples[i] < 0) {
+            crossings = crossings + 1;
+        }
+        i = i + 1;
+    }
+    return crossings;
+}
+// Dominant frequency estimate from zero crossings (exact for a
+// pure tone, rough for complex audio). 0 when it cannot tell.
+fn media_estimate_freq(samples: &List<Int>,
+                       sample_rate: Int) -> Int {
+    if samples.len() < 2 || sample_rate <= 0 {
+        return 0;
+    }
+    let crossings = media_zero_crossings(samples);
+    if crossings == 0 {
+        return 0;
+    }
+    // crossings/2 cycles over samples/sample_rate seconds.
+    return crossings * sample_rate / (2 * samples.len());
+}
+// Scale so the peak hits target_peak (clamped to full scale).
+// Silent input is returned unchanged.
+fn media_normalize(samples: &List<Int>,
+                   target_peak: Int) -> List<Int> {
+    var out: List<Int> = [];
+    let peak = media_peak(samples);
+    var target = target_peak;
+    if target > MEDIA_SAMPLE_MAX {
+        target = MEDIA_SAMPLE_MAX;
+    }
+    if peak == 0 || target <= 0 {
+        var i = 0;
+        while i < samples.len() {
+            out.push(samples[i]);
+            i = i + 1;
+        }
+    } else {
+        var j = 0;
+        while j < samples.len() {
+            out.push(media_clamp_sample(
+                samples[j] * target / peak));
+            j = j + 1;
+        }
+    }
+    return out;
+}
+fn media_duration_ms(wav: &WavData) -> Int {
+    if wav.sample_rate <= 0 || wav.channels <= 0 {
+        return 0;
+    }
+    return wav.samples.len() * 1000
+        / (wav.sample_rate * wav.channels);
+}
+// Extract one channel (0-based) from interleaved samples.
+fn media_channel(wav: &WavData, channel: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if wav.channels > 0 && channel >= 0
+        && channel < wav.channels {
+        var i = channel;
+        while i < wav.samples.len() {
+            out.push(wav.samples[i]);
+            i = i + wav.channels;
+        }
+    }
+    return out;
+}
+// Interleave two mono tracks into stereo samples.
+fn media_stereo(left: &List<Int>, right: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var count = left.len();
+    if right.len() > count {
+        count = right.len();
+    }
+    var i = 0;
+    while i < count {
+        if i < left.len() {
+            out.push(left[i]);
+        } else {
+            out.push(0);
+        }
+        if i < right.len() {
+            out.push(right[i]);
+        } else {
+            out.push(0);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- WAV encode/decode ----
+
+fn media_u16le(v: Int) -> String {
+    var out = byte_string(v & 255);
+    out += byte_string((v >> 8) & 255);
+    return out;
+}
+fn media_u32le(v: Int) -> String {
+    var out = byte_string(v & 255);
+    out += byte_string((v >> 8) & 255);
+    out += byte_string((v >> 16) & 255);
+    out += byte_string((v >> 24) & 255);
+    return out;
+}
+fn media_read_u16le(data: &String, at: Int) -> Int {
+    return data.byte_at(at) | (data.byte_at(at + 1) << 8);
+}
+fn media_read_u32le(data: &String, at: Int) -> Int {
+    return data.byte_at(at) | (data.byte_at(at + 1) << 8)
+        | (data.byte_at(at + 2) << 16)
+        | (data.byte_at(at + 3) << 24);
+}
+fn media_tag_equals(data: &String, at: Int, tag: &String) -> Bool {
+    if at + 4 > data.len() {
+        return false;
+    }
+    var i = 0;
+    while i < 4 {
+        if data.byte_at(at + i) != tag.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Encode interleaved samples as 16-bit PCM WAV bytes. Invalid
+// rate/channels give "".
+fn media_wav_encode(samples: &List<Int>, sample_rate: Int,
+                    channels: Int) -> String {
+    if sample_rate <= 0 || channels <= 0 {
+        return "";
+    }
+    let data_bytes = samples.len() * 2;
+    var pieces: List<String> = [];
+    pieces.push("RIFF");
+    pieces.push(media_u32le(36 + data_bytes));
+    pieces.push("WAVE");
+    pieces.push("fmt ");
+    pieces.push(media_u32le(16));
+    pieces.push(media_u16le(1));
+    pieces.push(media_u16le(channels));
+    pieces.push(media_u32le(sample_rate));
+    pieces.push(media_u32le(sample_rate * channels * 2));
+    pieces.push(media_u16le(channels * 2));
+    pieces.push(media_u16le(16));
+    pieces.push("data");
+    pieces.push(media_u32le(data_bytes));
+    var i = 0;
+    while i < samples.len() {
+        pieces.push(media_u16le(samples[i] & 65535));
+        i = i + 1;
+    }
+    return media_join_pieces(pieces);
+}
+// Decode WAV bytes: PCM (format 1), 8-bit or 16-bit, extra chunks
+// (LIST, fact, ...) skipped, fmt chunks larger than 16 accepted.
+// 8-bit samples are unsigned and scaled to the 16-bit range.
+// Anything else (float WAV, compressed, truncated) is None.
+fn media_wav_decode(data: &String) -> Option<WavData> {
+    if data.len() < 44 || !media_tag_equals(data, 0, &"RIFF")
+        || !media_tag_equals(data, 8, &"WAVE") {
+        return Option::None;
+    }
+    var sample_rate = 0;
+    var channels = 0;
+    var bits = 0;
+    var data_at = 0 - 1;
+    var data_len = 0;
+    var pos = 12;
+    while pos + 8 <= data.len() {
+        let chunk_len = media_read_u32le(data, pos + 4);
+        if chunk_len < 0 || pos + 8 + chunk_len > data.len() {
+            return Option::None;
+        }
+        if media_tag_equals(data, pos, &"fmt ") {
+            if chunk_len < 16 {
+                return Option::None;
+            }
+            let format = media_read_u16le(data, pos + 8);
+            if format != 1 {
+                return Option::None;
+            }
+            channels = media_read_u16le(data, pos + 10);
+            sample_rate = media_read_u32le(data, pos + 12);
+            bits = media_read_u16le(data, pos + 22);
+        } else if media_tag_equals(data, pos, &"data") {
+            data_at = pos + 8;
+            data_len = chunk_len;
+        }
+        // Chunks are word-aligned: odd sizes carry one pad byte.
+        pos = pos + 8 + chunk_len + (chunk_len % 2);
+    }
+    if sample_rate <= 0 || channels <= 0 || data_at < 0
+        || (bits != 8 && bits != 16) {
+        return Option::None;
+    }
+    var samples: List<Int> = [];
+    if bits == 16 {
+        var i = 0;
+        while i + 1 < data_len {
+            var v = media_read_u16le(data, data_at + i);
+            if v >= 32768 {
+                v = v - 65536;
+            }
+            samples.push(v);
+            i = i + 2;
+        }
+    } else {
+        var i = 0;
+        while i < data_len {
+            samples.push((data.byte_at(data_at + i) - 128) * 256);
+            i = i + 1;
+        }
+    }
+    return Option::Some(WavData {
+        sample_rate: sample_rate,
+        channels: channels,
+        bits_per_sample: bits,
+        samples: samples
+    });
+}
+fn media_wav_save(path: &String, samples: &List<Int>,
+                  sample_rate: Int, channels: Int) -> Bool {
+    let bytes = media_wav_encode(samples, sample_rate, channels);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+fn media_wav_load(path: &String) -> Option<WavData> {
+    match read_file(path) {
+        Ok(data) => {
+            return media_wav_decode(&data);
+        },
+        Err(e) => {
+            return Option::None;
+        },
+    };
+}
+
+// ---- BMP encode/decode ----
+
+// 24-bit BMP bytes (bottom-up rows, BGR, 4-byte row padding).
+// An empty canvas gives "".
+fn media_bmp_encode(canvas: &GfxCanvas) -> String {
+    if canvas.is_empty() {
+        return "";
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    let row_bytes = (w * 3 + 3) / 4 * 4;
+    let image_bytes = row_bytes * h;
+    var pieces: List<String> = [];
+    pieces.push("BM");
+    pieces.push(media_u32le(54 + image_bytes));
+    pieces.push(media_u16le(0));
+    pieces.push(media_u16le(0));
+    pieces.push(media_u32le(54));
+    pieces.push(media_u32le(40));
+    pieces.push(media_u32le(w));
+    pieces.push(media_u32le(h));
+    pieces.push(media_u16le(1));
+    pieces.push(media_u16le(24));
+    pieces.push(media_u32le(0));
+    pieces.push(media_u32le(image_bytes));
+    pieces.push(media_u32le(2835));
+    pieces.push(media_u32le(2835));
+    pieces.push(media_u32le(0));
+    pieces.push(media_u32le(0));
+    var y = h - 1;
+    while y >= 0 {
+        var row_pieces: List<String> = [];
+        var x = 0;
+        while x < w {
+            let color = canvas.get_pixel(x, y);
+            row_pieces.push(byte_string(color & 255));
+            row_pieces.push(byte_string((color >> 8) & 255));
+            row_pieces.push(byte_string((color >> 16) & 255));
+            x = x + 1;
+        }
+        var pad = row_bytes - w * 3;
+        while pad > 0 {
+            row_pieces.push(byte_string(0));
+            pad = pad - 1;
+        }
+        pieces.push(media_join_pieces(row_pieces));
+        y = y - 1;
+    }
+    return media_join_pieces(pieces);
+}
+// Decode uncompressed 24/32-bit BMP (bottom-up or top-down).
+// Compressed, paletted or truncated files are None.
+fn media_bmp_decode(data: &String) -> Option<GfxCanvas> {
+    if data.len() < 54 || data.byte_at(0) != 66
+        || data.byte_at(1) != 77 {
+        return Option::None;
+    }
+    let data_at = media_read_u32le(data, 10);
+    let header_size = media_read_u32le(data, 14);
+    if header_size < 40 {
+        return Option::None;
+    }
+    let w = media_read_u32le(data, 18);
+    var h_signed = media_read_u32le(data, 22);
+    if h_signed >= 2147483648 {
+        h_signed = h_signed - 4294967296;
+    }
+    let planes = media_read_u16le(data, 26);
+    let bits = media_read_u16le(data, 28);
+    let compression = media_read_u32le(data, 30);
+    if planes != 1 || compression != 0
+        || (bits != 24 && bits != 32) || w <= 0
+        || h_signed == 0 || data_at < 54 {
+        return Option::None;
+    }
+    var top_down = false;
+    var h = h_signed;
+    if h < 0 {
+        top_down = true;
+        h = 0 - h;
+    }
+    let bytes_per_pixel = bits / 8;
+    let row_bytes = (w * bytes_per_pixel + 3) / 4 * 4;
+    if data_at + row_bytes * h > data.len() {
+        return Option::None;
+    }
+    var canvas = gfx_canvas_new(w, h, GFX_BLACK);
+    if canvas.is_empty() {
+        return Option::None;
+    }
+    var row = 0;
+    while row < h {
+        var y = row;
+        if !top_down {
+            y = h - 1 - row;
+        }
+        var x = 0;
+        while x < w {
+            let at = data_at + row * row_bytes
+                + x * bytes_per_pixel;
+            let b = data.byte_at(at);
+            let g = data.byte_at(at + 1);
+            let r = data.byte_at(at + 2);
+            canvas.set_pixel(x, y, gfx_rgb(r, g, b));
+            x = x + 1;
+        }
+        row = row + 1;
+    }
+    return Option::Some(canvas);
+}
+fn media_bmp_save(canvas: &GfxCanvas, path: &String) -> Bool {
+    let bytes = media_bmp_encode(canvas);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+fn media_bmp_load(path: &String) -> Option<GfxCanvas> {
+    match read_file(path) {
+        Ok(data) => {
+            return media_bmp_decode(&data);
+        },
+        Err(e) => {
+            return Option::None;
+        },
+    };
+}
+
+// ---- image operations (new canvas, input untouched) ----
+
+fn media_image_grayscale(canvas: &GfxCanvas) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.width(), canvas.height(),
+                             GFX_BLACK);
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            let c = canvas.get_pixel(x, y);
+            // Rec. 601 luma, integer approximation.
+            let gray = (gfx_red_of(c) * 299
+                + gfx_green_of(c) * 587
+                + gfx_blue_of(c) * 114 + 500) / 1000;
+            out.set_pixel(x, y, gfx_rgb(gray, gray, gray));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+fn media_image_invert(canvas: &GfxCanvas) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.width(), canvas.height(),
+                             GFX_BLACK);
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            let c = canvas.get_pixel(x, y);
+            out.set_pixel(x, y, gfx_rgb(
+                255 - gfx_red_of(c), 255 - gfx_green_of(c),
+                255 - gfx_blue_of(c)));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// amount_per_mille: -1000 black .. 0 unchanged .. +1000 white.
+fn media_image_brightness(canvas: &GfxCanvas,
+                          amount_per_mille: Int) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.width(), canvas.height(),
+                             GFX_BLACK);
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            out.set_pixel(x, y, gfx_shade(
+                canvas.get_pixel(x, y), amount_per_mille));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+fn media_image_flip_horizontal(canvas: &GfxCanvas) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.width(), canvas.height(),
+                             GFX_BLACK);
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            out.set_pixel(canvas.width() - 1 - x, y,
+                          canvas.get_pixel(x, y));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+fn media_image_flip_vertical(canvas: &GfxCanvas) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.width(), canvas.height(),
+                             GFX_BLACK);
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            out.set_pixel(x, canvas.height() - 1 - y,
+                          canvas.get_pixel(x, y));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// 90 degrees clockwise; width/height swap.
+fn media_image_rotate90(canvas: &GfxCanvas) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.height(), canvas.width(),
+                             GFX_BLACK);
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            out.set_pixel(canvas.height() - 1 - y, x,
+                          canvas.get_pixel(x, y));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Nearest-neighbour resize. Invalid target size gives an empty
+// canvas.
+fn media_image_resize(canvas: &GfxCanvas, new_w: Int,
+                      new_h: Int) -> GfxCanvas {
+    var out = gfx_canvas_new(new_w, new_h, GFX_BLACK);
+    if !out.is_empty() && !canvas.is_empty() {
+    var y = 0;
+    while y < new_h {
+        let src_y = y * canvas.height() / new_h;
+        var x = 0;
+        while x < new_w {
+            let src_x = x * canvas.width() / new_w;
+            out.set_pixel(x, y, canvas.get_pixel(src_x, src_y));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    }
+    return out;
+}
+// Crop a rectangle; parts outside the source are black. The
+// result is exactly w x h (empty when w/h invalid).
+fn media_image_crop(canvas: &GfxCanvas, x0: Int, y0: Int,
+                    w: Int, h: Int) -> GfxCanvas {
+    var out = gfx_canvas_new(w, h, GFX_BLACK);
+    if !out.is_empty() {
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            let src_x = x0 + x;
+            let src_y = y0 + y;
+            if src_x >= 0 && src_y >= 0
+                && src_x < canvas.width()
+                && src_y < canvas.height() {
+                out.set_pixel(x, y,
+                              canvas.get_pixel(src_x, src_y));
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    }
+    return out;
+}

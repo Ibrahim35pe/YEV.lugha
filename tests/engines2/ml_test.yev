@@ -1,0 +1,230 @@
+// ML engine test (std/ml.yev): matrices, least-squares linear
+// regression, gradient-descent multi/logistic regression, kNN,
+// metrics. Floats are compared in milli-units / with tolerances.
+// Run: ./target/debug/yevc build tests/engines2/ml_test.yev
+//        -o /tmp/ml_test && /tmp/ml_test
+import "../../std/ml.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn milli(x: Float) -> Int {
+    if x >= 0.0 {
+        return toInt(x * 1000.0 + 0.5);
+    }
+    return toInt(x * 1000.0 - 0.5);
+}
+fn check_milli(c: &mut Checks, name: &String, got: Float,
+               want_milli: Int) -> Unit {
+    check_int(c, name, milli(got), want_milli);
+}
+fn check_near(c: &mut Checks, name: &String, got: Float,
+              want: Float, tolerance: Float) -> Unit {
+    check(c, name, ml_abs(got - want) <= tolerance);
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== ml ==");
+
+    // Scalars.
+    check_milli(&mut c, &"sqrt 2", ml_sqrt(2.0), 1414);
+    check_milli(&mut c, &"exp 1", ml_exp(1.0), 2718);
+    check_milli(&mut c, &"sigmoid 0", ml_sigmoid(0.0), 500);
+    check_milli(&mut c, &"mean", ml_mean(&[1.0, 2.0, 3.0, 4.0]),
+                2500);
+    check_milli(&mut c, &"distance 3-4-5",
+                ml_distance(&[0.0, 0.0], &[3.0, 4.0]), 5000);
+    check_milli(&mut c, &"distance mismatch",
+                ml_distance(&[1.0], &[1.0, 2.0]), 0 - 1000);
+    let normed = ml_normalize(&[1.0, 2.0, 3.0]);
+    check_milli(&mut c, &"normalize mean 0", ml_mean(&normed), 0);
+    check_milli(&mut c, &"normalize stddev 1", ml_stddev(&normed),
+                1000);
+
+    // Matrices.
+    let a = ml_matrix_from(2, 2, &[1.0, 2.0, 3.0, 4.0]);
+    let b = ml_matrix_from(2, 2, &[5.0, 6.0, 7.0, 8.0]);
+    let product = ml_matrix_mul(&a, &b);
+    check_milli(&mut c, &"mul 00", ml_matrix_get(&product, 0, 0),
+                19000);
+    check_milli(&mut c, &"mul 01", ml_matrix_get(&product, 0, 1),
+                22000);
+    check_milli(&mut c, &"mul 10", ml_matrix_get(&product, 1, 0),
+                43000);
+    check_milli(&mut c, &"mul 11", ml_matrix_get(&product, 1, 1),
+                50000);
+    let identity = ml_matrix_identity(2);
+    let same = ml_matrix_mul(&a, &identity);
+    check_milli(&mut c, &"identity mul", ml_matrix_get(&same, 1, 0),
+                3000);
+    let transposed = ml_matrix_transpose(&a);
+    check_milli(&mut c, &"transpose", ml_matrix_get(&transposed, 0, 1),
+                3000);
+    let vec = ml_matrix_vec_mul(&a, &[1.0, 1.0]);
+    check_int(&mut c, &"vec len", vec.len(), 2);
+    check_milli(&mut c, &"vec 0", vec[0], 3000);
+    check_milli(&mut c, &"vec 1", vec[1], 7000);
+    var mutable = ml_matrix_zeros(2, 2);
+    check(&mut c, &"matrix set",
+          ml_matrix_set(&mut mutable, 0, 1, 9.0));
+    check(&mut c, &"matrix set out of range",
+          !ml_matrix_set(&mut mutable, 5, 0, 1.0));
+    check_milli(&mut c, &"matrix add",
+                ml_matrix_get(&ml_matrix_add(&a, &b), 0, 0), 6000);
+    check_milli(&mut c, &"matrix scale",
+                ml_matrix_get(&ml_matrix_scale(&a, 2.0), 1, 1),
+                8000);
+    check_milli(&mut c, &"norm 3-4", ml_norm(&[3.0, 4.0]), 5000);
+    check(&mut c, &"bad matrix shape",
+          !ml_matrix_valid(&ml_matrix_from(2, 2, &[1.0, 2.0])));
+    check(&mut c, &"mul mismatch empty",
+          !ml_matrix_valid(&ml_matrix_mul(&a,
+              &ml_matrix_zeros(3, 1))));
+
+    // Linear regression: exact line y = 2x + 1.
+    let exact = ml_linear_train(&[0.0, 1.0, 2.0, 3.0, 4.0],
+                                &[1.0, 3.0, 5.0, 7.0, 9.0]);
+    check(&mut c, &"linear trained", exact.trained);
+    check_milli(&mut c, &"slope", exact.slope, 2000);
+    check_milli(&mut c, &"intercept", exact.intercept, 1000);
+    check_milli(&mut c, &"r2 exact", exact.r2, 1000);
+    check_milli(&mut c, &"predict 10", ml_linear_predict(&exact, 10.0),
+                21000);
+    // Noisy: slope 2.3, intercept 0.8 (hand-computed).
+    let noisy = ml_linear_train(&[0.0, 1.0, 2.0, 3.0],
+                                &[1.0, 3.0, 5.0, 8.0]);
+    check_milli(&mut c, &"noisy slope", noisy.slope, 2300);
+    check_milli(&mut c, &"noisy intercept", noisy.intercept, 800);
+    check(&mut c, &"noisy r2 high but not 1",
+          noisy.r2 > 0.9 && noisy.r2 < 1.0);
+    check(&mut c, &"constant x untrained",
+          !ml_linear_train(&[2.0, 2.0], &[1.0, 3.0]).trained);
+    check(&mut c, &"one point untrained",
+          !ml_linear_train(&[1.0], &[1.0]).trained);
+
+    // Multi-feature regression by gradient descent: y = 3a - 2b + 5.
+    var features: List<List<Float>> = [];
+    var ys: List<Float> = [];
+    var i = 0;
+    while i < 5 {
+        var j = 0;
+        while j < 5 {
+            let fa = toFloat(i) - 2.0;
+            let fb = toFloat(j) - 2.0;
+            features.push([fa, fb]);
+            ys.push(3.0 * fa - 2.0 * fb + 5.0);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let multi = ml_multi_train(&features, &ys, 0.1, 500);
+    check(&mut c, &"multi trained", multi.trained);
+    check_near(&mut c, &"multi weight a", multi.weights[0], 3.0, 0.05);
+    check_near(&mut c, &"multi weight b", multi.weights[1], 0.0 - 2.0,
+               0.05);
+    check_near(&mut c, &"multi bias", multi.bias, 5.0, 0.05);
+    check_near(&mut c, &"multi predict",
+               ml_multi_predict(&multi, &[1.0, 1.0]), 6.0, 0.1);
+    check(&mut c, &"multi final mse tiny", multi.final_mse < 0.01);
+    check(&mut c, &"multi ragged untrained",
+          !ml_multi_train(&[[1.0], [1.0, 2.0]], &[1.0, 2.0],
+                          0.1, 10).trained);
+
+    // Logistic regression: label 1 iff a + b > 0 (separable).
+    var log_features: List<List<Float>> = [];
+    var labels: List<Int> = [];
+    i = 0;
+    while i < 5 {
+        var j = 0;
+        while j < 5 {
+            let fa = toFloat(i) - 2.0;
+            let fb = toFloat(j) - 2.0;
+            if fa + fb != 0.0 {
+                log_features.push([fa, fb]);
+                if fa + fb > 0.0 {
+                    labels.push(1);
+                } else {
+                    labels.push(0);
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let logistic = ml_logistic_train(&log_features, &labels, 0.5, 300);
+    check(&mut c, &"logistic trained", logistic.trained);
+    check_int(&mut c, &"logistic train accuracy",
+              logistic.train_accuracy_milli, 1000);
+    check_int(&mut c, &"logistic predict positive",
+              ml_logistic_predict(&logistic, &[2.0, 2.0]), 1);
+    check_int(&mut c, &"logistic predict negative",
+              ml_logistic_predict(&logistic, &[0.0 - 2.0, 0.0 - 2.0]),
+              0);
+    check(&mut c, &"logistic probability ordered",
+          ml_logistic_probability(&logistic, &[2.0, 2.0])
+              > ml_logistic_probability(&logistic,
+                                         &[0.0 - 2.0, 0.0 - 2.0]));
+
+    // kNN: two clusters.
+    let knn = ml_knn_train(
+        &[[0.0, 0.0], [0.0, 1.0], [1.0, 0.0],
+          [10.0, 10.0], [10.0, 11.0], [11.0, 10.0]],
+        &[1, 1, 1, 2, 2, 2], 3);
+    check(&mut c, &"knn trained", knn.trained);
+    check_int(&mut c, &"knn near cluster 1",
+              ml_knn_predict(&knn, &[0.2, 0.2]), 1);
+    check_int(&mut c, &"knn near cluster 2",
+              ml_knn_predict(&knn, &[10.4, 10.2]), 2);
+    check_int(&mut c, &"knn vote share",
+              ml_knn_vote_share_milli(&knn, &[0.2, 0.2], 1), 1000);
+    check_int(&mut c, &"knn wrong dims",
+              ml_knn_predict(&knn, &[1.0]), 0 - 1);
+    let knn1 = ml_knn_train(&[[0.0], [5.0]], &[7, 9], 1);
+    check_int(&mut c, &"knn k=1", ml_knn_predict(&knn1, &[4.0]), 9);
+
+    // Metrics.
+    check_milli(&mut c, &"mse",
+                ml_mse(&[1.0, 2.0, 3.0], &[1.0, 2.0, 5.0]), 1333);
+    check_milli(&mut c, &"mae",
+                ml_mae(&[1.0, 2.0, 3.0], &[1.0, 2.0, 5.0]), 667);
+    check_milli(&mut c, &"rmse perfect",
+                ml_rmse(&[1.0, 2.0], &[1.0, 2.0]), 0);
+    check_milli(&mut c, &"mse mismatch",
+                ml_mse(&[1.0], &[1.0, 2.0]), 0 - 1000);
+    check_int(&mut c, &"accuracy",
+              ml_accuracy_milli(&[1, 2, 2, 1], &[1, 2, 1, 1]), 750);
+    check_int(&mut c, &"accuracy mismatch",
+              ml_accuracy_milli(&[1], &[1, 2]), 0 - 1);
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

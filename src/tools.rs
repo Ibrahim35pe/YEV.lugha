@@ -1,0 +1,5237 @@
+//! M7 tools: lint warnings and project (yev.toml) support.
+use crate::ast::*;
+use std::collections::HashSet;
+
+/// One lint warning. `line` is the raw span line (main.rs decodes the
+/// per-file line offset used for import attribution).
+pub struct LintWarning {
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
+pub fn lint(prog: &Program) -> Vec<LintWarning> {
+    let mut warnings = Vec::new();
+    // A program without `main` is a library: its functions are the
+    // exported API, not dead code.
+    let is_library = !prog
+        .items
+        .iter()
+        .any(|i| matches!(i, Item::Fn(f) if f.name == "main"));
+    let mut called: HashSet<String> = HashSet::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => collect_calls_block(&f.body, &mut called),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    collect_calls_block(&m.body, &mut called);
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in &prog.items {
+        if let Item::Impl(im) = item {
+            for m in &im.methods {
+                lint_block(&m.body, &mut warnings);
+            }
+        }
+        if let Item::Fn(f) = item {
+            if !is_library && f.name != "main" && !called.contains(&f.name) {
+                warnings.push(LintWarning {
+                    line: f.span.line,
+                    col: f.span.col,
+                    message: format!("unused function `{}`", f.name),
+                });
+            }
+            lint_block(&f.body, &mut warnings);
+        }
+    }
+    warnings
+}
+
+fn collect_calls_block(b: &Block, out: &mut HashSet<String>) {
+    for s in &b.stmts {
+        collect_calls_stmt(s, out);
+    }
+    if let Some(t) = &b.tail {
+        collect_calls_expr(t, out);
+    }
+}
+fn collect_calls_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Let { value, .. } => collect_calls_expr(value, out),
+        Stmt::Assign { place, value, .. } => {
+            collect_calls_expr(place, out);
+            collect_calls_expr(value, out);
+        }
+        Stmt::Return(Some(e), _) | Stmt::Expr(e) => collect_calls_expr(e, out),
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            collect_calls_expr(cond, out);
+            collect_calls_block(then, out);
+            if let Some(b) = els {
+                match &**b {
+                    StmtOrBlock::Block(b) => collect_calls_block(b, out),
+                    StmtOrBlock::If(s) => collect_calls_stmt(s, out),
+                }
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_calls_expr(cond, out);
+            collect_calls_block(body, out);
+        }
+        Stmt::For { from, to, body, .. } => {
+            collect_calls_expr(from, out);
+            collect_calls_expr(to, out);
+            collect_calls_block(body, out);
+        }
+        Stmt::ForEach { iter, body, .. } => {
+            collect_calls_expr(iter, out);
+            collect_calls_block(body, out);
+        }
+        Stmt::LetTuple { value, .. } => collect_calls_expr(value, out),
+        _ => {}
+    }
+}
+fn collect_calls_expr(e: &Expr, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::Name(n) => {
+            out.insert(n.clone());
+        }
+        ExprKind::Call(callee, args) => {
+            if let ExprKind::Name(n) = &callee.kind {
+                out.insert(n.clone());
+            }
+            if let ExprKind::Field(_, n) = &callee.kind {
+                out.insert(n.clone());
+            }
+            if let ExprKind::Qualified(parts) = &callee.kind {
+                if let Some(n) = parts.last() {
+                    out.insert(n.clone());
+                }
+            }
+            collect_calls_expr(callee, out);
+            for a in args {
+                collect_calls_expr(a, out);
+            }
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            collect_calls_expr(a, out);
+            collect_calls_expr(b, out);
+        }
+        ExprKind::Unary(_, a) | ExprKind::Field(a, _) => collect_calls_expr(a, out),
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for i in items {
+                collect_calls_expr(i, out);
+            }
+        }
+        ExprKind::Try(inner) => collect_calls_expr(inner, out),
+        ExprKind::GenericCall(name, _, args) => {
+            out.insert(name.clone());
+            for a in args {
+                collect_calls_expr(a, out);
+            }
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+            collect_calls_expr(body, out)
+        }
+        ExprKind::Await(inner) => collect_calls_expr(inner, out),
+        ExprKind::Defer(b) => collect_calls_block(b, out),
+        ExprKind::Guard { cond, els } => {
+            collect_calls_expr(cond, out);
+            collect_calls_block(els, out);
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &arm.kind {
+                    crate::ast::SelectArmKind::Recv { channel, .. } => {
+                        collect_calls_expr(channel, out)
+                    }
+                    crate::ast::SelectArmKind::Timeout(e) => collect_calls_expr(e, out),
+                    crate::ast::SelectArmKind::Default => {}
+                }
+                collect_calls_block(&arm.body, out);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, v, _) in fields {
+                collect_calls_expr(v, out);
+            }
+        }
+        ExprKind::If(c, t, el) => {
+            collect_calls_expr(c, out);
+            collect_calls_block(t, out);
+            collect_calls_block(el, out);
+        }
+        ExprKind::Match(s, arms) => {
+            collect_calls_expr(s, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_calls_expr(g, out);
+                }
+                match &arm.body {
+                    ArmBody::Expr(e) => collect_calls_expr(e, out),
+                    ArmBody::Block(b) => collect_calls_block(b, out),
+                }
+            }
+        }
+        ExprKind::Block(b) => collect_calls_block(b, out),
+        _ => {}
+    }
+}
+
+fn names_in_block(b: &Block, out: &mut HashSet<String>) {
+    for s in &b.stmts {
+        names_in_stmt(s, out);
+    }
+    if let Some(t) = &b.tail {
+        names_in_expr(t, out);
+    }
+}
+fn names_in_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Let { value, .. } => names_in_expr(value, out),
+        Stmt::Assign { place, value, .. } => {
+            names_in_expr(place, out);
+            names_in_expr(value, out);
+        }
+        Stmt::Return(Some(e), _) | Stmt::Expr(e) => names_in_expr(e, out),
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            names_in_expr(cond, out);
+            names_in_block(then, out);
+            if let Some(b) = els {
+                match &**b {
+                    StmtOrBlock::Block(b) => names_in_block(b, out),
+                    StmtOrBlock::If(s) => names_in_stmt(s, out),
+                }
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            names_in_expr(cond, out);
+            names_in_block(body, out);
+        }
+        Stmt::For { from, to, body, .. } => {
+            names_in_expr(from, out);
+            names_in_expr(to, out);
+            names_in_block(body, out);
+        }
+        Stmt::ForEach { iter, body, .. } => {
+            names_in_expr(iter, out);
+            names_in_block(body, out);
+        }
+        Stmt::LetTuple { value, .. } => names_in_expr(value, out),
+        _ => {}
+    }
+}
+fn names_in_expr(e: &Expr, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::Name(n) => {
+            out.insert(n.clone());
+        }
+        ExprKind::Call(c, args) => {
+            names_in_expr(c, out);
+            for a in args {
+                names_in_expr(a, out);
+            }
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            names_in_expr(a, out);
+            names_in_expr(b, out);
+        }
+        ExprKind::Unary(_, a) | ExprKind::Field(a, _) => names_in_expr(a, out),
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for i in items {
+                names_in_expr(i, out);
+            }
+        }
+        ExprKind::Try(inner) => names_in_expr(inner, out),
+        ExprKind::GenericCall(_, _, args) => {
+            for a in args {
+                names_in_expr(a, out);
+            }
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+            names_in_expr(body, out)
+        }
+        ExprKind::Await(inner) => names_in_expr(inner, out),
+        ExprKind::Defer(b) => names_in_block(b, out),
+        ExprKind::Guard { cond, els } => {
+            names_in_expr(cond, out);
+            names_in_block(els, out);
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &arm.kind {
+                    crate::ast::SelectArmKind::Recv { channel, .. } => names_in_expr(channel, out),
+                    crate::ast::SelectArmKind::Timeout(e) => names_in_expr(e, out),
+                    crate::ast::SelectArmKind::Default => {}
+                }
+                names_in_block(&arm.body, out);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, v, _) in fields {
+                names_in_expr(v, out);
+            }
+        }
+        ExprKind::If(c, t, el) => {
+            names_in_expr(c, out);
+            names_in_block(t, out);
+            names_in_block(el, out);
+        }
+        ExprKind::Match(s, arms) => {
+            names_in_expr(s, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    names_in_expr(g, out);
+                }
+                match &arm.body {
+                    ArmBody::Expr(e) => names_in_expr(e, out),
+                    ArmBody::Block(b) => names_in_block(b, out),
+                }
+            }
+        }
+        ExprKind::Block(b) => names_in_block(b, out),
+        _ => {}
+    }
+}
+
+fn stmt_span(s: &Stmt) -> crate::diag::Span {
+    match s {
+        Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::Return(_, span)
+        | Stmt::Break(span)
+        | Stmt::Continue(span)
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
+        | Stmt::LetTuple { span, .. } => *span,
+        Stmt::Expr(e) => e.span,
+    }
+}
+
+fn lint_block(b: &Block, warnings: &mut Vec<LintWarning>) {
+    let mut terminated = false;
+    for (i, s) in b.stmts.iter().enumerate() {
+        if terminated {
+            let span = stmt_span(s);
+            warnings.push(LintWarning {
+                line: span.line,
+                col: span.col,
+                message: "unreachable statement".into(),
+            });
+            break;
+        }
+        match s {
+            Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_) => terminated = true,
+            Stmt::Let { name, span, .. } if !name.starts_with('_') => {
+                let mut used = HashSet::new();
+                for rest in &b.stmts[i + 1..] {
+                    names_in_stmt(rest, &mut used);
+                }
+                if let Some(t) = &b.tail {
+                    names_in_expr(t, &mut used);
+                }
+                if !used.contains(name) {
+                    warnings.push(LintWarning {
+                        line: span.line,
+                        col: span.col,
+                        message: format!("unused variable `{name}`"),
+                    });
+                }
+            }
+            Stmt::If { then, els, .. } => {
+                lint_block(then, warnings);
+                if let Some(el) = els {
+                    match &**el {
+                        StmtOrBlock::Block(el) => lint_block(el, warnings),
+                        StmtOrBlock::If(inner) => {
+                            let wrap = Block {
+                                stmts: vec![(**inner).clone()],
+                                tail: None,
+                                span: stmt_span(inner),
+                            };
+                            lint_block(&wrap, warnings);
+                        }
+                    }
+                }
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
+                lint_block(body, warnings)
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct Manifest {
+    pub name: String,
+    pub version: String,
+    pub entry: String,
+    pub license: Option<String>,
+    pub repository: Option<String>,
+    pub dependencies: Vec<(String, String)>,
+    /// Whether each field was actually declared (vs. defaulted).
+    pub has_name: bool,
+    pub has_version: bool,
+    pub has_entry: bool,
+}
+
+/// Strip a `#` comment that is outside any quoted string.
+fn strip_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Parse a TOML string value: "double" (with escapes), 'single'
+/// (literal), or a bare value kept as-is.
+fn toml_string(v: &str) -> String {
+    let v = v.trim();
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        return v[1..v.len() - 1].to_string();
+    }
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    v.to_string()
+}
+
+fn toml_key(k: &str) -> String {
+    toml_string(k.trim())
+}
+
+pub fn read_manifest(dir: &std::path::Path) -> Result<Manifest, String> {
+    let text = std::fs::read_to_string(dir.join("yev.toml"))
+        .map_err(|e| format!("cannot read {}: {e}", dir.join("yev.toml").display()))?;
+    parse_manifest(&text)
+}
+
+pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
+    let mut m = Manifest {
+        name: "app".into(),
+        version: "0.1.0".into(),
+        entry: "src/main.yev".into(),
+        license: None,
+        repository: None,
+        dependencies: Vec::new(),
+        has_name: false,
+        has_version: false,
+        has_entry: false,
+    };
+    let mut section = String::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.ends_with(']') {
+                return Err(format!("yev.toml:{}: malformed section header", lineno + 1));
+            }
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("yev.toml:{}: expected `key = value`", lineno + 1));
+        };
+        let key = toml_key(k);
+        let value = toml_string(v);
+        if section == "dependencies" {
+            if let Some(existing) = m.dependencies.iter_mut().find(|(n, _)| *n == key) {
+                existing.1 = value;
+            } else {
+                m.dependencies.push((key, value));
+            }
+            continue;
+        }
+        // [package] keys; also accept them at top level for old manifests.
+        if section.is_empty() || section == "package" {
+            match key.as_str() {
+                "name" => {
+                    m.name = value;
+                    m.has_name = true;
+                }
+                "version" => {
+                    m.version = value;
+                    m.has_version = true;
+                }
+                "entry" => {
+                    m.entry = value;
+                    m.has_entry = true;
+                }
+                "license" => m.license = Some(value),
+                "repository" => m.repository = Some(value),
+                _ => {}
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// A package name is a single path component: letters, digits, `-`, `_`.
+pub fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['.', '-'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A version is a single path component (no `/`, no `..`).
+pub fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && !version.starts_with('.')
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+/// Escape a string for inclusion in JSON output.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn fnv_hash(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in data {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn ty_str(t: &TypeExpr) -> String {
+    match t {
+        TypeExpr::Named(n, _) => n.clone(),
+        TypeExpr::Option(inner, _) => format!("Option<{}>", ty_str(inner)),
+        TypeExpr::Result(a, b, _) => format!("Result<{}, {}>", ty_str(a), ty_str(b)),
+        TypeExpr::List(inner, _) => format!("List<{}>", ty_str(inner)),
+        TypeExpr::Tuple(ts, _) => {
+            if ts.len() == 1 {
+                format!("({},)", ty_str(&ts[0]))
+            } else {
+                format!("({})", ts.iter().map(ty_str).collect::<Vec<_>>().join(", "))
+            }
+        }
+        TypeExpr::Generic(n, args, _) => {
+            format!(
+                "{}<{}>",
+                n,
+                args.iter().map(ty_str).collect::<Vec<_>>().join(", ")
+            )
+        }
+        TypeExpr::Fn(params, ret, _) => format!(
+            "fn({}) -> {}",
+            params.iter().map(ty_str).collect::<Vec<_>>().join(", "),
+            ty_str(ret)
+        ),
+        TypeExpr::Ref(mutable, inner, _) => {
+            format!("&{}{}", if *mutable { "mut " } else { "" }, ty_str(inner))
+        }
+    }
+}
+
+fn fn_signature(f: &FnDecl) -> String {
+    let tp = if f.type_params.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            f.type_params
+                .iter()
+                .map(|(n, b)| match b {
+                    Some(bound) => format!("{n}: {bound}"),
+                    None => n.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let params = f
+        .params
+        .iter()
+        .map(|(n, t, _)| format!("{n}: {}", ty_str(t)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("fn {}{}({}) -> {}", f.name, tp, params, ty_str(&f.ret))
+}
+
+/// Generate Markdown API documentation from a program's declarations.
+pub fn generate_doc(prog: &Program, title: &str) -> String {
+    let mut out = format!("# {title}\n\nGenerated by `yevc doc`.\n");
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => {
+                out.push_str(&format!(
+                    "\n## `{}`\n\n```yev\n{}\n```\n",
+                    f.name,
+                    fn_signature(f)
+                ));
+            }
+            Item::Struct(s) => {
+                let tp = if s.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", s.type_params.join(", "))
+                };
+                out.push_str(&format!(
+                    "\n## `struct {}{}`\n\n| field | type |\n|---|---|\n",
+                    s.name, tp
+                ));
+                for (name, t, _) in &s.fields {
+                    out.push_str(&format!("| `{name}` | `{}` |\n", ty_str(t)));
+                }
+            }
+            Item::Enum(e) => {
+                let tp = if e.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", e.type_params.join(", "))
+                };
+                out.push_str(&format!("\n## `enum {}{}`\n\n", e.name, tp));
+                for (name, payload, _) in &e.variants {
+                    if payload.is_empty() {
+                        out.push_str(&format!("- `{name}`\n"));
+                    } else {
+                        out.push_str(&format!(
+                            "- `{}({})`\n",
+                            name,
+                            payload.iter().map(ty_str).collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                }
+            }
+            Item::Trait(t) => {
+                out.push_str(&format!("\n## `trait {}`\n\n", t.name));
+                for m in &t.methods {
+                    let params = m
+                        .params
+                        .iter()
+                        .map(|(n, t, _)| format!("{n}: {}", ty_str(t)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(
+                        "- `fn {}({}) -> {}`\n",
+                        m.name,
+                        params,
+                        ty_str(&m.ret)
+                    ));
+                }
+            }
+            Item::Impl(im) => {
+                let head = match &im.trait_name {
+                    Some(t) => format!("impl {t} for {}", im.type_name),
+                    None => format!("impl {}", im.type_name),
+                };
+                out.push_str(&format!("\n## `{head}`\n\n"));
+                for m in &im.methods {
+                    out.push_str(&format!("- `{}`\n", fn_signature(m)));
+                }
+            }
+            Item::Const(c) => {
+                out.push_str(&format!("\n## `const {}: {}`\n", c.name, ty_str(&c.ty)));
+            }
+            Item::TypeAlias(a) => {
+                out.push_str(&format!("\n## `type {} = {}`\n", a.name, ty_str(&a.ty)));
+            }
+            Item::Import(_, _) => {}
+        }
+    }
+    out
+}
+
+/// A package resolved from the local registry, with its entry point
+/// and the verified hash of that entry file.
+#[derive(Clone, Debug)]
+pub struct ResolvedPackage {
+    pub name: String,
+    pub version: String,
+    pub dir: std::path::PathBuf,
+    pub entry: std::path::PathBuf,
+    pub entry_hash: String,
+    /// SHA-256 of the entry file.
+    pub entry_sha256: String,
+    /// Publishable files with verified hashes (empty for a legacy
+    /// package without metadata).
+    pub files: Vec<PackageFile>,
+    /// Signer public key hex when the package is signed and the
+    /// signature verified; `None` for an unsigned package.
+    pub signer: Option<String>,
+}
+
+/// Registry directories to search, in order: $YEV_REGISTRY if set,
+/// then each of `extra` (e.g. `<project>/yev-registry`), then
+/// `./yev-registry`.
+pub fn registry_candidates(extra: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    if let Ok(reg) = std::env::var("YEV_REGISTRY") {
+        if !reg.is_empty() {
+            return vec![std::path::PathBuf::from(reg)];
+        }
+    }
+    let mut out: Vec<std::path::PathBuf> = extra.to_vec();
+    out.push(std::path::PathBuf::from("yev-registry"));
+    out.dedup();
+    out
+}
+
+fn version_key(v: &str) -> Vec<u64> {
+    v.split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Extract a JSON string field (handles escapes incl. surrogate pairs).
+fn json_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{08}'),
+                'f' => out.push('\u{0c}'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    if (0xD800..0xDC00).contains(&code) {
+                        // high surrogate: expect \uXXXX low surrogate
+                        let it = chars.by_ref();
+                        if it.next() == Some('\\') && it.next() == Some('u') {
+                            let hex2: String = it.take(4).collect();
+                            let low = u32::from_str_radix(&hex2, 16).ok()?;
+                            let combined =
+                                0x10000 + ((code - 0xD800) << 10) + low.wrapping_sub(0xDC00);
+                            out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                        } else {
+                            out.push('\u{FFFD}');
+                        }
+                    } else {
+                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    }
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+}
+
+/// Resolve one package inside one registry. `version` is exact when
+/// given (from yev.toml); otherwise the highest published version.
+/// Verifies yev-package.json (name/version/entry) and the entry hash
+/// when metadata is present.
+pub fn resolve_in_registry(
+    registry: &std::path::Path,
+    name: &str,
+    version: Option<&str>,
+) -> Result<ResolvedPackage, String> {
+    if !valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    if let Some(v) = version {
+        if !valid_version(v) {
+            return Err(format!("invalid version `{v}` for package `{name}`"));
+        }
+    }
+    let pkg_dir = registry.join(name);
+    let version = match version {
+        Some(v) => v.to_string(),
+        None => {
+            let mut versions: Vec<String> = std::fs::read_dir(&pkg_dir)
+                .map_err(|e| {
+                    format!(
+                        "package `{name}` not found in registry {}: {e}",
+                        registry.display()
+                    )
+                })?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|v| valid_version(v))
+                .collect();
+            versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+            versions.pop().ok_or_else(|| {
+                format!(
+                    "package `{name}` has no published versions in registry {}",
+                    registry.display()
+                )
+            })?
+        }
+    };
+    let dir = pkg_dir.join(&version);
+    if !dir.is_dir() {
+        return Err(format!(
+            "package `{name}` version {version} not found in registry {}",
+            registry.display()
+        ));
+    }
+    // Entry point + integrity from yev-package.json when present.
+    // With metadata, the whole package is verified: entry hash,
+    // every listed file's SHA-256 (exact set), signature when
+    // present, and the consumer signature policy.
+    let meta_path = dir.join("yev-package.json");
+    let (entry_rel, expected_hash, verified_files, signer) = if meta_path.is_file() {
+        let verified = verify_package_dir(&dir, Some(name), Some(&version))?;
+        (
+            verified.meta.entry.clone(),
+            verified.meta.entry_hash.clone(),
+            verified.files,
+            verified.signer,
+        )
+    } else {
+        // Legacy package without metadata: conventional entry points.
+        let mut found = None;
+        for candidate in ["src/lib.yev", "lib.yev", "src/main.yev"] {
+            if dir.join(candidate).is_file() {
+                found = Some(candidate.to_string());
+                break;
+            }
+        }
+        let entry = found.ok_or_else(|| {
+            format!(
+                "package `{name}` {version} has no yev-package.json and no src/lib.yev, lib.yev or src/main.yev"
+            )
+        })?;
+        // A legacy package is unsigned by definition.
+        signature_policy_check(None, &format!("`{name}` {version}"))?;
+        (entry, None, Vec::new(), None)
+    };
+    // The entry must stay inside the package directory.
+    let entry_path = std::path::Path::new(&entry_rel);
+    if entry_path.is_absolute()
+        || entry_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "package `{name}` {version} has an entry outside the package: `{entry_rel}`"
+        ));
+    }
+    let entry = dir.join(entry_path);
+    let bytes = std::fs::read(&entry).map_err(|e| {
+        format!(
+            "package `{name}` {version} entry {} cannot be read: {e}",
+            entry.display()
+        )
+    })?;
+    if let (Ok(canon_dir), Ok(canon_entry)) = (dir.canonicalize(), entry.canonicalize()) {
+        if !canon_entry.starts_with(&canon_dir) {
+            return Err(format!(
+                "package `{name}` {version} entry escapes the package directory"
+            ));
+        }
+    }
+    let entry_hash = fnv_hash(&bytes);
+    if let Some(expected) = expected_hash {
+        if expected != entry_hash {
+            return Err(format!(
+                "package `{name}` {version} failed its integrity check: entry hash {entry_hash} != published {expected} (registry copy is corrupted or was modified)"
+            ));
+        }
+    }
+    Ok(ResolvedPackage {
+        name: name.to_string(),
+        version,
+        dir,
+        entry,
+        entry_sha256: sha256_hex(&bytes),
+        entry_hash,
+        files: verified_files,
+        signer,
+    })
+}
+
+/// Resolve `import "pkg:name";`: exact `version` when the importing
+/// project's yev.toml declares one, highest published otherwise.
+/// Searches $YEV_REGISTRY, then `extra` registries, then ./yev-registry.
+/// When $YEV_REGISTRY is an `http://` URL, the package is fetched from
+/// that registry server (see the HTTP registry section below), verified
+/// file by file against SHA-256 hashes, and cached locally.
+pub fn resolve_package(
+    name: &str,
+    version: Option<&str>,
+    extra: &[std::path::PathBuf],
+) -> Result<ResolvedPackage, String> {
+    if let Ok(reg) = std::env::var("YEV_REGISTRY") {
+        let reg = reg.trim();
+        if reg.starts_with("http://") || reg.starts_with("https://") {
+            return resolve_package_http(reg, name, version, &http_cache_root(reg));
+        }
+    }
+    let candidates = registry_candidates(extra);
+    let mut last_err = String::new();
+    for registry in &candidates {
+        match resolve_in_registry(registry, name, version) {
+            Ok(pkg) => return Ok(pkg),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!(
+        "{last_err} (searched: {}; set YEV_REGISTRY to your registry directory)",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+// ---------------------------------------------------------------------
+// HTTP package registry (client)
+//
+// Setting YEV_REGISTRY to an http:// URL switches package resolution
+// from a local directory to a registry server (the `yev-studio serve`
+// command in studio/ is the reference server). Protocol:
+//
+//   GET {base}/packages/{name}
+//       -> {"name": "...", "versions": ["1.0.0", ...]}
+//   GET {base}/packages/{name}/{version}/yev-package.json
+//       -> {"name": "...", "version": "...", "entry": "src/lib.yev",
+//           "entry-hash": "<fnv, as published>",
+//           "files": [{"path": "...", "sha256": "...", "size": N}, ...]}
+//   GET {base}/packages/{name}/{version}/files/{path}
+//       -> raw file bytes
+//
+// Every downloaded file is verified against its SHA-256 from the
+// metadata, and the entry file additionally against the publish-time
+// FNV entry-hash (via resolve_in_registry on the cache). Verified
+// packages are cached under $YEV_CACHE, else ~/.cache/yev, keyed by
+// registry URL; a cache entry that still verifies against its stored
+// metadata is reused without network access (published versions are
+// immutable: the server refuses to republish a version). Set
+// YEV_NO_CACHE=1 to force a fresh download.
+//
+// Limits, honestly: http only (the std-only client has no TLS, so use
+// it on localhost or a trusted network). Signed packages are verified
+// against the publisher's Ed25519 key before anything is cached, and
+// YEV_REQUIRE_SIGNATURE / YEV_TRUSTED_PUBLIC_KEYS can refuse unsigned
+// or untrusted packages; without that policy a malicious server can
+// still serve a self-consistent unsigned (or self-signed) package.
+// ---------------------------------------------------------------------
+
+/// SHA-256 of `data`, lowercase hex. Implemented here because the
+/// compiler is std-only (no external crates).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let (blocks, _) = msg.as_chunks::<64>();
+    for chunk in blocks {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+/// Minimal JSON value, enough for registry metadata.
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
+                Some(*n as u64)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_json(text: &str) -> Result<Json, String> {
+    struct P<'a> {
+        chars: std::iter::Peekable<std::str::Chars<'a>>,
+    }
+    impl P<'_> {
+        fn ws(&mut self) {
+            while matches!(self.chars.peek(), Some(c) if c.is_whitespace()) {
+                self.chars.next();
+            }
+        }
+        fn expect(&mut self, want: char) -> Result<(), String> {
+            self.ws();
+            match self.chars.next() {
+                Some(c) if c == want => Ok(()),
+                other => Err(format!("expected `{want}`, found {other:?}")),
+            }
+        }
+        fn value(&mut self, depth: usize) -> Result<Json, String> {
+            if depth > 64 {
+                return Err("JSON nesting too deep".into());
+            }
+            self.ws();
+            match self.chars.peek() {
+                Some('{') => {
+                    self.chars.next();
+                    let mut pairs = Vec::new();
+                    self.ws();
+                    if self.chars.peek() == Some(&'}') {
+                        self.chars.next();
+                        return Ok(Json::Obj(pairs));
+                    }
+                    loop {
+                        let key = match self.value(depth + 1)? {
+                            Json::Str(s) => s,
+                            _ => return Err("object key is not a string".into()),
+                        };
+                        self.expect(':')?;
+                        let val = self.value(depth + 1)?;
+                        pairs.push((key, val));
+                        self.ws();
+                        match self.chars.next() {
+                            Some(',') => continue,
+                            Some('}') => break,
+                            other => return Err(format!("expected `,` or `}}`, found {other:?}")),
+                        }
+                    }
+                    Ok(Json::Obj(pairs))
+                }
+                Some('[') => {
+                    self.chars.next();
+                    let mut items = Vec::new();
+                    self.ws();
+                    if self.chars.peek() == Some(&']') {
+                        self.chars.next();
+                        return Ok(Json::Arr(items));
+                    }
+                    loop {
+                        items.push(self.value(depth + 1)?);
+                        self.ws();
+                        match self.chars.next() {
+                            Some(',') => continue,
+                            Some(']') => break,
+                            other => return Err(format!("expected `,` or `]`, found {other:?}")),
+                        }
+                    }
+                    Ok(Json::Arr(items))
+                }
+                Some('"') => Ok(Json::Str(self.string()?)),
+                Some('t') => self.literal("true", Json::Bool(true)),
+                Some('f') => self.literal("false", Json::Bool(false)),
+                Some('n') => self.literal("null", Json::Null),
+                Some(_) => self.number(),
+                None => Err("unexpected end of JSON".into()),
+            }
+        }
+        fn literal(&mut self, word: &str, val: Json) -> Result<Json, String> {
+            for want in word.chars() {
+                if self.chars.next() != Some(want) {
+                    return Err(format!("invalid JSON literal, expected `{word}`"));
+                }
+            }
+            Ok(val)
+        }
+        fn number(&mut self) -> Result<Json, String> {
+            let mut text = String::new();
+            while matches!(self.chars.peek(), Some(c) if c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+            {
+                text.push(self.chars.next().unwrap());
+            }
+            text.parse::<f64>()
+                .map(Json::Num)
+                .map_err(|_| format!("invalid JSON number `{text}`"))
+        }
+        fn hex4(&mut self) -> Result<u32, String> {
+            let mut code = 0u32;
+            for _ in 0..4 {
+                let c = self.chars.next().ok_or("truncated \\u escape")?;
+                code = code * 16 + c.to_digit(16).ok_or("invalid \\u escape")?;
+            }
+            Ok(code)
+        }
+        fn string(&mut self) -> Result<String, String> {
+            self.expect('"')?;
+            let mut out = String::new();
+            loop {
+                match self.chars.next() {
+                    None => return Err("unterminated JSON string".into()),
+                    Some('"') => return Ok(out),
+                    Some('\\') => match self.chars.next() {
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some('/') => out.push('/'),
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('r') => out.push('\r'),
+                        Some('b') => out.push('\u{08}'),
+                        Some('f') => out.push('\u{0c}'),
+                        Some('u') => {
+                            let code = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&code) {
+                                // High surrogate: a low one must follow.
+                                if self.chars.next() == Some('\\') && self.chars.next() == Some('u')
+                                {
+                                    let low = self.hex4()?;
+                                    let combined = 0x10000
+                                        + ((code - 0xD800) << 10)
+                                        + low.wrapping_sub(0xDC00);
+                                    out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                                } else {
+                                    return Err("unpaired surrogate in JSON string".into());
+                                }
+                            } else {
+                                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        other => return Err(format!("invalid JSON escape {other:?}")),
+                    },
+                    Some(c) => out.push(c),
+                }
+            }
+        }
+    }
+    let mut p = P {
+        chars: text.chars().peekable(),
+    };
+    let value = p.value(0)?;
+    p.ws();
+    if p.chars.next().is_some() {
+        return Err("trailing characters after JSON value".into());
+    }
+    Ok(value)
+}
+
+struct HttpBase {
+    /// `host` or `host:port` or `[ipv6]:port`, for DNS + Host header.
+    authority: String,
+    /// Path prefix without trailing slash ("" or "/registry").
+    prefix: String,
+    /// The URL as given, for error messages.
+    display: String,
+}
+
+fn parse_http_base(url: &str) -> Result<HttpBase, String> {
+    if url.starts_with("https://") {
+        return Err(format!(
+            "https registry `{url}` is not supported yet: the std-only client has no TLS; \
+             use http:// on localhost or a trusted network"
+        ));
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("registry URL `{url}` must start with http://"))?;
+    if rest.contains(['?', '#']) {
+        return Err(format!(
+            "registry URL `{url}` must not contain a query or fragment"
+        ));
+    }
+    let (authority, prefix) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("registry URL `{url}` has no valid host"));
+    }
+    // Validate host[:port] (IPv6 in brackets).
+    let port_part = if let Some(close) = authority.find(']') {
+        if !authority.starts_with('[') {
+            return Err(format!("registry URL `{url}` has a malformed host"));
+        }
+        authority[close + 1..].strip_prefix(':')
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    if let Some(port) = port_part {
+        if port.parse::<u16>().is_err() {
+            return Err(format!("registry URL `{url}` has an invalid port"));
+        }
+    }
+    Ok(HttpBase {
+        authority: authority.to_string(),
+        prefix: prefix.to_string(),
+        display: url.trim_end_matches('/').to_string(),
+    })
+}
+
+/// Percent-encode one URL path segment (unreserved chars stay).
+fn url_encode_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for b in segment.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Percent-encode a package-relative file path, segment by segment.
+fn url_encode_path(path: &str) -> String {
+    path.split('/')
+        .map(url_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+const HTTP_MAX_BODY: usize = 32 * 1024 * 1024;
+const HTTP_MAX_HEADER: usize = 64 * 1024;
+
+/// One HTTP/1.1 GET. Follows up to 3 redirects (http only). Returns
+/// the body on 200; any other status is an error quoting the body.
+fn http_get(base: &HttpBase, path: &str) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    let mut authority = base.authority.clone();
+    let mut request_path = format!("{}{path}", base.prefix);
+    for _redirect in 0..=3 {
+        let addr = {
+            use std::net::ToSocketAddrs;
+            let with_port = if authority.starts_with('[') {
+                if authority.contains("]:") {
+                    authority.clone()
+                } else {
+                    format!("{authority}:80")
+                }
+            } else if authority.contains(':') {
+                authority.clone()
+            } else {
+                format!("{authority}:80")
+            };
+            with_port
+                .to_socket_addrs()
+                .map_err(|e| format!("cannot resolve registry host `{authority}`: {e}"))?
+                .next()
+                .ok_or_else(|| format!("cannot resolve registry host `{authority}`"))?
+        };
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5))
+                .map_err(|e| {
+                    format!("cannot connect to registry {} ({addr}): {e}", base.display)
+                })?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+        let request = format!(
+            "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\n\
+             User-Agent: yevc\r\nAccept: application/json, */*\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("cannot send request to registry {}: {e}", base.display))?;
+        // Read the header block first (bounded), keeping any body
+        // bytes that arrived with it.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let header_end = loop {
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > HTTP_MAX_HEADER {
+                return Err(format!(
+                    "registry {} sent an oversized response header",
+                    base.display
+                ));
+            }
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("cannot read from registry {}: {e}", base.display))?;
+            if n == 0 {
+                return Err(format!(
+                    "registry {} closed the connection without a response",
+                    base.display
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_text.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                format!(
+                    "registry {} sent a malformed status line `{status_line}`",
+                    base.display
+                )
+            })?;
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        let mut location: Option<String> = None;
+        for line in lines {
+            if let Some((key, value)) = line.split_once(':') {
+                let value = value.trim();
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => content_length = value.parse().ok(),
+                    "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                    "location" => location = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        if matches!(status, 301 | 302 | 307 | 308) {
+            let Some(loc) = location else {
+                return Err(format!(
+                    "registry {} replied {status} without a Location header",
+                    base.display
+                ));
+            };
+            if let Some(rest) = loc.strip_prefix("http://") {
+                let (auth, p) = match rest.find('/') {
+                    Some(i) => (&rest[..i], &rest[i..]),
+                    None => (rest, "/"),
+                };
+                authority = auth.to_string();
+                request_path = p.to_string();
+            } else if loc.starts_with('/') {
+                request_path = loc;
+            } else {
+                return Err(format!(
+                    "registry {} sent an unsupported redirect to `{loc}`",
+                    base.display
+                ));
+            }
+            continue;
+        }
+        let mut body: Vec<u8> = buf.split_off(header_end);
+        if chunked {
+            // Read to EOF (Connection: close), then de-chunk.
+            loop {
+                let n = stream
+                    .read(&mut chunk)
+                    .map_err(|e| format!("cannot read from registry {}: {e}", base.display))?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() > HTTP_MAX_BODY + HTTP_MAX_HEADER {
+                    return Err(format!(
+                        "registry {} sent a response over the {} MiB limit",
+                        base.display,
+                        HTTP_MAX_BODY / (1024 * 1024)
+                    ));
+                }
+            }
+            body = decode_chunked(&body).ok_or_else(|| {
+                format!("registry {} sent a malformed chunked body", base.display)
+            })?;
+        } else if let Some(len) = content_length {
+            if len > HTTP_MAX_BODY {
+                return Err(format!(
+                    "registry {} sent a response over the {} MiB limit",
+                    base.display,
+                    HTTP_MAX_BODY / (1024 * 1024)
+                ));
+            }
+            while body.len() < len {
+                let n = stream
+                    .read(&mut chunk)
+                    .map_err(|e| format!("cannot read from registry {}: {e}", base.display))?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            if body.len() < len {
+                return Err(format!(
+                    "registry {} closed early: got {} of {len} bytes",
+                    base.display,
+                    body.len()
+                ));
+            }
+            body.truncate(len);
+        } else {
+            loop {
+                let n = stream
+                    .read(&mut chunk)
+                    .map_err(|e| format!("cannot read from registry {}: {e}", base.display))?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() > HTTP_MAX_BODY {
+                    return Err(format!(
+                        "registry {} sent a response over the {} MiB limit",
+                        base.display,
+                        HTTP_MAX_BODY / (1024 * 1024)
+                    ));
+                }
+            }
+        }
+        if status != 200 {
+            let snippet: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+            return Err(format!(
+                "registry {} replied {status} for {path}: {}",
+                base.display,
+                snippet.trim()
+            ));
+        }
+        return Ok(body);
+    }
+    Err(format!(
+        "registry {} redirected too many times for {path}",
+        base.display
+    ))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    loop {
+        let line_end = find_subslice(rest, b"\r\n")?;
+        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        if out.len() > HTTP_MAX_BODY {
+            return None;
+        }
+        rest = &rest[size + 2..];
+    }
+}
+
+/// Where downloaded packages are cached for one registry URL:
+/// $YEV_CACHE, else ~/.cache/yev/http-registry, else the temp dir;
+/// a per-registry subdirectory keeps registries apart. The returned
+/// directory has the local-registry layout (`<name>/<version>/...`),
+/// so resolve_in_registry can verify and use it unchanged.
+fn http_cache_root(base_url: &str) -> std::path::PathBuf {
+    let root = if let Ok(dir) = std::env::var("YEV_CACHE") {
+        if !dir.is_empty() {
+            std::path::PathBuf::from(dir)
+        } else {
+            default_cache_root()
+        }
+    } else {
+        default_cache_root()
+    };
+    root.join(fnv_hash(base_url.trim_end_matches('/').as_bytes()))
+}
+
+fn default_cache_root() -> std::path::PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return std::path::PathBuf::from(home).join(".cache/yev/http-registry");
+        }
+    }
+    std::env::temp_dir().join("yev-http-registry")
+}
+
+/// A package-relative path from registry metadata must stay inside
+/// the package: relative, no `..`, no empty or `.` segments, no
+/// backslashes, no NUL, bounded length and depth.
+fn safe_package_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && path.split('/').count() <= 32
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+struct RemoteFile {
+    path: String,
+    sha256: String,
+    size: u64,
+}
+
+struct RemoteMeta {
+    /// The metadata JSON exactly as served (stored in the cache so
+    /// resolve_in_registry can check the entry-hash offline).
+    raw: String,
+    files: Vec<RemoteFile>,
+}
+
+fn parse_remote_meta(
+    text: &str,
+    name: &str,
+    version: &str,
+    base: &HttpBase,
+) -> Result<RemoteMeta, String> {
+    let json = parse_json(text).map_err(|e| {
+        format!(
+            "registry {} sent invalid metadata for `{name}` {version}: {e}",
+            base.display
+        )
+    })?;
+    let field = |key: &str| -> Result<&str, String> {
+        json.get(key).and_then(Json::as_str).ok_or_else(|| {
+            format!(
+                "registry {} metadata for `{name}` {version} has no \"{key}\" string",
+                base.display
+            )
+        })
+    };
+    if field("name")? != name || field("version")? != version {
+        return Err(format!(
+            "registry {} metadata mismatch: asked for `{name}` {version}, got `{}` {}",
+            base.display,
+            field("name")?,
+            field("version")?
+        ));
+    }
+    let entry = field("entry")?.to_string();
+    if !safe_package_path(&entry) {
+        return Err(format!(
+            "registry {} metadata for `{name}` {version} has an unsafe entry `{entry}`",
+            base.display
+        ));
+    }
+    // entry-hash is required: it is the publish-time fingerprint the
+    // local resolver checks even when the cache is used offline.
+    let _ = field("entry-hash")?;
+    let files_json = json.get("files").and_then(Json::as_arr).ok_or_else(|| {
+        format!(
+            "registry {} metadata for `{name}` {version} has no \"files\" list; \
+             refusing to download without per-file SHA-256 hashes",
+            base.display
+        )
+    })?;
+    if files_json.is_empty() || files_json.len() > 4096 {
+        return Err(format!(
+            "registry {} metadata for `{name}` {version} lists {} files (expected 1..=4096)",
+            base.display,
+            files_json.len()
+        ));
+    }
+    let mut files = Vec::new();
+    let mut total: u64 = 0;
+    for f in files_json {
+        let path = f.get("path").and_then(Json::as_str).ok_or_else(|| {
+            format!(
+                "registry {} metadata for `{name}` {version} has a file without a path",
+                base.display
+            )
+        })?;
+        let sha256 = f.get("sha256").and_then(Json::as_str).ok_or_else(|| {
+            format!(
+                "registry {} metadata for `{name}` {version} file `{path}` has no sha256",
+                base.display
+            )
+        })?;
+        let size = f.get("size").and_then(Json::as_u64).ok_or_else(|| {
+            format!(
+                "registry {} metadata for `{name}` {version} file `{path}` has no size",
+                base.display
+            )
+        })?;
+        if !safe_package_path(path) {
+            return Err(format!(
+                "registry {} metadata for `{name}` {version} has an unsafe file path `{path}`",
+                base.display
+            ));
+        }
+        if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "registry {} metadata for `{name}` {version} file `{path}` has a malformed sha256",
+                base.display
+            ));
+        }
+        if files.iter().any(|seen: &RemoteFile| seen.path == path) {
+            return Err(format!(
+                "registry {} metadata for `{name}` {version} lists `{path}` twice",
+                base.display
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > HTTP_MAX_BODY as u64 {
+            return Err(format!(
+                "package `{name}` {version} is over the {} MiB download limit",
+                HTTP_MAX_BODY / (1024 * 1024)
+            ));
+        }
+        files.push(RemoteFile {
+            path: path.to_string(),
+            sha256: sha256.to_ascii_lowercase(),
+            size,
+        });
+    }
+    if !files.iter().any(|f| f.path == entry) {
+        return Err(format!(
+            "registry {} metadata for `{name}` {version} does not list its entry `{entry}` in files",
+            base.display
+        ));
+    }
+    // Signature over the served metadata, verified before any file
+    // is downloaded; policy (require/trusted keys) applies here too,
+    // so a refused package never reaches the cache.
+    let meta = parse_package_meta(text).map_err(|e| {
+        format!(
+            "registry {} sent invalid metadata for `{name}` {version}: {e}",
+            base.display
+        )
+    })?;
+    let signer = match &meta.signature {
+        Some(sig) => {
+            let package_files: Vec<PackageFile> = files
+                .iter()
+                .map(|f| PackageFile {
+                    path: f.path.clone(),
+                    sha256: f.sha256.clone(),
+                    size: f.size,
+                })
+                .collect();
+            Some(verify_package_signature(
+                name,
+                version,
+                &entry,
+                field("entry-hash")?,
+                &package_files,
+                sig,
+            )?)
+        }
+        None => None,
+    };
+    signature_policy_check(signer.as_deref(), &format!("`{name}` {version}"))?;
+    Ok(RemoteMeta {
+        raw: text.to_string(),
+        files,
+    })
+}
+
+/// A cached package is reusable when its stored metadata parses and
+/// every listed file still matches its SHA-256 on disk.
+fn cache_is_valid(
+    cache_root: &std::path::Path,
+    name: &str,
+    version: &str,
+    base: &HttpBase,
+) -> bool {
+    let dir = cache_root.join(name).join(version);
+    let Ok(text) = std::fs::read_to_string(dir.join("yev-package.json")) else {
+        return false;
+    };
+    let Ok(meta) = parse_remote_meta(&text, name, version, base) else {
+        return false;
+    };
+    meta.files.iter().all(|f| {
+        let path = dir.join(&f.path);
+        // A symlink in the cache must not redirect reads outside it.
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => bytes.len() as u64 == f.size && sha256_hex(&bytes) == f.sha256,
+            Err(_) => false,
+        }
+    })
+}
+
+fn resolve_package_http(
+    base_url: &str,
+    name: &str,
+    version: Option<&str>,
+    cache_root: &std::path::Path,
+) -> Result<ResolvedPackage, String> {
+    if !valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    if let Some(v) = version {
+        if !valid_version(v) {
+            return Err(format!("invalid version `{v}` for package `{name}`"));
+        }
+    }
+    let base = parse_http_base(base_url)?;
+    let version = match version {
+        Some(v) => v.to_string(),
+        None => {
+            let body = http_get(&base, &format!("/packages/{}", url_encode_segment(name)))?;
+            let text = String::from_utf8(body).map_err(|_| {
+                format!(
+                    "registry {} sent a non-UTF-8 index for `{name}`",
+                    base.display
+                )
+            })?;
+            let json = parse_json(&text).map_err(|e| {
+                format!(
+                    "registry {} sent an invalid index for `{name}`: {e}",
+                    base.display
+                )
+            })?;
+            let mut versions: Vec<String> = json
+                .get("versions")
+                .and_then(Json::as_arr)
+                .ok_or_else(|| {
+                    format!(
+                        "registry {} index for `{name}` has no \"versions\" list",
+                        base.display
+                    )
+                })?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .filter(|v| valid_version(v))
+                .collect();
+            versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+            versions.pop().ok_or_else(|| {
+                format!(
+                    "package `{name}` has no published versions in registry {}",
+                    base.display
+                )
+            })?
+        }
+    };
+    let no_cache = std::env::var("YEV_NO_CACHE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !no_cache && cache_is_valid(cache_root, name, &version, &base) {
+        return resolve_in_registry(cache_root, name, Some(&version));
+    }
+    let meta_path = format!(
+        "/packages/{}/{}/yev-package.json",
+        url_encode_segment(name),
+        url_encode_segment(&version)
+    );
+    let meta_body = http_get(&base, &meta_path)?;
+    let meta_text = String::from_utf8(meta_body).map_err(|_| {
+        format!(
+            "registry {} sent non-UTF-8 metadata for `{name}` {version}",
+            base.display
+        )
+    })?;
+    let meta = parse_remote_meta(&meta_text, name, &version, &base)?;
+    // Download into a staging directory beside the cache slot, verify
+    // every file, then rename into place: a failed or tampered
+    // download never leaves a half package in the cache.
+    let pkg_cache_dir = cache_root.join(name);
+    std::fs::create_dir_all(&pkg_cache_dir).map_err(|e| {
+        format!(
+            "cannot create package cache {}: {e}",
+            pkg_cache_dir.display()
+        )
+    })?;
+    let staging = pkg_cache_dir.join(format!(".staging-{version}-{}", std::process::id()));
+    let download = (|| -> Result<(), String> {
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)
+                .map_err(|e| format!("cannot clear cache staging {}: {e}", staging.display()))?;
+        }
+        std::fs::create_dir_all(&staging)
+            .map_err(|e| format!("cannot create cache staging {}: {e}", staging.display()))?;
+        for file in &meta.files {
+            let path = format!(
+                "/packages/{}/{}/files/{}",
+                url_encode_segment(name),
+                url_encode_segment(&version),
+                url_encode_path(&file.path)
+            );
+            let bytes = http_get(&base, &path)?;
+            if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
+                return Err(format!(
+                    "package `{name}` {version} file `{}` failed its SHA-256 integrity check \
+                     (registry copy is corrupted or was modified); not caching it",
+                    file.path
+                ));
+            }
+            let dest = staging.join(&file.path);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&dest, &bytes)
+                .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        }
+        std::fs::write(staging.join("yev-package.json"), &meta.raw)
+            .map_err(|e| format!("cannot write cached metadata: {e}"))?;
+        let dest = pkg_cache_dir.join(&version);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)
+                .map_err(|e| format!("cannot replace cached package {}: {e}", dest.display()))?;
+        }
+        std::fs::rename(&staging, &dest)
+            .map_err(|e| format!("cannot move package into cache {}: {e}", dest.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = download {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    resolve_in_registry(cache_root, name, Some(&version))
+}
+
+#[cfg(test)]
+mod http_registry_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56-byte message: padding spills into a second block.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn json_parser_roundtrip_and_errors() {
+        let v = parse_json(r#"{"a":[1,2.5,"x\né","😀",true,null],"b":{"c":"d"}}"#).unwrap();
+        assert_eq!(v.get("b").unwrap().get("c").unwrap().as_str(), Some("d"));
+        let a = v.get("a").unwrap().as_arr().unwrap();
+        assert_eq!(a[0].as_u64(), Some(1));
+        assert_eq!(a[2].as_str(), Some("x\né"));
+        assert_eq!(a[3].as_str(), Some("😀"));
+        assert!(parse_json("{").is_err());
+        assert!(parse_json("[1,]").is_err());
+        assert!(parse_json("{} extra").is_err());
+        assert!(parse_json(&"[".repeat(200)).is_err());
+    }
+
+    #[test]
+    fn http_base_parsing() {
+        let b = parse_http_base("http://127.0.0.1:7878/").unwrap();
+        assert_eq!(b.authority, "127.0.0.1:7878");
+        assert_eq!(b.prefix, "");
+        let b = parse_http_base("http://localhost/registry/").unwrap();
+        assert_eq!(b.prefix, "/registry");
+        let b = parse_http_base("http://[::1]:9000/reg").unwrap();
+        assert_eq!(b.authority, "[::1]:9000");
+        assert!(parse_http_base("https://example.com").is_err());
+        assert!(parse_http_base("http://host:99999").is_err());
+        assert!(parse_http_base("http://user@host").is_err());
+        assert!(parse_http_base("http://host/?x=1").is_err());
+        assert_eq!(url_encode_segment("1.0.0+build"), "1.0.0%2Bbuild");
+        assert_eq!(url_encode_path("src/a b.yev"), "src/a%20b.yev");
+        assert!(safe_package_path("src/lib.yev"));
+        assert!(!safe_package_path("../evil"));
+        assert!(!safe_package_path("/etc/passwd"));
+        assert!(!safe_package_path("a//b"));
+        assert!(!safe_package_path("a\\b"));
+    }
+
+    /// A real HTTP/1.1 server on an ephemeral port for tests.
+    /// `handler` maps a request path to a full raw response.
+    struct TestServer {
+        base: String,
+        stop: Arc<AtomicBool>,
+        addr: std::net::SocketAddr,
+    }
+
+    impl TestServer {
+        fn start<F>(handler: F) -> TestServer
+        where
+            F: Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            let handler = Arc::new(handler);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let handler = handler.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if find_subslice(&buf, b"\r\n\r\n").is_some() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        let path = text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let _ = stream.write_all(&handler(&path));
+                        let _ = stream.flush();
+                    });
+                }
+            });
+            TestServer {
+                base: format!("http://{addr}"),
+                stop,
+                addr,
+            }
+        }
+
+        fn shutdown(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+        }
+    }
+
+    fn response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn temp_cache(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yev-tools-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const LIB_SRC: &str =
+        "import \"helper.yev\";\nfn quad(n: Int) -> Int { return triple(n) + n; }\n";
+    const HELPER_SRC: &str = "fn triple(n: Int) -> Int { return n * 3; }\n";
+
+    fn meta_json(lib: &str, helper: &str) -> String {
+        format!(
+            "{{\"name\":\"mathx\",\"version\":\"1.2.0\",\"entry\":\"src/lib.yev\",\
+             \"entry-hash\":\"{}\",\"files\":[\
+             {{\"path\":\"src/lib.yev\",\"sha256\":\"{}\",\"size\":{}}},\
+             {{\"path\":\"src/helper.yev\",\"sha256\":\"{}\",\"size\":{}}}]}}",
+            fnv_hash(lib.as_bytes()),
+            sha256_hex(lib.as_bytes()),
+            lib.len(),
+            sha256_hex(helper.as_bytes()),
+            helper.len()
+        )
+    }
+
+    fn package_server(lib: &'static str, helper: &'static str) -> TestServer {
+        TestServer::start(move |path| match path {
+            "/packages/mathx" => response(
+                "200 OK",
+                "application/json",
+                br#"{"name":"mathx","versions":["0.9.0","1.2.0"]}"#,
+            ),
+            "/packages/mathx/1.2.0/yev-package.json" => response(
+                "200 OK",
+                "application/json",
+                meta_json(lib, helper).as_bytes(),
+            ),
+            "/packages/mathx/1.2.0/files/src/lib.yev" => {
+                response("200 OK", "text/plain", lib.as_bytes())
+            }
+            "/packages/mathx/1.2.0/files/src/helper.yev" => {
+                response("200 OK", "text/plain", helper.as_bytes())
+            }
+            _ => response(
+                "404 Not Found",
+                "application/json",
+                br#"{"error":"not found"}"#,
+            ),
+        })
+    }
+
+    #[test]
+    fn http_resolve_downloads_verifies_and_caches() {
+        let server = package_server(LIB_SRC, HELPER_SRC);
+        let cache = temp_cache("resolve");
+        // No version: highest from the index (1.2.0) is chosen.
+        let pkg = resolve_package_http(&server.base, "mathx", None, &cache).unwrap();
+        assert_eq!(pkg.version, "1.2.0");
+        assert_eq!(pkg.entry_hash, fnv_hash(LIB_SRC.as_bytes()));
+        assert_eq!(
+            std::fs::read_to_string(pkg.dir.join("src/helper.yev")).unwrap(),
+            HELPER_SRC
+        );
+        // With the server down, the verified cache resolves offline.
+        server.shutdown();
+        let pkg2 = resolve_package_http(&server.base, "mathx", Some("1.2.0"), &cache).unwrap();
+        assert_eq!(pkg2.entry, pkg.entry);
+        // A corrupted cache file is detected and (server down) the
+        // re-download fails instead of serving corrupt code.
+        std::fs::write(
+            pkg.dir.join("src/helper.yev"),
+            "fn triple(n: Int) -> Int { return 0; }",
+        )
+        .unwrap();
+        let err = resolve_package_http(&server.base, "mathx", Some("1.2.0"), &cache).unwrap_err();
+        // The exact transport error depends on shutdown timing
+        // (refused vs reset); what matters is the download fails
+        // instead of serving the corrupted cache.
+        assert!(
+            err.contains("cannot connect") || err.contains("cannot read"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn http_resolve_rejects_tampered_file() {
+        // Metadata hashes are for the real sources, but the server
+        // serves a modified helper: SHA-256 must catch it and nothing
+        // may land in the cache.
+        let server = TestServer::start(|path| match path {
+            "/packages/mathx/1.2.0/yev-package.json" => response(
+                "200 OK",
+                "application/json",
+                meta_json(LIB_SRC, HELPER_SRC).as_bytes(),
+            ),
+            "/packages/mathx/1.2.0/files/src/lib.yev" => {
+                response("200 OK", "text/plain", LIB_SRC.as_bytes())
+            }
+            "/packages/mathx/1.2.0/files/src/helper.yev" => response(
+                "200 OK",
+                "text/plain",
+                b"fn triple(n: Int) -> Int { return 999; }\n",
+            ),
+            _ => response("404 Not Found", "application/json", b"{}"),
+        });
+        let cache = temp_cache("tamper");
+        let err = resolve_package_http(&server.base, "mathx", Some("1.2.0"), &cache).unwrap_err();
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+        assert!(!cache.join("mathx/1.2.0").exists());
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn http_resolve_rejects_unsafe_metadata() {
+        let evil_meta = format!(
+            "{{\"name\":\"mathx\",\"version\":\"1.2.0\",\"entry\":\"src/lib.yev\",\
+             \"entry-hash\":\"{}\",\"files\":[{{\"path\":\"../evil.yev\",\
+             \"sha256\":\"{}\",\"size\":3}}]}}",
+            fnv_hash(LIB_SRC.as_bytes()),
+            sha256_hex(b"bad")
+        );
+        let server = TestServer::start(move |path| match path {
+            "/packages/mathx/1.2.0/yev-package.json" => {
+                response("200 OK", "application/json", evil_meta.as_bytes())
+            }
+            _ => response("404 Not Found", "application/json", b"{}"),
+        });
+        let cache = temp_cache("evil");
+        let err = resolve_package_http(&server.base, "mathx", Some("1.2.0"), &cache).unwrap_err();
+        assert!(err.contains("unsafe"), "unexpected error: {err}");
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn http_client_chunked_redirect_and_errors() {
+        let server = TestServer::start(|path| {
+            match path {
+            "/old" => b"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/new" => {
+                // Chunked body, split awkwardly.
+                let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+                out.extend_from_slice(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+                out
+            }
+            _ => response("404 Not Found", "text/plain", b"nope"),
+        }
+        });
+        let base = parse_http_base(&server.base).unwrap();
+        assert_eq!(http_get(&base, "/old").unwrap(), b"hello world");
+        let err = http_get(&base, "/missing").unwrap_err();
+        assert!(
+            err.contains("404") && err.contains("nope"),
+            "unexpected: {err}"
+        );
+        server.shutdown();
+    }
+}
+
+// === ED25519 BEGIN ===
+// Ed25519 package signing (RFC 8032), implemented from scratch
+// because YEV is std-only (no external crates). This section is
+// duplicated into studio/src/sign.rs so the registry server can
+// verify signatures at publish time; keep the two copies in sync
+// (both are tested against the RFC 8032 test vector).
+//
+// Honest limits: the scalar multiplication is variable-time
+// (double-and-add), so this is not hardened against timing side
+// channels on the signing machine; it does not implement a
+// certificate chain or publisher identity beyond possession of the
+// seed. A signature proves the package bytes were approved by
+// whoever holds the seed for the stated public key — deciding
+// which public keys to trust is the consumer's policy
+// (YEV_TRUSTED_PUBLIC_KEYS / YEV_REQUIRE_SIGNATURE in yevc).
+
+/// One file of a package, as listed in signed metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageFile {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// The exact bytes a package signature covers. Deterministic:
+/// files sorted by path, one `sha256 size path` line each.
+pub fn canonical_package_payload(
+    name: &str,
+    version: &str,
+    entry: &str,
+    entry_hash: &str,
+    files: &[PackageFile],
+) -> Vec<u8> {
+    let mut sorted: Vec<&PackageFile> = files.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut out = format!(
+        "yev-package-signature v1\nalg=ed25519\nname={name}\nversion={version}\nentry={entry}\nentry-hash={entry_hash}\nfiles={}\n",
+        sorted.len()
+    );
+    for f in sorted {
+        out.push_str(&format!("{} {} {}\n", f.sha256, f.size, f.path));
+    }
+    out.into_bytes()
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// SHA-512 (FIPS 180-4), needed by Ed25519.
+pub fn sha512(data: &[u8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+    let mut h: [u64; 8] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179,
+    ];
+    let bit_len = (data.len() as u128).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 128 != 112 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let (blocks, _) = msg.as_chunks::<128>();
+    for chunk in blocks {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes(chunk[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+    let mut out = [0u8; 64];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+// Field arithmetic mod p = 2^255 - 19, radix-2^51 limbs.
+type Fe = [u64; 5];
+const MASK51: u64 = (1 << 51) - 1;
+const FE_ZERO: Fe = [0, 0, 0, 0, 0];
+const FE_ONE: Fe = [1, 0, 0, 0, 0];
+
+fn fe_carry(mut h: Fe) -> Fe {
+    for _ in 0..3 {
+        for i in 0..5 {
+            let c = h[i] >> 51;
+            h[i] &= MASK51;
+            if i == 4 {
+                h[0] += c * 19;
+            } else {
+                h[i + 1] += c;
+            }
+        }
+    }
+    h
+}
+
+fn fe_add(a: Fe, b: Fe) -> Fe {
+    let mut out = [0u64; 5];
+    for i in 0..5 {
+        out[i] = a[i] + b[i];
+    }
+    fe_carry(out)
+}
+
+fn fe_sub(a: Fe, b: Fe) -> Fe {
+    // a + 2p - b, with inputs normalized first so nothing underflows.
+    let (a, b) = (fe_carry(a), fe_carry(b));
+    let two_p: Fe = [
+        (1 << 52) - 38,
+        (1 << 52) - 2,
+        (1 << 52) - 2,
+        (1 << 52) - 2,
+        (1 << 52) - 2,
+    ];
+    let mut out = [0u64; 5];
+    for i in 0..5 {
+        out[i] = a[i] + two_p[i] - b[i];
+    }
+    fe_carry(out)
+}
+
+fn fe_neg(a: Fe) -> Fe {
+    fe_sub(FE_ZERO, a)
+}
+
+fn fe_mul(a: Fe, b: Fe) -> Fe {
+    let (a, b) = (fe_carry(a), fe_carry(b));
+    let mut s = [0u128; 5];
+    for i in 0..5 {
+        for j in 0..5 {
+            let prod = a[i] as u128 * b[j] as u128;
+            if i + j < 5 {
+                s[i + j] += prod;
+            } else {
+                s[i + j - 5] += prod * 19;
+            }
+        }
+    }
+    for _ in 0..2 {
+        for i in 0..5 {
+            let c = s[i] >> 51;
+            s[i] &= MASK51 as u128;
+            if i == 4 {
+                s[0] += c * 19;
+            } else {
+                s[i + 1] += c;
+            }
+        }
+    }
+    let mut out = [0u64; 5];
+    for i in 0..5 {
+        out[i] = s[i] as u64;
+    }
+    fe_carry(out)
+}
+
+fn fe_sq(a: Fe) -> Fe {
+    fe_mul(a, a)
+}
+
+fn fe_from_u64(v: u64) -> Fe {
+    fe_carry([v, 0, 0, 0, 0])
+}
+
+/// a^e where `bit(i)` gives exponent bit i, for i in 0..=top.
+fn fe_pow(a: Fe, top: usize, bit: impl Fn(usize) -> bool) -> Fe {
+    let mut result = FE_ONE;
+    for i in (0..=top).rev() {
+        result = fe_sq(result);
+        if bit(i) {
+            result = fe_mul(result, a);
+        }
+    }
+    result
+}
+
+fn fe_inv(a: Fe) -> Fe {
+    // p - 2 = 2^255 - 21: bits 5..=254 set, plus bits 0, 1, 3.
+    fe_pow(a, 254, |i| i >= 5 || matches!(i, 0 | 1 | 3))
+}
+
+fn fe_encode(a: Fe) -> [u8; 32] {
+    let mut h = fe_carry(a);
+    // Conditional subtract p so the encoding is canonical.
+    let p: Fe = [(1 << 51) - 19, MASK51, MASK51, MASK51, MASK51];
+    let ge_p = {
+        let mut ge = true;
+        for i in (0..5).rev() {
+            if h[i] != p[i] {
+                ge = h[i] > p[i];
+                break;
+            }
+        }
+        ge
+    };
+    if ge_p {
+        let mut borrow: i128 = 0;
+        for i in 0..5 {
+            let v = h[i] as i128 - p[i] as i128 - borrow;
+            if v < 0 {
+                h[i] = (v + (1i128 << 51)) as u64;
+                borrow = 1;
+            } else {
+                h[i] = v as u64;
+                borrow = 0;
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    let mut acc: u128 = 0;
+    let mut acc_bits = 0usize;
+    let mut pos = 0usize;
+    for limb in h {
+        acc |= (limb as u128) << acc_bits;
+        acc_bits += 51;
+        while acc_bits >= 8 {
+            out[pos] = (acc & 0xff) as u8;
+            pos += 1;
+            acc >>= 8;
+            acc_bits -= 8;
+        }
+    }
+    if pos < 32 {
+        out[pos] = (acc & 0xff) as u8;
+    }
+    out
+}
+
+/// Decode a field element; rejects non-canonical y >= p.
+/// Returns the element and the sign bit (x parity).
+fn fe_decode(bytes: &[u8; 32]) -> Option<(Fe, bool)> {
+    let sign = bytes[31] >> 7 == 1;
+    let mut masked = *bytes;
+    masked[31] &= 0x7f;
+    let mut limbs = [0u64; 5];
+    let mut acc: u128 = 0;
+    let mut acc_bits = 0usize;
+    let mut pos = 0usize;
+    for limb in limbs.iter_mut() {
+        while acc_bits < 51 {
+            acc |= (masked[pos] as u128) << acc_bits;
+            pos += 1;
+            acc_bits += 8;
+        }
+        *limb = (acc as u64) & MASK51;
+        acc >>= 51;
+        acc_bits -= 51;
+    }
+    if fe_encode(limbs) != masked {
+        return None;
+    }
+    Some((limbs, sign))
+}
+
+fn fe_eq(a: Fe, b: Fe) -> bool {
+    fe_encode(a) == fe_encode(b)
+}
+
+fn fe_is_zero(a: Fe) -> bool {
+    fe_encode(a) == [0u8; 32]
+}
+
+fn fe_odd(a: Fe) -> bool {
+    fe_encode(a)[0] & 1 == 1
+}
+
+/// d = -121665/121666 mod p.
+fn fe_d() -> Fe {
+    static D: std::sync::OnceLock<Fe> = std::sync::OnceLock::new();
+    *D.get_or_init(|| fe_neg(fe_mul(fe_from_u64(121665), fe_inv(fe_from_u64(121666)))))
+}
+
+/// sqrt(-1) = 2^((p-1)/4) mod p.
+fn fe_sqrt_m1() -> Fe {
+    static I: std::sync::OnceLock<Fe> = std::sync::OnceLock::new();
+    *I.get_or_init(|| {
+        // (p-1)/4 = 2^253 - 5: bits 5..=252 set, plus bits 0,1,3,4.
+        fe_pow(fe_from_u64(2), 252, |i| {
+            i >= 5 || matches!(i, 0 | 1 | 3 | 4)
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Point {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+fn point_identity() -> Point {
+    Point {
+        x: FE_ZERO,
+        y: FE_ONE,
+        z: FE_ONE,
+        t: FE_ZERO,
+    }
+}
+
+fn point_add(p: Point, q: Point) -> Point {
+    let d2 = fe_add(fe_d(), fe_d());
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x));
+    let b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x));
+    let c = fe_mul(d2, fe_mul(p.t, q.t));
+    let d = fe_mul(fe_add(p.z, p.z), q.z);
+    let e = fe_sub(b, a);
+    let f = fe_sub(d, c);
+    let g = fe_add(d, c);
+    let h = fe_add(b, a);
+    Point {
+        x: fe_mul(e, f),
+        y: fe_mul(g, h),
+        t: fe_mul(e, h),
+        z: fe_mul(f, g),
+    }
+}
+
+fn point_double(p: Point) -> Point {
+    let a = fe_sq(p.x);
+    let b = fe_sq(p.y);
+    let c = fe_add(fe_sq(p.z), fe_sq(p.z));
+    let d = fe_neg(a);
+    let e = fe_sub(fe_sub(fe_sq(fe_add(p.x, p.y)), a), b);
+    let g = fe_add(d, b);
+    let f = fe_sub(g, c);
+    let h = fe_sub(d, b);
+    Point {
+        x: fe_mul(e, f),
+        y: fe_mul(g, h),
+        t: fe_mul(e, h),
+        z: fe_mul(f, g),
+    }
+}
+
+fn point_encode(p: Point) -> [u8; 32] {
+    let z_inv = fe_inv(p.z);
+    let x = fe_mul(p.x, z_inv);
+    let y = fe_mul(p.y, z_inv);
+    let mut out = fe_encode(y);
+    if fe_odd(x) {
+        out[31] |= 0x80;
+    }
+    out
+}
+
+fn point_decode(bytes: &[u8; 32]) -> Option<Point> {
+    let (y, sign) = fe_decode(bytes)?;
+    let y2 = fe_sq(y);
+    let u = fe_sub(y2, FE_ONE);
+    let v = fe_add(fe_mul(fe_d(), y2), FE_ONE);
+    // x = (u v^3) (u v^7)^((p-5)/8)
+    let v2 = fe_sq(v);
+    let v3 = fe_mul(v2, v);
+    let v7 = fe_mul(fe_sq(v3), v);
+    // (p-5)/8 = 2^252 - 3: bits 5..=251 set, plus bits 0,2,3,4.
+    let pow = fe_pow(fe_mul(u, v7), 251, |i| i >= 5 || matches!(i, 0 | 2 | 3 | 4));
+    let mut x = fe_mul(fe_mul(u, v3), pow);
+    let vx2 = fe_mul(v, fe_sq(x));
+    if fe_eq(vx2, fe_neg(u)) {
+        x = fe_mul(x, fe_sqrt_m1());
+    } else if !fe_eq(vx2, u) {
+        return None;
+    }
+    if fe_is_zero(x) && sign {
+        return None;
+    }
+    if fe_odd(x) != sign {
+        x = fe_neg(x);
+    }
+    Some(Point {
+        x,
+        y,
+        z: FE_ONE,
+        t: fe_mul(x, y),
+    })
+}
+
+fn point_eq(p: Point, q: Point) -> bool {
+    fe_eq(fe_mul(p.x, q.z), fe_mul(q.x, p.z)) && fe_eq(fe_mul(p.y, q.z), fe_mul(q.y, p.z))
+}
+
+fn point_is_small_order(p: Point) -> bool {
+    let p2 = point_double(p);
+    let p4 = point_double(p2);
+    let p8 = point_double(p4);
+    point_eq(p8, point_identity())
+}
+
+/// Variable-time double-and-add (see the limits note above).
+fn point_scalarmul(p: Point, scalar: &[u8; 32]) -> Point {
+    let mut result = point_identity();
+    for i in (0..256).rev() {
+        result = point_double(result);
+        if scalar[i / 8] >> (i % 8) & 1 == 1 {
+            result = point_add(result, p);
+        }
+    }
+    result
+}
+
+fn base_point() -> Point {
+    static B: std::sync::OnceLock<Point> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        // By = 4/5, Bx even (sign bit 0 in the standard encoding).
+        let y = fe_mul(fe_from_u64(4), fe_inv(fe_from_u64(5)));
+        point_decode(&fe_encode(y)).expect("base point decodes")
+    })
+}
+
+// Scalar arithmetic mod L = 2^252 + 27742317777372353535851937790883648493.
+const L_LIMBS: [u64; 4] = [
+    0x5812631a5cf5d3ed,
+    0x14def9dea2f79cd6,
+    0,
+    0x1000000000000000,
+];
+
+fn scalar_cmp(a: &[u64; 4], b: &[u64; 4]) -> std::cmp::Ordering {
+    for i in (0..4).rev() {
+        match a[i].cmp(&b[i]) {
+            std::cmp::Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn scalar_sub(a: &mut [u64; 4], b: &[u64; 4]) {
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (v, b1) = a[i].overflowing_sub(b[i]);
+        let (v, b2) = v.overflowing_sub(borrow);
+        a[i] = v;
+        borrow = (b1 || b2) as u64;
+    }
+}
+
+fn limbs_to_bytes(limbs: &[u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, limb) in limbs.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    out
+}
+
+fn bytes_to_limbs(bytes: &[u8; 32]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for i in 0..4 {
+        out[i] = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    out
+}
+
+/// Reduce a 64-byte little-endian integer mod L (bitwise; simple
+/// and obviously correct, fast enough at package-signing rates).
+fn scalar_reduce_wide(bytes: &[u8; 64]) -> [u8; 32] {
+    let mut rem = [0u64; 4];
+    for i in (0..512).rev() {
+        // rem = rem * 2 + bit
+        let mut carry = (bytes[i / 8] >> (i % 8) & 1) as u64;
+        for limb in rem.iter_mut() {
+            let next = *limb >> 63;
+            *limb = (*limb << 1) | carry;
+            carry = next;
+        }
+        if scalar_cmp(&rem, &L_LIMBS) != std::cmp::Ordering::Less {
+            scalar_sub(&mut rem, &L_LIMBS);
+        }
+    }
+    limbs_to_bytes(&rem)
+}
+
+fn scalar_mul_mod(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let (a, b) = (bytes_to_limbs(a), bytes_to_limbs(b));
+    let mut wide = [0u64; 8];
+    for i in 0..4 {
+        let mut carry: u128 = 0;
+        for (j, b_limb) in b.iter().enumerate() {
+            let idx = i + j;
+            let v = wide[idx] as u128 + a[i] as u128 * *b_limb as u128 + carry;
+            wide[idx] = v as u64;
+            carry = v >> 64;
+        }
+        wide[i + 4] = carry as u64;
+    }
+    let mut bytes = [0u8; 64];
+    for (i, limb) in wide.iter().enumerate() {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    scalar_reduce_wide(&bytes)
+}
+
+fn scalar_add_mod(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let (a, b) = (bytes_to_limbs(a), bytes_to_limbs(b));
+    let mut out = [0u64; 4];
+    let mut carry = 0u64;
+    for i in 0..4 {
+        let (v, c1) = a[i].overflowing_add(b[i]);
+        let (v, c2) = v.overflowing_add(carry);
+        out[i] = v;
+        carry = (c1 || c2) as u64;
+    }
+    if carry == 1 || scalar_cmp(&out, &L_LIMBS) != std::cmp::Ordering::Less {
+        scalar_sub(&mut out, &L_LIMBS);
+    }
+    limbs_to_bytes(&out)
+}
+
+fn clamped_scalar(hash: &[u8; 64]) -> [u8; 32] {
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&hash[..32]);
+    a[0] &= 248;
+    a[31] &= 63;
+    a[31] |= 64;
+    a
+}
+
+/// Ed25519 public key for a 32-byte seed.
+pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    let hash = sha512(seed);
+    point_encode(point_scalarmul(base_point(), &clamped_scalar(&hash)))
+}
+
+/// Ed25519 signature (64 bytes) of `message` under `seed`.
+pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let hash = sha512(seed);
+    let a = clamped_scalar(&hash);
+    let public = point_encode(point_scalarmul(base_point(), &a));
+    let mut r_input = Vec::with_capacity(32 + message.len());
+    r_input.extend_from_slice(&hash[32..]);
+    r_input.extend_from_slice(message);
+    let r = scalar_reduce_wide(&sha512(&r_input));
+    let r_point = point_encode(point_scalarmul(base_point(), &r));
+    let mut k_input = Vec::with_capacity(64 + message.len());
+    k_input.extend_from_slice(&r_point);
+    k_input.extend_from_slice(&public);
+    k_input.extend_from_slice(message);
+    let k = scalar_reduce_wide(&sha512(&k_input));
+    let s = scalar_add_mod(&r, &scalar_mul_mod(&k, &a));
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&r_point);
+    sig[32..].copy_from_slice(&s);
+    sig
+}
+
+/// Strict Ed25519 verification: canonical encodings, S < L, and
+/// small-order public keys / R values are rejected.
+pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let Some(a_point) = point_decode(public_key) else {
+        return false;
+    };
+    if point_is_small_order(a_point) {
+        return false;
+    }
+    let r_bytes: [u8; 32] = signature[..32].try_into().unwrap();
+    let Some(r_point) = point_decode(&r_bytes) else {
+        return false;
+    };
+    if point_is_small_order(r_point) {
+        return false;
+    }
+    let s_bytes: [u8; 32] = signature[32..].try_into().unwrap();
+    if scalar_cmp(&bytes_to_limbs(&s_bytes), &L_LIMBS) != std::cmp::Ordering::Less {
+        return false;
+    }
+    let mut k_input = Vec::with_capacity(64 + message.len());
+    k_input.extend_from_slice(&r_bytes);
+    k_input.extend_from_slice(public_key);
+    k_input.extend_from_slice(message);
+    let k = scalar_reduce_wide(&sha512(&k_input));
+    let lhs = point_scalarmul(base_point(), &s_bytes);
+    let rhs = point_add(r_point, point_scalarmul(a_point, &k));
+    point_eq(lhs, rhs)
+}
+// === ED25519 END ===
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        hex_decode(s).unwrap()
+    }
+
+    #[test]
+    fn sha512_known_vector() {
+        assert_eq!(
+            hex_encode(&sha512(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+    }
+
+    #[test]
+    fn ed25519_rfc8032_test1() {
+        // RFC 8032 §7.1 TEST 1 (empty message).
+        let seed: [u8; 32] =
+            unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .try_into()
+                .unwrap();
+        let public = ed25519_public_key(&seed);
+        assert_eq!(
+            hex_encode(&public),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        let sig = ed25519_sign(&seed, b"");
+        assert_eq!(
+            hex_encode(&sig),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        assert!(ed25519_verify(&public, b"", &sig));
+        assert!(!ed25519_verify(&public, b"x", &sig));
+        let mut bad = sig;
+        bad[10] ^= 1;
+        assert!(!ed25519_verify(&public, b"", &bad));
+        let mut bad_s = sig;
+        bad_s[63] |= 0xf0; // S >= L must be rejected
+        assert!(!ed25519_verify(&public, b"", &bad_s));
+        // Identity (small-order) public key is rejected.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        assert!(!ed25519_verify(&identity, b"", &sig));
+    }
+
+    #[test]
+    fn ed25519_roundtrip_and_payload() {
+        let seed = [7u8; 32];
+        let public = ed25519_public_key(&seed);
+        let files = vec![
+            PackageFile {
+                path: "src/lib.yev".into(),
+                sha256: sha256_hex(b"lib"),
+                size: 3,
+            },
+            PackageFile {
+                path: "yev.toml".into(),
+                sha256: sha256_hex(b"toml"),
+                size: 4,
+            },
+        ];
+        let payload = canonical_package_payload("mathx", "1.0.0", "src/lib.yev", "abc", &files);
+        let sig = ed25519_sign(&seed, &payload);
+        assert!(ed25519_verify(&public, &payload, &sig));
+        // File order in the list does not change the payload.
+        let mut reversed = files.clone();
+        reversed.reverse();
+        assert_eq!(
+            payload,
+            canonical_package_payload("mathx", "1.0.0", "src/lib.yev", "abc", &reversed)
+        );
+        // Any tampering changes it.
+        let mut tampered = files.clone();
+        tampered[0].sha256 = sha256_hex(b"evil");
+        let payload2 = canonical_package_payload("mathx", "1.0.0", "src/lib.yev", "abc", &tampered);
+        assert!(!ed25519_verify(&public, &payload2, &sig));
+    }
+}
+
+// ---------------------------------------------------------------------
+// Package signing policy, verification, SBOM, audit, bench stats and
+// trace instrumentation (spec chapters 15, 22-24).
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageSignature {
+    pub alg: String,
+    pub public_key: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PackageMeta {
+    pub name: String,
+    pub version: String,
+    pub entry: String,
+    pub entry_hash: Option<String>,
+    pub files: Option<Vec<PackageFile>>,
+    pub signature: Option<PackageSignature>,
+}
+
+/// Parse `yev-package.json`. Unknown fields are ignored; a partial
+/// signature (some but not all signature fields) is an error, never
+/// silently treated as unsigned.
+pub fn parse_package_meta(text: &str) -> Result<PackageMeta, String> {
+    let json = parse_json(text).map_err(|e| format!("invalid yev-package.json: {e}"))?;
+    let req = |key: &str| -> Result<String, String> {
+        json.get(key)
+            .and_then(Json::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("yev-package.json has no \"{key}\" string"))
+    };
+    let files = match json.get("files") {
+        None => None,
+        Some(value) => {
+            let items = value
+                .as_arr()
+                .ok_or("yev-package.json \"files\" is not a list")?;
+            if items.is_empty() || items.len() > 4096 {
+                return Err(format!(
+                    "yev-package.json lists {} files (expected 1..=4096)",
+                    items.len()
+                ));
+            }
+            let mut files = Vec::new();
+            for item in items {
+                let path = item
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .ok_or("yev-package.json file without a path")?;
+                let sha256 = item
+                    .get("sha256")
+                    .and_then(Json::as_str)
+                    .ok_or("yev-package.json file without a sha256")?;
+                let size = item
+                    .get("size")
+                    .and_then(Json::as_u64)
+                    .ok_or("yev-package.json file without a size")?;
+                if !safe_package_path(path) {
+                    return Err(format!("yev-package.json has unsafe file path `{path}`"));
+                }
+                if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "yev-package.json file `{path}` has a malformed sha256"
+                    ));
+                }
+                if files.iter().any(|f: &PackageFile| f.path == path) {
+                    return Err(format!("yev-package.json lists `{path}` twice"));
+                }
+                files.push(PackageFile {
+                    path: path.to_string(),
+                    sha256: sha256.to_ascii_lowercase(),
+                    size,
+                });
+            }
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            Some(files)
+        }
+    };
+    let alg = json.get("signing-alg").and_then(Json::as_str);
+    let public_key = json.get("signing-public-key").and_then(Json::as_str);
+    let signature = json.get("signature").and_then(Json::as_str);
+    let signature = match (alg, public_key, signature) {
+        (None, None, None) => None,
+        (Some(alg), Some(public_key), Some(signature)) => {
+            if alg != "ed25519" {
+                return Err(format!("unsupported package signing algorithm `{alg}`"));
+            }
+            if hex_decode(public_key).map(|b| b.len()) != Some(32) {
+                return Err("signing-public-key is not 32 bytes of hex".into());
+            }
+            if hex_decode(signature).map(|b| b.len()) != Some(64) {
+                return Err("signature is not 64 bytes of hex".into());
+            }
+            Some(PackageSignature {
+                alg: alg.to_string(),
+                public_key: public_key.to_ascii_lowercase(),
+                signature: signature.to_ascii_lowercase(),
+            })
+        }
+        _ => {
+            return Err(
+                "yev-package.json has a partial signature (need signing-alg, \
+                 signing-public-key and signature together)"
+                    .into(),
+            )
+        }
+    };
+    Ok(PackageMeta {
+        name: req("name")?,
+        version: req("version")?,
+        entry: req("entry")?,
+        entry_hash: json
+            .get("entry-hash")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+        files,
+        signature,
+    })
+}
+
+pub fn package_files_json(files: &[PackageFile]) -> String {
+    let items: Vec<String> = files
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{}}}",
+                json_escape(&f.path),
+                f.sha256,
+                f.size
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// Serialize package metadata exactly as publishers write it.
+pub fn package_meta_json(
+    name: &str,
+    version: &str,
+    entry: &str,
+    entry_hash: &str,
+    files: &[PackageFile],
+    signature: Option<&PackageSignature>,
+) -> String {
+    let sig = match signature {
+        Some(s) => format!(
+            ",\"signing-alg\":\"{}\",\"signing-public-key\":\"{}\",\"signature\":\"{}\"",
+            json_escape(&s.alg),
+            s.public_key,
+            s.signature
+        ),
+        None => String::new(),
+    };
+    format!(
+        "{{\"name\":\"{}\",\"version\":\"{}\",\"entry\":\"{}\",\"entry-hash\":\"{}\",\"files\":{}{}}}\n",
+        json_escape(name),
+        json_escape(version),
+        json_escape(entry),
+        json_escape(entry_hash),
+        package_files_json(files),
+        sig
+    )
+}
+
+/// Paths that must never be published or appear in a published
+/// package: secrets, VCS data, registry metadata, signing keys.
+pub fn is_secret_rel_path(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        seg == ".git"
+            || seg == ".env"
+            || seg.starts_with(".env.")
+            || seg.ends_with(".keystore")
+            || seg.ends_with(".yevkey")
+            || seg.ends_with(".yevkey.pub")
+            || seg == "yev-package.json"
+            || seg == "yev-files.json"
+    })
+}
+
+/// Collect the publishable files of a package/project directory
+/// (sorted, SHA-256 each), skipping VCS/build output and secrets —
+/// the same set `yevc publish` copies. In strict mode (verifying a
+/// published package) a symlink or secret file is an error instead
+/// of being skipped, so nothing can hide inside a signed package.
+pub fn collect_package_files(
+    dir: &std::path::Path,
+    strict: bool,
+) -> Result<Vec<PackageFile>, String> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        strict: bool,
+        out: &mut Vec<PackageFile>,
+    ) -> Result<(), String> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let name = entry.file_name().to_string_lossy().to_string();
+            if file_type.is_symlink() {
+                if strict {
+                    return Err(format!(
+                        "package contains a symlink `{rel}`; refusing to verify it"
+                    ));
+                }
+                continue;
+            }
+            if file_type.is_dir() {
+                if matches!(name.as_str(), ".git" | "build" | "target") {
+                    continue;
+                }
+                walk(base, &path, strict, out)?;
+            } else if file_type.is_file() {
+                if is_secret_rel_path(&rel) {
+                    if strict && rel != "yev-package.json" && rel != "yev-files.json" {
+                        return Err(format!(
+                            "package contains secret/metadata file `{rel}`; refusing to verify it"
+                        ));
+                    }
+                    continue;
+                }
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                out.push(PackageFile {
+                    path: rel,
+                    sha256: sha256_hex(&bytes),
+                    size: bytes.len() as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, strict, &mut files)?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// Short human fingerprint of a signer public key (hex).
+pub fn key_fingerprint(public_key_hex: &str) -> String {
+    match hex_decode(public_key_hex) {
+        Some(bytes) => format!("SHA256:{}", &sha256_hex(&bytes)[..32]),
+        None => "SHA256:invalid".to_string(),
+    }
+}
+
+/// Consumer trust policy from the environment:
+/// - `YEV_REQUIRE_SIGNATURE=1`: unsigned packages are refused.
+/// - `YEV_TRUSTED_PUBLIC_KEYS=<hex>[,<hex>...]`: only these signers
+///   are accepted (implies signatures are required).
+///
+/// With neither set, a present signature must still verify, but an
+/// unsigned package is accepted (the historical behaviour).
+pub fn signature_policy_check(signer: Option<&str>, package_desc: &str) -> Result<(), String> {
+    let trusted_raw = std::env::var("YEV_TRUSTED_PUBLIC_KEYS").unwrap_or_default();
+    let trusted: Vec<String> = trusted_raw
+        .split([',', ' ', ';'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for key in &trusted {
+        if hex_decode(key).map(|b| b.len()) != Some(32) {
+            return Err(format!(
+                "YEV_TRUSTED_PUBLIC_KEYS entry `{key}` is not a 32-byte hex public key"
+            ));
+        }
+    }
+    let require = std::env::var("YEV_REQUIRE_SIGNATURE")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    match signer {
+        None => {
+            if require || !trusted.is_empty() {
+                Err(format!(
+                    "package {package_desc} is unsigned and the signature policy \
+                     (YEV_REQUIRE_SIGNATURE/YEV_TRUSTED_PUBLIC_KEYS) refuses unsigned packages"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Some(key) => {
+            if !trusted.is_empty() && !trusted.iter().any(|t| t == &key.to_ascii_lowercase()) {
+                Err(format!(
+                    "package {package_desc} is signed by untrusted key {} ({key}); \
+                     it is not in YEV_TRUSTED_PUBLIC_KEYS",
+                    key_fingerprint(key)
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Verify a signature over package metadata fields. Returns the
+/// signer public key hex on success.
+pub fn verify_package_signature(
+    name: &str,
+    version: &str,
+    entry: &str,
+    entry_hash: &str,
+    files: &[PackageFile],
+    signature: &PackageSignature,
+) -> Result<String, String> {
+    if signature.alg != "ed25519" {
+        return Err(format!(
+            "unsupported package signing algorithm `{}`",
+            signature.alg
+        ));
+    }
+    let public: [u8; 32] = hex_decode(&signature.public_key)
+        .and_then(|b| b.try_into().ok())
+        .ok_or("signing-public-key is not 32 bytes of hex")?;
+    let sig: [u8; 64] = hex_decode(&signature.signature)
+        .and_then(|b| b.try_into().ok())
+        .ok_or("signature is not 64 bytes of hex")?;
+    let payload = canonical_package_payload(name, version, entry, entry_hash, files);
+    if ed25519_verify(&public, &payload, &sig) {
+        Ok(signature.public_key.clone())
+    } else {
+        Err(format!(
+            "package `{name}` {version} signature verification FAILED \
+             (signer {}): the package or its metadata was modified after signing",
+            key_fingerprint(&signature.public_key)
+        ))
+    }
+}
+
+/// Sign package metadata fields with a seed.
+pub fn sign_package(
+    seed: &[u8; 32],
+    name: &str,
+    version: &str,
+    entry: &str,
+    entry_hash: &str,
+    files: &[PackageFile],
+) -> PackageSignature {
+    let payload = canonical_package_payload(name, version, entry, entry_hash, files);
+    PackageSignature {
+        alg: "ed25519".to_string(),
+        public_key: hex_encode(&ed25519_public_key(seed)),
+        signature: hex_encode(&ed25519_sign(seed, &payload)),
+    }
+}
+
+/// A fresh signing seed from the OS random source.
+pub fn generate_seed() -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let mut seed = [0u8; 32];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("cannot open /dev/urandom for key generation: {e}"))?;
+    file.read_exact(&mut seed)
+        .map_err(|e| format!("cannot read randomness for key generation: {e}"))?;
+    Ok(seed)
+}
+
+/// Load a signing seed: a text file holding 64 hex chars (blank
+/// lines and `#` comments allowed), as written by `yevc keygen`.
+pub fn load_signing_seed(path: &std::path::Path) -> Result<[u8; 32], String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read signing key {}: {e}", path.display()))?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let token = line.split_whitespace().next().unwrap_or("");
+        return hex_decode(token)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| {
+                format!(
+                    "signing key {} does not contain a 32-byte hex seed",
+                    path.display()
+                )
+            });
+    }
+    Err(format!("signing key {} is empty", path.display()))
+}
+
+pub struct VerifiedPackage {
+    pub meta: PackageMeta,
+    /// Files actually on disk (publishable set, strict).
+    pub files: Vec<PackageFile>,
+    /// Signer public key hex when signed and verified.
+    pub signer: Option<String>,
+}
+
+/// Fully verify a published package directory: metadata identity,
+/// entry hash, every listed file's SHA-256 (exact set match — added,
+/// removed or modified files all fail), signature when present, and
+/// the consumer signature policy.
+pub fn verify_package_dir(
+    dir: &std::path::Path,
+    expected_name: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<VerifiedPackage, String> {
+    let meta_path = dir.join("yev-package.json");
+    let text = std::fs::read_to_string(&meta_path)
+        .map_err(|e| format!("cannot read {}: {e}", meta_path.display()))?;
+    let meta = parse_package_meta(&text)?;
+    if !valid_package_name(&meta.name) || !valid_version(&meta.version) {
+        return Err(format!(
+            "package metadata has invalid name/version `{} {}`",
+            meta.name, meta.version
+        ));
+    }
+    if let Some(name) = expected_name {
+        if meta.name != name {
+            return Err(format!(
+                "package metadata mismatch: {} says name `{}`, expected `{name}`",
+                meta_path.display(),
+                meta.name
+            ));
+        }
+    }
+    if let Some(version) = expected_version {
+        if meta.version != version {
+            return Err(format!(
+                "package metadata mismatch: {} says version `{}`, expected `{version}`",
+                meta_path.display(),
+                meta.version
+            ));
+        }
+    }
+    if !safe_package_path(&meta.entry) {
+        return Err(format!(
+            "package `{} {}` has an unsafe entry `{}`",
+            meta.name, meta.version, meta.entry
+        ));
+    }
+    let entry_path = dir.join(&meta.entry);
+    let entry_bytes = std::fs::read(&entry_path).map_err(|e| {
+        format!(
+            "package `{} {}` entry {} cannot be read: {e}",
+            meta.name,
+            meta.version,
+            entry_path.display()
+        )
+    })?;
+    if let (Ok(canon_dir), Ok(canon_entry)) = (dir.canonicalize(), entry_path.canonicalize()) {
+        if !canon_entry.starts_with(&canon_dir) {
+            return Err(format!(
+                "package `{} {}` entry escapes the package directory",
+                meta.name, meta.version
+            ));
+        }
+    }
+    let entry_hash = fnv_hash(&entry_bytes);
+    if let Some(expected) = &meta.entry_hash {
+        if *expected != entry_hash {
+            return Err(format!(
+                "package `{} {}` failed its integrity check: entry hash {entry_hash} != \
+                 published {expected} (registry copy is corrupted or was modified)",
+                meta.name, meta.version
+            ));
+        }
+    }
+    let files = collect_package_files(dir, true)?;
+    if let Some(listed) = &meta.files {
+        if *listed != files {
+            // Name the first difference for a usable error.
+            let mut detail = String::new();
+            for f in listed {
+                match files.iter().find(|a| a.path == f.path) {
+                    None => {
+                        detail = format!("listed file `{}` is missing", f.path);
+                        break;
+                    }
+                    Some(actual) if actual != f => {
+                        detail = format!(
+                            "file `{}` does not match its published SHA-256/size",
+                            f.path
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if detail.is_empty() {
+                if let Some(extra) = files
+                    .iter()
+                    .find(|a| !listed.iter().any(|f| f.path == a.path))
+                {
+                    detail = format!("unlisted file `{}` was added", extra.path);
+                }
+            }
+            return Err(format!(
+                "package `{} {}` failed its file integrity check: {detail}",
+                meta.name, meta.version
+            ));
+        }
+    }
+    let signer = match &meta.signature {
+        Some(sig) => {
+            let Some(listed) = &meta.files else {
+                return Err(format!(
+                    "package `{} {}` is signed but lists no files; refusing it",
+                    meta.name, meta.version
+                ));
+            };
+            let Some(entry_hash_meta) = &meta.entry_hash else {
+                return Err(format!(
+                    "package `{} {}` is signed but has no entry-hash; refusing it",
+                    meta.name, meta.version
+                ));
+            };
+            Some(verify_package_signature(
+                &meta.name,
+                &meta.version,
+                &meta.entry,
+                entry_hash_meta,
+                listed,
+                sig,
+            )?)
+        }
+        None => None,
+    };
+    signature_policy_check(
+        signer.as_deref(),
+        &format!("`{} {}`", meta.name, meta.version),
+    )?;
+    Ok(VerifiedPackage {
+        meta,
+        files,
+        signer,
+    })
+}
+
+/// Resolve the full dependency graph (direct + transitive) of a
+/// manifest at exact versions. Transitive dependencies come from
+/// each resolved package's own yev.toml when it has one.
+pub fn resolve_dependency_graph(
+    root: &Manifest,
+    extra: &[std::path::PathBuf],
+) -> Result<Vec<ResolvedPackage>, String> {
+    let mut resolved: Vec<ResolvedPackage> = Vec::new();
+    let mut queue: Vec<(String, String, String)> = root
+        .dependencies
+        .iter()
+        .map(|(n, v)| (n.clone(), v.clone(), format!("`{}`", root.name)))
+        .collect();
+    while let Some((name, version, required_by)) = queue.pop() {
+        if let Some(existing) = resolved.iter().find(|p| p.name == name) {
+            if existing.version != version {
+                return Err(format!(
+                    "conflicting versions of `{name}`: {} and {version} (required by {required_by})",
+                    existing.version
+                ));
+            }
+            continue;
+        }
+        let pkg = resolve_package(&name, Some(&version), extra).map_err(|e| {
+            format!("dependency `{name}` {version} (required by {required_by}): {e}")
+        })?;
+        if pkg.dir.join("yev.toml").is_file() {
+            if let Ok(dep_manifest) = read_manifest(&pkg.dir) {
+                for (dep_name, dep_version) in &dep_manifest.dependencies {
+                    queue.push((
+                        dep_name.clone(),
+                        dep_version.clone(),
+                        format!("`{name}` {version}"),
+                    ));
+                }
+            }
+        }
+        resolved.push(pkg);
+    }
+    resolved.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(resolved)
+}
+
+// ---- SBOM ----
+
+pub struct SbomComponent {
+    pub name: String,
+    pub version: String,
+    pub license: Option<String>,
+    /// SHA-256 over the canonical package payload (name/version/
+    /// entry/entry-hash/file hashes): one digest for the package.
+    pub package_digest: String,
+    pub entry_sha256: String,
+    pub signer: Option<String>,
+    pub dependencies: Vec<String>,
+}
+
+fn component_for_package(pkg: &ResolvedPackage) -> SbomComponent {
+    let (license, dependencies) = match read_manifest(&pkg.dir) {
+        Ok(m) => (
+            m.license.clone(),
+            m.dependencies.iter().map(|(n, _)| n.clone()).collect(),
+        ),
+        Err(_) => (None, Vec::new()),
+    };
+    let entry_rel = pkg
+        .entry
+        .strip_prefix(&pkg.dir)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let payload = canonical_package_payload(
+        &pkg.name,
+        &pkg.version,
+        &entry_rel,
+        &pkg.entry_hash,
+        &pkg.files,
+    );
+    SbomComponent {
+        name: pkg.name.clone(),
+        version: pkg.version.clone(),
+        license,
+        package_digest: sha256_hex(&payload),
+        entry_sha256: pkg.entry_sha256.clone(),
+        signer: pkg.signer.clone(),
+        dependencies,
+    }
+}
+
+/// Root component + dependency components for an SBOM. The root
+/// digest covers its publishable files, so the SBOM is reproducible
+/// for identical inputs (no timestamps are emitted).
+pub fn sbom_components(
+    root: &Manifest,
+    root_dir: &std::path::Path,
+    deps: &[ResolvedPackage],
+) -> Result<(SbomComponent, Vec<SbomComponent>), String> {
+    let root_files = collect_package_files(root_dir, false)?;
+    let entry_bytes = std::fs::read(root_dir.join(&root.entry)).unwrap_or_default();
+    let payload = canonical_package_payload(
+        &root.name,
+        &root.version,
+        &root.entry,
+        &fnv_hash(&entry_bytes),
+        &root_files,
+    );
+    let root_component = SbomComponent {
+        name: root.name.clone(),
+        version: root.version.clone(),
+        license: root.license.clone(),
+        package_digest: sha256_hex(&payload),
+        entry_sha256: sha256_hex(&entry_bytes),
+        signer: None,
+        dependencies: root.dependencies.iter().map(|(n, _)| n.clone()).collect(),
+    };
+    Ok((
+        root_component,
+        deps.iter().map(component_for_package).collect(),
+    ))
+}
+
+fn sbom_component_json(c: &SbomComponent) -> String {
+    let license = match &c.license {
+        Some(l) => format!(
+            ",\"licenses\":[{{\"license\":{{\"name\":\"{}\"}}}}]",
+            json_escape(l)
+        ),
+        None => String::new(),
+    };
+    let signer = match &c.signer {
+        Some(key) => format!(
+            ",\"properties\":[{{\"name\":\"yev:signer-public-key\",\"value\":\"{key}\"}},\
+             {{\"name\":\"yev:signer-fingerprint\",\"value\":\"{}\"}}]",
+            key_fingerprint(key)
+        ),
+        None => ",\"properties\":[{\"name\":\"yev:signed\",\"value\":\"false\"}]".to_string(),
+    };
+    format!(
+        "{{\"type\":\"library\",\"bom-ref\":\"pkg:yev/{}@{}\",\"name\":\"{}\",\"version\":\"{}\",\
+         \"purl\":\"pkg:yev/{}@{}\",\"hashes\":[{{\"alg\":\"SHA-256\",\"content\":\"{}\"}},\
+         {{\"alg\":\"SHA-256\",\"content\":\"{}\"}}]{license}{signer}}}",
+        json_escape(&c.name),
+        json_escape(&c.version),
+        json_escape(&c.name),
+        json_escape(&c.version),
+        json_escape(&c.name),
+        json_escape(&c.version),
+        c.package_digest,
+        c.entry_sha256
+    )
+}
+
+/// CycloneDX 1.5 JSON SBOM (deterministic: no timestamp/serial).
+pub fn sbom_cyclonedx(root: &SbomComponent, deps: &[SbomComponent], tool_version: &str) -> String {
+    let components: Vec<String> = deps.iter().map(sbom_component_json).collect();
+    let mut dependency_entries = Vec::new();
+    let mut entry_for = |c: &SbomComponent| {
+        let refs: Vec<String> = c
+            .dependencies
+            .iter()
+            .filter_map(|name| deps.iter().find(|d| &d.name == name))
+            .map(|d| {
+                format!(
+                    "\"pkg:yev/{}@{}\"",
+                    json_escape(&d.name),
+                    json_escape(&d.version)
+                )
+            })
+            .collect();
+        dependency_entries.push(format!(
+            "{{\"ref\":\"pkg:yev/{}@{}\",\"dependsOn\":[{}]}}",
+            json_escape(&c.name),
+            json_escape(&c.version),
+            refs.join(",")
+        ));
+    };
+    entry_for(root);
+    for dep in deps {
+        entry_for(dep);
+    }
+    format!(
+        "{{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"version\": 1,\n\
+         \x20 \"metadata\": {{\"tools\": [{{\"vendor\": \"YEV\", \"name\": \"yevc\", \"version\": \"{}\"}}], \
+         \"component\": {}}},\n  \"components\": [{}],\n  \"dependencies\": [{}]\n}}\n",
+        json_escape(tool_version),
+        sbom_component_json(root),
+        components.join(","),
+        dependency_entries.join(",")
+    )
+}
+
+/// SPDX 2.3 JSON SBOM (deterministic: fixed creation time is the
+/// epoch, documented here rather than pretending a real timestamp).
+pub fn sbom_spdx(root: &SbomComponent, deps: &[SbomComponent], tool_version: &str) -> String {
+    let package_json = |c: &SbomComponent| {
+        format!(
+            "{{\"name\":\"{}\",\"SPDXID\":\"SPDXRef-Package-{}\",\"versionInfo\":\"{}\",\
+             \"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\
+             \"licenseConcluded\":\"{}\",\"checksums\":[{{\"algorithm\":\"SHA256\",\
+             \"checksumValue\":\"{}\"}}],\"externalRefs\":[{{\"referenceCategory\":\"PACKAGE-MANAGER\",\
+             \"referenceType\":\"purl\",\"referenceLocator\":\"pkg:yev/{}@{}\"}}]}}",
+            json_escape(&c.name),
+            json_escape(&c.name),
+            json_escape(&c.version),
+            json_escape(c.license.as_deref().unwrap_or("NOASSERTION")),
+            c.package_digest,
+            json_escape(&c.name),
+            json_escape(&c.version)
+        )
+    };
+    let mut packages = vec![package_json(root)];
+    packages.extend(deps.iter().map(package_json));
+    let mut relationships = vec![format!(
+        "{{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\
+         \"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}",
+        json_escape(&root.name)
+    )];
+    let mut add_deps = |c: &SbomComponent| {
+        for name in &c.dependencies {
+            if deps.iter().any(|d| &d.name == name) {
+                relationships.push(format!(
+                    "{{\"spdxElementId\":\"SPDXRef-Package-{}\",\"relationshipType\":\"DEPENDS_ON\",\
+                     \"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}",
+                    json_escape(&c.name),
+                    json_escape(name)
+                ));
+            }
+        }
+    };
+    add_deps(root);
+    for dep in deps {
+        add_deps(dep);
+    }
+    format!(
+        "{{\n  \"spdxVersion\": \"SPDX-2.3\",\n  \"dataLicense\": \"CC0-1.0\",\n  \
+         \"SPDXID\": \"SPDXRef-DOCUMENT\",\n  \"name\": \"{}-{}\",\n  \
+         \"documentNamespace\": \"https://yev.example/sbom/{}-{}-{}\",\n  \
+         \"creationInfo\": {{\"created\": \"1970-01-01T00:00:00Z\", \"creators\": [\"Tool: yevc-{}\"]}},\n  \
+         \"packages\": [{}],\n  \"relationships\": [{}]\n}}\n",
+        json_escape(&root.name),
+        json_escape(&root.version),
+        json_escape(&root.name),
+        json_escape(&root.version),
+        root.package_digest,
+        json_escape(tool_version),
+        packages.join(","),
+        relationships.join(",")
+    )
+}
+
+// ---- audit ----
+
+#[derive(Clone, Debug)]
+pub struct AuditFinding {
+    pub severity: &'static str, // "error" | "warning" | "info"
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// Audit a project: manifest sanity, secret files in the tree,
+/// dependency resolution + integrity + signature status (resolution
+/// itself verifies hashes/signatures/policy), and lockfile drift.
+/// This is a local integrity/policy audit — it has no vulnerability
+/// database and does not claim to check for known CVEs.
+pub fn audit_project(
+    dir: &std::path::Path,
+    extra: &[std::path::PathBuf],
+) -> Result<(Manifest, Vec<ResolvedPackage>, Vec<AuditFinding>), String> {
+    let manifest = read_manifest(dir)?;
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let mut push = |severity, code, message: String| {
+        findings.push(AuditFinding {
+            severity,
+            code,
+            message,
+        })
+    };
+    if !manifest.has_name || !manifest.has_version || !manifest.has_entry {
+        push(
+            "warning",
+            "manifest-incomplete",
+            "yev.toml does not declare name, version and entry in [package]".into(),
+        );
+    }
+    if !valid_package_name(&manifest.name) {
+        push(
+            "error",
+            "manifest-name",
+            format!("invalid package name `{}`", manifest.name),
+        );
+    }
+    if !valid_version(&manifest.version) {
+        push(
+            "error",
+            "manifest-version",
+            format!("invalid version `{}`", manifest.version),
+        );
+    }
+    if manifest.license.is_none() {
+        push(
+            "warning",
+            "no-license",
+            "yev.toml declares no license; SBOM will report NOASSERTION".into(),
+        );
+    }
+    let entry_path = dir.join(&manifest.entry);
+    if !entry_path.is_file() {
+        push(
+            "error",
+            "entry-missing",
+            format!("entry {} does not exist", entry_path.display()),
+        );
+    }
+    // Secret-looking files anywhere in the publishable tree. They
+    // are excluded from publishing, but a signing key or .env inside
+    // the project is one `git add .` away from leaking.
+    fn scan_secrets(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if !matches!(name.as_str(), ".git" | "build" | "target") {
+                    scan_secrets(base, &entry.path(), out);
+                }
+            } else if file_type.is_file()
+                && (name == ".env"
+                    || name.starts_with(".env.")
+                    || name.ends_with(".keystore")
+                    || name.ends_with(".yevkey"))
+            {
+                out.push(
+                    entry
+                        .path()
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    let mut secrets = Vec::new();
+    scan_secrets(dir, dir, &mut secrets);
+    secrets.sort();
+    for secret in &secrets {
+        push(
+            "warning",
+            "secret-file",
+            format!(
+                "`{secret}` looks like a secret; it is excluded from publishing but should not live in the project tree"
+            ),
+        );
+    }
+    let deps = match resolve_dependency_graph(&manifest, extra) {
+        Ok(deps) => deps,
+        Err(e) => {
+            push("error", "dependency", e);
+            Vec::new()
+        }
+    };
+    for dep in &deps {
+        match &dep.signer {
+            Some(key) => push(
+                "info",
+                "signed",
+                format!(
+                    "dependency `{} {}` signed by {} (verified)",
+                    dep.name,
+                    dep.version,
+                    key_fingerprint(key)
+                ),
+            ),
+            None => push(
+                "warning",
+                "unsigned",
+                format!(
+                    "dependency `{} {}` is unsigned (hashes verified, publisher not authenticated)",
+                    dep.name, dep.version
+                ),
+            ),
+        }
+    }
+    // Lockfile drift.
+    let lock_path = dir.join("yev.lock");
+    if !lock_path.is_file() {
+        if !manifest.dependencies.is_empty() {
+            push(
+                "warning",
+                "no-lockfile",
+                "no yev.lock; run `yevc build` to pin exact dependency hashes".into(),
+            );
+        }
+    } else {
+        let lock = std::fs::read_to_string(&lock_path).unwrap_or_default();
+        let mut locked: Vec<(String, String, String)> = Vec::new();
+        for line in lock.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("dependency = \"") {
+                if let Some(inner) = rest.strip_suffix('"') {
+                    let parts: Vec<&str> = inner.split_whitespace().collect();
+                    if parts.len() == 3 {
+                        locked.push((
+                            parts[0].to_string(),
+                            parts[1].to_string(),
+                            parts[2].to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        for dep in &deps {
+            match locked.iter().find(|(n, _, _)| n == &dep.name) {
+                None => push(
+                    "error",
+                    "lockfile-drift",
+                    format!(
+                        "dependency `{} {}` is not in yev.lock (stale lockfile)",
+                        dep.name, dep.version
+                    ),
+                ),
+                Some((_, version, hash)) if *version != dep.version || *hash != dep.entry_hash => {
+                    push(
+                        "error",
+                        "lockfile-drift",
+                        format!(
+                            "dependency `{}` locked as {version} {hash} but resolves to {} {}",
+                            dep.name, dep.version, dep.entry_hash
+                        ),
+                    )
+                }
+                _ => {}
+            }
+        }
+        for (name, version, _) in &locked {
+            if !deps.iter().any(|d| &d.name == name) {
+                push(
+                    "error",
+                    "lockfile-drift",
+                    format!("yev.lock pins `{name} {version}` which is no longer a dependency"),
+                );
+            }
+        }
+    }
+    Ok((manifest, deps, findings))
+}
+
+// ---- bench statistics ----
+
+#[derive(Clone, Debug)]
+pub struct BenchStats {
+    pub runs: usize,
+    pub min_ms: f64,
+    pub median_ms: f64,
+    pub mean_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub stddev_ms: f64,
+}
+
+pub fn bench_stats(samples_ms: &[f64]) -> Option<BenchStats> {
+    if samples_ms.is_empty() {
+        return None;
+    }
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = sorted.len();
+    let mean = sorted.iter().sum::<f64>() / n as f64;
+    let median = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    };
+    let p95_idx = ((0.95 * n as f64).ceil() as usize).clamp(1, n) - 1;
+    let variance = sorted.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n as f64;
+    Some(BenchStats {
+        runs: n,
+        min_ms: sorted[0],
+        median_ms: median,
+        mean_ms: mean,
+        p95_ms: sorted[p95_idx],
+        max_ms: sorted[n - 1],
+        stddev_ms: variance.sqrt(),
+    })
+}
+
+// ---- trace / debugger instrumentation ----
+
+/// Marker prefix printed by instrumented wrappers. The host
+/// (yevc trace/debug) intercepts these lines; a program printing
+/// this exact prefix itself would confuse the trace (documented).
+pub const TRACE_MARKER: &str = "@@YEVTRACE@@";
+
+pub struct Instrumented {
+    pub prog: Program,
+    pub traced: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// Wrap free functions with entry/exit markers for `yevc trace`
+/// and `yevc debug`: the original is renamed and a wrapper with
+/// the original signature prints `enter`, optionally waits for one
+/// line of host input (`pause`, the debugger breakpoint), calls
+/// the original, prints `exit`, and returns its result — so every
+/// return path is traced. Generic functions and reference-returning
+/// functions are skipped (reported in `skipped`); methods are not
+/// wrapped. With `root_only`, only functions whose span line is
+/// below `line_offset` (the root file) are wrapped.
+pub fn instrument_program(
+    prog: &Program,
+    pause: bool,
+    root_only: bool,
+    line_offset: usize,
+    only: Option<&HashSet<String>>,
+) -> Instrumented {
+    let existing: HashSet<String> = prog
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut items = Vec::new();
+    let mut traced = Vec::new();
+    let mut skipped = Vec::new();
+    for item in &prog.items {
+        let Item::Fn(f) = item else {
+            items.push(item.clone());
+            continue;
+        };
+        let wanted = only.is_none_or(|set| set.contains(&f.name));
+        let in_root = !root_only || f.span.line < line_offset;
+        if !wanted || !in_root {
+            items.push(item.clone());
+            continue;
+        }
+        let orig_name = format!("__yev_trace_orig_{}", f.name);
+        if !f.type_params.is_empty()
+            || f.is_async
+            || matches!(f.ret, TypeExpr::Ref(..))
+            || f.name.starts_with("__yev")
+            || existing.contains(&orig_name)
+        {
+            skipped.push(f.name.clone());
+            items.push(item.clone());
+            continue;
+        }
+        let span = f.span;
+        let expr = |kind: ExprKind| Expr { kind, span };
+        let call = |name: &str, args: Vec<Expr>| {
+            expr(ExprKind::Call(
+                Box::new(expr(ExprKind::Name(name.to_string()))),
+                args,
+            ))
+        };
+        let marker = |kind: &str| {
+            Stmt::Expr(call(
+                "println",
+                vec![expr(ExprKind::Str(format!(
+                    "{TRACE_MARKER} {kind} {} {}",
+                    f.name,
+                    span.line % line_offset.max(1)
+                )))],
+            ))
+        };
+        let mut stmts = vec![marker("enter")];
+        if pause {
+            stmts.push(Stmt::Let {
+                name: "__yev_debug_go".to_string(),
+                span,
+                mutable: false,
+                ty: Some(TypeExpr::Named("String".to_string(), span)),
+                value: call("input", Vec::new()),
+            });
+        }
+        let args: Vec<Expr> = f
+            .params
+            .iter()
+            .map(|(name, _, _)| expr(ExprKind::Name(name.clone())))
+            .collect();
+        stmts.push(Stmt::Let {
+            name: "__yev_trace_result".to_string(),
+            span,
+            mutable: false,
+            ty: None,
+            value: call(&orig_name, args),
+        });
+        stmts.push(marker("exit"));
+        stmts.push(Stmt::Return(
+            Some(expr(ExprKind::Name("__yev_trace_result".to_string()))),
+            span,
+        ));
+        let mut orig = f.clone();
+        orig.name = orig_name;
+        items.push(Item::Fn(orig));
+        items.push(Item::Fn(FnDecl {
+            body: Block {
+                stmts,
+                tail: None,
+                span,
+            },
+            ..f.clone()
+        }));
+        traced.push(f.name.clone());
+    }
+    Instrumented {
+        prog: Program { items },
+        traced,
+        skipped,
+    }
+}
+
+// ---------------------------------------------------------------------
+// CLI completion commands (spec chapter 22): init / remove / update /
+// lock / package / clean / doctor / inspect / generate / sign.
+// `run` lives in main.rs because it needs the compiler pipeline; the
+// rest of the logic is here so it is testable without a process.
+// Errors carry the process exit code main.rs should return:
+// 1 = the operation was refused / check failed, 2 = usage or I/O.
+// ---------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ToolError {
+    pub code: u8,
+    pub message: String,
+}
+
+impl ToolError {
+    fn refused(message: impl Into<String>) -> Self {
+        ToolError {
+            code: 1,
+            message: message.into(),
+        }
+    }
+    fn io(message: impl Into<String>) -> Self {
+        ToolError {
+            code: 2,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+type ToolResult<T> = Result<T, ToolError>;
+
+/// Numeric dotted-version ordering (`1.10.0` > `1.9.0`); ties break
+/// lexically so pre-release suffixes still order deterministically.
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    version_key(a).cmp(&version_key(b)).then_with(|| a.cmp(b))
+}
+
+/// The same manifest validation build/publish apply, for tools that
+/// only have tools.rs in scope.
+pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(), String> {
+    if require_declared && (!m.has_name || !m.has_version || !m.has_entry) {
+        return Err("yev.toml must declare name, version and entry in [package]".to_string());
+    }
+    if !valid_package_name(&m.name) {
+        return Err(format!(
+            "invalid package name `{}` in yev.toml (letters, digits, `-`, `_` only)",
+            m.name
+        ));
+    }
+    if !valid_version(&m.version) {
+        return Err(format!(
+            "invalid version `{}` in yev.toml (no `/` or `..`)",
+            m.version
+        ));
+    }
+    let entry = std::path::Path::new(&m.entry);
+    if entry.is_absolute()
+        || entry
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "entry `{}` in yev.toml must be a relative path inside the project",
+            m.entry
+        ));
+    }
+    for (dep_name, dep_version) in &m.dependencies {
+        if !valid_package_name(dep_name) || !valid_version(dep_version) {
+            return Err(format!(
+                "invalid dependency `{dep_name} = \"{dep_version}\"` in yev.toml"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Insert or replace `name = "version"` inside the real
+/// `[dependencies]` section of a yev.toml text (comments and other
+/// sections are preserved). Shared by `add` semantics and `update`.
+pub fn set_dependency_text(text: &str, name: &str, version: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let mut section = String::new();
+    let mut deps_header: Option<usize> = None;
+    let mut existing_line: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let code = strip_comment(line).trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            section = code[1..code.len() - 1].trim().to_string();
+            if section == "dependencies" {
+                deps_header = Some(i);
+            }
+            continue;
+        }
+        if section == "dependencies" {
+            if let Some((k, _)) = code.split_once('=') {
+                if toml_key(k) == name {
+                    existing_line = Some(i);
+                }
+            }
+        }
+    }
+    let entry_line = format!("{name} = \"{version}\"");
+    match (existing_line, deps_header) {
+        (Some(i), _) => lines[i] = entry_line,
+        (None, Some(i)) => lines.insert(i + 1, entry_line),
+        (None, None) => {
+            if !lines.is_empty() && !lines.last().unwrap().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push("[dependencies]".to_string());
+            lines.push(entry_line);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Remove `name` from the `[dependencies]` section. `Ok(None)` when
+/// the dependency is not declared.
+pub fn remove_dependency_text(text: &str, name: &str) -> Option<String> {
+    let mut section = String::new();
+    let mut kept: Vec<String> = Vec::new();
+    let mut removed = false;
+    for line in text.lines() {
+        let code = strip_comment(line).trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            section = code[1..code.len() - 1].trim().to_string();
+        } else if section == "dependencies" && !removed {
+            if let Some((k, _)) = code.split_once('=') {
+                if toml_key(k) == name {
+                    removed = true;
+                    continue;
+                }
+            }
+        }
+        kept.push(line.to_string());
+    }
+    if !removed {
+        return None;
+    }
+    let mut out = kept.join("\n");
+    out.push('\n');
+    Some(out)
+}
+
+/// The exact yev.lock text `yevc build <project>` writes, so `lock`,
+/// `update` and `doctor` agree with the build byte for byte.
+pub fn lockfile_text(
+    manifest: &Manifest,
+    entry_bytes: &[u8],
+    resolved: &[ResolvedPackage],
+) -> String {
+    let mut sorted: Vec<&ResolvedPackage> = resolved.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut lock = format!(
+        "# yev.lock - generated by yevc\nname = \"{}\"\nversion = \"{}\"\nentry-hash = \"{}\"\n",
+        manifest.name,
+        manifest.version,
+        fnv_hash(entry_bytes)
+    );
+    for pkg in sorted {
+        lock.push_str(&format!(
+            "dependency = \"{} {} {}\"\n",
+            pkg.name, pkg.version, pkg.entry_hash
+        ));
+        if let Some(signer) = &pkg.signer {
+            lock.push_str(&format!(
+                "dependency-signer = \"{} {}\"\n",
+                pkg.name, signer
+            ));
+        }
+    }
+    lock
+}
+
+/// Resolve the full dependency graph and compute the lockfile text
+/// for a project without building it.
+pub fn expected_lockfile(
+    dir: &std::path::Path,
+) -> ToolResult<(Manifest, Vec<ResolvedPackage>, String)> {
+    if !dir.is_dir() {
+        return Err(ToolError::io(format!(
+            "{} is not a project directory",
+            dir.display()
+        )));
+    }
+    let manifest = read_manifest(dir).map_err(ToolError::io)?;
+    validate_manifest_basic(&manifest, false).map_err(ToolError::io)?;
+    let entry_bytes = std::fs::read(dir.join(&manifest.entry)).map_err(|e| {
+        ToolError::io(format!(
+            "cannot read entry {}: {e}",
+            dir.join(&manifest.entry).display()
+        ))
+    })?;
+    let extra = vec![dir.join("yev-registry")];
+    let resolved = resolve_dependency_graph(&manifest, &extra).map_err(ToolError::refused)?;
+    let text = lockfile_text(&manifest, &entry_bytes, &resolved);
+    Ok((manifest, resolved, text))
+}
+
+/// `yevc lock`: write yev.lock from the resolved graph.
+pub fn write_lockfile(dir: &std::path::Path) -> ToolResult<(Manifest, Vec<ResolvedPackage>)> {
+    let (manifest, resolved, text) = expected_lockfile(dir)?;
+    std::fs::write(dir.join("yev.lock"), text).map_err(|e| {
+        ToolError::io(format!(
+            "cannot write {}: {e}",
+            dir.join("yev.lock").display()
+        ))
+    })?;
+    Ok((manifest, resolved))
+}
+
+pub struct InitReport {
+    pub name: String,
+    pub created: Vec<String>,
+    pub kept: Vec<String>,
+}
+
+/// `yevc init`: initialise a project in an existing (or new)
+/// directory. Refuses when yev.toml already exists; existing source
+/// files are kept, never overwritten.
+pub fn init_project(dir: &std::path::Path, name_override: Option<&str>) -> ToolResult<InitReport> {
+    if dir.join("yev.toml").exists() {
+        return Err(ToolError::refused(format!(
+            "{} is already a YEV project (yev.toml exists)",
+            dir.display()
+        )));
+    }
+    let name = match name_override {
+        Some(n) => n.to_string(),
+        None => {
+            let abs = if dir.as_os_str() == "." || dir.as_os_str().is_empty() {
+                std::env::current_dir().unwrap_or_else(|_| dir.to_path_buf())
+            } else {
+                dir.to_path_buf()
+            };
+            abs.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        }
+    };
+    if !valid_package_name(&name) {
+        return Err(ToolError::io(format!(
+            "invalid project name `{name}` (use letters, digits, `-`, `_`, or pass --name)"
+        )));
+    }
+    let mut report = InitReport {
+        name: name.clone(),
+        created: Vec::new(),
+        kept: Vec::new(),
+    };
+    let write_new = |rel: &str, content: &str, report: &mut InitReport| -> ToolResult<()> {
+        let path = dir.join(rel);
+        if path.exists() {
+            report.kept.push(rel.to_string());
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::io(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&path, content)
+            .map_err(|e| ToolError::io(format!("cannot write {}: {e}", path.display())))?;
+        report.created.push(rel.to_string());
+        Ok(())
+    };
+    std::fs::create_dir_all(dir.join("src"))
+        .and_then(|()| std::fs::create_dir_all(dir.join("tests")))
+        .map_err(|e| ToolError::io(format!("cannot create {}: {e}", dir.display())))?;
+    write_new(
+        "yev.toml",
+        &format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.yev\"\n\n[dependencies]\n"
+        ),
+        &mut report,
+    )?;
+    write_new(
+        "src/main.yev",
+        "fn main() -> Int {\n    println(\"Hello, YEV\");\n    return 0;\n}\n",
+        &mut report,
+    )?;
+    write_new(
+        "tests/hello.yev",
+        "fn main() -> Int {\n    println(\"ok\");\n    return 0;\n}\n",
+        &mut report,
+    )?;
+    write_new("tests/hello.expected", "ok\n", &mut report)?;
+    write_new(".gitignore", "build/\n*.yevkey\n", &mut report)?;
+    Ok(report)
+}
+
+/// `yevc remove`: drop a dependency from yev.toml and from yev.lock
+/// (when present). The registry copy is untouched.
+pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String> {
+    if !valid_package_name(name) {
+        return Err(ToolError::io(format!("invalid package name `{name}`")));
+    }
+    let toml_path = dir.join("yev.toml");
+    let text = std::fs::read_to_string(&toml_path)
+        .map_err(|e| ToolError::io(format!("cannot read {}: {e}", toml_path.display())))?;
+    let Some(new_text) = remove_dependency_text(&text, name) else {
+        return Err(ToolError::refused(format!(
+            "`{name}` is not a dependency of {}",
+            dir.display()
+        )));
+    };
+    std::fs::write(&toml_path, new_text)
+        .map_err(|e| ToolError::io(format!("cannot write {}: {e}", toml_path.display())))?;
+    let lock_path = dir.join("yev.lock");
+    if let Ok(lock) = std::fs::read_to_string(&lock_path) {
+        let kept: Vec<&str> = lock
+            .lines()
+            .filter(|line| {
+                let line = line.trim();
+                !line.starts_with(&format!("dependency = \"{name} "))
+                    && !line.starts_with(&format!("dependency-signer = \"{name} "))
+            })
+            .collect();
+        let mut out = kept.join("\n");
+        out.push('\n');
+        let _ = std::fs::write(&lock_path, out);
+    }
+    Ok(format!("removed dependency {name}"))
+}
+
+/// `yevc update`: move each dependency (or one named dependency) to
+/// the highest published version in the registry, then refresh
+/// yev.lock. All resolutions happen before yev.toml is touched, so a
+/// missing package leaves the project unchanged. Returns the
+/// (name, old, new) changes actually made.
+pub fn update_dependencies(
+    dir: &std::path::Path,
+    only: Option<&str>,
+) -> ToolResult<Vec<(String, String, String)>> {
+    let manifest = read_manifest(dir).map_err(ToolError::io)?;
+    validate_manifest_basic(&manifest, false).map_err(ToolError::io)?;
+    if let Some(name) = only {
+        if !manifest.dependencies.iter().any(|(n, _)| n == name) {
+            return Err(ToolError::refused(format!(
+                "`{name}` is not a dependency of {}",
+                dir.display()
+            )));
+        }
+    }
+    let extra = vec![dir.join("yev-registry")];
+    let mut changes: Vec<(String, String, String)> = Vec::new();
+    for (name, current) in &manifest.dependencies {
+        if only.is_some_and(|o| o != name) {
+            continue;
+        }
+        let latest = resolve_package(name, None, &extra)
+            .map_err(|e| ToolError::refused(format!("cannot update `{name}`: {e}")))?;
+        if compare_versions(&latest.version, current) == std::cmp::Ordering::Greater {
+            changes.push((name.clone(), current.clone(), latest.version));
+        }
+    }
+    if !changes.is_empty() {
+        let toml_path = dir.join("yev.toml");
+        let mut text = std::fs::read_to_string(&toml_path)
+            .map_err(|e| ToolError::io(format!("cannot read {}: {e}", toml_path.display())))?;
+        for (name, _, new_version) in &changes {
+            text = set_dependency_text(&text, name, new_version);
+        }
+        std::fs::write(&toml_path, text)
+            .map_err(|e| ToolError::io(format!("cannot write {}: {e}", toml_path.display())))?;
+    }
+    write_lockfile(dir)?;
+    Ok(changes)
+}
+
+/// `yevc clean`: remove the project's build/ output directory.
+/// Refuses to follow a symlinked build/ (it removes nothing then).
+/// Returns human-readable descriptions of what was (or would be,
+/// with `dry_run`) removed.
+pub fn clean_project(dir: &std::path::Path, dry_run: bool) -> ToolResult<Vec<String>> {
+    if !dir.is_dir() {
+        return Err(ToolError::io(format!(
+            "{} is not a project directory",
+            dir.display()
+        )));
+    }
+    let build = dir.join("build");
+    let meta = match std::fs::symlink_metadata(&build) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(ToolError::io(format!(
+                "cannot stat {}: {e}",
+                build.display()
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ToolError::refused(format!(
+            "{} is a symlink; refusing to clean through it",
+            build.display()
+        )));
+    }
+    fn count_files(dir: &std::path::Path) -> (usize, u64) {
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.filter_map(|e| e.ok()) {
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => {
+                        let (f, b) = count_files(&entry.path());
+                        files += f;
+                        bytes += b;
+                    }
+                    Ok(t) if t.is_file() => {
+                        files += 1;
+                        bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (files, bytes)
+    }
+    let (files, bytes) = if meta.is_dir() {
+        count_files(&build)
+    } else {
+        (1, meta.len())
+    };
+    if !dry_run {
+        let result = if meta.is_dir() {
+            std::fs::remove_dir_all(&build)
+        } else {
+            std::fs::remove_file(&build)
+        };
+        result.map_err(|e| ToolError::io(format!("cannot remove {}: {e}", build.display())))?;
+    }
+    Ok(vec![format!(
+        "{} ({files} files, {bytes} bytes)",
+        build.display()
+    )])
+}
+
+pub struct DoctorCheck {
+    pub name: String,
+    /// "ok", "warn" or "fail".
+    pub status: &'static str,
+    pub detail: String,
+}
+
+fn on_path(program: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let candidate = dir.join(program);
+        candidate.is_file()
+    })
+}
+
+/// `yevc doctor`: environment + (optionally) project health checks.
+/// Honest scope: local checks only, no network probes.
+pub fn doctor_checks(project: Option<&std::path::Path>, version: &str) -> Vec<DoctorCheck> {
+    let mut checks = Vec::new();
+    let mut push = |name: &str, status: &'static str, detail: String| {
+        checks.push(DoctorCheck {
+            name: name.to_string(),
+            status,
+            detail,
+        });
+    };
+    push("yevc", "ok", format!("yevc {version}"));
+    push(
+        "platform",
+        "ok",
+        format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+    );
+    if on_path("cc") {
+        push("cc", "ok", "cc found (only needed for --linker=cc)".into());
+    } else {
+        push(
+            "cc",
+            "warn",
+            "cc not on PATH (only needed for --linker=cc; the built-in assembler/linker needs no cc)".into(),
+        );
+    }
+    match std::env::var("YEV_REGISTRY") {
+        Ok(reg) if reg.starts_with("http://") => push(
+            "registry",
+            "warn",
+            format!("YEV_REGISTRY={reg} (plain HTTP: localhost/trusted networks only)"),
+        ),
+        Ok(reg) if reg.starts_with("https://") => push(
+            "registry",
+            "fail",
+            format!(
+                "YEV_REGISTRY={reg} (the std-only client has no TLS; use http:// or a directory)"
+            ),
+        ),
+        Ok(reg) if !reg.is_empty() => {
+            if std::path::Path::new(&reg).is_dir() {
+                push("registry", "ok", format!("YEV_REGISTRY={reg}"));
+            } else {
+                push(
+                    "registry",
+                    "warn",
+                    format!("YEV_REGISTRY={reg} does not exist yet"),
+                );
+            }
+        }
+        _ => push(
+            "registry",
+            "ok",
+            "YEV_REGISTRY unset; using <project>/yev-registry then ./yev-registry".into(),
+        ),
+    }
+    let require = std::env::var("YEV_REQUIRE_SIGNATURE")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let trusted = std::env::var("YEV_TRUSTED_PUBLIC_KEYS").unwrap_or_default();
+    if require || !trusted.trim().is_empty() {
+        push(
+            "signing-policy",
+            "ok",
+            "unsigned/untrusted packages are refused (YEV_REQUIRE_SIGNATURE/YEV_TRUSTED_PUBLIC_KEYS set)".into(),
+        );
+    } else {
+        push(
+            "signing-policy",
+            "warn",
+            "unsigned packages are accepted; set YEV_REQUIRE_SIGNATURE=1 to refuse them".into(),
+        );
+    }
+    if let Some(dir) = project {
+        match read_manifest(dir) {
+            Ok(manifest) => match validate_manifest_basic(&manifest, false) {
+                Ok(()) => {
+                    push(
+                        "manifest",
+                        "ok",
+                        format!(
+                            "{} {} (entry {})",
+                            manifest.name, manifest.version, manifest.entry
+                        ),
+                    );
+                    let entry = dir.join(&manifest.entry);
+                    if entry.is_file() {
+                        push("entry", "ok", entry.display().to_string());
+                    } else {
+                        push(
+                            "entry",
+                            "fail",
+                            format!("{} does not exist", entry.display()),
+                        );
+                    }
+                    let extra = vec![dir.join("yev-registry")];
+                    match resolve_dependency_graph(&manifest, &extra) {
+                        Ok(deps) => push(
+                            "dependencies",
+                            "ok",
+                            format!("{} resolved and verified", deps.len()),
+                        ),
+                        Err(e) => push("dependencies", "fail", e),
+                    }
+                    match expected_lockfile(dir) {
+                        Ok((_, _, expected)) => {
+                            let lock_path = dir.join("yev.lock");
+                            match std::fs::read_to_string(&lock_path) {
+                                Ok(actual) if actual == expected => {
+                                    push("lockfile", "ok", "yev.lock is up to date".into())
+                                }
+                                Ok(_) => push(
+                                    "lockfile",
+                                    "warn",
+                                    "yev.lock is stale; run `yevc lock`".into(),
+                                ),
+                                Err(_) => push(
+                                    "lockfile",
+                                    "warn",
+                                    "no yev.lock yet; run `yevc lock` or `yevc build`".into(),
+                                ),
+                            }
+                        }
+                        Err(e) => push("lockfile", "warn", e.message),
+                    }
+                }
+                Err(e) => push("manifest", "fail", e),
+            },
+            Err(e) => push("manifest", "fail", e),
+        }
+    }
+    checks
+}
+
+/// `yevc inspect` for a directory: a published package
+/// (yev-package.json, fully verified) or a project (yev.toml).
+pub fn inspect_dir(dir: &std::path::Path, json: bool) -> ToolResult<String> {
+    if !dir.is_dir() {
+        return Err(ToolError::io(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    if dir.join("yev-package.json").is_file() {
+        let verified = verify_package_dir(dir, None, None).map_err(ToolError::refused)?;
+        let total: u64 = verified.files.iter().map(|f| f.size).sum();
+        if json {
+            let files: Vec<String> = verified
+                .files
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{{\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{}}}",
+                        json_escape(&f.path),
+                        f.sha256,
+                        f.size
+                    )
+                })
+                .collect();
+            return Ok(format!(
+                "{{\"kind\":\"package\",\"name\":\"{}\",\"version\":\"{}\",\"entry\":\"{}\",\"entry_hash\":\"{}\",\"signer\":{},\"files\":[{}],\"total_bytes\":{}}}\n",
+                json_escape(&verified.meta.name),
+                json_escape(&verified.meta.version),
+                json_escape(&verified.meta.entry),
+                verified.meta.entry_hash.as_deref().unwrap_or(""),
+                verified
+                    .signer
+                    .as_ref()
+                    .map(|s| format!("\"{s}\""))
+                    .unwrap_or_else(|| "null".to_string()),
+                files.join(","),
+                total
+            ));
+        }
+        let mut out = format!(
+            "package {} {}\nentry: {}\nfiles: {} ({total} bytes)\n",
+            verified.meta.name,
+            verified.meta.version,
+            verified.meta.entry,
+            verified.files.len()
+        );
+        match &verified.signer {
+            Some(key) => out.push_str(&format!(
+                "signer: ed25519 {} ({key}) — signature verified\n",
+                key_fingerprint(key)
+            )),
+            None => out.push_str("signer: unsigned (file hashes verified)\n"),
+        }
+        for f in &verified.files {
+            out.push_str(&format!(
+                "  {} ({} bytes, sha256 {})\n",
+                f.path, f.size, f.sha256
+            ));
+        }
+        return Ok(out);
+    }
+    let manifest = read_manifest(dir).map_err(ToolError::io)?;
+    validate_manifest_basic(&manifest, false).map_err(ToolError::io)?;
+    let entry_bytes = std::fs::read(dir.join(&manifest.entry)).unwrap_or_default();
+    let files = collect_package_files(dir, false).map_err(ToolError::io)?;
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let extra = vec![dir.join("yev-registry")];
+    let resolved = resolve_dependency_graph(&manifest, &extra);
+    let has_lock = dir.join("yev.lock").is_file();
+    if json {
+        let deps: Vec<String> = manifest
+            .dependencies
+            .iter()
+            .map(|(n, v)| {
+                let signer = resolved
+                    .as_ref()
+                    .ok()
+                    .and_then(|deps| deps.iter().find(|p| &p.name == n))
+                    .and_then(|p| p.signer.clone());
+                format!(
+                    "{{\"name\":\"{}\",\"version\":\"{}\",\"signer\":{}}}",
+                    json_escape(n),
+                    json_escape(v),
+                    signer
+                        .map(|s| format!("\"{s}\""))
+                        .unwrap_or_else(|| "null".to_string())
+                )
+            })
+            .collect();
+        return Ok(format!(
+            "{{\"kind\":\"project\",\"name\":\"{}\",\"version\":\"{}\",\"entry\":\"{}\",\"entry_hash\":\"{}\",\"entry_sha256\":\"{}\",\"license\":{},\"repository\":{},\"dependencies\":[{}],\"dependencies_resolved\":{},\"publishable_files\":{},\"publishable_bytes\":{},\"lockfile\":{}}}\n",
+            json_escape(&manifest.name),
+            json_escape(&manifest.version),
+            json_escape(&manifest.entry),
+            fnv_hash(&entry_bytes),
+            sha256_hex(&entry_bytes),
+            manifest
+                .license
+                .as_ref()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .unwrap_or_else(|| "null".to_string()),
+            manifest
+                .repository
+                .as_ref()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .unwrap_or_else(|| "null".to_string()),
+            deps.join(","),
+            resolved.is_ok(),
+            files.len(),
+            total,
+            has_lock
+        ));
+    }
+    let mut out = format!(
+        "project {} {}\nentry: {} (hash {}, sha256 {})\n",
+        manifest.name,
+        manifest.version,
+        manifest.entry,
+        fnv_hash(&entry_bytes),
+        sha256_hex(&entry_bytes)
+    );
+    if let Some(license) = &manifest.license {
+        out.push_str(&format!("license: {license}\n"));
+    }
+    if let Some(repository) = &manifest.repository {
+        out.push_str(&format!("repository: {repository}\n"));
+    }
+    out.push_str(&format!(
+        "publishable files: {} ({total} bytes)\nlockfile: {}\ndependencies: {}\n",
+        files.len(),
+        if has_lock { "yev.lock present" } else { "none" },
+        manifest.dependencies.len()
+    ));
+    for (name, version) in &manifest.dependencies {
+        let note = match &resolved {
+            Ok(deps) => match deps.iter().find(|p| &p.name == name) {
+                Some(pkg) => match &pkg.signer {
+                    Some(key) => format!("signed by {}", key_fingerprint(key)),
+                    None => "unsigned".to_string(),
+                },
+                None => "not resolved".to_string(),
+            },
+            Err(_) => "unresolved".to_string(),
+        };
+        out.push_str(&format!("  {name} {version} ({note})\n"));
+    }
+    if let Err(e) = &resolved {
+        out.push_str(&format!("dependency resolution: {e}\n"));
+    }
+    Ok(out)
+}
+
+/// `yevc generate <module|test|example> <name> [project-dir]`:
+/// scaffold one file (plus its .expected for a test). Never
+/// overwrites an existing file.
+pub fn generate_file(project: &std::path::Path, kind: &str, name: &str) -> ToolResult<Vec<String>> {
+    let valid_ident = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_ident {
+        return Err(ToolError::io(format!(
+            "invalid name `{name}` (letters, digits, `_`; must not start with a digit)"
+        )));
+    }
+    if !project.join("yev.toml").is_file() {
+        return Err(ToolError::io(format!(
+            "{} is not a YEV project (no yev.toml); run `yevc init` first",
+            project.display()
+        )));
+    }
+    let files: Vec<(String, String)> = match kind {
+        "module" => vec![(
+            format!("src/{name}.yev"),
+            format!(
+                "// {name} module.\n\nfn {name}_ready() -> Bool {{\n    return true;\n}}\n"
+            ),
+        )],
+        "test" => vec![
+            (
+                format!("tests/{name}.yev"),
+                format!(
+                    "fn main() -> Int {{\n    println(\"{name} ok\");\n    return 0;\n}}\n"
+                ),
+            ),
+            (format!("tests/{name}.expected"), format!("{name} ok\n")),
+        ],
+        "example" => vec![(
+            format!("examples/{name}.yev"),
+            format!(
+                "// {name} example.\nfn main() -> Int {{\n    println(\"{name}\");\n    return 0;\n}}\n"
+            ),
+        )],
+        other => {
+            return Err(ToolError::io(format!(
+                "unknown generate kind `{other}` (module, test or example)"
+            )))
+        }
+    };
+    for (rel, _) in &files {
+        if project.join(rel).exists() {
+            return Err(ToolError::refused(format!(
+                "{} already exists; refusing to overwrite",
+                project.join(rel).display()
+            )));
+        }
+    }
+    let mut created = Vec::new();
+    for (rel, content) in &files {
+        let path = project.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::io(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&path, content)
+            .map_err(|e| ToolError::io(format!("cannot write {}: {e}", path.display())))?;
+        created.push(path.display().to_string());
+    }
+    Ok(created)
+}
+
+/// Deterministic ustar archive bytes (mtime 0, uid/gid 0, mode
+/// 0644): the same inputs always produce the same archive, so its
+/// SHA-256 is a stable package identity.
+pub fn tar_bytes(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    fn put(dst: &mut [u8], text: &str) {
+        dst[..text.len()].copy_from_slice(text.as_bytes());
+    }
+    let mut out = Vec::new();
+    for (name, data) in entries {
+        if !safe_package_path(name) {
+            return Err(format!("unsafe archive path `{name}`"));
+        }
+        let (prefix, short) = if name.len() <= 100 {
+            ("", name.as_str())
+        } else {
+            // ustar prefix split at a '/' boundary.
+            let mut split = None;
+            for (i, c) in name.char_indices() {
+                if c == '/' && i <= 155 && name.len() - i - 1 <= 100 {
+                    split = Some(i);
+                }
+            }
+            let Some(i) = split else {
+                return Err(format!("archive path `{name}` is too long for ustar"));
+            };
+            (&name[..i], &name[i + 1..])
+        };
+        let mut header = [0u8; 512];
+        put(&mut header[0..100], short);
+        put(&mut header[100..108], "0000644\0");
+        put(&mut header[108..116], "0000000\0");
+        put(&mut header[116..124], "0000000\0");
+        put(&mut header[124..136], &format!("{:011o}\0", data.len()));
+        put(&mut header[136..148], "00000000000\0");
+        header[156] = b'0';
+        put(&mut header[257..263], "ustar\0");
+        put(&mut header[263..265], "00");
+        put(&mut header[265..297], "yev");
+        put(&mut header[297..329], "yev");
+        if !prefix.is_empty() {
+            put(&mut header[345..500], prefix);
+        }
+        // Checksum: sum with the checksum field as spaces.
+        for b in &mut header[148..156] {
+            *b = b' ';
+        }
+        let sum: u32 = header.iter().map(|b| *b as u32).sum();
+        put(&mut header[148..156], &format!("{sum:06o}\0 "));
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        let pad = (512 - data.len() % 512) % 512;
+        out.resize(out.len() + pad, 0);
+    }
+    out.resize(out.len() + 1024, 0);
+    Ok(out)
+}
+
+pub struct PackageReport {
+    pub archive: std::path::PathBuf,
+    pub files: usize,
+    pub bytes: usize,
+    pub sha256: String,
+    pub signer: Option<String>,
+}
+
+/// `yevc package`: bundle a project into a deterministic
+/// `<name>-<version>.tar` containing exactly the publishable files
+/// plus yev-package.json / yev-files.json (signed when a key is
+/// given) — the same content `publish` would put in a registry,
+/// as one file. Extracting it yields a verifiable package dir.
+pub fn package_project(
+    dir: &std::path::Path,
+    out: Option<&std::path::Path>,
+    sign_key: Option<&std::path::Path>,
+) -> ToolResult<PackageReport> {
+    if !dir.is_dir() {
+        return Err(ToolError::io(format!(
+            "{} is not a project directory",
+            dir.display()
+        )));
+    }
+    let manifest = read_manifest(dir).map_err(ToolError::io)?;
+    validate_manifest_basic(&manifest, true).map_err(ToolError::io)?;
+    let seed = match sign_key {
+        Some(key_path) => Some(load_signing_seed(key_path).map_err(ToolError::io)?),
+        None => None,
+    };
+    let archive = out.map(|p| p.to_path_buf()).unwrap_or_else(|| {
+        dir.join("build")
+            .join(format!("{}-{}.tar", manifest.name, manifest.version))
+    });
+    // The archive itself must not be packaged on a re-run when the
+    // output lives inside the project outside build/.
+    let archive_rel = archive
+        .strip_prefix(dir)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+    let mut files = collect_package_files(dir, false).map_err(ToolError::io)?;
+    if let Some(rel) = &archive_rel {
+        files.retain(|f| &f.path != rel);
+    }
+    if !files.iter().any(|f| f.path == manifest.entry) {
+        return Err(ToolError::io(format!(
+            "entry {} is not among the publishable files",
+            manifest.entry
+        )));
+    }
+    let entry_bytes = std::fs::read(dir.join(&manifest.entry))
+        .map_err(|e| ToolError::io(format!("cannot read entry: {e}")))?;
+    let entry_hash = fnv_hash(&entry_bytes);
+    let signature = seed.as_ref().map(|seed| {
+        sign_package(
+            seed,
+            &manifest.name,
+            &manifest.version,
+            &manifest.entry,
+            &entry_hash,
+            &files,
+        )
+    });
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for f in &files {
+        let bytes = std::fs::read(dir.join(&f.path))
+            .map_err(|e| ToolError::io(format!("cannot read {}: {e}", f.path)))?;
+        entries.push((f.path.clone(), bytes));
+    }
+    entries.push((
+        "yev-package.json".to_string(),
+        package_meta_json(
+            &manifest.name,
+            &manifest.version,
+            &manifest.entry,
+            &entry_hash,
+            &files,
+            signature.as_ref(),
+        )
+        .into_bytes(),
+    ));
+    entries.push((
+        "yev-files.json".to_string(),
+        format!("{{\"files\":{}}}\n", package_files_json(&files)).into_bytes(),
+    ));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let bytes = tar_bytes(&entries).map_err(ToolError::io)?;
+    if let Some(parent) = archive.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::io(format!("cannot create {}: {e}", parent.display())))?;
+        }
+    }
+    std::fs::write(&archive, &bytes)
+        .map_err(|e| ToolError::io(format!("cannot write {}: {e}", archive.display())))?;
+    Ok(PackageReport {
+        sha256: sha256_hex(&bytes),
+        bytes: bytes.len(),
+        files: files.len(),
+        signer: signature.map(|s| s.public_key),
+        archive,
+    })
+}
+
+/// `yevc sign <target> --key <file>`:
+/// - a package directory (yev-package.json present): re-sign its
+///   metadata in place after checking the files still match;
+/// - a project directory: write signed yev-package.json +
+///   yev-files.json in place (strict: secrets/symlinks refuse);
+/// - a plain file: write a detached `<file>.sig.json` Ed25519
+///   signature over the file's SHA-256.
+///
+/// Every path verifies the result before reporting success.
+pub fn sign_target(target: &std::path::Path, key: &std::path::Path) -> ToolResult<String> {
+    let seed = load_signing_seed(key).map_err(ToolError::io)?;
+    if target.is_file() {
+        let bytes = std::fs::read(target)
+            .map_err(|e| ToolError::io(format!("cannot read {}: {e}", target.display())))?;
+        let digest = sha256_hex(&bytes);
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let payload = format!("yev-file-sig v1\n{name}\n{digest}\n");
+        let public_key = hex_encode(&ed25519_public_key(&seed));
+        let signature = hex_encode(&ed25519_sign(&seed, payload.as_bytes()));
+        let sig_path = std::path::PathBuf::from(format!("{}.sig.json", target.display()));
+        let json = format!(
+            "{{\"format\":\"yev-file-sig 1\",\"file\":\"{}\",\"sha256\":\"{digest}\",\"signing-alg\":\"ed25519\",\"signing-public-key\":\"{public_key}\",\"signature\":\"{signature}\"}}\n",
+            json_escape(&name)
+        );
+        std::fs::write(&sig_path, json)
+            .map_err(|e| ToolError::io(format!("cannot write {}: {e}", sig_path.display())))?;
+        let public: [u8; 32] = hex_decode(&public_key).unwrap().try_into().unwrap();
+        let sig: [u8; 64] = hex_decode(&signature).unwrap().try_into().unwrap();
+        if !ed25519_verify(&public, payload.as_bytes(), &sig) {
+            return Err(ToolError::io("internal error: signature did not verify"));
+        }
+        return Ok(format!(
+            "signed {} -> {} (ed25519 {}, sha256 {digest})",
+            target.display(),
+            sig_path.display(),
+            key_fingerprint(&public_key)
+        ));
+    }
+    if !target.is_dir() {
+        return Err(ToolError::io(format!(
+            "{} is not a file or directory",
+            target.display()
+        )));
+    }
+    let (name, version, entry, files) = if target.join("yev-package.json").is_file() {
+        let text = std::fs::read_to_string(target.join("yev-package.json"))
+            .map_err(|e| ToolError::io(format!("cannot read yev-package.json: {e}")))?;
+        let meta = parse_package_meta(&text).map_err(ToolError::io)?;
+        let files = collect_package_files(target, true).map_err(ToolError::refused)?;
+        if let Some(listed) = &meta.files {
+            if *listed != files {
+                return Err(ToolError::refused(
+                    "package files no longer match yev-package.json; refusing to sign a modified package (re-package or re-publish it)",
+                ));
+            }
+        }
+        (meta.name, meta.version, meta.entry, files)
+    } else {
+        let manifest = read_manifest(target).map_err(ToolError::io)?;
+        validate_manifest_basic(&manifest, true).map_err(ToolError::io)?;
+        let files = collect_package_files(target, true).map_err(ToolError::refused)?;
+        (manifest.name, manifest.version, manifest.entry, files)
+    };
+    if !files.iter().any(|f| f.path == entry) {
+        return Err(ToolError::io(format!(
+            "entry {entry} is not among the package files"
+        )));
+    }
+    let entry_bytes = std::fs::read(target.join(&entry))
+        .map_err(|e| ToolError::io(format!("cannot read entry {entry}: {e}")))?;
+    let entry_hash = fnv_hash(&entry_bytes);
+    let signature = sign_package(&seed, &name, &version, &entry, &entry_hash, &files);
+    let meta = package_meta_json(
+        &name,
+        &version,
+        &entry,
+        &entry_hash,
+        &files,
+        Some(&signature),
+    );
+    std::fs::write(target.join("yev-package.json"), meta)
+        .map_err(|e| ToolError::io(format!("cannot write yev-package.json: {e}")))?;
+    std::fs::write(
+        target.join("yev-files.json"),
+        format!("{{\"files\":{}}}\n", package_files_json(&files)),
+    )
+    .map_err(|e| ToolError::io(format!("cannot write yev-files.json: {e}")))?;
+    let verified = verify_package_dir(target, Some(&name), Some(&version))
+        .map_err(|e| ToolError::io(format!("signed package did not verify: {e}")))?;
+    Ok(format!(
+        "signed {name} {version} in {} (ed25519 {}, {} files, verified)",
+        target.display(),
+        key_fingerprint(&verified.signer.unwrap_or_default()),
+        verified.files.len()
+    ))
+}

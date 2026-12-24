@@ -1,0 +1,439 @@
+// YEV standard library: concurrency (written in YEV, spec 20.10).
+//
+// Built only on the language primitives `spawn`/`Task<T>.join()` and
+// bounded MPMC `Channel<T>` — no runtime support beyond those.
+//
+//   let counter = mutex_new(0);
+//   mutex_with(counter, |v: Int| -> (Int, Int) { return (v + 1, v + 1); });
+//
+// Types provided:
+//   Mutex<T>      mutual exclusion over a value: the value itself
+//                 travels through a capacity-1 channel, so holding
+//                 the lock *is* holding the value. `mutex_lock`
+//                 blocks until the previous holder unlocks.
+//   AtomicInt     sequentially-consistent integer cell
+//                 (load/store/fetch_add/fetch_sub/compare_exchange).
+//   AtomicBool    the same for Bool.
+//   Semaphore     counting semaphore (acquire/release/try_acquire).
+//   TaskGroup<T>  a set of spawned tasks joined together, in spawn
+//                 order.
+//   Stream<T>     a producer/consumer sequence over a channel:
+//                 next/collect/map/filter/range/from_list.
+//
+// Honest limits: AtomicInt/AtomicBool/Semaphore are mutex/channel
+// backed, not lock-free hardware atomics — they give the same
+// observable semantics (each operation is indivisible and
+// sequentially consistent) at blocking cost. There is no
+// cancellation: a spawned task always runs to completion, and
+// `task_group_join` waits for every task. Forgetting `mutex_unlock`
+// (or unlocking twice) deadlocks/errors exactly like forgetting to
+// release any lock; prefer `mutex_with`, which cannot forget.
+// There is no parallel-map helper: YEV fn values are move-only, so a
+// library cannot duplicate one closure into N spawned tasks; spawn
+// each task at the call site (each closure literal captures its own
+// inputs) and collect them with TaskGroup.
+// ---------- Mutex<T> ----------
+struct Mutex<T> {
+    inner: Channel<T>,
+}
+
+fn mutex_new<T>(value: T) -> Mutex<T> {
+    let ch: Channel<T> = channel(1);
+    ch.send(value);
+    return Mutex { inner: ch };
+}
+
+// Block until the lock is free, then take the value out. The caller
+// must return it with mutex_unlock (possibly modified).
+fn mutex_lock<T>(m: Mutex<T>) -> T {
+    match m.inner.recv() {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            // The channel is only closed if someone closed the
+            // mutex's inner channel directly; that is a bug, and
+            // there is no value to return. Loop rather than invent
+            // one: recv on a closed, drained channel returns None
+            // immediately, so this spins — visible, never silent
+            // data corruption. (Documented misuse, not a path
+            // mutex_with can take.)
+            while true {
+                sleep_ms(1000);
+            }
+            return mutex_lock(m);
+        },
+    };
+}
+
+// Return the value, releasing the lock. Returns false when the lock
+// was not held (the slot was already full) — the value is dropped
+// in that case, so a double unlock is reported, not hidden.
+fn mutex_unlock<T>(m: Mutex<T>, value: T) -> Bool {
+    match m.inner.try_send(value) {
+        Ok(u) => {
+            return true;
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+// Non-blocking lock: Some(value) when free, None when held.
+fn mutex_try_lock<T>(m: Mutex<T>) -> Option<T> {
+    return m.inner.try_recv();
+}
+
+fn mutex_is_locked<T>(m: Mutex<T>) -> Bool {
+    return m.inner.len() == 0;
+}
+
+// Run `f` with the locked value: f returns (new value, result).
+// The lock is always released, even though f cannot fail here.
+fn mutex_with<T, R>(m: Mutex<T>, f: fn(T) -> (T, R)) -> R {
+    let value: T = mutex_lock(m);
+    let (new_value, result) = f(value);
+    mutex_unlock(m, new_value);
+    return result;
+}
+
+// Read the value without changing it (still takes the lock, so the
+// read is consistent with concurrent writers). Only for copyable
+// scalars: the value is put back unchanged.
+fn mutex_peek_int(m: Mutex<Int>) -> Int {
+    return mutex_with(m, |v: Int| -> (Int, Int) {
+    return (v, v);
+});
+}
+
+// ---------- AtomicInt / AtomicBool ----------
+// Mutex-backed cells: every operation below is one critical
+// section, hence indivisible and sequentially consistent.
+struct AtomicInt {
+    cell: Mutex<Int>,
+}
+
+fn atomic_int_new(value: Int) -> AtomicInt {
+    return AtomicInt { cell: mutex_new(value) };
+}
+
+fn atomic_int_load(a: AtomicInt) -> Int {
+    return mutex_peek_int(a.cell);
+}
+
+fn atomic_int_store(a: AtomicInt, value: Int) -> Unit {
+    mutex_with(a.cell, |old: Int| -> (Int, Int) {
+    return (value, old);
+});
+}
+
+// Add `delta`, return the previous value.
+fn atomic_int_fetch_add(a: AtomicInt, delta: Int) -> Int {
+    return mutex_with(a.cell, |old: Int| -> (Int, Int) {
+    return (old + delta, old);
+});
+}
+
+fn atomic_int_fetch_sub(a: AtomicInt, delta: Int) -> Int {
+    return atomic_int_fetch_add(a, 0 - delta);
+}
+
+// Replace with `desired` only when the current value is `expected`;
+// returns the previous value either way (success iff it equals
+// `expected`), like a hardware compare_exchange.
+fn atomic_int_compare_exchange(a: AtomicInt, expected: Int, desired: Int) -> Int {
+    return mutex_with(a.cell, |old: Int| -> (Int, Int) {
+    if old == expected {
+        return (desired, old);
+    }
+    return (old, old);
+});
+}
+
+struct AtomicBool {
+    cell: Mutex<Bool>,
+}
+
+fn atomic_bool_new(value: Bool) -> AtomicBool {
+    return AtomicBool { cell: mutex_new(value) };
+}
+
+fn atomic_bool_load(a: AtomicBool) -> Bool {
+    return mutex_with(a.cell, |v: Bool| -> (Bool, Bool) {
+    return (v, v);
+});
+}
+
+fn atomic_bool_store(a: AtomicBool, value: Bool) -> Unit {
+    mutex_with(a.cell, |old: Bool| -> (Bool, Bool) {
+    return (value, old);
+});
+}
+
+// Set to `value`, return the previous value.
+fn atomic_bool_swap(a: AtomicBool, value: Bool) -> Bool {
+    return mutex_with(a.cell, |old: Bool| -> (Bool, Bool) {
+    return (value, old);
+});
+}
+
+// ---------- Semaphore ----------
+// `permits` tokens in a channel: acquire takes one (blocking),
+// release returns one. Releasing more than the initial count is
+// reported (false) instead of silently growing the semaphore.
+struct Semaphore {
+    tokens: Channel<Int>,
+    permits: Int,
+}
+
+fn semaphore_new(permits: Int) -> Semaphore {
+    var n: Int = permits;
+    if n < 1 {
+        n = 1;
+    }
+    let ch: Channel<Int> = channel(n);
+    var i: Int = 0;
+    while i < n {
+        ch.send(1);
+        i += 1;
+    }
+    return Semaphore { tokens: ch, permits: n };
+}
+
+fn semaphore_acquire(s: Semaphore) -> Unit {
+    s.tokens.recv();
+}
+
+fn semaphore_try_acquire(s: Semaphore) -> Bool {
+    match s.tokens.try_recv() {
+        Some(v) => {
+            return true;
+        },
+        None => {
+            return false;
+        },
+    };
+}
+
+fn semaphore_release(s: Semaphore) -> Bool {
+    match s.tokens.try_send(1) {
+        Ok(u) => {
+            return true;
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+fn semaphore_available(s: Semaphore) -> Int {
+    return s.tokens.len();
+}
+
+// ---------- TaskGroup<T> ----------
+struct TaskGroup<T> {
+    tasks: List<Task<T>>,
+}
+
+fn task_group_new<T>() -> TaskGroup<T> {
+    return TaskGroup { tasks: [] };
+}
+
+fn task_group_add<T>(g: &mut TaskGroup<T>, task: Task<T>) -> Unit {
+    g.tasks.push(task);
+}
+
+// Spawn `f` as a member of the group.
+fn task_group_spawn<T>(g: &mut TaskGroup<T>, f: fn() -> T) -> Unit {
+    g.tasks.push(spawn(|| -> T {
+    return f();
+}));
+}
+
+fn task_group_len<T>(g: &TaskGroup<T>) -> Int {
+    return g.tasks.len();
+}
+
+// Join every task, returning results in spawn order (not completion
+// order). Blocks until the slowest task finishes; no cancellation.
+fn task_group_join<T>(g: TaskGroup<T>) -> List<T> {
+    var tasks: List<Task<T>> = g.tasks;
+    var results: List<T> = [];
+    while tasks.len() > 0 {
+        let next = tasks.remove(0);
+        match next {
+            Some(task) => {
+                results.push(task.join());
+            },
+            None => {},
+        };
+    }
+    return results;
+}
+
+// ---------- Stream<T> ----------
+// A stream is one end of a channel plus the convention that the
+// producer closes it when done: `stream_next` then returns None
+// once drained. Producers run on spawned tasks (stream_range,
+// stream_from_list, stream_map, stream_filter), so a slow consumer
+// gets backpressure from the bounded buffer, never unbounded memory.
+struct Stream<T> {
+    inner: Channel<T>,
+}
+
+fn stream_new<T>(capacity: Int) -> Stream<T> {
+    var cap: Int = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    return Stream { inner: channel(cap) };
+}
+
+// Send one item; false when the stream is already closed.
+fn stream_send<T>(s: Stream<T>, value: T) -> Bool {
+    match s.inner.send(value) {
+        Ok(u) => {
+            return true;
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+fn stream_close<T>(s: Stream<T>) -> Bool {
+    return s.inner.close();
+}
+
+// Next item, blocking; None once closed and drained.
+fn stream_next<T>(s: Stream<T>) -> Option<T> {
+    return s.inner.recv();
+}
+
+fn stream_try_next<T>(s: Stream<T>) -> Option<T> {
+    return s.inner.try_recv();
+}
+
+// Drain the stream to a list (blocks until the producer closes).
+fn stream_collect<T>(s: Stream<T>) -> List<T> {
+    var out: List<T> = [];
+    var done: Bool = false;
+    while !done {
+        match s.inner.recv() {
+            Some(v) => out.push(v),
+            None => {
+                done = true;
+            },
+        };
+    }
+    return out;
+}
+
+// Fold the whole stream in the calling thread.
+fn stream_fold<T, R>(s: Stream<T>, init: R, f: fn(R, T) -> R) -> R {
+    var acc: R = init;
+    var done: Bool = false;
+    while !done {
+        match s.inner.recv() {
+            Some(v) => {
+                acc = f(acc, v);
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return acc;
+}
+
+// A stream of the list's items, produced on a spawned task.
+fn stream_from_list<T>(xs: List<T>, capacity: Int) -> Stream<T> {
+    let s: Stream<T> = stream_new(capacity);
+    let out: Channel<T> = s.inner;
+    spawn(|| -> Int {
+    var rest: List<T> = xs;
+    var sent: Int = 0;
+    while rest.len() > 0 {
+        let next = rest.remove(0);
+        match next {
+            Some(x) => {
+                out.send(x);
+                sent += 1;
+            },
+            None => {},
+        };
+    }
+    out.close();
+    return sent;
+});
+    return s;
+}
+
+// A stream of `from, from+1, ..., to-1` (empty when from >= to).
+fn stream_range(from: Int, to: Int, capacity: Int) -> Stream<Int> {
+    let s: Stream<Int> = stream_new(capacity);
+    let out: Channel<Int> = s.inner;
+    spawn(|| -> Int {
+    var i: Int = from;
+    while i < to {
+        out.send(i);
+        i += 1;
+    }
+    out.close();
+    return i;
+});
+    return s;
+}
+
+// Transform each item on a spawned task; closing propagates.
+fn stream_map<T, R>(s: Stream<T>, f: fn(T) -> R, capacity: Int) -> Stream<R> {
+    let mapped: Stream<R> = stream_new(capacity);
+    let input: Channel<T> = s.inner;
+    let out: Channel<R> = mapped.inner;
+    spawn(|| -> Int {
+    var sent: Int = 0;
+    var done: Bool = false;
+    while !done {
+        match input.recv() {
+            Some(v) => {
+                out.send(f(v));
+                sent += 1;
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    out.close();
+    return sent;
+});
+    return mapped;
+}
+
+// Keep only items the predicate accepts, on a spawned task.
+fn stream_filter<T>(s: Stream<T>, keep: fn(&T) -> Bool, capacity: Int) -> Stream<T> {
+    let filtered: Stream<T> = stream_new(capacity);
+    let input: Channel<T> = s.inner;
+    let out: Channel<T> = filtered.inner;
+    spawn(|| -> Int {
+    var sent: Int = 0;
+    var done: Bool = false;
+    while !done {
+        match input.recv() {
+            Some(v) => {
+                if keep(&v) {
+                    out.send(v);
+                    sent += 1;
+                }
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    out.close();
+    return sent;
+});
+    return filtered;
+}

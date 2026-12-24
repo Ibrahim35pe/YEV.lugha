@@ -1,0 +1,1196 @@
+// YEV standard library: embedded table database (written in YEV).
+//
+// A Db holds named tables; a table has named columns and rows of
+// DbValue cells (null / bool / int / float / text). Queries are
+// built with db_query + db_where / db_select_cols / db_order_by /
+// db_limit / db_offset and run with db_run -- a small, typed,
+// in-process equivalent of
+//   SELECT cols FROM t WHERE col OP value ORDER BY col DESC
+//   LIMIT n OFFSET m
+// There is deliberately no SQL text parser: the builder cannot be
+// injected into, and a misspelled column is reported in
+// DbResult.error instead of silently returning no rows.
+//
+// Persistence (db_save / db_load) is a documented line format:
+//   YEVDB1
+//   TABLE<TAB>name<TAB>col<TAB>col...
+//   ROW<TAB>cell<TAB>cell...        (one per row, after its TABLE)
+// Cells are tagged: N (null), B0/B1, I<decimal>, F<sign>:<exp>:
+// <mantissa> (exact IEEE-754 decomposition, so floats round-trip
+// bit-for-bit; Fnan / Finf / F-inf for the specials), T<text>.
+// Names and text are escaped (\\, \t, \n, \r, \0), so any byte
+// string round-trips. This is a whole-database snapshot format,
+// not a WAL: db_save rewrites the file, there are no transactions
+// and no concurrent writers. Loading a malformed file returns
+// None rather than a half-built database.
+
+const DB_NULL: Int = 0;
+const DB_BOOL: Int = 1;
+const DB_INT: Int = 2;
+const DB_FLOAT: Int = 3;
+const DB_TEXT: Int = 4;
+
+const DB_OP_EQ: Int = 0;
+const DB_OP_NE: Int = 1;
+const DB_OP_LT: Int = 2;
+const DB_OP_LE: Int = 3;
+const DB_OP_GT: Int = 4;
+const DB_OP_GE: Int = 5;
+// Text substring test (false unless both sides are text).
+const DB_OP_CONTAINS: Int = 6;
+
+struct DbValue {
+    kind: Int,
+    i: Int,
+    f: Float,
+    s: String,
+    b: Bool
+}
+struct DbTable {
+    name: String,
+    columns: List<String>,
+    rows: List<List<DbValue> >
+}
+struct Db {
+    tables: List<DbTable>
+}
+struct DbQuery {
+    table: String,
+    select_cols: List<String>,
+    has_where: Bool,
+    where_col: String,
+    where_op: Int,
+    where_value: DbValue,
+    has_order: Bool,
+    order_col: String,
+    order_desc: Bool,
+    limit: Int,
+    offset: Int
+}
+struct DbResult {
+    ok: Bool,
+    error: String,
+    columns: List<String>,
+    rows: List<List<DbValue> >
+}
+
+// ---- values ----
+
+fn db_null() -> DbValue {
+    return DbValue { kind: DB_NULL, i: 0, f: 0.0, s: "", b: false };
+}
+fn db_bool(v: Bool) -> DbValue {
+    return DbValue { kind: DB_BOOL, i: 0, f: 0.0, s: "", b: v };
+}
+fn db_int(v: Int) -> DbValue {
+    return DbValue { kind: DB_INT, i: v, f: 0.0, s: "", b: false };
+}
+fn db_float(v: Float) -> DbValue {
+    return DbValue { kind: DB_FLOAT, i: 0, f: v, s: "", b: false };
+}
+fn db_text(v: &String) -> DbValue {
+    return DbValue {
+        kind: DB_TEXT, i: 0, f: 0.0, s: v.slice(0, v.len()), b: false
+    };
+}
+fn db_copy_value(v: &DbValue) -> DbValue {
+    return DbValue {
+        kind: v.kind, i: v.i, f: v.f,
+        s: v.s.slice(0, v.s.len()), b: v.b
+    };
+}
+fn db_is_null(v: &DbValue) -> Bool {
+    return v.kind == DB_NULL;
+}
+fn db_is_number(v: &DbValue) -> Bool {
+    return v.kind == DB_INT || v.kind == DB_FLOAT;
+}
+fn db_as_float(v: &DbValue) -> Float {
+    if v.kind == DB_INT {
+        return toFloat(v.i);
+    }
+    if v.kind == DB_FLOAT {
+        return v.f;
+    }
+    return 0.0 / 0.0;
+}
+fn db_kind_name(kind: Int) -> String {
+    if kind == DB_NULL { return "null"; }
+    if kind == DB_BOOL { return "bool"; }
+    if kind == DB_INT { return "int"; }
+    if kind == DB_FLOAT { return "float"; }
+    if kind == DB_TEXT { return "text"; }
+    return "unknown";
+}
+fn db_is_nan(x: Float) -> Bool {
+    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+}
+// Display form: null -> "NULL", bool -> "true"/"false", float ->
+// up to 6 fractional digits with trailing zeros trimmed (display
+// only; db_save keeps full precision), text as itself.
+fn db_value_to_string(v: &DbValue) -> String {
+    if v.kind == DB_NULL {
+        return "NULL";
+    }
+    if v.kind == DB_BOOL {
+        if v.b {
+            return "true";
+        }
+        return "false";
+    }
+    if v.kind == DB_INT {
+        return to_string(v.i);
+    }
+    if v.kind == DB_TEXT {
+        return v.s.slice(0, v.s.len());
+    }
+    if v.kind == DB_FLOAT {
+        if db_is_nan(v.f) {
+            return "nan";
+        }
+        if v.f * 2.0 == v.f && v.f != 0.0 {
+            if v.f > 0.0 {
+                return "inf";
+            }
+            return "-inf";
+        }
+        var sign = "";
+        var x = v.f;
+        if x < 0.0 {
+            sign = "-";
+            x = 0.0 - x;
+        }
+        if x >= 1000000000000000.0 {
+            // Scientific display beyond 1e15: d.dddddd e<exp>.
+            var mantissa = x;
+            var exp = 0;
+            while mantissa >= 10.0 {
+                mantissa = mantissa / 10.0;
+                exp = exp + 1;
+            }
+            let scaled = toInt(mantissa * 1000000.0 + 0.5);
+            var whole = scaled / 1000000;
+            var frac = scaled % 1000000;
+            if whole >= 10 {
+                whole = 1;
+                frac = 0;
+                exp = exp + 1;
+            }
+            var out = sign + to_string(whole) + ".";
+            var digits: List<Int> = [];
+            var i = 0;
+            while i < 6 {
+                digits.push(frac % 10);
+                frac = frac / 10;
+                i = i + 1;
+            }
+            var j = 5;
+            while j >= 0 {
+                out += to_string(digits[j]);
+                j = j - 1;
+            }
+            return out + "e" + to_string(exp);
+        }
+        let units = toInt(x * 1000000.0 + 0.5);
+        let whole = units / 1000000;
+        var frac = units % 1000000;
+        if frac == 0 {
+            return sign + to_string(whole);
+        }
+        var digits: List<Int> = [];
+        var i = 0;
+        while i < 6 {
+            digits.push(frac % 10);
+            frac = frac / 10;
+            i = i + 1;
+        }
+        var last = 0;
+        while digits[last] == 0 {
+            last = last + 1;
+        }
+        var out = sign + to_string(whole) + ".";
+        var j = 5;
+        while j >= last {
+            out += to_string(digits[j]);
+            j = j - 1;
+        }
+        return out;
+    }
+    return "?";
+}
+// Total order for WHERE / ORDER BY: null < bool < number < text
+// across kinds; int and float compare numerically with each other
+// (so 2 == 2.0); NaN sorts after every other number and equals
+// only NaN here (a query order must be total, unlike IEEE).
+// Returns -1, 0 or 1.
+fn db_value_compare(a: &DbValue, b: &DbValue) -> Int {
+    if db_is_number(a) && db_is_number(b) {
+        let fa = db_as_float(a);
+        let fb = db_as_float(b);
+        let na = db_is_nan(fa);
+        let nb = db_is_nan(fb);
+        if na && nb {
+            return 0;
+        }
+        if na {
+            return 1;
+        }
+        if nb {
+            return 0 - 1;
+        }
+        if fa < fb {
+            return 0 - 1;
+        }
+        if fa > fb {
+            return 1;
+        }
+        // Equal as floats: an int above 2^53 can still differ from
+        // the float it rounded to; keep ints exact among themselves.
+        if a.kind == DB_INT && b.kind == DB_INT {
+            if a.i < b.i {
+                return 0 - 1;
+            }
+            if a.i > b.i {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    let rank_a = db_kind_rank(a.kind);
+    let rank_b = db_kind_rank(b.kind);
+    if rank_a != rank_b {
+        if rank_a < rank_b {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.kind == DB_BOOL {
+        if a.b == b.b {
+            return 0;
+        }
+        if b.b {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.kind == DB_TEXT {
+        return db_string_compare(&a.s, &b.s);
+    }
+    return 0;
+}
+fn db_kind_rank(kind: Int) -> Int {
+    if kind == DB_NULL { return 0; }
+    if kind == DB_BOOL { return 1; }
+    if kind == DB_INT || kind == DB_FLOAT { return 2; }
+    if kind == DB_TEXT { return 3; }
+    return 4;
+}
+fn db_string_compare(a: &String, b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) < b.byte_at(i) {
+            return 0 - 1;
+        }
+        if a.byte_at(i) > b.byte_at(i) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len() < b.len() {
+        return 0 - 1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+fn db_value_equals(a: &DbValue, b: &DbValue) -> Bool {
+    return db_value_compare(a, b) == 0;
+}
+fn db_contains(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    var start = 0;
+    while start + needle.len() <= haystack.len() {
+        var same = true;
+        var i = 0;
+        while i < needle.len() {
+            if haystack.byte_at(start + i) != needle.byte_at(i) {
+                same = false;
+                i = needle.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        if same {
+            return true;
+        }
+        start = start + 1;
+    }
+    return false;
+}
+// Does cell satisfy `cell OP value`? Unknown ops match nothing.
+fn db_matches(cell: &DbValue, op: Int, value: &DbValue) -> Bool {
+    if op == DB_OP_CONTAINS {
+        if cell.kind != DB_TEXT || value.kind != DB_TEXT {
+            return false;
+        }
+        return db_contains(&cell.s, &value.s);
+    }
+    let cmp = db_value_compare(cell, value);
+    if op == DB_OP_EQ { return cmp == 0; }
+    if op == DB_OP_NE { return cmp != 0; }
+    if op == DB_OP_LT { return cmp < 0; }
+    if op == DB_OP_LE { return cmp <= 0; }
+    if op == DB_OP_GT { return cmp > 0; }
+    if op == DB_OP_GE { return cmp >= 0; }
+    return false;
+}
+
+// ---- schema ----
+
+fn db_new() -> Db {
+    return Db { tables: [] };
+}
+fn db_table_index(db: &Db, name: &String) -> Int {
+    var i = 0;
+    while i < db.tables.len() {
+        if &db.tables[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn db_has_table(db: &Db, name: &String) -> Bool {
+    return db_table_index(db, name) >= 0;
+}
+fn db_table_names(db: &Db) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < db.tables.len() {
+        out.push(db.tables[i].name.slice(0, db.tables[i].name.len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn db_column_index_in(columns: &List<String>, name: &String) -> Int {
+    var i = 0;
+    while i < columns.len() {
+        if &columns[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Create a table. False (and no change) when the name is empty or
+// taken, there are no columns, or a column name repeats / is empty.
+fn db_create_table(db: &mut Db, name: &String,
+                   columns: List<String>) -> Bool {
+    if name.len() == 0 || columns.len() == 0 {
+        return false;
+    }
+    if db_has_table(db, name) {
+        return false;
+    }
+    var i = 0;
+    while i < columns.len() {
+        if columns[i].len() == 0 {
+            return false;
+        }
+        var j = i + 1;
+        while j < columns.len() {
+            if &columns[i] == &columns[j] {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var cols: List<String> = [];
+    var k = 0;
+    while k < columns.len() {
+        cols.push(columns[k].slice(0, columns[k].len()));
+        k = k + 1;
+    }
+    let table = DbTable {
+        name: name.slice(0, name.len()), columns: cols, rows: []
+    };
+    db.tables.push(table);
+    return true;
+}
+fn db_drop_table(db: &mut Db, name: &String) -> Bool {
+    let at = db_table_index(db, name);
+    if at < 0 {
+        return false;
+    }
+    db.tables.remove(at);
+    return true;
+}
+fn db_columns(db: &Db, table: &String) -> List<String> {
+    var out: List<String> = [];
+    let at = db_table_index(db, table);
+    if at >= 0 {
+        var i = 0;
+        while i < db.tables[at].columns.len() {
+            let col = db.tables[at].columns[i].slice(
+                0, db.tables[at].columns[i].len());
+            out.push(col);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+fn db_row_count(db: &Db, table: &String) -> Int {
+    let at = db_table_index(db, table);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return db.tables[at].rows.len();
+}
+
+// ---- rows ----
+
+// Append a row; false when the table is missing or the row width
+// differs from the column count (nothing is inserted then).
+fn db_insert(db: &mut Db, table: &String, row: List<DbValue>) -> Bool {
+    let at = db_table_index(db, table);
+    if at < 0 {
+        return false;
+    }
+    if row.len() != db.tables[at].columns.len() {
+        return false;
+    }
+    db.tables[at].rows.push(row);
+    return true;
+}
+fn db_get_cell(db: &Db, table: &String, row_index: Int,
+               column: &String) -> Option<DbValue> {
+    let at = db_table_index(db, table);
+    if at < 0 {
+        return Option::None;
+    }
+    let col = db_column_index_in(&db.tables[at].columns, column);
+    if col < 0 || row_index < 0
+        || row_index >= db.tables[at].rows.len() {
+        return Option::None;
+    }
+    return Option::Some(db_copy_value(&db.tables[at].rows[row_index][col]));
+}
+// Delete every row matching the condition; returns how many were
+// removed, or -1 when table/column do not exist.
+fn db_delete_where(db: &mut Db, table: &String, column: &String,
+                   op: Int, value: DbValue) -> Int {
+    let at = db_table_index(db, table);
+    if at < 0 {
+        return 0 - 1;
+    }
+    let col = db_column_index_in(&db.tables[at].columns, column);
+    if col < 0 {
+        return 0 - 1;
+    }
+    var removed = 0;
+    var i = db.tables[at].rows.len() - 1;
+    while i >= 0 {
+        if db_matches(&db.tables[at].rows[i][col], op, &value) {
+            db.tables[at].rows.remove(i);
+            removed = removed + 1;
+        }
+        i = i - 1;
+    }
+    return removed;
+}
+// Set set_column = set_value on every matching row; returns how
+// many rows changed, or -1 when a table/column does not exist.
+fn db_update_where(db: &mut Db, table: &String, where_col: &String,
+                   op: Int, where_value: DbValue, set_col: &String,
+                   set_value: DbValue) -> Int {
+    let at = db_table_index(db, table);
+    if at < 0 {
+        return 0 - 1;
+    }
+    let wcol = db_column_index_in(&db.tables[at].columns, where_col);
+    let scol = db_column_index_in(&db.tables[at].columns, set_col);
+    if wcol < 0 || scol < 0 {
+        return 0 - 1;
+    }
+    var changed = 0;
+    var i = 0;
+    while i < db.tables[at].rows.len() {
+        if db_matches(&db.tables[at].rows[i][wcol], op, &where_value) {
+            db.tables[at].rows[i][scol] = db_copy_value(&set_value);
+            changed = changed + 1;
+        }
+        i = i + 1;
+    }
+    return changed;
+}
+
+// ---- queries (builder) ----
+
+fn db_query(table: &String) -> DbQuery {
+    return DbQuery {
+        table: table.slice(0, table.len()),
+        select_cols: [],
+        has_where: false,
+        where_col: "",
+        where_op: DB_OP_EQ,
+        where_value: db_null(),
+        has_order: false,
+        order_col: "",
+        order_desc: false,
+        limit: 0 - 1,
+        offset: 0
+    };
+}
+// Restrict the returned columns (empty list = all columns, which
+// is also the default). Column order follows the list given.
+fn db_select_cols(q: DbQuery, columns: List<String>) -> DbQuery {
+    var out = q;
+    var cols: List<String> = [];
+    var i = 0;
+    while i < columns.len() {
+        cols.push(columns[i].slice(0, columns[i].len()));
+        i = i + 1;
+    }
+    out.select_cols = cols;
+    return out;
+}
+// One WHERE condition; calling again replaces the previous one
+// (compose conditions by filtering, or use db_delete/update_where
+// style single conditions -- there is no AND/OR tree by design).
+fn db_where(q: DbQuery, column: &String, op: Int,
+            value: DbValue) -> DbQuery {
+    var out = q;
+    out.has_where = true;
+    out.where_col = column.slice(0, column.len());
+    out.where_op = op;
+    out.where_value = value;
+    return out;
+}
+fn db_order_by(q: DbQuery, column: &String, descending: Bool) -> DbQuery {
+    var out = q;
+    out.has_order = true;
+    out.order_col = column.slice(0, column.len());
+    out.order_desc = descending;
+    return out;
+}
+// Negative limit means "no limit" (the default); limit 0 returns
+// no rows. Negative offset is treated as 0.
+fn db_limit(q: DbQuery, n: Int) -> DbQuery {
+    var out = q;
+    out.limit = n;
+    return out;
+}
+fn db_offset(q: DbQuery, n: Int) -> DbQuery {
+    var out = q;
+    out.offset = n;
+    return out;
+}
+fn db_error_result(message: String) -> DbResult {
+    return DbResult { ok: false, error: message, columns: [], rows: [] };
+}
+// Run a query. Ordering is stable: rows that compare equal keep
+// their insertion order, in both directions. The result owns
+// copies; mutating it cannot corrupt the database.
+fn db_run(db: &Db, q: &DbQuery) -> DbResult {
+    let at = db_table_index(db, &q.table);
+    if at < 0 {
+        return db_error_result("no such table: " + q.table.slice(0, q.table.len()));
+    }
+    // Resolve projected columns.
+    var proj: List<Int> = [];
+    var out_cols: List<String> = [];
+    if q.select_cols.len() == 0 {
+        var i = 0;
+        while i < db.tables[at].columns.len() {
+            proj.push(i);
+            out_cols.push(db.tables[at].columns[i].slice(
+                0, db.tables[at].columns[i].len()));
+            i = i + 1;
+        }
+    } else {
+        var i = 0;
+        while i < q.select_cols.len() {
+            let col = db_column_index_in(
+                &db.tables[at].columns, &q.select_cols[i]);
+            if col < 0 {
+                return db_error_result(
+                    "no such column: " + q.select_cols[i].slice(0, q.select_cols[i].len()));
+            }
+            proj.push(col);
+            out_cols.push(q.select_cols[i].slice(
+                0, q.select_cols[i].len()));
+            i = i + 1;
+        }
+    }
+    var where_col = 0 - 1;
+    if q.has_where {
+        where_col = db_column_index_in(
+            &db.tables[at].columns, &q.where_col);
+        if where_col < 0 {
+            return db_error_result("no such column: " + q.where_col.slice(0, q.where_col.len()));
+        }
+    }
+    var order_col = 0 - 1;
+    if q.has_order {
+        order_col = db_column_index_in(
+            &db.tables[at].columns, &q.order_col);
+        if order_col < 0 {
+            return db_error_result("no such column: " + q.order_col.slice(0, q.order_col.len()));
+        }
+    }
+    // Collect matching row indices.
+    var picked: List<Int> = [];
+    var r = 0;
+    while r < db.tables[at].rows.len() {
+        var keep = true;
+        if q.has_where {
+            keep = db_matches(
+                &db.tables[at].rows[r][where_col],
+                q.where_op, &q.where_value);
+        }
+        if keep {
+            picked.push(r);
+        }
+        r = r + 1;
+    }
+    // Stable insertion sort of indices by the order column.
+    if q.has_order {
+        var i = 1;
+        while i < picked.len() {
+            let row_at = picked[i];
+            var j = i - 1;
+            var shifting = true;
+            while shifting && j >= 0 {
+                var cmp = db_value_compare(
+                    &db.tables[at].rows[picked[j]][order_col],
+                    &db.tables[at].rows[row_at][order_col]);
+                if q.order_desc {
+                    cmp = 0 - cmp;
+                }
+                if cmp > 0 {
+                    picked[j + 1] = picked[j];
+                    j = j - 1;
+                } else {
+                    shifting = false;
+                }
+            }
+            picked[j + 1] = row_at;
+            i = i + 1;
+        }
+    }
+    // Offset/limit window, then copy projected cells out.
+    var start = q.offset;
+    if start < 0 {
+        start = 0;
+    }
+    var end = picked.len();
+    if q.limit >= 0 && start + q.limit < end {
+        end = start + q.limit;
+    }
+    var rows: List<List<DbValue> > = [];
+    var k = start;
+    while k < end {
+        var row: List<DbValue> = [];
+        var c = 0;
+        while c < proj.len() {
+            row.push(db_copy_value(
+                &db.tables[at].rows[picked[k]][proj[c]]));
+            c = c + 1;
+        }
+        rows.push(row);
+        k = k + 1;
+    }
+    return DbResult { ok: true, error: "", columns: out_cols, rows: rows };
+}
+// Every row of a table, all columns, insertion order.
+fn db_select_all(db: &Db, table: &String) -> DbResult {
+    let q = db_query(table);
+    return db_run(db, &q);
+}
+fn db_count_where(db: &Db, table: &String, column: &String,
+                  op: Int, value: DbValue) -> Int {
+    let q = db_where(db_query(table), column, op, value);
+    let result = db_run(db, &q);
+    if !result.ok {
+        return 0 - 1;
+    }
+    return result.rows.len();
+}
+// "col | col\nvalue | value\n..." for display and tests. An error
+// result renders as "ERROR: <message>".
+fn db_result_to_string(result: &DbResult) -> String {
+    if !result.ok {
+        return "ERROR: " + result.error.slice(0, result.error.len());
+    }
+    var pieces: List<String> = [];
+    var c = 0;
+    while c < result.columns.len() {
+        if c > 0 {
+            pieces.push(" | ");
+        }
+        pieces.push(result.columns[c].slice(0, result.columns[c].len()));
+        c = c + 1;
+    }
+    var r = 0;
+    while r < result.rows.len() {
+        pieces.push("\n");
+        var k = 0;
+        while k < result.rows[r].len() {
+            if k > 0 {
+                pieces.push(" | ");
+            }
+            pieces.push(db_value_to_string(&result.rows[r][k]));
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    return db_join_pieces(pieces);
+}
+fn db_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// ---- persistence ----
+
+fn db_escape(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 92 {
+            pieces.push("\\\\");
+            i = i + 1;
+        } else if b == 9 {
+            pieces.push("\\t");
+            i = i + 1;
+        } else if b == 10 {
+            pieces.push("\\n");
+            i = i + 1;
+        } else if b == 13 {
+            pieces.push("\\r");
+            i = i + 1;
+        } else if b == 0 {
+            pieces.push("\\0");
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                let c = s.byte_at(i);
+                if c == 92 || c == 9 || c == 10 || c == 13 || c == 0 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    return db_join_pieces(pieces);
+}
+struct DbUnescaped {
+    text: String,
+    ok: Bool
+}
+fn db_unescape(s: &String) -> DbUnescaped {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 92 {
+            if i + 1 >= s.len() {
+                return DbUnescaped { text: "", ok: false };
+            }
+            let e = s.byte_at(i + 1);
+            if e == 92 {
+                pieces.push("\\");
+            } else if e == 116 {
+                pieces.push("\t");
+            } else if e == 110 {
+                pieces.push("\n");
+            } else if e == 114 {
+                pieces.push("\r");
+            } else if e == 48 {
+                pieces.push("\0");
+            } else {
+                return DbUnescaped { text: "", ok: false };
+            }
+            i = i + 2;
+        } else {
+            let start = i;
+            while i < s.len() && s.byte_at(i) != 92 {
+                i = i + 1;
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    return DbUnescaped { text: db_join_pieces(pieces), ok: true };
+}
+// Exact float encoding: sign, binary exponent, 52-bit mantissa.
+// Normalising by powers of two is exact in IEEE-754, and
+// (x - 1) * 2^52 is an integer below 2^52 for x in [1, 2), so the
+// triple reconstructs the identical float. Subnormals scale up
+// into the normal range the same way (their mantissa simply has
+// fewer significant bits). Zero keeps its sign.
+fn db_encode_float(x: Float) -> String {
+    if db_is_nan(x) {
+        return "Fnan";
+    }
+    if x * 2.0 == x && x != 0.0 {
+        if x > 0.0 {
+            return "Finf";
+        }
+        return "F-inf";
+    }
+    var sign = 0;
+    var v = x;
+    if v < 0.0 || (v == 0.0 && (1.0 / v) < 0.0) {
+        sign = 1;
+        v = 0.0 - v;
+    }
+    if v == 0.0 {
+        return "F" + to_string(sign) + ":0:0";
+    }
+    var exp = 0;
+    while v >= 2.0 {
+        v = v / 2.0;
+        exp = exp + 1;
+    }
+    while v < 1.0 {
+        v = v * 2.0;
+        exp = exp - 1;
+    }
+    let mantissa = toInt((v - 1.0) * 4503599627370496.0);
+    return "F" + to_string(sign) + ":" + to_string(exp)
+        + ":" + to_string(mantissa);
+}
+struct DbParsedInt {
+    value: Int,
+    ok: Bool
+}
+fn db_parse_int(s: &String) -> DbParsedInt {
+    if s.len() == 0 {
+        return DbParsedInt { value: 0, ok: false };
+    }
+    var i = 0;
+    var negative = false;
+    if s.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+        if s.len() == 1 {
+            return DbParsedInt { value: 0, ok: false };
+        }
+    }
+    // Accumulate as a non-positive number so Int::MIN parses.
+    var acc = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return DbParsedInt { value: 0, ok: false };
+        }
+        let digit = b - 48;
+        if acc < (0 - 9223372036854775807 - 1 + digit) / 10 {
+            return DbParsedInt { value: 0, ok: false };
+        }
+        acc = acc * 10 - digit;
+        i = i + 1;
+    }
+    if negative {
+        return DbParsedInt { value: acc, ok: true };
+    }
+    if acc == 0 - 9223372036854775807 - 1 {
+        return DbParsedInt { value: 0, ok: false };
+    }
+    return DbParsedInt { value: 0 - acc, ok: true };
+}
+fn db_decode_float(s: &String) -> Option<DbValue> {
+    // s is the payload after the leading 'F'.
+    if s == "nan" {
+        return Option::Some(db_float(0.0 / 0.0));
+    }
+    if s == "inf" {
+        return Option::Some(db_float(1.0 / 0.0));
+    }
+    if s == "-inf" {
+        return Option::Some(db_float(0.0 - 1.0 / 0.0));
+    }
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= s.len() {
+        if i == s.len() || s.byte_at(i) == 58 {
+            parts.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if parts.len() != 3 {
+        return Option::None;
+    }
+    let sign = db_parse_int(&parts[0]);
+    let exp = db_parse_int(&parts[1]);
+    let mantissa = db_parse_int(&parts[2]);
+    if !sign.ok || !exp.ok || !mantissa.ok {
+        return Option::None;
+    }
+    if (sign.value != 0 && sign.value != 1)
+        || exp.value < 0 - 1200 || exp.value > 1200
+        || mantissa.value < 0
+        || mantissa.value >= 4503599627370496 {
+        return Option::None;
+    }
+    var v: Float = 0.0;
+    if mantissa.value == 0 && exp.value == 0 {
+        v = 0.0;
+    } else {
+        v = 1.0 + toFloat(mantissa.value) / 4503599627370496.0;
+        var e = exp.value;
+        while e > 0 {
+            v = v * 2.0;
+            e = e - 1;
+        }
+        while e < 0 {
+            v = v / 2.0;
+            e = e + 1;
+        }
+    }
+    if sign.value == 1 {
+        v = 0.0 - v;
+    }
+    return Option::Some(db_float(v));
+}
+fn db_encode_cell(v: &DbValue) -> String {
+    if v.kind == DB_NULL {
+        return "N";
+    }
+    if v.kind == DB_BOOL {
+        if v.b {
+            return "B1";
+        }
+        return "B0";
+    }
+    if v.kind == DB_INT {
+        return "I" + to_string(v.i);
+    }
+    if v.kind == DB_FLOAT {
+        return db_encode_float(v.f);
+    }
+    if v.kind == DB_TEXT {
+        return "T" + db_escape(&v.s);
+    }
+    return "N";
+}
+fn db_decode_cell(s: &String) -> Option<DbValue> {
+    if s.len() == 0 {
+        return Option::None;
+    }
+    let tag = s.byte_at(0);
+    let payload = s.slice(1, s.len());
+    if tag == 78 {
+        if payload.len() != 0 {
+            return Option::None;
+        }
+        return Option::Some(db_null());
+    }
+    if tag == 66 {
+        if payload == "1" {
+            return Option::Some(db_bool(true));
+        }
+        if payload == "0" {
+            return Option::Some(db_bool(false));
+        }
+        return Option::None;
+    }
+    if tag == 73 {
+        let parsed = db_parse_int(&payload);
+        if !parsed.ok {
+            return Option::None;
+        }
+        return Option::Some(db_int(parsed.value));
+    }
+    if tag == 70 {
+        return db_decode_float(&payload);
+    }
+    if tag == 84 {
+        let unescaped = db_unescape(&payload);
+        if !unescaped.ok {
+            return Option::None;
+        }
+        return Option::Some(db_text(&unescaped.text));
+    }
+    return Option::None;
+}
+// Serialise the whole database (format in the header comment).
+fn db_serialize(db: &Db) -> String {
+    var pieces: List<String> = [];
+    pieces.push("YEVDB1\n");
+    var t = 0;
+    while t < db.tables.len() {
+        pieces.push("TABLE\t");
+        pieces.push(db_escape(&db.tables[t].name));
+        var c = 0;
+        while c < db.tables[t].columns.len() {
+            pieces.push("\t");
+            pieces.push(db_escape(&db.tables[t].columns[c]));
+            c = c + 1;
+        }
+        pieces.push("\n");
+        var r = 0;
+        while r < db.tables[t].rows.len() {
+            pieces.push("ROW");
+            var k = 0;
+            while k < db.tables[t].rows[r].len() {
+                pieces.push("\t");
+                pieces.push(db_encode_cell(&db.tables[t].rows[r][k]));
+                k = k + 1;
+            }
+            pieces.push("\n");
+            r = r + 1;
+        }
+        t = t + 1;
+    }
+    return db_join_pieces(pieces);
+}
+fn db_save(db: &Db, path: &String) -> Bool {
+    let text = db_serialize(db);
+    return write_file(path, &text);
+}
+fn db_split_tabs(line: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= line.len() {
+        if i == line.len() || line.byte_at(i) == 9 {
+            out.push(line.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Parse a serialised database; None on any malformation (bad
+// header, unknown line, wrong row width, duplicate table/column,
+// bad escape or cell). A trailing final newline is expected but a
+// missing one is accepted; CRLF line endings are accepted.
+fn db_deserialize(content: &String) -> Option<Db> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < content.len() {
+        if content.byte_at(i) == 10 {
+            lines.push(content.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < content.len() {
+        lines.push(content.slice(start, content.len()));
+    }
+    if lines.len() == 0 {
+        return Option::None;
+    }
+    var db = db_new();
+    var current = 0 - 1;
+    var li = 0;
+    while li < lines.len() {
+        var line = lines[li].slice(0, lines[li].len());
+        if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
+            line = line.slice(0, line.len() - 1);
+        }
+        if li == 0 {
+            if line != "YEVDB1" {
+                return Option::None;
+            }
+        } else if line.len() == 0 {
+            return Option::None;
+        } else {
+            let fields = db_split_tabs(&line);
+            if fields[0] == "TABLE" {
+                if fields.len() < 3 {
+                    return Option::None;
+                }
+                let name = db_unescape(&fields[1]);
+                if !name.ok {
+                    return Option::None;
+                }
+                var cols: List<String> = [];
+                var c = 2;
+                while c < fields.len() {
+                    let col = db_unescape(&fields[c]);
+                    if !col.ok {
+                        return Option::None;
+                    }
+                    cols.push(col.text);
+                    c = c + 1;
+                }
+                if !db_create_table(&mut db, &name.text, cols) {
+                    return Option::None;
+                }
+                current = db.tables.len() - 1;
+            } else if fields[0] == "ROW" {
+                if current < 0 {
+                    return Option::None;
+                }
+                if fields.len() - 1 != db.tables[current].columns.len() {
+                    return Option::None;
+                }
+                var row: List<DbValue> = [];
+                var c = 1;
+                var bad = false;
+                while c < fields.len() && !bad {
+                    match db_decode_cell(&fields[c]) {
+                        Some(cell) => {
+                            row.push(cell);
+                        },
+                        None => {
+                            bad = true;
+                        }
+                    };
+                    c = c + 1;
+                }
+                if bad {
+                    return Option::None;
+                }
+                db.tables[current].rows.push(row);
+            } else {
+                return Option::None;
+            }
+        }
+        li = li + 1;
+    }
+    return Option::Some(db);
+}
+fn db_load(path: &String) -> Option<Db> {
+    var result: Option<Db> = Option::None;
+    match read_file(path) {
+        Ok(content) => {
+            result = db_deserialize(&content);
+        },
+        Err(e) => {
+        }
+    };
+    return result;
+}

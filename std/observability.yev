@@ -1,0 +1,917 @@
+// YEV observability engine (written in YEV): structured logging
+// with levels and a bounded ring buffer, counters / gauges /
+// histograms with Prometheus text export, tracing spans with a
+// rendered tree, health checks, and a crash-report composer.
+//
+// Time is explicit where it matters: *_at functions take a
+// millisecond timestamp so tests and replays are deterministic;
+// the plain variants stamp with time_ms(). Nothing here opens a
+// socket or writes a file -- exporters return strings the caller
+// can print, store, or ship. Metric values are Int (counts,
+// milliseconds, bytes); averages come back per-mille to stay
+// exact.
+
+const OBS_TRACE: Int = 0;
+const OBS_DEBUG: Int = 1;
+const OBS_INFO: Int = 2;
+const OBS_WARN: Int = 3;
+const OBS_ERROR: Int = 4;
+const OBS_FATAL: Int = 5;
+
+const OBS_METRIC_COUNTER: Int = 0;
+const OBS_METRIC_GAUGE: Int = 1;
+const OBS_METRIC_HISTOGRAM: Int = 2;
+
+const OBS_SPAN_OK: Int = 0;
+const OBS_SPAN_ERROR: Int = 1;
+const OBS_SPAN_UNSET: Int = 2;
+
+fn obs_level_name(level: Int) -> String {
+    if level == OBS_TRACE {
+        return "TRACE";
+    }
+    if level == OBS_DEBUG {
+        return "DEBUG";
+    }
+    if level == OBS_INFO {
+        return "INFO";
+    }
+    if level == OBS_WARN {
+        return "WARN";
+    }
+    if level == OBS_ERROR {
+        return "ERROR";
+    }
+    if level == OBS_FATAL {
+        return "FATAL";
+    }
+    return "UNKNOWN";
+}
+fn obs_level_name_lower(level: Int) -> String {
+    if level == OBS_TRACE {
+        return "trace";
+    }
+    if level == OBS_DEBUG {
+        return "debug";
+    }
+    if level == OBS_INFO {
+        return "info";
+    }
+    if level == OBS_WARN {
+        return "warn";
+    }
+    if level == OBS_ERROR {
+        return "error";
+    }
+    if level == OBS_FATAL {
+        return "fatal";
+    }
+    return "unknown";
+}
+// Parse "info" / "WARN" / ... ; -1 when unrecognised.
+fn obs_parse_level(name: &String) -> Int {
+    var lowered = "";
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b >= 65 && b <= 90 {
+            lowered += byte_string(b + 32);
+        } else {
+            lowered += name.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    if lowered == "trace" {
+        return OBS_TRACE;
+    }
+    if lowered == "debug" {
+        return OBS_DEBUG;
+    }
+    if lowered == "info" {
+        return OBS_INFO;
+    }
+    if lowered == "warn" || lowered == "warning" {
+        return OBS_WARN;
+    }
+    if lowered == "error" {
+        return OBS_ERROR;
+    }
+    if lowered == "fatal" {
+        return OBS_FATAL;
+    }
+    return 0 - 1;
+}
+fn obs_int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    var negative = false;
+    var v = n;
+    if v < 0 {
+        negative = true;
+        v = 0 - v;
+    }
+    var digits: List<Int> = [];
+    while v > 0 {
+        digits.push(48 + v % 10);
+        v = v / 10;
+    }
+    var out = "";
+    if negative {
+        out += "-";
+    }
+    var i = digits.len() - 1;
+    while i >= 0 {
+        out += byte_string(digits[i]);
+        i = i - 1;
+    }
+    return out;
+}
+fn obs_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// JSON string escaping (quotes, backslash, control characters as
+// \u00XX; other bytes pass through, UTF-8 stays intact).
+fn obs_json_escape(s: &String) -> String {
+    let hex = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            pieces.push("\\\"");
+        } else if b == 92 {
+            pieces.push("\\\\");
+        } else if b == 10 {
+            pieces.push("\\n");
+        } else if b == 13 {
+            pieces.push("\\r");
+        } else if b == 9 {
+            pieces.push("\\t");
+        } else if b < 32 {
+            var esc = "\\u00";
+            esc += hex.slice(b / 16, b / 16 + 1);
+            esc += hex.slice(b % 16, b % 16 + 1);
+            pieces.push(esc);
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+
+// ---- logger ----
+
+struct ObsLogEntry {
+    ts_ms: Int,
+    level: Int,
+    tag: String,
+    message: String
+}
+struct ObsLogger {
+    min_level: Int,
+    capacity: Int,
+    entries: List<ObsLogEntry>,
+    dropped: Int,
+    filtered: Int
+}
+
+// capacity <= 0 means unbounded. When bounded and full, the
+// oldest entry is evicted and counted in obs_log_dropped.
+fn obs_logger_new(min_level: Int, capacity: Int) -> ObsLogger {
+    return ObsLogger {
+        min_level: min_level,
+        capacity: capacity,
+        entries: [],
+        dropped: 0,
+        filtered: 0
+    };
+}
+fn obs_logger_set_level(logger: &mut ObsLogger,
+                        min_level: Int) -> Unit {
+    logger.min_level = min_level;
+}
+// Log one entry. Returns false when filtered out by level.
+fn obs_log_at(logger: &mut ObsLogger, ts_ms: Int, level: Int,
+              tag: &String, message: &String) -> Bool {
+    if level < logger.min_level {
+        logger.filtered = logger.filtered + 1;
+        return false;
+    }
+    logger.entries.push(ObsLogEntry {
+        ts_ms: ts_ms,
+        level: level,
+        tag: tag.slice(0, tag.len()),
+        message: message.slice(0, message.len())
+    });
+    if logger.capacity > 0 {
+        while logger.entries.len() > logger.capacity {
+            logger.entries.remove(0);
+            logger.dropped = logger.dropped + 1;
+        }
+    }
+    return true;
+}
+fn obs_log(logger: &mut ObsLogger, level: Int, tag: &String,
+           message: &String) -> Bool {
+    return obs_log_at(logger, time_ms(), level, tag, message);
+}
+fn obs_log_trace(logger: &mut ObsLogger, tag: &String,
+                 message: &String) -> Bool {
+    return obs_log(logger, OBS_TRACE, tag, message);
+}
+fn obs_log_debug(logger: &mut ObsLogger, tag: &String,
+                 message: &String) -> Bool {
+    return obs_log(logger, OBS_DEBUG, tag, message);
+}
+fn obs_log_info(logger: &mut ObsLogger, tag: &String,
+                message: &String) -> Bool {
+    return obs_log(logger, OBS_INFO, tag, message);
+}
+fn obs_log_warn(logger: &mut ObsLogger, tag: &String,
+                message: &String) -> Bool {
+    return obs_log(logger, OBS_WARN, tag, message);
+}
+fn obs_log_error(logger: &mut ObsLogger, tag: &String,
+                 message: &String) -> Bool {
+    return obs_log(logger, OBS_ERROR, tag, message);
+}
+fn obs_log_count(logger: &ObsLogger) -> Int {
+    return logger.entries.len();
+}
+fn obs_log_dropped(logger: &ObsLogger) -> Int {
+    return logger.dropped;
+}
+fn obs_log_filtered(logger: &ObsLogger) -> Int {
+    return logger.filtered;
+}
+fn obs_log_count_level(logger: &ObsLogger, level: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < logger.entries.len() {
+        if logger.entries[i].level == level {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// "[ts] LEVEL tag: message" for entry index (0 = oldest kept).
+fn obs_log_line(logger: &ObsLogger, index: Int) -> String {
+    if index < 0 || index >= logger.entries.len() {
+        return "";
+    }
+    var out = "[";
+    out += obs_int_to_string(logger.entries[index].ts_ms);
+    out += "] ";
+    out += obs_level_name(logger.entries[index].level);
+    out += " ";
+    out += logger.entries[index].tag.slice(
+        0, logger.entries[index].tag.len());
+    out += ": ";
+    out += logger.entries[index].message.slice(
+        0, logger.entries[index].message.len());
+    return out;
+}
+// {"ts":...,"level":"info","tag":"...","msg":"..."}
+fn obs_log_json(logger: &ObsLogger, index: Int) -> String {
+    if index < 0 || index >= logger.entries.len() {
+        return "";
+    }
+    var out = "{\"ts\":";
+    out += obs_int_to_string(logger.entries[index].ts_ms);
+    out += ",\"level\":\"";
+    out += obs_level_name_lower(logger.entries[index].level);
+    out += "\",\"tag\":\"";
+    out += obs_json_escape(&logger.entries[index].tag);
+    out += "\",\"msg\":\"";
+    out += obs_json_escape(&logger.entries[index].message);
+    out += "\"}";
+    return out;
+}
+// All kept entries, one formatted line each, newline-terminated.
+fn obs_log_dump(logger: &ObsLogger) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < logger.entries.len() {
+        pieces.push(obs_log_line(logger, i));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_log_clear(logger: &mut ObsLogger) -> Unit {
+    logger.entries.clear();
+}
+
+// ---- metrics ----
+
+struct ObsMetrics {
+    names: List<String>,
+    kinds: List<Int>,
+    values: List<Int>,
+    counts: List<Int>,
+    sums: List<Int>,
+    mins: List<Int>,
+    maxs: List<Int>,
+    bucket_bounds: List<List<Int>>,
+    bucket_counts: List<List<Int>>
+}
+
+fn obs_metrics_new() -> ObsMetrics {
+    return ObsMetrics {
+        names: [],
+        kinds: [],
+        values: [],
+        counts: [],
+        sums: [],
+        mins: [],
+        maxs: [],
+        bucket_bounds: [],
+        bucket_counts: []
+    };
+}
+fn obs_metric_index(m: &ObsMetrics, name: &String) -> Int {
+    var i = 0;
+    while i < m.names.len() {
+        if m.names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn obs_metric_ensure(m: &mut ObsMetrics, name: &String,
+                     kind: Int) -> Int {
+    let existing = obs_metric_index(m, name);
+    if existing >= 0 {
+        return existing;
+    }
+    let at = m.names.len();
+    m.names.push(name.slice(0, name.len()));
+    m.kinds.push(kind);
+    m.values.push(0);
+    m.counts.push(0);
+    m.sums.push(0);
+    m.mins.push(0);
+    m.maxs.push(0);
+    var bounds: List<Int> = [];
+    m.bucket_bounds.push(bounds);
+    var bucket_counts: List<Int> = [];
+    m.bucket_counts.push(bucket_counts);
+    return at;
+}
+// Counters only go up: negative adds are ignored.
+fn obs_counter_add(m: &mut ObsMetrics, name: &String,
+                   delta: Int) -> Int {
+    let at = obs_metric_ensure(m, name, OBS_METRIC_COUNTER);
+    if delta > 0 {
+        m.values[at] = m.values[at] + delta;
+    }
+    return m.values[at];
+}
+fn obs_counter_inc(m: &mut ObsMetrics, name: &String) -> Int {
+    return obs_counter_add(m, name, 1);
+}
+fn obs_gauge_set(m: &mut ObsMetrics, name: &String,
+                  value: Int) -> Int {
+    let at = obs_metric_ensure(m, name, OBS_METRIC_GAUGE);
+    m.values[at] = value;
+    return value;
+}
+fn obs_gauge_add(m: &mut ObsMetrics, name: &String,
+                  delta: Int) -> Int {
+    let at = obs_metric_ensure(m, name, OBS_METRIC_GAUGE);
+    m.values[at] = m.values[at] + delta;
+    return m.values[at];
+}
+// Create a histogram with explicit bucket upper bounds (sorted
+// here; duplicates dropped). Observing without creating first
+// uses default bounds [10, 50, 100, 500, 1000, 5000].
+fn obs_histogram_new(m: &mut ObsMetrics, name: &String,
+                     bounds: &List<Int>) -> Unit {
+    let at = obs_metric_ensure(m, name, OBS_METRIC_HISTOGRAM);
+    var sorted: List<Int> = [];
+    var i = 0;
+    while i < bounds.len() {
+        var pos = sorted.len();
+        var j = 0;
+        while j < sorted.len() {
+            if bounds[i] < sorted[j] && pos == sorted.len() {
+                pos = j;
+            }
+            j = j + 1;
+        }
+        if pos == sorted.len() {
+            sorted.push(bounds[i]);
+        } else {
+            sorted.insert(pos, bounds[i]);
+        }
+        i = i + 1;
+    }
+    var deduped: List<Int> = [];
+    var k = 0;
+    while k < sorted.len() {
+        if deduped.len() == 0
+            || deduped[deduped.len() - 1] != sorted[k] {
+            deduped.push(sorted[k]);
+        }
+        k = k + 1;
+    }
+    m.bucket_bounds[at] = deduped;
+    var counts: List<Int> = [];
+    var c = 0;
+    while c <= m.bucket_bounds[at].len() {
+        counts.push(0);
+        c = c + 1;
+    }
+    m.bucket_counts[at] = counts;
+    m.counts[at] = 0;
+    m.sums[at] = 0;
+}
+fn obs_histogram_observe(m: &mut ObsMetrics, name: &String,
+                         value: Int) -> Unit {
+    var at = obs_metric_index(m, name);
+    if at < 0 {
+        var defaults: List<Int> = [10, 50, 100, 500, 1000, 5000];
+        obs_histogram_new(m, name, &defaults);
+        at = obs_metric_index(m, name);
+    }
+    if m.counts[at] == 0 || value < m.mins[at] {
+        m.mins[at] = value;
+    }
+    if m.counts[at] == 0 || value > m.maxs[at] {
+        m.maxs[at] = value;
+    }
+    m.counts[at] = m.counts[at] + 1;
+    m.sums[at] = m.sums[at] + value;
+    var bucket = m.bucket_bounds[at].len();
+    var i = 0;
+    while i < m.bucket_bounds[at].len() {
+        if value <= m.bucket_bounds[at][i] {
+            bucket = i;
+            i = m.bucket_bounds[at].len();
+        } else {
+            i = i + 1;
+        }
+    }
+    m.bucket_counts[at][bucket] = m.bucket_counts[at][bucket] + 1;
+}
+fn obs_metric_value(m: &ObsMetrics, name: &String) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 {
+        return 0;
+    }
+    return m.values[at];
+}
+fn obs_metric_kind(m: &ObsMetrics, name: &String) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return m.kinds[at];
+}
+fn obs_histogram_count(m: &ObsMetrics, name: &String) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 {
+        return 0;
+    }
+    return m.counts[at];
+}
+fn obs_histogram_sum(m: &ObsMetrics, name: &String) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 {
+        return 0;
+    }
+    return m.sums[at];
+}
+fn obs_histogram_min(m: &ObsMetrics, name: &String) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 {
+        return 0;
+    }
+    return m.mins[at];
+}
+fn obs_histogram_max(m: &ObsMetrics, name: &String) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 {
+        return 0;
+    }
+    return m.maxs[at];
+}
+// Mean per-mille (12345 = 12.345); 0 when nothing observed.
+fn obs_histogram_avg_milli(m: &ObsMetrics, name: &String) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 || m.counts[at] == 0 {
+        return 0;
+    }
+    return m.sums[at] * 1000 / m.counts[at];
+}
+// Bucket-estimated percentile: the upper bound of the bucket
+// containing the p-th percentile observation (p clamped 0..100).
+// The overflow bucket reports the observed max. 0 when empty.
+fn obs_histogram_percentile(m: &ObsMetrics, name: &String,
+                            p_in: Int) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 || m.counts[at] == 0 {
+        return 0;
+    }
+    var p = p_in;
+    if p < 0 {
+        p = 0;
+    }
+    if p > 100 {
+        p = 100;
+    }
+    var rank = (p * m.counts[at] + 99) / 100;
+    if rank < 1 {
+        rank = 1;
+    }
+    var seen = 0;
+    var i = 0;
+    while i < m.bucket_counts[at].len() {
+        seen = seen + m.bucket_counts[at][i];
+        if seen >= rank {
+            if i < m.bucket_bounds[at].len() {
+                return m.bucket_bounds[at][i];
+            }
+            return m.maxs[at];
+        }
+        i = i + 1;
+    }
+    return m.maxs[at];
+}
+fn obs_metric_names(m: &ObsMetrics) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < m.names.len() {
+        out.push(m.names[i].slice(0, m.names[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+// Prometheus text exposition format. Histogram buckets are
+// cumulative with le labels, plus _sum/_count, as Prometheus
+// expects.
+fn obs_metrics_prometheus(m: &ObsMetrics) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < m.names.len() {
+        let name = &m.names[i];
+        if m.kinds[i] == OBS_METRIC_COUNTER {
+            pieces.push("# TYPE ");
+            pieces.push(name.slice(0, name.len()));
+            pieces.push(" counter\n");
+            pieces.push(name.slice(0, name.len()));
+            pieces.push(" ");
+            pieces.push(obs_int_to_string(m.values[i]));
+            pieces.push("\n");
+        } else if m.kinds[i] == OBS_METRIC_GAUGE {
+            pieces.push("# TYPE ");
+            pieces.push(name.slice(0, name.len()));
+            pieces.push(" gauge\n");
+            pieces.push(name.slice(0, name.len()));
+            pieces.push(" ");
+            pieces.push(obs_int_to_string(m.values[i]));
+            pieces.push("\n");
+        } else {
+            pieces.push("# TYPE ");
+            pieces.push(name.slice(0, name.len()));
+            pieces.push(" histogram\n");
+            var cumulative = 0;
+            var b = 0;
+            while b < m.bucket_bounds[i].len() {
+                cumulative = cumulative + m.bucket_counts[i][b];
+                pieces.push(name.slice(0, name.len()));
+                pieces.push("_bucket{le=\"");
+                pieces.push(
+                    obs_int_to_string(m.bucket_bounds[i][b]));
+                pieces.push("\"} ");
+                pieces.push(obs_int_to_string(cumulative));
+                pieces.push("\n");
+                b = b + 1;
+            }
+            cumulative = cumulative
+                + m.bucket_counts[i][m.bucket_bounds[i].len()];
+            pieces.push(name.slice(0, name.len()));
+            pieces.push("_bucket{le=\"+Inf\"} ");
+            pieces.push(obs_int_to_string(cumulative));
+            pieces.push("\n");
+            pieces.push(name.slice(0, name.len()));
+            pieces.push("_sum ");
+            pieces.push(obs_int_to_string(m.sums[i]));
+            pieces.push("\n");
+            pieces.push(name.slice(0, name.len()));
+            pieces.push("_count ");
+            pieces.push(obs_int_to_string(m.counts[i]));
+            pieces.push("\n");
+        }
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+
+// ---- tracing ----
+
+struct ObsSpan {
+    id: Int,
+    parent: Int,
+    name: String,
+    start_ms: Int,
+    end_ms: Int,
+    status: Int,
+    attr_names: List<String>,
+    attr_values: List<String>
+}
+struct ObsTracer {
+    spans: List<ObsSpan>,
+    stack: List<Int>
+}
+
+fn obs_tracer_new() -> ObsTracer {
+    return ObsTracer { spans: [], stack: [] };
+}
+// Start a span as a child of the currently open span (if any).
+// Returns the span id (sequential from 0).
+fn obs_span_start_at(tracer: &mut ObsTracer, name: &String,
+                     ts_ms: Int) -> Int {
+    let id = tracer.spans.len();
+    var parent = 0 - 1;
+    if tracer.stack.len() > 0 {
+        parent = tracer.stack[tracer.stack.len() - 1];
+    }
+    tracer.spans.push(ObsSpan {
+        id: id,
+        parent: parent,
+        name: name.slice(0, name.len()),
+        start_ms: ts_ms,
+        end_ms: 0 - 1,
+        status: OBS_SPAN_UNSET,
+        attr_names: [],
+        attr_values: []
+    });
+    tracer.stack.push(id);
+    return id;
+}
+fn obs_span_start(tracer: &mut ObsTracer, name: &String) -> Int {
+    return obs_span_start_at(tracer, name, time_ms());
+}
+fn obs_span_set_attr(tracer: &mut ObsTracer, id: Int,
+                     key: &String, value: &String) -> Bool {
+    if id < 0 || id >= tracer.spans.len() {
+        return false;
+    }
+    var i = 0;
+    while i < tracer.spans[id].attr_names.len() {
+        if tracer.spans[id].attr_names[i] == key {
+            tracer.spans[id].attr_values[i] =
+                value.slice(0, value.len());
+            return true;
+        }
+        i = i + 1;
+    }
+    tracer.spans[id].attr_names.push(key.slice(0, key.len()));
+    tracer.spans[id].attr_values.push(
+        value.slice(0, value.len()));
+    return true;
+}
+fn obs_span_attr(tracer: &ObsTracer, id: Int,
+                  key: &String) -> Option<String> {
+    if id < 0 || id >= tracer.spans.len() {
+        return Option::None;
+    }
+    var i = 0;
+    while i < tracer.spans[id].attr_names.len() {
+        if tracer.spans[id].attr_names[i] == key {
+            let at = i;
+            return Option::Some(tracer.spans[id]
+                .attr_values[at].slice(
+                    0, tracer.spans[id].attr_values[at].len()));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+// End a span. Ending out of order is allowed (the span leaves the
+// open stack wherever it sits); ending twice or an unknown id is
+// false. end before start clamps duration to 0.
+fn obs_span_end_at(tracer: &mut ObsTracer, id: Int, ts_ms: Int,
+                   status: Int) -> Bool {
+    if id < 0 || id >= tracer.spans.len()
+        || tracer.spans[id].end_ms >= 0 {
+        return false;
+    }
+    tracer.spans[id].end_ms = ts_ms;
+    tracer.spans[id].status = status;
+    var i = 0;
+    while i < tracer.stack.len() {
+        if tracer.stack[i] == id {
+            tracer.stack.remove(i);
+            i = tracer.stack.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    return true;
+}
+fn obs_span_end(tracer: &mut ObsTracer, id: Int,
+                status: Int) -> Bool {
+    return obs_span_end_at(tracer, id, time_ms(), status);
+}
+// Duration in ms, or -1 while still open / unknown.
+fn obs_span_duration(tracer: &ObsTracer, id: Int) -> Int {
+    if id < 0 || id >= tracer.spans.len()
+        || tracer.spans[id].end_ms < 0 {
+        return 0 - 1;
+    }
+    let d = tracer.spans[id].end_ms
+        - tracer.spans[id].start_ms;
+    if d < 0 {
+        return 0;
+    }
+    return d;
+}
+fn obs_span_count(tracer: &ObsTracer) -> Int {
+    return tracer.spans.len();
+}
+fn obs_open_span_count(tracer: &ObsTracer) -> Int {
+    return tracer.stack.len();
+}
+fn obs_current_span(tracer: &ObsTracer) -> Int {
+    if tracer.stack.len() == 0 {
+        return 0 - 1;
+    }
+    return tracer.stack[tracer.stack.len() - 1];
+}
+// Indented tree, one span per line:
+//   request (120ms)
+//     db.query (80ms) [error]
+//     render (open)
+fn obs_trace_render(tracer: &ObsTracer) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < tracer.spans.len() {
+        if tracer.spans[i].parent < 0 {
+            obs_render_span(tracer, i, 0, &mut pieces);
+        }
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_render_span(tracer: &ObsTracer, id: Int, depth: Int,
+                   pieces: &mut List<String>) -> Unit {
+    if depth > tracer.spans.len() {
+        return;
+    }
+    var indent = "";
+    var d = 0;
+    while d < depth {
+        indent += "  ";
+        d = d + 1;
+    }
+    pieces.push(indent);
+    pieces.push(tracer.spans[id].name.slice(
+        0, tracer.spans[id].name.len()));
+    let duration = obs_span_duration(tracer, id);
+    if duration < 0 {
+        pieces.push(" (open)");
+    } else {
+        pieces.push(" (");
+        pieces.push(obs_int_to_string(duration));
+        pieces.push("ms)");
+    }
+    if tracer.spans[id].status == OBS_SPAN_ERROR {
+        pieces.push(" [error]");
+    }
+    pieces.push("\n");
+    var i = 0;
+    while i < tracer.spans.len() {
+        if tracer.spans[i].parent == id {
+            obs_render_span(tracer, i, depth + 1, pieces);
+        }
+        i = i + 1;
+    }
+}
+
+// ---- health checks ----
+
+struct ObsHealth {
+    names: List<String>,
+    oks: List<Bool>,
+    details: List<String>
+}
+
+fn obs_health_new() -> ObsHealth {
+    return ObsHealth { names: [], oks: [], details: [] };
+}
+// Record/replace one check result.
+fn obs_health_set(health: &mut ObsHealth, name: &String,
+                  ok: Bool, detail: &String) -> Unit {
+    var i = 0;
+    while i < health.names.len() {
+        if health.names[i] == name {
+            health.oks[i] = ok;
+            health.details[i] = detail.slice(0, detail.len());
+            return;
+        }
+        i = i + 1;
+    }
+    health.names.push(name.slice(0, name.len()));
+    health.oks.push(ok);
+    health.details.push(detail.slice(0, detail.len()));
+}
+// "ok" when every check passes (or none recorded), "degraded"
+// when some fail, "down" when all fail.
+fn obs_health_status(health: &ObsHealth) -> String {
+    if health.names.len() == 0 {
+        return "ok";
+    }
+    var failing = 0;
+    var i = 0;
+    while i < health.oks.len() {
+        if !health.oks[i] {
+            failing = failing + 1;
+        }
+        i = i + 1;
+    }
+    if failing == 0 {
+        return "ok";
+    }
+    if failing == health.names.len() {
+        return "down";
+    }
+    return "degraded";
+}
+fn obs_health_render(health: &ObsHealth) -> String {
+    var pieces: List<String> = [];
+    pieces.push("status: ");
+    pieces.push(obs_health_status(health));
+    pieces.push("\n");
+    var i = 0;
+    while i < health.names.len() {
+        pieces.push(health.names[i].slice(
+            0, health.names[i].len()));
+        if health.oks[i] {
+            pieces.push(": ok");
+        } else {
+            pieces.push(": FAIL");
+        }
+        if health.details[i].len() > 0 {
+            pieces.push(" (");
+            pieces.push(health.details[i].slice(
+                0, health.details[i].len()));
+            pieces.push(")");
+        }
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+
+// ---- crash report ----
+
+// Compose a plain-text crash report: error, timestamp, open spans
+// (what was in flight), and the most recent log lines.
+fn obs_crash_report(logger: &ObsLogger, tracer: &ObsTracer,
+                    error_message: &String, ts_ms: Int) -> String {
+    var pieces: List<String> = [];
+    pieces.push("CRASH REPORT\n");
+    pieces.push("time: ");
+    pieces.push(obs_int_to_string(ts_ms));
+    pieces.push("\nerror: ");
+    pieces.push(error_message.slice(0, error_message.len()));
+    pieces.push("\nopen spans: ");
+    pieces.push(obs_int_to_string(obs_open_span_count(tracer)));
+    pieces.push("\n");
+    pieces.push(obs_trace_render(tracer));
+    pieces.push("recent logs:\n");
+    var start = 0;
+    if logger.entries.len() > 10 {
+        start = logger.entries.len() - 10;
+    }
+    var i = start;
+    while i < logger.entries.len() {
+        pieces.push(obs_log_line(logger, i));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}

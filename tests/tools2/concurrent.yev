@@ -1,0 +1,122 @@
+// std/concurrent.yev proof: Mutex/Atomic/Semaphore/TaskGroup/Stream,
+// including exact totals under 4-way contention (1000 each).
+import "../../std/concurrent.yev";
+fn main() -> Int {
+    let m = mutex_new(10);
+    println(mutex_peek_int(m));
+    println(mutex_with(m, |v: Int| -> (Int, Int) { return (v + 5, v); }));
+    println(mutex_peek_int(m));
+    let held = mutex_lock(m);
+    println(held);
+    println(mutex_is_locked(m));
+    match mutex_try_lock(m) {
+        Some(v) => println(v),
+        None => println("locked"),
+    };
+    println(mutex_unlock(m, held + 1));
+    println(mutex_unlock(m, 999));
+    println(mutex_peek_int(m));
+    let a = atomic_int_new(100);
+    println(atomic_int_fetch_add(a, 23));
+    println(atomic_int_load(a));
+    println(atomic_int_fetch_sub(a, 3));
+    println(atomic_int_compare_exchange(a, 120, 7));
+    println(atomic_int_compare_exchange(a, 120, 9));
+    println(atomic_int_load(a));
+    atomic_int_store(a, 42);
+    println(atomic_int_load(a));
+    let b = atomic_bool_new(false);
+    println(atomic_bool_load(b));
+    println(atomic_bool_swap(b, true));
+    println(atomic_bool_load(b));
+    let sem = semaphore_new(2);
+    println(semaphore_available(sem));
+    semaphore_acquire(sem);
+    println(semaphore_try_acquire(sem));
+    println(semaphore_try_acquire(sem));
+    println(semaphore_release(sem));
+    println(semaphore_release(sem));
+    println(semaphore_release(sem));
+    var g: TaskGroup<Int> = task_group_new();
+    task_group_spawn(&mut g, || -> Int { return 1; });
+    task_group_spawn(&mut g, || -> Int { sleep_ms(20); return 2; });
+    task_group_add(&mut g, spawn(|| -> Int { return 3; }));
+    println(task_group_len(&g));
+    let rs = task_group_join(g);
+    println(rs[0] + rs[1] * 10 + rs[2] * 100);
+    var squares: TaskGroup<Int> = task_group_new();
+    var n: Int = 1;
+    while n <= 4 {
+        let item: Int = n;
+        task_group_add(&mut squares, spawn(|| -> Int { return item * item; }));
+        n += 1;
+    }
+    let sq = task_group_join(squares);
+    println(sq[0] + sq[1] + sq[2] + sq[3]);
+    let s = stream_range(0, 5, 2);
+    let xs = stream_collect(s);
+    println(xs.len());
+    println(xs[0] + xs[1] + xs[2] + xs[3] + xs[4]);
+    let mapped = stream_map(stream_range(1, 6, 2), |x: Int| -> Int { return x * x; }, 2);
+    let evens = stream_filter(mapped, |x: &Int| -> Bool { return x % 2 == 0; }, 2);
+    let ys = stream_collect(evens);
+    println(ys.len());
+    println(ys[0] + ys[1]);
+    let manual: Stream<Int> = stream_new(2);
+    println(stream_send(manual, 7));
+    println(stream_send(manual, 8));
+    match stream_try_next(manual) {
+        Some(v) => println(v),
+        None => println("empty"),
+    };
+    match stream_next(manual) {
+        Some(v) => println(v),
+        None => println("done"),
+    };
+    println(stream_close(manual));
+    println(stream_send(manual, 9));
+    match stream_next(manual) {
+        Some(v) => println(v),
+        None => println("done"),
+    };
+    atomic_bool_store(b, false);
+    println(atomic_bool_load(b));
+    let total = stream_fold(stream_from_list([10, 20, 30], 2), 0, |acc: Int, x: Int| -> Int { return acc + x; });
+    println(total);
+    // contention: 4 tasks x 250 atomic increments = 1000 exactly
+    let counter = atomic_int_new(0);
+    var workers: TaskGroup<Int> = task_group_new();
+    var w: Int = 0;
+    while w < 4 {
+        task_group_add(&mut workers, spawn(|| -> Int {
+            var i: Int = 0;
+            while i < 250 {
+                atomic_int_fetch_add(counter, 1);
+                i += 1;
+            }
+            return i;
+        }));
+        w += 1;
+    }
+    let done = task_group_join(workers);
+    println(done[0] + done[1] + done[2] + done[3]);
+    println(atomic_int_load(counter));
+    // mutex contention: append under lock, no lost updates
+    let shared = mutex_new(0);
+    var writers: TaskGroup<Int> = task_group_new();
+    var k: Int = 0;
+    while k < 4 {
+        task_group_add(&mut writers, spawn(|| -> Int {
+            var i: Int = 0;
+            while i < 250 {
+                mutex_with(shared, |v: Int| -> (Int, Int) { return (v + 1, v); });
+                i += 1;
+            }
+            return i;
+        }));
+        k += 1;
+    }
+    task_group_join(writers);
+    println(mutex_peek_int(shared));
+    return 0;
+}

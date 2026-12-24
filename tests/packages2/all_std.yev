@@ -1,0 +1,37 @@
+// Every pre-existing std package plus the chapter 20.17 six
+// (db/geo/game/audio/vision/server) imported into one program:
+// guards against top-level name collisions between packages
+// (the namespace is flat). If this builds and runs, they coexist.
+import "../../std/accessibility.yev";
+import "../../std/animation.yev";
+import "../../std/audio.yev";
+import "../../std/collections.yev";
+import "../../std/csv.yev";
+import "../../std/datetime.yev";
+import "../../std/db.yev";
+import "../../std/encoding.yev";
+import "../../std/game.yev";
+import "../../std/geo.yev";
+import "../../std/gfx.yev";
+import "../../std/graphics3d.yev";
+import "../../std/hash.yev";
+import "../../std/http.yev";
+import "../../std/json.yev";
+import "../../std/kv.yev";
+import "../../std/localization.yev";
+import "../../std/math.yev";
+import "../../std/media.yev";
+import "../../std/navigation.yev";
+import "../../std/observability.yev";
+import "../../std/random.yev";
+import "../../std/regex.yev";
+import "../../std/server.yev";
+import "../../std/sort.yev";
+import "../../std/state.yev";
+import "../../std/text.yev";
+import "../../std/ui.yev";
+import "../../std/vision.yev";
+fn main() -> Int {
+    println("all std packages coexist");
+    return 0;
+}

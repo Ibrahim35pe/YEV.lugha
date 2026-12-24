@@ -1,0 +1,176 @@
+// Resource engine test (std/resource.yev): text + binary bundle,
+// fingerprints, round-trip, tamper/truncation rejection, files.
+// Run: ./target/debug/yevc build tests/engines2/resource_test.yev
+//        -o /tmp/resource_test && /tmp/resource_test
+import "../../std/resource.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn opt_or(o: Option<String>, fallback: &String) -> String {
+    match o {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return fallback.slice(0, fallback.len());
+        }
+    };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== resource ==");
+
+    var bundle = resource_new();
+    check(&mut c, &"add text",
+          resource_add_text(&mut bundle, &"greeting", &"hello"));
+    check(&mut c, &"add binary bytes",
+          resource_add_bytes(&mut bundle, &"blob",
+                             &[0, 1, 2, 255, 10, 13, 0]));
+    check(&mut c, &"add empty",
+          resource_add_text(&mut bundle, &"empty", &""));
+    check(&mut c, &"add name with space",
+          resource_add_text(&mut bundle, &"my notes.txt", &"a=b\nc"));
+    check(&mut c, &"duplicate refused",
+          !resource_add_text(&mut bundle, &"greeting", &"again"));
+    check(&mut c, &"empty name refused",
+          !resource_add_text(&mut bundle, &"", &"x"));
+    check(&mut c, &"bad kind refused",
+          !resource_add(&mut bundle, &"k", &"weird", &"x"));
+    check(&mut c, &"bad byte refused",
+          !resource_add_bytes(&mut bundle, &"bad", &[256]));
+    check_int(&mut c, &"count", resource_count(&bundle), 4);
+    check_int(&mut c, &"total bytes", resource_total_bytes(&bundle),
+              5 + 7 + 0 + 5);
+    check_str(&mut c, &"fingerprint of hello",
+              resource_fingerprint(&bundle, &"greeting"),
+              &"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+    check_str(&mut c, &"kind", resource_kind(&bundle, &"blob"),
+              &"binary");
+    check(&mut c, &"verify", resource_verify(&bundle));
+    check_str(&mut c, &"get text",
+              opt_or(resource_get(&bundle, &"greeting"), &"?"),
+              &"hello");
+    check(&mut c, &"missing is None",
+          !resource_has(&bundle, &"nope"));
+
+    // Serialize -> parse round-trip, binary bytes intact.
+    let text = resource_serialize(&bundle);
+    let parsed = resource_parse(&text);
+    check(&mut c, &"parse ok", parsed.ok);
+    check_int(&mut c, &"parsed count",
+              resource_count(&parsed.bundle), 4);
+    let blob = opt_or(resource_get(&parsed.bundle, &"blob"), &"?");
+    check_int(&mut c, &"blob len", blob.len(), 7);
+    check_int(&mut c, &"blob byte 0", blob.byte_at(0), 0);
+    check_int(&mut c, &"blob byte 3", blob.byte_at(3), 255);
+    check_int(&mut c, &"blob byte 6", blob.byte_at(6), 0);
+    check_str(&mut c, &"spaced name round-trips",
+              opt_or(resource_get(&parsed.bundle, &"my notes.txt"),
+                     &"?"),
+              &"a=b\nc");
+    check_str(&mut c, &"empty entry present",
+              opt_or(resource_get(&parsed.bundle, &"empty"), &"?"),
+              &"");
+    check(&mut c, &"parsed verify", resource_verify(&parsed.bundle));
+    check_str(&mut c, &"reserialize identical",
+              resource_serialize(&parsed.bundle), &text);
+
+    // Tampering anywhere must be caught.
+    var at = text.len() / 2;
+    var replacement = "A";
+    if text.byte_at(at) == 65 {
+        replacement = "B";
+    }
+    let tampered = text.slice(0, at) + replacement
+        + text.slice(at + 1, text.len());
+    check(&mut c, &"tampered rejected", !resource_parse(&tampered).ok);
+    let truncated = text.slice(0, text.len() - 10);
+    check(&mut c, &"truncated rejected",
+          !resource_parse(&truncated).ok);
+    check(&mut c, &"bad magic rejected",
+          !resource_parse(&"hello\n").ok);
+    check(&mut c, &"empty input rejected", !resource_parse(&"").ok);
+
+    // Files: save, load, extract.
+    check(&mut c, &"save",
+          resource_save(&bundle, &"/tmp/yev-engines2-bundle.yres"));
+    let loaded = resource_load(&"/tmp/yev-engines2-bundle.yres");
+    check(&mut c, &"load ok", loaded.ok);
+    check_str(&mut c, &"loaded greeting",
+              opt_or(resource_get(&loaded.bundle, &"greeting"), &"?"),
+              &"hello");
+    check(&mut c, &"load missing file",
+          !resource_load(&"/tmp/yev-engines2-no-such.yres").ok);
+    check(&mut c, &"extract blob",
+          resource_extract(&bundle, &"blob",
+                           &"/tmp/yev-engines2-blob.bin"));
+    match read_file(&"/tmp/yev-engines2-blob.bin") {
+        Ok(content) => {
+            check_int(&mut c, &"extracted len", content.len(), 7);
+            check_int(&mut c, &"extracted byte", content.byte_at(3),
+                      255);
+        },
+        Err(e) => {
+            check(&mut c, &"extracted readable", false);
+        }
+    };
+    check(&mut c, &"extract missing refused",
+          !resource_extract(&bundle, &"nope", &"/tmp/yev-x.bin"));
+
+    // Add from file + remove.
+    check(&mut c, &"add file",
+          resource_add_file(&mut bundle, &"from-file",
+                            &"/tmp/yev-engines2-blob.bin", &"binary"));
+    check_int(&mut c, &"count after add file",
+              resource_count(&bundle), 5);
+    check(&mut c, &"remove", resource_remove(&mut bundle, &"empty"));
+    check(&mut c, &"remove again refused",
+          !resource_remove(&mut bundle, &"empty"));
+    check_int(&mut c, &"names len", resource_names(&bundle).len(), 4);
+
+    remove_file(&"/tmp/yev-engines2-bundle.yres");
+    remove_file(&"/tmp/yev-engines2-blob.bin");
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

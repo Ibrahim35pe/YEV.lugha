@@ -1,0 +1,22 @@
+struct Point {
+    x: Int,
+    y: Int
+}
+
+enum Shape {
+    Circle(Int),
+    Square(Int)
+}
+
+fn area_hint(s: Shape) -> Int {
+    return match s {
+        Circle(r) => r * r * 3,
+        Square(side) => side * side
+    };
+}
+
+fn main() -> Int {
+    let p: Point = Point { x: 3, y: 4 };
+    println(p.x + p.y + area_hint(Shape::Square(5)));
+    return 0;
+}

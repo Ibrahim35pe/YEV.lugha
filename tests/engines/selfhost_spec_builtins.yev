@@ -1,0 +1,28 @@
+fn main() -> Int {
+    println(arg_count() >= 2);
+    println(arg(1));
+    match env(&"YEV_SELFHOST_SPEC_X") {
+        Some(v) => println(v),
+        None => println("no-env")
+    };
+    println(write_file(&"/tmp/yev-selfhost-spec-data.txt",
+                       &"file-content"));
+    match read_file(&"/tmp/yev-selfhost-spec-data.txt") {
+        Ok(c) => println(c),
+        Err(e) => println(e)
+    };
+    println(append_file(&"/tmp/yev-selfhost-spec-data.txt", &"+more"));
+    match read_file(&"/tmp/yev-selfhost-spec-data.txt") {
+        Ok(c) => println(c),
+        Err(e) => println(e)
+    };
+    println(file_exists(&"/tmp/yev-selfhost-spec-data.txt"));
+    println(remove_file(&"/tmp/yev-selfhost-spec-data.txt"));
+    println(file_exists(&"/tmp/yev-selfhost-spec-data.txt"));
+    println(char_string(65) + byte_string(66));
+    println(input());
+    println(time_ms() > 0);
+    sleep_ms(1);
+    println("slept");
+    return 0;
+}

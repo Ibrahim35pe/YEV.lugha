@@ -1,0 +1,53 @@
+fn double(x: Int) -> Int { return x * 2; }
+fn apply<T>(f: fn(T) -> T, x: T) -> T { return f(x); }
+fn map_list(xs: &List<Int>, f: fn(Int) -> Int) -> List<Int> {
+    var out: List<Int> = [];
+    for x in xs { out.push(f(x)); }
+    return out;
+}
+fn filter_list(xs: &List<Int>, keep: fn(Int) -> Bool) -> List<Int> {
+    var out: List<Int> = [];
+    for x in xs {
+        if keep(x) { out.push(x); }
+    }
+    return out;
+}
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    return |x: Int| -> Int { return x + n; };
+}
+fn main() -> Int {
+    let inc: fn(Int) -> Int = |x| x + 1;
+    println(inc(41));
+    let add: fn(Int, Int) -> Int = |a: Int, b: Int| -> Int { return a + b; };
+    println(add(20, 22));
+    let d: fn(Int) -> Int = double;
+    println(d(21));
+    println(apply(double, 10));
+    println(apply(|x: Int| -> Int { return x * x; }, 9));
+    let add5: fn(Int) -> Int = make_adder(5);
+    println(add5(37));
+    var count: Int = 0;
+    let tick: fn() -> Int = || -> Int {
+        count += 1;
+        return count;
+    };
+    println(tick());
+    println(tick());
+    println(tick());
+    let xs: List<Int> = [1, 2, 3, 4, 5, 6];
+    let doubled: List<Int> = map_list(&xs, double);
+    var sum: Int = 0;
+    for v in doubled { sum += v; }
+    println(sum);
+    let evens: List<Int> = filter_list(&xs, |x: Int| -> Bool { return x % 2 == 0; });
+    println(evens.len());
+    let base: Int = 100;
+    let nested: fn(Int) -> Int = |x: Int| -> Int {
+        let inner: fn(Int) -> Int = |y: Int| -> Int { return y + base; };
+        return inner(x);
+    };
+    println(nested(1));
+    let greet: fn(String) -> String = |s: String| -> String { return "hi " + s; };
+    println(greet("yev"));
+    return 0;
+}

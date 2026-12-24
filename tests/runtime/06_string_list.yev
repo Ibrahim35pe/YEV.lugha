@@ -1,0 +1,7 @@
+fn main() -> Int {
+    var names: List<String> = ["a", "b"];
+    names.push("c");
+    println(names.len());
+    println(names[2]);
+    return 0;
+}

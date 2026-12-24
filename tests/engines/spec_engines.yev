@@ -1,0 +1,1463 @@
+// Spec engines test: animation, state, navigation, accessibility,
+// localization, media, observability and graphics3d -- the
+// engines from chapters 18-20/24 of the specification, all
+// written in YEV in std/. Deterministic: explicit time everywhere,
+// Float results compared in milli-units.
+// Run: ./target/debug/yevc build tests/engines/spec_engines.yev
+//        -o /tmp/spec_engines && /tmp/spec_engines
+//      (exit 0 and "ALL CHECKS PASSED" on success; also writes
+//      /tmp/yev-spec-tone.wav, /tmp/yev-spec-cube.bmp/.ppm)
+import "../../std/animation.yev";
+import "../../std/state.yev";
+import "../../std/navigation.yev";
+import "../../std/accessibility.yev";
+import "../../std/localization.yev";
+import "../../std/media.yev";
+import "../../std/observability.yev";
+import "../../std/graphics3d.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn milli(x: Float) -> Int {
+    if x >= 0.0 {
+        return toInt(x * 1000.0 + 0.5);
+    }
+    return toInt(x * 1000.0 - 0.5);
+}
+fn check_milli(c: &mut Checks, name: &String, got: Float,
+               want_milli: Int) -> Unit {
+    check_int(c, name, milli(got), want_milli);
+}
+fn opt_str(o: Option<String>) -> String {
+    match o {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return "<none>";
+        },
+    };
+}
+fn contains_str(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= haystack.len() {
+        var j = 0;
+        var same = true;
+        while j < needle.len() {
+            if haystack.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn contains_int(xs: &List<Int>, v: Int) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn count_nonblack(canvas: &GfxCanvas) -> Int {
+    var n = 0;
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            if canvas.get_pixel(x, y) != GFX_BLACK {
+                n = n + 1;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return n;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    println("== animation easing ==");
+    var kind = 0;
+    var endpoints_ok = true;
+    while kind <= 24 {
+        if milli(anim_ease(kind, 0.0)) != 0
+            || milli(anim_ease(kind, 1.0)) != 1000 {
+            endpoints_ok = false;
+        }
+        kind = kind + 1;
+    }
+    check(&mut c, &"all easings 0->0, 1->1", endpoints_ok);
+    check_milli(&mut c, &"out-quad .5",
+                anim_ease(ANIM_EASE_OUT_QUAD, 0.5), 750);
+    check_milli(&mut c, &"in-cubic .5",
+                anim_ease(ANIM_EASE_IN_CUBIC, 0.5), 125);
+    check_milli(&mut c, &"inout-cubic .5",
+                anim_ease(ANIM_EASE_INOUT_CUBIC, 0.5), 500);
+    check_milli(&mut c, &"inout-sine .5",
+                anim_ease(ANIM_EASE_INOUT_SINE, 0.5), 500);
+    check_milli(&mut c, &"out-sine .5",
+                anim_ease(ANIM_EASE_OUT_SINE, 0.5), 707);
+    check_milli(&mut c, &"out-bounce .5",
+                anim_ease(ANIM_EASE_OUT_BOUNCE, 0.5), 766);
+    check_milli(&mut c, &"in-bounce .5",
+                anim_ease(ANIM_EASE_IN_BOUNCE, 0.5), 234);
+    check_milli(&mut c, &"out-back overshoots",
+                anim_ease(ANIM_EASE_OUT_BACK, 0.5), 1088);
+    check_milli(&mut c, &"in-back undershoots",
+                anim_ease(ANIM_EASE_IN_BACK, 0.5), 0 - 88);
+    check_milli(&mut c, &"out-elastic .5",
+                anim_ease(ANIM_EASE_OUT_ELASTIC, 0.5), 1016);
+    check_milli(&mut c, &"in-expo .5",
+                anim_ease(ANIM_EASE_IN_EXPO, 0.5), 31);
+    check_milli(&mut c, &"out-circ .5",
+                anim_ease(ANIM_EASE_OUT_CIRC, 0.5), 866);
+    check_milli(&mut c, &"step-end .99",
+                anim_ease(ANIM_EASE_STEP_END, 0.99), 0);
+    check_milli(&mut c, &"step-start .01",
+                anim_ease(ANIM_EASE_STEP_START, 0.01), 1000);
+    check_milli(&mut c, &"ease clamps t",
+                anim_ease(ANIM_EASE_IN_QUAD, 2.0), 1000);
+    check_milli(&mut c, &"unknown easing linear",
+                anim_ease(999, 0.25), 250);
+    check_str(&mut c, &"ease name",
+              anim_ease_name(ANIM_EASE_OUT_BOUNCE),
+              &"out-bounce");
+    check_milli(&mut c, &"sin pi/2", anim_sin(ANIM_PI / 2.0),
+                1000);
+    check_milli(&mut c, &"cos pi", anim_cos(ANIM_PI), 0 - 1000);
+    check_int(&mut c, &"lerp int", anim_lerp_int(0, 100, 0.333),
+              33);
+    check_int(&mut c, &"lerp int clamp",
+              anim_lerp_int(0, 100, 5.0), 100);
+    check_int(&mut c, &"lerp color",
+              anim_lerp_color(GFX_BLACK, GFX_WHITE, 0.5),
+              8421504);
+    check_milli(&mut c, &"map range",
+                anim_map_range(15.0, 10.0, 20.0, 0.0, 100.0),
+                50000);
+    check_milli(&mut c, &"smoothstep mid",
+                anim_smoothstep(0.0, 1.0, 0.5), 500);
+    check_milli(&mut c, &"smootherstep mid",
+                anim_smootherstep(0.0, 1.0, 0.5), 500);
+
+    println("== animation tween ==");
+    var tw = anim_tween_new(0.0, 100.0, 1000, ANIM_EASE_LINEAR);
+    check_milli(&mut c, &"tween starts at from",
+                anim_tween_value(&tw), 0);
+    anim_tween_update(&mut tw, 500);
+    check_milli(&mut c, &"paused tween ignores dt",
+                anim_tween_value(&tw), 0);
+    anim_tween_play(&mut tw);
+    check_milli(&mut c, &"tween quarter",
+                anim_tween_update(&mut tw, 250), 25000);
+    anim_tween_pause(&mut tw);
+    anim_tween_update(&mut tw, 250);
+    check_milli(&mut c, &"pause holds", anim_tween_value(&tw),
+                25000);
+    anim_tween_play(&mut tw);
+    anim_tween_update(&mut tw, 750);
+    check(&mut c, &"tween finished", anim_tween_is_finished(&tw));
+    check_milli(&mut c, &"tween end value",
+                anim_tween_value(&tw), 100000);
+    check_int(&mut c, &"remaining 0",
+              anim_tween_remaining_ms(&tw), 0);
+    anim_tween_restart(&mut tw);
+    check(&mut c, &"restart revives",
+          !anim_tween_is_finished(&tw));
+    anim_tween_seek(&mut tw, 500);
+    check_milli(&mut c, &"seek half", anim_tween_value(&tw),
+                50000);
+    var delayed = anim_tween_new(10.0, 20.0, 1000,
+                                 ANIM_EASE_LINEAR);
+    anim_tween_set_delay(&mut delayed, 500);
+    anim_tween_play(&mut delayed);
+    anim_tween_update(&mut delayed, 500);
+    check_milli(&mut c, &"delay holds from",
+                anim_tween_value(&delayed), 10000);
+    anim_tween_update(&mut delayed, 500);
+    check_milli(&mut c, &"after delay half",
+                anim_tween_value(&delayed), 15000);
+    var loopy = anim_tween_new(0.0, 10.0, 100, ANIM_EASE_LINEAR);
+    anim_tween_set_repeat(&mut loopy, ANIM_LOOP, 3);
+    anim_tween_play(&mut loopy);
+    anim_tween_update(&mut loopy, 250);
+    check_int(&mut c, &"loop plays done",
+              anim_tween_plays_done(&loopy), 2);
+    check_milli(&mut c, &"loop mid third",
+                anim_tween_value(&loopy), 5000);
+    anim_tween_update(&mut loopy, 100);
+    check(&mut c, &"loop finished after 3",
+          anim_tween_is_finished(&loopy));
+    var ping = anim_tween_new(0.0, 10.0, 100, ANIM_EASE_LINEAR);
+    anim_tween_set_repeat(&mut ping, ANIM_PINGPONG, 2);
+    anim_tween_play(&mut ping);
+    anim_tween_update(&mut ping, 150);
+    check_milli(&mut c, &"pingpong coming back",
+                anim_tween_value(&ping), 5000);
+    anim_tween_update(&mut ping, 50);
+    check(&mut c, &"pingpong finished",
+          anim_tween_is_finished(&ping));
+    check_milli(&mut c, &"pingpong even ends at from",
+                anim_tween_value(&ping), 0);
+    var fast = anim_tween_new(0.0, 100.0, 1000, ANIM_EASE_LINEAR);
+    anim_tween_set_speed(&mut fast, 2000);
+    anim_tween_play(&mut fast);
+    check_milli(&mut c, &"2x speed",
+                anim_tween_update(&mut fast, 250), 50000);
+    var forever = anim_tween_new(0.0, 1.0, 100, ANIM_EASE_LINEAR);
+    anim_tween_set_repeat(&mut forever, ANIM_LOOP, 0);
+    check_int(&mut c, &"infinite remaining -1",
+              anim_tween_remaining_ms(&forever), 0 - 1);
+
+    println("== animation timeline/sequence/group/spring ==");
+    var tl = anim_timeline_new();
+    check_milli(&mut c, &"empty timeline",
+                anim_timeline_value_at(&tl, 100), 0);
+    anim_timeline_add(&mut tl, 1000, 100.0, ANIM_EASE_LINEAR);
+    anim_timeline_add(&mut tl, 0, 0.0, ANIM_EASE_IN_QUAD);
+    anim_timeline_add(&mut tl, 500, 50.0, ANIM_EASE_LINEAR);
+    check_int(&mut c, &"timeline count",
+              anim_timeline_count(&tl), 3);
+    check_int(&mut c, &"timeline duration",
+              anim_timeline_duration(&tl), 1000);
+    check_milli(&mut c, &"timeline eased segment",
+                anim_timeline_value_at(&tl, 250), 12500);
+    check_milli(&mut c, &"timeline linear segment",
+                anim_timeline_value_at(&tl, 750), 75000);
+    check_milli(&mut c, &"timeline holds end",
+                anim_timeline_value_at(&tl, 5000), 100000);
+    anim_timeline_add(&mut tl, 500, 60.0, ANIM_EASE_LINEAR);
+    check_milli(&mut c, &"timeline replace key",
+                anim_timeline_value_at(&tl, 500), 60000);
+    var seq = anim_sequence_new();
+    anim_sequence_add(&mut seq,
+        anim_tween_new(0.0, 10.0, 100, ANIM_EASE_LINEAR));
+    anim_sequence_add(&mut seq,
+        anim_tween_new(10.0, 30.0, 100, ANIM_EASE_LINEAR));
+    anim_sequence_play(&mut seq);
+    check_milli(&mut c, &"sequence carry-over",
+                anim_sequence_update(&mut seq, 150), 20000);
+    check_int(&mut c, &"sequence index",
+              anim_sequence_index(&seq), 1);
+    anim_sequence_update(&mut seq, 100);
+    check(&mut c, &"sequence finished",
+          anim_sequence_is_finished(&seq));
+    check_milli(&mut c, &"sequence end value",
+                anim_sequence_update(&mut seq, 16), 30000);
+    var group = anim_group_new();
+    anim_group_add(&mut group,
+        anim_tween_new(0.0, 10.0, 100, ANIM_EASE_LINEAR));
+    anim_group_add(&mut group,
+        anim_tween_new(0.0, 20.0, 200, ANIM_EASE_LINEAR));
+    anim_group_play_all(&mut group);
+    check_int(&mut c, &"group one finished",
+              anim_group_update(&mut group, 100), 1);
+    check_milli(&mut c, &"group second half",
+                anim_group_value(&group, 1), 10000);
+    check(&mut c, &"group not all finished",
+          !anim_group_all_finished(&group));
+    anim_group_update(&mut group, 100);
+    check(&mut c, &"group all finished",
+          anim_group_all_finished(&group));
+    var spring = anim_spring_new(0.0, 100.0, 170.0, 20.0, 1.0);
+    var peak: Float = 0.0;
+    var frames = 0;
+    while frames < 300 {
+        let v = anim_spring_update(&mut spring, 16);
+        if v > peak {
+            peak = v;
+        }
+        frames = frames + 1;
+    }
+    check(&mut c, &"spring overshoots", peak > 100.0);
+    check_milli(&mut c, &"spring settles at target",
+                anim_spring_value(&spring), 100000);
+    check(&mut c, &"spring settled flag",
+          anim_spring_is_settled(&spring, 0.01));
+    anim_spring_set_target(&mut spring, 50.0);
+    frames = 0;
+    while frames < 300 {
+        anim_spring_update(&mut spring, 16);
+        frames = frames + 1;
+    }
+    check_milli(&mut c, &"spring retargets",
+                anim_spring_value(&spring), 50000);
+    anim_spring_impulse(&mut spring, 10.0);
+    check_milli(&mut c, &"spring impulse velocity",
+                anim_spring_velocity(&spring), 10000);
+    anim_spring_snap(&mut spring);
+    check_milli(&mut c, &"spring snap velocity",
+                anim_spring_velocity(&spring), 0);
+
+    println("== state ==");
+    var g = state_new();
+    let a = state_signal(&mut g, 1);
+    let b = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, a) + 1;
+        });
+    let cc = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, a) * 10;
+        });
+    let fx = state_effect(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, b) + state_get(gg, cc);
+        });
+    check_int(&mut c, &"diamond initial",
+              state_peek(&mut g, fx), 12);
+    check_int(&mut c, &"effect ran once",
+              state_effect_runs(&g, fx), 1);
+    state_set(&mut g, a, 2);
+    check_int(&mut c, &"diamond consistent update",
+              state_peek(&mut g, fx), 23);
+    check_int(&mut c, &"diamond effect once per change",
+              state_effect_runs(&g, fx), 2);
+    state_set(&mut g, a, 2);
+    check_int(&mut c, &"same value no rerun",
+              state_effect_runs(&g, fx), 2);
+    state_batch_begin(&mut g);
+    state_set(&mut g, a, 3);
+    state_set(&mut g, a, 4);
+    check_int(&mut c, &"batch defers effect",
+              state_effect_runs(&g, fx), 2);
+    check_int(&mut c, &"batch flush count",
+              state_batch_end(&mut g), 1);
+    check_int(&mut c, &"batch final value",
+              state_peek(&mut g, fx), 45);
+    check_int(&mut c, &"dep count b", state_dep_count(&g, b), 1);
+    check_int(&mut c, &"dependents of a",
+              state_dependent_count(&g, a), 2);
+    check(&mut c, &"set computed rejected",
+          !state_set(&mut g, b, 99));
+    check(&mut c, &"set invalid rejected",
+          !state_set(&mut g, 999, 1));
+    check_int(&mut c, &"get invalid is 0",
+              state_get(&mut g, 999), 0);
+    state_update(&mut g, a, |x: Int| -> Int { return x + 1; });
+    check_int(&mut c, &"update fn", state_peek(&mut g, a), 5);
+    // Memoisation: computed body runs only when dirty.
+    // The closure cell counts its own runs (captured vars are
+    // cells local to the closure, so the count rides in the
+    // returned value: runs * 1000 + a).
+    var runs = 0;
+    let memo = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            runs += 1;
+            return runs * 1000 + state_get(gg, a);
+        });
+    check_int(&mut c, &"computed first run",
+              state_peek(&mut g, memo), 1005);
+    state_peek(&mut g, memo);
+    check_int(&mut c, &"computed memoised",
+              state_peek(&mut g, memo), 1005);
+    state_set(&mut g, a, 6);
+    check(&mut c, &"computed dirty after set",
+          state_is_dirty(&g, memo));
+    check_int(&mut c, &"computed recomputes once",
+              state_peek(&mut g, memo), 2006);
+    // Conditional dependencies rewire.
+    let flag = state_signal(&mut g, 1);
+    let xs = state_signal(&mut g, 100);
+    let ys = state_signal(&mut g, 200);
+    let sel = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            if state_get(gg, flag) != 0 {
+                return state_get(gg, xs);
+            }
+            return state_get(gg, ys);
+        });
+    check_int(&mut c, &"conditional picks x",
+              state_peek(&mut g, sel), 100);
+    state_set(&mut g, ys, 201);
+    check(&mut c, &"unread branch does not dirty",
+          !state_is_dirty(&g, sel));
+    state_set(&mut g, flag, 0);
+    check_int(&mut c, &"conditional picks y",
+              state_peek(&mut g, sel), 201);
+    state_set(&mut g, xs, 101);
+    check(&mut c, &"old branch unsubscribed",
+          !state_is_dirty(&g, sel));
+    // Untracked peek inside an effect does not subscribe.
+    let watched = state_signal(&mut g, 1);
+    let unwatched = state_signal(&mut g, 10);
+    let fx2 = state_effect(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, watched)
+                + state_peek(gg, unwatched);
+        });
+    state_set(&mut g, unwatched, 20);
+    check_int(&mut c, &"peek does not subscribe",
+              state_effect_runs(&g, fx2), 1);
+    state_set(&mut g, watched, 2);
+    check_int(&mut c, &"effect sees fresh peek",
+              state_peek(&mut g, fx2), 22);
+    // Effect writing another signal chains to its effects.
+    let src = state_signal(&mut g, 1);
+    let dst = state_signal(&mut g, 0);
+    let copier = state_effect(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get(gg, src);
+            state_set(gg, dst, v * 100);
+            return v;
+        });
+    let dst_fx = state_effect(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, dst);
+        });
+    check_int(&mut c, &"effect chain initial",
+              state_peek(&mut g, dst_fx), 100);
+    state_set(&mut g, src, 3);
+    check_int(&mut c, &"effect chain updates",
+              state_peek(&mut g, dst_fx), 300);
+    check_int(&mut c, &"copier ran", state_effect_runs(&g, copier),
+              2);
+    // Bool helpers.
+    let toggle = state_signal(&mut g, 0);
+    state_set_bool(&mut g, toggle, true);
+    check(&mut c, &"bool signal", state_get_bool(&mut g, toggle));
+    // Dispose: effect stops, signal reads 0 downstream.
+    let fx_runs_before = state_effect_runs(&g, fx);
+    check(&mut c, &"dispose effect", state_dispose(&mut g, fx));
+    state_set(&mut g, a, 100);
+    check_int(&mut c, &"disposed effect does not run",
+              state_effect_runs(&g, fx), fx_runs_before);
+    check(&mut c, &"dispose twice false",
+          !state_dispose(&mut g, fx));
+    check_int(&mut c, &"kind of signal", state_kind(&g, a),
+              STATE_SIGNAL);
+    check_int(&mut c, &"kind of disposed", state_kind(&g, fx),
+              STATE_DISPOSED);
+    // Cycle: computed id 1 reads itself.
+    var g2 = state_new();
+    let s1 = state_signal(&mut g2, 5);
+    let cyc = state_computed(&mut g2,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, 1) + state_get(gg, s1);
+        });
+    check_int(&mut c, &"cycle returns stale+rest",
+              state_peek(&mut g2, cyc), 5);
+    check_int(&mut c, &"cycle counted",
+              state_cycle_errors(&g2), 1);
+
+    println("== navigation ==");
+    var nav = nav_new();
+    check(&mut c, &"add root route",
+          nav_add_route(&mut nav, &"/", &"home"));
+    nav_add_route(&mut nav, &"/users/:id", &"user");
+    nav_add_route(&mut nav, &"/users/new", &"user-new");
+    nav_add_route(&mut nav, &"/users/:id/posts/:postId",
+                  &"post");
+    nav_add_route(&mut nav, &"/files/*", &"files");
+    nav_add_route(&mut nav, &"/admin/*", &"admin");
+    nav_add_route(&mut nav, &"/*", &"catchall");
+    check_int(&mut c, &"route count", nav_route_count(&nav), 7);
+    check(&mut c, &"bad pattern rejected",
+          !nav_add_route(&mut nav, &"users", &"bad"));
+    check(&mut c, &"mid wildcard rejected",
+          !nav_add_route(&mut nav, &"/a/*/b", &"bad2"));
+    let m1 = nav_match(&nav, &"/users/42?tab=posts+likes&x=%41#top");
+    check(&mut c, &"match found", m1.found);
+    check_str(&mut c, &"match name", m1.name.slice(0, m1.name.len()),
+              &"user");
+    check_str(&mut c, &"param id",
+              opt_str(nav_match_param(&m1, &"id")), &"42");
+    check_str(&mut c, &"query plus space",
+              opt_str(nav_match_query(&m1, &"tab")),
+              &"posts likes");
+    check_str(&mut c, &"query percent",
+              opt_str(nav_match_query(&m1, &"x")), &"A");
+    check_str(&mut c, &"fragment",
+              m1.fragment.slice(0, m1.fragment.len()), &"top");
+    check_str(&mut c, &"query fallback",
+              nav_match_query_or(&m1, &"missing", &"def"),
+              &"def");
+    check_str(&mut c, &"static beats param",
+              nav_match(&nav, &"/users/new").name.slice(0, 8),
+              &"user-new");
+    let m2 = nav_match(&nav, &"/users/7/posts/hello%20world");
+    check_str(&mut c, &"nested param decoded",
+              opt_str(nav_match_param(&m2, &"postId")),
+              &"hello world");
+    let m3 = nav_match(&nav, &"/files/a/b.txt");
+    check_str(&mut c, &"wildcard capture",
+              opt_str(nav_match_param(&m3, &"*")), &"a/b.txt");
+    check_str(&mut c, &"root beats catchall",
+              nav_match(&nav, &"/").name.slice(0, 4), &"home");
+    check_str(&mut c, &"catchall",
+              nav_match(&nav, &"/nowhere/deep").name.slice(0, 8),
+              &"catchall");
+    check_str(&mut c, &"normalize dots",
+              nav_normalize_path(&"/a/./b/../c//"), &"/a/c");
+    check_str(&mut c, &"normalize clamp root",
+              nav_normalize_path(&"/../etc"), &"/etc");
+    check_str(&mut c, &"url encode",
+              nav_url_encode(&"a b/c", false), &"a%20b%2Fc");
+    check_str(&mut c, &"url encode keep slash",
+              nav_url_encode(&"a b/c", true), &"a%20b/c");
+    check_str(&mut c, &"url decode invalid kept",
+              nav_url_decode(&"%zz%4", false), &"%zz%4");
+    nav_block_prefix(&mut nav, &"/admin");
+    check(&mut c, &"guard blocks child",
+          nav_is_blocked(&nav, &"/admin/panel"));
+    check(&mut c, &"guard segment aware",
+          !nav_is_blocked(&nav, &"/administrator"));
+    check(&mut c, &"push home", nav_push(&mut nav, &"/"));
+    check(&mut c, &"push user", nav_push(&mut nav, &"/users/7"));
+    check(&mut c, &"push blocked",
+          !nav_push(&mut nav, &"/admin/panel"));
+    check_int(&mut c, &"depth after block", nav_depth(&nav), 2);
+    check_str(&mut c, &"current name", nav_current_name(&nav),
+              &"user");
+    check_str(&mut c, &"current path", nav_current_path(&nav),
+              &"/users/7");
+    check(&mut c, &"can go back", nav_can_go_back(&nav));
+    check(&mut c, &"push post",
+          nav_push(&mut nav, &"/users/7/posts/9"));
+    check_int(&mut c, &"breadcrumb len",
+              nav_breadcrumb(&nav).len(), 3);
+    check_int(&mut c, &"pop_to home",
+              nav_pop_to(&mut nav, &"home"), 2);
+    check_int(&mut c, &"depth at root", nav_depth(&nav), 1);
+    check_str(&mut c, &"pop root none",
+              opt_str(nav_pop(&mut nav)), &"<none>");
+    check_int(&mut c, &"pop_to missing",
+              nav_pop_to(&mut nav, &"nope"), 0);
+    check(&mut c, &"replace", nav_replace(&mut nav, &"/users/3"));
+    check_str(&mut c, &"replaced path", nav_current_path(&nav),
+              &"/users/3");
+    nav_set_max_depth(&mut nav, 2);
+    check(&mut c, &"push to cap",
+          nav_push(&mut nav, &"/users/4"));
+    check(&mut c, &"push beyond cap blocked",
+          !nav_push(&mut nav, &"/users/5"));
+    nav_set_max_depth(&mut nav, 0);
+    check(&mut c, &"unblock", nav_unblock_prefix(&mut nav,
+                                                 &"/admin"));
+    check(&mut c, &"reset to admin",
+          nav_reset(&mut nav, &"/admin"));
+    check_int(&mut c, &"reset depth", nav_depth(&nav), 1);
+    // Events: push,push,blocked,push,pop,replace,push,blocked,reset
+    var event_kinds: List<Int> = [];
+    var draining = true;
+    while draining {
+        match nav_poll_event(&mut nav) {
+            Some(ev) => {
+                event_kinds.push(ev.kind);
+            },
+            None => {
+                draining = false;
+            },
+        };
+    }
+    check_int(&mut c, &"event count", event_kinds.len(), 9);
+    check_int(&mut c, &"first event push", event_kinds[0],
+              NAV_EVENT_PUSH);
+    check_int(&mut c, &"third event blocked", event_kinds[2],
+              NAV_EVENT_BLOCKED);
+    check_int(&mut c, &"last event reset", event_kinds[8],
+              NAV_EVENT_RESET);
+    let link = nav_parse_deep_link(
+        &"yevapp://open/users/9?ref=push#frag");
+    check(&mut c, &"deep link valid", link.valid);
+    check_str(&mut c, &"deep scheme",
+              link.scheme.slice(0, link.scheme.len()), &"yevapp");
+    check_str(&mut c, &"deep host",
+              link.host.slice(0, link.host.len()), &"open");
+    check_str(&mut c, &"deep path",
+              link.path.slice(0, link.path.len()), &"/users/9");
+    check(&mut c, &"deep invalid scheme",
+          !nav_parse_deep_link(&"://x").valid);
+    check(&mut c, &"open deep link",
+          nav_open_deep_link(&mut nav,
+                             &"yevapp://open/users/9?ref=push"));
+    check_str(&mut c, &"deep link landed",
+              nav_current_path(&nav), &"/users/9");
+    check_int(&mut c, &"deep link reset depth",
+              nav_depth(&nav), 1);
+    var tab_names: List<String> = ["home", "search", "profile"];
+    var tabs = nav_tabs_new(&tab_names);
+    nav_tabs_push(&mut tabs, &"/feed");
+    nav_tabs_push(&mut tabs, &"/feed/1");
+    check(&mut c, &"tab select by name",
+          nav_tabs_select_by_name(&mut tabs, &"search"));
+    nav_tabs_push(&mut tabs, &"/search");
+    check_str(&mut c, &"tab current", nav_tabs_current(&tabs),
+              &"/search");
+    nav_tabs_select(&mut tabs, 0);
+    check_str(&mut c, &"tab history kept",
+              nav_tabs_current(&tabs), &"/feed/1");
+    check_int(&mut c, &"tab depth", nav_tabs_depth(&tabs, 0), 2);
+    check_str(&mut c, &"tab pop", opt_str(nav_tabs_pop(&mut tabs)),
+              &"/feed/1");
+    check(&mut c, &"tab bad index",
+          !nav_tabs_select(&mut tabs, 9));
+
+    println("== accessibility ==");
+    var tree = a11y_new();
+    let root = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let heading = a11y_add(&mut tree, root, A11Y_ROLE_HEADING,
+                           &"Settings");
+    a11y_set_level(&mut tree, heading, 1);
+    let wifi = a11y_add(&mut tree, root, A11Y_ROLE_SWITCH,
+                        &"Wi-Fi");
+    a11y_set_checked(&mut tree, wifi, 1);
+    let volume = a11y_add(&mut tree, root, A11Y_ROLE_SLIDER,
+                          &"Volume");
+    a11y_set_value(&mut tree, volume, &"70");
+    let save = a11y_add(&mut tree, root, A11Y_ROLE_BUTTON,
+                        &"Save");
+    let delete_btn = a11y_add(&mut tree, root, A11Y_ROLE_BUTTON,
+                              &"Delete");
+    a11y_set_enabled(&mut tree, delete_btn, false);
+    let agree = a11y_add(&mut tree, root, A11Y_ROLE_CHECKBOX,
+                         &"Agree");
+    a11y_set_checked(&mut tree, agree, 0);
+    check_str(&mut c, &"describe heading",
+              a11y_describe(&tree, heading),
+              &"Settings, heading level 1");
+    check_str(&mut c, &"describe switch",
+              a11y_describe(&tree, wifi), &"Wi-Fi, switch, on");
+    check_str(&mut c, &"describe slider",
+              a11y_describe(&tree, volume), &"Volume, slider, 70");
+    check_str(&mut c, &"describe disabled",
+              a11y_describe(&tree, delete_btn),
+              &"Delete, button, disabled");
+    check_str(&mut c, &"describe checkbox",
+              a11y_describe(&tree, agree),
+              &"Agree, checkbox, unchecked");
+    check_int(&mut c, &"traversal count",
+              a11y_traversal(&tree).len(), 7);
+    check_int(&mut c, &"children count",
+              a11y_children(&tree, root).len(), 6);
+    check_int(&mut c, &"parent", a11y_parent(&tree, save), root);
+    // Focus skips disabled (delete) and non-focusable nodes.
+    check_int(&mut c, &"focus order len",
+              a11y_focus_order(&tree).len(), 4);
+    check_int(&mut c, &"focus next first",
+              a11y_focus_next(&mut tree), wifi);
+    check_int(&mut c, &"focus next second",
+              a11y_focus_next(&mut tree), volume);
+    check_int(&mut c, &"focus prev",
+              a11y_focus_prev(&mut tree), wifi);
+    a11y_clear_focus(&mut tree);
+    check_int(&mut c, &"focus prev from none wraps to last",
+              a11y_focus_prev(&mut tree), agree);
+    check(&mut c, &"set focus disabled rejected",
+          !a11y_set_focus(&mut tree, delete_btn));
+    check(&mut c, &"set focus ok",
+          a11y_set_focus(&mut tree, save));
+    // Hidden subtree leaves traversal and focus.
+    let panel = a11y_add(&mut tree, root, A11Y_ROLE_NONE, &"");
+    let hidden_btn = a11y_add(&mut tree, panel, A11Y_ROLE_BUTTON,
+                              &"Hidden");
+    a11y_set_visible(&mut tree, panel, false);
+    check_int(&mut c, &"hidden subtree excluded",
+              a11y_traversal(&tree).len(), 7);
+    check(&mut c, &"hidden not effectively visible",
+          !a11y_is_effectively_visible(&tree, hidden_btn));
+    check(&mut c, &"focus hidden rejected",
+          !a11y_set_focus(&mut tree, hidden_btn));
+    // Contrast (known WCAG values).
+    check_int(&mut c, &"contrast black/white",
+              a11y_contrast_milli(0, 16777215), 21000);
+    check_int(&mut c, &"contrast same colour",
+              a11y_contrast_milli(16777215, 16777215), 1000);
+    check_int(&mut c, &"contrast 777 on white",
+              a11y_contrast_milli(0x777777, 16777215), 4478);
+    check(&mut c, &"777 fails AA normal",
+          !a11y_meets_aa(0x777777, 16777215, false));
+    check(&mut c, &"767676 passes AA normal",
+          a11y_meets_aa(0x767676, 16777215, false));
+    check(&mut c, &"777 passes AA large",
+          a11y_meets_aa(0x777777, 16777215, true));
+    check(&mut c, &"black passes AAA",
+          a11y_meets_aaa(0, 16777215, false));
+    check_int(&mut c, &"luminance white",
+              a11y_luminance_milli(16777215), 1000);
+    check_int(&mut c, &"luminance black",
+              a11y_luminance_milli(0), 0);
+    // Announcements: assertive first.
+    a11y_announce(&mut tree, &"saved", false);
+    a11y_announce(&mut tree, &"error!", true);
+    a11y_announce(&mut tree, &"done", false);
+    check_int(&mut c, &"announcement count",
+              a11y_announcement_count(&tree), 3);
+    check_str(&mut c, &"assertive first",
+              opt_str(a11y_poll_announcement(&mut tree)),
+              &"error!");
+    check_str(&mut c, &"polite fifo",
+              opt_str(a11y_poll_announcement(&mut tree)),
+              &"saved");
+    // Audit: missing label + small target + low contrast +
+    // heading skip + focusable hidden.
+    var audit_tree = a11y_new();
+    let aroot = a11y_add(&mut audit_tree, 0 - 1, A11Y_ROLE_MAIN,
+                         &"");
+    let h1 = a11y_add(&mut audit_tree, aroot, A11Y_ROLE_HEADING,
+                      &"Title");
+    a11y_set_level(&mut audit_tree, h1, 1);
+    let h3 = a11y_add(&mut audit_tree, aroot, A11Y_ROLE_HEADING,
+                      &"Sub");
+    a11y_set_level(&mut audit_tree, h3, 3);
+    let bad_btn = a11y_add(&mut audit_tree, aroot,
+                           A11Y_ROLE_BUTTON, &"");
+    a11y_set_bounds(&mut audit_tree, bad_btn, 0, 0, 20, 20);
+    a11y_set_colors(&mut audit_tree, bad_btn, 0x777777,
+                    16777215);
+    let ghost = a11y_add(&mut audit_tree, aroot, A11Y_ROLE_BUTTON,
+                         &"Ghost");
+    a11y_set_visible(&mut audit_tree, ghost, false);
+    let issues = a11y_audit(&audit_tree);
+    check_int(&mut c, &"audit issue count", issues.len(), 5);
+    check_str(&mut c, &"audit first focusable-hidden",
+              a11y_issue_name(a11y_issue_at(&issues, 0, true)),
+              &"focusable-hidden");
+    var issue_codes: List<Int> = [];
+    var ii = 0;
+    while ii < issues.len() {
+        issue_codes.push(a11y_issue_at(&issues, ii, true));
+        ii = ii + 1;
+    }
+    check(&mut c, &"audit has heading-skip",
+          contains_int(&issue_codes, A11Y_ISSUE_HEADING_SKIP));
+    check(&mut c, &"audit has missing-label",
+          contains_int(&issue_codes, A11Y_ISSUE_MISSING_LABEL));
+    check(&mut c, &"audit has small-target",
+          contains_int(&issue_codes, A11Y_ISSUE_SMALL_TARGET));
+    check(&mut c, &"audit has low-contrast",
+          contains_int(&issue_codes, A11Y_ISSUE_LOW_CONTRAST));
+    var clean = a11y_new();
+    let croot = a11y_add(&mut clean, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let ok_btn = a11y_add(&mut clean, croot, A11Y_ROLE_BUTTON,
+                          &"OK");
+    a11y_set_bounds(&mut clean, ok_btn, 0, 0, 48, 48);
+    a11y_set_colors(&mut clean, ok_btn, 0, 16777215);
+    check_int(&mut c, &"clean audit", a11y_audit(&clean).len(), 0);
+
+    println("== localization ==");
+    var cat = loc_new(&"en");
+    loc_add(&mut cat, &"en", &"hello", &"Hello {name}");
+    loc_add(&mut cat, &"ar", &"hello", &"مرحبا {name}");
+    loc_add(&mut cat, &"ar-EG", &"hello", &"أهلا {name}");
+    loc_add(&mut cat, &"en", &"bye", &"Bye");
+    loc_add(&mut cat, &"en", &"pair", &"{0} and {1}");
+    var arg_names: List<String> = ["name"];
+    var arg_values: List<String> = ["Ibrahim"];
+    check_str(&mut c, &"exact locale wins",
+              loc_tr_args(&cat, &"ar-EG", &"hello", &arg_names,
+                          &arg_values),
+              &"أهلا Ibrahim");
+    check_str(&mut c, &"language fallback",
+              loc_tr_args(&cat, &"ar-SA", &"hello", &arg_names,
+                          &arg_values),
+              &"مرحبا Ibrahim");
+    check_str(&mut c, &"default fallback",
+              loc_tr(&cat, &"ar", &"bye"), &"Bye");
+    check_str(&mut c, &"missing key is key",
+              loc_tr(&cat, &"fr", &"missing.key"),
+              &"missing.key");
+    check(&mut c, &"has via fallback",
+          loc_has(&cat, &"ar", &"bye"));
+    check(&mut c, &"has missing false",
+          !loc_has(&cat, &"ar", &"nope"));
+    var pair_values: List<String> = ["cats", "dogs"];
+    check_str(&mut c, &"indexed placeholders",
+              loc_tr_indexed(&cat, &"en", &"pair", &pair_values),
+              &"cats and dogs");
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    check_str(&mut c, &"brace escapes",
+              loc_format(&"{{name}} {name}", &arg_names,
+                         &arg_values),
+              &"{name} Ibrahim");
+    check_str(&mut c, &"unknown placeholder kept",
+              loc_format(&"hi {who}", &no_names, &no_values),
+              &"hi {who}");
+    loc_add(&mut cat, &"ar", &"files.zero", &"لا ملفات");
+    loc_add(&mut cat, &"ar", &"files.one", &"ملف واحد");
+    loc_add(&mut cat, &"ar", &"files.two", &"ملفان");
+    loc_add(&mut cat, &"ar", &"files.few", &"{count} ملفات");
+    loc_add(&mut cat, &"ar", &"files.many", &"{count} ملفًا");
+    loc_add(&mut cat, &"ar", &"files.other", &"{count} ملف");
+    loc_add(&mut cat, &"en", &"files.one", &"{count} file");
+    loc_add(&mut cat, &"en", &"files.other", &"{count} files");
+    check_str(&mut c, &"plural ar zero",
+              loc_plural(&cat, &"ar", &"files", 0), &"لا ملفات");
+    check_str(&mut c, &"plural ar one",
+              loc_plural(&cat, &"ar", &"files", 1),
+              &"ملف واحد");
+    check_str(&mut c, &"plural ar two",
+              loc_plural(&cat, &"ar", &"files", 2), &"ملفان");
+    check_str(&mut c, &"plural ar few",
+              loc_plural(&cat, &"ar", &"files", 5),
+              &"٥ ملفات");
+    check_str(&mut c, &"plural ar many",
+              loc_plural(&cat, &"ar", &"files", 25),
+              &"٢٥ ملفًا");
+    check_str(&mut c, &"plural ar other",
+              loc_plural(&cat, &"ar", &"files", 100),
+              &"١٠٠ ملف");
+    check_str(&mut c, &"plural en one",
+              loc_plural(&cat, &"en", &"files", 1), &"1 file");
+    check_str(&mut c, &"plural en other",
+              loc_plural(&cat, &"en", &"files", 2), &"2 files");
+    check_int(&mut c, &"plural cat 103 few",
+              loc_plural_category(&"ar", 103), LOC_PLURAL_FEW);
+    check_int(&mut c, &"plural cat 111 many",
+              loc_plural_category(&"ar", 111), LOC_PLURAL_MANY);
+    check_int(&mut c, &"plural cat 102 other",
+              loc_plural_category(&"ar", 102), LOC_PLURAL_OTHER);
+    check_int(&mut c, &"plural cat en 0 other",
+              loc_plural_category(&"en", 0), LOC_PLURAL_OTHER);
+    check_str(&mut c, &"format int en",
+              loc_format_int(&"en", 1234567), &"1,234,567");
+    check_str(&mut c, &"format int ar",
+              loc_format_int(&"ar", 1234567), &"١٬٢٣٤٬٥٦٧");
+    check_str(&mut c, &"format int negative",
+              loc_format_int(&"en", 0 - 1234), &"-1,234");
+    check_str(&mut c, &"format int zero",
+              loc_format_int(&"ar", 0), &"٠");
+    check_str(&mut c, &"format decimal ar",
+              loc_format_decimal(&"ar", 1234.5, 2),
+              &"١٬٢٣٤٫٥٠");
+    check_str(&mut c, &"format decimal rounds",
+              loc_format_decimal(&"en", 1234.567, 2),
+              &"1,234.57");
+    check_str(&mut c, &"format percent en",
+              loc_format_percent(&"en", 755), &"75.5%");
+    check_str(&mut c, &"format percent ar",
+              loc_format_percent(&"ar", 755), &"٧٥٫٥٪");
+    check_str(&mut c, &"currency en",
+              loc_format_currency(&"en", 123456, &"$"),
+              &"$1,234.56");
+    check_str(&mut c, &"currency ar",
+              loc_format_currency(&"ar", 123456, &"ج.م"),
+              &"١٬٢٣٤٫٥٦ ج.م");
+    check_str(&mut c, &"digits fa",
+              loc_digits(&"fa", &"123"), &"۱۲۳");
+    check_str(&mut c, &"digits to ascii",
+              loc_digits_to_ascii(&"١٢٣"), &"123");
+    check_str(&mut c, &"month ar", loc_month_name(&"ar", 1),
+              &"يناير");
+    check_str(&mut c, &"month en", loc_month_name(&"en", 12),
+              &"December");
+    check_str(&mut c, &"month invalid", loc_month_name(&"en", 13),
+              &"");
+    check_str(&mut c, &"weekday ar", loc_weekday_name(&"ar", 5),
+              &"الجمعة");
+    check_str(&mut c, &"language of",
+              loc_language_of(&"ar-EG"), &"ar");
+    check_str(&mut c, &"region of", loc_region_of(&"ar-eg"),
+              &"EG");
+    check_int(&mut c, &"direction ar", loc_direction(&"ar-EG"),
+              LOC_DIR_RTL);
+    check_int(&mut c, &"direction he", loc_direction(&"he"),
+              LOC_DIR_RTL);
+    check_int(&mut c, &"direction en", loc_direction(&"en"),
+              LOC_DIR_LTR);
+    check_int(&mut c, &"first strong rtl",
+              loc_first_strong_direction(&"123 مرحبا"),
+              LOC_DIR_RTL);
+    check_int(&mut c, &"first strong ltr",
+              loc_first_strong_direction(&"123 hello"),
+              LOC_DIR_LTR);
+    check_int(&mut c, &"first strong none",
+              loc_first_strong_direction(&"123 !"), 0 - 1);
+    check(&mut c, &"contains rtl",
+          loc_contains_rtl(&"hello مرحبا"));
+    check_str(&mut c, &"visual order ltr base",
+              loc_visual_order(&"abc مرحبا def", false),
+              &"abc ابحرم def");
+    check_str(&mut c, &"visual order rtl base",
+              loc_visual_order(&"مرحبا abc", true),
+              &"abc ابحرم");
+    check_str(&mut c, &"mirror brackets",
+              loc_mirror_brackets(&"(مرحبا)"), &")مرحبا(");
+    check_int(&mut c, &"isolate byte len",
+              loc_wrap_isolate(&"abc").len(), 9);
+    check_int(&mut c, &"codepoint count",
+              loc_codepoint_count(&"مرحبا"), 5);
+    check_str(&mut c, &"utf8 roundtrip",
+              loc_utf8_encode(
+                  &loc_utf8_decode(&"aéمرحبا😀")),
+              &"aéمرحبا😀");
+    var invalid = byte_string(255);
+    invalid += "a";
+    check_int(&mut c, &"invalid utf8 replaced",
+              loc_codepoint_count(&invalid), 2);
+    check_int(&mut c, &"invalid utf8 is fffd",
+              loc_utf8_decode(&invalid)[0], 65533);
+
+    println("== media audio ==");
+    let tone = media_tone(440, 100, 8000, 500, MEDIA_WAVE_SINE);
+    check_int(&mut c, &"tone sample count", tone.len(), 800);
+    check_int(&mut c, &"tone peak half scale",
+              media_peak(&tone), 16383);
+    check(&mut c, &"tone rms near peak/sqrt2",
+          media_rms(&tone) > 11000 && media_rms(&tone) < 12000);
+    check(&mut c, &"tone freq estimate",
+          media_estimate_freq(&tone, 8000) >= 430
+          && media_estimate_freq(&tone, 8000) <= 450);
+    let square = media_tone(100, 10, 8000, 1000,
+                            MEDIA_WAVE_SQUARE);
+    check_int(&mut c, &"square peak", media_peak(&square), 32767);
+    check_int(&mut c, &"square first", square[0], 32767);
+    let silence = media_silence(50, 8000);
+    check_int(&mut c, &"silence len", silence.len(), 400);
+    check(&mut c, &"silence silent",
+          media_is_silent(&silence, 0));
+    check_int(&mut c, &"bad rate empty",
+              media_tone(440, 100, 0, 500, MEDIA_WAVE_SINE).len(),
+              0);
+    var loud: List<Int> = [30000, 0 - 30000];
+    let mixed = media_mix(&loud, &loud, 1000, 1000);
+    check_int(&mut c, &"mix clamps", mixed[0], 32767);
+    check_int(&mut c, &"mix clamps negative", mixed[1],
+              0 - 32768);
+    let gained = media_gain(&loud, 500);
+    check_int(&mut c, &"gain half", gained[0], 15000);
+    let env = media_envelope(&tone, 10, 10, 500, 10, 8000);
+    check(&mut c, &"envelope attack quieter",
+          media_peak(&env) <= media_peak(&tone));
+    check_int(&mut c, &"envelope len", env.len(), tone.len());
+    var flat: List<Int> = [];
+    var fi = 0;
+    while fi < 800 {
+        flat.push(10000);
+        fi = fi + 1;
+    }
+    let faded = media_fade_in(&flat, 100, 8000);
+    check(&mut c, &"fade in starts quiet", faded[0] < 100);
+    check_int(&mut c, &"fade in ends full", faded[799], 10000);
+    let faded_out = media_fade_out(&flat, 100, 8000);
+    check_int(&mut c, &"fade out starts full", faded_out[0],
+              10000);
+    check(&mut c, &"fade out ends quiet", faded_out[799] < 100);
+    let normalized = media_normalize(&tone, 32767);
+    check_int(&mut c, &"normalize peak",
+              media_peak(&normalized), 32767);
+    let melody = media_concat(&tone, &silence);
+    check_int(&mut c, &"concat len", melody.len(), 1200);
+    let wav_bytes = media_wav_encode(&tone, 8000, 1);
+    check_int(&mut c, &"wav byte len", wav_bytes.len(),
+              44 + 1600);
+    check_str(&mut c, &"wav riff tag", wav_bytes.slice(0, 4),
+              &"RIFF");
+    check_str(&mut c, &"wav wave tag", wav_bytes.slice(8, 12),
+              &"WAVE");
+    match media_wav_decode(&wav_bytes) {
+        Some(w) => {
+            check_int(&mut c, &"wav rate", w.sample_rate, 8000);
+            check_int(&mut c, &"wav channels", w.channels, 1);
+            check_int(&mut c, &"wav bits", w.bits_per_sample, 16);
+            check_int(&mut c, &"wav samples", w.samples.len(),
+                      800);
+            check_int(&mut c, &"wav sample roundtrip",
+                      w.samples[10], tone[10]);
+            check_int(&mut c, &"wav duration",
+                      media_duration_ms(&w), 100);
+        },
+        None => {
+            check(&mut c, &"wav decode", false);
+        },
+    };
+    match media_wav_decode(&"not a wav file at all......") {
+        Some(w) => {
+            check(&mut c, &"wav invalid rejected", false);
+        },
+        None => {
+            check(&mut c, &"wav invalid rejected", true);
+        },
+    };
+    // Hand-built 8-bit WAV: samples 128, 255, 0.
+    var wav8 = "RIFF";
+    wav8 += byte_string(40);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += "WAVEfmt ";
+    wav8 += byte_string(16);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += byte_string(1);
+    wav8 += byte_string(0);
+    wav8 += byte_string(1);
+    wav8 += byte_string(0);
+    wav8 += byte_string(64);
+    wav8 += byte_string(31);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += byte_string(64);
+    wav8 += byte_string(31);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += byte_string(1);
+    wav8 += byte_string(0);
+    wav8 += byte_string(8);
+    wav8 += byte_string(0);
+    wav8 += "data";
+    wav8 += byte_string(3);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    wav8 += byte_string(128);
+    wav8 += byte_string(255);
+    wav8 += byte_string(0);
+    wav8 += byte_string(0);
+    match media_wav_decode(&wav8) {
+        Some(w) => {
+            check_int(&mut c, &"wav8 bits", w.bits_per_sample, 8);
+            check_int(&mut c, &"wav8 mid", w.samples[0], 0);
+            check_int(&mut c, &"wav8 max", w.samples[1], 32512);
+            check_int(&mut c, &"wav8 min", w.samples[2],
+                      0 - 32768);
+        },
+        None => {
+            check(&mut c, &"wav8 decode", false);
+        },
+    };
+    var left: List<Int> = [100, 200];
+    var right: List<Int> = [300, 400, 500];
+    let stereo = media_stereo(&left, &right);
+    check_int(&mut c, &"stereo len", stereo.len(), 6);
+    check_int(&mut c, &"stereo interleave", stereo[3], 400);
+    check_int(&mut c, &"stereo pad silence", stereo[4], 0);
+    check(&mut c, &"wav save",
+          media_wav_save(&"/tmp/yev-spec-tone.wav", &tone, 8000,
+                         1));
+    match media_wav_load(&"/tmp/yev-spec-tone.wav") {
+        Some(w) => {
+            check_int(&mut c, &"wav load samples",
+                      w.samples.len(), 800);
+        },
+        None => {
+            check(&mut c, &"wav load", false);
+        },
+    };
+
+    println("== media image ==");
+    var img = gfx_canvas_new(3, 2, GFX_WHITE);
+    img.set_pixel(0, 0, GFX_RED);
+    img.set_pixel(2, 1, GFX_BLUE);
+    let bmp = media_bmp_encode(&img);
+    check_int(&mut c, &"bmp byte len", bmp.len(), 54 + 24);
+    check_str(&mut c, &"bmp magic", bmp.slice(0, 2), &"BM");
+    match media_bmp_decode(&bmp) {
+        Some(back) => {
+            check_int(&mut c, &"bmp width", back.width(), 3);
+            check_int(&mut c, &"bmp height", back.height(), 2);
+            check_int(&mut c, &"bmp red pixel",
+                      back.get_pixel(0, 0), GFX_RED);
+            check_int(&mut c, &"bmp blue pixel",
+                      back.get_pixel(2, 1), GFX_BLUE);
+            check_int(&mut c, &"bmp white pixel",
+                      back.get_pixel(1, 1), GFX_WHITE);
+        },
+        None => {
+            check(&mut c, &"bmp decode", false);
+        },
+    };
+    match media_bmp_decode(&"ZZ not a bmp........................") {
+        Some(back) => {
+            check(&mut c, &"bmp invalid rejected", false);
+        },
+        None => {
+            check(&mut c, &"bmp invalid rejected", true);
+        },
+    };
+    check(&mut c, &"bmp save",
+          media_bmp_save(&img, &"/tmp/yev-spec-img.bmp"));
+    match media_bmp_load(&"/tmp/yev-spec-img.bmp") {
+        Some(back) => {
+            check_int(&mut c, &"bmp load pixel",
+                      back.get_pixel(0, 0), GFX_RED);
+        },
+        None => {
+            check(&mut c, &"bmp load", false);
+        },
+    };
+    let gray = media_image_grayscale(&img);
+    check_int(&mut c, &"grayscale red luma",
+              gfx_red_of(gray.get_pixel(0, 0)), 76);
+    check_int(&mut c, &"grayscale keeps white",
+              gray.get_pixel(1, 0), GFX_WHITE);
+    let inverted = media_image_invert(&img);
+    check_int(&mut c, &"invert red",
+              inverted.get_pixel(0, 0), GFX_CYAN);
+    let flipped_h = media_image_flip_horizontal(&img);
+    check_int(&mut c, &"flip h red moves",
+              flipped_h.get_pixel(2, 0), GFX_RED);
+    let flipped_v = media_image_flip_vertical(&img);
+    check_int(&mut c, &"flip v red moves",
+              flipped_v.get_pixel(0, 1), GFX_RED);
+    let rotated = media_image_rotate90(&img);
+    check_int(&mut c, &"rotate90 width", rotated.width(), 2);
+    check_int(&mut c, &"rotate90 height", rotated.height(), 3);
+    check_int(&mut c, &"rotate90 red",
+              rotated.get_pixel(1, 0), GFX_RED);
+    let resized = media_image_resize(&img, 6, 4);
+    check_int(&mut c, &"resize width", resized.width(), 6);
+    check_int(&mut c, &"resize red block",
+              resized.get_pixel(1, 1), GFX_RED);
+    let cropped = media_image_crop(&img, 2, 1, 3, 3);
+    check_int(&mut c, &"crop blue corner",
+              cropped.get_pixel(0, 0), GFX_BLUE);
+    check_int(&mut c, &"crop outside black",
+              cropped.get_pixel(2, 2), GFX_BLACK);
+    let brighter = media_image_brightness(&img, 1000);
+    check_int(&mut c, &"brightness to white",
+              brighter.get_pixel(0, 0), GFX_WHITE);
+    check_int(&mut c, &"input untouched",
+              img.get_pixel(0, 0), GFX_RED);
+
+    println("== observability ==");
+    check_str(&mut c, &"level name", obs_level_name(OBS_WARN),
+              &"WARN");
+    check_int(&mut c, &"parse level", obs_parse_level(&"WARN"),
+              OBS_WARN);
+    check_int(&mut c, &"parse level bad",
+              obs_parse_level(&"nope"), 0 - 1);
+    var log = obs_logger_new(OBS_INFO, 3);
+    check(&mut c, &"debug filtered",
+          !obs_log_at(&mut log, 1000, OBS_DEBUG, &"app",
+                      &"hidden"));
+    obs_log_at(&mut log, 1001, OBS_INFO, &"app", &"started");
+    obs_log_at(&mut log, 1002, OBS_WARN, &"net",
+               &"slow \"link\"");
+    obs_log_at(&mut log, 1003, OBS_ERROR, &"db", &"timeout");
+    obs_log_at(&mut log, 1004, OBS_INFO, &"app", &"retry");
+    check_int(&mut c, &"ring keeps capacity",
+              obs_log_count(&log), 3);
+    check_int(&mut c, &"ring dropped", obs_log_dropped(&log), 1);
+    check_int(&mut c, &"filtered count",
+              obs_log_filtered(&log), 1);
+    check_str(&mut c, &"log line", obs_log_line(&log, 0),
+              &"[1002] WARN net: slow \"link\"");
+    check_str(&mut c, &"log json", obs_log_json(&log, 0),
+              &"{\"ts\":1002,\"level\":\"warn\",\"tag\":\"net\",\"msg\":\"slow \\\"link\\\"\"}");
+    check_int(&mut c, &"count level info",
+              obs_log_count_level(&log, OBS_INFO), 1);
+    check(&mut c, &"dump contains lines",
+          contains_str(&obs_log_dump(&log), &"timeout"));
+    var ctrl = "a";
+    ctrl += byte_string(1);
+    ctrl += "b";
+    check_str(&mut c, &"json escape control",
+              obs_json_escape(&ctrl), &"a\\u0001b");
+    var metrics = obs_metrics_new();
+    obs_counter_inc(&mut metrics, &"requests_total");
+    obs_counter_add(&mut metrics, &"requests_total", 41);
+    obs_counter_add(&mut metrics, &"requests_total", 0 - 5);
+    check_int(&mut c, &"counter value",
+              obs_metric_value(&metrics, &"requests_total"), 42);
+    check_int(&mut c, &"counter kind",
+              obs_metric_kind(&metrics, &"requests_total"),
+              OBS_METRIC_COUNTER);
+    obs_gauge_set(&mut metrics, &"queue_depth", 7);
+    obs_gauge_add(&mut metrics, &"queue_depth", 0 - 2);
+    check_int(&mut c, &"gauge value",
+              obs_metric_value(&metrics, &"queue_depth"), 5);
+    var bounds: List<Int> = [100, 10, 50, 50];
+    obs_histogram_new(&mut metrics, &"latency_ms", &bounds);
+    obs_histogram_observe(&mut metrics, &"latency_ms", 5);
+    obs_histogram_observe(&mut metrics, &"latency_ms", 30);
+    obs_histogram_observe(&mut metrics, &"latency_ms", 80);
+    obs_histogram_observe(&mut metrics, &"latency_ms", 500);
+    check_int(&mut c, &"histogram count",
+              obs_histogram_count(&metrics, &"latency_ms"), 4);
+    check_int(&mut c, &"histogram sum",
+              obs_histogram_sum(&metrics, &"latency_ms"), 615);
+    check_int(&mut c, &"histogram min",
+              obs_histogram_min(&metrics, &"latency_ms"), 5);
+    check_int(&mut c, &"histogram max",
+              obs_histogram_max(&metrics, &"latency_ms"), 500);
+    check_int(&mut c, &"histogram avg milli",
+              obs_histogram_avg_milli(&metrics, &"latency_ms"),
+              153750);
+    check_int(&mut c, &"histogram p50 bucket",
+              obs_histogram_percentile(&metrics, &"latency_ms",
+                                       50),
+              50);
+    check_int(&mut c, &"histogram p95 overflow",
+              obs_histogram_percentile(&metrics, &"latency_ms",
+                                       95),
+              500);
+    let prom = obs_metrics_prometheus(&metrics);
+    check(&mut c, &"prometheus counter",
+          contains_str(&prom, &"requests_total 42"));
+    check(&mut c, &"prometheus bucket",
+          contains_str(&prom,
+                       &"latency_ms_bucket{le=\"50\"} 2"));
+    check(&mut c, &"prometheus inf bucket",
+          contains_str(&prom,
+                       &"latency_ms_bucket{le=\"+Inf\"} 4"));
+    check(&mut c, &"prometheus sum",
+          contains_str(&prom, &"latency_ms_sum 615"));
+    var tracer = obs_tracer_new();
+    let span_root = obs_span_start_at(&mut tracer, &"request", 0);
+    let span_db = obs_span_start_at(&mut tracer, &"db.query", 10);
+    obs_span_set_attr(&mut tracer, span_db, &"table", &"users");
+    check_int(&mut c, &"current span",
+              obs_current_span(&tracer), span_db);
+    check(&mut c, &"end db span",
+          obs_span_end_at(&mut tracer, span_db, 90,
+                          OBS_SPAN_ERROR));
+    check(&mut c, &"end twice false",
+          !obs_span_end_at(&mut tracer, span_db, 95,
+                           OBS_SPAN_OK));
+    check_int(&mut c, &"span duration",
+              obs_span_duration(&tracer, span_db), 80);
+    check_str(&mut c, &"span attr",
+              opt_str(obs_span_attr(&tracer, span_db, &"table")),
+              &"users");
+    let span_render = obs_span_start_at(&mut tracer, &"render",
+                                        95);
+    check_int(&mut c, &"open spans",
+              obs_open_span_count(&tracer), 2);
+    check_int(&mut c, &"open span duration -1",
+              obs_span_duration(&tracer, span_render), 0 - 1);
+    obs_span_end_at(&mut tracer, span_render, 120, OBS_SPAN_OK);
+    obs_span_end_at(&mut tracer, span_root, 130, OBS_SPAN_OK);
+    check_str(&mut c, &"trace render", obs_trace_render(&tracer),
+              &"request (130ms)\n  db.query (80ms) [error]\n  render (25ms)\n");
+    var health = obs_health_new();
+    check_str(&mut c, &"health empty ok",
+              obs_health_status(&health), &"ok");
+    obs_health_set(&mut health, &"db", true, &"");
+    obs_health_set(&mut health, &"cache", false, &"cold");
+    check_str(&mut c, &"health degraded",
+              obs_health_status(&health), &"degraded");
+    obs_health_set(&mut health, &"db", false, &"down");
+    check_str(&mut c, &"health down",
+              obs_health_status(&health), &"down");
+    check(&mut c, &"health render",
+          contains_str(&obs_health_render(&health),
+                       &"cache: FAIL (cold)"));
+    let crash = obs_crash_report(&log, &tracer, &"boom", 2000);
+    check(&mut c, &"crash report error",
+          contains_str(&crash, &"error: boom"));
+    check(&mut c, &"crash report logs",
+          contains_str(&crash, &"recent logs:"));
+    check(&mut c, &"crash report trace",
+          contains_str(&crash, &"db.query (80ms) [error]"));
+
+    println("== graphics3d ==");
+    let va = g3_vec(1.0, 2.0, 3.0);
+    let vb = g3_vec(4.0, 5.0, 6.0);
+    check_milli(&mut c, &"dot", g3_vec_dot(&va, &vb), 32000);
+    let cross = g3_vec_cross(&g3_vec(1.0, 0.0, 0.0),
+                             &g3_vec(0.0, 1.0, 0.0));
+    check_milli(&mut c, &"cross z", cross.z, 1000);
+    check_milli(&mut c, &"length 3-4-5",
+                g3_vec_length(&g3_vec(3.0, 4.0, 0.0)), 5000);
+    let unit = g3_vec_normalize(&g3_vec(3.0, 4.0, 0.0));
+    check_milli(&mut c, &"normalize x", unit.x, 600);
+    check_milli(&mut c, &"normalize zero stays zero",
+                g3_vec_length(&g3_vec_normalize(
+                    &g3_vec_zero())), 0);
+    check_milli(&mut c, &"distance",
+                g3_vec_distance(&g3_vec_zero(),
+                                &g3_vec(0.0, 3.0, 4.0)), 5000);
+    let reflected = g3_vec_reflect(&g3_vec(1.0, 0.0 - 1.0, 0.0),
+                                   &g3_vec(0.0, 1.0, 0.0));
+    check_milli(&mut c, &"reflect y", reflected.y, 1000);
+    let ident = g3_mat_identity();
+    let same = g3_mat_transform_point(&ident, &va);
+    check_milli(&mut c, &"identity transform", same.y, 2000);
+    let rot_z = g3_mat_rotation_z(90.0);
+    let rotated_p = g3_mat_transform_point(
+        &rot_z, &g3_vec(1.0, 0.0, 0.0));
+    check_milli(&mut c, &"rotate z x", rotated_p.x, 0);
+    check_milli(&mut c, &"rotate z y", rotated_p.y, 1000);
+    let rot_y = g3_mat_rotation_y(90.0);
+    let rotated_y = g3_mat_transform_point(
+        &rot_y, &g3_vec(0.0, 0.0, 1.0));
+    check_milli(&mut c, &"rotate y z->x", rotated_y.x, 1000);
+    let rot_x = g3_mat_rotation_x(90.0);
+    let rotated_x = g3_mat_transform_point(
+        &rot_x, &g3_vec(0.0, 1.0, 0.0));
+    check_milli(&mut c, &"rotate x y->z", rotated_x.z, 1000);
+    let composed = g3_mat_multiply(
+        &g3_mat_translation(10.0, 0.0, 0.0),
+        &g3_mat_scaling(2.0, 2.0, 2.0));
+    let composed_p = g3_mat_transform_point(
+        &composed, &g3_vec(1.0, 1.0, 1.0));
+    check_milli(&mut c, &"multiply order scale then move",
+                composed_p.x, 12000);
+    let dir = g3_mat_transform_direction(
+        &g3_mat_translation(10.0, 0.0, 0.0),
+        &g3_vec(1.0, 0.0, 0.0));
+    check_milli(&mut c, &"direction ignores translation", dir.x,
+                1000);
+    check_milli(&mut c, &"mat get", g3_mat_get(&composed, 0, 3),
+                10000);
+    var camera = g3_camera_new(g3_vec(3.0, 2.0, 5.0),
+                               g3_vec(0.0, 0.0, 0.0));
+    let center = g3_project(&camera, 101, 101, &g3_vec_zero());
+    check_int(&mut c, &"project center x", center.x, 50);
+    check_int(&mut c, &"project center y", center.y, 50);
+    check(&mut c, &"project center visible", center.visible);
+    let behind = g3_project(&camera, 101, 101,
+                            &g3_vec(6.0, 4.0, 10.0));
+    check(&mut c, &"project behind invisible", !behind.visible);
+    let cube = g3_cube(2.0);
+    check_int(&mut c, &"cube vertices",
+              g3_mesh_vertex_count(&cube), 8);
+    check_int(&mut c, &"cube triangles",
+              g3_mesh_triangle_count(&cube), 12);
+    let front_normal = g3_mesh_face_normal(&cube, 0);
+    check_milli(&mut c, &"cube front normal z", front_normal.z,
+                1000);
+    let pyramid = g3_pyramid(2.0, 3.0);
+    check_int(&mut c, &"pyramid triangles",
+              g3_mesh_triangle_count(&pyramid), 6);
+    let moved = g3_mesh_transform(
+        &cube, &g3_mat_translation(5.0, 0.0, 0.0));
+    check_milli(&mut c, &"mesh transform x",
+                moved.vertices[0].x, 4000);
+    check_int(&mut c, &"shade full light",
+              g3_shade_color(GFX_RED, &g3_vec(0.0, 0.0, 1.0),
+                             &g3_vec(0.0, 0.0, 1.0)),
+              GFX_RED);
+    check_int(&mut c, &"shade ambient only",
+              g3_shade_color(GFX_WHITE, &g3_vec(0.0, 0.0, 1.0),
+                             &g3_vec(0.0, 0.0, 0.0 - 1.0)),
+              gfx_rgb(64, 64, 64));
+    var canvas = gfx_canvas_new(200, 200, GFX_BLACK);
+    let drawn = g3_render(&mut canvas, &cube, &camera,
+                          &g3_vec(0.5, 1.0, 0.8), false);
+    check_int(&mut c, &"cube corner draws 3 faces", drawn, 6);
+    check(&mut c, &"cube pixels painted",
+          count_nonblack(&canvas) > 1000);
+    check(&mut c, &"cube ppm saved",
+          gfx_save_ppm(&canvas, &"/tmp/yev-spec-cube.ppm"));
+    check(&mut c, &"cube bmp saved",
+          media_bmp_save(&canvas, &"/tmp/yev-spec-cube.bmp"));
+    var wire_canvas = gfx_canvas_new(200, 200, GFX_BLACK);
+    check_int(&mut c, &"wireframe draws all",
+              g3_render(&mut wire_canvas, &cube, &camera,
+                        &g3_vec(0.5, 1.0, 0.8), true),
+              12);
+    var front_camera = g3_camera_new(g3_vec(0.0, 0.0, 6.0),
+                                     g3_vec(0.0, 0.0, 0.0));
+    var front_canvas = gfx_canvas_new(100, 100, GFX_BLACK);
+    check_int(&mut c, &"front view 2 triangles",
+              g3_render(&mut front_canvas, &cube, &front_camera,
+                        &g3_vec(0.0, 0.0, 1.0), false),
+              2);
+    check_int(&mut c, &"front view centre red",
+              front_canvas.get_pixel(50, 50), GFX_RED);
+    var empty_mesh = g3_mesh_new();
+    check_int(&mut c, &"empty mesh draws 0",
+              g3_render(&mut front_canvas, &empty_mesh,
+                        &front_camera, &g3_vec(0.0, 0.0, 1.0),
+                        false),
+              0);
+    check(&mut c, &"bad triangle rejected",
+          !g3_mesh_add_triangle(&mut empty_mesh, 0, 1, 2,
+                                GFX_RED));
+
+    println("== integration ==");
+    // Animation drives a 3D rotation; state + navigation +
+    // localization + accessibility + observability in one flow.
+    var spin = anim_tween_new(0.0, 360.0, 1000,
+                              ANIM_EASE_INOUT_SINE);
+    anim_tween_play(&mut spin);
+    let angle = anim_tween_update(&mut spin, 500);
+    check_milli(&mut c, &"spin half turn", angle, 180000);
+    let spun = g3_mesh_transform(
+        &cube, &g3_mat_rotation_y(angle));
+    var spin_canvas = gfx_canvas_new(200, 200, GFX_BLACK);
+    check_int(&mut c, &"spun cube still 3 faces",
+              g3_render(&mut spin_canvas, &spun, &camera,
+                        &g3_vec(0.5, 1.0, 0.8), false),
+              6);
+    var app_state = state_new();
+    let cart_count = state_signal(&mut app_state, 0);
+    let cart_label = state_effect(&mut app_state,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, cart_count);
+        });
+    var app_nav = nav_new();
+    nav_add_route(&mut app_nav, &"/cart", &"cart");
+    nav_push(&mut app_nav, &"/cart");
+    state_set(&mut app_state, cart_count, 5);
+    var app_tree = a11y_new();
+    let cart_btn = a11y_add(&mut app_tree, 0 - 1,
+                            A11Y_ROLE_BUTTON,
+                            &loc_plural(&cat, &"ar", &"files",
+                                        state_peek(
+                                            &mut app_state,
+                                            cart_label)));
+    check_str(&mut c, &"localized a11y label",
+              a11y_describe(&app_tree, cart_btn),
+              &"٥ ملفات, button");
+    check_str(&mut c, &"nav at cart", nav_current_name(&app_nav),
+              &"cart");
+    var app_log = obs_logger_new(OBS_INFO, 0);
+    obs_log_at(&mut app_log, 5000, OBS_INFO, &"app",
+               &nav_current_path(&app_nav));
+    check_int(&mut c, &"logged navigation",
+              obs_log_count(&app_log), 1);
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

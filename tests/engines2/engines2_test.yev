@@ -1,0 +1,68 @@
+// Combined smoke test: all six engines imported into one
+// program (proves no name collisions and that diamond imports
+// of hash/http load once). Each engine has its own full test
+// beside this file.
+// Run: ./target/debug/yevc build tests/engines2/engines2_test.yev
+//        -o /tmp/engines2_test && /tmp/engines2_test
+import "../../std/resource.yev";
+import "../../std/device.yev";
+import "../../std/plugin.yev";
+import "../../std/ml.yev";
+import "../../std/cloud.yev";
+import "../../std/debugger.yev";
+
+fn greet_handler(arg: String) -> String {
+    return "hello " + arg;
+}
+
+fn main() -> Int {
+    var failures = 0;
+
+    var bundle = resource_new();
+    resource_add_text(&mut bundle, &"k", &"v");
+    if !resource_parse(&resource_serialize(&bundle)).ok {
+        failures = failures + 1;
+        println("FAIL resource");
+    }
+    if device_cpu_count() < 1 || device_mem_total_kb() <= 0 {
+        failures = failures + 1;
+        println("FAIL device");
+    }
+    var reg = plugin_registry_new(&["log"], 0);
+    var src = "// @plugin name=greeter version=1.0.0\n";
+    src += "// @capability greet\n// @permission log\n";
+    src += "// @entry greet_main\n";
+    src += "fn greet_main(n: String) -> String { return n; }\n";
+    if !plugin_load(&mut reg, &src).ok
+        || !plugin_register_handler(&mut reg, &"greet")
+        || plugin_call(&mut reg, &"greet", &"yev",
+                       greet_handler).output != "hello yev" {
+        failures = failures + 1;
+        println("FAIL plugin");
+    }
+    let model = ml_linear_train(&[0.0, 1.0, 2.0], &[1.0, 3.0, 5.0]);
+    if !model.trained || ml_linear_predict(&model, 3.0) != 7.0 {
+        failures = failures + 1;
+        println("FAIL ml");
+    }
+    if cloud_hmac_sha256_hex(&"key",
+            &"The quick brown fox jumps over the lazy dog")
+        != "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8" {
+        failures = failures + 1;
+        println("FAIL cloud");
+    }
+    var dbg = debugger_new(10);
+    dbg_breakpoint(&mut dbg, &"here");
+    if !dbg_hit(&mut dbg, &"here") || dbg_hits(&dbg, &"here") != 1 {
+        failures = failures + 1;
+        println("FAIL debugger");
+    }
+
+    if failures > 0 {
+        print("combined failures: ");
+        println(failures);
+        return 1;
+    }
+    println("ALL ENGINES COMBINED OK");
+    return 0;
+}

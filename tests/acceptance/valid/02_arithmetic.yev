@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let a: Int = 40;
+    let b: Int = 2;
+    println(a + b);
+    return 0;
+}

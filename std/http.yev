@@ -1,0 +1,604 @@
+// YEV HTTP engine (written in YEV): minimal HTTP/1.1 server helpers
+// over the TCP syscalls. One request per connection, Connection: close.
+//
+// Reading a request: tcp_recv returns at most one TCP segment
+// (4096 bytes here), so the server loops until the header block is
+// complete AND Content-Length body bytes have arrived, however the
+// request was fragmented. Limits are explicit: a header block over
+// 64 KiB gets 431, a body over 16 MiB gets 413, a malformed request
+// line / Content-Length gets 400, and Transfer-Encoding (chunked
+// request bodies are not decoded) gets 501 -- never a silently
+// truncated request handed to the handler. "Expect: 100-continue"
+// is answered so clients that wait before sending the body proceed.
+
+const HTTP_MAX_HEADER: Int = 65536;
+const HTTP_MAX_BODY: Int = 16777216;
+
+fn http_status_text(status: Int) -> String {
+    if status == 100 { return "Continue"; }
+    if status == 200 { return "OK"; }
+    if status == 201 { return "Created"; }
+    if status == 204 { return "No Content"; }
+    if status == 301 { return "Moved Permanently"; }
+    if status == 302 { return "Found"; }
+    if status == 304 { return "Not Modified"; }
+    if status == 400 { return "Bad Request"; }
+    if status == 401 { return "Unauthorized"; }
+    if status == 403 { return "Forbidden"; }
+    if status == 404 { return "Not Found"; }
+    if status == 405 { return "Method Not Allowed"; }
+    if status == 413 { return "Content Too Large"; }
+    if status == 431 { return "Request Header Fields Too Large"; }
+    if status == 500 { return "Internal Server Error"; }
+    if status == 501 { return "Not Implemented"; }
+    return "Status";
+}
+// A Content-Type is only emitted verbatim when it cannot break out
+// of its header line: printable ASCII, no CR/LF or other controls.
+// Anything else (including an empty string) falls back to
+// application/octet-stream, so a caller-supplied value can never
+// inject extra response headers.
+fn http_safe_content_type(content_type: &String) -> String {
+    if content_type.len() == 0 {
+        return "application/octet-stream";
+    }
+    var i = 0;
+    while i < content_type.len() {
+        let b = content_type.byte_at(i);
+        if b < 32 || b > 126 {
+            return "application/octet-stream";
+        }
+        i = i + 1;
+    }
+    return content_type.slice(0, content_type.len());
+}
+fn http_response(status: Int, content_type: &String, body: &String) -> String {
+    var code = status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    var out: String = "HTTP/1.1 ";
+    out += to_string(code);
+    out += " ";
+    out += http_status_text(code);
+    out += "\r\nContent-Type: ";
+    out += http_safe_content_type(content_type);
+    out += "\r\nContent-Length: ";
+    out += to_string(body.len());
+    out += "\r\nConnection: close\r\n\r\n";
+    out += body;
+    return out;
+}
+
+// --- Request line ---
+// The raw request target (second token of the request line), or ""
+// when the request line is malformed.
+fn http_request_target(request: &String) -> String {
+    var i = 0;
+    while i < request.len() && request.byte_at(i) != 32
+        && request.byte_at(i) != 13 && request.byte_at(i) != 10 {
+        i = i + 1;
+    }
+    if i == 0 || i >= request.len() || request.byte_at(i) != 32 {
+        return "";
+    }
+    i = i + 1;
+    let start = i;
+    while i < request.len() && request.byte_at(i) != 32
+        && request.byte_at(i) != 13 && request.byte_at(i) != 10 {
+        i = i + 1;
+    }
+    if start >= i {
+        return "";
+    }
+    return request.slice(start, i);
+}
+// The path component of the target: query string and fragment are
+// stripped, and an absolute-form target (http://host/path, sent by
+// proxies) is reduced to its path. Percent-encoding is left as-is.
+// "/" for an empty target or a target with no path; "" only when the
+// request line itself is malformed.
+fn http_request_path(request: &String) -> String {
+    let target = http_request_target(request);
+    if target.len() == 0 {
+        return "";
+    }
+    var start = 0;
+    // Absolute form: scheme "://" authority [path].
+    var i = 0;
+    var scheme_end = 0 - 1;
+    while i + 2 < target.len() && scheme_end < 0 {
+        if target.byte_at(i) == 58 && target.byte_at(i + 1) == 47
+            && target.byte_at(i + 2) == 47 {
+            scheme_end = i;
+        }
+        i = i + 1;
+    }
+    if scheme_end > 0 {
+        var j = scheme_end + 3;
+        while j < target.len() && target.byte_at(j) != 47
+            && target.byte_at(j) != 63 && target.byte_at(j) != 35 {
+            j = j + 1;
+        }
+        start = j;
+    }
+    var end = start;
+    while end < target.len() && target.byte_at(end) != 63
+        && target.byte_at(end) != 35 {
+        end = end + 1;
+    }
+    if start >= end {
+        return "/";
+    }
+    return target.slice(start, end);
+}
+// The query string (after '?', before any '#'), or "" when absent.
+fn http_request_query(request: &String) -> String {
+    let target = http_request_target(request);
+    var i = 0;
+    while i < target.len() && target.byte_at(i) != 63
+        && target.byte_at(i) != 35 {
+        i = i + 1;
+    }
+    if i >= target.len() || target.byte_at(i) != 63 {
+        return "";
+    }
+    let start = i + 1;
+    var end = start;
+    while end < target.len() && target.byte_at(end) != 35 {
+        end = end + 1;
+    }
+    return target.slice(start, end);
+}
+// The method token, or "" when the request line is malformed (the
+// previous version silently invented "GET").
+fn http_request_method(request: &String) -> String {
+    var i = 0;
+    while i < request.len() && request.byte_at(i) != 32
+        && request.byte_at(i) != 13 && request.byte_at(i) != 10 {
+        let b = request.byte_at(i);
+        let token_char = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95;
+        if !token_char {
+            return "";
+        }
+        i = i + 1;
+    }
+    if i == 0 || i >= request.len() || request.byte_at(i) != 32 {
+        return "";
+    }
+    if http_request_target(request).len() == 0 {
+        return "";
+    }
+    return request.slice(0, i);
+}
+
+// --- Headers ---
+// Byte offset just past the blank line ending the header block, or
+// -1 when the headers are not complete yet. Accepts CRLF and LF.
+fn http_header_end(request: &String) -> Int {
+    var i = 0;
+    while i < request.len() {
+        if request.byte_at(i) == 10 {
+            // Blank line: LF at line start, or CRLF on an empty line.
+            if i == 0 {
+                return 1;
+            }
+            if request.byte_at(i - 1) == 10 {
+                return i + 1;
+            }
+            if i >= 2 && request.byte_at(i - 1) == 13
+                && request.byte_at(i - 2) == 10 {
+                return i + 1;
+            }
+            if i == 1 && request.byte_at(0) == 13 {
+                return 2;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn http_lower_byte(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+fn http_ascii_ieq(a: &String, b: &String) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.len() {
+        if http_lower_byte(a.byte_at(i)) != http_lower_byte(b.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Case-insensitive header lookup over the header block. The value is
+// trimmed of surrounding spaces/tabs. "" when absent (a header that
+// is present with an empty value also gives ""; use
+// http_has_header to distinguish).
+fn http_header_value(request: &String, name: &String) -> String {
+    let header_end = http_header_end(request);
+    let limit = if header_end < 0 { request.len() } else { header_end };
+    // Skip the request line.
+    var line_start = 0;
+    while line_start < limit && request.byte_at(line_start) != 10 {
+        line_start = line_start + 1;
+    }
+    line_start = line_start + 1;
+    while line_start < limit {
+        var line_end = line_start;
+        while line_end < limit && request.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && request.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        // Find the colon.
+        var colon = line_start;
+        while colon < content_end && request.byte_at(colon) != 58 {
+            colon = colon + 1;
+        }
+        if colon < content_end && colon - line_start == name.len() {
+            var same = true;
+            var k = 0;
+            while k < name.len() {
+                if http_lower_byte(request.byte_at(line_start + k))
+                    != http_lower_byte(name.byte_at(k)) {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if same {
+                var value_start = colon + 1;
+                while value_start < content_end
+                    && (request.byte_at(value_start) == 32
+                        || request.byte_at(value_start) == 9) {
+                    value_start = value_start + 1;
+                }
+                var value_end = content_end;
+                while value_end > value_start
+                    && (request.byte_at(value_end - 1) == 32
+                        || request.byte_at(value_end - 1) == 9) {
+                    value_end = value_end - 1;
+                }
+                return request.slice(value_start, value_end);
+            }
+        }
+        line_start = line_end + 1;
+    }
+    return "";
+}
+fn http_has_header(request: &String, name: &String) -> Bool {
+    // Presence check that also sees empty-valued headers: scan for
+    // the name followed by a colon at a line start.
+    let header_end = http_header_end(request);
+    let limit = if header_end < 0 { request.len() } else { header_end };
+    var line_start = 0;
+    while line_start < limit && request.byte_at(line_start) != 10 {
+        line_start = line_start + 1;
+    }
+    line_start = line_start + 1;
+    while line_start + name.len() < limit {
+        var same = true;
+        var k = 0;
+        while k < name.len() {
+            if http_lower_byte(request.byte_at(line_start + k))
+                != http_lower_byte(name.byte_at(k)) {
+                same = false;
+            }
+            k = k + 1;
+        }
+        if same && request.byte_at(line_start + name.len()) == 58 {
+            return true;
+        }
+        while line_start < limit && request.byte_at(line_start) != 10 {
+            line_start = line_start + 1;
+        }
+        line_start = line_start + 1;
+    }
+    return false;
+}
+// Content-Length value: -1 when absent, -2 when present but invalid
+// (non-digits, negative, overflowing, or conflicting duplicates).
+fn http_content_length(request: &String) -> Int {
+    if !http_has_header(request, &"Content-Length") {
+        return 0 - 1;
+    }
+    // Scan every Content-Length header; duplicates must agree.
+    let header_end = http_header_end(request);
+    let limit = if header_end < 0 { request.len() } else { header_end };
+    var result = 0 - 1;
+    var line_start = 0;
+    while line_start < limit && request.byte_at(line_start) != 10 {
+        line_start = line_start + 1;
+    }
+    line_start = line_start + 1;
+    while line_start < limit {
+        var line_end = line_start;
+        while line_end < limit && request.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && request.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        let name = "content-length";
+        if content_end - line_start > name.len()
+            && request.byte_at(line_start + name.len()) == 58 {
+            var same = true;
+            var k = 0;
+            while k < name.len() {
+                if http_lower_byte(request.byte_at(line_start + k))
+                    != name.byte_at(k) {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if same {
+                var i = line_start + name.len() + 1;
+                while i < content_end && (request.byte_at(i) == 32
+                    || request.byte_at(i) == 9) {
+                    i = i + 1;
+                }
+                var value = 0;
+                var digits = 0;
+                var valid = true;
+                while i < content_end {
+                    let b = request.byte_at(i);
+                    if b >= 48 && b <= 57 {
+                        if value > (9223372036854775807 - (b - 48)) / 10 {
+                            valid = false;
+                        } else {
+                            value = value * 10 + (b - 48);
+                        }
+                        digits = digits + 1;
+                    } else if b == 32 || b == 9 {
+                        // Trailing whitespace only: anything after
+                        // it that is not whitespace invalidates.
+                        var j = i;
+                        while j < content_end
+                            && (request.byte_at(j) == 32
+                                || request.byte_at(j) == 9) {
+                            j = j + 1;
+                        }
+                        if j < content_end {
+                            valid = false;
+                        }
+                        i = content_end - 1;
+                    } else {
+                        valid = false;
+                    }
+                    i = i + 1;
+                }
+                if !valid || digits == 0 {
+                    return 0 - 2;
+                }
+                if result >= 0 && result != value {
+                    return 0 - 2;
+                }
+                result = value;
+            }
+        }
+        line_start = line_end + 1;
+    }
+    if result < 0 {
+        return 0 - 2;
+    }
+    return result;
+}
+// The body: everything after the header block, truncated to
+// Content-Length when that header is present and valid.
+fn http_request_body(request: &String) -> String {
+    let header_end = http_header_end(request);
+    if header_end < 0 {
+        return "";
+    }
+    var end = request.len();
+    let length = http_content_length(request);
+    if length >= 0 && header_end + length < end {
+        end = header_end + length;
+    }
+    if header_end >= end {
+        return "";
+    }
+    return request.slice(header_end, end);
+}
+
+fn http_join_chunks(chunks: &List<String>) -> String {
+    var cur: List<String> = [];
+    var i = 0;
+    while i < chunks.len() {
+        cur.push(chunks[i].slice(0, chunks[i].len()));
+        i = i + 1;
+    }
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// Read one complete request from a connected client.
+// Returns the raw request (headers + exactly Content-Length body
+// bytes), or an error response to send instead when the request is
+// malformed / too large / uses an unsupported transfer encoding.
+// `is_error` distinguishes the two.
+struct HttpRead {
+    text: String,
+    is_error: Bool
+}
+fn http_read_request(client: Int) -> HttpRead {
+    var chunks: List<String> = [];
+    var total = 0;
+    var header_end = 0 - 1;
+    var content_length = 0;
+    var sent_continue = false;
+    var done = false;
+    while !done {
+        if header_end >= 0 && total >= header_end + content_length {
+            done = true;
+        } else {
+            let chunk: String = tcp_recv(client);
+            if chunk.len() == 0 {
+                // Peer closed (or a recv error). Whatever arrived
+                // is all there is; validation below decides.
+                done = true;
+            } else {
+                total = total + chunk.len();
+                chunks.push(chunk);
+                if header_end < 0 {
+                    if total > HTTP_MAX_HEADER {
+                        // Maybe the header ends inside this chunk;
+                        // check before rejecting.
+                        let joined = http_join_chunks(&chunks);
+                        header_end = http_header_end(&joined);
+                        if header_end < 0 || header_end > HTTP_MAX_HEADER {
+                            return HttpRead {
+                                text: http_response(431, &"text/plain",
+                                    &"request headers too large"),
+                                is_error: true
+                            };
+                        }
+                    } else {
+                        let joined = http_join_chunks(&chunks);
+                        header_end = http_header_end(&joined);
+                    }
+                    if header_end >= 0 {
+                        let joined = http_join_chunks(&chunks);
+                        if http_has_header(&joined, &"Transfer-Encoding") {
+                            return HttpRead {
+                                text: http_response(501, &"text/plain",
+                                    &"transfer-encoding not supported"),
+                                is_error: true
+                            };
+                        }
+                        let declared = http_content_length(&joined);
+                        if declared == 0 - 2 {
+                            return HttpRead {
+                                text: http_response(400, &"text/plain",
+                                    &"invalid content-length"),
+                                is_error: true
+                            };
+                        }
+                        if declared > HTTP_MAX_BODY {
+                            return HttpRead {
+                                text: http_response(413, &"text/plain",
+                                    &"request body too large"),
+                                is_error: true
+                            };
+                        }
+                        if declared > 0 {
+                            content_length = declared;
+                        }
+                        if http_request_method(&joined).len() == 0 {
+                            return HttpRead {
+                                text: http_response(400, &"text/plain",
+                                    &"malformed request line"),
+                                is_error: true
+                            };
+                        }
+                        if !sent_continue
+                            && total < header_end + content_length {
+                            let expect = http_header_value(&joined, &"Expect");
+                            if http_ascii_ieq(&expect, &"100-continue") {
+                                tcp_send(client,
+                                    &"HTTP/1.1 100 Continue\r\n\r\n");
+                                sent_continue = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let joined = http_join_chunks(&chunks);
+    if header_end < 0 {
+        if joined.len() == 0 {
+            // Client connected and went away without a request.
+            return HttpRead { text: "", is_error: true };
+        }
+        return HttpRead {
+            text: http_response(400, &"text/plain",
+                &"incomplete request headers"),
+            is_error: true
+        };
+    }
+    if total < header_end + content_length {
+        return HttpRead {
+            text: http_response(400, &"text/plain",
+                &"incomplete request body"),
+            is_error: true
+        };
+    }
+    // Exactly one request: drop any pipelined bytes past the body.
+    let request = joined.slice(0, header_end + content_length);
+    return HttpRead { text: request, is_error: false };
+}
+
+// Serve exactly one request on `port`; handler receives the complete
+// raw request and returns the full HTTP response. Returns false if
+// listen/accept fails.
+fn http_serve_once(port: Int, handler: fn(String) -> String) -> Bool {
+    let server: Int = tcp_listen(port);
+    if server < 0 { return false; }
+    let client: Int = tcp_accept(server);
+    if client < 0 {
+        tcp_close(server);
+        return false;
+    }
+    let read = http_read_request(client);
+    if read.text.len() > 0 {
+        let response: String = if read.is_error {
+            read.text.slice(0, read.text.len())
+        } else {
+            handler(read.text.slice(0, read.text.len()))
+        };
+        tcp_send(client, &response);
+    }
+    tcp_close(client);
+    tcp_close(server);
+    return true;
+}
+
+// Serve requests forever (until the process is stopped).
+fn http_serve(port: Int, handler: fn(String) -> String) -> Bool {
+    let server: Int = tcp_listen(port);
+    if server < 0 { return false; }
+    loop {
+        let client: Int = tcp_accept(server);
+        if client >= 0 {
+            let read = http_read_request(client);
+            if read.text.len() > 0 {
+                let response: String = if read.is_error {
+                    read.text.slice(0, read.text.len())
+                } else {
+                    handler(read.text.slice(0, read.text.len()))
+                };
+                tcp_send(client, &response);
+            }
+            tcp_close(client);
+        }
+    }
+    return true;
+}

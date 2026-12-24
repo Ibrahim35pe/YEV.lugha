@@ -1,0 +1,987 @@
+// YEV standard library: HTTP server with routing and middleware
+// (written in YEV, directly over the TCP primitives).
+//
+//   var srv = server_new();
+//   server_use(&mut srv, auth_middleware);
+//   server_get(&mut srv, &"/users/:id", show_user);
+//   server_serve(&srv, 8080);
+//
+// Route patterns are '/'-separated; a ":name" segment captures
+// one path segment into the request (server_param), and a final
+// "*" segment matches the rest of the path. Matching is exact
+// per segment otherwise (percent-encoding is NOT decoded in the
+// path, so "/a%20b" and "/a b" are different routes). Empty
+// segments are ignored, so "/hello/", "//hello" and "/hello"
+// are the same route, and "/" is the empty-segment root.
+//
+// Middleware runs in registration order before routing; each
+// returns Option<ServerResponse>: Some short-circuits with that
+// response, None passes the request on. Handlers and middleware
+// receive the request by value (a copy they may keep).
+//
+// Wire behaviour: HTTP/1.1, one request per connection,
+// Connection: close. Requests are read until the header block
+// plus Content-Length body bytes have arrived, however fragmented
+// (limits: 64 KiB headers -> 431, 16 MiB body -> 413, malformed
+// request line / Content-Length -> 400, Transfer-Encoding ->
+// 501; "Expect: 100-continue" is answered). No TLS, no keep-alive,
+// no chunked bodies -- terminate TLS / keep-alive in a proxy if
+// you need them. Serving is sequential: one connection at a time.
+
+const SERVER_MAX_HEADER: Int = 65536;
+const SERVER_MAX_BODY: Int = 16777216;
+
+struct ServerRequest {
+    method: String,
+    path: String,
+    query: String,
+    body: String,
+    headers_raw: String,
+    param_names: List<String>,
+    param_values: List<String>
+}
+struct ServerResponse {
+    status: Int,
+    content_type: String,
+    body: String,
+    extra_headers: List<String>
+}
+struct Server {
+    route_methods: List<String>,
+    route_patterns: List<String>,
+    route_handlers: List<fn(ServerRequest) -> ServerResponse>,
+    middlewares: List<fn(ServerRequest) -> Option<ServerResponse> >
+}
+
+fn server_new() -> Server {
+    return Server {
+        route_methods: [], route_patterns: [],
+        route_handlers: [], middlewares: []
+    };
+}
+fn server_copy_string(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn server_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// ---- registration ----
+
+// Register a route. Registering the same method+pattern again
+// replaces the previous handler (last registration wins).
+fn server_route(srv: &mut Server, method: &String, pattern: &String,
+                handler: fn(ServerRequest) -> ServerResponse) -> Unit {
+    var found = 0 - 1;
+    var i = 0;
+    while i < srv.route_patterns.len() && found < 0 {
+        if &srv.route_methods[i] == method
+            && &srv.route_patterns[i] == pattern {
+            found = i;
+        }
+        i = i + 1;
+    }
+    if found >= 0 {
+        srv.route_handlers[found] = handler;
+    } else {
+        srv.route_methods.push(server_copy_string(method));
+        srv.route_patterns.push(server_copy_string(pattern));
+        srv.route_handlers.push(handler);
+    }
+}
+fn server_get(srv: &mut Server, pattern: &String,
+              handler: fn(ServerRequest) -> ServerResponse) -> Unit {
+    server_route(srv, &"GET", pattern, handler);
+}
+fn server_post(srv: &mut Server, pattern: &String,
+               handler: fn(ServerRequest) -> ServerResponse) -> Unit {
+    server_route(srv, &"POST", pattern, handler);
+}
+fn server_put(srv: &mut Server, pattern: &String,
+              handler: fn(ServerRequest) -> ServerResponse) -> Unit {
+    server_route(srv, &"PUT", pattern, handler);
+}
+fn server_delete(srv: &mut Server, pattern: &String,
+                 handler: fn(ServerRequest) -> ServerResponse) -> Unit {
+    server_route(srv, &"DELETE", pattern, handler);
+}
+// Add middleware (see header for the contract).
+fn server_use(srv: &mut Server,
+              middleware: fn(ServerRequest)
+                  -> Option<ServerResponse>) -> Unit {
+    srv.middlewares.push(middleware);
+}
+fn server_route_count(srv: &Server) -> Int {
+    return srv.route_patterns.len();
+}
+
+// ---- responses ----
+
+fn server_response_new(status: Int, content_type: &String,
+                       body: &String) -> ServerResponse {
+    return ServerResponse {
+        status: status,
+        content_type: server_copy_string(content_type),
+        body: server_copy_string(body),
+        extra_headers: []
+    };
+}
+fn server_text(status: Int, body: &String) -> ServerResponse {
+    return server_response_new(status, &"text/plain; charset=utf-8", body);
+}
+fn server_html(status: Int, body: &String) -> ServerResponse {
+    return server_response_new(status, &"text/html; charset=utf-8", body);
+}
+fn server_json(status: Int, body: &String) -> ServerResponse {
+    return server_response_new(status, &"application/json", body);
+}
+fn server_ok(body: &String) -> ServerResponse {
+    return server_text(200, body);
+}
+fn server_not_found() -> ServerResponse {
+    return server_text(404, &"not found");
+}
+// Add a response header. Names/values containing CR, LF or other
+// control bytes are rejected (false) so a handler can never
+// inject extra headers through user input.
+fn server_response_header(resp: &mut ServerResponse, name: &String,
+                          value: &String) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while j < value.len() {
+        let b = value.byte_at(j);
+        if b < 32 || b > 126 {
+            return false;
+        }
+        j = j + 1;
+    }
+    resp.extra_headers.push(
+        server_copy_string(name) + ": " + server_copy_string(value));
+    return true;
+}
+fn server_status_text(status: Int) -> String {
+    if status == 100 { return "Continue"; }
+    if status == 200 { return "OK"; }
+    if status == 201 { return "Created"; }
+    if status == 204 { return "No Content"; }
+    if status == 301 { return "Moved Permanently"; }
+    if status == 302 { return "Found"; }
+    if status == 304 { return "Not Modified"; }
+    if status == 400 { return "Bad Request"; }
+    if status == 401 { return "Unauthorized"; }
+    if status == 403 { return "Forbidden"; }
+    if status == 404 { return "Not Found"; }
+    if status == 405 { return "Method Not Allowed"; }
+    if status == 413 { return "Content Too Large"; }
+    if status == 431 { return "Request Header Fields Too Large"; }
+    if status == 500 { return "Internal Server Error"; }
+    if status == 501 { return "Not Implemented"; }
+    return "Status";
+}
+fn server_safe_content_type(content_type: &String) -> String {
+    if content_type.len() == 0 {
+        return "application/octet-stream";
+    }
+    var i = 0;
+    while i < content_type.len() {
+        let b = content_type.byte_at(i);
+        if b < 32 || b > 126 {
+            return "application/octet-stream";
+        }
+        i = i + 1;
+    }
+    return server_copy_string(content_type);
+}
+// Serialise a response to wire bytes. Status outside 100..599
+// becomes 500. Content-Length is the body byte length.
+fn server_format_response(resp: &ServerResponse) -> String {
+    var code = resp.status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    var pieces: List<String> = [];
+    pieces.push("HTTP/1.1 ");
+    pieces.push(to_string(code));
+    pieces.push(" ");
+    pieces.push(server_status_text(code));
+    pieces.push("\r\nContent-Type: ");
+    pieces.push(server_safe_content_type(&resp.content_type));
+    pieces.push("\r\nContent-Length: ");
+    pieces.push(to_string(resp.body.len()));
+    pieces.push("\r\nConnection: close\r\n");
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        // Extra headers were validated on the way in; re-check so
+        // a hand-built ServerResponse cannot inject either.
+        let header = server_copy_string(&resp.extra_headers[i]);
+        var safe = header.len() > 0;
+        var j = 0;
+        while j < header.len() {
+            let b = header.byte_at(j);
+            if b < 32 || b > 126 {
+                safe = false;
+            }
+            j = j + 1;
+        }
+        if safe {
+            pieces.push(header);
+            pieces.push("\r\n");
+        }
+        i = i + 1;
+    }
+    pieces.push("\r\n");
+    pieces.push(server_copy_string(&resp.body));
+    return server_join_pieces(pieces);
+}
+
+// ---- request accessors ----
+
+fn server_copy_request(req: &ServerRequest) -> ServerRequest {
+    var names: List<String> = [];
+    var values: List<String> = [];
+    var i = 0;
+    while i < req.param_names.len() {
+        names.push(server_copy_string(&req.param_names[i]));
+        values.push(server_copy_string(&req.param_values[i]));
+        i = i + 1;
+    }
+    return ServerRequest {
+        method: server_copy_string(&req.method),
+        path: server_copy_string(&req.path),
+        query: server_copy_string(&req.query),
+        body: server_copy_string(&req.body),
+        headers_raw: server_copy_string(&req.headers_raw),
+        param_names: names,
+        param_values: values
+    };
+}
+// Captured ":name" route parameter, or "" when absent.
+fn server_param(req: &ServerRequest, name: &String) -> String {
+    var i = 0;
+    while i < req.param_names.len() {
+        if &req.param_names[i] == name {
+            return server_copy_string(&req.param_values[i]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn server_lower_byte(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+// Case-insensitive request header lookup; "" when absent (an
+// empty-valued header also gives ""). Value is space/tab trimmed.
+fn server_header(req: &ServerRequest, name: &String) -> String {
+    let raw = server_copy_string(&req.headers_raw);
+    var line_start = 0;
+    while line_start < raw.len() {
+        var line_end = line_start;
+        while line_end < raw.len() && raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && raw.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        var colon = line_start;
+        while colon < content_end && raw.byte_at(colon) != 58 {
+            colon = colon + 1;
+        }
+        if colon < content_end && colon - line_start == name.len() {
+            var same = true;
+            var k = 0;
+            while k < name.len() {
+                if server_lower_byte(raw.byte_at(line_start + k))
+                    != server_lower_byte(name.byte_at(k)) {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if same {
+                var value_start = colon + 1;
+                while value_start < content_end
+                    && (raw.byte_at(value_start) == 32
+                        || raw.byte_at(value_start) == 9) {
+                    value_start = value_start + 1;
+                }
+                var value_end = content_end;
+                while value_end > value_start
+                    && (raw.byte_at(value_end - 1) == 32
+                        || raw.byte_at(value_end - 1) == 9) {
+                    value_end = value_end - 1;
+                }
+                return raw.slice(value_start, value_end);
+            }
+        }
+        line_start = line_end + 1;
+    }
+    return "";
+}
+fn server_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    return 0 - 1;
+}
+// Percent-decode (%XX) and '+' -> space, for query values.
+// Invalid % sequences are kept literally.
+fn server_url_decode(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 && i + 2 < s.len()
+            && server_hex_value(s.byte_at(i + 1)) >= 0
+            && server_hex_value(s.byte_at(i + 2)) >= 0 {
+            pieces.push(byte_string(
+                server_hex_value(s.byte_at(i + 1)) * 16
+                    + server_hex_value(s.byte_at(i + 2))));
+            i = i + 3;
+        } else if b == 43 {
+            pieces.push(" ");
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                let c = s.byte_at(i);
+                if c == 37 || c == 43 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if i == start {
+                pieces.push(s.slice(i, i + 1));
+                i = i + 1;
+            } else {
+                pieces.push(s.slice(start, i));
+            }
+        }
+    }
+    return server_join_pieces(pieces);
+}
+// Query parameter by name (URL-decoded), or "" when absent.
+// The name itself is compared after decoding too.
+fn server_query_param(req: &ServerRequest, name: &String) -> String {
+    let query = server_copy_string(&req.query);
+    var start = 0;
+    var i = 0;
+    while i <= query.len() {
+        if i == query.len() || query.byte_at(i) == 38 {
+            let pair = query.slice(start, i);
+            var eq = 0 - 1;
+            var k = 0;
+            while k < pair.len() && eq < 0 {
+                if pair.byte_at(k) == 61 {
+                    eq = k;
+                }
+                k = k + 1;
+            }
+            var raw_key = server_copy_string(&pair);
+            var raw_value = "";
+            if eq >= 0 {
+                raw_key = pair.slice(0, eq);
+                raw_value = pair.slice(eq + 1, pair.len());
+            }
+            if server_url_decode(&raw_key) == name {
+                return server_url_decode(&raw_value);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---- routing ----
+
+fn server_split_path(path: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 47 {
+            if i > start {
+                out.push(path.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Match a pattern against a path, filling names/values with the
+// ":param" captures (and "*" -> the remaining path, joined with
+// '/'). Returns false on mismatch, leaving names/values partial --
+// callers must only use them on true.
+fn server_match_pattern(pattern: &String, path: &String,
+                        names: &mut List<String>,
+                        values: &mut List<String>) -> Bool {
+    let pat = server_split_path(pattern);
+    let seg = server_split_path(path);
+    var i = 0;
+    while i < pat.len() {
+        if pat[i] == "*" {
+            // Wildcard must be the last segment; it captures the
+            // rest (possibly empty).
+            if i != pat.len() - 1 {
+                return false;
+            }
+            var rest = "";
+            var j = i;
+            while j < seg.len() {
+                if j > i {
+                    rest += "/";
+                }
+                rest += seg[j].slice(0, seg[j].len());
+                j = j + 1;
+            }
+            names.push("*");
+            values.push(rest);
+            return true;
+        }
+        if i >= seg.len() {
+            return false;
+        }
+        if pat[i].len() > 1 && pat[i].byte_at(0) == 58 {
+            names.push(pat[i].slice(1, pat[i].len()));
+            values.push(seg[i].slice(0, seg[i].len()));
+        } else if &pat[i] != &seg[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return pat.len() == seg.len();
+}
+// Run middleware, then routing, for one parsed request. Pure
+// with respect to sockets, so applications can unit-test their
+// whole API through server_dispatch without a network.
+// No route for the path -> 404; path exists under another
+// method -> 405.
+fn server_dispatch(srv: &Server, req: ServerRequest) -> ServerResponse {
+    var m = 0;
+    while m < srv.middlewares.len() {
+        let probe = server_copy_request(&req);
+        match srv.middlewares[m](probe) {
+            Some(resp) => {
+                return resp;
+            },
+            None => {
+            }
+        };
+        m = m + 1;
+    }
+    var path_matched = false;
+    var i = 0;
+    while i < srv.route_patterns.len() {
+        var names: List<String> = [];
+        var values: List<String> = [];
+        if server_match_pattern(&srv.route_patterns[i], &req.path,
+                                &mut names, &mut values) {
+            if &srv.route_methods[i] == &req.method {
+                var routed = server_copy_request(&req);
+                routed.param_names = names;
+                routed.param_values = values;
+                return srv.route_handlers[i](routed);
+            }
+            path_matched = true;
+        }
+        i = i + 1;
+    }
+    if path_matched {
+        return server_text(405, &"method not allowed");
+    }
+    return server_not_found();
+}
+
+// ---- HTTP parsing ----
+
+// Byte offset just past the blank line ending the header block,
+// or -1 when incomplete. Accepts CRLF and LF.
+fn server_header_end(raw: &String) -> Int {
+    var i = 0;
+    while i < raw.len() {
+        if raw.byte_at(i) == 10 {
+            if i == 0 {
+                return 1;
+            }
+            if raw.byte_at(i - 1) == 10 {
+                return i + 1;
+            }
+            if i >= 2 && raw.byte_at(i - 1) == 13
+                && raw.byte_at(i - 2) == 10 {
+                return i + 1;
+            }
+            if i == 1 && raw.byte_at(0) == 13 {
+                return 2;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn server_has_header(raw: &String, name: &String) -> Bool {
+    let header_end = server_header_end(raw);
+    let limit = if header_end < 0 { raw.len() } else { header_end };
+    var line_start = 0;
+    while line_start < limit && raw.byte_at(line_start) != 10 {
+        line_start = line_start + 1;
+    }
+    line_start = line_start + 1;
+    while line_start + name.len() < limit {
+        var same = true;
+        var k = 0;
+        while k < name.len() {
+            if server_lower_byte(raw.byte_at(line_start + k))
+                != server_lower_byte(name.byte_at(k)) {
+                same = false;
+            }
+            k = k + 1;
+        }
+        if same && raw.byte_at(line_start + name.len()) == 58 {
+            return true;
+        }
+        while line_start < limit && raw.byte_at(line_start) != 10 {
+            line_start = line_start + 1;
+        }
+        line_start = line_start + 1;
+    }
+    return false;
+}
+// Content-Length: -1 absent, -2 present but invalid (non-digits,
+// overflow, or conflicting duplicates).
+fn server_content_length(raw: &String) -> Int {
+    if !server_has_header(raw, &"Content-Length") {
+        return 0 - 1;
+    }
+    let header_end = server_header_end(raw);
+    let limit = if header_end < 0 { raw.len() } else { header_end };
+    var result = 0 - 1;
+    var line_start = 0;
+    while line_start < limit && raw.byte_at(line_start) != 10 {
+        line_start = line_start + 1;
+    }
+    line_start = line_start + 1;
+    while line_start < limit {
+        var line_end = line_start;
+        while line_end < limit && raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && raw.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        let name = "content-length";
+        if content_end - line_start > name.len()
+            && raw.byte_at(line_start + name.len()) == 58 {
+            var same = true;
+            var k = 0;
+            while k < name.len() {
+                if server_lower_byte(raw.byte_at(line_start + k))
+                    != name.byte_at(k) {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if same {
+                var i = line_start + name.len() + 1;
+                while i < content_end && (raw.byte_at(i) == 32
+                    || raw.byte_at(i) == 9) {
+                    i = i + 1;
+                }
+                var value = 0;
+                var digits = 0;
+                var valid = true;
+                while i < content_end {
+                    let b = raw.byte_at(i);
+                    if b >= 48 && b <= 57 {
+                        if value > (9223372036854775807 - (b - 48)) / 10 {
+                            valid = false;
+                        } else {
+                            value = value * 10 + (b - 48);
+                        }
+                        digits = digits + 1;
+                    } else if b == 32 || b == 9 {
+                        var j = i;
+                        while j < content_end
+                            && (raw.byte_at(j) == 32
+                                || raw.byte_at(j) == 9) {
+                            j = j + 1;
+                        }
+                        if j < content_end {
+                            valid = false;
+                        }
+                        i = content_end - 1;
+                    } else {
+                        valid = false;
+                    }
+                    i = i + 1;
+                }
+                if !valid || digits == 0 {
+                    return 0 - 2;
+                }
+                if result >= 0 && result != value {
+                    return 0 - 2;
+                }
+                result = value;
+            }
+        }
+        line_start = line_end + 1;
+    }
+    if result < 0 {
+        return 0 - 2;
+    }
+    return result;
+}
+// Parse a complete raw request. None when the request line is
+// malformed or headers are incomplete. The target's query string
+// is split off; an absolute-form target (http://host/path) is
+// reduced to its path. Body is truncated to Content-Length.
+fn server_parse_request(raw: &String) -> Option<ServerRequest> {
+    let header_end = server_header_end(raw);
+    if header_end < 0 {
+        return Option::None;
+    }
+    // Request line: METHOD SP TARGET SP VERSION
+    var i = 0;
+    while i < raw.len() && raw.byte_at(i) != 32
+        && raw.byte_at(i) != 13 && raw.byte_at(i) != 10 {
+        let b = raw.byte_at(i);
+        let token_char = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95;
+        if !token_char {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    if i == 0 || i >= raw.len() || raw.byte_at(i) != 32 {
+        return Option::None;
+    }
+    let method = raw.slice(0, i);
+    i = i + 1;
+    let target_start = i;
+    while i < raw.len() && raw.byte_at(i) != 32
+        && raw.byte_at(i) != 13 && raw.byte_at(i) != 10 {
+        i = i + 1;
+    }
+    if target_start >= i {
+        return Option::None;
+    }
+    let target = raw.slice(target_start, i);
+    // Path/query split, with absolute-form reduction.
+    var start = 0;
+    var scheme_end = 0 - 1;
+    var k = 0;
+    while k + 2 < target.len() && scheme_end < 0 {
+        if target.byte_at(k) == 58 && target.byte_at(k + 1) == 47
+            && target.byte_at(k + 2) == 47 {
+            scheme_end = k;
+        }
+        k = k + 1;
+    }
+    if scheme_end > 0 {
+        var j = scheme_end + 3;
+        while j < target.len() && target.byte_at(j) != 47
+            && target.byte_at(j) != 63 && target.byte_at(j) != 35 {
+            j = j + 1;
+        }
+        start = j;
+    }
+    var path_end = start;
+    while path_end < target.len() && target.byte_at(path_end) != 63
+        && target.byte_at(path_end) != 35 {
+        path_end = path_end + 1;
+    }
+    var path = "/";
+    if start < path_end {
+        path = target.slice(start, path_end);
+    }
+    var query = "";
+    if path_end < target.len() && target.byte_at(path_end) == 63 {
+        var query_end = path_end + 1;
+        while query_end < target.len() && target.byte_at(query_end) != 35 {
+            query_end = query_end + 1;
+        }
+        query = target.slice(path_end + 1, query_end);
+    }
+    // Headers raw: lines after the request line, up to the blank
+    // line (server_header searches this block).
+    var headers_start = 0;
+    while headers_start < header_end
+        && raw.byte_at(headers_start) != 10 {
+        headers_start = headers_start + 1;
+    }
+    headers_start = headers_start + 1;
+    var headers_raw = "";
+    if headers_start < header_end {
+        headers_raw = raw.slice(headers_start, header_end);
+    }
+    var body_end = raw.len();
+    let length = server_content_length(raw);
+    if length >= 0 && header_end + length < body_end {
+        body_end = header_end + length;
+    }
+    var body = "";
+    if header_end < body_end {
+        body = raw.slice(header_end, body_end);
+    }
+    let request = ServerRequest {
+        method: method, path: path, query: query, body: body,
+        headers_raw: headers_raw, param_names: [], param_values: []
+    };
+    return Option::Some(request);
+}
+
+// ---- socket serving ----
+
+struct ServerRead {
+    text: String,
+    is_error: Bool
+}
+// Read one complete request from a connected client; on protocol
+// errors returns the error response to send instead (is_error).
+fn server_read_request(client: Int) -> ServerRead {
+    var chunks: List<String> = [];
+    var total = 0;
+    var header_end = 0 - 1;
+    var content_length = 0;
+    var sent_continue = false;
+    var done = false;
+    while !done {
+        if header_end >= 0 && total >= header_end + content_length {
+            done = true;
+        } else {
+            let chunk: String = tcp_recv(client);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                total = total + chunk.len();
+                chunks.push(chunk);
+                if header_end < 0 {
+                    let joined = server_join_pieces(
+                        server_copy_chunks(&chunks));
+                    header_end = server_header_end(&joined);
+                    if header_end < 0 && total > SERVER_MAX_HEADER {
+                        return ServerRead {
+                            text: server_format_response(&server_text(
+                                431, &"request headers too large")),
+                            is_error: true
+                        };
+                    }
+                    if header_end > SERVER_MAX_HEADER {
+                        return ServerRead {
+                            text: server_format_response(&server_text(
+                                431, &"request headers too large")),
+                            is_error: true
+                        };
+                    }
+                    if header_end >= 0 {
+                        if server_has_header(&joined,
+                                             &"Transfer-Encoding") {
+                            return ServerRead {
+                                text: server_format_response(
+                                    &server_text(501,
+                                        &"transfer-encoding not supported")),
+                                is_error: true
+                            };
+                        }
+                        let declared = server_content_length(&joined);
+                        if declared == 0 - 2 {
+                            return ServerRead {
+                                text: server_format_response(
+                                    &server_text(400,
+                                        &"invalid content-length")),
+                                is_error: true
+                            };
+                        }
+                        if declared > SERVER_MAX_BODY {
+                            return ServerRead {
+                                text: server_format_response(
+                                    &server_text(413,
+                                        &"request body too large")),
+                                is_error: true
+                            };
+                        }
+                        if declared > 0 {
+                            content_length = declared;
+                        }
+                        if !sent_continue
+                            && total < header_end + content_length {
+                            match server_parse_request(&joined) {
+                                Some(partial) => {
+                                    let expect = server_header(
+                                        &partial, &"Expect");
+                                    if server_ascii_ieq(&expect,
+                                                        &"100-continue") {
+                                        tcp_send(client,
+                                            &"HTTP/1.1 100 Continue\r\n\r\n");
+                                        sent_continue = true;
+                                    }
+                                },
+                                None => {
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let joined = server_join_pieces(server_copy_chunks(&chunks));
+    if header_end < 0 {
+        if joined.len() == 0 {
+            return ServerRead { text: "", is_error: true };
+        }
+        return ServerRead {
+            text: server_format_response(
+                &server_text(400, &"incomplete request headers")),
+            is_error: true
+        };
+    }
+    if total < header_end + content_length {
+        return ServerRead {
+            text: server_format_response(
+                &server_text(400, &"incomplete request body")),
+            is_error: true
+        };
+    }
+    let request = joined.slice(0, header_end + content_length);
+    // Validate the request line now so dispatch never sees junk.
+    match server_parse_request(&request) {
+        Some(parsed) => {
+            return ServerRead { text: request, is_error: false };
+        },
+        None => {
+            return ServerRead {
+                text: server_format_response(
+                    &server_text(400, &"malformed request line")),
+                is_error: true
+            };
+        }
+    };
+}
+fn server_copy_chunks(chunks: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < chunks.len() {
+        out.push(server_copy_string(&chunks[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn server_ascii_ieq(a: &String, b: &String) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.len() {
+        if server_lower_byte(a.byte_at(i))
+            != server_lower_byte(b.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn server_handle_client(srv: &Server, client: Int) -> Unit {
+    let read = server_read_request(client);
+    if read.text.len() > 0 {
+        if read.is_error {
+            tcp_send(client, &read.text);
+        } else {
+            match server_parse_request(&read.text) {
+                Some(request) => {
+                    let response = server_dispatch(srv, request);
+                    let wire = server_format_response(&response);
+                    tcp_send(client, &wire);
+                },
+                None => {
+                    let wire = server_format_response(
+                        &server_text(400, &"malformed request line"));
+                    tcp_send(client, &wire);
+                }
+            };
+        }
+    }
+    tcp_close(client);
+}
+// Serve exactly n requests on port, then return. False when
+// listen fails. (n <= 0 serves none and returns true.)
+fn server_serve_n(srv: &Server, port: Int, n: Int) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    var served = 0;
+    while served < n {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            server_handle_client(srv, client);
+            served = served + 1;
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+fn server_serve_once(srv: &Server, port: Int) -> Bool {
+    return server_serve_n(srv, port, 1);
+}
+// Serve forever (until the process is stopped). False only when
+// listen fails at startup.
+fn server_serve(srv: &Server, port: Int) -> Bool {
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    loop {
+        let client: Int = tcp_accept(listener);
+        if client >= 0 {
+            server_handle_client(srv, client);
+        }
+    }
+    return true;
+}

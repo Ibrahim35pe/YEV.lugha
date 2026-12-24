@@ -1,0 +1,497 @@
+// YEV standard library: collections (written in YEV).
+// Simple linear-scan structures over List: correct and dependency-free,
+// O(n) lookup. No generics in Stage 0, so each element type is spelled out.
+
+// ---------- StrIntMap: String -> Int ----------
+struct StrIntMap {
+    keys: List<String>,
+    values: List<Int>
+}
+fn map_new() -> StrIntMap {
+    return StrIntMap { keys: [], values: [] };
+}
+fn map_index_keys(keys: &List<String>, key: &String) -> Int {
+    var i = 0;
+    while i < keys.len() {
+        if keys[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Returns true when the key is newly inserted, false when it replaced a value.
+fn map_put(m: &mut StrIntMap, key: &String, value: Int) -> Bool {
+    let at = map_index_keys(&m.keys, key);
+    if at >= 0 {
+        m.values[at] = value;
+        return false;
+    }
+    m.keys.push(key.slice(0, key.len()));
+    m.values.push(value);
+    return true;
+}
+fn map_get(m: &StrIntMap, key: &String) -> Option<Int> {
+    let at = map_index_keys(&m.keys, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(m.values[at]);
+}
+fn map_get_or(m: &StrIntMap, key: &String, fallback: Int) -> Int {
+    let at = map_index_keys(&m.keys, key);
+    if at < 0 {
+        return fallback;
+    }
+    return m.values[at];
+}
+fn map_has(m: &StrIntMap, key: &String) -> Bool {
+    return map_index_keys(&m.keys, key) >= 0;
+}
+fn map_remove(m: &mut StrIntMap, key: &String) -> Bool {
+    var new_keys: List<String> = [];
+    var new_values: List<Int> = [];
+    var found = false;
+    var i = 0;
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            found = true;
+        } else {
+            new_keys.push(m.keys[i].slice(0, m.keys[i].len()));
+            new_values.push(m.values[i]);
+        }
+        i = i + 1;
+    }
+    m.keys = new_keys;
+    m.values = new_values;
+    return found;
+}
+fn map_size(m: &StrIntMap) -> Int {
+    return m.keys.len();
+}
+fn map_keys(m: &StrIntMap) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < m.keys.len() {
+        out.push(m.keys[i].slice(0, m.keys[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn map_clear(m: &mut StrIntMap) -> Unit {
+    m.keys = [];
+    m.values = [];
+}
+
+// ---------- StrStrMap: String -> String ----------
+struct StrStrMap {
+    keys: List<String>,
+    values: List<String>
+}
+fn strmap_new() -> StrStrMap {
+    return StrStrMap { keys: [], values: [] };
+}
+fn strmap_index_keys(keys: &List<String>, key: &String) -> Int {
+    var i = 0;
+    while i < keys.len() {
+        if keys[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn strmap_put(m: &mut StrStrMap, key: &String, value: &String) -> Bool {
+    let at = strmap_index_keys(&m.keys, key);
+    if at >= 0 {
+        m.values[at] = value.slice(0, value.len());
+        return false;
+    }
+    m.keys.push(key.slice(0, key.len()));
+    m.values.push(value.slice(0, value.len()));
+    return true;
+}
+fn strmap_get(m: &StrStrMap, key: &String) -> Option<String> {
+    let at = strmap_index_keys(&m.keys, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(m.values[at].slice(0, m.values[at].len()));
+}
+fn strmap_has(m: &StrStrMap, key: &String) -> Bool {
+    return strmap_index_keys(&m.keys, key) >= 0;
+}
+fn strmap_remove(m: &mut StrStrMap, key: &String) -> Bool {
+    var new_keys: List<String> = [];
+    var new_values: List<String> = [];
+    var found = false;
+    var i = 0;
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            found = true;
+        } else {
+            new_keys.push(m.keys[i].slice(0, m.keys[i].len()));
+            new_values.push(m.values[i].slice(0, m.values[i].len()));
+        }
+        i = i + 1;
+    }
+    m.keys = new_keys;
+    m.values = new_values;
+    return found;
+}
+fn strmap_size(m: &StrStrMap) -> Int {
+    return m.keys.len();
+}
+fn strmap_clear(m: &mut StrStrMap) -> Unit {
+    m.keys = [];
+    m.values = [];
+}
+
+// ---------- IntSet / StrSet ----------
+struct IntSet {
+    items: List<Int>
+}
+fn int_set_new() -> IntSet {
+    return IntSet { items: [] };
+}
+fn int_set_contains(items: &List<Int>, value: Int) -> Bool {
+    var i = 0;
+    while i < items.len() {
+        if items[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn int_set_has(s: &IntSet, value: Int) -> Bool {
+    return int_set_contains(&s.items, value);
+}
+// Returns true when the value was newly added.
+fn int_set_add(s: &mut IntSet, value: Int) -> Bool {
+    if int_set_contains(&s.items, value) {
+        return false;
+    }
+    s.items.push(value);
+    return true;
+}
+fn int_set_remove(s: &mut IntSet, value: Int) -> Bool {
+    var kept: List<Int> = [];
+    var found = false;
+    var i = 0;
+    while i < s.items.len() {
+        if s.items[i] == value {
+            found = true;
+        } else {
+            kept.push(s.items[i]);
+        }
+        i = i + 1;
+    }
+    s.items = kept;
+    return found;
+}
+fn int_set_size(s: &IntSet) -> Int {
+    return s.items.len();
+}
+fn int_set_clear(s: &mut IntSet) -> Unit {
+    s.items = [];
+}
+
+struct StrSet {
+    items: List<String>
+}
+fn str_set_new() -> StrSet {
+    return StrSet { items: [] };
+}
+fn str_set_contains(items: &List<String>, value: &String) -> Bool {
+    var i = 0;
+    while i < items.len() {
+        if items[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn str_set_has(s: &StrSet, value: &String) -> Bool {
+    return str_set_contains(&s.items, value);
+}
+fn str_set_add(s: &mut StrSet, value: &String) -> Bool {
+    if str_set_contains(&s.items, value) {
+        return false;
+    }
+    s.items.push(value.slice(0, value.len()));
+    return true;
+}
+fn str_set_remove(s: &mut StrSet, value: &String) -> Bool {
+    var kept: List<String> = [];
+    var found = false;
+    var i = 0;
+    while i < s.items.len() {
+        if s.items[i] == value {
+            found = true;
+        } else {
+            kept.push(s.items[i].slice(0, s.items[i].len()));
+        }
+        i = i + 1;
+    }
+    s.items = kept;
+    return found;
+}
+fn str_set_size(s: &StrSet) -> Int {
+    return s.items.len();
+}
+fn str_set_clear(s: &mut StrSet) -> Unit {
+    s.items = [];
+}
+
+// ---------- IntStack / StrStack (LIFO) ----------
+// `size` is the live length; slots past it are spare capacity, because
+// Stage 0 List has push but no pop/remove.
+struct IntStack {
+    items: List<Int>,
+    size: Int
+}
+fn int_stack_new() -> IntStack {
+    return IntStack { items: [], size: 0 };
+}
+fn int_stack_push(s: &mut IntStack, value: Int) -> Unit {
+    if s.size < s.items.len() {
+        s.items[s.size] = value;
+    } else {
+        s.items.push(value);
+    }
+    s.size = s.size + 1;
+}
+fn int_stack_pop(s: &mut IntStack) -> Option<Int> {
+    if s.size == 0 {
+        return Option::None;
+    }
+    s.size = s.size - 1;
+    return Option::Some(s.items[s.size]);
+}
+fn int_stack_peek(s: &IntStack) -> Option<Int> {
+    if s.size == 0 {
+        return Option::None;
+    }
+    return Option::Some(s.items[s.size - 1]);
+}
+fn int_stack_size(s: &IntStack) -> Int {
+    return s.size;
+}
+fn int_stack_is_empty(s: &IntStack) -> Bool {
+    return s.size == 0;
+}
+fn int_stack_clear(s: &mut IntStack) -> Unit {
+    s.items = [];
+    s.size = 0;
+}
+
+struct StrStack {
+    items: List<String>,
+    size: Int
+}
+fn str_stack_new() -> StrStack {
+    return StrStack { items: [], size: 0 };
+}
+fn str_stack_push(s: &mut StrStack, value: &String) -> Unit {
+    if s.size < s.items.len() {
+        s.items[s.size] = value.slice(0, value.len());
+    } else {
+        s.items.push(value.slice(0, value.len()));
+    }
+    s.size = s.size + 1;
+}
+fn str_stack_pop(s: &mut StrStack) -> Option<String> {
+    if s.size == 0 {
+        return Option::None;
+    }
+    s.size = s.size - 1;
+    return Option::Some(s.items[s.size].slice(0, s.items[s.size].len()));
+}
+fn str_stack_peek(s: &StrStack) -> Option<String> {
+    if s.size == 0 {
+        return Option::None;
+    }
+    return Option::Some(s.items[s.size - 1].slice(0, s.items[s.size - 1].len()));
+}
+fn str_stack_size(s: &StrStack) -> Int {
+    return s.size;
+}
+fn str_stack_is_empty(s: &StrStack) -> Bool {
+    return s.size == 0;
+}
+fn str_stack_clear(s: &mut StrStack) -> Unit {
+    s.items = [];
+    s.size = 0;
+}
+
+// ---------- IntQueue / StrQueue (FIFO) ----------
+// `head` is the dequeue cursor; the backing list is compacted when the
+// consumed prefix grows, and reset when the queue drains.
+struct IntQueue {
+    items: List<Int>,
+    head: Int
+}
+fn int_queue_new() -> IntQueue {
+    return IntQueue { items: [], head: 0 };
+}
+fn int_queue_enqueue(q: &mut IntQueue, value: Int) -> Unit {
+    q.items.push(value);
+}
+fn int_queue_size(q: &IntQueue) -> Int {
+    return q.items.len() - q.head;
+}
+fn int_queue_is_empty(q: &IntQueue) -> Bool {
+    return int_queue_size(q) == 0;
+}
+fn int_queue_compact(q: &mut IntQueue) -> Unit {
+    if q.head == q.items.len() {
+        q.items = [];
+        q.head = 0;
+    } else if q.head > 64 && q.head * 2 >= q.items.len() {
+        var kept: List<Int> = [];
+        var i = q.head;
+        while i < q.items.len() {
+            kept.push(q.items[i]);
+            i = i + 1;
+        }
+        q.items = kept;
+        q.head = 0;
+    }
+}
+fn int_queue_dequeue(q: &mut IntQueue) -> Option<Int> {
+    if q.items.len() - q.head == 0 {
+        return Option::None;
+    }
+    let value = q.items[q.head];
+    q.head = q.head + 1;
+    int_queue_compact(q);
+    return Option::Some(value);
+}
+fn int_queue_peek(q: &IntQueue) -> Option<Int> {
+    if int_queue_is_empty(q) {
+        return Option::None;
+    }
+    return Option::Some(q.items[q.head]);
+}
+fn int_queue_clear(q: &mut IntQueue) -> Unit {
+    q.items = [];
+    q.head = 0;
+}
+
+struct StrQueue {
+    items: List<String>,
+    head: Int
+}
+fn str_queue_new() -> StrQueue {
+    return StrQueue { items: [], head: 0 };
+}
+fn str_queue_enqueue(q: &mut StrQueue, value: &String) -> Unit {
+    q.items.push(value.slice(0, value.len()));
+}
+fn str_queue_size(q: &StrQueue) -> Int {
+    return q.items.len() - q.head;
+}
+fn str_queue_is_empty(q: &StrQueue) -> Bool {
+    return str_queue_size(q) == 0;
+}
+fn str_queue_compact(q: &mut StrQueue) -> Unit {
+    if q.head == q.items.len() {
+        q.items = [];
+        q.head = 0;
+    } else if q.head > 64 && q.head * 2 >= q.items.len() {
+        var kept: List<String> = [];
+        var i = q.head;
+        while i < q.items.len() {
+            kept.push(q.items[i].slice(0, q.items[i].len()));
+            i = i + 1;
+        }
+        q.items = kept;
+        q.head = 0;
+    }
+}
+fn str_queue_dequeue(q: &mut StrQueue) -> Option<String> {
+    if q.items.len() - q.head == 0 {
+        return Option::None;
+    }
+    let value = q.items[q.head].slice(0, q.items[q.head].len());
+    q.head = q.head + 1;
+    str_queue_compact(q);
+    return Option::Some(value);
+}
+fn str_queue_peek(q: &StrQueue) -> Option<String> {
+    if str_queue_is_empty(q) {
+        return Option::None;
+    }
+    return Option::Some(q.items[q.head].slice(0, q.items[q.head].len()));
+}
+fn str_queue_clear(q: &mut StrQueue) -> Unit {
+    q.items = [];
+    q.head = 0;
+}
+
+// ---------- List aggregates ----------
+// list_sum_int saturates to Int::MAX / Int::MIN instead of aborting
+// on overflow (YEV Int arithmetic is checked). list_average_int sums
+// in Float, so averaging huge values (e.g. two Int::MAX) cannot
+// overflow either; the result is a Float, so 53-bit precision is the
+// documented limit there.
+fn collections_add_saturating(a: Int, b: Int) -> Int {
+    if b > 0 && a > 9223372036854775807 - b {
+        return 9223372036854775807;
+    }
+    if b < 0 && a < 0 - 9223372036854775807 - 1 - b {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a + b;
+}
+fn list_sum_int(xs: &List<Int>) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < xs.len() {
+        total = collections_add_saturating(total, xs[i]);
+        i = i + 1;
+    }
+    return total;
+}
+fn list_min_int(xs: &List<Int>) -> Option<Int> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    var best = xs[0];
+    var i = 1;
+    while i < xs.len() {
+        if xs[i] < best {
+            best = xs[i];
+        }
+        i = i + 1;
+    }
+    return Option::Some(best);
+}
+fn list_max_int(xs: &List<Int>) -> Option<Int> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    var best = xs[0];
+    var i = 1;
+    while i < xs.len() {
+        if xs[i] > best {
+            best = xs[i];
+        }
+        i = i + 1;
+    }
+    return Option::Some(best);
+}
+fn list_average_int(xs: &List<Int>) -> Option<Float> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < xs.len() {
+        total = total + toFloat(xs[i]);
+        i = i + 1;
+    }
+    return Option::Some(total / toFloat(xs.len()));
+}

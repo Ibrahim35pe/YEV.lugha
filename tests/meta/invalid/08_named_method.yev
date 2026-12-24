@@ -1,0 +1,3 @@
+struct P { x: Int }
+impl P { fn add(self: &Self, d: Int) -> Int { return self.x + d; } }
+fn main() -> Int { let p: P = P { x: 1 }; return p.add(d: 2); }

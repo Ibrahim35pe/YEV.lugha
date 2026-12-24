@@ -1,0 +1,606 @@
+// YEV standard library: 2D game core (written in YEV).
+//
+// A GameWorld owns entities (axis-aligned boxes with position,
+// velocity, hit points and a kind tag), a score, a tick counter
+// and a deterministic PRNG. The loop helpers call your update
+// function once per fixed timestep; rendering is deliberately not
+// here (std/gfx.yev draws, game_render_ascii gives a text view
+// for terminals and tests) and neither is input -- the update
+// function reads whatever input source the game has.
+//
+// Coordinates: x right, y DOWN (screen convention), units are
+// whatever the game says (pixels, tiles, metres). Entity x/y is
+// the top-left corner; w/h are its size. Gravity (units/s^2,
+// default 0) pulls +y. Entities bounce off the world bounds:
+// position is clamped inside and the velocity component flips,
+// scaled by the world's restitution (0 = stop at the wall,
+// 1 = perfectly elastic; default 1). Set world.bounce = false
+// for worlds where leaving the bounds is allowed (the caller
+// then despawns or wraps entities itself).
+
+const GAME_KIND_PLAYER: Int = 0;
+const GAME_KIND_ENEMY: Int = 1;
+const GAME_KIND_PICKUP: Int = 2;
+const GAME_KIND_WALL: Int = 3;
+const GAME_KIND_PROJECTILE: Int = 4;
+const GAME_KIND_CUSTOM: Int = 5;
+
+struct GameEntity {
+    id: Int,
+    kind: Int,
+    x: Float,
+    y: Float,
+    vx: Float,
+    vy: Float,
+    w: Float,
+    h: Float,
+    hp: Int,
+    alive: Bool,
+    score_value: Int
+}
+struct GameWorld {
+    width: Float,
+    height: Float,
+    entities: List<GameEntity>,
+    next_id: Int,
+    tick_count: Int,
+    score: Int,
+    gravity: Float,
+    bounce: Bool,
+    restitution: Float,
+    running: Bool,
+    rng_state: Int
+}
+
+fn game_world_new(width: Float, height: Float) -> GameWorld {
+    return GameWorld {
+        width: width, height: height, entities: [], next_id: 1,
+        tick_count: 0, score: 0, gravity: 0.0, bounce: true,
+        restitution: 1.0, running: true,
+        rng_state: 0 - 7046029254386353131
+    };
+}
+fn game_world_seed(world: &mut GameWorld, seed: Int) -> Unit {
+    if seed == 0 {
+        world.rng_state = 0 - 7046029254386353131;
+    } else {
+        world.rng_state = seed;
+    }
+    var i = 0;
+    while i < 8 {
+        game_rand_next(world);
+        i = i + 1;
+    }
+}
+// xorshift64, same generator family as std/random.yev; raw state
+// as a signed Int. Deterministic per seed: replays match.
+fn game_rand_next(world: &mut GameWorld) -> Int {
+    var x = world.rng_state;
+    if x == 0 {
+        x = 0 - 7046029254386353131;
+    }
+    x = x ^ (x << 13);
+    x = x ^ ((x >> 7) & 0x1FFFFFFFFFFFFFF);
+    x = x ^ (x << 17);
+    world.rng_state = x;
+    return x;
+}
+// Uniform integer in [lo, hi); hi <= lo returns lo.
+fn game_rand_range(world: &mut GameWorld, lo: Int, hi: Int) -> Int {
+    if hi <= lo {
+        return lo;
+    }
+    let width = hi - lo;
+    let draw = (game_rand_next(world) >> 32) & 0xFFFFFFFF;
+    return lo + draw % width;
+}
+// Uniform float in [0, 1).
+fn game_rand_float(world: &mut GameWorld) -> Float {
+    let draw = (game_rand_next(world) >> 32) & 0xFFFFFFFF;
+    return toFloat(draw) / 4294967296.0;
+}
+
+// ---- entities ----
+
+// Spawn an entity; returns its id (ids are never reused, so a
+// stale id can never silently point at a different entity).
+// Negative w/h are clamped to 0 (a point entity).
+fn game_spawn(world: &mut GameWorld, kind: Int, x: Float, y: Float,
+              vx: Float, vy: Float, w: Float, h: Float,
+              hp: Int) -> Int {
+    let id = world.next_id;
+    world.next_id = world.next_id + 1;
+    var ew = w;
+    var eh = h;
+    if ew < 0.0 {
+        ew = 0.0;
+    }
+    if eh < 0.0 {
+        eh = 0.0;
+    }
+    let entity = GameEntity {
+        id: id, kind: kind, x: x, y: y, vx: vx, vy: vy,
+        w: ew, h: eh, hp: hp, alive: true, score_value: 0
+    };
+    world.entities.push(entity);
+    return id;
+}
+fn game_index_of(world: &GameWorld, id: Int) -> Int {
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn game_copy_entity(e: &GameEntity) -> GameEntity {
+    return GameEntity {
+        id: e.id, kind: e.kind, x: e.x, y: e.y, vx: e.vx, vy: e.vy,
+        w: e.w, h: e.h, hp: e.hp, alive: e.alive,
+        score_value: e.score_value
+    };
+}
+// A copy of the entity (dead ones included), or None for an
+// unknown id. Mutating the copy does not affect the world; use
+// the setters below.
+fn game_get(world: &GameWorld, id: Int) -> Option<GameEntity> {
+    let at = game_index_of(world, id);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(game_copy_entity(&world.entities[at]));
+}
+fn game_is_alive(world: &GameWorld, id: Int) -> Bool {
+    let at = game_index_of(world, id);
+    if at < 0 {
+        return false;
+    }
+    return world.entities[at].alive;
+}
+fn game_alive_count(world: &GameWorld) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn game_count_kind(world: &GameWorld, kind: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive && world.entities[i].kind == kind {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Kill an entity (alive = false). Dead entities neither move nor
+// collide and are skipped by rendering. Returns false for an
+// unknown or already-dead id. Killing does not add score; call
+// game_add_score / game_collect for that.
+fn game_kill(world: &mut GameWorld, id: Int) -> Bool {
+    let at = game_index_of(world, id);
+    if at < 0 || !world.entities[at].alive {
+        return false;
+    }
+    world.entities[at].alive = false;
+    world.entities[at].vx = 0.0;
+    world.entities[at].vy = 0.0;
+    return true;
+}
+// Physically remove dead entities from the list (ids of survivors
+// do not change). Returns how many were removed.
+fn game_compact(world: &mut GameWorld) -> Int {
+    var removed = 0;
+    var i = world.entities.len() - 1;
+    while i >= 0 {
+        if !world.entities[i].alive {
+            world.entities.remove(i);
+            removed = removed + 1;
+        }
+        i = i - 1;
+    }
+    return removed;
+}
+fn game_set_velocity(world: &mut GameWorld, id: Int,
+                     vx: Float, vy: Float) -> Bool {
+    let at = game_index_of(world, id);
+    if at < 0 {
+        return false;
+    }
+    world.entities[at].vx = vx;
+    world.entities[at].vy = vy;
+    return true;
+}
+fn game_apply_impulse(world: &mut GameWorld, id: Int,
+                      dvx: Float, dvy: Float) -> Bool {
+    let at = game_index_of(world, id);
+    if at < 0 {
+        return false;
+    }
+    world.entities[at].vx = world.entities[at].vx + dvx;
+    world.entities[at].vy = world.entities[at].vy + dvy;
+    return true;
+}
+fn game_teleport(world: &mut GameWorld, id: Int,
+                 x: Float, y: Float) -> Bool {
+    let at = game_index_of(world, id);
+    if at < 0 {
+        return false;
+    }
+    world.entities[at].x = x;
+    world.entities[at].y = y;
+    return true;
+}
+fn game_set_score_value(world: &mut GameWorld, id: Int,
+                        value: Int) -> Bool {
+    let at = game_index_of(world, id);
+    if at < 0 {
+        return false;
+    }
+    world.entities[at].score_value = value;
+    return true;
+}
+// Damage an entity; at hp <= 0 it dies. Returns the remaining hp,
+// or -1 for an unknown/dead id. Negative damage heals.
+fn game_damage(world: &mut GameWorld, id: Int, amount: Int) -> Int {
+    let at = game_index_of(world, id);
+    if at < 0 || !world.entities[at].alive {
+        return 0 - 1;
+    }
+    world.entities[at].hp = world.entities[at].hp - amount;
+    if world.entities[at].hp <= 0 {
+        world.entities[at].alive = false;
+        world.entities[at].vx = 0.0;
+        world.entities[at].vy = 0.0;
+    }
+    return world.entities[at].hp;
+}
+fn game_add_score(world: &mut GameWorld, points: Int) -> Int {
+    world.score = world.score + points;
+    return world.score;
+}
+// Collect an entity: kills it and adds its score_value to the
+// world score. Returns the points gained (0 when the id is
+// unknown or already dead, so double-collect cannot farm score).
+fn game_collect(world: &mut GameWorld, id: Int) -> Int {
+    let at = game_index_of(world, id);
+    if at < 0 || !world.entities[at].alive {
+        return 0;
+    }
+    let points = world.entities[at].score_value;
+    world.entities[at].alive = false;
+    world.entities[at].vx = 0.0;
+    world.entities[at].vy = 0.0;
+    world.score = world.score + points;
+    return points;
+}
+
+// ---- collision ----
+
+// Axis-aligned box overlap. Touching edges do NOT count as
+// overlapping (strict inequality), so entities can rest against
+// each other or a wall without a permanent collision.
+fn game_aabb_overlap(a: &GameEntity, b: &GameEntity) -> Bool {
+    return a.x < b.x + b.w && b.x < a.x + a.w
+        && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+fn game_point_in_entity(e: &GameEntity, x: Float, y: Float) -> Bool {
+    return x >= e.x && x < e.x + e.w && y >= e.y && y < e.y + e.h;
+}
+// Circle overlap (centres + radii); touching counts here, unlike
+// the AABB test, because exact tangency is measure-zero for
+// moving circles.
+fn game_circle_overlap(ax: Float, ay: Float, ar: Float,
+                       bx: Float, by: Float, br: Float) -> Bool {
+    let dx = ax - bx;
+    let dy = ay - by;
+    let rr = ar + br;
+    return dx * dx + dy * dy <= rr * rr;
+}
+// Ids of alive entities overlapping the given entity (itself
+// excluded), optionally only of one kind (kind < 0 = any kind).
+fn game_colliding_with(world: &GameWorld, id: Int,
+                       kind: Int) -> List<Int> {
+    var out: List<Int> = [];
+    let at = game_index_of(world, id);
+    if at >= 0 && world.entities[at].alive {
+        var i = 0;
+        while i < world.entities.len() {
+            if i != at && world.entities[i].alive
+                && (kind < 0 || world.entities[i].kind == kind)
+                && game_aabb_overlap(&world.entities[at],
+                                     &world.entities[i]) {
+                out.push(world.entities[i].id);
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+// All overlapping alive pairs as a flat list [id1, id2, id1, id2,
+// ...] with id1 < id2 in spawn order. O(n^2): fine for hundreds
+// of entities, not a broad-phase for thousands.
+fn game_colliding_pairs(world: &GameWorld) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            var j = i + 1;
+            while j < world.entities.len() {
+                if world.entities[j].alive
+                    && game_aabb_overlap(&world.entities[i],
+                                         &world.entities[j]) {
+                    out.push(world.entities[i].id);
+                    out.push(world.entities[j].id);
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn game_center_x(e: &GameEntity) -> Float {
+    return e.x + e.w / 2.0;
+}
+fn game_center_y(e: &GameEntity) -> Float {
+    return e.y + e.h / 2.0;
+}
+// Id of the alive entity (optionally one kind, kind < 0 = any)
+// whose centre is nearest to (x, y), or -1 when none qualifies.
+fn game_nearest(world: &GameWorld, x: Float, y: Float,
+                kind: Int) -> Int {
+    var best = 0 - 1;
+    var best_d2: Float = 0.0;
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive
+            && (kind < 0 || world.entities[i].kind == kind) {
+            let dx = game_center_x(&world.entities[i]) - x;
+            let dy = game_center_y(&world.entities[i]) - y;
+            let d2 = dx * dx + dy * dy;
+            if best < 0 || d2 < best_d2 {
+                best = world.entities[i].id;
+                best_d2 = d2;
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+// Ids of alive entities whose centres lie within radius of (x, y).
+fn game_in_radius(world: &GameWorld, x: Float, y: Float,
+                  radius: Float) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            let dx = game_center_x(&world.entities[i]) - x;
+            let dy = game_center_y(&world.entities[i]) - y;
+            if dx * dx + dy * dy <= radius * radius {
+                out.push(world.entities[i].id);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- simulation ----
+
+// Advance one fixed step of dt seconds: gravity, integration,
+// then bounds (clamp + reflect when world.bounce). dt <= 0 is a
+// no-op that does not even count as a tick. Walls (kind WALL) do
+// not move. Collision RESPONSE is the game's job: query
+// game_colliding_pairs after the step and resolve.
+fn game_step(world: &mut GameWorld, dt: Float) -> Unit {
+    if dt <= 0.0 {
+        return;
+    }
+    world.tick_count = world.tick_count + 1;
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive
+            && world.entities[i].kind != GAME_KIND_WALL {
+            world.entities[i].vy = world.entities[i].vy
+                + world.gravity * dt;
+            world.entities[i].x = world.entities[i].x
+                + world.entities[i].vx * dt;
+            world.entities[i].y = world.entities[i].y
+                + world.entities[i].vy * dt;
+            if world.bounce {
+                if world.entities[i].x < 0.0 {
+                    world.entities[i].x = 0.0;
+                    if world.entities[i].vx < 0.0 {
+                        world.entities[i].vx = 0.0
+                            - world.entities[i].vx
+                            * world.restitution;
+                    }
+                }
+                if world.entities[i].x + world.entities[i].w
+                    > world.width {
+                    world.entities[i].x = world.width
+                        - world.entities[i].w;
+                    if world.entities[i].x < 0.0 {
+                        world.entities[i].x = 0.0;
+                    }
+                    if world.entities[i].vx > 0.0 {
+                        world.entities[i].vx = 0.0
+                            - world.entities[i].vx
+                            * world.restitution;
+                    }
+                }
+                if world.entities[i].y < 0.0 {
+                    world.entities[i].y = 0.0;
+                    if world.entities[i].vy < 0.0 {
+                        world.entities[i].vy = 0.0
+                            - world.entities[i].vy
+                            * world.restitution;
+                    }
+                }
+                if world.entities[i].y + world.entities[i].h
+                    > world.height {
+                    world.entities[i].y = world.height
+                        - world.entities[i].h;
+                    if world.entities[i].y < 0.0 {
+                        world.entities[i].y = 0.0;
+                    }
+                    if world.entities[i].vy > 0.0 {
+                        world.entities[i].vy = 0.0
+                            - world.entities[i].vy
+                            * world.restitution;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+fn game_step_n(world: &mut GameWorld, steps: Int, dt: Float) -> Unit {
+    var i = 0;
+    while i < steps {
+        game_step(world, dt);
+        i = i + 1;
+    }
+}
+// Headless fixed-timestep loop: calls update(world, tick) then
+// steps the world, until update returns false, world.running is
+// cleared, or max_ticks is reached. Returns ticks actually run.
+// update receives the 1-based tick number about to run.
+fn game_run(world: &mut GameWorld, max_ticks: Int, dt: Float,
+            update: fn(&mut GameWorld, Int) -> Bool) -> Int {
+    var ran = 0;
+    var go = true;
+    while go && ran < max_ticks && world.running {
+        go = update(world, ran + 1);
+        if go && world.running {
+            game_step(world, dt);
+            ran = ran + 1;
+        }
+    }
+    return ran;
+}
+// Real-time loop: same contract as game_run, but paces frames to
+// roughly fps using the wall clock (sleeping between frames).
+// max_frames bounds the run so a game always can exit; fps <= 0
+// means 60. Frame pacing is best-effort, not vsync.
+fn game_run_timed(world: &mut GameWorld, max_frames: Int, fps: Int,
+                  update: fn(&mut GameWorld, Int) -> Bool) -> Int {
+    var rate = fps;
+    if rate <= 0 {
+        rate = 60;
+    }
+    let frame_ms = 1000 / rate;
+    let dt = 1.0 / toFloat(rate);
+    var ran = 0;
+    var go = true;
+    while go && ran < max_frames && world.running {
+        let frame_start = time_ms();
+        go = update(world, ran + 1);
+        if go && world.running {
+            game_step(world, dt);
+            ran = ran + 1;
+            let elapsed = time_ms() - frame_start;
+            if elapsed < frame_ms {
+                sleep_ms(frame_ms - elapsed);
+            }
+        }
+    }
+    return ran;
+}
+fn game_stop(world: &mut GameWorld) -> Unit {
+    world.running = false;
+}
+
+// ---- text rendering ----
+
+fn game_kind_char(kind: Int) -> String {
+    if kind == GAME_KIND_PLAYER { return "@"; }
+    if kind == GAME_KIND_ENEMY { return "E"; }
+    if kind == GAME_KIND_PICKUP { return "*"; }
+    if kind == GAME_KIND_WALL { return "#"; }
+    if kind == GAME_KIND_PROJECTILE { return "."; }
+    return "o";
+}
+// Render the world into a cols x rows character grid (' ' empty),
+// one character per entity at its centre cell; later entities
+// draw over earlier ones. Rows are joined with "\n", no trailing
+// newline. cols/rows <= 0 give "".
+fn game_render_ascii(world: &GameWorld, cols: Int, rows: Int) -> String {
+    if cols <= 0 || rows <= 0 {
+        return "";
+    }
+    var grid: List<String> = [];
+    var total = cols * rows;
+    var i = 0;
+    while i < total {
+        grid.push(" ");
+        i = i + 1;
+    }
+    var e = 0;
+    while e < world.entities.len() {
+        if world.entities[e].alive && world.width > 0.0
+            && world.height > 0.0 {
+            var cx = toInt(game_center_x(&world.entities[e])
+                / world.width * toFloat(cols));
+            var cy = toInt(game_center_y(&world.entities[e])
+                / world.height * toFloat(rows));
+            if cx < 0 {
+                cx = 0;
+            }
+            if cx >= cols {
+                cx = cols - 1;
+            }
+            if cy < 0 {
+                cy = 0;
+            }
+            if cy >= rows {
+                cy = rows - 1;
+            }
+            grid[cy * cols + cx] = game_kind_char(world.entities[e].kind);
+        }
+        e = e + 1;
+    }
+    var pieces: List<String> = [];
+    var y = 0;
+    while y < rows {
+        if y > 0 {
+            pieces.push("\n");
+        }
+        var x = 0;
+        while x < cols {
+            pieces.push(grid[y * cols + x].slice(0, 1));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return game_join_pieces(pieces);
+}
+fn game_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}

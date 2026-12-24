@@ -1,0 +1,221 @@
+// YEV standard library: CSV parse/format (written in YEV).
+// RFC 4180 style: comma separator, double-quoted fields may contain
+// commas, quotes (doubled) and newlines; rows end with LF or CRLF.
+//
+// Strictness policy (changed from the earlier best-effort version):
+// malformed quoting is an Err, never silently accepted -- a quote in
+// the middle of an unquoted field, characters after a closing quote
+// other than a comma/newline, and an unterminated quoted field all
+// reject the whole document. A leading UTF-8 BOM is stripped.
+// csv_format rejects a zero-field row with Err: CSV cannot
+// distinguish it from a one-empty-field row, so formatting it would
+// not round-trip.
+
+fn csv_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// Parse a whole document into rows of fields. Empty input -> no rows.
+// A trailing newline does not add an empty row; a blank line in the
+// middle is a row with one empty field.
+fn csv_parse(s: &String) -> Result<List<List<String> >, String> {
+    var rows: List<List<String> > = [];
+    var row: List<String> = [];
+    // Current field as pieces: whole runs are sliced at once instead
+    // of concatenating byte by byte.
+    var pieces: List<String> = [];
+    var field_started = false;
+    var i = 0;
+    // Strip a UTF-8 BOM (EF BB BF), common in spreadsheet exports.
+    if s.len() >= 3 && s.byte_at(0) == 239 && s.byte_at(1) == 187
+        && s.byte_at(2) == 191 {
+        i = 3;
+    }
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 && !field_started && pieces.len() == 0 {
+            // Quoted field: consume until the closing quote.
+            field_started = true;
+            i = i + 1;
+            var closed = false;
+            while i < s.len() && !closed {
+                if s.byte_at(i) == 34 {
+                    if i + 1 < s.len() && s.byte_at(i + 1) == 34 {
+                        pieces.push("\"");
+                        i = i + 2;
+                    } else {
+                        closed = true;
+                        i = i + 1;
+                    }
+                } else {
+                    let start = i;
+                    while i < s.len() && s.byte_at(i) != 34 {
+                        i = i + 1;
+                    }
+                    pieces.push(s.slice(start, i));
+                }
+            }
+            if !closed {
+                return Result::Err("unterminated quoted field");
+            }
+            // After a closing quote only a comma, a newline or the
+            // end of input may follow.
+            if i < s.len() {
+                let after = s.byte_at(i);
+                if after != 44 && after != 10 && after != 13 {
+                    return Result::Err("unexpected character after closing quote");
+                }
+            }
+        } else if b == 34 {
+            return Result::Err("quote in unquoted field");
+        } else if b == 44 {
+            row.push(csv_join_pieces(pieces));
+            pieces = [];
+            field_started = false;
+            i = i + 1;
+        } else if b == 10 || b == 13 {
+            if b == 13 && i + 1 < s.len() && s.byte_at(i + 1) == 10 {
+                i = i + 1;
+            }
+            row.push(csv_join_pieces(pieces));
+            pieces = [];
+            field_started = false;
+            rows.push(row);
+            row = [];
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                let c = s.byte_at(i);
+                if c == 44 || c == 10 || c == 13 || c == 34 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(start, i));
+            field_started = true;
+        }
+    }
+    if field_started || pieces.len() > 0 || row.len() > 0 {
+        row.push(csv_join_pieces(pieces));
+        rows.push(row);
+    }
+    return Result::Ok(rows);
+}
+// Parse one record (a trailing LF/CRLF is ignored). Empty input is
+// one empty field, matching a blank line.
+fn csv_parse_line(s: &String) -> Result<List<String>, String> {
+    let parsed: Result<List<List<String> >, String> = csv_parse(s);
+    var result: Result<List<String>, String> = Result::Err("unreachable");
+    match parsed {
+        Ok(rows) => {
+            var out: List<String> = [];
+            if rows.len() == 0 {
+                out.push("");
+            } else {
+                var i = 0;
+                while i < rows[0].len() {
+                    out.push(rows[0][i].slice(0, rows[0][i].len()));
+                    i = i + 1;
+                }
+            }
+            result = Result::Ok(out);
+        },
+        Err(message) => {
+            result = Result::Err(message);
+        }
+    };
+    return result;
+}
+fn csv_needs_quotes(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 44 || b == 34 || b == 10 || b == 13 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn csv_escape_field(s: &String) -> String {
+    if !csv_needs_quotes(s) {
+        return s.slice(0, s.len());
+    }
+    var pieces: List<String> = ["\""];
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 34 {
+            pieces.push("\"\"");
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                if s.byte_at(i) == 34 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    pieces.push("\"");
+    return csv_join_pieces(pieces);
+}
+// Err for a zero-field row (see header: it cannot round-trip).
+fn csv_format_row(row: &List<String>) -> Result<String, String> {
+    if row.len() == 0 {
+        return Result::Err("cannot format a row with no fields");
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < row.len() {
+        if i > 0 {
+            pieces.push(",");
+        }
+        pieces.push(csv_escape_field(&row[i]));
+        i = i + 1;
+    }
+    return Result::Ok(csv_join_pieces(pieces));
+}
+// Rows joined with LF and a trailing LF; no rows -> "".
+// Err when any row has no fields.
+fn csv_format(rows: &List<List<String> >) -> Result<String, String> {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < rows.len() {
+        let formatted: Result<String, String> = csv_format_row(&rows[i]);
+        match formatted {
+            Ok(text) => {
+                pieces.push(text);
+                pieces.push("\n");
+            },
+            Err(message) => {
+                return Result::Err(message);
+            }
+        };
+        i = i + 1;
+    }
+    return Result::Ok(csv_join_pieces(pieces));
+}

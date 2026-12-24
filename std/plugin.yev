@@ -1,0 +1,548 @@
+// YEV plugin engine (written in YEV): loads textual YEV plugin
+// modules, registers their declared capabilities, and enforces
+// permission bounds and per-plugin call quotas at dispatch time.
+//
+// A plugin is a .yev source file whose header comments declare:
+//
+//   // @plugin name=greeter version=1.0.0
+//   // @capability greet
+//   // @capability shout
+//   // @permission log
+//   // @entry greet_main
+//
+// Loading parses and validates that manifest against the actual
+// source: the entry function must really be declared in the text
+// (`fn greet_main(`), names/versions must be well-formed,
+// capabilities must not repeat, and every requested permission
+// must be a known permission AND granted by the host registry --
+// a plugin asking for more than the host allows is refused, with
+// the reason. The source is fingerprinted (SHA-256) so the host
+// can pin exactly what was loaded.
+//
+// Honest boundary: YEV has no runtime compiler or sandbox yet, so
+// plugin source is not executed by this engine. The host declares
+// a handler binding per capability (plugin_register_handler) and
+// passes the handler function to plugin_call, which enforces
+// enabled state, binding presence and the plugin's call quota
+// before invoking it. The handler is passed per call rather than
+// stored because Stage 0 currently segfaults when a function
+// value is extracted from a list element more than once
+// (verified with a minimal program); storing handlers in the
+// registry waits on that compiler fix. Manifest / capability /
+// permission / quota enforcement is real; code isolation is not
+// claimed.
+
+import "hash.yev";
+
+struct PluginManifest {
+    name: String,
+    version: String,
+    entry: String,
+    capabilities: List<String>,
+    permissions: List<String>,
+    source_sha256: String,
+    valid: Bool,
+    error: String
+}
+struct Plugin {
+    manifest: PluginManifest,
+    granted: List<String>,
+    calls: Int,
+    call_limit: Int,
+    enabled: Bool
+}
+struct PluginHandler {
+    capability: String,
+    plugin_name: String
+}
+struct PluginRegistry {
+    plugins: List<Plugin>,
+    handlers: List<PluginHandler>,
+    allowed_permissions: List<String>,
+    default_call_limit: Int
+}
+struct PluginResult {
+    ok: Bool,
+    name: String,
+    error: String
+}
+struct PluginCallResult {
+    ok: Bool,
+    output: String,
+    error: String
+}
+
+fn plugin_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn plugin_contains(list: &List<String>, value: &String) -> Bool {
+    var i = 0;
+    while i < list.len() {
+        if &list[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// The complete set of permissions a plugin may request. Anything
+// outside this list is refused at load, so a typo cannot become
+// a silently-granted (or silently-ignored) permission.
+fn plugin_known_permissions() -> List<String> {
+    return ["log", "storage-read", "storage-write", "network",
+            "env", "clock", "device"];
+}
+fn plugin_permission_known(permission: &String) -> Bool {
+    let known = plugin_known_permissions();
+    return plugin_contains(&known, permission);
+}
+fn plugin_name_valid(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    let first = name.byte_at(0);
+    return first >= 97 && first <= 122;
+}
+// MAJOR.MINOR.PATCH, digits only.
+fn plugin_version_valid(version: &String) -> Bool {
+    var parts = 1;
+    var digits = 0;
+    var i = 0;
+    while i < version.len() {
+        let b = version.byte_at(i);
+        if b == 46 {
+            if digits == 0 {
+                return false;
+            }
+            parts = parts + 1;
+            digits = 0;
+        } else if b >= 48 && b <= 57 {
+            digits = digits + 1;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return parts == 3 && digits > 0;
+}
+fn plugin_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && (s.byte_at(start) == 32
+        || s.byte_at(start) == 9 || s.byte_at(start) == 13) {
+        start = start + 1;
+    }
+    while end > start && (s.byte_at(end - 1) == 32
+        || s.byte_at(end - 1) == 9 || s.byte_at(end - 1) == 13) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+fn plugin_lines(source: &String) -> List<String> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < source.len() {
+        if source.byte_at(i) == 10 {
+            lines.push(source.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < source.len() {
+        lines.push(source.slice(start, source.len()));
+    }
+    return lines;
+}
+// Split on spaces/tabs, dropping empties.
+fn plugin_words(line: &String) -> List<String> {
+    var words: List<String> = [];
+    var i = 0;
+    while i < line.len() {
+        while i < line.len() && (line.byte_at(i) == 32
+            || line.byte_at(i) == 9) {
+            i = i + 1;
+        }
+        let start = i;
+        while i < line.len() && line.byte_at(i) != 32
+            && line.byte_at(i) != 9 {
+            i = i + 1;
+        }
+        if i > start {
+            words.push(line.slice(start, i));
+        }
+    }
+    return words;
+}
+fn plugin_invalid_manifest(source: &String, error: &String) -> PluginManifest {
+    return PluginManifest {
+        name: "", version: "", entry: "",
+        capabilities: [], permissions: [],
+        source_sha256: sha256_hex(source),
+        valid: false, error: plugin_copy(error)
+    };
+}
+// Parse + validate the manifest declared in a plugin's source.
+// valid=false (with error) for: missing/duplicate @plugin,
+// malformed name or version, no capability, duplicate
+// capability/permission, unknown permission, missing @entry, or
+// an entry function that is not declared in the source text.
+fn plugin_parse_manifest(source: &String) -> PluginManifest {
+    var name = "";
+    var version = "";
+    var entry = "";
+    var capabilities: List<String> = [];
+    var permissions: List<String> = [];
+    var seen_plugin = false;
+    let lines = plugin_lines(source);
+    var li = 0;
+    while li < lines.len() {
+        let line = plugin_trim(&lines[li]);
+        if line.starts_with(&"// @") {
+            let words = plugin_words(&line.slice(3, line.len()));
+            if words.len() == 0 {
+                return plugin_invalid_manifest(source,
+                    &"empty plugin directive");
+            }
+            let directive = &words[0];
+            if directive == &"@plugin" {
+                if seen_plugin {
+                    return plugin_invalid_manifest(source,
+                        &"duplicate @plugin directive");
+                }
+                seen_plugin = true;
+                var w = 1;
+                while w < words.len() {
+                    let word = &words[w];
+                    if word.starts_with(&"name=") {
+                        name = word.slice(5, word.len());
+                    } else if word.starts_with(&"version=") {
+                        version = word.slice(8, word.len());
+                    } else {
+                        return plugin_invalid_manifest(source,
+                            &"unknown @plugin field");
+                    }
+                    w = w + 1;
+                }
+            } else if directive == &"@capability" {
+                if words.len() != 2 || !plugin_name_valid(&words[1]) {
+                    return plugin_invalid_manifest(source,
+                        &"malformed @capability");
+                }
+                if plugin_contains(&capabilities, &words[1]) {
+                    return plugin_invalid_manifest(source,
+                        &"duplicate capability");
+                }
+                capabilities.push(plugin_copy(&words[1]));
+            } else if directive == &"@permission" {
+                if words.len() != 2 {
+                    return plugin_invalid_manifest(source,
+                        &"malformed @permission");
+                }
+                if !plugin_permission_known(&words[1]) {
+                    var msg = "unknown permission: ";
+                    msg += &words[1];
+                    return plugin_invalid_manifest(source, &msg);
+                }
+                if plugin_contains(&permissions, &words[1]) {
+                    return plugin_invalid_manifest(source,
+                        &"duplicate permission");
+                }
+                permissions.push(plugin_copy(&words[1]));
+            } else if directive == &"@entry" {
+                if words.len() != 2 || entry.len() > 0 {
+                    return plugin_invalid_manifest(source,
+                        &"malformed or duplicate @entry");
+                }
+                entry = plugin_copy(&words[1]);
+            } else {
+                var msg = "unknown directive: ";
+                msg += directive;
+                return plugin_invalid_manifest(source, &msg);
+            }
+        }
+        li = li + 1;
+    }
+    if !seen_plugin {
+        return plugin_invalid_manifest(source, &"missing @plugin directive");
+    }
+    if !plugin_name_valid(&name) {
+        return plugin_invalid_manifest(source, &"invalid plugin name");
+    }
+    if !plugin_version_valid(&version) {
+        return plugin_invalid_manifest(source,
+            &"invalid plugin version (want MAJOR.MINOR.PATCH)");
+    }
+    if capabilities.len() == 0 {
+        return plugin_invalid_manifest(source,
+            &"plugin declares no capability");
+    }
+    if entry.len() == 0 {
+        return plugin_invalid_manifest(source, &"missing @entry directive");
+    }
+    var needle = "fn ";
+    needle += &entry;
+    needle += "(";
+    if !source.contains(&needle) {
+        var msg = "entry function not declared in source: ";
+        msg += &entry;
+        return plugin_invalid_manifest(source, &msg);
+    }
+    return PluginManifest {
+        name: name, version: version, entry: entry,
+        capabilities: capabilities, permissions: permissions,
+        source_sha256: sha256_hex(source),
+        valid: true, error: ""
+    };
+}
+
+// ---------- registry ----------
+fn plugin_registry_new(allowed_permissions: &List<String>,
+                       default_call_limit: Int) -> PluginRegistry {
+    var allowed: List<String> = [];
+    var i = 0;
+    while i < allowed_permissions.len() {
+        // Unknown permissions in the host list are dropped, never
+        // stored as grantable.
+        if plugin_permission_known(&allowed_permissions[i])
+            && !plugin_contains(&allowed, &allowed_permissions[i]) {
+            allowed.push(plugin_copy(&allowed_permissions[i]));
+        }
+        i = i + 1;
+    }
+    var limit = default_call_limit;
+    if limit < 0 {
+        limit = 0;
+    }
+    return PluginRegistry {
+        plugins: [], handlers: [],
+        allowed_permissions: allowed,
+        default_call_limit: limit
+    };
+}
+fn plugin_index_of(reg: &PluginRegistry, name: &String) -> Int {
+    var i = 0;
+    while i < reg.plugins.len() {
+        if &reg.plugins[i].manifest.name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn plugin_capability_owner(reg: &PluginRegistry,
+                           capability: &String) -> Int {
+    var i = 0;
+    while i < reg.plugins.len() {
+        if plugin_contains(&reg.plugins[i].manifest.capabilities,
+                           capability) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn plugin_result_error(error: &String) -> PluginResult {
+    return PluginResult { ok: false, name: "", error: plugin_copy(error) };
+}
+// Load a plugin from source text. Refused (registry unchanged)
+// when the manifest is invalid, the name or any capability is
+// already registered, or a requested permission is not in the
+// host's allowed set. call_limit 0 means unlimited.
+fn plugin_load(reg: &mut PluginRegistry, source: &String) -> PluginResult {
+    return plugin_load_with_limit(reg, source, reg.default_call_limit);
+}
+fn plugin_load_with_limit(reg: &mut PluginRegistry, source: &String,
+                          call_limit: Int) -> PluginResult {
+    let manifest = plugin_parse_manifest(source);
+    if !manifest.valid {
+        return plugin_result_error(&manifest.error);
+    }
+    if plugin_index_of(reg, &manifest.name) >= 0 {
+        var msg = "plugin already loaded: ";
+        msg += &manifest.name;
+        return plugin_result_error(&msg);
+    }
+    var i = 0;
+    while i < manifest.capabilities.len() {
+        if plugin_capability_owner(reg, &manifest.capabilities[i]) >= 0 {
+            var msg = "capability already registered: ";
+            msg += &manifest.capabilities[i];
+            return plugin_result_error(&msg);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < manifest.permissions.len() {
+        if !plugin_contains(&reg.allowed_permissions,
+                            &manifest.permissions[i]) {
+            var msg = "permission not granted by host: ";
+            msg += &manifest.permissions[i];
+            return plugin_result_error(&msg);
+        }
+        i = i + 1;
+    }
+    var granted: List<String> = [];
+    i = 0;
+    while i < manifest.permissions.len() {
+        granted.push(plugin_copy(&manifest.permissions[i]));
+        i = i + 1;
+    }
+    var limit = call_limit;
+    if limit < 0 {
+        limit = 0;
+    }
+    let name = plugin_copy(&manifest.name);
+    reg.plugins.push(Plugin {
+        manifest: manifest, granted: granted,
+        calls: 0, call_limit: limit, enabled: true
+    });
+    return PluginResult { ok: true, name: name, error: "" };
+}
+fn plugin_load_file(reg: &mut PluginRegistry,
+                    path: &String) -> PluginResult {
+    match read_file(path) {
+        Ok(source) => {
+            return plugin_load(reg, &source);
+        },
+        Err(e) => {
+            return plugin_result_error(&"cannot read plugin file");
+        }
+    };
+}
+// Declare that the host has a handler for a loaded plugin's
+// capability. False when no loaded plugin declares the
+// capability, or a handler is already bound to it. The handler
+// function itself is passed to plugin_call (see header for why
+// it is not stored here).
+fn plugin_register_handler(reg: &mut PluginRegistry,
+                           capability: &String) -> Bool {
+    let owner = plugin_capability_owner(reg, capability);
+    if owner < 0 {
+        return false;
+    }
+    var i = 0;
+    while i < reg.handlers.len() {
+        if &reg.handlers[i].capability == capability {
+            return false;
+        }
+        i = i + 1;
+    }
+    reg.handlers.push(PluginHandler {
+        capability: plugin_copy(capability),
+        plugin_name: plugin_copy(&reg.plugins[owner].manifest.name)
+    });
+    return true;
+}
+fn plugin_has_capability(reg: &PluginRegistry,
+                         capability: &String) -> Bool {
+    return plugin_capability_owner(reg, capability) >= 0;
+}
+fn plugin_list(reg: &PluginRegistry) -> List<String> {
+    var names: List<String> = [];
+    var i = 0;
+    while i < reg.plugins.len() {
+        names.push(plugin_copy(&reg.plugins[i].manifest.name));
+        i = i + 1;
+    }
+    return names;
+}
+fn plugin_capabilities(reg: &PluginRegistry) -> List<String> {
+    var caps: List<String> = [];
+    var i = 0;
+    while i < reg.plugins.len() {
+        var j = 0;
+        while j < reg.plugins[i].manifest.capabilities.len() {
+            caps.push(plugin_copy(
+                &reg.plugins[i].manifest.capabilities[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return caps;
+}
+fn plugin_calls(reg: &PluginRegistry, name: &String) -> Int {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return reg.plugins[at].calls;
+}
+fn plugin_set_enabled(reg: &mut PluginRegistry, name: &String,
+                      enabled: Bool) -> Bool {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return false;
+    }
+    reg.plugins[at].enabled = enabled;
+    return true;
+}
+// Remove a plugin and its handlers; its capabilities become
+// loadable again. False when not loaded.
+fn plugin_unload(reg: &mut PluginRegistry, name: &String) -> Bool {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return false;
+    }
+    reg.plugins.remove(at);
+    var i = 0;
+    while i < reg.handlers.len() {
+        if &reg.handlers[i].plugin_name == name {
+            reg.handlers.remove(i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return true;
+}
+// Dispatch one call through the registry. Every bound is checked
+// on every call: capability registered, plugin enabled, handler
+// bound, quota not exhausted. Only successful dispatches count
+// against the quota.
+fn plugin_call(reg: &mut PluginRegistry, capability: &String,
+               argument: &String,
+               handler: fn(String) -> String) -> PluginCallResult {
+    let owner = plugin_capability_owner(reg, capability);
+    if owner < 0 {
+        var msg = "unknown capability: ";
+        msg += capability;
+        return PluginCallResult { ok: false, output: "", error: msg };
+    }
+    if !reg.plugins[owner].enabled {
+        var msg = "plugin disabled: ";
+        msg += &reg.plugins[owner].manifest.name;
+        return PluginCallResult { ok: false, output: "", error: msg };
+    }
+    let limit = reg.plugins[owner].call_limit;
+    if limit > 0 && reg.plugins[owner].calls >= limit {
+        var msg = "call quota exhausted for plugin: ";
+        msg += &reg.plugins[owner].manifest.name;
+        return PluginCallResult { ok: false, output: "", error: msg };
+    }
+    var handler_at = 0 - 1;
+    var i = 0;
+    while i < reg.handlers.len() {
+        if &reg.handlers[i].capability == capability {
+            handler_at = i;
+        }
+        i = i + 1;
+    }
+    if handler_at < 0 {
+        var msg = "no handler registered for capability: ";
+        msg += capability;
+        return PluginCallResult { ok: false, output: "", error: msg };
+    }
+    reg.plugins[owner].calls = reg.plugins[owner].calls + 1;
+    let output = handler(plugin_copy(argument));
+    return PluginCallResult { ok: true, output: output, error: "" };
+}

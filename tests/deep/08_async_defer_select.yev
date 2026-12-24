@@ -1,0 +1,193 @@
+// Async/await, defer, select/timeout/default, guard.
+//
+// Async semantics (thread-backed, see docs/GRAMMAR.ebnf): calling an
+// `async fn` evaluates its arguments in the caller, spawns the body
+// on its own thread immediately, and returns `Task<T>`. `await`
+// (only inside async fn/closures) joins the task, blocking the
+// current thread; on a plain value it is the identity. There is no
+// stackless suspension and no cancellation: each async call is a
+// thread, exactly like `spawn`, but with typed signatures.
+
+async fn compute(x: Int) -> Int {
+    sleep_ms(30);
+    return x * 2;
+}
+
+// The specification form `fn name() async -> T` is the same thing.
+fn load() async -> String {
+    return "loaded";
+}
+
+async fn id<T>(x: T) -> T {
+    return x;
+}
+
+async fn ratio() -> Float {
+    return 1.5;
+}
+
+struct Counter {
+    value: Int,
+}
+
+impl Counter {
+    async fn make() -> Counter {
+        return Counter { value: 3 };
+    }
+    // Async receivers are by value: a borrowed receiver could
+    // outlive the caller on the spawned thread (rejected, E203).
+    async fn doubled(self: Self) -> Int {
+        return self.value * 2;
+    }
+}
+
+trait Fetcher {
+    async fn fetch(self: Self) -> Int;
+}
+
+struct Source {
+    base: Int,
+}
+
+impl Fetcher for Source {
+    async fn fetch(self: Self) -> Int {
+        return self.base + 1;
+    }
+}
+
+async fn via_trait<T: Fetcher>(s: T) -> Int {
+    return await s.fetch();
+}
+
+async fn produce(ch: Channel<Int>, n: Int) -> Unit {
+    var i: Int = 0;
+    while i < n {
+        ch.send(i);
+        i += 1;
+    }
+    ch.close();
+}
+
+fn maybe(x: Int) -> Option<Int> {
+    defer { println("maybe-defer"); }
+    let v: Int = if x > 0 { Option::Some(x) } else { Option::None }?;
+    return Option::Some(v * 10);
+}
+
+fn early(x: Int) -> Int {
+    defer { println("early-defer"); }
+    guard x > 0 else { return 0; }
+    return x;
+}
+
+async fn main() -> Int {
+    // Two async calls run concurrently; await joins in order.
+    let a: Task<Int> = compute(21);
+    let b: Task<Int> = compute(1);
+    println(await a);
+    println(await b);
+    println(await compute(100));
+    println(await load());
+    println(await id(9));
+    println(await id("text"));
+    println(await ratio());
+    println(await 7);
+    // await also joins a plain spawn task.
+    let spawned: Task<Int> = spawn(|| -> Int { return 5; });
+    println(await spawned);
+    // Async associated fn, method, trait method through a bound.
+    let c: Counter = await Counter::make();
+    println(await c.doubled());
+    println(await via_trait(Source { base: 41 }));
+    // Async closure and async fn value, both `async fn(A) -> R`.
+    let f: async fn(Int) -> Int = async |x: Int| -> Int {
+        return x + 100;
+    };
+    println(await f(1));
+    let g: async fn(Int) -> Int = compute;
+    println(await g(2));
+    // defer: LIFO at scope exit, on return, break and continue.
+    defer { println("main-defer-1"); }
+    defer println("main-defer-2");
+    println(early(5));
+    println(early(0));
+    match maybe(2) {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    match maybe(0) {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    var i: Int = 0;
+    while i < 3 {
+        defer { println(i); }
+        i += 1;
+        if i == 2 {
+            continue;
+        }
+        println("body");
+    }
+    // guard with break/continue in a loop.
+    var j: Int = 0;
+    while j < 10 {
+        j += 1;
+        guard j != 3 else { continue; }
+        guard j < 5 else { break; }
+        println(j);
+    }
+    // select: ready arm, timeout, default, closed channel.
+    let ch: Channel<Int> = channel(1);
+    ch.send(42);
+    select {
+        v = ch.recv() => {
+            match v {
+                Some(x) => println(x),
+                None => println("none"),
+            };
+        },
+        timeout(5000) => { println("timeout"); },
+    }
+    let empty: Channel<String> = channel(1);
+    select {
+        v = empty.recv() => { println("got"); },
+        timeout(30) => { println("timed-out"); },
+    }
+    select {
+        v = empty.recv() => { println("got"); },
+        default => { println("default"); },
+    }
+    empty.close();
+    select {
+        v = empty.recv() => {
+            match v {
+                Some(x) => println(x),
+                None => println("closed-none"),
+            };
+        },
+        default => { println("default"); },
+    }
+    // select in a loop over an async producer until close.
+    let pipe: Channel<Int> = channel(2);
+    let producer: Task<Unit> = produce(pipe, 5);
+    var total: Int = 0;
+    var done: Bool = false;
+    while !done {
+        select {
+            v = pipe.recv() => {
+                match v {
+                    Some(x) => { total += x; },
+                    None => { done = true; },
+                };
+            },
+            timeout(5000) => {
+                done = true;
+                println("producer-timeout");
+            },
+        }
+    }
+    await producer;
+    println(total);
+    println("end");
+    return 0;
+}

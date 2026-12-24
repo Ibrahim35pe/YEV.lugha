@@ -1,0 +1,1 @@
+error[E205]: `@derive` is not supported on generic struct `Wrap`

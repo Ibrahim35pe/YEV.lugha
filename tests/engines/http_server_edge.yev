@@ -1,0 +1,26 @@
+// HTTP server edge test: serves ONE request on port 18841 and
+// replies "path=<path> bodylen=<n>". Drive it with a fragmented,
+// large request, e.g. from Python:
+//
+//   import socket, time
+//   body = b"x" * 200000
+//   req = b"POST /big?a=1 HTTP/1.1\r\nHost: h\r\n" \
+//         b"Content-Length: 200000\r\n\r\n" + body
+//   s = socket.create_connection(("127.0.0.1", 18841))
+//   for i in range(0, len(req), 1000):
+//       s.sendall(req[i:i+1000]); time.sleep(0.001)
+//   print(s.recv(4096))  # ... path=/big bodylen=200000
+//
+// Build: ./target/debug/yevc build tests/engines/http_server_edge.yev -o /tmp/http_server_edge
+import "../../std/http.yev";
+fn handler(request: String) -> String {
+    let body: String = http_request_body(&request);
+    return http_response(200, &"text/plain",
+        &("path=" + http_request_path(&request)
+            + " bodylen=" + to_string(body.len())));
+}
+fn main() -> Int {
+    let ok: Bool = http_serve_once(18841, handler);
+    if ok { return 0; }
+    return 1;
+}

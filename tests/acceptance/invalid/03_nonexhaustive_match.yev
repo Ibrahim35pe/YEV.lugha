@@ -1,0 +1,8 @@
+fn main() -> Int {
+    let maybe: Option<Int> = Option::Some(1);
+    let value: Int = match maybe {
+        Some(v) => v
+    };
+    println(value);
+    return 0;
+}

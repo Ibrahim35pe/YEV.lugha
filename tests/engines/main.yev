@@ -1,0 +1,24 @@
+import "../../std/math.yev";
+import "../../std/text.yev";
+import "../../std/kv.yev";
+import "../../std/json.yev";
+fn main() -> Int {
+    println(pow(2, 10));
+    println(gcd(48, 36));
+    println(clamp(150, 0, 100));
+    println(starts_with(&"yev-lang", &"yev"));
+    println(contains(&"hello yev world", &"yev"));
+    println(repeat(&"ab", 3));
+    println(count_byte(&"banana", 97));
+    let path = "/tmp/yev-kv-test.db";
+    write_file(&path, &"");
+    kv_put(&path, &"name", &"yev");
+    kv_put(&path, &"version", &"1");
+    kv_put(&path, &"name", &"yev-lang");
+    println(kv_get(&path, &"name"));
+    println(kv_get(&path, &"version"));
+    let doc = "{\"name\": \"yev\", \"year\": 2026}";
+    println(json_get_string(&doc, &"name"));
+    println(json_get_int(&doc, &"year"));
+    return 0;
+}

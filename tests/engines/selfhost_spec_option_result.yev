@@ -1,0 +1,39 @@
+fn maybe_double(n: Int) -> Option<Int> {
+    if n < 0 {
+        return Option::None;
+    }
+    return Option::Some(n * 2);
+}
+fn use_try(n: Int) -> Option<Int> {
+    let v: Int = maybe_double(n)?;
+    return Option::Some(v + 1);
+}
+fn parse_positive(n: Int) -> Result<Int, String> {
+    if n <= 0 {
+        return Result::Err("not positive");
+    }
+    return Result::Ok(n);
+}
+fn use_result(n: Int) -> Result<Int, String> {
+    let v: Int = parse_positive(n)?;
+    return Result::Ok(v * 10);
+}
+fn main() -> Int {
+    match use_try(21) {
+        Some(v) => println(v),
+        None => println("none")
+    };
+    match use_try(0 - 1) {
+        Some(v) => println(v),
+        None => println("none")
+    };
+    match use_result(4) {
+        Ok(v) => println(v),
+        Err(e) => println(e)
+    };
+    match use_result(0) {
+        Ok(v) => println(v),
+        Err(e) => println(e)
+    };
+    return 0;
+}

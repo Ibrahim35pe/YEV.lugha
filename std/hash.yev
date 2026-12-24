@@ -1,0 +1,235 @@
+// YEV standard library: hashing (written in YEV).
+// Stage 0 has no bitwise operators, so AND/OR/XOR/rotate on 32-bit words
+// are done arithmetically (values stay in 0..2^32-1 inside Int).
+
+fn hash_pow2(n: Int) -> Int {
+    var result = 1;
+    var i = 0;
+    while i < n {
+        result = result * 2;
+        i = i + 1;
+    }
+    return result;
+}
+fn hash_and32(a: Int, b: Int) -> Int {
+    var result = 0;
+    var place = 1;
+    var x = a;
+    var y = b;
+    var i = 0;
+    while i < 32 {
+        if x % 2 == 1 && y % 2 == 1 {
+            result = result + place;
+        }
+        x = x / 2;
+        y = y / 2;
+        place = place * 2;
+        i = i + 1;
+    }
+    return result;
+}
+fn hash_xor32(a: Int, b: Int) -> Int {
+    var result = 0;
+    var place = 1;
+    var x = a;
+    var y = b;
+    var i = 0;
+    while i < 32 {
+        if x % 2 != y % 2 {
+            result = result + place;
+        }
+        x = x / 2;
+        y = y / 2;
+        place = place * 2;
+        i = i + 1;
+    }
+    return result;
+}
+fn hash_or32(a: Int, b: Int) -> Int {
+    return hash_xor32(a, b) + hash_and32(a, b);
+}
+fn hash_not32(a: Int) -> Int {
+    return 4294967295 - a;
+}
+fn hash_shr32(a: Int, n: Int) -> Int {
+    return a / hash_pow2(n);
+}
+fn hash_rotr32(a: Int, n: Int) -> Int {
+    let low = a % hash_pow2(n);
+    return a / hash_pow2(n) + low * hash_pow2(32 - n);
+}
+fn hash_add32(a: Int, b: Int) -> Int {
+    return (a + b) % 4294967296;
+}
+
+// SHA-256 digest as 32 bytes (FIPS 180-4).
+fn sha256_digest(s: &String) -> List<Int> {
+    var msg: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        msg.push(s.byte_at(i));
+        i = i + 1;
+    }
+    let bit_len = s.len() * 8;
+    msg.push(128);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    // 64-bit big-endian bit length (messages here are far below 2^32 bits,
+    // but the high bytes are written correctly for any Int-sized length).
+    var shift = 56;
+    while shift >= 0 {
+        msg.push((bit_len / hash_pow2(shift)) % 256);
+        shift = shift - 8;
+    }
+    var h: List<Int> = [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225
+    ];
+    let k: List<Int> = [
+        1116352408, 1899447441, 3049323471, 3921009573,
+        961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628,
+        770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877,
+        958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ];
+    var block = 0;
+    while block < msg.len() {
+        var w: List<Int> = [];
+        var t = 0;
+        while t < 16 {
+            let at = block + t * 4;
+            w.push(msg[at] * 16777216 + msg[at + 1] * 65536 + msg[at + 2] * 256 + msg[at + 3]);
+            t = t + 1;
+        }
+        while t < 64 {
+            let s0 = hash_xor32(hash_xor32(hash_rotr32(w[t - 15], 7), hash_rotr32(w[t - 15], 18)), hash_shr32(w[t - 15], 3));
+            let s1 = hash_xor32(hash_xor32(hash_rotr32(w[t - 2], 17), hash_rotr32(w[t - 2], 19)), hash_shr32(w[t - 2], 10));
+            var sum = hash_add32(w[t - 16], s0);
+            sum = hash_add32(sum, w[t - 7]);
+            sum = hash_add32(sum, s1);
+            w.push(sum);
+            t = t + 1;
+        }
+        var a = h[0];
+        var b = h[1];
+        var c = h[2];
+        var d = h[3];
+        var e = h[4];
+        var f = h[5];
+        var g = h[6];
+        var hh = h[7];
+        t = 0;
+        while t < 64 {
+            let big_s1 = hash_xor32(hash_xor32(hash_rotr32(e, 6), hash_rotr32(e, 11)), hash_rotr32(e, 25));
+            let ch = hash_xor32(hash_and32(e, f), hash_and32(hash_not32(e), g));
+            var temp1 = hash_add32(hh, big_s1);
+            temp1 = hash_add32(temp1, ch);
+            temp1 = hash_add32(temp1, k[t]);
+            temp1 = hash_add32(temp1, w[t]);
+            let big_s0 = hash_xor32(hash_xor32(hash_rotr32(a, 2), hash_rotr32(a, 13)), hash_rotr32(a, 22));
+            let maj = hash_xor32(hash_xor32(hash_and32(a, b), hash_and32(a, c)), hash_and32(b, c));
+            let temp2 = hash_add32(big_s0, maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = hash_add32(d, temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = hash_add32(temp1, temp2);
+            t = t + 1;
+        }
+        h[0] = hash_add32(h[0], a);
+        h[1] = hash_add32(h[1], b);
+        h[2] = hash_add32(h[2], c);
+        h[3] = hash_add32(h[3], d);
+        h[4] = hash_add32(h[4], e);
+        h[5] = hash_add32(h[5], f);
+        h[6] = hash_add32(h[6], g);
+        h[7] = hash_add32(h[7], hh);
+        block = block + 64;
+    }
+    var out: List<Int> = [];
+    var j = 0;
+    while j < 8 {
+        out.push(h[j] / 16777216);
+        out.push((h[j] / 65536) % 256);
+        out.push((h[j] / 256) % 256);
+        out.push(h[j] % 256);
+        j = j + 1;
+    }
+    return out;
+}
+fn sha256_hex(s: &String) -> String {
+    let digest = sha256_digest(s);
+    let digits = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < digest.len() {
+        pieces.push(digits.slice(digest[i] / 16, digest[i] / 16 + 1)
+            + digits.slice(digest[i] % 16, digest[i] % 16 + 1));
+        i = i + 1;
+    }
+    // Pairwise join (32 pieces here; the pattern matters when the
+    // same code shape is used on unbounded inputs elsewhere).
+    var cur: List<String> = pieces;
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    if cur.len() == 0 {
+        return "";
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// FNV-1a 32-bit (result in 0..2^32-1). Fast, not cryptographic.
+fn fnv1a_32(s: &String) -> Int {
+    var hash = 2166136261;
+    var i = 0;
+    while i < s.len() {
+        hash = hash_xor32(hash, s.byte_at(i));
+        hash = (hash * 16777619) % 4294967296;
+        i = i + 1;
+    }
+    return hash;
+}
+// CRC-32 (IEEE, reflected, polynomial 0xEDB88320), result in 0..2^32-1.
+fn crc32(s: &String) -> Int {
+    var crc = 4294967295;
+    var i = 0;
+    while i < s.len() {
+        crc = hash_xor32(crc, s.byte_at(i));
+        var bit = 0;
+        while bit < 8 {
+            if crc % 2 == 1 {
+                crc = hash_xor32(crc / 2, 3988292384);
+            } else {
+                crc = crc / 2;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return hash_xor32(crc, 4294967295);
+}

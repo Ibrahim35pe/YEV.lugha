@@ -1,0 +1,391 @@
+(* YEV MVP grammar — M0 frozen, 2026-12-24. EBNF, ISO/IEC 14977 style. *)
+
+program        = { item } ;
+item           = fn_decl | struct_decl | enum_decl | const_decl ;
+
+fn_decl        = "fn" ident "(" [ params ] ")" "->" type block ;
+params         = param { "," param } ;
+param          = ident ":" type ;
+struct_decl    = "struct" ident "{" [ field { "," field } [ "," ] ] "}" ;
+field          = ident ":" type ;
+enum_decl      = "enum" ident "{" variant { "," variant } [ "," ] "}" ;
+variant        = ident [ "(" type { "," type } ")" ] ;
+const_decl     = "const" ident ":" type "=" expr ";" ;
+
+type           = "Bool" | "Int" | "Float" | "String" | "Unit"
+               | "Option" "<" type ">"
+               | "Result" "<" type "," type ">"
+               | "List" "<" type ">"
+               | "&" [ "mut" ] type
+               | ident ;                       (* user struct/enum *)
+
+block          = "{" { stmt } [ expr ] "}" ;
+stmt           = let_stmt | var_stmt | assign_stmt | return_stmt
+               | break_stmt | continue_stmt | if_stmt | while_stmt
+               | for_stmt | expr_stmt ;
+let_stmt       = "let" ident [ ":" type ] "=" expr ";" ;
+var_stmt       = "var" ident [ ":" type ] "=" expr ";" ;
+assign_stmt    = place "=" expr ";" ;
+place          = ident { "." ident | "[" expr "]" } ;
+return_stmt    = "return" [ expr ] ";" ;
+break_stmt     = "break" ";" ;
+continue_stmt  = "continue" ";" ;
+if_stmt        = "if" expr block [ "else" ( if_stmt | block ) ] ;
+while_stmt     = "while" expr block ;
+for_stmt       = "for" ident "in" expr ".." expr block ;
+expr_stmt      = expr ";" ;
+
+(* Precedence, lowest to highest:
+   ||  &&  == !=  < <= > >=  + -  * / %  unary - ! & &mut  call/index/field *)
+expr           = or_expr ;
+or_expr        = and_expr { "||" and_expr } ;
+and_expr       = eq_expr { "&&" eq_expr } ;
+eq_expr        = cmp_expr { ( "==" | "!=" ) cmp_expr } ;
+cmp_expr       = add_expr { ( "<" | "<=" | ">" | ">=" ) add_expr } ;
+add_expr       = mul_expr { ( "+" | "-" ) mul_expr } ;
+mul_expr       = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
+unary_expr     = ( "-" | "!" | "&" [ "mut" ] ) unary_expr | postfix_expr ;
+postfix_expr   = primary { call_args | "[" expr "]" | "." ident } ;
+call_args      = "(" [ expr { "," expr } ] ")" ;
+primary        = literal | qualified | "(" expr ")" | if_expr | match_expr
+               | struct_lit | list_lit ;
+qualified      = ident { "::" ident } ;   (* enum variant: Shape::Square, Result::Ok *)
+if_expr        = "if" expr block "else" block ;
+match_expr     = "match" expr "{" arm { "," arm } [ "," ] "}" ;
+arm            = pattern "=>" ( expr | block ) ;
+pattern        = ident [ "(" ident { "," ident } ")" ] | "_" | literal ;
+struct_lit     = ident "{" field_init { "," field_init } [ "," ] "}" ;
+field_init     = ident ":" expr ;
+list_lit       = "[" [ expr { "," expr } ] "]" ;
+
+literal        = int_lit | float_lit | string_lit | "true" | "false" ;
+ident          = ( letter | "_" ) { letter | digit | "_" } ;
+
+(* Reserved in MVP: fn struct enum const let var if else while for in
+   return break continue match mut true false
+   Reserved for later (not usable as identifiers):
+   class interface trait async await actor import module pub unsafe throws try *)
+
+
+(* ---- Deep-wave extensions (2026-12-25), see docs/DEEP.md ---- *)
+impl_decl      = "impl" [ ident "for" ] ident "{" { fn_decl } "}" ;
+trait_decl     = ( "trait" | "interface" ) ident "{" { fn_sig ";" } "}" ;
+class_decl     = "class" ident "{" { field_decl | fn_decl } "}" ;
+type_alias     = "type" ident "=" type ";" ;
+type_params    = [ "<" ident [ ":" ident ] { "," ident [ ":" ident ] } ">" ] ;
+generic_type   = ident "<" type { "," type } ">" ;
+tuple_type     = "(" [ type { "," type } ] ")" ;
+fn_type        = "fn" "(" [ type { "," type } ] ")" "->" type ;
+lambda_expr    = ( "|" [ ident [ ":" type ] { "," ident [ ":" type ] } ] "|"
+                 | "||" ) [ "->" type ] ( block | expr ) ;
+interp_string  = 'f"' { chars | "{{" | "}}" | "{" expr "}" } '"' ;
+try_expr       = postfix_expr "?" ;
+compound_assign= place ( "+=" | "-=" | "*=" | "/=" | "%=" ) expr ";" ;
+loop_stmt      = "loop" block ;
+for_stmt_ext   = "for" ident "in" expr ( ".." | "..=" ) expr block
+               | "for" ident "in" expr block ;
+let_tuple      = ( "let" | "var" ) "(" ident { "," ident } ")" "=" expr ";" ;
+arm_ext        = pattern { "|" pattern } [ "if" expr ] "=>" ( expr | block ) ;
+tuple_pattern  = "(" pattern { "," pattern } ")" ;
+(* operators added: & | ^ ~ << >> with precedence
+   || && | ^ & ==/!= comparisons shifts + - * / % unary postfix *)
+
+(* ---- Structured concurrency: channels (2026-12-25) ----
+   `Channel<T>` is a bounded MPMC queue handle (Copy: copies share
+   the same queue; T must not contain a reference). Capacity is an
+   Int >= 1 (runtime-checked). Methods (receiver needs no `mut`):
+     ch.send(v)     -> Result<Unit, T>  (* blocks while full;
+                        Err(v) returns the value if closed *)
+     ch.try_send(v) -> Result<Unit, T>  (* never blocks;
+                        Err(v) if full or closed *)
+     ch.recv()      -> Option<T>        (* blocks while empty;
+                        None once closed and drained *)
+     ch.try_recv()  -> Option<T>        (* never blocks;
+                        None if empty *)
+     ch.close()     -> Bool  (* idempotent; true iff this call
+                        closed it; wakes blocked senders/receivers,
+                        queued values still drain *)
+     ch.is_closed() -> Bool
+     ch.len()       -> Int   (* queued count snapshot *)
+     ch.capacity()  -> Int
+   Together with spawn(|| -> T { ... }) -> Task<T> and t.join(). *)
+channel_type   = "Channel" "<" type ">" ;
+channel_ctor   = "channel" [ "::<" type ">" ] "(" expr ")" ;
+                (* without ::<T>, T is inferred from an expected
+                   Channel<T> type; otherwise it is an error *)
+
+(* ---- Async/await, defer, select, guard (2026-12-25) ----
+   Honest semantics: async is THREAD-BACKED, not stackless
+   coroutines. There is no executor, no suspension that frees the
+   thread, no cancellation and no task timeout. Calling an async
+   function evaluates the arguments in the caller, moves them to a
+   freshly spawned OS thread that runs the body immediately
+   (eagerly, concurrently), and returns Task<T> -- the same
+   mechanism as spawn/join, with typed signatures. `await` joins
+   the task, blocking the current thread until it finishes.
+   Consequences: every async call costs a thread (recursive async
+   = a thread per nested call); borrowed parameters are rejected
+   (E203) because the task may outlive the caller, so async
+   methods take `self` by value or have no receiver.
+
+   async_fn_decl  `async fn f(A) -> T` and the specification form
+                  `fn f(A) async -> T` are identical. Applies to
+                  free functions (incl. generics), impl/class
+                  methods, associated functions and trait methods;
+                  a trait implementation must match the async
+                  effect exactly (E102 otherwise). The declared
+                  return type T is the body's return type; the
+                  call expression has type Task<T>. `async fn
+                  main() -> Int` is allowed: main's body runs on
+                  the main thread and awaits the tasks it spawns.
+   await_expr     `await expr`, prefix, binds like a unary
+                  operator (write `(await f()).method()`). Only
+                  inside an async fn or async closure; elsewhere
+                  E204 (plain code uses task.join()). On Task<T>
+                  it consumes the task and yields T (awaiting
+                  twice is use-of-moved, E201). On any other value
+                  it is the identity, so `await 7` is 7. Awaiting
+                  through a borrow is E202.
+   async closure  `async |x: Int| -> Int { ... }` has type
+                  `async fn(Int) -> Int`; calling it spawns and
+                  returns Task<T>. An async fn name used as a
+                  value has the async fn type. Plain and async fn
+                  types never unify (E102). spawn() takes a plain
+                  closure only (E102 for async: call it directly).
+                  Borrowed parameters in async closures and in
+                  `async fn(&T) -> R` types are E203.
+
+   defer_stmt     `defer { ... }` or `defer expr;` registers the
+                  body to run at EVERY exit of the enclosing
+                  block scope: fallthrough, return, break,
+                  continue and `?` early exit. The return/tail
+                  value is computed first, then defers run in
+                  LIFO order (inner scopes before outer), then
+                  drops. It does NOT run on panic/exit (the
+                  runtime exits the process directly). The body is
+                  checked where written: it sees only names
+                  declared before it, but reads their values at
+                  exit time. Ownership is conservative: a defer
+                  may read/mutate enclosing variables but may not
+                  move a non-Copy one out (E201), and later code
+                  may not move a variable a registered defer uses
+                  (E201). return/break/continue/? inside a defer
+                  are E102. A defer inside a defer runs at the end
+                  of the outer defer body.
+
+   select_stmt    Waits on channel receives:
+                    select {
+                        v = ch.recv() => { ... },
+                        _ = other.recv() => { ... },
+                        timeout(100) => { ... },
+                        default => { ... },
+                    }
+                  Arm bodies are blocks; commas are optional.
+                  `timeout`/`default` are contextual (usable as
+                  binding names). The binding has type Option<T>:
+                  Some(v) for a received value, None when the
+                  channel is closed and drained (a ready arm).
+                  Implementation is polling, documented as such:
+                  try_recv each channel in written order (first
+                  ready wins -- not random-fair), sleep 1 ms,
+                  repeat. Channel expressions and the timeout are
+                  evaluated once on entry. timeout(ms) fires when
+                  the wall clock (time_ms, CLOCK_REALTIME) passes
+                  entry+max(ms,0); default fires after the first
+                  poll with nothing ready. At most one timeout and
+                  one default, never both (E102). break/continue
+                  in an arm target the enclosing loop. Receive
+                  arms only in this wave (no send arms); a select
+                  with no timeout/default on a channel that never
+                  delivers blocks forever (no deadlock detection).
+
+   guard_stmt     `guard cond else { ... }`: cond must be Bool;
+                  when false the else block runs and must diverge
+                  (return/break/continue on every path, E102
+                  otherwise). No `guard let` binding yet.
+
+   New error code: E204 = await outside an async fn/closure.
+   Not implemented in this wave: actors, TaskGroup, cancellation,
+   select send arms, guard let. (Annotations/derive/macros/
+   reflection landed in the metaprogramming wave below.) *)
+async_fn_decl  = "async" fn_decl
+               | "fn" ident [ type_params ] "(" [ params ] ")" "async"
+                 "->" type block ;
+async_fn_type  = "async" fn_type ;
+async_lambda   = "async" lambda_expr ;
+await_expr     = "await" unary_expr ;
+defer_stmt     = "defer" ( block | expr ";" ) ;
+select_stmt    = "select" "{" { select_arm [ "," ] } "}" ;
+select_arm     = ( ident | "_" ) "=" expr "." "recv" "(" ")" "=>" block
+               | "timeout" "(" expr ")" "=>" block
+               | "default" "=>" block ;
+guard_stmt     = "guard" expr "else" block ;
+
+(* ---- Metaprogramming: annotations, derive, macros, reflection,
+   named/default arguments (chapter 14, 2026-12-25) ----
+
+   Expansion model: everything in this section is expanded by the
+   parser, per file, into ordinary items/expressions BEFORE
+   checking, so the checker/YIR/codegen see plain code. The only
+   trace left for the checker is `@deprecated` / `@must_use` /
+   `@allow(deprecated)` enforcement data, recorded as synthetic
+   `$meta$...` constants (user code cannot write `$` in an
+   identifier); those records travel with imports, so deprecation
+   and must-use are enforced across files. Macros, reflection and
+   named/default resolution, by contrast, see only declarations in
+   the same file. All metaprogramming errors are E205.
+   `yevc fmt` and `yevc doc` print the EXPANDED form of a file
+   that uses these features (derive impls shown, macros expanded,
+   defaults dropped from signatures); files without them are
+   unaffected.
+
+   Annotations: `@name` or `@name(args)` (identifier/string args)
+   before a declaration. Unknown annotations, duplicate
+   annotations, wrong arguments and wrong targets are E205 --
+   an annotation is never silently ignored. Known annotations:
+
+     @deprecated / @deprecated("message")
+       On a free function, a method (impl/class), or a const.
+       Any use (call, method call, `Type::name` associated call,
+       function-as-value, const reference) from anywhere else is
+       a compile ERROR E205 naming the declaration and message.
+       Stage 0 diagnostics have no warning channel, so
+       deprecation rejects rather than warns; that is the chosen
+       semantics. Exempt: uses inside the deprecated declaration
+       itself (self-recursion) and inside a function/method
+       annotated `@allow(deprecated)` (the exemption covers
+       closures nested in it). Not supported on struct/enum/class
+       (use @derive there), trait methods, fields, variants,
+       impl blocks, imports or type aliases (E205).
+
+     @must_use
+       On a free function or method. Calling it as a statement
+       and discarding the result is E205; assigning or using the
+       result in an expression is fine. `let _x = f();` is not
+       flagged. Generic calls `f::<T>(...)` are covered too.
+
+     @allow(deprecated)
+       On a free function or method; suppresses @deprecated
+       errors for uses in its body. No other @allow form exists.
+
+     @derive(Debug, Eq, Clone, Default)
+       On a struct, enum or class (not generic: E205). Generates
+       an ordinary `impl` block next to the declaration, so a
+       hand-written method of the same name is the usual
+       duplicate-method error, and the generated methods work
+       across imports like any impl. Generated signatures:
+         Debug   fn debug(self: &Self) -> String
+                 `Name { f: v, g: v }` / `Variant` / `Variant(v)`;
+                 String fields print unquoted, List as `[a, b]`,
+                 Option as `Some(v)`/`None`, tuple as `(a, b)`,
+                 Result as `Ok(v)`/`Err(v)`. A field of another
+                 user type calls its `.debug()` (derive or write
+                 it there too).
+         Eq      fn eq(self: &Self, other: &Self) -> Bool
+                 Fieldwise/payloadwise equality; user-type fields
+                 call `.eq(&other.f)`, List compares length then
+                 elementwise.
+         Clone   fn clone(self: &Self) -> Self
+                 Independent copy: String is re-sliced, List is
+                 rebuilt elementwise (nested lists included),
+                 user-type fields call `.clone()`. Mutating the
+                 clone's list does not affect the original.
+         Default fn default() -> Self   (associated: `T::default()`)
+                 Zero values: 0 / 0.0 / false / "" / [] / None /
+                 tuple of zeroes / `Field::default()`; for an
+                 enum, the first variant with zero payloads.
+       Supported field types: Int/Float/Bool/String, user types
+       (via their own debug/eq/clone/default), List<T> and
+       tuples of supported types, Option<T>/Result<T,E> only
+       when T/E are Int/Float/Bool (payload bindings come out of
+       a borrowed scrutinee, so non-Copy payloads cannot be
+       derived). Enum payloads likewise only Int/Float/Bool for
+       Debug/Eq/Clone. Anything else is E205 at the declaration,
+       telling you to write the method manually -- generated code
+       never fails with a confusing internal error for these.
+
+   Macros: `macro name(a, b) => template;` at top level, invoked
+   as `name!(args)` in expression or statement position. `macro`
+   is a contextual keyword (only `macro name(` at item position),
+   so it remains usable as an ordinary identifier. The template
+   is an expression; a block template `{ ... }` may hold
+   statements and a tail value. Expansion happens before
+   checking and substitutes argument expressions for parameter
+   names. Semantics and limits:
+     - Arguments are expressions, evaluated once per USE of the
+       parameter in the template (textual-expansion semantics:
+       `twice!(f())` calls f() twice).
+     - Every name BOUND inside the template (let/var, tuple
+       destructuring, for variables, lambda parameters, match
+       bindings, select bindings) is renamed to a fresh internal
+       name, so it cannot capture or be captured by call-site
+       names. FREE names in the template resolve at the call
+       site.
+     - Macros may invoke macros (in the template or in
+       arguments); expansion depth is limited to 64, so a
+       self-expanding macro is E205, not a hang.
+     - Unknown macro, wrong arity, duplicate definition, a macro
+       name colliding with a top-level declaration in the file,
+       and named arguments in an invocation are E205.
+     - A macro is visible only in the file that defines it
+       (imports do not export macros); definition order within
+       the file does not matter. Diagnostics inside an expansion
+       point at the invocation site.
+
+   Compile-time reflection, invoked like macros, expanding to
+   literals before checking (no runtime cost, no reflection
+   metadata in the binary):
+     field_names!(T)   -> List<String>  struct/class field names
+     field_count!(T)   -> Int
+     has_field!(T, "f") -> Bool
+     variant_names!(E) -> List<String>  enum variant names
+     variant_count!(E) -> Int
+     type_name!(T)     -> String        struct/enum/class name
+   The type must be defined in the same file; an unknown type or
+   the wrong kind (field_names! on an enum) is E205 with a hint.
+   These six names are reserved and cannot be macro names. There
+   is no runtime reflection: no field values, no type objects.
+
+   Named and default arguments (chapter 8 gap, landed here):
+     fn greet(name: String, punct: String = "!", times: Int = 1)
+     greet("hi")  greet("hi", times: 3)  greet(punct: "?", name: "yo")
+   Defaulted parameters must come last (E205 otherwise) and only
+   free functions may have them (methods/trait methods: E205).
+   A default value must be a constant expression -- literal,
+   same-file `const`, arithmetic/list/tuple of those, or a
+   payload-free qualified variant such as `Option::None` --
+   because it is inserted at each call site (E205 otherwise);
+   it may use macros/reflection, which expand first.
+   Named arguments `name: expr` may appear in any order after
+   the positional ones; positional-after-named, unknown names,
+   duplicates and missing required arguments are E205. Calls are
+   rewritten to positional form before checking, with defaults
+   filled in; argument expressions therefore evaluate in
+   parameter order, not in the order they were written. Scope limit: named/default resolution applies to
+   free functions (including generic ones, `f::<T>(x: 1)`)
+   defined in the same file; method calls, builtins, closures
+   and imported functions take positional arguments only, and a
+   named argument there is E205 explaining that. A call to an
+   imported function must therefore pass every argument,
+   including ones that have defaults in their defining file.
+   Call arguments may now also end with a trailing comma.
+
+   New error code: E205 = metaprogramming (annotation, derive,
+   macro, reflection, named/default argument errors).
+   Not implemented: runtime reflection, procedural macros,
+   derive on generic types, @deprecated on types, annotations
+   on fields/variants/trait methods, macro export across
+   imports, variadic macros/arguments, operator overloading. *)
+annotation     = "@" ident [ "(" [ ann_arg { "," ann_arg } ] ")" ] ;
+ann_arg        = ident | string_lit ;
+annotated_item = { annotation } item ;
+macro_decl     = "macro" ident "(" [ ident { "," ident } ] ")"
+                 "=>" expr ";" ;
+macro_call     = ident "!" "(" [ expr { "," expr } [ "," ] ] ")" ;
+reflection     = ( "field_names" | "field_count" | "variant_names"
+                 | "variant_count" | "type_name" ) "!" "(" ident ")"
+               | "has_field" "!" "(" ident "," string_lit ")" ;
+param_ext      = ident ":" type [ "=" expr ] ;  (* free fn only *)
+named_arg      = ident ":" expr ;
+call_args_ext  = "(" [ ( expr | named_arg )
+                       { "," ( expr | named_arg ) } [ "," ] ] ")" ;

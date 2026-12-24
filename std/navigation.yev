@@ -1,0 +1,910 @@
+// YEV navigation engine (written in YEV): route patterns with
+// parameters and wildcards, a navigation stack with guards and
+// events, deep-link parsing, URL percent coding, path
+// normalisation, and per-tab stacks.
+//
+// Routes are patterns like "/users/:id/posts/:postId" or
+// "/files/*" (wildcard captures the rest of the path, possibly
+// empty, under the parameter name "*"). Matching precedence is
+// deterministic: at the first segment where two matching routes
+// differ, static beats :param beats *; an exact-length route beats
+// a wildcard that captured nothing. Query strings (?a=1&b=2) and
+// fragments (#top) are parsed separately and never affect which
+// route matches. Parameter and query values are percent-decoded
+// ("+" means space in the query only, per URL convention).
+//
+// The stack holds concrete paths. push/replace/reset validate the
+// destination against the route table and the blocked-prefix
+// guards; a rejected navigation changes nothing and queues a
+// NAV_EVENT_BLOCKED event. Every successful change queues an
+// event the app can poll (for analytics, transitions, ...).
+// There is no OS/browser integration here: deep links arrive as
+// strings the platform layer hands in, and the "current screen"
+// is whatever the app renders from nav_current_name/params.
+
+const NAV_EVENT_PUSH: Int = 1;
+const NAV_EVENT_POP: Int = 2;
+const NAV_EVENT_REPLACE: Int = 3;
+const NAV_EVENT_RESET: Int = 4;
+const NAV_EVENT_BLOCKED: Int = 5;
+const NAV_EVENT_TAB: Int = 6;
+
+struct NavRoute {
+    pattern: String,
+    name: String,
+    segments: List<String>
+}
+struct NavMatch {
+    found: Bool,
+    name: String,
+    pattern: String,
+    path: String,
+    param_names: List<String>,
+    param_values: List<String>,
+    query_names: List<String>,
+    query_values: List<String>,
+    fragment: String
+}
+struct NavEvent {
+    kind: Int,
+    path: String
+}
+struct Navigator {
+    routes: List<NavRoute>,
+    stack_paths: List<String>,
+    stack_names: List<String>,
+    blocked_prefixes: List<String>,
+    events: List<NavEvent>,
+    max_depth: Int
+}
+struct NavDeepLink {
+    valid: Bool,
+    scheme: String,
+    host: String,
+    path: String,
+    query: String,
+    fragment: String
+}
+
+// ---- string helpers (self-contained) ----
+
+fn nav_starts_with(s: &String, prefix: &String) -> Bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn nav_index_of(s: &String, needle: &String) -> Int {
+    if needle.len() == 0 {
+        return 0;
+    }
+    if needle.len() > s.len() {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i + needle.len() <= s.len() {
+        var j = 0;
+        var same = true;
+        while j < needle.len() {
+            if s.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn nav_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn nav_split(s: &String, sep: &String) -> List<String> {
+    var out: List<String> = [];
+    if sep.len() == 0 {
+        out.push(s.slice(0, s.len()));
+    } else {
+    var start = 0;
+    var i = 0;
+    while i + sep.len() <= s.len() {
+        var j = 0;
+        var same = true;
+        while j < sep.len() {
+            if s.byte_at(i + j) != sep.byte_at(j) {
+                same = false;
+                j = sep.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            out.push(s.slice(start, i));
+            i = i + sep.len();
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    out.push(s.slice(start, s.len()));
+    }
+    return out;
+}
+
+// ---- percent coding ----
+
+fn nav_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    return 0 - 1;
+}
+// Percent-decode. Invalid escapes (%zz, trailing %) are kept
+// literally instead of failing the whole URL. When plus_as_space
+// is set (query strings), '+' decodes to a space.
+fn nav_url_decode(s: &String, plus_as_space: Bool) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 && i + 2 < s.len() {
+            let hi = nav_hex_value(s.byte_at(i + 1));
+            let lo = nav_hex_value(s.byte_at(i + 2));
+            if hi >= 0 && lo >= 0 {
+                pieces.push(byte_string(hi * 16 + lo));
+                i = i + 3;
+            } else {
+                pieces.push(s.slice(i, i + 1));
+                i = i + 1;
+            }
+        } else if b == 43 && plus_as_space {
+            pieces.push(" ");
+            i = i + 1;
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return nav_join_pieces(pieces);
+}
+// Percent-encode everything except unreserved [A-Za-z0-9-_.~] and,
+// when keep_slash is set, '/' (for encoding a whole path).
+fn nav_url_encode(s: &String, keep_slash: Bool) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126
+            || (keep_slash && b == 47);
+        if unreserved {
+            pieces.push(s.slice(i, i + 1));
+        } else {
+            var esc = "%";
+            esc += hex.slice(b / 16, b / 16 + 1);
+            esc += hex.slice(b % 16, b % 16 + 1);
+            pieces.push(esc);
+        }
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+
+// ---- paths ----
+
+// Split a path into non-empty segments ("/a//b/" -> ["a", "b"]).
+fn nav_split_path(path: &String) -> List<String> {
+    let raw = nav_split(path, &"/");
+    var out: List<String> = [];
+    var i = 0;
+    while i < raw.len() {
+        if raw[i].len() > 0 {
+            out.push(raw[i].slice(0, raw[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Canonical form: leading slash, no duplicate slashes, "." removed,
+// ".." resolved against previous segments (clamped at the root so
+// "/../etc" cannot escape), no trailing slash except root itself.
+fn nav_normalize_path(path: &String) -> String {
+    let raw = nav_split(path, &"/");
+    var segs: List<String> = [];
+    var i = 0;
+    while i < raw.len() {
+        let seg = &raw[i];
+        if seg.len() == 0 || seg == "." {
+            // skip
+        } else if seg == ".." {
+            if segs.len() > 0 {
+                segs.pop();
+            }
+        } else {
+            segs.push(seg.slice(0, seg.len()));
+        }
+        i = i + 1;
+    }
+    if segs.len() == 0 {
+        return "/";
+    }
+    var pieces: List<String> = [];
+    var j = 0;
+    while j < segs.len() {
+        pieces.push("/");
+        pieces.push(segs[j].slice(0, segs[j].len()));
+        j = j + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+
+// ---- routes ----
+
+fn nav_new() -> Navigator {
+    return Navigator {
+        routes: [],
+        stack_paths: [],
+        stack_names: [],
+        blocked_prefixes: [],
+        events: [],
+        max_depth: 0
+    };
+}
+// Register a route. The pattern must start with '/' and a wildcard
+// '*' is only allowed as the final segment. Re-registering the
+// same pattern replaces its name. Returns false on a bad pattern.
+fn nav_add_route(nav: &mut Navigator, pattern: &String,
+                 name: &String) -> Bool {
+    if pattern.len() == 0 || pattern.byte_at(0) != 47 {
+        return false;
+    }
+    let segments = nav_split_path(pattern);
+    var i = 0;
+    while i < segments.len() {
+        if segments[i] == "*" && i != segments.len() - 1 {
+            return false;
+        }
+        if segments[i].len() == 1 && segments[i].byte_at(0) == 58 {
+            return false;
+        }
+        i = i + 1;
+    }
+    let normalized = nav_normalize_path(pattern);
+    var j = 0;
+    while j < nav.routes.len() {
+        if nav.routes[j].pattern == normalized {
+            nav.routes[j].name = name.slice(0, name.len());
+            return true;
+        }
+        j = j + 1;
+    }
+    nav.routes.push(NavRoute {
+        pattern: normalized,
+        name: name.slice(0, name.len()),
+        segments: segments
+    });
+    return true;
+}
+fn nav_route_count(nav: &Navigator) -> Int {
+    return nav.routes.len();
+}
+fn nav_segment_kind(seg: &String) -> Int {
+    // 2 static, 1 param, 0 wildcard
+    if seg == "*" {
+        return 0;
+    }
+    if seg.len() > 0 && seg.byte_at(0) == 58 {
+        return 1;
+    }
+    return 2;
+}
+// Try one route against path segments. On match, fills names/values
+// (percent-decoded) and returns a specificity score list parallel
+// to the path segments; empty list means no match. A wildcard
+// contributes one 0 per captured segment, or a single -1 when it
+// captured nothing (so an exact route outranks it).
+fn nav_try_route(route: &NavRoute, path_segs: &List<String>,
+                 names: &mut List<String>,
+                 values: &mut List<String>) -> List<Int> {
+    var score: List<Int> = [];
+    let rsegs = &route.segments;
+    let has_wild = rsegs.len() > 0
+        && rsegs[rsegs.len() - 1] == "*";
+    var fixed = rsegs.len();
+    var possible = true;
+    if has_wild {
+        fixed = fixed - 1;
+        if path_segs.len() < fixed {
+            possible = false;
+        }
+    } else if path_segs.len() != rsegs.len() {
+        possible = false;
+    }
+    var i = 0;
+    while possible && i < fixed {
+        let rseg = &rsegs[i];
+        let kind = nav_segment_kind(rseg);
+        if kind == 2 {
+            if rseg != &path_segs[i] {
+                possible = false;
+            } else {
+                score.push(2);
+            }
+        } else {
+            names.push(rseg.slice(1, rseg.len()));
+            values.push(nav_url_decode(&path_segs[i], false));
+            score.push(1);
+        }
+        i = i + 1;
+    }
+    if possible && has_wild {
+        var rest_pieces: List<String> = [];
+        var j = fixed;
+        while j < path_segs.len() {
+            if j > fixed {
+                rest_pieces.push("/");
+            }
+            rest_pieces.push(
+                nav_url_decode(&path_segs[j], false));
+            score.push(0);
+            j = j + 1;
+        }
+        if path_segs.len() == fixed {
+            score.push(0 - 1);
+        }
+        names.push("*");
+        values.push(nav_join_pieces(rest_pieces));
+    }
+    if possible && fixed == 0 && !has_wild {
+        // The root route: a score so it outranks "/*" on "/".
+        score.push(3);
+    }
+    if !possible {
+        score.clear();
+        names.clear();
+        values.clear();
+    }
+    return score;
+}
+fn nav_score_better(a: &List<Int>, b: &List<Int>) -> Bool {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+        i = i + 1;
+    }
+    return a.len() > b.len();
+}
+fn nav_empty_match(path: &String) -> NavMatch {
+    return NavMatch {
+        found: false,
+        name: "",
+        pattern: "",
+        path: path.slice(0, path.len()),
+        param_names: [],
+        param_values: [],
+        query_names: [],
+        query_values: [],
+        fragment: ""
+    };
+}
+// Parse "path?query#fragment" and match it against the route
+// table. Pure: does not touch the stack.
+fn nav_match(nav: &Navigator, url: &String) -> NavMatch {
+    var rest = url.slice(0, url.len());
+    var fragment = "";
+    let hash_at = nav_index_of(&rest, &"#");
+    if hash_at >= 0 {
+        fragment = nav_url_decode(
+            &rest.slice(hash_at + 1, rest.len()), false);
+        rest = rest.slice(0, hash_at);
+    }
+    var query = "";
+    let q_at = nav_index_of(&rest, &"?");
+    if q_at >= 0 {
+        query = rest.slice(q_at + 1, rest.len());
+        rest = rest.slice(0, q_at);
+    }
+    if rest.len() == 0 {
+        rest = "/";
+    }
+    let path = nav_normalize_path(&rest);
+    let path_segs = nav_split_path(&path);
+    var result = nav_empty_match(&path);
+    result.fragment = fragment;
+    if query.len() > 0 {
+        let pairs = nav_split(&query, &"&");
+        var i = 0;
+        while i < pairs.len() {
+            if pairs[i].len() > 0 {
+                let eq = nav_index_of(&pairs[i], &"=");
+                if eq >= 0 {
+                    result.query_names.push(nav_url_decode(
+                        &pairs[i].slice(0, eq), true));
+                    result.query_values.push(nav_url_decode(
+                        &pairs[i].slice(eq + 1, pairs[i].len()),
+                        true));
+                } else {
+                    result.query_names.push(
+                        nav_url_decode(&pairs[i], true));
+                    result.query_values.push("");
+                }
+            }
+            i = i + 1;
+        }
+    }
+    var best_score: List<Int> = [];
+    var r = 0;
+    while r < nav.routes.len() {
+        var names: List<String> = [];
+        var values: List<String> = [];
+        let score = nav_try_route(&nav.routes[r], &path_segs,
+                                  &mut names, &mut values);
+        if score.len() > 0 {
+            if !result.found
+                || nav_score_better(&score, &best_score) {
+                result.found = true;
+                result.name = nav.routes[r].name.slice(
+                    0, nav.routes[r].name.len());
+                result.pattern = nav.routes[r].pattern.slice(
+                    0, nav.routes[r].pattern.len());
+                result.param_names = names;
+                result.param_values = values;
+                best_score = score;
+            }
+        }
+        r = r + 1;
+    }
+    return result;
+}
+fn nav_match_param(m: &NavMatch, name: &String) -> Option<String> {
+    var i = 0;
+    while i < m.param_names.len() {
+        if m.param_names[i] == name {
+            return Option::Some(
+                m.param_values[i].slice(0, m.param_values[i].len()));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+fn nav_match_query(m: &NavMatch, name: &String) -> Option<String> {
+    var i = 0;
+    while i < m.query_names.len() {
+        if m.query_names[i] == name {
+            return Option::Some(
+                m.query_values[i].slice(0, m.query_values[i].len()));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+fn nav_match_query_or(m: &NavMatch, name: &String,
+                      fallback: &String) -> String {
+    match nav_match_query(m, name) {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return fallback.slice(0, fallback.len());
+        },
+    };
+}
+
+// ---- stack + guards + events ----
+
+fn nav_emit(nav: &mut Navigator, kind: Int, path: &String) -> Unit {
+    nav.events.push(NavEvent {
+        kind: kind,
+        path: path.slice(0, path.len())
+    });
+}
+fn nav_event_count(nav: &Navigator) -> Int {
+    return nav.events.len();
+}
+// Oldest queued event, or None. Events carry the path that became
+// current (for POP, the path revealed; for BLOCKED, the rejected
+// destination).
+fn nav_poll_event(nav: &mut Navigator) -> Option<NavEvent> {
+    if nav.events.len() == 0 {
+        return Option::None;
+    }
+    return nav.events.remove(0);
+}
+fn nav_clear_events(nav: &mut Navigator) -> Unit {
+    nav.events.clear();
+}
+// Guard: destinations whose normalised path starts with prefix are
+// rejected (e.g. block "/admin" while logged out). Prefix matching
+// is segment-aware: "/admin" blocks "/admin/users" but not
+// "/administrator".
+fn nav_block_prefix(nav: &mut Navigator, prefix: &String) -> Unit {
+    let normalized = nav_normalize_path(prefix);
+    var i = 0;
+    while i < nav.blocked_prefixes.len() {
+        if nav.blocked_prefixes[i] == normalized {
+            return;
+        }
+        i = i + 1;
+    }
+    nav.blocked_prefixes.push(normalized);
+}
+fn nav_unblock_prefix(nav: &mut Navigator, prefix: &String) -> Bool {
+    let normalized = nav_normalize_path(prefix);
+    var i = 0;
+    while i < nav.blocked_prefixes.len() {
+        if nav.blocked_prefixes[i] == normalized {
+            nav.blocked_prefixes.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn nav_is_blocked(nav: &Navigator, path: &String) -> Bool {
+    let normalized = nav_normalize_path(path);
+    var i = 0;
+    while i < nav.blocked_prefixes.len() {
+        let prefix = &nav.blocked_prefixes[i];
+        if normalized == prefix {
+            return true;
+        }
+        var with_slash = prefix.slice(0, prefix.len());
+        with_slash += "/";
+        if nav_starts_with(&normalized, &with_slash) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Cap the stack depth (0 = unlimited). Pushes beyond the cap are
+// rejected like guard blocks.
+fn nav_set_max_depth(nav: &mut Navigator, max_depth: Int) -> Unit {
+    if max_depth > 0 {
+        nav.max_depth = max_depth;
+    } else {
+        nav.max_depth = 0;
+    }
+}
+fn nav_depth(nav: &Navigator) -> Int {
+    return nav.stack_paths.len();
+}
+fn nav_can_go_back(nav: &Navigator) -> Bool {
+    return nav.stack_paths.len() > 1;
+}
+fn nav_current_path(nav: &Navigator) -> String {
+    if nav.stack_paths.len() == 0 {
+        return "";
+    }
+    let at = nav.stack_paths.len() - 1;
+    return nav.stack_paths[at].slice(0, nav.stack_paths[at].len());
+}
+fn nav_current_name(nav: &Navigator) -> String {
+    if nav.stack_names.len() == 0 {
+        return "";
+    }
+    let at = nav.stack_names.len() - 1;
+    return nav.stack_names[at].slice(0, nav.stack_names[at].len());
+}
+// Route names from root to current, for breadcrumbs.
+fn nav_breadcrumb(nav: &Navigator) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < nav.stack_names.len() {
+        out.push(nav.stack_names[i].slice(
+            0, nav.stack_names[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn nav_validate(nav: &Navigator, url: &String) -> NavMatch {
+    return nav_match(nav, url);
+}
+// Push a destination. Rejected (returns false, stack unchanged,
+// BLOCKED event) when no route matches, a guard blocks it, or the
+// depth cap is reached. Pushing the current path again is allowed
+// (it is a new stack entry, like opening the same screen twice).
+fn nav_push(nav: &mut Navigator, url: &String) -> Bool {
+    let m = nav_match(nav, url);
+    if !m.found || nav_is_blocked(nav, &m.path)
+        || (nav.max_depth > 0
+            && nav.stack_paths.len() >= nav.max_depth) {
+        nav_emit(nav, NAV_EVENT_BLOCKED, &m.path);
+        return false;
+    }
+    nav.stack_paths.push(m.path.slice(0, m.path.len()));
+    nav.stack_names.push(m.name.slice(0, m.name.len()));
+    nav_emit(nav, NAV_EVENT_PUSH, &m.path);
+    return true;
+}
+// Replace the top entry (or push when the stack is empty).
+fn nav_replace(nav: &mut Navigator, url: &String) -> Bool {
+    let m = nav_match(nav, url);
+    if !m.found || nav_is_blocked(nav, &m.path) {
+        nav_emit(nav, NAV_EVENT_BLOCKED, &m.path);
+        return false;
+    }
+    if nav.stack_paths.len() == 0 {
+        nav.stack_paths.push(m.path.slice(0, m.path.len()));
+        nav.stack_names.push(m.name.slice(0, m.name.len()));
+    } else {
+        let top = nav.stack_paths.len() - 1;
+        nav.stack_paths[top] = m.path.slice(0, m.path.len());
+        nav.stack_names[top] = m.name.slice(0, m.name.len());
+    }
+    nav_emit(nav, NAV_EVENT_REPLACE, &m.path);
+    return true;
+}
+// Pop the top entry, returning its path. The root entry is kept:
+// popping a single-entry (or empty) stack returns None.
+fn nav_pop(nav: &mut Navigator) -> Option<String> {
+    if nav.stack_paths.len() <= 1 {
+        return Option::None;
+    }
+    let popped = nav.stack_paths.pop();
+    nav.stack_names.pop();
+    nav_emit(nav, NAV_EVENT_POP, &nav_current_path(nav));
+    return popped;
+}
+// Pop until the named route is current (or the root is reached).
+// Returns how many entries were popped; 0 when already there or
+// the name is not in the stack (stack then unchanged).
+fn nav_pop_to(nav: &mut Navigator, name: &String) -> Int {
+    var target = 0 - 1;
+    var i = nav.stack_names.len() - 1;
+    while i >= 0 {
+        if nav.stack_names[i] == name {
+            target = i;
+            i = 0 - 1;
+        } else {
+            i = i - 1;
+        }
+    }
+    if target < 0 {
+        return 0;
+    }
+    var popped = 0;
+    while nav.stack_paths.len() - 1 > target {
+        nav.stack_paths.pop();
+        nav.stack_names.pop();
+        popped = popped + 1;
+    }
+    if popped > 0 {
+        nav_emit(nav, NAV_EVENT_POP, &nav_current_path(nav));
+    }
+    return popped;
+}
+// Clear the stack and start again at url (login/logout flows).
+fn nav_reset(nav: &mut Navigator, url: &String) -> Bool {
+    let m = nav_match(nav, url);
+    if !m.found || nav_is_blocked(nav, &m.path) {
+        nav_emit(nav, NAV_EVENT_BLOCKED, &m.path);
+        return false;
+    }
+    nav.stack_paths.clear();
+    nav.stack_names.clear();
+    nav.stack_paths.push(m.path.slice(0, m.path.len()));
+    nav.stack_names.push(m.name.slice(0, m.name.len()));
+    nav_emit(nav, NAV_EVENT_RESET, &m.path);
+    return true;
+}
+
+// ---- deep links ----
+
+// Parse "scheme://host/path?query#fragment". Also accepts
+// "scheme:///path" (empty host) and plain "/path" (empty scheme
+// and host). valid is false when a "://" is present but the scheme
+// is empty/invalid, or the input is empty.
+fn nav_parse_deep_link(url: &String) -> NavDeepLink {
+    var link = NavDeepLink {
+        valid: false,
+        scheme: "",
+        host: "",
+        path: "/",
+        query: "",
+        fragment: ""
+    };
+    if url.len() > 0 {
+        var rest = url.slice(0, url.len());
+        let hash_at = nav_index_of(&rest, &"#");
+        if hash_at >= 0 {
+            link.fragment = rest.slice(hash_at + 1, rest.len());
+            rest = rest.slice(0, hash_at);
+        }
+        let q_at = nav_index_of(&rest, &"?");
+        if q_at >= 0 {
+            link.query = rest.slice(q_at + 1, rest.len());
+            rest = rest.slice(0, q_at);
+        }
+        let scheme_at = nav_index_of(&rest, &"://");
+        var scheme_ok = true;
+        if scheme_at == 0 {
+            scheme_ok = false;
+        }
+        if scheme_at > 0 {
+            var i = 0;
+            while i < scheme_at {
+                let b = rest.byte_at(i);
+                let ok = (b >= 65 && b <= 90)
+                    || (b >= 97 && b <= 122)
+                    || (i > 0 && ((b >= 48 && b <= 57) || b == 43
+                        || b == 45 || b == 46));
+                if !ok {
+                    scheme_ok = false;
+                }
+                i = i + 1;
+            }
+        }
+        if scheme_ok && scheme_at > 0 {
+            link.scheme = rest.slice(0, scheme_at);
+            let after = rest.slice(scheme_at + 3, rest.len());
+            let slash_at = nav_index_of(&after, &"/");
+            if slash_at >= 0 {
+                link.host = after.slice(0, slash_at);
+                link.path = nav_normalize_path(
+                    &after.slice(slash_at, after.len()));
+            } else {
+                link.host = after.slice(0, after.len());
+                link.path = "/";
+            }
+            link.valid = true;
+        } else if scheme_ok {
+            link.path = nav_normalize_path(&rest);
+            link.valid = true;
+        }
+    }
+    return link;
+}
+// Match a deep link against the route table (path + query +
+// fragment). The scheme/host are the platform's business; routing
+// uses the path.
+fn nav_match_deep_link(nav: &Navigator, url: &String) -> NavMatch {
+    let link = nav_parse_deep_link(url);
+    if !link.valid {
+        return nav_empty_match(&"/");
+    }
+    var rebuilt = link.path.slice(0, link.path.len());
+    if link.query.len() > 0 {
+        rebuilt += "?";
+        rebuilt += link.query.slice(0, link.query.len());
+    }
+    if link.fragment.len() > 0 {
+        rebuilt += "#";
+        rebuilt += link.fragment.slice(0, link.fragment.len());
+    }
+    return nav_match(nav, &rebuilt);
+}
+// Open a deep link: reset the stack to its destination (the usual
+// cold-start behaviour). False when invalid/unmatched/blocked.
+fn nav_open_deep_link(nav: &mut Navigator, url: &String) -> Bool {
+    let link = nav_parse_deep_link(url);
+    if !link.valid {
+        nav_emit(nav, NAV_EVENT_BLOCKED, &"/");
+        return false;
+    }
+    var rebuilt = link.path.slice(0, link.path.len());
+    if link.query.len() > 0 {
+        rebuilt += "?";
+        rebuilt += link.query.slice(0, link.query.len());
+    }
+    return nav_reset(nav, &rebuilt);
+}
+
+// ---- tabs (one stack per tab) ----
+
+struct NavTabs {
+    names: List<String>,
+    stacks: List<List<String>>,
+    selected: Int
+}
+
+fn nav_tabs_new(names: &List<String>) -> NavTabs {
+    var copied: List<String> = [];
+    var stacks: List<List<String>> = [];
+    var i = 0;
+    while i < names.len() {
+        copied.push(names[i].slice(0, names[i].len()));
+        var empty: List<String> = [];
+        stacks.push(empty);
+        i = i + 1;
+    }
+    return NavTabs { names: copied, stacks: stacks, selected: 0 };
+}
+fn nav_tabs_count(tabs: &NavTabs) -> Int {
+    return tabs.names.len();
+}
+fn nav_tabs_selected(tabs: &NavTabs) -> Int {
+    if tabs.names.len() == 0 {
+        return 0 - 1;
+    }
+    return tabs.selected;
+}
+fn nav_tabs_select(tabs: &mut NavTabs, index: Int) -> Bool {
+    if index < 0 || index >= tabs.names.len() {
+        return false;
+    }
+    tabs.selected = index;
+    return true;
+}
+fn nav_tabs_select_by_name(tabs: &mut NavTabs,
+                           name: &String) -> Bool {
+    var i = 0;
+    while i < tabs.names.len() {
+        if tabs.names[i] == name {
+            tabs.selected = i;
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Push/pop/current act on the selected tab's stack; each tab keeps
+// its own history across switches. Paths are stored normalised;
+// route validation is the Navigator's job, tabs are plain stacks.
+fn nav_tabs_push(tabs: &mut NavTabs, path: &String) -> Bool {
+    if tabs.names.len() == 0 {
+        return false;
+    }
+    let normalized = nav_normalize_path(path);
+    tabs.stacks[tabs.selected].push(normalized);
+    return true;
+}
+fn nav_tabs_pop(tabs: &mut NavTabs) -> Option<String> {
+    if tabs.names.len() == 0
+        || tabs.stacks[tabs.selected].len() <= 1 {
+        return Option::None;
+    }
+    return tabs.stacks[tabs.selected].pop();
+}
+fn nav_tabs_current(tabs: &NavTabs) -> String {
+    if tabs.names.len() == 0
+        || tabs.stacks[tabs.selected].len() == 0 {
+        return "";
+    }
+    let stack = &tabs.stacks[tabs.selected];
+    let top = &stack[stack.len() - 1];
+    return top.slice(0, top.len());
+}
+fn nav_tabs_depth(tabs: &NavTabs, index: Int) -> Int {
+    if index < 0 || index >= tabs.names.len() {
+        return 0;
+    }
+    return tabs.stacks[index].len();
+}

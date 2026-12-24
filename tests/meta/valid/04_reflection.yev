@@ -1,0 +1,17 @@
+struct Point { x: Int, y: Int }
+enum Color { Red, Green, Blue }
+
+fn main() -> Int {
+    let fields: List<String> = field_names!(Point);
+    println(fields.len());
+    println(fields[0]);
+    println(fields[1]);
+    println(field_count!(Point));
+    println(has_field!(Point, "y"));
+    println(has_field!(Point, "z"));
+    println(variant_names!(Color)[2]);
+    println(variant_count!(Color));
+    println(type_name!(Point));
+    println(type_name!(Color));
+    return 0;
+}

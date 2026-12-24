@@ -1,0 +1,948 @@
+// YEV data engine: JSON parse / stringify / build / access
+// (written in YEV).
+//
+// The flat helpers at the end of this file (json_get_string,
+// json_get_int, json_get_bool, json_get_float, json_has_key) parse
+// the document with the full parser below and read a top-level
+// object key. (They used to search for the literal text "\"key\":",
+// which matched keys inside strings and nested objects, ignored
+// escapes, and could not tell a missing key from a wrong type.)
+
+// ---------- Full JSON value: parse / stringify / build / access ----------
+// A Json value is a struct tagged by `kind` (Stage 0 cannot match an enum
+// through a borrow, so a tagged struct is the usable representation).
+const JSON_NULL: Int = 0;
+const JSON_BOOL: Int = 1;
+const JSON_NUMBER: Int = 2;
+const JSON_STRING: Int = 3;
+const JSON_ARRAY: Int = 4;
+const JSON_OBJECT: Int = 5;
+
+struct Json {
+    kind: Int,
+    b: Bool,
+    n: Float,
+    s: String,
+    items: List<Json>,
+    keys: List<String>
+}
+fn json_null() -> Json {
+    return Json { kind: JSON_NULL, b: false, n: 0.0, s: "", items: [], keys: [] };
+}
+fn json_bool(value: Bool) -> Json {
+    return Json { kind: JSON_BOOL, b: value, n: 0.0, s: "", items: [], keys: [] };
+}
+fn json_number(value: Float) -> Json {
+    return Json { kind: JSON_NUMBER, b: false, n: value, s: "", items: [], keys: [] };
+}
+fn json_string(value: &String) -> Json {
+    return Json { kind: JSON_STRING, b: false, n: 0.0, s: value.slice(0, value.len()), items: [], keys: [] };
+}
+fn json_array() -> Json {
+    return Json { kind: JSON_ARRAY, b: false, n: 0.0, s: "", items: [], keys: [] };
+}
+fn json_object() -> Json {
+    return Json { kind: JSON_OBJECT, b: false, n: 0.0, s: "", items: [], keys: [] };
+}
+fn json_clone(j: &Json) -> Json {
+    var out = Json {
+        kind: j.kind,
+        b: j.b,
+        n: j.n,
+        s: j.s.slice(0, j.s.len()),
+        items: [],
+        keys: []
+    };
+    var i = 0;
+    while i < j.items.len() {
+        out.items.push(json_clone(&j.items[i]));
+        i = i + 1;
+    }
+    var k = 0;
+    while k < j.keys.len() {
+        out.keys.push(j.keys[k].slice(0, j.keys[k].len()));
+        k = k + 1;
+    }
+    return out;
+}
+// Appends to an array value (a non-array is first reset to an empty array).
+fn json_array_push(j: &mut Json, value: Json) -> Unit {
+    if j.kind != JSON_ARRAY {
+        j.kind = JSON_ARRAY;
+        j.items = [];
+        j.keys = [];
+    }
+    j.items.push(value);
+}
+// Sets a key on an object value, replacing any existing value for the key.
+// A non-object is first reset to an empty object.
+fn json_object_put(j: &mut Json, key: &String, value: Json) -> Unit {
+    if j.kind != JSON_OBJECT {
+        j.kind = JSON_OBJECT;
+        j.items = [];
+        j.keys = [];
+    }
+    var i = 0;
+    var at = 0 - 1;
+    while i < j.keys.len() {
+        if j.keys[i] == key {
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at >= 0 {
+        j.items[at] = value;
+    } else {
+        j.keys.push(key.slice(0, key.len()));
+        j.items.push(value);
+    }
+}
+fn json_kind(j: &Json) -> Int {
+    return j.kind;
+}
+fn json_is_null(j: &Json) -> Bool {
+    return j.kind == JSON_NULL;
+}
+fn json_is_bool(j: &Json) -> Bool {
+    return j.kind == JSON_BOOL;
+}
+fn json_is_number(j: &Json) -> Bool {
+    return j.kind == JSON_NUMBER;
+}
+fn json_is_string(j: &Json) -> Bool {
+    return j.kind == JSON_STRING;
+}
+fn json_is_array(j: &Json) -> Bool {
+    return j.kind == JSON_ARRAY;
+}
+fn json_is_object(j: &Json) -> Bool {
+    return j.kind == JSON_OBJECT;
+}
+fn json_as_bool(j: &Json) -> Option<Bool> {
+    if j.kind != JSON_BOOL {
+        return Option::None;
+    }
+    return Option::Some(j.b);
+}
+fn json_as_number(j: &Json) -> Option<Float> {
+    if j.kind != JSON_NUMBER {
+        return Option::None;
+    }
+    return Option::Some(j.n);
+}
+fn json_as_string(j: &Json) -> Option<String> {
+    if j.kind != JSON_STRING {
+        return Option::None;
+    }
+    return Option::Some(j.s.slice(0, j.s.len()));
+}
+fn json_array_len(j: &Json) -> Int {
+    if j.kind != JSON_ARRAY {
+        return 0;
+    }
+    return j.items.len();
+}
+fn json_array_get(j: &Json, index: Int) -> Option<Json> {
+    if j.kind != JSON_ARRAY || index < 0 || index >= j.items.len() {
+        return Option::None;
+    }
+    return Option::Some(json_clone(&j.items[index]));
+}
+fn json_object_len(j: &Json) -> Int {
+    if j.kind != JSON_OBJECT {
+        return 0;
+    }
+    return j.keys.len();
+}
+fn json_object_index(j: &Json, key: &String) -> Int {
+    if j.kind != JSON_OBJECT {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < j.keys.len() {
+        if j.keys[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn json_object_has(j: &Json, key: &String) -> Bool {
+    return json_object_index(j, key) >= 0;
+}
+fn json_object_get(j: &Json, key: &String) -> Option<Json> {
+    let at = json_object_index(j, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(json_clone(&j.items[at]));
+}
+fn json_object_keys(j: &Json) -> List<String> {
+    var out: List<String> = [];
+    if j.kind == JSON_OBJECT {
+        var i = 0;
+        while i < j.keys.len() {
+            out.push(j.keys[i].slice(0, j.keys[i].len()));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+fn json_object_get_string(j: &Json, key: &String) -> Option<String> {
+    let at = json_object_index(j, key);
+    if at < 0 || j.items[at].kind != JSON_STRING {
+        return Option::None;
+    }
+    return Option::Some(j.items[at].s.slice(0, j.items[at].s.len()));
+}
+fn json_object_get_number(j: &Json, key: &String) -> Option<Float> {
+    let at = json_object_index(j, key);
+    if at < 0 || j.items[at].kind != JSON_NUMBER {
+        return Option::None;
+    }
+    return Option::Some(j.items[at].n);
+}
+fn json_object_get_bool(j: &Json, key: &String) -> Option<Bool> {
+    let at = json_object_index(j, key);
+    if at < 0 || j.items[at].kind != JSON_BOOL {
+        return Option::None;
+    }
+    return Option::Some(j.items[at].b);
+}
+
+// One-byte string for b in 0..255 (char_string materialises any
+// byte, so \b, \f and \u escapes for control bytes all work).
+fn json_byte_string(b: Int) -> String {
+    return byte_string(b);
+}
+// UTF-8 encoding of a codepoint.
+fn json_codepoint_string(cp: Int) -> String {
+    if cp < 128 {
+        return json_byte_string(cp);
+    }
+    if cp < 2048 {
+        return json_byte_string(192 + cp / 64) + json_byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return json_byte_string(224 + cp / 4096)
+            + json_byte_string(128 + (cp / 64) % 64)
+            + json_byte_string(128 + cp % 64);
+    }
+    return json_byte_string(240 + cp / 262144)
+        + json_byte_string(128 + (cp / 4096) % 64)
+        + json_byte_string(128 + (cp / 64) % 64)
+        + json_byte_string(128 + cp % 64);
+}
+fn json_int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var out = "";
+    var x = n;
+    while x != 0 {
+        var d = x % 10;
+        if d < 0 {
+            d = 0 - d;
+        }
+        out = digits.slice(d, d + 1) + out;
+        x = x / 10;
+    }
+    if n < 0 {
+        out = "-" + out;
+    }
+    return out;
+}
+fn json_is_nan(x: Float) -> Bool {
+    // IEEE test plus a workaround for the current runtime's
+    // unordered-comparison behaviour (see std/math.yev).
+    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+}
+// Same formatting contract as text.float_to_string (duplicated because
+// Stage 0 imports cannot be diamond-shaped), except NaN/Infinity
+// numbers serialise as null, like JSON.stringify in JavaScript.
+// A parsed document can never contain them: json_parse rejects
+// numbers that overflow to Infinity (e.g. 1e400) with an Err instead
+// of silently producing null on stringify.
+fn json_float_to_string(x: Float) -> String {
+    if json_is_nan(x) || (x != 0.0 && x * 2.0 == x) {
+        return "null";
+    }
+    if x == 0.0 {
+        if 1.0 / x < 0.0 {
+            return "-0";
+        }
+        return "0";
+    }
+    var negative = false;
+    var ax = x;
+    if x < 0.0 {
+        negative = true;
+        ax = 0.0 - x;
+    }
+    if ax >= 10000000000000000.0 || ax < 0.0001 {
+        var exp = 0;
+        var mantissa = ax;
+        while mantissa >= 10.0 {
+            mantissa = mantissa / 10.0;
+            exp = exp + 1;
+        }
+        while mantissa < 1.0 {
+            mantissa = mantissa * 10.0;
+            exp = exp - 1;
+        }
+        var mantissa_text = json_float_to_string(mantissa);
+        if mantissa_text == "10" {
+            mantissa_text = "1";
+            exp = exp + 1;
+        }
+        var sci = "";
+        if negative {
+            sci = "-";
+        }
+        sci = sci + mantissa_text + "e" + json_int_to_string(exp);
+        return sci;
+    }
+    var int_part = toInt(ax);
+    var frac = ax - toFloat(int_part);
+    var frac_digits: List<Int> = [];
+    var i = 0;
+    while i < 11 {
+        frac = frac * 10.0;
+        var d = toInt(frac);
+        if d < 0 {
+            d = 0;
+        }
+        if d > 9 {
+            d = 9;
+        }
+        frac_digits.push(d);
+        frac = frac - toFloat(d);
+        i = i + 1;
+    }
+    if frac_digits[10] >= 5 {
+        var pos = 9;
+        var carry = 1;
+        while pos >= 0 && carry == 1 {
+            if frac_digits[pos] == 9 {
+                frac_digits[pos] = 0;
+                pos = pos - 1;
+            } else {
+                frac_digits[pos] = frac_digits[pos] + 1;
+                carry = 0;
+            }
+        }
+        if carry == 1 {
+            int_part = int_part + 1;
+        }
+    }
+    if int_part >= 10000000000000000 {
+        if negative {
+            return "-1e16";
+        }
+        return "1e16";
+    }
+    var last = 9;
+    while last >= 0 && frac_digits[last] == 0 {
+        last = last - 1;
+    }
+    var out = "";
+    if negative {
+        out = "-";
+    }
+    out = out + json_int_to_string(int_part);
+    if last >= 0 {
+        let digits = "0123456789";
+        out = out + ".";
+        var j = 0;
+        while j <= last {
+            out = out + digits.slice(frac_digits[j], frac_digits[j] + 1);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+fn json_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// Escape a string for inclusion inside JSON quotes (no surrounding
+// quotes). Control bytes use the short escapes where JSON has them
+// (\b \f \n \r \t) and \u00XX otherwise, including DEL.
+fn json_escape(s: &String) -> String {
+    let hex = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            pieces.push("\\\"");
+            i = i + 1;
+        } else if b == 92 {
+            pieces.push("\\\\");
+            i = i + 1;
+        } else if b == 8 {
+            pieces.push("\\b");
+            i = i + 1;
+        } else if b == 12 {
+            pieces.push("\\f");
+            i = i + 1;
+        } else if b == 10 {
+            pieces.push("\\n");
+            i = i + 1;
+        } else if b == 13 {
+            pieces.push("\\r");
+            i = i + 1;
+        } else if b == 9 {
+            pieces.push("\\t");
+            i = i + 1;
+        } else if b < 32 || b == 127 {
+            pieces.push("\\u00" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1));
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                let c = s.byte_at(i);
+                if c == 34 || c == 92 || c < 32 || c == 127 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    return json_join_pieces(pieces);
+}
+fn json_quote(s: &String) -> String {
+    return "\"" + json_escape(s) + "\"";
+}
+// Compact serialisation. NaN/Infinity numbers (only reachable by
+// building a Json by hand; the parser rejects them) serialise as
+// null. Pieces are collected and joined pairwise so a large array
+// or object is not O(n^2) copied bytes.
+fn json_stringify_into(j: &Json, pieces: &mut List<String>) -> Unit {
+    if j.kind == JSON_NULL {
+        pieces.push("null");
+    } else if j.kind == JSON_BOOL {
+        if j.b {
+            pieces.push("true");
+        } else {
+            pieces.push("false");
+        }
+    } else if j.kind == JSON_NUMBER {
+        pieces.push(json_float_to_string(j.n));
+    } else if j.kind == JSON_STRING {
+        pieces.push(json_quote(&j.s));
+    } else if j.kind == JSON_ARRAY {
+        pieces.push("[");
+        var i = 0;
+        while i < j.items.len() {
+            if i > 0 {
+                pieces.push(",");
+            }
+            json_stringify_into(&j.items[i], pieces);
+            i = i + 1;
+        }
+        pieces.push("]");
+    } else {
+        pieces.push("{");
+        var i = 0;
+        while i < j.keys.len() {
+            if i > 0 {
+                pieces.push(",");
+            }
+            pieces.push(json_quote(&j.keys[i]));
+            pieces.push(":");
+            json_stringify_into(&j.items[i], pieces);
+            i = i + 1;
+        }
+        pieces.push("}");
+    }
+}
+fn json_stringify(j: &Json) -> String {
+    var pieces: List<String> = [];
+    json_stringify_into(j, &mut pieces);
+    return json_join_pieces(pieces);
+}
+
+// ---------- Parser ----------
+struct JsonParser {
+    text: String,
+    pos: Int,
+    err: String
+}
+fn json_parser_peek(p: &mut JsonParser) -> Int {
+    if p.pos >= p.text.len() {
+        return 0 - 1;
+    }
+    return p.text.byte_at(p.pos);
+}
+fn json_skip_ws(p: &mut JsonParser) -> Unit {
+    var done = false;
+    while !done {
+        let b = json_parser_peek(p);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1;
+        } else {
+            done = true;
+        }
+    }
+}
+fn json_hex_digit(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10;
+    }
+    return 0 - 1;
+}
+// Reads exactly 4 hex digits at p.pos; -1 and err set on failure.
+fn json_parse_hex4(p: &mut JsonParser) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < 4 {
+        let b = json_parser_peek(p);
+        let d = json_hex_digit(b);
+        if d < 0 {
+            p.err = "invalid \\u escape in string";
+            return 0 - 1;
+        }
+        value = value * 16 + d;
+        p.pos = p.pos + 1;
+        i = i + 1;
+    }
+    return value;
+}
+// Parses a string starting at the opening quote. On error p.err is
+// set and "" is returned. Raw control bytes inside a string are
+// rejected; the escapes \b and \f and \uXXXX for any codepoint
+// (including C0 controls and DEL) are accepted and materialised
+// exactly. Unescaped runs are sliced once, not copied per byte.
+fn json_parse_string(p: &mut JsonParser) -> String {
+    p.pos = p.pos + 1;
+    var pieces: List<String> = [];
+    var done = false;
+    while !done {
+        let b = json_parser_peek(p);
+        if b < 0 {
+            p.err = "unterminated string";
+            done = true;
+        } else if b == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if b == 92 {
+            p.pos = p.pos + 1;
+            let esc = json_parser_peek(p);
+            if esc < 0 {
+                p.err = "unterminated escape in string";
+                done = true;
+            } else {
+                p.pos = p.pos + 1;
+                if esc == 34 {
+                    pieces.push("\"");
+                } else if esc == 92 {
+                    pieces.push("\\");
+                } else if esc == 47 {
+                    pieces.push("/");
+                } else if esc == 98 {
+                    pieces.push(char_string(8));
+                } else if esc == 102 {
+                    pieces.push(char_string(12));
+                } else if esc == 110 {
+                    pieces.push("\n");
+                } else if esc == 114 {
+                    pieces.push("\r");
+                } else if esc == 116 {
+                    pieces.push("\t");
+                } else if esc == 117 {
+                    var cp = json_parse_hex4(p);
+                    if cp >= 0 {
+                        if cp >= 55296 && cp <= 56319 {
+                            // High surrogate: a low surrogate must follow.
+                            if json_parser_peek(p) == 92
+                                && p.pos + 1 < p.text.len()
+                                && p.text.byte_at(p.pos + 1) == 117 {
+                                p.pos = p.pos + 2;
+                                let low = json_parse_hex4(p);
+                                if low >= 56320 && low <= 57343 {
+                                    cp = 65536 + (cp - 55296) * 1024 + (low - 56320);
+                                } else if p.err.len() == 0 {
+                                    p.err = "invalid low surrogate in string";
+                                }
+                            } else {
+                                p.err = "unpaired high surrogate in string";
+                            }
+                        } else if cp >= 56320 && cp <= 57343 {
+                            p.err = "unpaired low surrogate in string";
+                        }
+                        if p.err.len() == 0 {
+                            pieces.push(json_codepoint_string(cp));
+                        }
+                    }
+                } else {
+                    p.err = "invalid escape in string";
+                }
+                if p.err.len() > 0 {
+                    done = true;
+                }
+            }
+        } else if b < 32 {
+            p.err = "raw control byte in string";
+            done = true;
+        } else {
+            let start = p.pos;
+            var scanning = true;
+            while scanning && p.pos < p.text.len() {
+                let c = p.text.byte_at(p.pos);
+                if c == 34 || c == 92 || c < 32 {
+                    scanning = false;
+                } else {
+                    p.pos = p.pos + 1;
+                }
+            }
+            pieces.push(p.text.slice(start, p.pos));
+        }
+    }
+    return json_join_pieces(pieces);
+}
+// Converts a grammar-valid number token to Float. The result may be
+// +-Infinity when the magnitude overflows; json_parse_number turns
+// that into an Err. Underflow gives 0.0 / a subnormal, and a zero
+// mantissa is 0.0 for any exponent. Huge exponents saturate
+// internally instead of overflowing Int or looping forever.
+fn json_number_value(token: &String) -> Float {
+    var i = 0;
+    var negative = false;
+    if token.len() > 0 && token.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    }
+    var value: Float = 0.0;
+    var any_nonzero = false;
+    while i < token.len() && token.byte_at(i) >= 48 && token.byte_at(i) <= 57 {
+        if token.byte_at(i) != 48 {
+            any_nonzero = true;
+        }
+        value = value * 10.0 + toFloat(token.byte_at(i) - 48);
+        i = i + 1;
+    }
+    if i < token.len() && token.byte_at(i) == 46 {
+        i = i + 1;
+        var place: Float = 0.1;
+        while i < token.len() && token.byte_at(i) >= 48 && token.byte_at(i) <= 57 {
+            if token.byte_at(i) != 48 {
+                any_nonzero = true;
+            }
+            value = value + toFloat(token.byte_at(i) - 48) * place;
+            place = place / 10.0;
+            i = i + 1;
+        }
+    }
+    if i < token.len() && (token.byte_at(i) == 101 || token.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_negative = false;
+        if i < token.len() && token.byte_at(i) == 45 {
+            exp_negative = true;
+            i = i + 1;
+        } else if i < token.len() && token.byte_at(i) == 43 {
+            i = i + 1;
+        }
+        var exp = 0;
+        while i < token.len() && token.byte_at(i) >= 48 && token.byte_at(i) <= 57 {
+            if exp < 100000 {
+                exp = exp * 10 + (token.byte_at(i) - 48);
+            }
+            i = i + 1;
+        }
+        if any_nonzero {
+            var k = 0;
+            while k < exp {
+                if exp_negative {
+                    value = value / 10.0;
+                    if value == 0.0 {
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                } else {
+                    value = value * 10.0;
+                    if value != 0.0 && value * 2.0 == value {
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return value;
+}
+fn json_parse_number(p: &mut JsonParser) -> Json {
+    let start = p.pos;
+    if json_parser_peek(p) == 45 {
+        p.pos = p.pos + 1;
+    }
+    let first = json_parser_peek(p);
+    if first == 48 {
+        p.pos = p.pos + 1;
+    } else if first >= 49 && first <= 57 {
+        while json_parser_peek(p) >= 48 && json_parser_peek(p) <= 57 {
+            p.pos = p.pos + 1;
+        }
+    } else {
+        p.err = "invalid number";
+        return json_null();
+    }
+    if json_parser_peek(p) == 46 {
+        p.pos = p.pos + 1;
+        if json_parser_peek(p) < 48 || json_parser_peek(p) > 57 {
+            p.err = "invalid number: digit required after decimal point";
+            return json_null();
+        }
+        while json_parser_peek(p) >= 48 && json_parser_peek(p) <= 57 {
+            p.pos = p.pos + 1;
+        }
+    }
+    let marker = json_parser_peek(p);
+    if marker == 101 || marker == 69 {
+        p.pos = p.pos + 1;
+        let sign = json_parser_peek(p);
+        if sign == 45 || sign == 43 {
+            p.pos = p.pos + 1;
+        }
+        if json_parser_peek(p) < 48 || json_parser_peek(p) > 57 {
+            p.err = "invalid number: digit required in exponent";
+            return json_null();
+        }
+        while json_parser_peek(p) >= 48 && json_parser_peek(p) <= 57 {
+            p.pos = p.pos + 1;
+        }
+    }
+    let token = p.text.slice(start, p.pos);
+    let value = json_number_value(&token);
+    if value != 0.0 && value * 2.0 == value && !json_is_nan(value) {
+        p.err = "number out of range (overflows Float)";
+        return json_null();
+    }
+    return json_number(value);
+}
+fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
+    if depth > 200 {
+        p.err = "nesting deeper than 200 levels";
+        return json_null();
+    }
+    json_skip_ws(p);
+    let b = json_parser_peek(p);
+    if b < 0 {
+        p.err = "unexpected end of input";
+        return json_null();
+    }
+    if b == 123 {
+        p.pos = p.pos + 1;
+        var obj = json_object();
+        json_skip_ws(p);
+        var done = false;
+        if json_parser_peek(p) == 125 {
+            p.pos = p.pos + 1;
+            done = true;
+        }
+        while !done {
+            json_skip_ws(p);
+            if json_parser_peek(p) != 34 {
+                p.err = "object key must be a string";
+                return json_null();
+            }
+            let key = json_parse_string(p);
+            if p.err.len() > 0 {
+                return json_null();
+            }
+            json_skip_ws(p);
+            if json_parser_peek(p) != 58 {
+                p.err = "expected ':' after object key";
+                return json_null();
+            }
+            p.pos = p.pos + 1;
+            let value = json_parse_value(p, depth + 1);
+            if p.err.len() > 0 {
+                return json_null();
+            }
+            json_object_put(&mut obj, &key, value);
+            json_skip_ws(p);
+            let next = json_parser_peek(p);
+            if next == 44 {
+                p.pos = p.pos + 1;
+            } else if next == 125 {
+                p.pos = p.pos + 1;
+                done = true;
+            } else {
+                p.err = "expected ',' or '}' in object";
+                return json_null();
+            }
+        }
+        return obj;
+    }
+    if b == 91 {
+        p.pos = p.pos + 1;
+        var arr = json_array();
+        json_skip_ws(p);
+        var done = false;
+        if json_parser_peek(p) == 93 {
+            p.pos = p.pos + 1;
+            done = true;
+        }
+        while !done {
+            let value = json_parse_value(p, depth + 1);
+            if p.err.len() > 0 {
+                return json_null();
+            }
+            json_array_push(&mut arr, value);
+            json_skip_ws(p);
+            let next = json_parser_peek(p);
+            if next == 44 {
+                p.pos = p.pos + 1;
+            } else if next == 93 {
+                p.pos = p.pos + 1;
+                done = true;
+            } else {
+                p.err = "expected ',' or ']' in array";
+                return json_null();
+            }
+        }
+        return arr;
+    }
+    if b == 34 {
+        let text = json_parse_string(p);
+        if p.err.len() > 0 {
+            return json_null();
+        }
+        return json_string(&text);
+    }
+    if b == 116 {
+        if p.pos + 4 <= p.text.len() && p.text.slice(p.pos, p.pos + 4) == "true" {
+            p.pos = p.pos + 4;
+            return json_bool(true);
+        }
+        p.err = "invalid literal";
+        return json_null();
+    }
+    if b == 102 {
+        if p.pos + 5 <= p.text.len() && p.text.slice(p.pos, p.pos + 5) == "false" {
+            p.pos = p.pos + 5;
+            return json_bool(false);
+        }
+        p.err = "invalid literal";
+        return json_null();
+    }
+    if b == 110 {
+        if p.pos + 4 <= p.text.len() && p.text.slice(p.pos, p.pos + 4) == "null" {
+            p.pos = p.pos + 4;
+            return json_null();
+        }
+        p.err = "invalid literal";
+        return json_null();
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return json_parse_number(p);
+    }
+    p.err = "unexpected character";
+    return json_null();
+}
+// Full JSON parse. Err(message) on any syntax error or trailing content.
+fn json_parse(s: &String) -> Result<Json, String> {
+    var p = JsonParser { text: s.slice(0, s.len()), pos: 0, err: "" };
+    let value = json_parse_value(&mut p, 0);
+    if p.err.len() > 0 {
+        return Result::Err(p.err.slice(0, p.err.len()));
+    }
+    json_skip_ws(&mut p);
+    if p.pos < p.text.len() {
+        return Result::Err("trailing characters after JSON value");
+    }
+    return Result::Ok(value);
+}
+fn json_validate(s: &String) -> Bool {
+    let parsed: Result<Json, String> = json_parse(s);
+    return match parsed {
+        Ok(v) => true,
+        Err(e) => false
+    };
+}
+// ---------- Flat-document helpers ----------
+// Each parses the whole document with json_parse and reads one
+// top-level object key, so nested keys, keys inside string values
+// and escaped keys can never be mistaken for the real one. A
+// document that is not a JSON object, or invalid JSON, behaves as
+// "key missing" for every helper.
+fn json_flat_root(json: &String) -> Json {
+    let parsed: Result<Json, String> = json_parse(json);
+    return match parsed {
+        Ok(value) => value,
+        Err(message) => json_null()
+    };
+}
+fn json_has_key(json: &String, key: &String) -> Bool {
+    let root = json_flat_root(json);
+    return json_object_has(&root, key);
+}
+// "" when the key is missing or its value is not a string.
+fn json_get_string(json: &String, key: &String) -> String {
+    let root = json_flat_root(json);
+    return match json_object_get_string(&root, key) {
+        Some(value) => value,
+        None => ""
+    };
+}
+// 0 when the key is missing, not a number, not integer-valued, or
+// outside Int range. (Use json_parse + json_object_get_number when
+// "missing" must be distinguished from a real 0.)
+fn json_get_int(json: &String, key: &String) -> Int {
+    let root = json_flat_root(json);
+    let at = json_object_index(&root, key);
+    if at < 0 || root.items[at].kind != JSON_NUMBER {
+        return 0;
+    }
+    let value = root.items[at].n;
+    if value < 0.0 - 9223372036854775808.0
+        || value >= 9223372036854775808.0 {
+        return 0;
+    }
+    let truncated = toInt(value);
+    if toFloat(truncated) != value {
+        return 0;
+    }
+    return truncated;
+}
+fn json_get_bool(json: &String, key: &String) -> Option<Bool> {
+    let root = json_flat_root(json);
+    return json_object_get_bool(&root, key);
+}
+fn json_get_float(json: &String, key: &String) -> Option<Float> {
+    let root = json_flat_root(json);
+    return json_object_get_number(&root, key);
+}

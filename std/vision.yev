@@ -1,0 +1,712 @@
+// YEV standard library: grayscale image processing (written in YEV).
+//
+// A VisionImage is width x height pixels, row-major, each an Int
+// in 0 (black) .. 255 (white). Operations return NEW images and
+// never mutate their input (vision_set is the one exception, for
+// building images pixel by pixel). Neighbourhood operations
+// (blur, Sobel) clamp coordinates at the border -- edge pixels
+// replicate outward -- so output size always equals input size
+// and there is no darkened frame.
+//
+// PGM files (vision_save_pgm / vision_load_pgm) are the portable
+// interchange format: binary P5 written, P5 and ASCII P2 read,
+// maxval up to 65535 scaled to 0..255, '#' comments accepted.
+
+struct VisionImage {
+    width: Int,
+    height: Int,
+    pixels: List<Int>
+}
+
+fn vision_clamp_pixel(v: Int) -> Int {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+// Blank image filled with `fill` (clamped). Non-positive
+// dimensions give a 0x0 image, which every operation tolerates.
+fn vision_new(width: Int, height: Int, fill: Int) -> VisionImage {
+    var w = width;
+    var h = height;
+    if w < 0 {
+        w = 0;
+    }
+    if h < 0 {
+        h = 0;
+    }
+    var pixels: List<Int> = [];
+    var i = 0;
+    while i < w * h {
+        pixels.push(vision_clamp_pixel(fill));
+        i = i + 1;
+    }
+    return VisionImage { width: w, height: h, pixels: pixels };
+}
+// Build from rows of pixel values. Width is the longest row;
+// shorter rows are padded with 0, values are clamped.
+fn vision_from_rows(rows: &List<List<Int> >) -> VisionImage {
+    var width = 0;
+    var y = 0;
+    while y < rows.len() {
+        if rows[y].len() > width {
+            width = rows[y].len();
+        }
+        y = y + 1;
+    }
+    var img = vision_new(width, rows.len(), 0);
+    var yy = 0;
+    while yy < rows.len() {
+        var x = 0;
+        while x < rows[yy].len() {
+            img.pixels[yy * width + x] = vision_clamp_pixel(rows[yy][x]);
+            x = x + 1;
+        }
+        yy = yy + 1;
+    }
+    return img;
+}
+fn vision_is_valid(img: &VisionImage) -> Bool {
+    return img.width >= 0 && img.height >= 0
+        && img.pixels.len() == img.width * img.height;
+}
+// Pixel at (x, y), or -1 outside the image.
+fn vision_get(img: &VisionImage, x: Int, y: Int) -> Int {
+    if x < 0 || y < 0 || x >= img.width || y >= img.height {
+        return 0 - 1;
+    }
+    return img.pixels[y * img.width + x];
+}
+// Pixel with border clamping (the neighbourhood-op convention).
+fn vision_get_clamped(img: &VisionImage, x: Int, y: Int) -> Int {
+    if img.width == 0 || img.height == 0 {
+        return 0;
+    }
+    var cx = x;
+    var cy = y;
+    if cx < 0 {
+        cx = 0;
+    }
+    if cx >= img.width {
+        cx = img.width - 1;
+    }
+    if cy < 0 {
+        cy = 0;
+    }
+    if cy >= img.height {
+        cy = img.height - 1;
+    }
+    return img.pixels[cy * img.width + cx];
+}
+fn vision_set(img: &mut VisionImage, x: Int, y: Int, v: Int) -> Bool {
+    if x < 0 || y < 0 || x >= img.width || y >= img.height {
+        return false;
+    }
+    img.pixels[y * img.width + x] = vision_clamp_pixel(v);
+    return true;
+}
+fn vision_clone(img: &VisionImage) -> VisionImage {
+    var pixels: List<Int> = [];
+    var i = 0;
+    while i < img.pixels.len() {
+        pixels.push(img.pixels[i]);
+        i = i + 1;
+    }
+    return VisionImage {
+        width: img.width, height: img.height, pixels: pixels
+    };
+}
+// Rec. 601 luma of an RGB triple (components clamped).
+fn vision_luma(r: Int, g: Int, b: Int) -> Int {
+    let rr = vision_clamp_pixel(r);
+    let gg = vision_clamp_pixel(g);
+    let bb = vision_clamp_pixel(b);
+    return (299 * rr + 587 * gg + 114 * bb + 500) / 1000;
+}
+
+// ---- point operations ----
+
+fn vision_map(img: &VisionImage, mode: Int, param: Int) -> VisionImage {
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.pixels.len() {
+        let v = img.pixels[i];
+        var mapped = v;
+        if mode == 0 {
+            // threshold
+            if v >= param {
+                mapped = 255;
+            } else {
+                mapped = 0;
+            }
+        } else if mode == 1 {
+            // invert
+            mapped = 255 - v;
+        } else if mode == 2 {
+            // brightness shift
+            mapped = vision_clamp_pixel(v + param);
+        } else if mode == 3 {
+            // contrast around 128, param per-mille
+            mapped = vision_clamp_pixel(
+                128 + (v - 128) * param / 1000);
+        }
+        out.pixels[i] = mapped;
+        i = i + 1;
+    }
+    return out;
+}
+// Binarise: pixels >= t become 255, the rest 0.
+fn vision_threshold(img: &VisionImage, t: Int) -> VisionImage {
+    return vision_map(img, 0, t);
+}
+fn vision_invert(img: &VisionImage) -> VisionImage {
+    return vision_map(img, 1, 0);
+}
+fn vision_brightness(img: &VisionImage, delta: Int) -> VisionImage {
+    return vision_map(img, 2, delta);
+}
+// Contrast around mid-gray; per_mille 1000 = unchanged,
+// 0 = flat 128, 2000 = double contrast (with clamping).
+fn vision_contrast(img: &VisionImage, per_mille: Int) -> VisionImage {
+    var p = per_mille;
+    if p < 0 {
+        p = 0;
+    }
+    return vision_map(img, 3, p);
+}
+
+// ---- statistics ----
+
+fn vision_histogram(img: &VisionImage) -> List<Int> {
+    var hist: List<Int> = [];
+    var i = 0;
+    while i < 256 {
+        hist.push(0);
+        i = i + 1;
+    }
+    var k = 0;
+    while k < img.pixels.len() {
+        let v = vision_clamp_pixel(img.pixels[k]);
+        hist[v] = hist[v] + 1;
+        k = k + 1;
+    }
+    return hist;
+}
+fn vision_mean(img: &VisionImage) -> Int {
+    if img.pixels.len() == 0 {
+        return 0;
+    }
+    var sum = 0;
+    var i = 0;
+    while i < img.pixels.len() {
+        sum = sum + img.pixels[i];
+        i = i + 1;
+    }
+    return sum / img.pixels.len();
+}
+fn vision_min(img: &VisionImage) -> Int {
+    if img.pixels.len() == 0 {
+        return 0;
+    }
+    var best = img.pixels[0];
+    var i = 1;
+    while i < img.pixels.len() {
+        if img.pixels[i] < best {
+            best = img.pixels[i];
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn vision_max(img: &VisionImage) -> Int {
+    if img.pixels.len() == 0 {
+        return 0;
+    }
+    var best = img.pixels[0];
+    var i = 1;
+    while i < img.pixels.len() {
+        if img.pixels[i] > best {
+            best = img.pixels[i];
+        }
+        i = i + 1;
+    }
+    return best;
+}
+// Otsu's threshold: the split maximising between-class variance.
+// A uniform image returns its own value (thresholding then gives
+// all-white with vision_threshold's >= rule -- documented, since
+// no split exists). Empty image returns 0.
+fn vision_otsu_threshold(img: &VisionImage) -> Int {
+    if img.pixels.len() == 0 {
+        return 0;
+    }
+    let hist = vision_histogram(img);
+    let total = img.pixels.len();
+    var sum_all = 0;
+    var i = 0;
+    while i < 256 {
+        sum_all = sum_all + i * hist[i];
+        i = i + 1;
+    }
+    var sum_bg = 0;
+    var weight_bg = 0;
+    var best_t = vision_min(img);
+    var best_score: Float = 0.0 - 1.0;
+    var t = 0;
+    while t < 256 {
+        weight_bg = weight_bg + hist[t];
+        if weight_bg > 0 && weight_bg < total {
+            sum_bg = sum_bg + t * hist[t];
+            let weight_fg = total - weight_bg;
+            let mean_bg = toFloat(sum_bg) / toFloat(weight_bg);
+            let mean_fg = toFloat(sum_all - sum_bg)
+                / toFloat(weight_fg);
+            let diff = mean_bg - mean_fg;
+            let score = toFloat(weight_bg) * toFloat(weight_fg)
+                * diff * diff;
+            if score > best_score {
+                best_score = score;
+                best_t = t + 1;
+            }
+        } else {
+            sum_bg = sum_bg + t * hist[t];
+        }
+        t = t + 1;
+    }
+    if best_t > 255 {
+        best_t = 255;
+    }
+    return best_t;
+}
+fn vision_binarize_otsu(img: &VisionImage) -> VisionImage {
+    return vision_threshold(img, vision_otsu_threshold(img));
+}
+
+// ---- neighbourhood operations ----
+
+// Box blur with the given radius (radius 1 = 3x3 mean, radius 0
+// or negative = a copy). Direct (2r+1)^2 kernel with border
+// clamping; rounding is to nearest.
+fn vision_blur_box(img: &VisionImage, radius: Int) -> VisionImage {
+    if radius <= 0 || img.width == 0 || img.height == 0 {
+        return vision_clone(img);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    let side = 2 * radius + 1;
+    let area = side * side;
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            var sum = 0;
+            var dy = 0 - radius;
+            while dy <= radius {
+                var dx = 0 - radius;
+                while dx <= radius {
+                    sum = sum + vision_get_clamped(img, x + dx, y + dy);
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            out.pixels[y * img.width + x] = (sum + area / 2) / area;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// 3x3 Gaussian blur, kernel [1 2 1; 2 4 2; 1 2 1] / 16.
+fn vision_blur_gaussian3(img: &VisionImage) -> VisionImage {
+    if img.width == 0 || img.height == 0 {
+        return vision_clone(img);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            var sum = 0;
+            var dy = 0 - 1;
+            while dy <= 1 {
+                var dx = 0 - 1;
+                while dx <= 1 {
+                    var weight = 1;
+                    if dx == 0 && dy == 0 {
+                        weight = 4;
+                    } else if dx == 0 || dy == 0 {
+                        weight = 2;
+                    }
+                    sum = sum + weight
+                        * vision_get_clamped(img, x + dx, y + dy);
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            out.pixels[y * img.width + x] = (sum + 8) / 16;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Sobel edge magnitude: |Gx| + |Gy| with the standard 3x3
+// kernels, clamped to 255. Flat areas give 0; a full black-to-
+// white step gives 255 (the raw response 1020 clamps).
+fn vision_edge_sobel(img: &VisionImage) -> VisionImage {
+    if img.width == 0 || img.height == 0 {
+        return vision_clone(img);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let tl = vision_get_clamped(img, x - 1, y - 1);
+            let tc = vision_get_clamped(img, x, y - 1);
+            let tr = vision_get_clamped(img, x + 1, y - 1);
+            let ml = vision_get_clamped(img, x - 1, y);
+            let mr = vision_get_clamped(img, x + 1, y);
+            let bl = vision_get_clamped(img, x - 1, y + 1);
+            let bc = vision_get_clamped(img, x, y + 1);
+            let br = vision_get_clamped(img, x + 1, y + 1);
+            var gx = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
+            var gy = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
+            if gx < 0 {
+                gx = 0 - gx;
+            }
+            if gy < 0 {
+                gy = 0 - gy;
+            }
+            out.pixels[y * img.width + x]
+                = vision_clamp_pixel(gx + gy);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Laplacian edge response |4*centre - neighbours|, clamped.
+fn vision_edge_laplacian(img: &VisionImage) -> VisionImage {
+    if img.width == 0 || img.height == 0 {
+        return vision_clone(img);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            var v = 4 * vision_get_clamped(img, x, y)
+                - vision_get_clamped(img, x - 1, y)
+                - vision_get_clamped(img, x + 1, y)
+                - vision_get_clamped(img, x, y - 1)
+                - vision_get_clamped(img, x, y + 1);
+            if v < 0 {
+                v = 0 - v;
+            }
+            out.pixels[y * img.width + x] = vision_clamp_pixel(v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+// ---- geometry ----
+
+fn vision_flip_horizontal(img: &VisionImage) -> VisionImage {
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            out.pixels[y * img.width + x]
+                = img.pixels[y * img.width + (img.width - 1 - x)];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+fn vision_flip_vertical(img: &VisionImage) -> VisionImage {
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            out.pixels[y * img.width + x]
+                = img.pixels[(img.height - 1 - y) * img.width + x];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Rotate 90 degrees clockwise; width/height swap.
+fn vision_rotate90(img: &VisionImage) -> VisionImage {
+    var out = vision_new(img.height, img.width, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            // (x, y) -> (height-1-y, x) in the output.
+            out.pixels[x * out.width + (img.height - 1 - y)]
+                = img.pixels[y * img.width + x];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Crop to the rectangle (x0, y0, w, h), intersected with the
+// image; a rectangle with no overlap gives a 0x0 image.
+fn vision_crop(img: &VisionImage, x0: Int, y0: Int,
+               w: Int, h: Int) -> VisionImage {
+    var sx = x0;
+    var sy = y0;
+    var ex = x0 + w;
+    var ey = y0 + h;
+    if sx < 0 {
+        sx = 0;
+    }
+    if sy < 0 {
+        sy = 0;
+    }
+    if ex > img.width {
+        ex = img.width;
+    }
+    if ey > img.height {
+        ey = img.height;
+    }
+    if ex <= sx || ey <= sy {
+        return vision_new(0, 0, 0);
+    }
+    var out = vision_new(ex - sx, ey - sy, 0);
+    var y = sy;
+    while y < ey {
+        var x = sx;
+        while x < ex {
+            out.pixels[(y - sy) * out.width + (x - sx)]
+                = img.pixels[y * img.width + x];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Nearest-neighbour resize. Non-positive target dimensions give
+// a 0x0 image; resizing an empty image stays empty.
+fn vision_resize_nearest(img: &VisionImage, new_w: Int,
+                         new_h: Int) -> VisionImage {
+    if new_w <= 0 || new_h <= 0 || img.width == 0 || img.height == 0 {
+        return vision_new(0, 0, 0);
+    }
+    var out = vision_new(new_w, new_h, 0);
+    var y = 0;
+    while y < new_h {
+        let sy = y * img.height / new_h;
+        var x = 0;
+        while x < new_w {
+            let sx = x * img.width / new_w;
+            out.pixels[y * new_w + x] = img.pixels[sy * img.width + sx];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+// ---- ASCII + PGM ----
+
+fn vision_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// Render as ASCII art, dark = ' ' ... bright = '@', rows joined
+// with "\n" (no trailing newline). One character per pixel.
+fn vision_to_ascii(img: &VisionImage) -> String {
+    let ramp = " .:-=+*#%@";
+    var pieces: List<String> = [];
+    var y = 0;
+    while y < img.height {
+        if y > 0 {
+            pieces.push("\n");
+        }
+        var x = 0;
+        while x < img.width {
+            let v = vision_clamp_pixel(img.pixels[y * img.width + x]);
+            let at = v * 9 / 255;
+            pieces.push(ramp.slice(at, at + 1));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return vision_join_pieces(pieces);
+}
+// Binary PGM (P5, maxval 255). Empty image encodes as "".
+fn vision_pgm_encode(img: &VisionImage) -> String {
+    if img.width <= 0 || img.height <= 0 || !vision_is_valid(img) {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push("P5\n");
+    pieces.push(to_string(img.width));
+    pieces.push(" ");
+    pieces.push(to_string(img.height));
+    pieces.push("\n255\n");
+    var i = 0;
+    while i < img.pixels.len() {
+        pieces.push(byte_string(vision_clamp_pixel(img.pixels[i])));
+        i = i + 1;
+    }
+    return vision_join_pieces(pieces);
+}
+fn vision_save_pgm(path: &String, img: &VisionImage) -> Bool {
+    let bytes = vision_pgm_encode(img);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+struct VisionScan {
+    value: Int,
+    pos: Int,
+    ok: Bool
+}
+// Skip whitespace and '#' comments, then read an unsigned int.
+fn vision_scan_uint(data: &String, pos: Int) -> VisionScan {
+    var i = pos;
+    var scanning = true;
+    while scanning && i < data.len() {
+        let b = data.byte_at(i);
+        if b == 35 {
+            while i < data.len() && data.byte_at(i) != 10 {
+                i = i + 1;
+            }
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    var value = 0;
+    var digits = 0;
+    while i < data.len() && data.byte_at(i) >= 48
+        && data.byte_at(i) <= 57 {
+        value = value * 10 + (data.byte_at(i) - 48);
+        if value > 100000000 {
+            return VisionScan { value: 0, pos: i, ok: false };
+        }
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return VisionScan { value: 0, pos: i, ok: false };
+    }
+    return VisionScan { value: value, pos: i, ok: true };
+}
+// Decode PGM bytes: P5 (binary, 1 or 2 bytes per pixel by
+// maxval) or P2 (ASCII). Values scale to 0..255 by maxval.
+// Malformed input returns None.
+fn vision_pgm_decode(data: &String) -> Option<VisionImage> {
+    if data.len() < 2 || data.byte_at(0) != 80 {
+        return Option::None;
+    }
+    let kind = data.byte_at(1);
+    if kind != 53 && kind != 50 {
+        return Option::None;
+    }
+    let w_scan = vision_scan_uint(data, 2);
+    if !w_scan.ok {
+        return Option::None;
+    }
+    let h_scan = vision_scan_uint(data, w_scan.pos);
+    if !h_scan.ok {
+        return Option::None;
+    }
+    let max_scan = vision_scan_uint(data, h_scan.pos);
+    if !max_scan.ok || max_scan.value < 1 || max_scan.value > 65535 {
+        return Option::None;
+    }
+    let width = w_scan.value;
+    let height = h_scan.value;
+    if width <= 0 || height <= 0 || width > 100000 || height > 100000 {
+        return Option::None;
+    }
+    let maxval = max_scan.value;
+    if kind == 53 {
+        var img = vision_new(width, height, 0);
+        // Exactly one whitespace byte separates header and raster.
+        var at = max_scan.pos;
+        if at < data.len() {
+            let b = data.byte_at(at);
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                at = at + 1;
+                if b == 13 && at < data.len() && data.byte_at(at) == 10 {
+                    at = at + 1;
+                }
+            }
+        }
+        let bytes_per = if maxval > 255 { 2 } else { 1 };
+        if at + width * height * bytes_per > data.len() {
+            return Option::None;
+        }
+        var i = 0;
+        while i < width * height {
+            var raw = 0;
+            if bytes_per == 1 {
+                raw = data.byte_at(at + i);
+            } else {
+                raw = data.byte_at(at + 2 * i) * 256
+                    + data.byte_at(at + 2 * i + 1);
+            }
+            img.pixels[i] = vision_clamp_pixel(
+                (raw * 255 + maxval / 2) / maxval);
+            i = i + 1;
+        }
+        return Option::Some(img);
+    }
+    var img = vision_new(width, height, 0);
+    var pos = max_scan.pos;
+    var i = 0;
+    while i < width * height {
+        let scan = vision_scan_uint(data, pos);
+        if !scan.ok || scan.value > maxval {
+            return Option::None;
+        }
+        img.pixels[i] = vision_clamp_pixel(
+            (scan.value * 255 + maxval / 2) / maxval);
+        pos = scan.pos;
+        i = i + 1;
+    }
+    return Option::Some(img);
+}
+fn vision_load_pgm(path: &String) -> Option<VisionImage> {
+    var result: Option<VisionImage> = Option::None;
+    match read_file(path) {
+        Ok(content) => {
+            result = vision_pgm_decode(&content);
+        },
+        Err(e) => {
+        }
+    };
+    return result;
+}

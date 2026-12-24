@@ -1,0 +1,6 @@
+User { name: ib, age: 30, tags: [a, b], score: Some(9) }
+2
+3
+true
+false
+User { name: , age: 0, tags: [], score: None }

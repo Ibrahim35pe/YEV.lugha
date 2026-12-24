@@ -1,0 +1,755 @@
+// YEV ML engine (written in YEV): small, real, trainable models --
+// least-squares linear regression, multi-feature regression and
+// binary logistic regression trained by gradient descent, kNN
+// classification -- plus the small dense-matrix algebra they need
+// and honest evaluation metrics. Everything is deterministic:
+// same data in, same model out (no randomness anywhere).
+//
+// Scope, honestly: dense Float data that fits in memory, no GPU,
+// no autograd, no neural networks, no model file format. Invalid
+// shapes never crash: constructors/trainers return models with
+// trained=false (or 0x0 matrices), predictors return 0 / -1 as
+// documented per function, and metrics on mismatched input
+// return -1.0 rather than a plausible-looking number.
+
+// ---------- scalar helpers ----------
+fn ml_abs(x: Float) -> Float {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+fn ml_sqrt(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 30 {
+        let next = (guess + y / guess) / 2.0;
+        if next == guess {
+            i = 30;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return guess * scale;
+}
+fn ml_exp(x: Float) -> Float {
+    // Range-reduce by halving, Taylor series, then square back.
+    var t = x;
+    var halvings = 0;
+    while ml_abs(t) > 0.25 {
+        t = t / 2.0;
+        halvings = halvings + 1;
+    }
+    var sum: Float = 1.0;
+    var term: Float = 1.0;
+    var n = 1;
+    while n <= 14 {
+        term = term * t / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    var i = 0;
+    while i < halvings {
+        sum = sum * sum;
+        i = i + 1;
+    }
+    return sum;
+}
+fn ml_sigmoid(x: Float) -> Float {
+    if x >= 0.0 {
+        return 1.0 / (1.0 + ml_exp(0.0 - x));
+    }
+    let e = ml_exp(x);
+    return e / (1.0 + e);
+}
+fn ml_mean(xs: &List<Float>) -> Float {
+    if xs.len() == 0 {
+        return 0.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < xs.len() {
+        total = total + xs[i];
+        i = i + 1;
+    }
+    return total / toFloat(xs.len());
+}
+// Population standard deviation; 0 for empty/constant input.
+fn ml_stddev(xs: &List<Float>) -> Float {
+    if xs.len() == 0 {
+        return 0.0;
+    }
+    let mean = ml_mean(xs);
+    var total: Float = 0.0;
+    var i = 0;
+    while i < xs.len() {
+        let d = xs[i] - mean;
+        total = total + d * d;
+        i = i + 1;
+    }
+    return ml_sqrt(total / toFloat(xs.len()));
+}
+// Z-score normalisation; constant input maps to all zeros.
+fn ml_normalize(xs: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    let mean = ml_mean(xs);
+    let sd = ml_stddev(xs);
+    var i = 0;
+    while i < xs.len() {
+        if sd == 0.0 {
+            out.push(0.0);
+        } else {
+            out.push((xs[i] - mean) / sd);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_dot(a: &List<Float>, b: &List<Float>) -> Float {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < a.len() {
+        total = total + a[i] * b[i];
+        i = i + 1;
+    }
+    return total;
+}
+fn ml_norm(a: &List<Float>) -> Float {
+    return ml_sqrt(ml_dot(a, a));
+}
+// Euclidean distance; -1.0 on dimension mismatch (a real distance
+// is never negative, so the error cannot be mistaken for one).
+fn ml_distance(a: &List<Float>, b: &List<Float>) -> Float {
+    if a.len() != b.len() {
+        return 0.0 - 1.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < a.len() {
+        let d = a[i] - b[i];
+        total = total + d * d;
+        i = i + 1;
+    }
+    return ml_sqrt(total);
+}
+
+// ---------- small dense matrices (row-major) ----------
+struct MlMatrix {
+    rows: Int,
+    cols: Int,
+    data: List<Float>
+}
+fn ml_matrix_empty() -> MlMatrix {
+    return MlMatrix { rows: 0, cols: 0, data: [] };
+}
+fn ml_matrix_zeros(rows: Int, cols: Int) -> MlMatrix {
+    if rows <= 0 || cols <= 0 {
+        return ml_matrix_empty();
+    }
+    var data: List<Float> = [];
+    var i = 0;
+    while i < rows * cols {
+        data.push(0.0);
+        i = i + 1;
+    }
+    return MlMatrix { rows: rows, cols: cols, data: data };
+}
+fn ml_matrix_identity(n: Int) -> MlMatrix {
+    var m = ml_matrix_zeros(n, n);
+    var i = 0;
+    while i < n {
+        m.data[i * n + i] = 1.0;
+        i = i + 1;
+    }
+    return m;
+}
+// From row-major data; 0x0 when the length does not match.
+fn ml_matrix_from(rows: Int, cols: Int, data: &List<Float>) -> MlMatrix {
+    if rows <= 0 || cols <= 0 || data.len() != rows * cols {
+        return ml_matrix_empty();
+    }
+    var copy: List<Float> = [];
+    var i = 0;
+    while i < data.len() {
+        copy.push(data[i]);
+        i = i + 1;
+    }
+    return MlMatrix { rows: rows, cols: cols, data: copy };
+}
+fn ml_matrix_valid(m: &MlMatrix) -> Bool {
+    return m.rows > 0 && m.cols > 0 && m.data.len() == m.rows * m.cols;
+}
+// 0.0 outside the matrix (documented; check bounds when it matters).
+fn ml_matrix_get(m: &MlMatrix, row: Int, col: Int) -> Float {
+    if row < 0 || col < 0 || row >= m.rows || col >= m.cols {
+        return 0.0;
+    }
+    return m.data[row * m.cols + col];
+}
+fn ml_matrix_set(m: &mut MlMatrix, row: Int, col: Int,
+                 value: Float) -> Bool {
+    if row < 0 || col < 0 || row >= m.rows || col >= m.cols
+        || !ml_matrix_valid(m) {
+        return false;
+    }
+    m.data[row * m.cols + col] = value;
+    return true;
+}
+fn ml_matrix_add(a: &MlMatrix, b: &MlMatrix) -> MlMatrix {
+    if !ml_matrix_valid(a) || !ml_matrix_valid(b)
+        || a.rows != b.rows || a.cols != b.cols {
+        return ml_matrix_empty();
+    }
+    var out = ml_matrix_zeros(a.rows, a.cols);
+    var i = 0;
+    while i < a.data.len() {
+        out.data[i] = a.data[i] + b.data[i];
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_matrix_scale(a: &MlMatrix, factor: Float) -> MlMatrix {
+    if !ml_matrix_valid(a) {
+        return ml_matrix_empty();
+    }
+    var out = ml_matrix_zeros(a.rows, a.cols);
+    var i = 0;
+    while i < a.data.len() {
+        out.data[i] = a.data[i] * factor;
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_matrix_transpose(a: &MlMatrix) -> MlMatrix {
+    if !ml_matrix_valid(a) {
+        return ml_matrix_empty();
+    }
+    var out = ml_matrix_zeros(a.cols, a.rows);
+    var r = 0;
+    while r < a.rows {
+        var c = 0;
+        while c < a.cols {
+            out.data[c * a.rows + r] = a.data[r * a.cols + c];
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return out;
+}
+fn ml_matrix_mul(a: &MlMatrix, b: &MlMatrix) -> MlMatrix {
+    if !ml_matrix_valid(a) || !ml_matrix_valid(b) || a.cols != b.rows {
+        return ml_matrix_empty();
+    }
+    var out = ml_matrix_zeros(a.rows, b.cols);
+    var r = 0;
+    while r < a.rows {
+        var c = 0;
+        while c < b.cols {
+            var total: Float = 0.0;
+            var k = 0;
+            while k < a.cols {
+                total = total + a.data[r * a.cols + k]
+                    * b.data[k * b.cols + c];
+                k = k + 1;
+            }
+            out.data[r * b.cols + c] = total;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return out;
+}
+// Matrix times vector; empty list on dimension mismatch.
+fn ml_matrix_vec_mul(a: &MlMatrix, v: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    if !ml_matrix_valid(a) || v.len() != a.cols {
+        return [];
+    }
+    var r = 0;
+    while r < a.rows {
+        var total: Float = 0.0;
+        var c = 0;
+        while c < a.cols {
+            total = total + a.data[r * a.cols + c] * v[c];
+            c = c + 1;
+        }
+        out.push(total);
+        r = r + 1;
+    }
+    return out;
+}
+
+// ---------- linear regression (least squares, closed form) ----------
+struct MlLinearModel {
+    slope: Float,
+    intercept: Float,
+    r2: Float,
+    trained: Bool,
+    n: Int
+}
+fn ml_linear_untrained() -> MlLinearModel {
+    return MlLinearModel {
+        slope: 0.0, intercept: 0.0, r2: 0.0, trained: false, n: 0
+    };
+}
+// Exact least-squares fit y = slope*x + intercept with R^2.
+// trained=false when there are fewer than 2 points, the lengths
+// differ, or every x is identical (slope undefined).
+fn ml_linear_train(xs: &List<Float>, ys: &List<Float>) -> MlLinearModel {
+    if xs.len() != ys.len() || xs.len() < 2 {
+        return ml_linear_untrained();
+    }
+    let mean_x = ml_mean(xs);
+    let mean_y = ml_mean(ys);
+    var sxx: Float = 0.0;
+    var sxy: Float = 0.0;
+    var i = 0;
+    while i < xs.len() {
+        sxx = sxx + (xs[i] - mean_x) * (xs[i] - mean_x);
+        sxy = sxy + (xs[i] - mean_x) * (ys[i] - mean_y);
+        i = i + 1;
+    }
+    if sxx == 0.0 {
+        return ml_linear_untrained();
+    }
+    let slope = sxy / sxx;
+    let intercept = mean_y - slope * mean_x;
+    var ss_res: Float = 0.0;
+    var ss_tot: Float = 0.0;
+    i = 0;
+    while i < xs.len() {
+        let predicted = slope * xs[i] + intercept;
+        ss_res = ss_res + (ys[i] - predicted) * (ys[i] - predicted);
+        ss_tot = ss_tot + (ys[i] - mean_y) * (ys[i] - mean_y);
+        i = i + 1;
+    }
+    var r2: Float = 0.0;
+    if ss_tot == 0.0 {
+        // Constant y: the fit is exact iff residuals are zero.
+        if ss_res == 0.0 {
+            r2 = 1.0;
+        }
+    } else {
+        r2 = 1.0 - ss_res / ss_tot;
+    }
+    return MlLinearModel {
+        slope: slope, intercept: intercept, r2: r2,
+        trained: true, n: xs.len()
+    };
+}
+fn ml_linear_predict(model: &MlLinearModel, x: Float) -> Float {
+    if !model.trained {
+        return 0.0;
+    }
+    return model.slope * x + model.intercept;
+}
+
+// ---------- multi-feature regression (gradient descent) ----------
+struct MlMultiModel {
+    weights: List<Float>,
+    bias: Float,
+    trained: Bool,
+    epochs_run: Int,
+    final_mse: Float
+}
+fn ml_multi_untrained() -> MlMultiModel {
+    return MlMultiModel {
+        weights: [], bias: 0.0, trained: false,
+        epochs_run: 0, final_mse: 0.0 - 1.0
+    };
+}
+fn ml_multi_predict(model: &MlMultiModel, x: &List<Float>) -> Float {
+    if !model.trained || x.len() != model.weights.len() {
+        return 0.0;
+    }
+    return ml_dot(&model.weights, x) + model.bias;
+}
+// Batch gradient descent on MSE. Features should be roughly
+// unit-scale (ml_normalize per column helps); a too-large
+// learning_rate diverges, which is reported honestly: if the loss
+// becomes NaN/inf or grows past 1e30, training stops and the
+// model is returned with trained=false.
+fn ml_multi_train(features: &List<List<Float>>, ys: &List<Float>,
+                  learning_rate: Float, epochs: Int) -> MlMultiModel {
+    if features.len() == 0 || features.len() != ys.len() || epochs <= 0
+        || learning_rate <= 0.0 {
+        return ml_multi_untrained();
+    }
+    let dims = features[0].len();
+    if dims == 0 {
+        return ml_multi_untrained();
+    }
+    var i = 0;
+    while i < features.len() {
+        if features[i].len() != dims {
+            return ml_multi_untrained();
+        }
+        i = i + 1;
+    }
+    var weights: List<Float> = [];
+    var d = 0;
+    while d < dims {
+        weights.push(0.0);
+        d = d + 1;
+    }
+    var bias: Float = 0.0;
+    let n = toFloat(features.len());
+    var epoch = 0;
+    var mse: Float = 0.0;
+    while epoch < epochs {
+        var grad_w: List<Float> = [];
+        d = 0;
+        while d < dims {
+            grad_w.push(0.0);
+            d = d + 1;
+        }
+        var grad_b: Float = 0.0;
+        mse = 0.0;
+        i = 0;
+        while i < features.len() {
+            let predicted = ml_dot(&weights, &features[i]) + bias;
+            let err = predicted - ys[i];
+            mse = mse + err * err;
+            d = 0;
+            while d < dims {
+                grad_w[d] = grad_w[d] + 2.0 * err * features[i][d] / n;
+                d = d + 1;
+            }
+            grad_b = grad_b + 2.0 * err / n;
+            i = i + 1;
+        }
+        mse = mse / n;
+        if mse != mse || mse > 1000000000000000000000000000000.0 {
+            return ml_multi_untrained();
+        }
+        d = 0;
+        while d < dims {
+            weights[d] = weights[d] - learning_rate * grad_w[d];
+            d = d + 1;
+        }
+        bias = bias - learning_rate * grad_b;
+        epoch = epoch + 1;
+    }
+    var model = MlMultiModel {
+        weights: weights, bias: bias, trained: true,
+        epochs_run: epochs, final_mse: 0.0
+    };
+    var total: Float = 0.0;
+    i = 0;
+    while i < features.len() {
+        let err = ml_multi_predict(&model, &features[i]) - ys[i];
+        total = total + err * err;
+        i = i + 1;
+    }
+    model.final_mse = total / n;
+    if model.final_mse != model.final_mse || model.final_mse > 1000000000000000000000000000000.0 {
+        return ml_multi_untrained();
+    }
+    return model;
+}
+
+// ---------- binary logistic regression (gradient descent) ----------
+struct MlLogisticModel {
+    weights: List<Float>,
+    bias: Float,
+    trained: Bool,
+    epochs_run: Int,
+    train_accuracy_milli: Int
+}
+fn ml_logistic_untrained() -> MlLogisticModel {
+    return MlLogisticModel {
+        weights: [], bias: 0.0, trained: false,
+        epochs_run: 0, train_accuracy_milli: 0 - 1
+    };
+}
+// P(label = 1); 0.0 for an untrained model / wrong dimension.
+fn ml_logistic_probability(model: &MlLogisticModel,
+                           x: &List<Float>) -> Float {
+    if !model.trained || x.len() != model.weights.len() {
+        return 0.0;
+    }
+    return ml_sigmoid(ml_dot(&model.weights, x) + model.bias);
+}
+fn ml_logistic_predict(model: &MlLogisticModel, x: &List<Float>) -> Int {
+    if !model.trained || x.len() != model.weights.len() {
+        return 0 - 1;
+    }
+    if ml_logistic_probability(model, x) >= 0.5 {
+        return 1;
+    }
+    return 0;
+}
+// Labels must be 0/1. Same divergence honesty as ml_multi_train.
+fn ml_logistic_train(features: &List<List<Float>>, labels: &List<Int>,
+                     learning_rate: Float, epochs: Int) -> MlLogisticModel {
+    if features.len() == 0 || features.len() != labels.len()
+        || epochs <= 0 || learning_rate <= 0.0 {
+        return ml_logistic_untrained();
+    }
+    let dims = features[0].len();
+    if dims == 0 {
+        return ml_logistic_untrained();
+    }
+    var i = 0;
+    while i < features.len() {
+        if features[i].len() != dims
+            || (labels[i] != 0 && labels[i] != 1) {
+            return ml_logistic_untrained();
+        }
+        i = i + 1;
+    }
+    var weights: List<Float> = [];
+    var d = 0;
+    while d < dims {
+        weights.push(0.0);
+        d = d + 1;
+    }
+    var bias: Float = 0.0;
+    let n = toFloat(features.len());
+    var epoch = 0;
+    while epoch < epochs {
+        var grad_w: List<Float> = [];
+        d = 0;
+        while d < dims {
+            grad_w.push(0.0);
+            d = d + 1;
+        }
+        var grad_b: Float = 0.0;
+        i = 0;
+        while i < features.len() {
+            let p = ml_sigmoid(ml_dot(&weights, &features[i]) + bias);
+            let err = p - toFloat(labels[i]);
+            d = 0;
+            while d < dims {
+                grad_w[d] = grad_w[d] + err * features[i][d] / n;
+                d = d + 1;
+            }
+            grad_b = grad_b + err / n;
+            i = i + 1;
+        }
+        d = 0;
+        while d < dims {
+            weights[d] = weights[d] - learning_rate * grad_w[d];
+            if weights[d] != weights[d] || ml_abs(weights[d]) > 1000000000000000000000000000000.0 {
+                return ml_logistic_untrained();
+            }
+            d = d + 1;
+        }
+        bias = bias - learning_rate * grad_b;
+        epoch = epoch + 1;
+    }
+    var model = MlLogisticModel {
+        weights: weights, bias: bias, trained: true,
+        epochs_run: epochs, train_accuracy_milli: 0
+    };
+    var correct = 0;
+    i = 0;
+    while i < features.len() {
+        if ml_logistic_predict(&model, &features[i]) == labels[i] {
+            correct = correct + 1;
+        }
+        i = i + 1;
+    }
+    model.train_accuracy_milli = correct * 1000 / features.len();
+    return model;
+}
+
+// ---------- kNN classification ----------
+struct MlKnnModel {
+    features: List<List<Float>>,
+    labels: List<Int>,
+    k: Int,
+    dims: Int,
+    trained: Bool
+}
+fn ml_knn_untrained() -> MlKnnModel {
+    return MlKnnModel {
+        features: [], labels: [], k: 0, dims: 0, trained: false
+    };
+}
+// Stores the training set (kNN's "training"); k is clamped to
+// 1..n. trained=false on empty/mismatched/ragged input.
+fn ml_knn_train(features: &List<List<Float>>, labels: &List<Int>,
+                k: Int) -> MlKnnModel {
+    if features.len() == 0 || features.len() != labels.len() {
+        return ml_knn_untrained();
+    }
+    let dims = features[0].len();
+    if dims == 0 {
+        return ml_knn_untrained();
+    }
+    var stored: List<List<Float>> = [];
+    var stored_labels: List<Int> = [];
+    var i = 0;
+    while i < features.len() {
+        if features[i].len() != dims {
+            return ml_knn_untrained();
+        }
+        var row: List<Float> = [];
+        var d = 0;
+        while d < dims {
+            row.push(features[i][d]);
+            d = d + 1;
+        }
+        stored.push(row);
+        stored_labels.push(labels[i]);
+        i = i + 1;
+    }
+    var kk = k;
+    if kk < 1 {
+        kk = 1;
+    }
+    if kk > features.len() {
+        kk = features.len();
+    }
+    return MlKnnModel {
+        features: stored, labels: stored_labels, k: kk,
+        dims: dims, trained: true
+    };
+}
+// Indices of the k nearest neighbours, nearest first. Ties keep
+// the earlier training point first (stable, deterministic).
+fn ml_knn_neighbours(model: &MlKnnModel, x: &List<Float>) -> List<Int> {
+    var picked: List<Int> = [];
+    if !model.trained || x.len() != model.dims {
+        return [];
+    }
+    var used: List<Bool> = [];
+    var i = 0;
+    while i < model.features.len() {
+        used.push(false);
+        i = i + 1;
+    }
+    var round = 0;
+    while round < model.k {
+        var best = 0 - 1;
+        var best_dist: Float = 0.0;
+        i = 0;
+        while i < model.features.len() {
+            if !used[i] {
+                let dist = ml_distance(&model.features[i], x);
+                if best < 0 || dist < best_dist {
+                    best = i;
+                    best_dist = dist;
+                }
+            }
+            i = i + 1;
+        }
+        used[best] = true;
+        picked.push(best);
+        round = round + 1;
+    }
+    return picked;
+}
+// Majority label among the k neighbours; vote ties go to the
+// label of the nearest neighbour among the tied labels.
+// -1 for an untrained model / wrong dimension.
+fn ml_knn_predict(model: &MlKnnModel, x: &List<Float>) -> Int {
+    let neighbours = ml_knn_neighbours(model, x);
+    if neighbours.len() == 0 {
+        return 0 - 1;
+    }
+    var best_label = model.labels[neighbours[0]];
+    var best_votes = 0 - 1;
+    var i = 0;
+    while i < neighbours.len() {
+        let label = model.labels[neighbours[i]];
+        var votes = 0;
+        var j = 0;
+        while j < neighbours.len() {
+            if model.labels[neighbours[j]] == label {
+                votes = votes + 1;
+            }
+            j = j + 1;
+        }
+        if votes > best_votes {
+            best_votes = votes;
+            best_label = label;
+        }
+        i = i + 1;
+    }
+    return best_label;
+}
+// Share of the k votes for `label`, per-mille; -1 when invalid.
+fn ml_knn_vote_share_milli(model: &MlKnnModel, x: &List<Float>,
+                           label: Int) -> Int {
+    let neighbours = ml_knn_neighbours(model, x);
+    if neighbours.len() == 0 {
+        return 0 - 1;
+    }
+    var votes = 0;
+    var i = 0;
+    while i < neighbours.len() {
+        if model.labels[neighbours[i]] == label {
+            votes = votes + 1;
+        }
+        i = i + 1;
+    }
+    return votes * 1000 / neighbours.len();
+}
+
+// ---------- metrics (-1.0 / -1 on mismatched or empty input) ----------
+fn ml_mse(predicted: &List<Float>, actual: &List<Float>) -> Float {
+    if predicted.len() == 0 || predicted.len() != actual.len() {
+        return 0.0 - 1.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < predicted.len() {
+        let d = predicted[i] - actual[i];
+        total = total + d * d;
+        i = i + 1;
+    }
+    return total / toFloat(predicted.len());
+}
+fn ml_rmse(predicted: &List<Float>, actual: &List<Float>) -> Float {
+    let mse = ml_mse(predicted, actual);
+    if mse < 0.0 {
+        return 0.0 - 1.0;
+    }
+    return ml_sqrt(mse);
+}
+fn ml_mae(predicted: &List<Float>, actual: &List<Float>) -> Float {
+    if predicted.len() == 0 || predicted.len() != actual.len() {
+        return 0.0 - 1.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < predicted.len() {
+        total = total + ml_abs(predicted[i] - actual[i]);
+        i = i + 1;
+    }
+    return total / toFloat(predicted.len());
+}
+// Classification accuracy per-mille (1000 = perfect).
+fn ml_accuracy_milli(predicted: &List<Int>, actual: &List<Int>) -> Int {
+    if predicted.len() == 0 || predicted.len() != actual.len() {
+        return 0 - 1;
+    }
+    var correct = 0;
+    var i = 0;
+    while i < predicted.len() {
+        if predicted[i] == actual[i] {
+            correct = correct + 1;
+        }
+        i = i + 1;
+    }
+    return correct * 1000 / predicted.len();
+}

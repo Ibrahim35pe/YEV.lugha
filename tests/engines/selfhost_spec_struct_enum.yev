@@ -1,0 +1,41 @@
+struct Inner { items: List<Int>, tag: Int }
+struct Outer { inner: Inner, name: String }
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+    Dot
+}
+fn area(s: Shape) -> Int {
+    return match s {
+        Circle(r) => r * r * 3,
+        Rect(w, h) => w * h,
+        Dot => 1
+    };
+}
+fn classify(n: Int) -> String {
+    return match n {
+        0 => "zero",
+        1 | 2 | 3 => "small",
+        x if x < 0 => "neg",
+        _ => "big"
+    };
+}
+fn main() -> Int {
+    var o: Outer = Outer { inner: Inner { items: [], tag: 5 },
+                           name: "o" };
+    o.inner.items.push(10);
+    o.inner.items.push(20);
+    o.inner.items.insert(1, 15);
+    println(o.inner.items.len());
+    println(o.inner.items[0] + o.inner.items[1] + o.inner.items[2]);
+    println(o.inner.tag);
+    println(o.name);
+    println(area(Shape::Circle(2)));
+    println(area(Shape::Rect(3, 5)));
+    println(area(Shape::Dot));
+    println(classify(0));
+    println(classify(2));
+    println(classify(0 - 5));
+    println(classify(99));
+    return 0;
+}

@@ -1,0 +1,667 @@
+// YEV standard library: audio synthesis and WAV (written in YEV).
+//
+// Samples are 16-bit PCM integers (-32768..32767) in an
+// AudioBuffer, interleaved by channel (L R L R ... for stereo).
+// Tones, melodies, mixing, gain, fades and an ADSR envelope are
+// pure functions producing new buffers; audio_wav_encode/decode
+// convert to and from real RIFF/WAVE bytes (16-bit PCM written;
+// 8-bit and 16-bit PCM read, any channel count, extra chunks
+// skipped) that any player can open. There is no audio device
+// here: playback is a platform backend's job, this layer makes
+// and inspects the samples. (std/media.yev has a broader media
+// toolkit; this package is the focused audio one.)
+//
+// Volume/gain arguments are per-mille (1000 = unity) and are
+// clamped to 0..2000 unless stated; sample values always clamp
+// to the 16-bit range instead of wrapping.
+
+const AUDIO_WAVE_SINE: Int = 0;
+const AUDIO_WAVE_SQUARE: Int = 1;
+const AUDIO_WAVE_SAW: Int = 2;
+const AUDIO_WAVE_TRIANGLE: Int = 3;
+const AUDIO_WAVE_NOISE: Int = 4;
+
+const AUDIO_SAMPLE_MAX: Int = 32767;
+const AUDIO_SAMPLE_MIN: Int = 0 - 32768;
+
+struct AudioBuffer {
+    sample_rate: Int,
+    channels: Int,
+    samples: List<Int>
+}
+
+fn audio_buffer_new(sample_rate: Int, channels: Int) -> AudioBuffer {
+    var ch = channels;
+    if ch < 1 {
+        ch = 1;
+    }
+    return AudioBuffer { sample_rate: sample_rate, channels: ch, samples: [] };
+}
+fn audio_is_valid(buf: &AudioBuffer) -> Bool {
+    return buf.sample_rate > 0 && buf.channels >= 1
+        && buf.samples.len() % buf.channels == 0;
+}
+// Frames = samples per channel.
+fn audio_frames(buf: &AudioBuffer) -> Int {
+    if buf.channels < 1 {
+        return 0;
+    }
+    return buf.samples.len() / buf.channels;
+}
+fn audio_duration_ms(buf: &AudioBuffer) -> Int {
+    if buf.sample_rate <= 0 {
+        return 0;
+    }
+    return audio_frames(buf) * 1000 / buf.sample_rate;
+}
+fn audio_clamp_sample(v: Int) -> Int {
+    if v > AUDIO_SAMPLE_MAX {
+        return AUDIO_SAMPLE_MAX;
+    }
+    if v < AUDIO_SAMPLE_MIN {
+        return AUDIO_SAMPLE_MIN;
+    }
+    return v;
+}
+fn audio_clone(buf: &AudioBuffer) -> AudioBuffer {
+    var samples: List<Int> = [];
+    var i = 0;
+    while i < buf.samples.len() {
+        samples.push(buf.samples[i]);
+        i = i + 1;
+    }
+    return AudioBuffer {
+        sample_rate: buf.sample_rate, channels: buf.channels,
+        samples: samples
+    };
+}
+fn audio_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// ---- synthesis ----
+
+fn audio_sin(x: Float) -> Float {
+    let pi: Float = 3.141592653589793;
+    let two_pi = 2.0 * pi;
+    var r = x;
+    if r > pi || r < 0.0 - pi {
+        r = r - toFloat(toInt(r / two_pi)) * two_pi;
+        if r > pi {
+            r = r - two_pi;
+        }
+        if r < 0.0 - pi {
+            r = r + two_pi;
+        }
+    }
+    if r > pi / 2.0 {
+        r = pi - r;
+    } else if r < 0.0 - pi / 2.0 {
+        // r in [-pi, -pi/2]: sin(r) == sin(-pi - r), and the
+        // folded argument lies in [-pi/2, 0].
+        r = 0.0 - pi - r;
+    }
+    return audio_sin_series(r);
+}
+fn audio_sin_series(r: Float) -> Float {
+    let r2 = r * r;
+    var term = r;
+    var sum = r;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * r2 / toFloat((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+// Waveform value in [-1, 1] at phase in cycles (fractional part
+// matters). Noise is handled in audio_tone (it needs state).
+fn audio_wave_value(wave: Int, phase: Float) -> Float {
+    var frac = phase - toFloat(toInt(phase));
+    if frac < 0.0 {
+        frac = frac + 1.0;
+    }
+    if wave == AUDIO_WAVE_SQUARE {
+        if frac < 0.5 {
+            return 1.0;
+        }
+        return 0.0 - 1.0;
+    }
+    if wave == AUDIO_WAVE_SAW {
+        return 2.0 * frac - 1.0;
+    }
+    if wave == AUDIO_WAVE_TRIANGLE {
+        if frac < 0.5 {
+            return 4.0 * frac - 1.0;
+        }
+        return 3.0 - 4.0 * frac;
+    }
+    // Sine, and the fallback for unknown wave kinds.
+    return audio_sin(frac * 6.283185307179586);
+}
+// One mono tone. frequency_hz may be fractional (440.0 = A4).
+// duration_ms <= 0 or sample_rate <= 0 gives an empty buffer;
+// frequency <= 0 gives silence of the requested length (except
+// noise, which ignores frequency and uses it as its seed, so
+// renders are reproducible). Volume is per-mille of full scale,
+// clamped to 0..1000.
+fn audio_tone(frequency_hz: Float, duration_ms: Int, sample_rate: Int,
+              volume_per_mille: Int, wave: Int) -> AudioBuffer {
+    var buf = audio_buffer_new(sample_rate, 1);
+    if duration_ms > 0 && sample_rate > 0 {
+    var volume = volume_per_mille;
+    if volume < 0 {
+        volume = 0;
+    }
+    if volume > 1000 {
+        volume = 1000;
+    }
+    let frames = sample_rate * duration_ms / 1000;
+    let amplitude = toFloat(AUDIO_SAMPLE_MAX) * toFloat(volume) / 1000.0;
+    var noise_state = toInt(frequency_hz * 1000.0) + 12345;
+    if noise_state == 0 {
+        noise_state = 987654321;
+    }
+    var i = 0;
+    while i < frames {
+        var value: Float = 0.0;
+        if wave == AUDIO_WAVE_NOISE {
+            noise_state = noise_state ^ (noise_state << 13);
+            noise_state = noise_state
+                ^ ((noise_state >> 7) & 0x1FFFFFFFFFFFFFF);
+            noise_state = noise_state ^ (noise_state << 17);
+            let draw = (noise_state >> 32) & 0xFFFFFFFF;
+            value = toFloat(draw) / 2147483648.0 - 1.0;
+        } else if frequency_hz > 0.0 {
+            let phase = frequency_hz * toFloat(i) / toFloat(sample_rate);
+            value = audio_wave_value(wave, phase);
+        }
+        buf.samples.push(audio_clamp_sample(toInt(value * amplitude)));
+        i = i + 1;
+    }
+    }
+    return buf;
+}
+fn audio_silence(duration_ms: Int, sample_rate: Int,
+                 channels: Int) -> AudioBuffer {
+    var buf = audio_buffer_new(sample_rate, channels);
+    if duration_ms > 0 && sample_rate > 0 {
+        let total = sample_rate * duration_ms / 1000 * buf.channels;
+        var i = 0;
+        while i < total {
+            buf.samples.push(0);
+            i = i + 1;
+        }
+    }
+    return buf;
+}
+// Frequency of a MIDI note (69 = A4 = 440 Hz, 60 = middle C).
+// Computed by octave shifts and a semitone-ratio table, so it is
+// accurate to the table's 1e-9 without needing exp/pow.
+fn audio_note_freq(midi: Int) -> Float {
+    let ratios: List<Float> = [
+        1.0, 1.0594630943592953, 1.122462048309373,
+        1.189207115002721, 1.2599210498948732, 1.3348398541700344,
+        1.4142135623730951, 1.4983070768766815, 1.5874010519681994,
+        1.681792830507429, 1.7817974362806785, 1.8877486253633868
+    ];
+    var semis = midi - 69;
+    var octave = 0;
+    while semis >= 12 {
+        semis = semis - 12;
+        octave = octave + 1;
+    }
+    while semis < 0 {
+        semis = semis + 12;
+        octave = octave - 1;
+    }
+    var freq = 440.0 * ratios[semis];
+    while octave > 0 {
+        freq = freq * 2.0;
+        octave = octave - 1;
+    }
+    while octave < 0 {
+        freq = freq / 2.0;
+        octave = octave + 1;
+    }
+    return freq;
+}
+// A melody of MIDI notes, each note_ms long, with a short
+// attack/release envelope per note so notes do not click.
+// A negative note is a rest (silence) of the same length.
+fn audio_melody_note(midi: Int, note_ms: Int, sample_rate: Int,
+                     volume_per_mille: Int, wave: Int) -> AudioBuffer {
+    if midi < 0 {
+        return audio_silence(note_ms, sample_rate, 1);
+    }
+    let raw = audio_tone(audio_note_freq(midi), note_ms,
+        sample_rate, volume_per_mille, wave);
+    return audio_envelope(&raw, 5, 10, 800, 30);
+}
+fn audio_melody(notes: &List<Int>, note_ms: Int, sample_rate: Int,
+                volume_per_mille: Int, wave: Int) -> AudioBuffer {
+    var out = audio_buffer_new(sample_rate, 1);
+    var i = 0;
+    while i < notes.len() {
+        let note = audio_melody_note(notes[i], note_ms, sample_rate,
+            volume_per_mille, wave);
+        var j = 0;
+        while j < note.samples.len() {
+            out.samples.push(note.samples[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- processing (all return new buffers) ----
+
+// Concatenate buffers with the same rate/channels; on mismatch
+// returns an empty buffer with sample_rate 0 (check audio_is_valid
+// or duration), never a silently resampled guess.
+fn audio_concat(a: &AudioBuffer, b: &AudioBuffer) -> AudioBuffer {
+    if a.sample_rate != b.sample_rate || a.channels != b.channels {
+        return AudioBuffer { sample_rate: 0, channels: 1, samples: [] };
+    }
+    var out = audio_clone(a);
+    var i = 0;
+    while i < b.samples.len() {
+        out.samples.push(b.samples[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// Mix two buffers sample by sample with per-mille gains; the
+// shorter one is padded with silence. Rate/channel mismatch
+// returns the empty invalid buffer (see audio_concat).
+fn audio_mix(a: &AudioBuffer, b: &AudioBuffer, gain_a_per_mille: Int,
+             gain_b_per_mille: Int) -> AudioBuffer {
+    if a.sample_rate != b.sample_rate || a.channels != b.channels {
+        return AudioBuffer { sample_rate: 0, channels: 1, samples: [] };
+    }
+    var ga = gain_a_per_mille;
+    var gb = gain_b_per_mille;
+    if ga < 0 { ga = 0; }
+    if ga > 2000 { ga = 2000; }
+    if gb < 0 { gb = 0; }
+    if gb > 2000 { gb = 2000; }
+    var out = audio_buffer_new(a.sample_rate, a.channels);
+    var total = a.samples.len();
+    if b.samples.len() > total {
+        total = b.samples.len();
+    }
+    var i = 0;
+    while i < total {
+        var va = 0;
+        var vb = 0;
+        if i < a.samples.len() {
+            va = a.samples[i];
+        }
+        if i < b.samples.len() {
+            vb = b.samples[i];
+        }
+        out.samples.push(audio_clamp_sample(
+            (va * ga + vb * gb) / 1000));
+        i = i + 1;
+    }
+    return out;
+}
+fn audio_gain(buf: &AudioBuffer, gain_per_mille: Int) -> AudioBuffer {
+    var gain = gain_per_mille;
+    if gain < 0 { gain = 0; }
+    if gain > 1000000 { gain = 1000000; }
+    var out = audio_buffer_new(buf.sample_rate, buf.channels);
+    var i = 0;
+    while i < buf.samples.len() {
+        out.samples.push(audio_clamp_sample(buf.samples[i] * gain / 1000));
+        i = i + 1;
+    }
+    return out;
+}
+// ADSR envelope: attack_ms up to full, decay_ms down to
+// sustain_per_mille, hold, release_ms down to zero at the end.
+// Segments longer than the buffer are truncated proportionally
+// by the per-frame computation (attack wins over release when
+// they overlap, matching most synth behaviour).
+fn audio_envelope(buf: &AudioBuffer, attack_ms: Int, decay_ms: Int,
+                  sustain_per_mille: Int,
+                  release_ms: Int) -> AudioBuffer {
+    var out = audio_buffer_new(buf.sample_rate, buf.channels);
+    let frames = audio_frames(buf);
+    if frames == 0 || buf.sample_rate <= 0 {
+        return audio_clone(buf);
+    }
+    var sustain = sustain_per_mille;
+    if sustain < 0 { sustain = 0; }
+    if sustain > 1000 { sustain = 1000; }
+    let attack = buf.sample_rate * attack_ms / 1000;
+    let decay = buf.sample_rate * decay_ms / 1000;
+    let release = buf.sample_rate * release_ms / 1000;
+    var frame = 0;
+    while frame < frames {
+        var level: Float = toFloat(sustain) / 1000.0;
+        if attack > 0 && frame < attack {
+            level = toFloat(frame) / toFloat(attack);
+        } else if decay > 0 && frame < attack + decay {
+            let t = toFloat(frame - attack) / toFloat(decay);
+            level = 1.0 - (1.0 - toFloat(sustain) / 1000.0) * t;
+        }
+        if release > 0 && frame >= frames - release
+            && frame >= attack {
+            let t = toFloat(frames - frame) / toFloat(release);
+            let sustain_level = toFloat(sustain) / 1000.0;
+            if t * sustain_level < level {
+                level = t * sustain_level;
+            }
+        }
+        var ch = 0;
+        while ch < buf.channels {
+            let sample = buf.samples[frame * buf.channels + ch];
+            out.samples.push(audio_clamp_sample(
+                toInt(toFloat(sample) * level)));
+            ch = ch + 1;
+        }
+        frame = frame + 1;
+    }
+    return out;
+}
+fn audio_fade_in(buf: &AudioBuffer, fade_ms: Int) -> AudioBuffer {
+    return audio_envelope(buf, fade_ms, 0, 1000, 0);
+}
+fn audio_fade_out(buf: &AudioBuffer, fade_ms: Int) -> AudioBuffer {
+    return audio_envelope(buf, 0, 0, 1000, fade_ms);
+}
+fn audio_reverse(buf: &AudioBuffer) -> AudioBuffer {
+    var out = audio_buffer_new(buf.sample_rate, buf.channels);
+    var frame = audio_frames(buf) - 1;
+    while frame >= 0 {
+        var ch = 0;
+        while ch < buf.channels {
+            out.samples.push(buf.samples[frame * buf.channels + ch]);
+            ch = ch + 1;
+        }
+        frame = frame - 1;
+    }
+    return out;
+}
+// Peak absolute sample (0 for silence/empty).
+fn audio_peak(buf: &AudioBuffer) -> Int {
+    var peak = 0;
+    var i = 0;
+    while i < buf.samples.len() {
+        var v = buf.samples[i];
+        if v < 0 {
+            v = 0 - v;
+        }
+        if v > peak {
+            peak = v;
+        }
+        i = i + 1;
+    }
+    return peak;
+}
+// Root-mean-square level as an integer sample value.
+fn audio_rms(buf: &AudioBuffer) -> Int {
+    if buf.samples.len() == 0 {
+        return 0;
+    }
+    var sum: Float = 0.0;
+    var i = 0;
+    while i < buf.samples.len() {
+        let v = toFloat(buf.samples[i]);
+        sum = sum + v * v;
+        i = i + 1;
+    }
+    let mean = sum / toFloat(buf.samples.len());
+    // Newton sqrt on the mean (values are modest).
+    if mean <= 0.0 {
+        return 0;
+    }
+    var guess = mean / 2.0;
+    if guess < 1.0 {
+        guess = 1.0;
+    }
+    var k = 0;
+    while k < 40 {
+        let next = (guess + mean / guess) / 2.0;
+        if next == guess {
+            k = 40;
+        } else {
+            guess = next;
+            k = k + 1;
+        }
+    }
+    return toInt(guess + 0.5);
+}
+// Scale so the peak reaches target_per_mille of full scale.
+// Silent buffers are returned unchanged (no division by zero).
+fn audio_normalize(buf: &AudioBuffer,
+                   target_per_mille: Int) -> AudioBuffer {
+    let peak = audio_peak(buf);
+    if peak == 0 {
+        return audio_clone(buf);
+    }
+    var target = target_per_mille;
+    if target < 0 { target = 0; }
+    if target > 1000 { target = 1000; }
+    let gain = AUDIO_SAMPLE_MAX * target / peak;
+    return audio_gain(buf, gain);
+}
+// Extract one channel as a mono buffer; invalid channel gives
+// the empty invalid buffer.
+fn audio_channel(buf: &AudioBuffer, channel: Int) -> AudioBuffer {
+    if channel < 0 || channel >= buf.channels {
+        return AudioBuffer { sample_rate: 0, channels: 1, samples: [] };
+    }
+    var out = audio_buffer_new(buf.sample_rate, 1);
+    var frame = 0;
+    while frame < audio_frames(buf) {
+        out.samples.push(buf.samples[frame * buf.channels + channel]);
+        frame = frame + 1;
+    }
+    return out;
+}
+// Interleave two mono buffers into stereo (shorter padded with
+// silence). Rate mismatch gives the empty invalid buffer.
+fn audio_stereo(left: &AudioBuffer, right: &AudioBuffer) -> AudioBuffer {
+    if left.sample_rate != right.sample_rate {
+        return AudioBuffer { sample_rate: 0, channels: 1, samples: [] };
+    }
+    var out = audio_buffer_new(left.sample_rate, 2);
+    var frames = audio_frames(left);
+    if audio_frames(right) > frames {
+        frames = audio_frames(right);
+    }
+    var frame = 0;
+    while frame < frames {
+        var l = 0;
+        var r = 0;
+        if frame < left.samples.len() {
+            l = left.samples[frame];
+        }
+        if frame < right.samples.len() {
+            r = right.samples[frame];
+        }
+        out.samples.push(l);
+        out.samples.push(r);
+        frame = frame + 1;
+    }
+    return out;
+}
+
+// ---- WAV (RIFF) ----
+
+fn audio_u16le(v: Int) -> String {
+    return byte_string(v & 255) + byte_string((v >> 8) & 255);
+}
+fn audio_u32le(v: Int) -> String {
+    return byte_string(v & 255) + byte_string((v >> 8) & 255)
+        + byte_string((v >> 16) & 255) + byte_string((v >> 24) & 255);
+}
+fn audio_read_u16le(data: &String, at: Int) -> Int {
+    return data.byte_at(at) + data.byte_at(at + 1) * 256;
+}
+fn audio_read_u32le(data: &String, at: Int) -> Int {
+    return data.byte_at(at) + data.byte_at(at + 1) * 256
+        + data.byte_at(at + 2) * 65536
+        + data.byte_at(at + 3) * 16777216;
+}
+fn audio_tag_equals(data: &String, at: Int, tag: &String) -> Bool {
+    if at + 4 > data.len() {
+        return false;
+    }
+    var i = 0;
+    while i < 4 {
+        if data.byte_at(at + i) != tag.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Encode as 16-bit PCM WAV bytes. An invalid buffer encodes as
+// "" (never a header claiming samples that are not there).
+fn audio_wav_encode(buf: &AudioBuffer) -> String {
+    if !audio_is_valid(buf) {
+        return "";
+    }
+    let data_bytes = buf.samples.len() * 2;
+    let byte_rate = buf.sample_rate * buf.channels * 2;
+    let block_align = buf.channels * 2;
+    var pieces: List<String> = [];
+    pieces.push("RIFF");
+    pieces.push(audio_u32le(36 + data_bytes));
+    pieces.push("WAVE");
+    pieces.push("fmt ");
+    pieces.push(audio_u32le(16));
+    pieces.push(audio_u16le(1));
+    pieces.push(audio_u16le(buf.channels));
+    pieces.push(audio_u32le(buf.sample_rate));
+    pieces.push(audio_u32le(byte_rate));
+    pieces.push(audio_u16le(block_align));
+    pieces.push(audio_u16le(16));
+    pieces.push("data");
+    pieces.push(audio_u32le(data_bytes));
+    var i = 0;
+    while i < buf.samples.len() {
+        var v = audio_clamp_sample(buf.samples[i]);
+        if v < 0 {
+            v = v + 65536;
+        }
+        pieces.push(audio_u16le(v));
+        i = i + 1;
+    }
+    return audio_join_pieces(pieces);
+}
+// Decode WAV bytes: PCM (format 1), 8-bit (unsigned) or 16-bit
+// (signed) samples, any channel count; unknown chunks are
+// skipped, including odd-sized ones with their pad byte.
+// Anything else (compressed formats, 24/32-bit, truncated data)
+// returns None rather than partial audio.
+fn audio_wav_decode(data: &String) -> Option<AudioBuffer> {
+    if data.len() < 44 {
+        return Option::None;
+    }
+    if !audio_tag_equals(data, 0, &"RIFF")
+        || !audio_tag_equals(data, 8, &"WAVE") {
+        return Option::None;
+    }
+    var sample_rate = 0;
+    var channels = 0;
+    var bits = 0;
+    var data_at = 0 - 1;
+    var data_len = 0;
+    var pos = 12;
+    var scanning = true;
+    while scanning && pos + 8 <= data.len() {
+        let chunk_len = audio_read_u32le(data, pos + 4);
+        if chunk_len < 0 || pos + 8 + chunk_len > data.len() {
+            return Option::None;
+        }
+        if audio_tag_equals(data, pos, &"fmt ") {
+            if chunk_len < 16 {
+                return Option::None;
+            }
+            let format = audio_read_u16le(data, pos + 8);
+            if format != 1 {
+                return Option::None;
+            }
+            channels = audio_read_u16le(data, pos + 10);
+            sample_rate = audio_read_u32le(data, pos + 12);
+            bits = audio_read_u16le(data, pos + 22);
+        } else if audio_tag_equals(data, pos, &"data") {
+            data_at = pos + 8;
+            data_len = chunk_len;
+            scanning = false;
+        }
+        if scanning {
+            pos = pos + 8 + chunk_len + (chunk_len % 2);
+        }
+    }
+    if data_at < 0 || sample_rate <= 0 || channels < 1 || channels > 64 {
+        return Option::None;
+    }
+    if bits != 8 && bits != 16 {
+        return Option::None;
+    }
+    let bytes_per_sample = bits / 8;
+    let frame_bytes = bytes_per_sample * channels;
+    if data_len % frame_bytes != 0 {
+        return Option::None;
+    }
+    var buf = audio_buffer_new(sample_rate, channels);
+    var at = data_at;
+    let end = data_at + data_len;
+    while at < end {
+        if bits == 16 {
+            var v = audio_read_u16le(data, at);
+            if v >= 32768 {
+                v = v - 65536;
+            }
+            buf.samples.push(v);
+            at = at + 2;
+        } else {
+            // 8-bit WAV is unsigned, centred on 128.
+            buf.samples.push((data.byte_at(at) - 128) * 256);
+            at = at + 1;
+        }
+    }
+    return Option::Some(buf);
+}
+fn audio_wav_save(path: &String, buf: &AudioBuffer) -> Bool {
+    let bytes = audio_wav_encode(buf);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+fn audio_wav_load(path: &String) -> Option<AudioBuffer> {
+    var result: Option<AudioBuffer> = Option::None;
+    match read_file(path) {
+        Ok(content) => {
+            result = audio_wav_decode(&content);
+        },
+        Err(e) => {
+        }
+    };
+    return result;
+}

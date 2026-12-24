@@ -1,0 +1,363 @@
+// YEV debugger engine (written in YEV): cooperative, in-process
+// debugging -- programmatic breakpoints, variable watches and a
+// bounded event trace, all inside the running program.
+//
+//   var dbg = debugger_new(1000);
+//   dbg_breakpoint(&mut dbg, &"loop-top");
+//   ...
+//   if dbg_hit(&mut dbg, &"loop-top") {
+//       println(dbg_snapshot(&dbg));
+//   }
+//   dbg_watch_int(&mut dbg, &"total", total);
+//
+// A breakpoint "fires" (dbg_hit returns true) when it is enabled
+// and under its hit limit; the program decides what to do then
+// (print a snapshot, dump the trace, wait for input...). Watches
+// record a variable's rendered value and count how often it
+// actually changed. Every hit, watch change, assertion and
+// explicit trace point appends to a ring-bounded event log with
+// monotonically increasing sequence numbers, so a long run keeps
+// the most recent events instead of growing without bound.
+//
+// Honest boundary: this is not a process debugger. There is no
+// ptrace, no attaching to another process, no single-stepping of
+// machine code and no automatic capture of locals -- the program
+// cooperates by calling dbg_hit / dbg_watch_* where it wants
+// observability. What it gives in return is breakpoints, watches
+// and traces that work in any YEV program today, including in
+// tests, with deterministic output.
+
+struct DbgBreakpoint {
+    id: Int,
+    label: String,
+    hits: Int,
+    hit_limit: Int,
+    enabled: Bool
+}
+struct DbgWatch {
+    name: String,
+    value: String,
+    changes: Int
+}
+struct DbgEvent {
+    seq: Int,
+    kind: String,
+    label: String,
+    detail: String
+}
+struct Debugger {
+    breakpoints: List<DbgBreakpoint>,
+    watches: List<DbgWatch>,
+    events: List<DbgEvent>,
+    next_id: Int,
+    next_seq: Int,
+    max_events: Int,
+    enabled: Bool,
+    assertions_passed: Int,
+    assertions_failed: Int
+}
+
+fn dbg_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+// max_events <= 0 means the default bound (1000); the trace keeps
+// at most that many of the most recent events.
+fn debugger_new(max_events: Int) -> Debugger {
+    var bound = max_events;
+    if bound <= 0 {
+        bound = 1000;
+    }
+    return Debugger {
+        breakpoints: [], watches: [], events: [],
+        next_id: 1, next_seq: 1, max_events: bound,
+        enabled: true, assertions_passed: 0, assertions_failed: 0
+    };
+}
+fn dbg_record(dbg: &mut Debugger, kind: &String, label: &String,
+              detail: &String) -> Int {
+    let seq = dbg.next_seq;
+    dbg.next_seq = dbg.next_seq + 1;
+    dbg.events.push(DbgEvent {
+        seq: seq, kind: dbg_copy(kind), label: dbg_copy(label),
+        detail: dbg_copy(detail)
+    });
+    while dbg.events.len() > dbg.max_events {
+        dbg.events.remove(0);
+    }
+    return seq;
+}
+fn dbg_breakpoint_index(dbg: &Debugger, label: &String) -> Int {
+    var i = 0;
+    while i < dbg.breakpoints.len() {
+        if &dbg.breakpoints[i].label == label {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Register a breakpoint; returns its id. Registering the same
+// label again returns the existing id (no duplicate). hit_limit
+// 0 (the dbg_breakpoint default) means fire on every hit.
+fn dbg_breakpoint(dbg: &mut Debugger, label: &String) -> Int {
+    return dbg_breakpoint_limited(dbg, label, 0);
+}
+fn dbg_breakpoint_limited(dbg: &mut Debugger, label: &String,
+                          hit_limit: Int) -> Int {
+    let existing = dbg_breakpoint_index(dbg, label);
+    if existing >= 0 {
+        return dbg.breakpoints[existing].id;
+    }
+    let id = dbg.next_id;
+    dbg.next_id = dbg.next_id + 1;
+    var limit = hit_limit;
+    if limit < 0 {
+        limit = 0;
+    }
+    dbg.breakpoints.push(DbgBreakpoint {
+        id: id, label: dbg_copy(label), hits: 0,
+        hit_limit: limit, enabled: true
+    });
+    return id;
+}
+fn dbg_set_breakpoint_enabled(dbg: &mut Debugger, label: &String,
+                              enabled: Bool) -> Bool {
+    let at = dbg_breakpoint_index(dbg, label);
+    if at < 0 {
+        return false;
+    }
+    dbg.breakpoints[at].enabled = enabled;
+    return true;
+}
+fn dbg_set_enabled(dbg: &mut Debugger, enabled: Bool) -> Unit {
+    dbg.enabled = enabled;
+}
+// Reach a breakpoint. Returns true when it fires: debugger and
+// breakpoint enabled and the hit limit not yet reached. Every
+// reach of a registered breakpoint counts as a hit and is traced
+// (fired or not), so hit counts stay truthful when a breakpoint
+// is disabled mid-run. An unregistered label never fires and is
+// not traced (register it first with dbg_breakpoint).
+fn dbg_hit(dbg: &mut Debugger, label: &String) -> Bool {
+    let at = dbg_breakpoint_index(dbg, label);
+    if at < 0 {
+        return false;
+    }
+    dbg.breakpoints[at].hits = dbg.breakpoints[at].hits + 1;
+    let hits = dbg.breakpoints[at].hits;
+    let limit = dbg.breakpoints[at].hit_limit;
+    let fires = dbg.enabled && dbg.breakpoints[at].enabled
+        && (limit == 0 || hits <= limit);
+    var detail = "hit ";
+    detail += to_string(hits);
+    if fires {
+        detail += " (fired)";
+    } else {
+        detail += " (suppressed)";
+    }
+    dbg_record(dbg, &"breakpoint", label, &detail);
+    return fires;
+}
+fn dbg_hits(dbg: &Debugger, label: &String) -> Int {
+    let at = dbg_breakpoint_index(dbg, label);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return dbg.breakpoints[at].hits;
+}
+fn dbg_breakpoint_count(dbg: &Debugger) -> Int {
+    return dbg.breakpoints.len();
+}
+
+// ---------- watches ----------
+fn dbg_watch_index(dbg: &Debugger, name: &String) -> Int {
+    var i = 0;
+    while i < dbg.watches.len() {
+        if &dbg.watches[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Record a watch's current rendered value. Returns true when the
+// value changed since the last observation (the first observation
+// counts as a change and is traced as such).
+fn dbg_watch(dbg: &mut Debugger, name: &String,
+             rendered: &String) -> Bool {
+    let at = dbg_watch_index(dbg, name);
+    if at < 0 {
+        dbg.watches.push(DbgWatch {
+            name: dbg_copy(name), value: dbg_copy(rendered),
+            changes: 1
+        });
+        var detail = "initial = ";
+        detail += rendered;
+        dbg_record(dbg, &"watch", name, &detail);
+        return true;
+    }
+    if &dbg.watches[at].value == rendered {
+        return false;
+    }
+    var detail = dbg_copy(&dbg.watches[at].value);
+    detail += " -> ";
+    detail += rendered;
+    dbg.watches[at].value = dbg_copy(rendered);
+    dbg.watches[at].changes = dbg.watches[at].changes + 1;
+    dbg_record(dbg, &"watch", name, &detail);
+    return true;
+}
+fn dbg_watch_int(dbg: &mut Debugger, name: &String, value: Int) -> Bool {
+    return dbg_watch(dbg, name, &to_string(value));
+}
+fn dbg_watch_bool(dbg: &mut Debugger, name: &String,
+                  value: Bool) -> Bool {
+    if value {
+        return dbg_watch(dbg, name, &"true");
+    }
+    return dbg_watch(dbg, name, &"false");
+}
+fn dbg_watch_string(dbg: &mut Debugger, name: &String,
+                    value: &String) -> Bool {
+    return dbg_watch(dbg, name, value);
+}
+// Floats render with exactly 3 fraction digits (rounded), so
+// watch output is stable across runs and platforms.
+fn dbg_format_float(value: Float) -> String {
+    var sign = "";
+    var v = value;
+    if v < 0.0 {
+        sign = "-";
+        v = 0.0 - v;
+    }
+    var milli = toInt(v * 1000.0 + 0.5);
+    let whole = milli / 1000;
+    var frac = milli % 1000;
+    var frac_text = to_string(frac);
+    while frac_text.len() < 3 {
+        frac_text = "0" + frac_text;
+    }
+    var out = sign;
+    out += to_string(whole);
+    out += ".";
+    out += frac_text;
+    return out;
+}
+fn dbg_watch_float(dbg: &mut Debugger, name: &String,
+                   value: Float) -> Bool {
+    return dbg_watch(dbg, name, &dbg_format_float(value));
+}
+fn dbg_watch_value(dbg: &Debugger, name: &String) -> String {
+    let at = dbg_watch_index(dbg, name);
+    if at < 0 {
+        return "";
+    }
+    return dbg_copy(&dbg.watches[at].value);
+}
+fn dbg_watch_changes(dbg: &Debugger, name: &String) -> Int {
+    let at = dbg_watch_index(dbg, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return dbg.watches[at].changes;
+}
+
+// ---------- trace / assertions / snapshot ----------
+// Append an explicit trace event; returns its sequence number.
+fn dbg_trace(dbg: &mut Debugger, label: &String,
+             detail: &String) -> Int {
+    return dbg_record(dbg, &"trace", label, detail);
+}
+// Record an assertion outcome; returns the condition so it can
+// wrap an expression. Failures are traced like everything else --
+// nothing here aborts the program (that is panic's job).
+fn dbg_assert(dbg: &mut Debugger, label: &String, cond: Bool) -> Bool {
+    if cond {
+        dbg.assertions_passed = dbg.assertions_passed + 1;
+        dbg_record(dbg, &"assert-pass", label, &"");
+    } else {
+        dbg.assertions_failed = dbg.assertions_failed + 1;
+        dbg_record(dbg, &"assert-fail", label, &"");
+    }
+    return cond;
+}
+fn dbg_event_count(dbg: &Debugger) -> Int {
+    return dbg.events.len();
+}
+// "#<seq> <kind> <label> <detail>" for the i-th retained event;
+// "" when i is out of range.
+fn dbg_event_text(dbg: &Debugger, i: Int) -> String {
+    if i < 0 || i >= dbg.events.len() {
+        return "";
+    }
+    let event = &dbg.events[i];
+    var out = "#";
+    out += to_string(event.seq);
+    out += " ";
+    out += &event.kind;
+    out += " ";
+    out += &event.label;
+    if event.detail.len() > 0 {
+        out += " ";
+        out += &event.detail;
+    }
+    return out;
+}
+fn dbg_dump_trace(dbg: &Debugger) -> String {
+    var out = "";
+    var i = 0;
+    while i < dbg.events.len() {
+        out += dbg_event_text(dbg, i);
+        out += "\n";
+        i = i + 1;
+    }
+    return out;
+}
+fn dbg_clear_trace(dbg: &mut Debugger) -> Unit {
+    var empty: List<DbgEvent> = [];
+    dbg.events = empty;
+}
+// Human-readable state: breakpoints with hit counts, watches
+// with current values, assertion totals.
+fn dbg_snapshot(dbg: &Debugger) -> String {
+    var out = "breakpoints:\n";
+    var i = 0;
+    while i < dbg.breakpoints.len() {
+        let bp = &dbg.breakpoints[i];
+        out += "  #";
+        out += to_string(bp.id);
+        out += " ";
+        out += &bp.label;
+        out += " hits=";
+        out += to_string(bp.hits);
+        if bp.hit_limit > 0 {
+            out += "/";
+            out += to_string(bp.hit_limit);
+        }
+        if bp.enabled {
+            out += " enabled\n";
+        } else {
+            out += " disabled\n";
+        }
+        i = i + 1;
+    }
+    out += "watches:\n";
+    i = 0;
+    while i < dbg.watches.len() {
+        let watch = &dbg.watches[i];
+        out += "  ";
+        out += &watch.name;
+        out += " = ";
+        out += &watch.value;
+        out += " (changes=";
+        out += to_string(watch.changes);
+        out += ")\n";
+        i = i + 1;
+    }
+    out += "assertions: passed=";
+    out += to_string(dbg.assertions_passed);
+    out += " failed=";
+    out += to_string(dbg.assertions_failed);
+    out += "\n";
+    return out;
+}

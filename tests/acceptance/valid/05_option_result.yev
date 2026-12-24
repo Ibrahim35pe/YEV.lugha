@@ -1,0 +1,21 @@
+fn divide(a: Int, b: Int) -> Result<Int, String> {
+    if b == 0 {
+        return Result::Err("division by zero");
+    }
+    return Result::Ok(a / b);
+}
+
+fn main() -> Int {
+    let r: Result<Int, String> = divide(84, 2);
+    let value: Int = match r {
+        Ok(v) => v,
+        Err(message) => 0
+    };
+    let maybe: Option<Int> = Option::Some(value);
+    let shown: Int = match maybe {
+        Some(v) => v,
+        None => 0
+    };
+    println(shown);
+    return 0;
+}

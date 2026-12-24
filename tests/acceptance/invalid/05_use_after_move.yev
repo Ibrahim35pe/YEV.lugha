@@ -1,0 +1,10 @@
+fn consume(s: String) -> Unit {
+    println(&s);
+}
+
+fn main() -> Int {
+    let name: String = "YEV";
+    consume(name);
+    println(&name);
+    return 0;
+}

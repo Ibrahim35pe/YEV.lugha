@@ -1,0 +1,7 @@
+fn f(s: &String) -> &String {
+    return s;
+}
+
+fn main() -> Int {
+    return 0;
+}

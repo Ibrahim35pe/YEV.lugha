@@ -1,0 +1,574 @@
+// Graphics + UI engine test: canvas primitives, bitmap text, PPM
+// export/import byte checks, widget layout, injected pointer/key
+// input, event queue, and rendering pixel checks.
+// Run: ./target/debug/yevc build tests/engines/gfx_ui.yev -o /tmp/gfx_ui
+//      /tmp/gfx_ui   (exit 0 and "ALL CHECKS PASSED" on success;
+//      also writes /tmp/yev-gfx-ui-test.ppm, a real PPM image)
+import "../../std/gfx.yev";
+import "../../std/ui.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+// Drain the event queue into a flat [kind, id, kind, id, ...] list.
+fn drain_events(app: &mut UiApp) -> List<Int> {
+    var out: List<Int> = [];
+    var done = false;
+    while !done {
+        match ui_poll_event(app) {
+            Some(ev) => {
+                out.push(ev.kind);
+                out.push(ev.widget_id);
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return out;
+}
+fn events_eq(got: &List<Int>, want: &List<Int>) -> Bool {
+    if got.len() != want.len() {
+        return false;
+    }
+    var i = 0;
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn count_color(canvas: &GfxCanvas, x: Int, y: Int, w: Int, h: Int,
+               color: Int) -> Int {
+    var n = 0;
+    var yy = y;
+    while yy < y + h {
+        var xx = x;
+        while xx < x + w {
+            if canvas.get_pixel(xx, yy) == color {
+                n = n + 1;
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+    return n;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    println("== gfx colour ==");
+    check_int(&mut c, &"rgb pack", gfx_rgb(255, 128, 0), 16744448);
+    check_int(&mut c, &"rgb clamp", gfx_rgb(300, 0 - 5, 12),
+              gfx_rgb(255, 0, 12));
+    check_int(&mut c, &"red of", gfx_red_of(16744448), 255);
+    check_int(&mut c, &"green of", gfx_green_of(16744448), 128);
+    check_int(&mut c, &"blue of", gfx_blue_of(16744448), 0);
+    check_int(&mut c, &"blend 0", gfx_blend(GFX_BLACK, GFX_WHITE, 0),
+              GFX_BLACK);
+    check_int(&mut c, &"blend 255",
+              gfx_blend(GFX_BLACK, GFX_WHITE, 255), GFX_WHITE);
+    check_int(&mut c, &"blend half",
+              gfx_blend(GFX_BLACK, GFX_WHITE, 128), 8421504);
+    check_int(&mut c, &"lerp mid",
+              gfx_lerp_color(GFX_BLACK, GFX_WHITE, 500), 8355711);
+    check_int(&mut c, &"lerp clamp",
+              gfx_lerp_color(GFX_BLACK, GFX_WHITE, 5000), GFX_WHITE);
+    check_int(&mut c, &"shade darker", gfx_shade(GFX_WHITE, 0 - 1000),
+              GFX_BLACK);
+    check_int(&mut c, &"isqrt", gfx_isqrt(99), 9);
+    check_int(&mut c, &"isqrt exact", gfx_isqrt(100), 10);
+    check_int(&mut c, &"isqrt neg", gfx_isqrt(0 - 5), 0);
+
+    println("== gfx canvas ==");
+    var empty = gfx_canvas_new(0, 10, GFX_BLACK);
+    check(&mut c, &"zero width empty", empty.is_empty());
+    check(&mut c, &"negative empty",
+          gfx_canvas_new(0 - 3, 5, GFX_BLACK).is_empty());
+    check(&mut c, &"huge empty",
+          gfx_canvas_new(20000, 20000, GFX_BLACK).is_empty());
+    check(&mut c, &"empty ppm bytes", gfx_ppm_bytes(&empty).len() == 0);
+    check(&mut c, &"empty save false",
+          !gfx_save_ppm(&empty, &"/tmp/yev-gfx-empty.ppm"));
+    var cv = gfx_canvas_new(20, 16, GFX_WHITE);
+    check_int(&mut c, &"bg pixel", cv.get_pixel(0, 0), GFX_WHITE);
+    cv.set_pixel(3, 4, GFX_RED);
+    check_int(&mut c, &"set/get", cv.get_pixel(3, 4), GFX_RED);
+    cv.set_pixel(0 - 1, 0, GFX_BLUE);
+    cv.set_pixel(20, 0, GFX_BLUE);
+    check_int(&mut c, &"clip left", cv.get_pixel(0, 0), GFX_WHITE);
+    check_int(&mut c, &"oob get", cv.get_pixel(20, 0), GFX_TRANSPARENT);
+    check_int(&mut c, &"oob get neg", cv.get_pixel(0, 0 - 1),
+              GFX_TRANSPARENT);
+    var copy = cv.clone();
+    copy.set_pixel(3, 4, GFX_BLUE);
+    check_int(&mut c, &"clone independent", cv.get_pixel(3, 4),
+              GFX_RED);
+    cv.blend_pixel(3, 4, GFX_BLUE, 255);
+    check_int(&mut c, &"blend pixel", cv.get_pixel(3, 4), GFX_BLUE);
+
+    println("== gfx shapes ==");
+    var s = gfx_canvas_new(40, 30, GFX_BLACK);
+    s.fill_rect(5, 5, 10, 6, GFX_RED);
+    check_int(&mut c, &"fill_rect in", s.get_pixel(14, 10), GFX_RED);
+    check_int(&mut c, &"fill_rect edge out", s.get_pixel(15, 10),
+              GFX_BLACK);
+    s.fill_rect(0 - 4, 0 - 4, 8, 8, GFX_GREEN);
+    check_int(&mut c, &"fill_rect clipped", s.get_pixel(3, 3),
+              GFX_GREEN);
+    check_int(&mut c, &"fill_rect clipped edge", s.get_pixel(4, 4),
+              GFX_BLACK);
+    s.draw_rect(20, 5, 12, 10, GFX_BLUE, 2);
+    check_int(&mut c, &"draw_rect corner", s.get_pixel(20, 5),
+              GFX_BLUE);
+    check_int(&mut c, &"draw_rect thick", s.get_pixel(21, 6),
+              GFX_BLUE);
+    check_int(&mut c, &"draw_rect interior", s.get_pixel(25, 9),
+              GFX_BLACK);
+    s.draw_line(0, 29, 39, 29, GFX_WHITE, 1);
+    check_int(&mut c, &"hline", s.get_pixel(39, 29), GFX_WHITE);
+    s.draw_line(0, 20, 10, 10, GFX_YELLOW, 1);
+    check_int(&mut c, &"diag start", s.get_pixel(0, 20), GFX_YELLOW);
+    check_int(&mut c, &"diag mid", s.get_pixel(5, 15), GFX_YELLOW);
+    check_int(&mut c, &"diag end", s.get_pixel(10, 10), GFX_YELLOW);
+    s.draw_line(30, 20, 30, 20, GFX_MAGENTA, 3);
+    check_int(&mut c, &"thick point", s.get_pixel(29, 19), GFX_MAGENTA);
+    s.draw_circle(34, 8, 5, GFX_CYAN);
+    check_int(&mut c, &"circle right", s.get_pixel(39, 8), GFX_CYAN);
+    check_int(&mut c, &"circle top", s.get_pixel(34, 3), GFX_CYAN);
+    check_int(&mut c, &"circle centre empty", s.get_pixel(34, 8),
+              GFX_BLACK);
+    s.fill_circle(30, 22, 4, GFX_ORANGE);
+    check_int(&mut c, &"fill_circle centre", s.get_pixel(30, 22),
+              GFX_ORANGE);
+    check_int(&mut c, &"fill_circle edge", s.get_pixel(34, 22),
+              GFX_ORANGE);
+    check_int(&mut c, &"fill_circle corner out", s.get_pixel(34, 26),
+              GFX_BLACK);
+    s.fill_circle(2, 2, 0, GFX_WHITE);
+    check_int(&mut c, &"fill_circle r0", s.get_pixel(2, 2), GFX_WHITE);
+    s.fill_ellipse(20, 22, 8, 3, GFX_PURPLE);
+    check_int(&mut c, &"ellipse centre", s.get_pixel(20, 22),
+              GFX_PURPLE);
+    check_int(&mut c, &"ellipse right", s.get_pixel(28, 22),
+              GFX_PURPLE);
+    check_int(&mut c, &"ellipse corner out", s.get_pixel(12, 25),
+              GFX_BLACK);
+    var tri = gfx_canvas_new(20, 20, GFX_BLACK);
+    tri.fill_triangle(2, 2, 17, 2, 2, 17, GFX_RED);
+    check_int(&mut c, &"triangle in", tri.get_pixel(4, 4), GFX_RED);
+    check_int(&mut c, &"triangle out", tri.get_pixel(16, 16),
+              GFX_BLACK);
+    tri.fill_triangle(0, 19, 10, 19, 19, 19, GFX_BLUE);
+    check_int(&mut c, &"triangle degenerate", tri.get_pixel(10, 19),
+              GFX_BLACK);
+    var grad = gfx_canvas_new(10, 11, GFX_BLACK);
+    grad.fill_gradient_v(0, 0, 10, 11, GFX_BLACK, GFX_WHITE);
+    check_int(&mut c, &"gradient top", grad.get_pixel(0, 0), GFX_BLACK);
+    check_int(&mut c, &"gradient bottom", grad.get_pixel(0, 10),
+              GFX_WHITE);
+    check_int(&mut c, &"gradient mid", grad.get_pixel(0, 5), 8355711);
+    grad.fill_gradient_h(0, 0, 10, 1, GFX_RED, GFX_BLUE);
+    check_int(&mut c, &"gradient h left", grad.get_pixel(0, 0), GFX_RED);
+    check_int(&mut c, &"gradient h right", grad.get_pixel(9, 0),
+              GFX_BLUE);
+
+    println("== gfx flood/blit ==");
+    var room = gfx_canvas_new(12, 10, GFX_WHITE);
+    room.draw_rect(2, 2, 8, 6, GFX_BLACK, 1);
+    let changed = room.flood_fill(4, 4, GFX_RED);
+    check_int(&mut c, &"flood interior count", changed, 24);
+    check_int(&mut c, &"flood interior", room.get_pixel(8, 6), GFX_RED);
+    check_int(&mut c, &"flood outside kept", room.get_pixel(0, 0),
+              GFX_WHITE);
+    check_int(&mut c, &"flood same colour", room.flood_fill(4, 4,
+              GFX_RED), 0);
+    check_int(&mut c, &"flood oob", room.flood_fill(0 - 1, 0, GFX_RED),
+              0);
+    var sprite = gfx_canvas_new(3, 3, GFX_MAGENTA);
+    sprite.set_pixel(1, 1, GFX_GREEN);
+    var scene = gfx_canvas_new(10, 10, GFX_BLACK);
+    scene.blit(&sprite, 2, 2, GFX_MAGENTA);
+    check_int(&mut c, &"blit transparent skipped",
+              scene.get_pixel(2, 2), GFX_BLACK);
+    check_int(&mut c, &"blit pixel", scene.get_pixel(3, 3), GFX_GREEN);
+    scene.blit(&sprite, 6, 6, GFX_TRANSPARENT);
+    check_int(&mut c, &"blit opaque", scene.get_pixel(6, 6),
+              GFX_MAGENTA);
+    var scaled = gfx_canvas_new(10, 10, GFX_BLACK);
+    scaled.blit_scaled(&sprite, 0, 0, 6, 6, GFX_TRANSPARENT);
+    check_int(&mut c, &"blit_scaled centre", scaled.get_pixel(3, 3),
+              GFX_GREEN);
+    check_int(&mut c, &"blit_scaled corner", scaled.get_pixel(5, 5),
+              GFX_MAGENTA);
+    scaled.blit_scaled(&sprite, 0, 0, 0, 6, GFX_TRANSPARENT);
+    check_int(&mut c, &"blit_scaled zero noop",
+              scaled.get_pixel(3, 3), GFX_GREEN);
+
+    println("== gfx text ==");
+    check_int(&mut c, &"text width", gfx_text_width(&"ABC", 1), 17);
+    check_int(&mut c, &"text width scale2",
+              gfx_text_width(&"ABC", 2), 34);
+    check_int(&mut c, &"text width empty", gfx_text_width(&"", 1), 0);
+    check_int(&mut c, &"text width multiline",
+              gfx_text_width(&"AB\nABCD", 1), 23);
+    check_int(&mut c, &"text height", gfx_text_height(&"A\nB", 1), 16);
+    check_int(&mut c, &"text height empty", gfx_text_height(&"", 1), 0);
+    var text_cv = gfx_canvas_new(40, 30, GFX_BLACK);
+    text_cv.draw_text(1, 1, &"A", GFX_WHITE, 1);
+    // 'A' top row is .###. so (2,1) is set and (1,1) is not.
+    check_int(&mut c, &"glyph A top", text_cv.get_pixel(2, 1),
+              GFX_WHITE);
+    check_int(&mut c, &"glyph A corner", text_cv.get_pixel(1, 1),
+              GFX_BLACK);
+    text_cv.draw_text(1, 12, &"i\nj", GFX_WHITE, 1);
+    check(&mut c, &"glyph newline drawn",
+          count_color(&text_cv, 0, 21, 10, 9, GFX_WHITE) > 0);
+    text_cv.draw_text_bg(20, 20, &"OK", GFX_WHITE, GFX_BLUE, 1, 2);
+    check_int(&mut c, &"text bg", text_cv.get_pixel(18, 18), GFX_BLUE);
+
+    println("== gfx ppm ==");
+    var img = gfx_canvas_new(4, 3, GFX_BLACK);
+    img.set_pixel(0, 0, gfx_rgb(255, 0, 128));
+    img.set_pixel(3, 2, gfx_rgb(1, 2, 3));
+    let bytes = gfx_ppm_bytes(&img);
+    // Header "P6\n4 3\n255\n" is 11 bytes; raster is 4*3*3 = 36.
+    check_int(&mut c, &"ppm total len", bytes.len(), 47);
+    check(&mut c, &"ppm magic", bytes.byte_at(0) == 80
+          && bytes.byte_at(1) == 54 && bytes.byte_at(2) == 10);
+    check(&mut c, &"ppm dims", bytes.byte_at(3) == 52
+          && bytes.byte_at(4) == 32 && bytes.byte_at(5) == 51);
+    check_int(&mut c, &"ppm first r", bytes.byte_at(11), 255);
+    check_int(&mut c, &"ppm first g", bytes.byte_at(12), 0);
+    check_int(&mut c, &"ppm first b", bytes.byte_at(13), 128);
+    check_int(&mut c, &"ppm last b", bytes.byte_at(46), 3);
+    check(&mut c, &"ppm save",
+          gfx_save_ppm(&img, &"/tmp/yev-gfx-ui-test.ppm"));
+    match read_file(&"/tmp/yev-gfx-ui-test.ppm") {
+        Ok(data) => {
+            check_int(&mut c, &"ppm file len", data.len(), 47);
+            check_int(&mut c, &"ppm file byte", data.byte_at(11), 255);
+        },
+        Err(e) => {
+            check(&mut c, &"ppm file readable", false);
+        },
+    };
+    match gfx_load_ppm(&"/tmp/yev-gfx-ui-test.ppm") {
+        Some(back) => {
+            check_int(&mut c, &"ppm roundtrip w", back.w, 4);
+            check_int(&mut c, &"ppm roundtrip h", back.h, 3);
+            check_int(&mut c, &"ppm roundtrip px", back.get_pixel(0, 0),
+                      gfx_rgb(255, 0, 128));
+            check_int(&mut c, &"ppm roundtrip px2",
+                      back.get_pixel(3, 2), gfx_rgb(1, 2, 3));
+        },
+        None => {
+            check(&mut c, &"ppm roundtrip loads", false);
+        },
+    };
+    // P3 ASCII with comment and maxval scaling: 15 -> 255,
+    // 7 -> (7*255 + 7) / 15 = 119.
+    match gfx_parse_ppm(&"P3\n# comment\n2 1\n15\n15 0 7  0 15 0\n") {
+        Some(p3) => {
+            check_int(&mut c, &"p3 w", p3.w, 2);
+            check_int(&mut c, &"p3 scaled", p3.get_pixel(0, 0),
+                      gfx_rgb(255, 0, 119));
+            check_int(&mut c, &"p3 second", p3.get_pixel(1, 0),
+                      gfx_rgb(0, 255, 0));
+        },
+        None => {
+            check(&mut c, &"p3 loads", false);
+        },
+    };
+    let crlf_data = "P6\r\n1 1\r\n255\r\n" + byte_string(255)
+        + byte_string(0) + byte_string(0);
+    match gfx_parse_ppm(&crlf_data) {
+        Some(crlf) => {
+            check_int(&mut c, &"ppm crlf", crlf.get_pixel(0, 0),
+                      GFX_RED);
+        },
+        None => {
+            check(&mut c, &"ppm crlf loads", false);
+        },
+    };
+    check(&mut c, &"ppm bad magic",
+          match gfx_parse_ppm(&"P9\n1 1\n255\nabc") {
+              Some(x) => false,
+              None => true,
+          });
+    check(&mut c, &"ppm truncated",
+          match gfx_parse_ppm(&"P6\n4 4\n255\nabc") {
+              Some(x) => false,
+              None => true,
+          });
+    check(&mut c, &"ppm 16bit rejected",
+          match gfx_parse_ppm(&"P6\n1 1\n65535\nabcdef") {
+              Some(x) => false,
+              None => true,
+          });
+    check(&mut c, &"ppm missing file",
+          match gfx_load_ppm(&"/tmp/yev-no-such-file.ppm") {
+              Some(x) => false,
+              None => true,
+          });
+
+    println("== ui layout ==");
+    var app = ui_app_new(400, 300);
+    let panel = ui_add_panel(&mut app, 10, 10, 220, 160);
+    ui_set_layout(&mut app, panel, UI_LAYOUT_VBOX, 10, 8);
+    let title = ui_add_label(&mut app, 0, 0, 200, 16, &"Settings");
+    ui_set_parent(&mut app, title, panel);
+    let save_btn = ui_add_button(&mut app, 0, 0, 120, 28, &"Save");
+    ui_set_parent(&mut app, save_btn, panel);
+    let sound = ui_add_checkbox(&mut app, 0, 0, 180, 20,
+                                &"Enable sound", true);
+    ui_set_parent(&mut app, sound, panel);
+    let volume = ui_add_slider(&mut app, 0, 0, 180, 20, 40);
+    ui_set_parent(&mut app, volume, panel);
+    ui_relayout(&mut app);
+    check_int(&mut c, &"vbox title x", ui_get_x(&app, title), 20);
+    check_int(&mut c, &"vbox title y", ui_get_y(&app, title), 20);
+    check_int(&mut c, &"vbox button y", ui_get_y(&app, save_btn), 44);
+    check_int(&mut c, &"vbox checkbox y", ui_get_y(&app, sound), 80);
+    check_int(&mut c, &"vbox slider y", ui_get_y(&app, volume), 108);
+    check(&mut c, &"fit panel", ui_fit_panel(&mut app, panel));
+    check_int(&mut c, &"fit panel h", ui_get_h(&app, panel), 128);
+    let row_a = ui_add_button(&mut app, 0, 0, 50, 20, &"A");
+    let row_b = ui_add_button(&mut app, 0, 0, 60, 20, &"B");
+    ui_layout_hbox(&mut app, &[row_a, row_b], 10, 260, 5);
+    check_int(&mut c, &"hbox b x", ui_get_x(&app, row_b), 65);
+    ui_layout_grid(&mut app, &[row_a, row_b], 100, 260, 1, 50, 20, 4);
+    check_int(&mut c, &"grid b y", ui_get_y(&app, row_b), 284);
+    ui_center_widget(&mut app, row_a, 0, 0, 400, 300);
+    check_int(&mut c, &"center x", ui_get_x(&app, row_a), 175);
+    check_int(&mut c, &"center y", ui_get_y(&app, row_a), 140);
+    ui_set_position(&mut app, row_a, 300, 260);
+    ui_set_position(&mut app, row_b, 300, 284);
+
+    println("== ui pointer events ==");
+    ui_clear_events(&mut app);
+    let bx = ui_get_x(&app, save_btn) + 10;
+    let by = ui_get_y(&app, save_btn) + 10;
+    ui_pointer_move(&mut app, bx, by);
+    ui_pointer_move(&mut app, bx + 1, by);
+    ui_pointer_down(&mut app, bx, by);
+    ui_pointer_up(&mut app, bx, by);
+    let ev1 = drain_events(&mut app);
+    check(&mut c, &"click event sequence", events_eq(&ev1,
+          &[UI_EVENT_HOVER, save_btn, UI_EVENT_FOCUS, save_btn,
+            UI_EVENT_PRESS, save_btn, UI_EVENT_RELEASE, save_btn,
+            UI_EVENT_CLICK, save_btn]));
+    // Press, drag off, release: no click.
+    ui_pointer_down(&mut app, bx, by);
+    ui_pointer_up(&mut app, 390, 290);
+    let ev2 = drain_events(&mut app);
+    check(&mut c, &"drag off no click", events_eq(&ev2,
+          &[UI_EVENT_PRESS, save_btn, UI_EVENT_RELEASE, save_btn]));
+    // Checkbox toggles with change + click.
+    check(&mut c, &"checkbox starts checked",
+          ui_get_checked(&app, sound));
+    ui_pointer_down(&mut app, ui_get_x(&app, sound) + 5,
+                    ui_get_y(&app, sound) + 10);
+    ui_pointer_up(&mut app, ui_get_x(&app, sound) + 5,
+                  ui_get_y(&app, sound) + 10);
+    check(&mut c, &"checkbox toggled", !ui_get_checked(&app, sound));
+    let ev3 = drain_events(&mut app);
+    check(&mut c, &"checkbox events", events_eq(&ev3,
+          &[UI_EVENT_FOCUS, sound, UI_EVENT_PRESS, sound,
+            UI_EVENT_RELEASE, sound, UI_EVENT_CHANGE, sound,
+            UI_EVENT_CLICK, sound]));
+    // Clicking empty space clears focus.
+    ui_pointer_down(&mut app, 390, 290);
+    check_int(&mut c, &"focus cleared", ui_focused(&app), 0 - 1);
+    drain_events(&mut app);
+
+    println("== ui slider ==");
+    var app2 = ui_app_new(200, 100);
+    let sld = ui_add_slider(&mut app2, 10, 10, 101, 20, 0);
+    ui_pointer_down(&mut app2, 60, 20);
+    check_int(&mut c, &"slider down value", ui_get_value(&app2, sld),
+              50);
+    ui_pointer_move(&mut app2, 110, 20);
+    check_int(&mut c, &"slider drag value", ui_get_value(&app2, sld),
+              100);
+    ui_pointer_move(&mut app2, 500, 20);
+    check_int(&mut c, &"slider drag clamp", ui_get_value(&app2, sld),
+              100);
+    ui_pointer_up(&mut app2, 500, 20);
+    ui_set_value(&mut app2, sld, 250);
+    check_int(&mut c, &"slider set clamp", ui_get_value(&app2, sld),
+              100);
+    ui_clear_events(&mut app2);
+    ui_key(&mut app2, UI_KEY_LEFT);
+    check_int(&mut c, &"slider key left", ui_get_value(&app2, sld), 99);
+    ui_key(&mut app2, UI_KEY_HOME);
+    check_int(&mut c, &"slider key home", ui_get_value(&app2, sld), 0);
+    ui_key(&mut app2, UI_KEY_END);
+    check_int(&mut c, &"slider key end", ui_get_value(&app2, sld),
+              100);
+
+    println("== ui keyboard/textfield ==");
+    var app3 = ui_app_new(300, 160);
+    let name_field = ui_add_textfield(&mut app3, 10, 10, 160, 24,
+                                      &"", 5);
+    let ok_btn = ui_add_button(&mut app3, 10, 50, 80, 28, &"OK");
+    let agree = ui_add_checkbox(&mut app3, 10, 90, 160, 20,
+                                &"Agree", false);
+    ui_key(&mut app3, UI_KEY_TAB);
+    check_int(&mut c, &"tab to field", ui_focused(&app3), name_field);
+    ui_key(&mut app3, 72);
+    ui_key(&mut app3, 105);
+    ui_key(&mut app3, UI_KEY_SPACE);
+    ui_key(&mut app3, 33);
+    check(&mut c, &"textfield typed",
+          ui_get_text(&app3, name_field) == "Hi !");
+    ui_key(&mut app3, 120);
+    ui_key(&mut app3, 121);
+    check(&mut c, &"textfield max len",
+          ui_get_text(&app3, name_field) == "Hi !x");
+    ui_key(&mut app3, UI_KEY_BACKSPACE);
+    check(&mut c, &"textfield backspace",
+          ui_get_text(&app3, name_field) == "Hi !");
+    ui_key(&mut app3, UI_KEY_TAB);
+    check_int(&mut c, &"tab to button", ui_focused(&app3), ok_btn);
+    ui_clear_events(&mut app3);
+    ui_key(&mut app3, UI_KEY_ENTER);
+    let ev4 = drain_events(&mut app3);
+    check(&mut c, &"enter activates", events_eq(&ev4,
+          &[UI_EVENT_KEY, ok_btn, UI_EVENT_CLICK, ok_btn]));
+    ui_key(&mut app3, UI_KEY_TAB);
+    check_int(&mut c, &"tab to checkbox", ui_focused(&app3), agree);
+    ui_key(&mut app3, UI_KEY_SPACE);
+    check(&mut c, &"space toggles", ui_get_checked(&app3, agree));
+    ui_key(&mut app3, UI_KEY_TAB);
+    check_int(&mut c, &"tab wraps", ui_focused(&app3), name_field);
+    ui_key(&mut app3, UI_KEY_ESCAPE);
+    check_int(&mut c, &"escape blurs", ui_focused(&app3), 0 - 1);
+
+    println("== ui state edges ==");
+    ui_set_enabled(&mut app3, ok_btn, false);
+    ui_pointer_down(&mut app3, 20, 60);
+    check_int(&mut c, &"disabled not hit", ui_focused(&app3), 0 - 1);
+    ui_set_enabled(&mut app3, ok_btn, true);
+    ui_set_visible(&mut app3, ok_btn, false);
+    ui_pointer_down(&mut app3, 20, 60);
+    check_int(&mut c, &"invisible not hit", ui_focused(&app3), 0 - 1);
+    ui_set_visible(&mut app3, ok_btn, true);
+    check_int(&mut c, &"missing value", ui_get_value(&app3, 9999), 0);
+    check(&mut c, &"missing text", ui_get_text(&app3, 9999) == "");
+    check_int(&mut c, &"remove missing", ui_remove(&mut app3, 9999), 0);
+    var app4 = ui_app_new(200, 200);
+    let outer = ui_add_panel(&mut app4, 0, 0, 100, 100);
+    let inner = ui_add_button(&mut app4, 10, 10, 50, 20, &"In");
+    ui_set_parent(&mut app4, inner, outer);
+    ui_pointer_down(&mut app4, 20, 20);
+    check_int(&mut c, &"inner focused", ui_focused(&app4), inner);
+    check_int(&mut c, &"remove subtree", ui_remove(&mut app4, outer),
+              2);
+    check_int(&mut c, &"widgets after remove",
+              ui_widget_count(&app4), 0);
+    check_int(&mut c, &"focus after remove", ui_focused(&app4), 0 - 1);
+
+    println("== ui render ==");
+    var app5 = ui_app_new(240, 160);
+    let p5 = ui_add_panel(&mut app5, 8, 8, 224, 144);
+    ui_set_layout(&mut app5, p5, UI_LAYOUT_VBOX, 10, 8);
+    let t5 = ui_add_label(&mut app5, 0, 0, 200, 16, &"Profile");
+    ui_set_parent(&mut app5, t5, p5);
+    ui_set_text_scale(&mut app5, t5, 2);
+    let b5 = ui_add_button(&mut app5, 0, 0, 120, 28, &"Save");
+    ui_set_parent(&mut app5, b5, p5);
+    let chk5 = ui_add_checkbox(&mut app5, 0, 0, 180, 20,
+                               &"Notify me", true);
+    ui_set_parent(&mut app5, chk5, p5);
+    let prog5 = ui_add_progress(&mut app5, 0, 0, 200, 18, 50);
+    ui_set_parent(&mut app5, prog5, p5);
+    let field5 = ui_add_textfield(&mut app5, 0, 0, 200, 24,
+                                  &"Ibrahim", 0);
+    ui_set_parent(&mut app5, field5, p5);
+    ui_relayout(&mut app5);
+    var canvas = gfx_canvas_new(240, 160, GFX_BLACK);
+    ui_render(&app5, &mut canvas);
+    check_int(&mut c, &"render bg", canvas.get_pixel(0, 0),
+              app5.theme_bg);
+    check_int(&mut c, &"render panel", canvas.get_pixel(10, 10),
+              app5.theme_panel);
+    check(&mut c, &"render accent present",
+          count_color(&canvas, 0, 0, 240, 160, app5.theme_accent) > 50);
+    // Progress bar: left half accent, right side not.
+    let prog_y = ui_get_y(&app5, prog5) + 2;
+    check_int(&mut c, &"progress filled",
+              canvas.get_pixel(ui_get_x(&app5, prog5) + 10, prog_y),
+              app5.theme_accent);
+    check(&mut c, &"progress unfilled",
+          canvas.get_pixel(ui_get_x(&app5, prog5) + 190, prog_y)
+              != app5.theme_accent);
+    check(&mut c, &"render to ppm",
+          ui_render_to_ppm(&app5, &"/tmp/yev-gfx-ui-test.ppm"));
+    match gfx_load_ppm(&"/tmp/yev-gfx-ui-test.ppm") {
+        Some(shot) => {
+            check_int(&mut c, &"ui ppm w", shot.w, 240);
+            check_int(&mut c, &"ui ppm h", shot.h, 160);
+            check_int(&mut c, &"ui ppm bg", shot.get_pixel(0, 0),
+                      app5.theme_bg);
+        },
+        None => {
+            check(&mut c, &"ui ppm loads", false);
+        },
+    };
+    // Remaining property/layout API surface.
+    check(&mut c, &"ui_exists", ui_exists(&app5, b5)
+          && !ui_exists(&app5, 9999));
+    ui_set_text(&mut app5, b5, &"Go");
+    check(&mut c, &"ui_set_text", ui_get_text(&app5, b5) == "Go");
+    ui_set_checked(&mut app5, chk5, false);
+    check(&mut c, &"ui_set_checked", !ui_get_checked(&app5, chk5));
+    ui_set_size(&mut app5, b5, 140, 30);
+    check_int(&mut c, &"ui_set_size w", ui_get_w(&app5, b5), 140);
+    ui_set_colors(&mut app5, b5, GFX_WHITE, GFX_RED);
+    ui_render(&app5, &mut canvas);
+    check_int(&mut c, &"ui_set_colors bg",
+              canvas.get_pixel(ui_get_x(&app5, b5) + 2,
+                               ui_get_y(&app5, b5) + 2), GFX_RED);
+    ui_layout_vbox(&mut app5, &[b5, chk5], 20, 20, 4);
+    check_int(&mut c, &"layout_vbox y", ui_get_y(&app5, chk5), 54);
+    check_int(&mut c, &"event count empty", ui_event_count(&app5), 0);
+    ui_theme_dark(&mut app5);
+    ui_render(&app5, &mut canvas);
+    check_int(&mut c, &"dark theme bg", canvas.get_pixel(0, 0),
+              gfx_rgb(18, 20, 26));
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

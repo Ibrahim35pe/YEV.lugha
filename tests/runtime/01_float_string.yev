@@ -1,0 +1,10 @@
+fn main() -> Int {
+    let x: Float = 1.5;
+    println(x * 2.0 + toFloat(1));
+    println(toInt(9.7));
+    let s: String = "YEV" + " language";
+    println(s);
+    println(s.len());
+    println(s == "YEV language");
+    return 0;
+}

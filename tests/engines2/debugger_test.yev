@@ -1,0 +1,180 @@
+// Debugger engine test (std/debugger.yev): breakpoints with hit
+// limits, watches with change detection, bounded trace,
+// assertions, snapshot -- all deterministic.
+// Run: ./target/debug/yevc build tests/engines2/debugger_test.yev
+//        -o /tmp/debugger_test && /tmp/debugger_test
+import "../../std/debugger.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== debugger ==");
+
+    var dbg = debugger_new(100);
+    check_int(&mut c, &"first breakpoint id",
+              dbg_breakpoint(&mut dbg, &"loop-top"), 1);
+    check_int(&mut c, &"duplicate label same id",
+              dbg_breakpoint(&mut dbg, &"loop-top"), 1);
+    check_int(&mut c, &"limited breakpoint id",
+              dbg_breakpoint_limited(&mut dbg, &"rare", 2), 2);
+    check_int(&mut c, &"breakpoint count",
+              dbg_breakpoint_count(&dbg), 2);
+    check(&mut c, &"unregistered never fires",
+          !dbg_hit(&mut dbg, &"nowhere"));
+    check_int(&mut c, &"unregistered hits -1",
+              dbg_hits(&dbg, &"nowhere"), 0 - 1);
+
+    // A small loop under observation.
+    var total = 0;
+    var fired = 0;
+    var i = 0;
+    while i < 5 {
+        if dbg_hit(&mut dbg, &"loop-top") {
+            fired = fired + 1;
+        }
+        total = total + i;
+        dbg_watch_int(&mut dbg, &"total", total);
+        i = i + 1;
+    }
+    check_int(&mut c, &"loop total", total, 10);
+    check_int(&mut c, &"breakpoint fired each time", fired, 5);
+    check_int(&mut c, &"hits counted", dbg_hits(&dbg, &"loop-top"), 5);
+    check_str(&mut c, &"watch value", dbg_watch_value(&dbg, &"total"),
+              &"10");
+    // total went 0,1,3,6,10: initial + 4 changes.
+    check_int(&mut c, &"watch changes",
+              dbg_watch_changes(&dbg, &"total"), 5);
+    check(&mut c, &"unchanged watch reports no change",
+          !dbg_watch_int(&mut dbg, &"total", 10));
+    check_int(&mut c, &"changes still 5",
+              dbg_watch_changes(&dbg, &"total"), 5);
+
+    // Hit limit: fires twice, then suppressed but still counted.
+    check(&mut c, &"rare fires 1", dbg_hit(&mut dbg, &"rare"));
+    check(&mut c, &"rare fires 2", dbg_hit(&mut dbg, &"rare"));
+    check(&mut c, &"rare suppressed 3", !dbg_hit(&mut dbg, &"rare"));
+    check_int(&mut c, &"rare hits", dbg_hits(&dbg, &"rare"), 3);
+
+    // Disable a breakpoint, then the whole debugger.
+    check(&mut c, &"disable breakpoint",
+          dbg_set_breakpoint_enabled(&mut dbg, &"loop-top", false));
+    check(&mut c, &"disabled does not fire",
+          !dbg_hit(&mut dbg, &"loop-top"));
+    check_int(&mut c, &"disabled still counted",
+              dbg_hits(&dbg, &"loop-top"), 6);
+    dbg_set_breakpoint_enabled(&mut dbg, &"loop-top", true);
+    dbg_set_enabled(&mut dbg, false);
+    check(&mut c, &"debugger off does not fire",
+          !dbg_hit(&mut dbg, &"loop-top"));
+    dbg_set_enabled(&mut dbg, true);
+    check(&mut c, &"debugger on fires again",
+          dbg_hit(&mut dbg, &"loop-top"));
+
+    // Other watch kinds.
+    check(&mut c, &"watch bool", dbg_watch_bool(&mut dbg, &"ready",
+                                                true));
+    check_str(&mut c, &"watch bool value",
+              dbg_watch_value(&dbg, &"ready"), &"true");
+    check(&mut c, &"watch float",
+          dbg_watch_float(&mut dbg, &"ratio", 0.125));
+    check_str(&mut c, &"watch float rendered",
+              dbg_watch_value(&dbg, &"ratio"), &"0.125");
+    check_str(&mut c, &"format float negative",
+              dbg_format_float(0.0 - 2.5), &"-2.500");
+    check(&mut c, &"watch string",
+          dbg_watch_string(&mut dbg, &"state", &"running"));
+    check_str(&mut c, &"missing watch value",
+              dbg_watch_value(&dbg, &"nope"), &"");
+
+    // Assertions + explicit trace.
+    check(&mut c, &"assert pass returns true",
+          dbg_assert(&mut dbg, &"total-is-10", total == 10));
+    check(&mut c, &"assert fail returns false",
+          !dbg_assert(&mut dbg, &"total-is-99", total == 99));
+    let seq = dbg_trace(&mut dbg, &"done", &"loop finished");
+    check(&mut c, &"trace seq positive", seq > 0);
+    let dump = dbg_dump_trace(&dbg);
+    check(&mut c, &"trace has breakpoint events",
+          dump.contains(&"breakpoint loop-top"));
+    check(&mut c, &"trace has watch change",
+          dump.contains(&"watch total 6 -> 10"));
+    check(&mut c, &"trace has assert fail",
+          dump.contains(&"assert-fail total-is-99"));
+    check(&mut c, &"trace has explicit event",
+          dump.contains(&"trace done loop finished"));
+    check_str(&mut c, &"first event text", dbg_event_text(&dbg, 0),
+              &"#1 breakpoint loop-top hit 1 (fired)");
+    check_str(&mut c, &"event out of range",
+              dbg_event_text(&dbg, 9999), &"");
+
+    // Snapshot.
+    let snapshot = dbg_snapshot(&dbg);
+    check(&mut c, &"snapshot breakpoint line",
+          snapshot.contains(&"#1 loop-top hits=8 enabled"));
+    check(&mut c, &"snapshot limited line",
+          snapshot.contains(&"#2 rare hits=3/2 enabled"));
+    check(&mut c, &"snapshot watch line",
+          snapshot.contains(&"total = 10 (changes=5)"));
+    check(&mut c, &"snapshot assertions",
+          snapshot.contains(&"assertions: passed=1 failed=1"));
+
+    // Bounded trace: oldest events drop, sequence keeps rising.
+    var small = debugger_new(3);
+    dbg_trace(&mut small, &"a", &"");
+    dbg_trace(&mut small, &"b", &"");
+    dbg_trace(&mut small, &"c", &"");
+    dbg_trace(&mut small, &"d", &"");
+    dbg_trace(&mut small, &"e", &"");
+    check_int(&mut c, &"bounded event count",
+              dbg_event_count(&small), 3);
+    check_str(&mut c, &"oldest retained is c",
+              dbg_event_text(&small, 0), &"#3 trace c");
+    check_str(&mut c, &"newest is e", dbg_event_text(&small, 2),
+              &"#5 trace e");
+    dbg_clear_trace(&mut small);
+    check_int(&mut c, &"cleared", dbg_event_count(&small), 0);
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

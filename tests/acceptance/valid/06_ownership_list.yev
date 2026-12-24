@@ -1,0 +1,16 @@
+fn total(items: &List<Int>) -> Int {
+    var sum: Int = 0;
+    var i: Int = 0;
+    while i < items.len() {
+        sum = sum + items[i];
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> Int {
+    var items: List<Int> = [10, 20];
+    items.push(12);
+    println(total(&items));
+    return 0;
+}

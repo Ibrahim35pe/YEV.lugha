@@ -1,0 +1,103 @@
+// Device engine test (std/device.yev): real readings from this
+// machine's /proc. Values vary per machine, so the checks assert
+// the invariants a real reading must satisfy (positive memory,
+// available <= total, load >= 0, ...), which keeps the expected
+// output deterministic. Needs YEV_ENGINES2_X=present in the
+// environment (tests/engines2/run_all.py sets it).
+// Run: YEV_ENGINES2_X=present ./target/debug/yevc build
+//        tests/engines2/device_test.yev -o /tmp/device_test
+//      YEV_ENGINES2_X=present /tmp/device_test
+import "../../std/device.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== device ==");
+
+    check(&mut c, &"cpu count >= 1", device_cpu_count() >= 1);
+    check(&mut c, &"cpu model present", device_cpu_model().len() > 0);
+    let total = device_mem_total_kb();
+    let available = device_mem_available_kb();
+    let free_kb = device_mem_free_kb();
+    check(&mut c, &"mem total > 0", total > 0);
+    check(&mut c, &"mem available in range",
+          available >= 0 && available <= total);
+    check(&mut c, &"mem free in range",
+          free_kb >= 0 && free_kb <= total);
+    let used = device_mem_used_per_mille();
+    check(&mut c, &"mem used per-mille in range",
+          used >= 0 && used <= 1000);
+    check(&mut c, &"uptime >= 0", device_uptime_seconds() >= 0);
+    check(&mut c, &"load1 >= 0", device_load_milli(1) >= 0);
+    check(&mut c, &"load5 >= 0", device_load_milli(5) >= 0);
+    check(&mut c, &"load15 >= 0", device_load_milli(15) >= 0);
+    check(&mut c, &"bad load window is -1",
+          device_load_milli(7) == 0 - 1);
+    check(&mut c, &"hostname present", device_hostname().len() > 0);
+    check(&mut c, &"kernel present",
+          device_kernel_release().len() > 0);
+    check(&mut c, &"os name present", device_os_name().len() > 0);
+    check(&mut c, &"now > 0", device_now_ms() > 0);
+
+    // Environment: set by the runner, absent name, fallback.
+    check_str(&mut c, &"env value",
+              device_env_or(&"YEV_ENGINES2_X", &"missing"),
+              &"present");
+    match device_env(&"YEV_ENGINES2_DEFINITELY_ABSENT") {
+        Some(v) => {
+            check(&mut c, &"absent env is None", false);
+        },
+        None => {
+            check(&mut c, &"absent env is None", true);
+        }
+    };
+    check_str(&mut c, &"env fallback",
+              device_env_or(&"YEV_ENGINES2_DEFINITELY_ABSENT",
+                            &"fallback"),
+              &"fallback");
+
+    // Snapshot agrees with the individual readings' invariants.
+    let info = device_info();
+    check(&mut c, &"snapshot cpu", info.cpu_count >= 1);
+    check(&mut c, &"snapshot mem", info.mem_total_kb > 0);
+    check(&mut c, &"snapshot hostname", info.hostname.len() > 0);
+    let summary = device_summary();
+    check(&mut c, &"summary has cpu_count",
+          summary.contains(&"cpu_count="));
+    check(&mut c, &"summary has mem_total",
+          summary.contains(&"mem_total_kb="));
+    check(&mut c, &"summary has hostname",
+          summary.contains(&"hostname="));
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}
