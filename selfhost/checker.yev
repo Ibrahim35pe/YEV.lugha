@@ -54,6 +54,16 @@
 //     stop/is_stopped/mailbox_len/mailbox_capacity, state
 //     fields readable on the joined state but actor fields
 //     not readable through the handle;
+//   * async (wave 8): `async fn` (both spellings) calls return
+//     Task<T>, `await` only inside an async fn/closure (E204),
+//     consumes a Task<T> (identity on plain values, E202 through
+//     a borrow, E201 on reuse), no borrowed parameters on async
+//     functions/methods/closures or `async fn(...) -> T` types
+//     (E203), no contract clauses on async functions, async
+//     trait methods must be implemented async (and vice versa),
+//     no abstract/override async methods, `spawn` takes a plain
+//     fn() -> T closure, Task<T> join consumes the task and
+//     `impl Task` may add methods but not redefine `join`;
 //   * cancellation: CancelToken (Copy), cancel_token(),
 //     cancel/is_cancelled, sleep_cancellable,
 //     spawn_cancellable, Channel recv_cancellable /
@@ -145,12 +155,11 @@ fn is_keyword(word: &String) -> Bool {
         || word == "mut" || word == "import" || word == "true"
         || word == "false" || word == "class" || word == "interface"
         || word == "trait" || word == "impl" || word == "loop"
-        || word == "type";
+        || word == "type" || word == "async" || word == "await";
 }
 
 fn is_reserved_later(word: &String) -> Bool {
-    return word == "async" || word == "await"
-        || word == "module" || word == "unsafe"
+    return word == "module" || word == "unsafe"
         || word == "throws" || word == "try";
 }
 
@@ -886,10 +895,15 @@ fn parse_type(src: &String, pos: Int, depth: Int) -> Res {
         out = out + ")";
         return Res { text: out, pos: p };
     }
-    if at_text(src, p, &"fn") {
+    if at_text(src, p, &"async") || at_text(src, p, &"fn") {
+        var type_head: String = "(fn-type (params";
+        if at_text(src, p, &"async") {
+            p = expect(src, p, &"async");
+            type_head = "(async-fn-type (params";
+        }
         p = expect(src, p, &"fn");
         p = expect(src, p, &"(");
-        var pieces: List<String> = ["(fn-type (params"];
+        var pieces: List<String> = [type_head];
         if !at_text(src, p, &")") {
             var more_params: Bool = true;
             while more_params {
@@ -1018,6 +1032,7 @@ struct Checker {
     fn_names: List<String>,
     fn_sigs: List<String>,
     fn_tparams: List<String>,
+    fn_async: List<Int>,
     type_names: List<String>,
     type_kinds: List<String>,
     type_tparams: List<String>,
@@ -1034,6 +1049,7 @@ struct Checker {
     handler_names: List<String>,
     meth_sigs: List<String>,
     meth_tparams: List<String>,
+    meth_async: List<Int>,
     const_names: List<String>,
     const_types: List<String>,
     loc_names: List<String>,
@@ -1071,6 +1087,7 @@ struct Checker {
     gen_elem: String,
     in_ensures: Int,
     in_requires: Int,
+    in_async: Int,
     last_block_had_tail: Int,
     chain_bares: List<String>,
     chain_bare_tys: List<String>,
@@ -1096,6 +1113,7 @@ struct Checker {
     super_next: Int,
     expr_super: Int,
     in_closure: Int,
+    closure_bounds: List<Int>,
     type_pos: List<Int>,
     meth_pos: List<Int>,
     impls_pos: List<Int>,
@@ -1104,11 +1122,12 @@ struct Checker {
 
 fn new_checker() -> Checker {
     return Checker {
-        fn_names: [], fn_sigs: [], fn_tparams: [],
+        fn_names: [], fn_sigs: [], fn_tparams: [], fn_async: [],
         type_names: [], type_kinds: [], type_tparams: [], type_alias: [],
         field_owners: [], field_names: [], field_types: [],
         var_owners: [], var_names: [], var_payloads: [],
         meth_owners: [], meth_names: [], meth_sigs: [], meth_tparams: [],
+        meth_async: [],
         handler_owners: [], handler_names: [],
         const_names: [], const_types: [],
         loc_names: [], loc_types: [], loc_mut: [], loc_moved: [],
@@ -1124,6 +1143,7 @@ fn new_checker() -> Checker {
         suppress_moved: 0, last_was_moved: 0,
         loop_labels: [], pat_borrowed: 0,
         gen_kind: 0, gen_elem: "?", in_ensures: 0, in_requires: 0,
+        in_async: 0,
         last_block_had_tail: 0,
         chain_bares: [], chain_bare_tys: [],
         last_block_diverges: 0, last_stmt_diverges: 0,
@@ -1136,6 +1156,7 @@ fn new_checker() -> Checker {
         trait_impl_owner: [], trait_impl_trait: [],
         cur_meth_vis: 0, cur_meth_flags: 0, cur_meth_trait: "",
         super_next: 0, expr_super: 0, in_closure: 0,
+        closure_bounds: [],
         type_pos: [], meth_pos: [], impls_pos: [],
         cur_meth_pos: 0
     };
@@ -1427,9 +1448,14 @@ fn display_type(t: &String) -> String {
         out = out + ")";
         return out;
     }
-    if str_eq(&head, &"fn-type") && args.len() == 2 {
+    if (str_eq(&head, &"fn-type")
+        || str_eq(&head, &"async-fn-type")) && args.len() == 2 {
         let params: List<String> = type_args(&args[0]);
-        var out: String = "fn(";
+        var out: String = if str_eq(&head, &"async-fn-type") {
+            "async fn("
+        } else {
+            "fn("
+        };
         var i: Int = 0;
         while i < params.len() {
             if i > 0 {
@@ -1570,7 +1596,8 @@ fn compatible_inner(c: &Checker, a_in: &String, b_in: &String,
                                  true) {
                 return false;
             }
-        } else if str_eq(&head_a, &"fn-type") && i == 0 {
+        } else if (str_eq(&head_a, &"fn-type")
+            || str_eq(&head_a, &"async-fn-type")) && i == 0 {
             let pa: List<String> = type_args(&args_a[0]);
             let pb: List<String> = type_args(&args_b[0]);
             if pa.len() != pb.len() {
@@ -1669,7 +1696,8 @@ fn is_copy_type_d(c: &Checker, t_in: &String, depth: Int) -> Bool {
         return true;
     }
     let head: String = type_head(&t);
-    if str_eq(&head, &"fn-type") {
+    if str_eq(&head, &"fn-type")
+        || str_eq(&head, &"async-fn-type") {
         return true;
     }
     if str_eq(&head, &"generic") {
@@ -1763,7 +1791,14 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
             msg = msg + "` needs a type argument, e.g. `";
             msg = msg + t;
             msg = msg + "<Int>`";
-            return die_sem_int(src, pos, &"E102", &msg);
+            // Stage 0: bare Generator is E102, bare
+            // Channel/Task are unknown types (E101).
+            let code: String = if str_eq(t, &"Generator") {
+                "E102"
+            } else {
+                "E101"
+            };
+            return die_sem_int(src, pos, &code, &msg);
         }
         if str_eq(t, &"Self") {
             if c.allow_self == 1 || c.cur_self.len() > 0 {
@@ -1822,6 +1857,13 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
             msg = msg + "`";
             return die_sem_int(src, pos, &"E101", &msg);
         }
+        if (str_eq(&name, &"Task") || str_eq(&name, &"Channel")
+            || str_eq(&name, &"Generator")) && args.len() != 2 {
+            var amsg: String = "unknown generic type `";
+            amsg = amsg + &name;
+            amsg = amsg + "`";
+            return die_sem_int(src, pos, &"E101", &amsg);
+        }
         if nidx >= 0 {
             let tps: List<String> =
                 tparam_names(&c.type_tparams[nidx]);
@@ -1848,10 +1890,20 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
         }
         return pos;
     }
-    if str_eq(&head, &"fn-type") && args.len() == 2 {
+    if (str_eq(&head, &"fn-type")
+        || str_eq(&head, &"async-fn-type")) && args.len() == 2 {
         let params: List<String> = type_args(&args[0]);
         var i: Int = 0;
         while i < params.len() {
+            if str_eq(&head, &"async-fn-type")
+                && is_ref_type(&params[i]) {
+                var bmsg: String =
+                    "`async fn` type cannot take borrowed parameter ";
+                bmsg = bmsg + display_type(&params[i]);
+                bmsg = bmsg
+                    + "; arguments move to the spawned thread";
+                return die_sem_int(src, pos, &"E203", &bmsg);
+            }
             validate_type(c, src, pos, &params[i]);
             i = i + 1;
         }
@@ -1883,9 +1935,16 @@ fn sig_ret(sig: &String) -> String {
     return sig.slice(i + 1, sig.len());
 }
 
-fn fn_type_of_sig(sig: &String) -> String {
+// The value type of a function/method: an async signature's
+// stored return is Task<T> (the call result), so the fn type
+// unwraps it back to the written T.
+fn fn_type_of_sig(sig: &String, is_async: Int) -> String {
     let params: List<String> = sig_params(sig);
-    var out: String = "(fn-type (params";
+    var out: String = if is_async == 1 {
+        "(async-fn-type (params"
+    } else {
+        "(fn-type (params"
+    };
     var i: Int = 0;
     while i < params.len() {
         out = out + " ";
@@ -1893,7 +1952,15 @@ fn fn_type_of_sig(sig: &String) -> String {
         i = i + 1;
     }
     out = out + ") ";
-    out = out + sig_ret(sig);
+    var ret: String = sig_ret(sig);
+    if is_async == 1
+        && str_eq(&type_head(&ret), &"generic") {
+        let rargs: List<String> = type_args(&ret);
+        if rargs.len() == 2 && str_eq(&rargs[0], &"Task") {
+            ret = dup(&rargs[1]);
+        }
+    }
+    out = out + ret;
     out = out + ")";
     return out;
 }
@@ -2293,15 +2360,25 @@ fn tparam_bounds(encoded: &String) -> List<String> {
 }
 
 // fn header up to (not including) contract clauses or the
-// body block. `generator fn` / `lazy generator fn` prefixes
-// are recognised; the written return type is the element
-// type and the signature return is List<T> / Generator<T>.
+// body block. `generator fn` / `lazy generator fn` /
+// `async fn` prefixes and the specification form
+// `fn f(...) async -> T` are recognised; the written return
+// type is the element/body type and the signature return is
+// List<T> / Generator<T> / Task<T> (the call result).
 // Res text: name "\n" tparams-encoded "\n" param-names-csv
-// "\n" sig "\n" gen-kind (0/1/2) "\n" elem-type
+// "\n" sig "\n" gen-kind (0/1/2) "\n" written-ret "\n" async (0/1)
 fn parse_fn_header(src: &String, pos: Int) -> Res {
     var p: Int = pos;
     var gen: Int = 0;
-    if at_word(src, p, &"lazy") {
+    var is_async: Int = 0;
+    if at_text(src, p, &"async") {
+        p = expect(src, p, &"async");
+        if at_word(src, p, &"generator") || at_word(src, p, &"lazy") {
+            return Res { text: "", pos: die_sem_int(src, pos, &"E002",
+                &"an `async fn` cannot be a generator; `async` and `generator` are different effects") };
+        }
+        is_async = 1;
+    } else if at_word(src, p, &"lazy") {
         p = eat_word(src, p, &"lazy");
         if !at_word(src, p, &"generator") {
             return Res { text: "", pos: expected_die(
@@ -2312,6 +2389,10 @@ fn parse_fn_header(src: &String, pos: Int) -> Res {
     } else if at_word(src, p, &"generator") {
         p = eat_word(src, p, &"generator");
         gen = 1;
+    }
+    if gen > 0 && at_text(src, p, &"async") {
+        return Res { text: "", pos: die_sem_int(src, pos, &"E002",
+            &"a generator cannot be `async`; `async` and `generator` are different effects") };
     }
     p = expect(src, p, &"fn");
     var name_r: Res = expect_ident(src, p);
@@ -2340,6 +2421,18 @@ fn parse_fn_header(src: &String, pos: Int) -> Res {
         }
     }
     p = expect(src, p, &")");
+    if at_text(src, p, &"async") {
+        if is_async == 1 {
+            return Res { text: "", pos: die_sem_int(src, pos, &"E002",
+                &"duplicate `async` on one function") };
+        }
+        if gen > 0 {
+            return Res { text: "", pos: die_sem_int(src, pos, &"E002",
+                &"a generator cannot be `async`; `async` and `generator` are different effects") };
+        }
+        p = expect(src, p, &"async");
+        is_async = 1;
+    }
     p = expect(src, p, &"->");
     var ret_r: Res = parse_type(src, p, 1);
     p = ret_r.pos;
@@ -2348,6 +2441,8 @@ fn parse_fn_header(src: &String, pos: Int) -> Res {
         sig_ret = "(List " + ret_r.text + ")";
     } else if gen == 2 {
         sig_ret = "(generic Generator " + ret_r.text + ")";
+    } else if is_async == 1 {
+        sig_ret = "(generic Task " + ret_r.text + ")";
     }
     var out: String = dup(&name_r.text);
     out = out + "\n";
@@ -2362,6 +2457,8 @@ fn parse_fn_header(src: &String, pos: Int) -> Res {
     out = out + int_to_string(gen);
     out = out + "\n";
     out = out + ret_r.text;
+    out = out + "\n";
+    out = out + int_to_string(is_async);
     return Res { text: out, pos: p };
 }
 
@@ -2388,6 +2485,13 @@ fn die_if_clauses(src: &String, pos: Int, msg: &String) -> Int {
         return die_sem_int(src, pos, &"E002", msg);
     }
     return pos;
+}
+
+fn header_async(parts: &List<String>) -> Int {
+    if parts.len() > 6 && str_eq(&parts[6], &"1") {
+        return 1;
+    }
+    return 0;
 }
 
 fn header_gen_kind(parts: &List<String>) -> Int {
@@ -2455,6 +2559,7 @@ fn register_fn(c: &mut Checker, src: &String, pos: Int,
     c.fn_names.push(name);
     c.fn_sigs.push(dup(&parts[3]));
     c.fn_tparams.push(dup(&parts[1]));
+    c.fn_async.push(header_async(&parts));
     return pos;
 }
 
@@ -2479,6 +2584,10 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
         msg = msg + "` is a builtin of `Generator` and cannot be redefined";
         return die_sem_int(src, pos, &"E101", &msg);
     }
+    if str_eq(owner, &"Task") && str_eq(&name, &"join") {
+        return die_sem_int(src, pos, &"E101",
+            &"method `join` is a builtin of `Task` and cannot be redefined");
+    }
     if str_eq(owner, &"CancelToken")
         && (str_eq(&name, &"cancel")
             || str_eq(&name, &"is_cancelled")) {
@@ -2499,6 +2608,7 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
     c.meth_names.push(name);
     c.meth_sigs.push(dup(&parts[3]));
     c.meth_tparams.push(dup(&parts[1]));
+    c.meth_async.push(header_async(&parts));
     c.meth_vis.push(c.cur_meth_vis);
     c.meth_flags.push(c.cur_meth_flags);
     c.meth_trait.push(dup(&c.cur_meth_trait));
@@ -2591,6 +2701,10 @@ fn validate_actor_handler(c: &mut Checker, src: &String,
         return die_sem_int(src, pos, &"E002",
             &"an actor method cannot be a `generator fn` or `lazy generator fn`; the handler runs on the actor thread and replies with its return value");
     }
+    if header_async(&parts) == 1 {
+        return die_sem_int(src, pos, &"E002",
+            &"an actor method cannot be `async fn`; the handler runs on the actor thread and replies with its return value");
+    }
     let param_names: List<String> = split_char(&parts[2], 44);
     let params: List<String> = sig_params(&parts[3]);
     if param_names.len() == 0
@@ -2663,7 +2777,8 @@ fn register_actor(c: &mut Checker, src: &String, pos: Int,
                   dup(&tp_r.text), "");
     p = expect(src, p, &"{");
     while !at_text(src, p, &"}") {
-        if at_text(src, p, &"fn") || at_word(src, p, &"generator")
+        if at_text(src, p, &"fn") || at_text(src, p, &"async")
+            || at_word(src, p, &"generator")
             || at_word(src, p, &"lazy") {
             var header_r: Res = parse_fn_header(src, p);
             p = header_r.pos;
@@ -2890,7 +3005,7 @@ fn register_program(c: &mut Checker, src: &String,
                     register_program(c, &imported, &resolved);
                 }
             }
-        } else if at_text(src, p, &"fn")
+        } else if at_text(src, p, &"fn") || at_text(src, p, &"async")
             || at_word(src, p, &"generator")
             || at_word(src, p, &"lazy") {
             var header_r: Res = parse_fn_header(src, p);
@@ -2899,6 +3014,10 @@ fn register_program(c: &mut Checker, src: &String,
             if header_gen_kind(&header_parts(&header_r.text)) == 2 {
                 die_if_clauses(src, p,
                     &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
+            }
+            if header_async(&header_parts(&header_r.text)) == 1 {
+                die_if_clauses(src, p,
+                    &"contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body");
             }
             p = skip_contract_clauses(c, src, p);
             p = skip_block(src, p);
@@ -3138,7 +3257,7 @@ fn register_program(c: &mut Checker, src: &String,
                     die_sem_int(src, p, &"E102",
                         &"checker subset: properties (`get`/`set`) are not supported; check with Stage 0");
                 }
-                if at_text(src, p, &"fn")
+                if at_text(src, p, &"fn") || at_text(src, p, &"async")
                     || at_word(src, p, &"generator")
                     || at_word(src, p, &"lazy") {
                     c.cur_meth_vis =
@@ -3258,6 +3377,7 @@ fn bin_type(c: &Checker, src: &String, pos: Int, op: &String,
     if str_eq(op, &"==") || str_eq(op, &"!=") {
         let eq_head: String = type_head(&strip_ref(&lt));
         var eq_bad: Bool = str_eq(&eq_head, &"fn-type")
+            || str_eq(&eq_head, &"async-fn-type")
             || str_eq(&eq_head, &"tuple-type")
             || str_eq(&eq_head, &"List")
             || str_eq(&eq_head, &"Option")
@@ -3645,6 +3765,34 @@ fn parse_unary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                depth: Int) -> Res {
     check_depth(src, pos, depth);
     var p: Int = pos;
+    if at_text(src, p, &"await") {
+        p = expect(src, p, &"await");
+        if c.checking == 1 && c.in_async == 0 {
+            die_sem_int(src, pos, &"E204",
+                &"`await` is only allowed inside an `async fn` or async closure; in plain code, call `.join()` on the task");
+        }
+        var inner: Res = parse_unary(c, src, p, ns, depth + 1);
+        p = inner.pos;
+        let bare: String = dup(&c.last_bare);
+        let inner_ty: String = expand_alias(c, &inner.text, 0);
+        var result: String = dup(&inner.text);
+        if is_ref_type(&inner_ty) {
+            if c.checking == 1 {
+                die_sem_int(src, pos, &"E202",
+                    &"cannot `await` through a borrowed value; await consumes the task");
+            }
+        } else if str_eq(&type_head(&inner_ty), &"generic") {
+            let gargs: List<String> = type_args(&inner_ty);
+            if gargs.len() == 2 && str_eq(&gargs[0], &"Task") {
+                result = dup(&gargs[1]);
+                if bare.len() > 0 {
+                    mark_moved(c, &bare);
+                }
+            }
+        }
+        reset_shape(c);
+        return Res { text: result, pos: p };
+    }
     if at_text(src, p, &"-") || at_text(src, p, &"!")
         || at_text(src, p, &"~") {
         var op: String = "-";
@@ -3789,7 +3937,9 @@ fn unify(c: &Checker, pattern: &String, actual: &String,
     }
     var i: Int = 0;
     while i < pa.len() {
-        if str_eq(&type_head(pattern), &"fn-type") && i == 0 {
+        if (str_eq(&type_head(pattern), &"fn-type")
+            || str_eq(&type_head(pattern), &"async-fn-type"))
+            && i == 0 {
             let pp: List<String> = type_args(&pa[0]);
             let ap: List<String> = type_args(&aa[0]);
             var j: Int = 0;
@@ -4050,6 +4200,12 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
             expect_compat(c, src, pos, &"CancelToken",
                           &arg_types[0],
                           &"`spawn_cancellable` token");
+            if c.checking == 1
+                && str_eq(&type_head(&arg_types[1]),
+                          &"async-fn-type") {
+                die_sem_int(src, pos, &"E102",
+                    &"`spawn_cancellable` needs a plain fn() -> T closure; call the async function or closure directly, it already returns a Task");
+            }
             if str_eq(&type_head(&arg_types[1]), &"fn-type") {
                 let args: List<String> = type_args(&arg_types[1]);
                 if args.len() == 2 {
@@ -4064,6 +4220,42 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
     }
     if str_eq(name, &"spawn") {
         arity_check(c, src, pos, 1, &what);
+        if c.checking == 1 && c.arg_types.len() == 1 {
+            // Stage 0: a bare function name is not a spawn
+            // argument (bind it to a variable first).
+            let tok1: Tok = peek_n(src, pos, 1);
+            let tok2: Tok = peek_n(src, pos, 2);
+            if tok1.kind == K_IDENT && str_eq(&tok2.text, &")")
+                && find_in(&c.fn_names, &tok1.text) >= 0
+                && find_local(c, &tok1.text) < 0 {
+                var nmsg: String = "unknown name `";
+                nmsg = nmsg + &tok1.text;
+                nmsg = nmsg + "`";
+                die_sem_int(src, pos, &"E101", &nmsg);
+            }
+            let ahead: String = type_head(&arg_types[0]);
+            if str_eq(&ahead, &"async-fn-type") {
+                die_sem_int(src, pos, &"E102",
+                    &"`spawn` needs a plain fn() -> T closure; call the async function or closure directly, it already returns a Task");
+            }
+            if !str_eq(&ahead, &"fn-type")
+                && !str_eq(&arg_types[0], &"?")
+                && !type_has_tparam(c, &arg_types[0]) {
+                var smsg: String =
+                    "`spawn` needs a fn() -> T closure, found ";
+                smsg = smsg + display_type(&arg_types[0]);
+                die_sem_int(src, pos, &"E102", &smsg);
+            }
+            if str_eq(&ahead, &"fn-type") {
+                let fargs: List<String> =
+                    type_args(&arg_types[0]);
+                if fargs.len() == 2
+                    && type_args(&fargs[0]).len() != 0 {
+                    die_sem_int(src, pos, &"E102",
+                        &"`spawn` needs a fn() -> T closure with no parameters");
+                }
+            }
+        }
         if c.arg_types.len() == 1
             && str_eq(&type_head(&arg_types[0]), &"fn-type") {
             let args: List<String> = type_args(&arg_types[0]);
@@ -4239,6 +4431,10 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
     let owner: String = owner_of(&recv);
     if str_eq(&owner, &"Task") && str_eq(method, &"join") {
         arity_check(c, src, pos, 0, &what);
+        if c.checking == 1 && is_ref_type(recv_type) {
+            die_sem_int(src, pos, &"E202",
+                &"cannot `join` a task through a borrowed value; join consumes the task");
+        }
         if recv_bare.len() > 0 {
             mark_moved(c, recv_bare);
         }
@@ -4374,6 +4570,7 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
             msg = msg + "` is abstract";
             die_sem_int(src, pos, &"E102", &msg);
         }
+        let was_super: Int = c.expr_super;
         c.expr_super = 0;
         let sig: String = dup(&c.meth_sigs[midx]);
         let mtparams: String = dup(&c.meth_tparams[midx]);
@@ -4399,6 +4596,14 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
                 i = i + 1;
             }
             params = rest;
+        }
+        if was_super == 1 && self_owned && c.checking == 1 {
+            var sup_msg: String =
+                "cannot call owning-`self` method `";
+            sup_msg = sup_msg + method;
+            sup_msg = sup_msg
+                + "` through `super`; `super` borrows the current object";
+            die_sem_int(src, pos, &"E104", &sup_msg);
         }
         // Substitute Self and the owner's type parameters.
         // For a generic owner Self is the receiver
@@ -4755,7 +4960,9 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 let fidx: Int = find_in(&c.fn_names, &name);
                 if lidx >= 0 {
                     let lt: String = dup(&c.loc_types[lidx]);
-                    if str_eq(&type_head(&lt), &"fn-type") {
+                    if str_eq(&type_head(&lt), &"fn-type")
+                        || str_eq(&type_head(&lt),
+                                  &"async-fn-type") {
                         let fargs: List<String> = type_args(&lt);
                         let params: List<String> =
                             type_args(&fargs[0]);
@@ -4766,6 +4973,10 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                         check_args(c, src, call_pos, &params,
                                    &empty, &what);
                         ty = dup(&fargs[1]);
+                        if str_eq(&type_head(&lt),
+                                  &"async-fn-type") {
+                            ty = "(generic Task " + ty + ")";
+                        }
                     } else if c.checking == 1
                         && !str_eq(&lt, &"?")
                         && !type_has_tparam(c, &lt) {
@@ -4898,13 +5109,19 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             } else if kind == 3 {
                 ty = method_call_type(c, src, call_pos, &recv_type,
                                       recv_place, &recv_bare, &name);
-            } else if str_eq(&type_head(&callee_type), &"fn-type") {
+            } else if str_eq(&type_head(&callee_type), &"fn-type")
+                || str_eq(&type_head(&callee_type),
+                          &"async-fn-type") {
                 let fargs: List<String> = type_args(&callee_type);
                 let params: List<String> = type_args(&fargs[0]);
                 var empty: List<String> = [];
                 check_args(c, src, call_pos, &params, &empty,
                            &"closure");
                 ty = dup(&fargs[1]);
+                if str_eq(&type_head(&callee_type),
+                          &"async-fn-type") {
+                    ty = "(generic Task " + ty + ")";
+                }
             } else if c.checking == 1
                 && !str_eq(&callee_type, &"?")
                 && !type_has_tparam(c, &callee_type) {
@@ -5073,7 +5290,9 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             }
             let is_fn_field: Bool = at_text(src, p, &"(")
                 && !is_method
-                && str_eq(&type_head(&fty), &"fn-type");
+                && (str_eq(&type_head(&fty), &"fn-type")
+                    || str_eq(&type_head(&fty),
+                              &"async-fn-type"));
             ty = fty;
             reset_shape(c);
             if is_fn_field {
@@ -5128,8 +5347,17 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
     if tok.kind == K_FSTRING {
         return parse_fstring_check(c, src, tok.start, depth);
     }
+    if at_text(src, pos, &"async") {
+        let after_async: Int = expect(src, pos, &"async");
+        if at_text(src, after_async, &"||")
+            || at_text(src, after_async, &"|") {
+            return parse_closure_check(c, src, pos, ns, depth, 1);
+        }
+        return Res { text: "", pos: expected_die(
+            src, after_async, &"closure after `async`") };
+    }
     if at_text(src, pos, &"||") || at_text(src, pos, &"|") {
-        return parse_closure_check(c, src, pos, ns, depth);
+        return parse_closure_check(c, src, pos, ns, depth, 0);
     }
     if tok.kind == K_INT {
         int_value(src, &tok);
@@ -5510,11 +5738,34 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 check_visibility(c, src, pos, &decl,
                                  c.meth_vis[midx], &"method",
                                  &part);
+                // A qualified method/associated function is
+                // not a value in Stage 0; it must be called.
+                if c.checking == 1 && !at_text(src, p, &"(") {
+                    var vmsg: String = "`";
+                    vmsg = vmsg + &name;
+                    vmsg = vmsg + "::";
+                    vmsg = vmsg + &part;
+                    if sig_params(&c.meth_sigs[midx]).len() > 0
+                        && is_ref_type(
+                            &sig_params(&c.meth_sigs[midx])[0]) {
+                        vmsg = vmsg
+                            + "` is a method; call it on a value";
+                    } else {
+                        vmsg = vmsg + "` takes ";
+                        vmsg = vmsg + int_to_string(
+                            sig_params(&c.meth_sigs[midx]).len());
+                        vmsg = vmsg + " argument(s), found 0";
+                    }
+                    die_sem_int(src, pos, &"E102", &vmsg);
+                }
                 var names: List<String> = ["Self"];
                 var values: List<String> = [dup(&decl)];
                 let sig: String = subst_type(&c.meth_sigs[midx],
                                              &names, &values);
-                return Res { text: fn_type_of_sig(&sig), pos: p };
+                return Res {
+                    text: fn_type_of_sig(&sig, c.meth_async[midx]),
+                    pos: p
+                };
             }
             if c.checking == 1 && c.unknown_import == 0
                 && find_in(&c.type_names, &name) < 0
@@ -5533,6 +5784,17 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         c.expr_name = dup(&name);
         let lidx: Int = find_local(c, &name);
         if lidx >= 0 {
+            if c.checking == 1 && c.closure_bounds.len() > 0
+                && lidx
+                    < c.closure_bounds[c.closure_bounds.len() - 1]
+                && is_ref_type(&c.loc_types[lidx]) {
+                var cap_msg: String =
+                    "closure cannot capture borrowed value `";
+                cap_msg = cap_msg + &name;
+                cap_msg = cap_msg
+                    + "`; borrows do not escape their scope";
+                die_sem_int(src, pos, &"E203", &cap_msg);
+            }
             if c.loc_moved[lidx] == 1 {
                 c.last_was_moved = 1;
             }
@@ -5562,8 +5824,20 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         }
         let fidx: Int = find_in(&c.fn_names, &name);
         if fidx >= 0 {
-            return Res { text: fn_type_of_sig(&c.fn_sigs[fidx]),
-                         pos: p };
+            if c.checking == 1
+                && tparam_names(&c.fn_tparams[fidx]).len() > 0
+                && !at_text(src, p, &"(")
+                && !at_text(src, p, &"::") {
+                var gmsg: String = "generic function `";
+                gmsg = gmsg + &name;
+                gmsg = gmsg + "` cannot be used as a value";
+                die_sem_int(src, pos, &"E102", &gmsg);
+            }
+            return Res {
+                text: fn_type_of_sig(&c.fn_sigs[fidx],
+                                     c.fn_async[fidx]),
+                pos: p
+            };
         }
         if is_builtin_name(&name) || str_eq(&name, &"old") {
             return Res { text: "?", pos: p };
@@ -5748,8 +6022,12 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
 }
 
 fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
-                       ns: Bool, depth: Int) -> Res {
+                       ns: Bool, depth: Int,
+                       is_async: Int) -> Res {
     var p: Int = pos;
+    if is_async == 1 {
+        p = expect(src, p, &"async");
+    }
     var param_names: List<String> = [];
     var param_types: List<String> = [];
     let empty_end: Int = eat(src, p, &"||");
@@ -5769,6 +6047,15 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
                 p = type_r.pos;
                 type_text = dup(&type_r.text);
                 validate_type(c, src, pos, &type_text);
+            }
+            if is_async == 1 && c.checking == 1
+                && is_ref_type(&type_text) {
+                var bmsg: String =
+                    "`async closure` cannot take borrowed parameter ";
+                bmsg = bmsg + display_type(&type_text);
+                bmsg = bmsg
+                    + "; arguments move to the spawned thread and the task may outlive the caller";
+                die_sem_int(src, pos, &"E203", &bmsg);
             }
             param_names.push(param_r.text);
             param_types.push(type_text);
@@ -5798,7 +6085,10 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     let saved_pat_borrowed: Int = c.pat_borrowed;
     let saved_gen_kind: Int = c.gen_kind;
     let saved_in_closure: Int = c.in_closure;
+    let saved_in_async: Int = c.in_async;
     c.in_closure = 1;
+    c.closure_bounds.push(saved_locals);
+    c.in_async = is_async;
     c.gen_kind = 0;
     c.loop_depth = 0;
     c.loop_labels = [];
@@ -5832,6 +6122,10 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
         }
     }
     truncate_locals(c, saved_locals);
+    match c.closure_bounds.pop() {
+        Some(_) => { },
+        None => { }
+    };
     c.loc_moved = saved_moved;
     c.cur_ret = saved_ret;
     c.return_count = saved_returns;
@@ -5840,8 +6134,13 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     c.pat_borrowed = saved_pat_borrowed;
     c.gen_kind = saved_gen_kind;
     c.in_closure = saved_in_closure;
+    c.in_async = saved_in_async;
     reset_shape(c);
-    var out: String = "(fn-type (params";
+    var out: String = if is_async == 1 {
+        "(async-fn-type (params"
+    } else {
+        "(fn-type (params"
+    };
     i = 0;
     while i < param_types.len() {
         out = out + " ";
@@ -7982,6 +8281,16 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
             k = k + 1;
         }
     }
+    if header_async(&parts) == 1 && parts.len() > 5 {
+        // Body returns the written T; callers see Task<T>.
+        var written: String = dup(&parts[5]);
+        if owner.len() > 0 {
+            var w_names: List<String> = ["Self"];
+            var w_values: List<String> = [dup(&self_ty_all)];
+            written = subst_type(&written, &w_names, &w_values);
+        }
+        ret = written;
+    }
     c.cur_ret = dup(&ret);
     validate_type(c, src, pos, &ret);
     let saved_locals: Int = c.loc_names.len();
@@ -8039,6 +8348,28 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
             die_sem_int(src, pos, &"E002",
                 &"a `lazy generator fn` cannot implement a trait method; declare it as an inherent method or a free function");
         }
+        if header_async(&parts) == 1 {
+            if ctx == 1 {
+                die_sem_int(src, pos, &"E002",
+                    &"an actor method cannot be `async fn`; the handler runs on the actor thread and replies with its return value");
+            }
+            var ai: Int = 0;
+            while ai < params.len() {
+                if is_ref_type(&params[ai]) {
+                    var amsg: String =
+                        "`async fn` cannot take borrowed parameter `";
+                    if ai < param_names.len() {
+                        amsg = amsg + &param_names[ai];
+                    }
+                    amsg = amsg + ": ";
+                    amsg = amsg + display_type(&params[ai]);
+                    amsg = amsg
+                        + "`; arguments move to the spawned thread and the task may outlive the caller";
+                    die_sem_int(src, pos, &"E203", &amsg);
+                }
+                ai = ai + 1;
+            }
+        }
         if gen_kind == 2 {
             var i2: Int = 0;
             while i2 < params.len() {
@@ -8062,6 +8393,10 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
         let is_ensures: Bool = at_word(src, p, &"ensures");
         let clause_pos: Int = skip_space(src, p);
         if c.checking == 1 {
+            if header_async(&parts) == 1 {
+                die_sem_int(src, clause_pos, &"E002",
+                    &"contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body");
+            }
             if gen_kind == 2 {
                 die_sem_int(src, clause_pos, &"E002",
                     &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
@@ -8116,7 +8451,10 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
     let saved_labels: List<String> = copy_strs(&c.loop_labels);
     c.loop_labels = [];
     c.return_count = 0;
+    let saved_in_async: Int = c.in_async;
+    c.in_async = header_async(&parts);
     var body_r: Res = parse_block(c, src, p, 1);
+    c.in_async = saved_in_async;
     p = body_r.pos;
     if c.checking == 1 {
         if gen_kind > 0 && c.last_block_had_tail == 1 {
@@ -8321,6 +8659,14 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
             let mname: String = dup(&c.meth_names[mi]);
             let msig: String = dup(&c.meth_sigs[mi]);
             if (c.meth_flags[mi] & 1) != 0 {
+                if c.meth_async[mi] == 1 {
+                    var amsg: String = "abstract method `";
+                    amsg = amsg + &mname;
+                    amsg = amsg
+                        + "` cannot be `async`: async methods take `self` by value and cannot dispatch dynamically";
+                    die_sem_int(src, c.meth_pos[mi], &"E102",
+                                &amsg);
+                }
                 if (c.type_flags[oidx] & 5) == 0 {
                     var msg: String = "`abstract` method `";
                     msg = msg + &mname;
@@ -8362,6 +8708,18 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                 let asig: String = dup(&c.meth_sigs[ancestor]);
                 let ask: Int = sig_self_kind(&asig);
                 let msk: Int = sig_self_kind(&msig);
+                if (c.meth_async[mi] == 1
+                    || c.meth_async[ancestor] == 1)
+                    && (ask != 0 || msk != 0) {
+                    var omsg: String = "`";
+                    omsg = omsg + &mname;
+                    omsg = omsg + "` in class `";
+                    omsg = omsg + &owner;
+                    omsg = omsg
+                        + "` cannot override an ancestor method: async methods take `self` by value and cannot dispatch dynamically";
+                    die_sem_int(src, c.meth_pos[mi], &"E102",
+                                &omsg);
+                }
                 if ask == 0 && msk == 0 {
                     if (c.meth_flags[mi] & 4) != 0 {
                         var msg: String = "associated function `";
@@ -8548,6 +8906,35 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
         }
         ii = ii + 1;
     }
+    // Async trait methods must be implemented async, and a
+    // plain trait method must not be implemented async: the
+    // call result alone cannot tell `async fn -> T` from a
+    // plain `fn -> Task<T>`.
+    var tmi: Int = 0;
+    while tmi < c.meth_names.len() {
+        if c.meth_trait[tmi].len() > 0 {
+            let trait_nm: String = dup(&c.meth_trait[tmi]);
+            let meth_nm: String = dup(&c.meth_names[tmi]);
+            let tdecl: Int = find_method(c, &trait_nm, &meth_nm);
+            if tdecl >= 0
+                && c.meth_async[tmi] != c.meth_async[tdecl] {
+                var tmsg: String = "method `";
+                tmsg = tmsg + &c.meth_names[tmi];
+                tmsg = tmsg + "` of trait `";
+                tmsg = tmsg + &c.meth_trait[tmi];
+                if c.meth_async[tdecl] == 1 {
+                    tmsg = tmsg
+                        + "` is `async` in the trait but not in the implementation";
+                } else {
+                    tmsg = tmsg
+                        + "` is not `async` in the trait but is `async` in the implementation";
+                }
+                die_sem_int(src, c.meth_pos[tmi], &"E102",
+                            &tmsg);
+            }
+        }
+        tmi = tmi + 1;
+    }
     return 0;
 }
 
@@ -8585,7 +8972,8 @@ fn collect_size_edges(c: &Checker, t: &String,
         let head: String = type_head(t);
         if !str_eq(&head, &"List") && !str_eq(&head, &"&")
             && !str_eq(&head, &"&mut")
-            && !str_eq(&head, &"fn-type") {
+            && !str_eq(&head, &"fn-type")
+            && !str_eq(&head, &"async-fn-type") {
             let args: List<String> = type_args(t);
             if str_eq(&head, &"generic") {
                 if args.len() > 0
@@ -8697,7 +9085,7 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             let tok: Tok = peek(src, p);
             p = tok.end;
             p = expect(src, p, &";");
-        } else if at_text(src, p, &"fn")
+        } else if at_text(src, p, &"fn") || at_text(src, p, &"async")
             || at_word(src, p, &"generator")
             || at_word(src, p, &"lazy") {
             p = check_fn(c, src, p, &"");
@@ -8714,6 +9102,7 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
                 if at_text(src, p, &"fn")
+                    || at_text(src, p, &"async")
                     || at_word(src, p, &"generator")
                     || at_word(src, p, &"lazy") {
                     p = check_fn_ctx(c, src, p, &owner, 1);
@@ -8878,6 +9267,9 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                 let mflags: Int = mods_flags_of(&mods_r.text);
                 // Peek the method name for trait completeness.
                 var name_pos: Int = p;
+                if at_text(src, name_pos, &"async") {
+                    name_pos = peek(src, name_pos).end;
+                }
                 if at_word(src, name_pos, &"lazy") {
                     name_pos = peek(src, name_pos).end;
                 }
@@ -8935,6 +9327,17 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                 let params: List<String> = sig_params(&parts[3]);
                 var i: Int = 0;
                 while i < params.len() {
+                    if header_async(&parts) == 1
+                        && is_ref_type(&params[i])
+                        && c.checking == 1 {
+                        var bmsg: String =
+                            "`async fn` cannot take borrowed parameter ";
+                        bmsg = bmsg + display_type(&params[i]);
+                        bmsg = bmsg
+                            + "; arguments move to the spawned thread";
+                        die_sem_int(src, item_pos, &"E203",
+                                    &bmsg);
+                    }
                     validate_type(c, src, item_pos, &params[i]);
                     i = i + 1;
                 }
@@ -8965,6 +9368,7 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                         &"checker subset: properties (`get`/`set`) are not supported; check with Stage 0");
                 }
                 if at_text(src, p, &"fn")
+                    || at_text(src, p, &"async")
                     || at_word(src, p, &"generator")
                     || at_word(src, p, &"lazy") {
                     if (mflags & 1) != 0 {
@@ -9076,8 +9480,13 @@ fn main() -> Int {
             return 1;
         }
         let sig: String = dup(&checker.fn_sigs[midx]);
+        let want_ret: String = if checker.fn_async[midx] == 1 {
+            "(generic Task Int)"
+        } else {
+            "Int"
+        };
         if sig_params(&sig).len() != 0
-            || !str_eq(&sig_ret(&sig), &"Int") {
+            || !str_eq(&sig_ret(&sig), &want_ret) {
             print_sem_error(&source, 0, &"E301",
                             &"`main` must be `fn main() -> Int`");
             return 1;

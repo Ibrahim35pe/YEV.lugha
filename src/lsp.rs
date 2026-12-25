@@ -1,24 +1,42 @@
 //! YEV Studio foundation (M9): Language Server Protocol over stdio.
-//! Supports initialize, initialized, shutdown, exit,
-//! textDocument/didOpen + didChange (full and incremental) +
-//! didClose + didSave with publishDiagnostics from the real YEV
-//! checker on the editor buffer, hover, definition, completion,
-//! document symbols, references, rename (with prepareRename),
-//! document formatting, semantic tokens (full and range) and
-//! workspace symbols over open documents.
-//! Positions are UTF-16 code units, per the LSP specification.
+//! Supports the initialize handshake (requests before it are
+//! refused), shutdown/exit, textDocument/didOpen + didChange
+//! (incremental sync, stale versions ignored) + didClose +
+//! didSave with publishDiagnostics (with document version) from
+//! the real YEV checker on the editor buffer, hover, definition,
+//! declaration, type definition, implementation, context-aware
+//! completion (members after `.`, variants after `::`, import
+//! paths, nothing inside strings/comments), signature help,
+//! document/workspace symbols (workspace symbols also scan the
+//! workspace folders on disk), references, rename (with
+//! prepareRename), document highlight, folding ranges, document
+//! links for imports, inlay hints (parameter names and inferred
+//! `let` types), code actions (format-all plus unknown-name
+//! quick fixes), document formatting, and semantic tokens
+//! (full and range, including comments and parameters).
+//! Positions are UTF-16 code units, per the LSP specification;
+//! the negotiated `positionEncoding` is declared as utf-16.
+//! Lint warnings are published as severity-2 diagnostics only
+//! when the client opts in with
+//! `initializationOptions: {"lintDiagnostics": true}`.
 //!
-//! Honest scope: references/rename cover top-level declarations
-//! (fn/struct/enum/trait/const/type) within the one open file,
-//! token-based so strings and comments never match and member
-//! accesses (`x.name`, `Type::name`, `name:` fields) are excluded;
-//! locals, fields, methods and other files are not renamed, and
-//! a local binding that shadows a top-level name is not tracked.
-//! Symbols come from the expanded AST, so a `class` appears as
-//! its struct with methods merged in, and `@derive` methods may
-//! appear under their impl. Formatting refuses metaprogramming
-//! files (see `crate::fmt::META_REFUSAL`) instead of printing
-//! the expansion.
+//! Honest scope: hover/definition resolve top-level
+//! declarations, locals/parameters (scope-aware, so a shadowing
+//! local wins), fields/methods/variants when the receiver type
+//! is known from an annotation or `self` (or the member name is
+//! unique in the file), and top-level declarations in directly
+//! imported files. References/rename cover top-level
+//! declarations, locals, and members whose name is unique in
+//! the file, within the one open file; they are token-based so
+//! strings and comments never match, member accesses are
+//! excluded from top-level renames, and occurrences shadowed
+//! by a local binding are excluded. Cross-file references and
+//! rename, call/type hierarchy, range formatting and a debugger
+//! are not implemented. Symbols come from the expanded AST, so
+//! a `class` appears as its struct with methods merged in, and
+//! `@derive` methods may appear under their impl. Formatting
+//! refuses metaprogramming files (see `crate::fmt::META_REFUSAL`)
+//! instead of printing the expansion.
 //! JSON handling is minimal and dependency-free.
 use std::io::{BufRead, Read, Write};
 
@@ -45,6 +63,18 @@ impl Json {
     fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(n) => n.parse::<f64>().ok().map(|v| v as i64),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -270,8 +300,20 @@ fn send_error(out: &mut impl Write, id: &Json, code: i64, message: &str) {
 }
 
 /// Percent-decode a file:// URI into a filesystem path.
+/// Handles `file:///path`, `file://localhost/path` and
+/// percent-encoded bytes (spaces, Arabic names, ...).
 fn uri_to_path(uri: &str) -> String {
-    let raw = uri.strip_prefix("file://").unwrap_or(uri);
+    let mut raw = uri.strip_prefix("file://").unwrap_or(uri);
+    if let Some(rest) = raw.strip_prefix("localhost/") {
+        raw = rest;
+        // Re-add the leading slash consumed with the host.
+        let decoded = percent_decode(&format!("/{raw}"));
+        return decoded;
+    }
+    percent_decode(raw)
+}
+
+fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -290,6 +332,22 @@ fn uri_to_path(uri: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// Percent-encode a filesystem path as a file:// URI, so an
+/// imported file with spaces or Arabic in its name gets the
+/// same URI the editor would use for it.
+fn path_to_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// UTF-16 code-unit column for a 1-based char column on `line_text`.
@@ -313,7 +371,38 @@ fn char_index_at_utf16(line_text: &str, utf16_offset: usize) -> usize {
     line_text.chars().count()
 }
 
-fn publish_diagnostics(out: &mut impl Write, uri: &str, source: &str) -> Vec<String> {
+/// Width (UTF-16 units) of the token starting at a 1-based char
+/// column: identifiers/keywords/numbers get their full width so
+/// the editor underlines the whole token, never splitting a
+/// surrogate pair and never running past the end of the line.
+fn diag_width(line_text: &str, char_col_1based: usize) -> usize {
+    let chars: Vec<char> = line_text.chars().collect();
+    let start = char_col_1based.saturating_sub(1);
+    let Some(&first) = chars.get(start) else {
+        return 0;
+    };
+    if first.is_alphanumeric() || first == '_' {
+        let mut width = 0usize;
+        for c in &chars[start..] {
+            if c.is_alphanumeric() || *c == '_' {
+                width += c.len_utf16();
+            } else {
+                break;
+            }
+        }
+        width.max(1)
+    } else {
+        first.len_utf16()
+    }
+}
+
+fn publish_diagnostics(
+    out: &mut impl Write,
+    uri: &str,
+    source: &str,
+    version: Option<i64>,
+    lint: bool,
+) -> Vec<String> {
     let path = uri_to_path(uri);
     // Diagnostics come from the editor buffer, never the disk copy.
     let errors = crate::check_source_files(&path, source);
@@ -327,7 +416,7 @@ fn publish_diagnostics(out: &mut impl Write, uri: &str, source: &str) -> Vec<Str
             let group_uri = if file == path {
                 uri.to_string()
             } else if file.starts_with('/') {
-                format!("file://{file}")
+                path_to_uri(file)
             } else {
                 file.to_string()
             };
@@ -344,36 +433,55 @@ fn publish_diagnostics(out: &mut impl Write, uri: &str, source: &str) -> Vec<Str
             source
         } else {
             file_source = std::fs::read_to_string(&fd.file).unwrap_or_default();
-            // Leak is avoided by computing the column inline below;
-            // keep the string alive via a shadow binding.
-            let line_text = file_source.lines().nth(line).unwrap_or("");
-            let col = utf16_col(line_text, d.span.col);
-            let idx = ensure_group(&mut groups, &fd.file);
-            groups[idx].2.push(format!(
-                "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":{col}}},\"end\":{{\"line\":{line},\"character\":{}}}}},\"severity\":1,\"code\":\"{}\",\"source\":\"yevc\",\"message\":\"{}\"}}",
-                col + 1,
-                d.code,
-                json_escape(&d.message)
-            ));
-            continue;
+            &file_source
         };
         let line_text = text.lines().nth(line).unwrap_or("");
         let col = utf16_col(line_text, d.span.col);
+        let width = diag_width(line_text, d.span.col);
         let idx = ensure_group(&mut groups, &fd.file);
         groups[idx].2.push(format!(
             "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":{col}}},\"end\":{{\"line\":{line},\"character\":{}}}}},\"severity\":1,\"code\":\"{}\",\"source\":\"yevc\",\"message\":\"{}\"}}",
-            col + 1,
+            col + width,
             d.code,
             json_escape(&d.message)
         ));
     }
+    // Opt-in lint warnings (severity 2) on a clean check, from
+    // the same linter as `yevc lint`, over this file's AST.
+    if lint && errors.is_empty() {
+        if let Some(prog) = parse_doc(source) {
+            let idx = ensure_group(&mut groups, &path);
+            for w in crate::tools::lint(&prog) {
+                let line = w.line.saturating_sub(1);
+                let line_text = source.lines().nth(line).unwrap_or("");
+                let col = utf16_col(line_text, w.col);
+                let width = diag_width(line_text, w.col).max(1);
+                groups[idx].2.push(format!(
+                    "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":{col}}},\"end\":{{\"line\":{line},\"character\":{}}}}},\"severity\":2,\"code\":\"lint\",\"source\":\"yev-lint\",\"message\":\"{}\"}}",
+                    col + width,
+                    json_escape(&w.message)
+                ));
+            }
+        }
+    }
+    let version_json = match version {
+        Some(v) => format!(",\"version\":{v}"),
+        None => String::new(),
+    };
     let mut published = Vec::new();
     for (_, group_uri, diags) in groups {
         published.push(group_uri.clone());
+        // The version belongs to the root document only.
+        let empty = String::new();
+        let v = if group_uri == uri {
+            &version_json
+        } else {
+            &empty
+        };
         send(
             out,
             &format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\"{v},\"diagnostics\":[{}]}}}}",
                 json_escape(&group_uri),
                 diags.join(",")
             ),
@@ -389,12 +497,21 @@ fn publish_and_clear_stale(
     published: &mut std::collections::HashMap<String, Vec<String>>,
     uri: &str,
     source: &str,
+    version: Option<i64>,
+    lint: bool,
 ) {
-    let now = publish_diagnostics(out, uri, source);
+    let now = publish_diagnostics(out, uri, source, version, lint);
     if let Some(before) = published.get(uri) {
         for old in before {
             if !now.contains(old) {
-                publish_empty(out, old);
+                // Do not clear a file another open document still
+                // publishes diagnostics for.
+                let still_used = published
+                    .iter()
+                    .any(|(owner, uris)| owner != uri && uris.contains(old));
+                if !still_used {
+                    publish_empty(out, old);
+                }
             }
         }
     }
@@ -411,54 +528,14 @@ fn publish_empty(out: &mut impl Write, uri: &str) {
     );
 }
 
-/// Word at an LSP position (line, UTF-16 character).
+/// Word at an LSP position (line, UTF-16 character). Empty
+/// when the cursor is not on or immediately after a word —
+/// a position past the end of the line or in whitespace must
+/// not resolve to whatever word happens to be last on the line.
 fn word_at(source: &str, line: usize, character_utf16: usize) -> String {
-    let Some(text) = source.lines().nth(line) else {
-        return String::new();
-    };
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-    let mut idx = char_index_at_utf16(text, character_utf16).min(chars.len() - 1);
-    if !(chars[idx].is_alphanumeric() || chars[idx] == '_') {
-        if idx > 0 && (chars[idx - 1].is_alphanumeric() || chars[idx - 1] == '_') {
-            idx -= 1;
-        } else {
-            return String::new();
-        }
-    }
-    let mut start = idx;
-    while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
-        start -= 1;
-    }
-    let mut end = idx;
-    while end + 1 < chars.len() && (chars[end + 1].is_alphanumeric() || chars[end + 1] == '_') {
-        end += 1;
-    }
-    chars[start..=end].iter().collect()
-}
-
-/// Find a declaration for `name`: (line, UTF-16 col, signature text).
-fn find_decl(source: &str, name: &str) -> Option<(usize, usize, String)> {
-    for (i, line) in source.lines().enumerate() {
-        let trimmed = line.trim_start();
-        for kw in ["fn ", "struct ", "enum ", "trait ", "const ", "type "] {
-            if let Some(rest) = trimmed.strip_prefix(kw) {
-                let decl_name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if decl_name == name {
-                    let byte_col = line.find(name).unwrap_or(0);
-                    let char_col = line[..byte_col].chars().count() + 1;
-                    let sig = trimmed.trim_end_matches('{').trim().to_string();
-                    return Some((i, utf16_col(line, char_col), sig));
-                }
-            }
-        }
-    }
-    None
+    word_range_at(source, line, character_utf16)
+        .map(|(w, _, _)| w)
+        .unwrap_or_default()
 }
 
 /// Byte offset of an LSP position in `source`.
@@ -611,12 +688,53 @@ const BUILTINS: &[&str] = &[
     "class_name",
 ];
 
+struct Doc {
+    text: String,
+    version: Option<i64>,
+}
+
+fn param_uri(params: &Json) -> String {
+    params
+        .get("textDocument")
+        .and_then(|d| d.get("uri"))
+        .and_then(|u| u.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn param_position(params: &Json) -> (usize, usize) {
+    let position = params.get("position");
+    (
+        position
+            .and_then(|p| p.get("line"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(0),
+        position
+            .and_then(|p| p.get("character"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(0),
+    )
+}
+
+fn send_result(out: &mut impl Write, id: &Json, result: &str) {
+    send(
+        out,
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}",
+            id.to_compact()
+        ),
+    );
+}
+
 pub fn run() -> std::process::ExitCode {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut out = std::io::stdout().lock();
-    let mut docs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut docs: std::collections::HashMap<String, Doc> = std::collections::HashMap::new();
+    let mut initialized = false;
     let mut shutdown = false;
+    let mut roots: Vec<String> = Vec::new();
+    let mut lint_diagnostics = false;
     let mut published: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     loop {
@@ -649,6 +767,10 @@ pub fn run() -> std::process::ExitCode {
         let Some(len) = content_length else {
             return std::process::ExitCode::from(1);
         };
+        // Refuse absurd frame sizes instead of allocating them.
+        if len > 64 * 1024 * 1024 {
+            return std::process::ExitCode::from(1);
+        }
         let mut buf = vec![0u8; len];
         if reader.read_exact(&mut buf).is_err() {
             return std::process::ExitCode::from(1);
@@ -678,15 +800,59 @@ pub fn run() -> std::process::ExitCode {
             }
             continue;
         }
+        // LSP lifecycle: nothing but `initialize` (and `exit`)
+        // may be served before the handshake.
+        if !initialized && method != "initialize" && method != "exit" {
+            if let Some(id) = &id {
+                send_error(
+                    &mut out,
+                    id,
+                    -32002,
+                    "server not initialized: send initialize first",
+                );
+            }
+            continue;
+        }
         let params = msg.get("params").cloned().unwrap_or(Json::Null);
+        // Buffer texts by URI, for import resolution.
+        let doc_texts = |docs: &std::collections::HashMap<String, Doc>| {
+            docs.iter()
+                .map(|(uri, doc)| (uri.clone(), doc.text.clone()))
+                .collect::<std::collections::HashMap<String, String>>()
+        };
         match method.as_str() {
             "initialize" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
-                send(
+                if initialized {
+                    send_error(&mut out, &id, -32600, "server already initialized");
+                    continue;
+                }
+                initialized = true;
+                // Workspace roots for workspace/symbol disk scan.
+                if let Some(Json::Arr(folders)) = params.get("workspaceFolders") {
+                    for folder in folders {
+                        if let Some(uri) = folder.get("uri").and_then(|u| u.as_str()) {
+                            roots.push(uri_to_path(uri));
+                        }
+                    }
+                }
+                if roots.is_empty() {
+                    if let Some(uri) = params.get("rootUri").and_then(|u| u.as_str()) {
+                        roots.push(uri_to_path(uri));
+                    } else if let Some(path) = params.get("rootPath").and_then(|u| u.as_str()) {
+                        roots.push(path.to_string());
+                    }
+                }
+                lint_diagnostics = params
+                    .get("initializationOptions")
+                    .and_then(|o| o.get("lintDiagnostics"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                send_result(
                     &mut out,
+                    &id,
                     &format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"documentSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentFormattingProvider\":true,\"workspaceSymbolProvider\":true,\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"property\",\"enumMember\",\"string\",\"number\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]}},\"full\":true,\"range\":true}}}},\"serverInfo\":{{\"name\":\"yev-lsp\",\"version\":\"{}\"}}}}}}",
-                        id.to_compact(),
+                        "{{\"capabilities\":{{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{{\"openClose\":true,\"change\":2,\"save\":{{\"includeText\":true}}}},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\"\\\"\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentHighlightProvider\":true,\"documentFormattingProvider\":true,\"foldingRangeProvider\":true,\"documentLinkProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"source.formatAll\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"property\",\"enumMember\",\"string\",\"number\",\"comment\",\"parameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]}},\"full\":true,\"range\":true}}}},\"serverInfo\":{{\"name\":\"yev-lsp\",\"version\":\"{}\"}}}}",
                         crate::VERSION
                     ),
                 );
@@ -695,13 +861,7 @@ pub fn run() -> std::process::ExitCode {
             "shutdown" => {
                 shutdown = true;
                 if let Some(id) = &id {
-                    send(
-                        &mut out,
-                        &format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}",
-                            id.to_compact()
-                        ),
-                    );
+                    send_result(&mut out, id, "null");
                 }
             }
             "exit" => {
@@ -713,27 +873,43 @@ pub fn run() -> std::process::ExitCode {
             }
             "textDocument/didOpen" => {
                 let doc = params.get("textDocument");
-                let uri = doc
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let uri = param_uri(&params);
                 let source = doc
                     .and_then(|d| d.get("text"))
                     .and_then(|t| t.as_str())
                     .unwrap_or_default()
                     .to_string();
-                docs.insert(uri.clone(), source.clone());
-                publish_and_clear_stale(&mut out, &mut published, &uri, &source);
+                let version = doc.and_then(|d| d.get("version")).and_then(|v| v.as_i64());
+                docs.insert(
+                    uri.clone(),
+                    Doc {
+                        text: source.clone(),
+                        version,
+                    },
+                );
+                publish_and_clear_stale(
+                    &mut out,
+                    &mut published,
+                    &uri,
+                    &source,
+                    version,
+                    lint_diagnostics,
+                );
             }
             "textDocument/didChange" => {
-                let uri = params
+                let uri = param_uri(&params);
+                let version = params
                     .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let mut source = docs.get(&uri).cloned().unwrap_or_default();
+                    .and_then(|d| d.get("version"))
+                    .and_then(|v| v.as_i64());
+                // Ignore stale or replayed versions: applying a
+                // ranged edit twice would corrupt the buffer.
+                if let (Some(new), Some(old)) = (version, docs.get(&uri).and_then(|d| d.version)) {
+                    if new <= old {
+                        continue;
+                    }
+                }
+                let mut source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
                 if let Some(Json::Arr(changes)) = params.get("contentChanges") {
                     for change in changes {
                         if let Some(next) = apply_change(&source, change) {
@@ -741,236 +917,349 @@ pub fn run() -> std::process::ExitCode {
                         }
                     }
                 }
-                docs.insert(uri.clone(), source.clone());
-                publish_and_clear_stale(&mut out, &mut published, &uri, &source);
+                docs.insert(
+                    uri.clone(),
+                    Doc {
+                        text: source.clone(),
+                        version: version.or_else(|| docs.get(&uri).and_then(|d| d.version)),
+                    },
+                );
+                publish_and_clear_stale(
+                    &mut out,
+                    &mut published,
+                    &uri,
+                    &source,
+                    version,
+                    lint_diagnostics,
+                );
             }
             "textDocument/didSave" => {
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let uri = param_uri(&params);
+                let version = docs.get(&uri).and_then(|d| d.version);
                 let source = params
                     .get("text")
                     .and_then(|t| t.as_str())
                     .map(|s| s.to_string())
-                    .or_else(|| docs.get(&uri).cloned())
+                    .or_else(|| docs.get(&uri).map(|d| d.text.clone()))
                     .unwrap_or_default();
-                docs.insert(uri.clone(), source.clone());
-                publish_and_clear_stale(&mut out, &mut published, &uri, &source);
+                docs.insert(
+                    uri.clone(),
+                    Doc {
+                        text: source.clone(),
+                        version,
+                    },
+                );
+                publish_and_clear_stale(
+                    &mut out,
+                    &mut published,
+                    &uri,
+                    &source,
+                    version,
+                    lint_diagnostics,
+                );
             }
             "textDocument/didClose" => {
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let uri = param_uri(&params);
                 docs.remove(&uri);
                 if let Some(uris) = published.remove(&uri) {
                     for old in &uris {
                         if old != &uri {
-                            publish_empty(&mut out, old);
+                            let still_used = published.values().any(|v| v.contains(old));
+                            if !still_used {
+                                publish_empty(&mut out, old);
+                            }
                         }
                     }
                 }
                 publish_empty(&mut out, &uri);
             }
-            "textDocument/hover" | "textDocument/definition" => {
+            "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/declaration"
+            | "textDocument/typeDefinition"
+            | "textDocument/implementation" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let position = params.get("position");
-                let line = position
-                    .and_then(|p| p.get("line"))
-                    .and_then(|v| v.as_usize())
-                    .unwrap_or(0);
-                let character = position
-                    .and_then(|p| p.get("character"))
-                    .and_then(|v| v.as_usize())
-                    .unwrap_or(0);
-                let source = docs.get(&uri).cloned().unwrap_or_default();
-                let word = word_at(&source, line, character);
-                let decl = find_decl(&source, &word);
-                if method == "textDocument/hover" {
-                    let result = match &decl {
-                        Some((_, _, sig)) => format!(
-                            "{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"```yev\\n{}\\n```\"}}}}",
-                            json_escape(sig)
-                        ),
-                        None if BUILTINS.contains(&word.as_str()) => format!(
-                            "{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"YEV builtin `{}`\"}}}}",
-                            json_escape(&word)
-                        ),
-                        None => "null".to_string(),
-                    };
-                    send(
-                        &mut out,
-                        &format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}",
-                            id.to_compact()
-                        ),
-                    );
-                } else {
-                    let result = match &decl {
-                        Some((dline, dcol, _)) => format!(
-                            "{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{dline},\"character\":{dcol}}},\"end\":{{\"line\":{dline},\"character\":{}}}}}}}",
-                            json_escape(&uri),
-                            dcol + word.chars().map(|c| c.len_utf16()).sum::<usize>()
-                        ),
-                        None => "null".to_string(),
-                    };
-                    send(
-                        &mut out,
-                        &format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}",
-                            id.to_compact()
-                        ),
-                    );
+                let uri = param_uri(&params);
+                let (line, character) = param_position(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let texts = doc_texts(&docs);
+                let resolved = resolve_at(&source, &uri, &texts, line, character);
+                match method.as_str() {
+                    "textDocument/hover" => {
+                        let result = match &resolved {
+                            Some((_, start, end, r)) => {
+                                let mut value = format!("```yev\n{}\n```", r.detail);
+                                if r.uri.is_none() && !r.is_builtin {
+                                    let docs_text = doc_comment(&source, r.name_span);
+                                    if !docs_text.is_empty() {
+                                        value.push_str("\n\n");
+                                        value.push_str(&docs_text);
+                                    }
+                                }
+                                format!(
+                                    "{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}},\"range\":{}}}",
+                                    json_escape(&value),
+                                    range_json(*start, *end)
+                                )
+                            }
+                            None => "null".to_string(),
+                        };
+                        send_result(&mut out, &id, &result);
+                    }
+                    "textDocument/definition" | "textDocument/declaration" => {
+                        let result = match &resolved {
+                            Some((_, _, _, r)) if !r.is_builtin => {
+                                let target_source = r.target_source.as_deref().unwrap_or(&source);
+                                let start = span_pos(target_source, r.name_span);
+                                let end = span_end_pos(target_source, r.name_span, &r.name);
+                                format!(
+                                    "{{\"uri\":\"{}\",\"range\":{}}}",
+                                    json_escape(r.uri.as_deref().unwrap_or(&uri)),
+                                    range_json(start, end)
+                                )
+                            }
+                            _ => "null".to_string(),
+                        };
+                        send_result(&mut out, &id, &result);
+                    }
+                    "textDocument/typeDefinition" => {
+                        // The type of the resolved symbol (or the
+                        // symbol itself when it is a type).
+                        let type_name = resolved.as_ref().and_then(|(_, _, _, r)| {
+                            if matches!(r.kind, 23 | 10 | 11 | 5) && r.is_top {
+                                Some(r.name.clone())
+                            } else {
+                                r.ty_name.clone()
+                            }
+                        });
+                        let result = match type_name {
+                            Some(name) => {
+                                let decl = all_decls(&source)
+                                    .into_iter()
+                                    .find(|d| d.is_top && d.name == name)
+                                    .map(|d| (uri.clone(), source.clone(), d))
+                                    .or_else(|| {
+                                        imported_decl(&source, &uri, &texts, &name).map(|r| {
+                                            (
+                                                r.uri.clone().unwrap_or_else(|| uri.clone()),
+                                                r.target_source.clone().unwrap_or_default(),
+                                                DeclInfo {
+                                                    name: r.name.clone(),
+                                                    kind: r.kind,
+                                                    name_span: r.name_span,
+                                                    detail: r.detail.clone(),
+                                                    container: None,
+                                                    params: Vec::new(),
+                                                    ty_name: None,
+                                                    is_top: true,
+                                                },
+                                            )
+                                        })
+                                    });
+                                match decl {
+                                    Some((decl_uri, decl_source, d)) => format!(
+                                        "{{\"uri\":\"{}\",\"range\":{}}}",
+                                        json_escape(&decl_uri),
+                                        range_json(
+                                            span_pos(&decl_source, d.name_span),
+                                            span_end_pos(&decl_source, d.name_span, &d.name)
+                                        )
+                                    ),
+                                    None => "null".to_string(),
+                                }
+                            }
+                            None => "null".to_string(),
+                        };
+                        send_result(&mut out, &id, &result);
+                    }
+                    _ => {
+                        // implementation: trait -> impl blocks,
+                        // trait method -> implementing methods.
+                        let mut locations: Vec<String> = Vec::new();
+                        if let Some((word, _, _, r)) = &resolved {
+                            if let Some(prog) = parse_doc(&source) {
+                                for item in &prog.items {
+                                    if let Item::Impl(im) = item {
+                                        if r.kind == 11
+                                            && im.trait_name.as_deref() == Some(word.as_str())
+                                        {
+                                            if let Some(span) =
+                                                name_token_span(&source, word, im.span)
+                                            {
+                                                locations.push(format!(
+                                                    "{{\"uri\":\"{}\",\"range\":{}}}",
+                                                    json_escape(&uri),
+                                                    range_json(
+                                                        span_pos(&source, span),
+                                                        span_end_pos(&source, span, word)
+                                                    )
+                                                ));
+                                            }
+                                        }
+                                        if r.container.is_some()
+                                            && im.trait_name.as_deref() == r.container.as_deref()
+                                        {
+                                            for m in &im.methods {
+                                                if &m.name == word {
+                                                    if let Some(span) =
+                                                        name_token_span(&source, word, m.span)
+                                                    {
+                                                        locations.push(format!(
+                                                            "{{\"uri\":\"{}\",\"range\":{}}}",
+                                                            json_escape(&uri),
+                                                            range_json(
+                                                                span_pos(&source, span),
+                                                                span_end_pos(&source, span, word)
+                                                            )
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        send_result(&mut out, &id, &format!("[{}]", locations.join(",")));
+                    }
                 }
             }
             "textDocument/completion" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let source = docs.get(&uri).cloned().unwrap_or_default();
-                let mut items: Vec<String> = Vec::new();
-                for kw in KEYWORDS {
-                    items.push(format!("{{\"label\":\"{kw}\",\"kind\":14}}"));
-                }
-                for b in BUILTINS {
-                    items.push(format!(
-                        "{{\"label\":\"{b}\",\"kind\":3,\"detail\":\"YEV builtin\"}}"
-                    ));
-                }
-                for line in source.lines() {
-                    let trimmed = line.trim_start();
-                    for kw in ["fn ", "struct ", "enum ", "trait ", "const "] {
-                        if let Some(rest) = trimmed.strip_prefix(kw) {
-                            let name: String = rest
-                                .chars()
-                                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                                .collect();
-                            if !name.is_empty() {
-                                items.push(format!(
-                                    "{{\"label\":\"{}\",\"kind\":3,\"detail\":\"{}\"}}",
-                                    json_escape(&name),
-                                    json_escape(trimmed.trim_end_matches('{').trim())
-                                ));
-                            }
-                        }
-                    }
-                }
-                send(
+                let uri = param_uri(&params);
+                let (line, character) = param_position(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let items = completion_items(&source, &uri, line, character);
+                send_result(
                     &mut out,
-                    &format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
-                        id.to_compact(),
-                        items.join(",")
-                    ),
+                    &id,
+                    &format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(",")),
                 );
+            }
+            "textDocument/signatureHelp" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let (line, character) = param_position(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let texts = doc_texts(&docs);
+                let result = signature_help(&source, &uri, &texts, line, character)
+                    .unwrap_or_else(|| "null".to_string());
+                send_result(&mut out, &id, &result);
             }
             "textDocument/documentSymbol" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let source = docs.get(&uri).cloned().unwrap_or_default();
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
                 let symbols = document_symbols(&source)
                     .iter()
                     .map(|s| s.to_json())
                     .collect::<Vec<_>>()
                     .join(",");
-                send(
-                    &mut out,
-                    &format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{symbols}]}}",
-                        id.to_compact()
-                    ),
-                );
+                send_result(&mut out, &id, &format!("[{symbols}]"));
             }
-            "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename" => {
+            "textDocument/references"
+            | "textDocument/prepareRename"
+            | "textDocument/rename"
+            | "textDocument/documentHighlight" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let position = params.get("position");
-                let line = position
-                    .and_then(|p| p.get("line"))
-                    .and_then(|v| v.as_usize())
-                    .unwrap_or(0);
-                let character = position
-                    .and_then(|p| p.get("character"))
-                    .and_then(|v| v.as_usize())
-                    .unwrap_or(0);
-                let source = docs.get(&uri).cloned().unwrap_or_default();
-                let word = word_range_at(&source, line, character);
-                let decl = word.as_ref().and_then(|(w, _, _)| {
-                    top_level_decls(&source)
-                        .into_iter()
-                        .find(|(n, _, _, _)| n == w)
-                });
+                let uri = param_uri(&params);
+                let (line, character) = param_position(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let texts = doc_texts(&docs);
+                let resolved = resolve_at(&source, &uri, &texts, line, character);
+                // Occurrence set for the resolved symbol, when
+                // it lives in this file and is safe to touch.
+                let occurrence_set = |include_declaration: bool| -> Option<Vec<(Pos, Pos)>> {
+                    let (_, _, _, r) = resolved.as_ref()?;
+                    if r.is_builtin || r.uri.is_some() {
+                        return None;
+                    }
+                    if r.is_local {
+                        let local = r.local.as_ref()?;
+                        Some(local_occurrences(&source, local, include_declaration))
+                    } else if r.is_top {
+                        Some(occurrences(
+                            &source,
+                            &r.name,
+                            r.name_span,
+                            include_declaration,
+                        ))
+                    } else if unique_member(&source, &r.name) {
+                        Some(member_occurrences(
+                            &source,
+                            &r.name,
+                            r.name_span,
+                            include_declaration,
+                        ))
+                    } else {
+                        None
+                    }
+                };
                 match method.as_str() {
                     "textDocument/references" => {
                         let include_declaration = params
                             .get("context")
                             .and_then(|c| c.get("includeDeclaration"))
                             != Some(&Json::Bool(false));
-                        let locations = match (&word, &decl) {
-                            (Some((w, _, _)), Some((_, _, decl_span, _))) => {
-                                occurrences(&source, w, *decl_span, include_declaration)
-                                    .iter()
-                                    .map(|(s, e)| {
-                                        format!(
-                                            "{{\"uri\":\"{}\",\"range\":{}}}",
-                                            json_escape(&uri),
-                                            range_json(*s, *e)
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            }
-                            _ => String::new(),
-                        };
-                        send(
-                            &mut out,
-                            &format!(
-                                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{locations}]}}",
-                                id.to_compact()
-                            ),
-                        );
+                        let locations = occurrence_set(include_declaration)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|(s, e)| {
+                                format!(
+                                    "{{\"uri\":\"{}\",\"range\":{}}}",
+                                    json_escape(&uri),
+                                    range_json(*s, *e)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        send_result(&mut out, &id, &format!("[{locations}]"));
+                    }
+                    "textDocument/documentHighlight" => {
+                        let toks = tokens_of(&source);
+                        let highlights = occurrence_set(true)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|(s, e)| {
+                                // Write when followed by an
+                                // assignment operator or when the
+                                // occurrence is the declaration.
+                                let is_decl = resolved.as_ref().is_some_and(|(_, _, _, r)| {
+                                    span_pos(&source, r.name_span) == *s
+                                });
+                                let write = is_decl
+                                    || toks.iter().any(|t| {
+                                        span_pos(&source, t.span) == *e
+                                            && matches!(
+                                                t.tok,
+                                                Tok::Eq
+                                                    | Tok::PlusEq
+                                                    | Tok::MinusEq
+                                                    | Tok::StarEq
+                                                    | Tok::SlashEq
+                                                    | Tok::PercentEq
+                                            )
+                                    });
+                                format!(
+                                    "{{\"range\":{},\"kind\":{}}}",
+                                    range_json(*s, *e),
+                                    if write { 3 } else { 2 }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        send_result(&mut out, &id, &format!("[{highlights}]"));
                     }
                     "textDocument/prepareRename" => {
-                        let result = match (&word, &decl) {
-                            (Some((w, s, e)), Some(_)) => format!(
+                        let result = match (&resolved, occurrence_set(true)) {
+                            (Some((word, start, end, _)), Some(_)) => format!(
                                 "{{\"range\":{},\"placeholder\":\"{}\"}}",
-                                range_json(*s, *e),
-                                json_escape(w)
+                                range_json(*start, *end),
+                                json_escape(word)
                             ),
                             _ => "null".to_string(),
                         };
-                        send(
-                            &mut out,
-                            &format!(
-                                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}",
-                                id.to_compact()
-                            ),
-                        );
+                        send_result(&mut out, &id, &result);
                     }
                     _ => {
                         // textDocument/rename
@@ -979,31 +1268,33 @@ pub fn run() -> std::process::ExitCode {
                             .and_then(|n| n.as_str())
                             .unwrap_or_default()
                             .to_string();
-                        match (&word, &decl) {
-                            (Some((w, _, _)), Some((_, _, decl_span, _))) => {
-                                match valid_new_name(&new_name, &source, w) {
+                        match (&resolved, occurrence_set(true)) {
+                            (Some((word, _, _, r)), Some(occs)) => {
+                                let validation = if r.is_local {
+                                    valid_local_name(&new_name, &source, r)
+                                } else if r.is_top {
+                                    valid_new_name(&new_name, &source, word)
+                                } else {
+                                    valid_member_name(&new_name, &source, r)
+                                };
+                                match validation {
                                     Ok(()) => {
-                                        let edits = occurrences(
-                                            &source,
-                                            w,
-                                            *decl_span,
-                                            true,
-                                        )
-                                        .iter()
-                                        .map(|(s, e)| {
-                                            format!(
-                                                "{{\"range\":{},\"newText\":\"{}\"}}",
-                                                range_json(*s, *e),
-                                                json_escape(&new_name)
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(",");
-                                        send(
+                                        let edits = occs
+                                            .iter()
+                                            .map(|(s, e)| {
+                                                format!(
+                                                    "{{\"range\":{},\"newText\":\"{}\"}}",
+                                                    range_json(*s, *e),
+                                                    json_escape(&new_name)
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(",");
+                                        send_result(
                                             &mut out,
+                                            &id,
                                             &format!(
-                                                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"changes\":{{\"{}\":[{edits}]}}}}}}",
-                                                id.to_compact(),
+                                                "{{\"changes\":{{\"{}\":[{edits}]}}}}",
                                                 json_escape(&uri)
                                             ),
                                         );
@@ -1013,11 +1304,25 @@ pub fn run() -> std::process::ExitCode {
                                     }
                                 }
                             }
+                            (Some((_, _, _, r)), None) if r.uri.is_some() => send_error(
+                                &mut out,
+                                &id,
+                                -32602,
+                                "rename across files is not supported; rename it in the file that declares it",
+                            ),
+                            (Some((_, _, _, r)), None) if !r.is_top && !r.is_local => {
+                                send_error(
+                                    &mut out,
+                                    &id,
+                                    -32602,
+                                    "this member name is used by more than one type in this file, so renaming it here could touch the wrong type",
+                                )
+                            }
                             _ => send_error(
                                 &mut out,
                                 &id,
                                 -32602,
-                                "rename is only supported for top-level declarations (fn/struct/enum/trait/const/type) in this file",
+                                "rename is supported for top-level declarations, locals and unique members in this file",
                             ),
                         }
                     }
@@ -1025,13 +1330,19 @@ pub fn run() -> std::process::ExitCode {
             }
             "textDocument/formatting" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let source = docs.get(&uri).cloned().unwrap_or_default();
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                // FormattingOptions: tabSize / insertSpaces.
+                let options = params.get("options");
+                let tab_size = options
+                    .and_then(|o| o.get("tabSize"))
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(4)
+                    .clamp(1, 16);
+                let insert_spaces = options
+                    .and_then(|o| o.get("insertSpaces"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 match parse_doc(&source) {
                     None => send_error(
                         &mut out,
@@ -1044,43 +1355,24 @@ pub fn run() -> std::process::ExitCode {
                     }
                     Some(prog) => {
                         let formatted = crate::fmt::format_program_with_source(&prog, &source);
+                        let formatted = reindent(&formatted, tab_size, insert_spaces);
                         let result = if formatted == source {
                             "[]".to_string()
                         } else {
-                            let end = if source.ends_with('\n') || source.is_empty() {
-                                (source.matches('\n').count(), 0)
-                            } else {
-                                let last = source.lines().last().unwrap_or("");
-                                (
-                                    source.lines().count() - 1,
-                                    last.chars().map(|c| c.len_utf16()).sum(),
-                                )
-                            };
                             format!(
                                 "[{{\"range\":{},\"newText\":\"{}\"}}]",
-                                range_json((0, 0), end),
+                                range_json((0, 0), doc_end_pos(&source)),
                                 json_escape(&formatted)
                             )
                         };
-                        send(
-                            &mut out,
-                            &format!(
-                                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}",
-                                id.to_compact()
-                            ),
-                        );
+                        send_result(&mut out, &id, &result);
                     }
                 }
             }
             "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|d| d.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let source = docs.get(&uri).cloned().unwrap_or_default();
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
                 let range = if method.ends_with("/range") {
                     let r = params.get("range");
                     let lo = r
@@ -1102,13 +1394,67 @@ pub fn run() -> std::process::ExitCode {
                     .map(|n| n.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
-                send(
+                send_result(&mut out, &id, &format!("{{\"data\":[{data}]}}"));
+            }
+            "textDocument/foldingRange" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                send_result(
                     &mut out,
-                    &format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"data\":[{data}]}}}}",
-                        id.to_compact()
-                    ),
+                    &id,
+                    &format!("[{}]", folding_ranges(&source).join(",")),
                 );
+            }
+            "textDocument/documentLink" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let texts = doc_texts(&docs);
+                send_result(
+                    &mut out,
+                    &id,
+                    &format!("[{}]", document_links(&source, &uri, &texts).join(",")),
+                );
+            }
+            "textDocument/inlayHint" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let r = params.get("range");
+                let range = r.map(|r| {
+                    (
+                        r.get("start")
+                            .and_then(|p| p.get("line"))
+                            .and_then(|v| v.as_usize())
+                            .unwrap_or(0),
+                        r.get("end")
+                            .and_then(|p| p.get("line"))
+                            .and_then(|v| v.as_usize())
+                            .unwrap_or(usize::MAX),
+                    )
+                });
+                send_result(
+                    &mut out,
+                    &id,
+                    &format!("[{}]", inlay_hints(&source, range).join(",")),
+                );
+            }
+            "textDocument/codeAction" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let context = params.get("context");
+                let diags: Vec<Json> = match context.and_then(|c| c.get("diagnostics")) {
+                    Some(Json::Arr(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                let only: Option<Vec<Json>> = match context.and_then(|c| c.get("only")) {
+                    Some(Json::Arr(items)) => Some(items.clone()),
+                    _ => None,
+                };
+                let actions = code_actions(&source, &uri, &diags, only.as_deref());
+                send_result(&mut out, &id, &format!("[{}]", actions.join(",")));
             }
             "workspace/symbol" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
@@ -1117,11 +1463,23 @@ pub fn run() -> std::process::ExitCode {
                     .and_then(|q| q.as_str())
                     .unwrap_or_default()
                     .to_lowercase();
-                let mut found: Vec<String> = Vec::new();
+                // Open buffers win over disk copies of the
+                // same file; the rest of the workspace is
+                // scanned from disk.
+                let mut files: Vec<(String, String)> = Vec::new();
+                let open_paths: Vec<String> = docs.keys().map(|uri| uri_to_path(uri)).collect();
+                for (uri, text) in scan_workspace(&roots) {
+                    if !open_paths.contains(&uri_to_path(&uri)) {
+                        files.push((uri, text));
+                    }
+                }
                 let mut uris: Vec<&String> = docs.keys().collect();
                 uris.sort();
                 for uri in uris {
-                    let source = &docs[uri];
+                    files.push((uri.clone(), docs[uri].text.clone()));
+                }
+                let mut found: Vec<String> = Vec::new();
+                for (uri, source) in &files {
                     fn collect(
                         syms: &[Symbol],
                         uri: &str,
@@ -1149,14 +1507,7 @@ pub fn run() -> std::process::ExitCode {
                     }
                     collect(&document_symbols(source), uri, &query, None, &mut found);
                 }
-                send(
-                    &mut out,
-                    &format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
-                        id.to_compact(),
-                        found.join(",")
-                    ),
-                );
+                send_result(&mut out, &id, &format!("[{}]", found.join(",")));
             }
             _ => {
                 // Unknown request: JSON-RPC method-not-found error.
@@ -1167,6 +1518,95 @@ pub fn run() -> std::process::ExitCode {
             }
         }
     }
+}
+
+/// Re-indent formatter output (4-space levels) to the editor's
+/// tabSize / insertSpaces preference.
+fn reindent(formatted: &str, tab_size: usize, insert_spaces: bool) -> String {
+    if tab_size == 4 && insert_spaces {
+        return formatted.to_string();
+    }
+    let mut out = String::with_capacity(formatted.len());
+    for line in formatted.split_inclusive('\n') {
+        let (text, newline) = match line.strip_suffix('\n') {
+            Some(t) => (t, "\n"),
+            None => (line, ""),
+        };
+        let indent = text.len() - text.trim_start_matches(' ').len();
+        let levels = indent / 4;
+        let rest = &text[levels * 4..];
+        if insert_spaces {
+            out.push_str(&" ".repeat(levels * tab_size));
+        } else {
+            out.push_str(&"\t".repeat(levels));
+        }
+        out.push_str(rest);
+        out.push_str(newline);
+    }
+    out
+}
+
+fn valid_local_name(new_name: &str, source: &str, resolved: &Resolved) -> Result<(), String> {
+    valid_identifier(new_name)?;
+    if new_name == resolved.name {
+        return Ok(());
+    }
+    let Some(local) = &resolved.local else {
+        return Ok(());
+    };
+    // Another binding with the new name whose scope overlaps
+    // this one would capture or be captured by the rename.
+    let conflict = collect_locals(source).iter().any(|other| {
+        other.name == new_name
+            && other.name_span != local.name_span
+            && span_le(other.scope_start, local.scope_end)
+            && span_le(local.scope_start, other.scope_end)
+    });
+    if conflict {
+        return Err(format!(
+            "`{new_name}` is already bound in an overlapping scope"
+        ));
+    }
+    Ok(())
+}
+
+fn valid_member_name(new_name: &str, source: &str, resolved: &Resolved) -> Result<(), String> {
+    valid_identifier(new_name)?;
+    if new_name == resolved.name {
+        return Ok(());
+    }
+    let conflict = all_decls(source)
+        .iter()
+        .any(|d| !d.is_top && d.name == new_name && d.container == resolved.container);
+    if conflict {
+        return Err(format!(
+            "`{new_name}` already exists on {}",
+            resolved.container.as_deref().unwrap_or("this type")
+        ));
+    }
+    Ok(())
+}
+
+fn valid_identifier(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' => {}
+        _ => return Err(format!("`{name}` is not a valid YEV identifier")),
+    }
+    if !chars.all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(format!("`{name}` is not a valid YEV identifier"));
+    }
+    if KEYWORDS.contains(&name) || RESERVED.contains(&name) {
+        return Err(format!(
+            "`{name}` is a YEV keyword and cannot be used as a name"
+        ));
+    }
+    if BUILTINS.contains(&name) {
+        return Err(format!(
+            "`{name}` is a YEV builtin and cannot be redeclared"
+        ));
+    }
+    Ok(())
 }
 
 // ---- document symbols / references / rename / formatting /
@@ -1598,27 +2038,47 @@ fn top_level_decls(source: &str) -> Vec<(String, u32, Span, String)> {
     out
 }
 
-/// Word at an LSP position plus its range.
+/// Word at an LSP position plus its range. The cursor must be
+/// on the word or immediately after its last character; a
+/// position inside a surrogate pair, in whitespace, or past
+/// the end of the line resolves to nothing.
 fn word_range_at(source: &str, line: usize, character_utf16: usize) -> Option<(String, Pos, Pos)> {
     let text = source.lines().nth(line)?;
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
         return None;
     }
+    // Char index for the UTF-16 offset, refusing offsets that
+    // split a surrogate pair or run past the line.
+    let mut units = 0usize;
+    let mut idx = chars.len();
+    for (i, c) in chars.iter().enumerate() {
+        if units == character_utf16 {
+            idx = i;
+            break;
+        }
+        if units < character_utf16 && character_utf16 < units + c.len_utf16() {
+            return None;
+        }
+        units += c.len_utf16();
+    }
+    if idx == chars.len() && units != character_utf16 {
+        return None;
+    }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut idx = char_index_at_utf16(text, character_utf16).min(chars.len() - 1);
-    if !is_word(chars[idx]) {
-        if idx > 0 && is_word(chars[idx - 1]) {
-            idx -= 1;
+    let mut at = idx;
+    if at >= chars.len() || !is_word(chars[at]) {
+        if at > 0 && is_word(chars[at - 1]) {
+            at -= 1;
         } else {
             return None;
         }
     }
-    let mut start = idx;
+    let mut start = at;
     while start > 0 && is_word(chars[start - 1]) {
         start -= 1;
     }
-    let mut end = idx;
+    let mut end = at;
     while end + 1 < chars.len() && is_word(chars[end + 1]) {
         end += 1;
     }
@@ -1631,9 +2091,133 @@ fn word_range_at(source: &str, line: usize, character_utf16: usize) -> Option<(S
 /// Token-based occurrences of a top-level name in this file.
 /// Excludes member accesses (`.name`, `Type::name`), field /
 /// named-argument / label positions (`name:`), other declarations
-/// of the same name, and local `let`/`var` bindings of it.
+/// of the same name, member/variant declaration names, and every
+/// occurrence shadowed by a local binding of the same name
+/// (parameter, `let`/`var`, loop, pattern or closure binding) —
+/// renaming the top-level name must not touch the local's uses.
 /// Strings and comments never produce tokens, so they never match.
 fn occurrences(
+    source: &str,
+    name: &str,
+    decl_name_span: Span,
+    include_declaration: bool,
+) -> Vec<(Pos, Pos)> {
+    let toks = tokens_of(source);
+    let locals = collect_locals(source);
+    let member_decl_spans: Vec<Span> = all_decls(source)
+        .iter()
+        .filter(|d| !d.is_top)
+        .map(|d| d.name_span)
+        .collect();
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(&t.tok, Tok::Ident(n) if n == name) {
+            continue;
+        }
+        if t.span == decl_name_span {
+            if include_declaration {
+                out.push((span_pos(source, t.span), span_end_pos(source, t.span, name)));
+            }
+            continue;
+        }
+        // Shadowed by a local binding of the same name?
+        if locals.iter().any(|l| {
+            l.name == name
+                && (l.name_span == t.span
+                    || (span_le(l.scope_start, t.span) && span_le(t.span, l.scope_end)))
+        }) {
+            continue;
+        }
+        if member_decl_spans.contains(&t.span) {
+            continue;
+        }
+        let prev = if i > 0 { Some(&toks[i - 1].tok) } else { None };
+        let next = toks.get(i + 1).map(|t| &t.tok);
+        match prev {
+            Some(Tok::Dot) | Some(Tok::ColonColon) => continue,
+            Some(Tok::Let) | Some(Tok::Var) | Some(Tok::For) => continue,
+            Some(
+                Tok::Fn
+                | Tok::Struct
+                | Tok::Enum
+                | Tok::Const
+                | Tok::Trait
+                | Tok::Interface
+                | Tok::Class
+                | Tok::Type,
+            ) => continue,
+            _ => {}
+        }
+        if next == Some(&Tok::Colon) {
+            continue;
+        }
+        out.push((span_pos(source, t.span), span_end_pos(source, t.span, name)));
+    }
+    out
+}
+
+/// Occurrences of one local binding: its declaration plus uses
+/// inside its scope, excluding member accesses, field positions
+/// and uses captured by a nested shadowing binding.
+fn local_occurrences(
+    source: &str,
+    local: &LocalInfo,
+    include_declaration: bool,
+) -> Vec<(Pos, Pos)> {
+    let toks = tokens_of(source);
+    let locals = collect_locals(source);
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(&t.tok, Tok::Ident(n) if n == &local.name) {
+            continue;
+        }
+        if t.span == local.name_span {
+            if include_declaration {
+                out.push((
+                    span_pos(source, t.span),
+                    span_end_pos(source, t.span, &local.name),
+                ));
+            }
+            continue;
+        }
+        if !(span_le(local.scope_start, t.span) && span_le(t.span, local.scope_end)) {
+            continue;
+        }
+        // Captured by a nested binding of the same name?
+        let shadowed = locals.iter().any(|other| {
+            other.name == local.name
+                && other.name_span != local.name_span
+                && span_le(local.scope_start, other.scope_start)
+                && (other.name_span == t.span
+                    || (span_le(other.scope_start, t.span)
+                        && span_le(t.span, other.scope_end)
+                        && (other.scope_start.line, other.scope_start.col)
+                            > (local.scope_start.line, local.scope_start.col)))
+        });
+        if shadowed {
+            continue;
+        }
+        let prev = if i > 0 { Some(&toks[i - 1].tok) } else { None };
+        let next = toks.get(i + 1).map(|t| &t.tok);
+        if matches!(prev, Some(Tok::Dot) | Some(Tok::ColonColon)) {
+            continue;
+        }
+        if next == Some(&Tok::Colon) {
+            continue;
+        }
+        out.push((
+            span_pos(source, t.span),
+            span_end_pos(source, t.span, &local.name),
+        ));
+    }
+    out
+}
+
+/// Occurrences of a member (field/method/variant/property):
+/// its declaration, `.name` and `Type::name` accesses, and
+/// `name:` field positions. Only used when the member name is
+/// unique in the file, so no other type's member can match.
+fn member_occurrences(
     source: &str,
     name: &str,
     decl_name_span: Span,
@@ -1653,27 +2237,23 @@ fn occurrences(
         }
         let prev = if i > 0 { Some(&toks[i - 1].tok) } else { None };
         let next = toks.get(i + 1).map(|t| &t.tok);
-        match prev {
-            Some(Tok::Dot) | Some(Tok::ColonColon) => continue,
-            Some(Tok::Let) | Some(Tok::Var) => continue,
-            Some(
-                Tok::Fn
-                | Tok::Struct
-                | Tok::Enum
-                | Tok::Const
-                | Tok::Trait
-                | Tok::Interface
-                | Tok::Class
-                | Tok::Type,
-            ) => continue,
-            _ => {}
+        let is_member_use =
+            matches!(prev, Some(Tok::Dot) | Some(Tok::ColonColon)) || next == Some(&Tok::Colon);
+        if is_member_use {
+            out.push((span_pos(source, t.span), span_end_pos(source, t.span, name)));
         }
-        if next == Some(&Tok::Colon) {
-            continue;
-        }
-        out.push((span_pos(source, t.span), span_end_pos(source, t.span, name)));
     }
     out
+}
+
+/// True when `name` names exactly one member in the file, so
+/// member references/rename cannot touch another type.
+fn unique_member(source: &str, name: &str) -> bool {
+    all_decls(source)
+        .iter()
+        .filter(|d| !d.is_top && d.name == name)
+        .count()
+        == 1
 }
 
 const RESERVED: &[&str] = &[
@@ -1723,8 +2303,8 @@ fn valid_new_name(name: &str, source: &str, old: &str) -> Result<(), String> {
 
 /// Semantic-token legend indices (must match `initialize`):
 /// 0 keyword, 1 function, 2 type, 3 variable, 4 property,
-/// 5 enumMember, 6 string, 7 number; modifiers 1=declaration,
-/// 2=readonly.
+/// 5 enumMember, 6 string, 7 number, 8 comment, 9 parameter;
+/// modifiers 1=declaration, 2=readonly.
 fn semantic_tokens(source: &str, range: Option<(usize, usize)>) -> Vec<u32> {
     let toks = tokens_of(source);
     let decls = top_level_decls(source);
@@ -1744,6 +2324,12 @@ fn semantic_tokens(source: &str, range: Option<(usize, usize)>) -> Vec<u32> {
         .map(|(n, _, _, _)| n.as_str())
         .collect();
     let decl_spans: Vec<Span> = decls.iter().map(|(_, _, s, _)| *s).collect();
+    let locals = collect_locals(source);
+    let member_decl_spans: Vec<Span> = all_decls(source)
+        .iter()
+        .filter(|d| !d.is_top)
+        .map(|d| d.name_span)
+        .collect();
 
     // (line0, utf16 col, utf16 length, type, modifiers)
     let mut found: Vec<(usize, usize, usize, u32, u32)> = Vec::new();
@@ -1758,8 +2344,42 @@ fn semantic_tokens(source: &str, range: Option<(usize, usize)>) -> Vec<u32> {
         let next = toks.get(i + 1).map(|t| &t.tok);
         let (len_text, ty, mods): (String, u32, u32) = match &t.tok {
             Tok::Ident(name) => {
-                let is_decl = decl_spans.contains(&t.span);
+                let is_decl = decl_spans.contains(&t.span)
+                    || member_decl_spans.contains(&t.span)
+                    || locals.iter().any(|l| l.name_span == t.span);
                 let decl_mod = if is_decl { 1 } else { 0 };
+                const CONTEXTUAL: &[&str] = &[
+                    "pub",
+                    "protected",
+                    "private",
+                    "abstract",
+                    "final",
+                    "sealed",
+                    "override",
+                    "extends",
+                    "implements",
+                    "super",
+                    "macro",
+                    "module",
+                    "unsafe",
+                    "throws",
+                    "try",
+                    "generator",
+                    "lazy",
+                    "actor",
+                    "yield",
+                    "requires",
+                    "ensures",
+                    "invariant",
+                    "variant",
+                ];
+                let is_param = name == "self"
+                    || locals.iter().any(|l| {
+                        l.name == *name
+                            && l.detail.starts_with("parameter")
+                            && (l.name_span == t.span
+                                || (span_le(l.scope_start, t.span) && span_le(t.span, l.scope_end)))
+                    });
                 if prev == Some(&Tok::Dot) {
                     if next == Some(&Tok::LParen) {
                         (name.clone(), 1, 0)
@@ -1776,6 +2396,15 @@ fn semantic_tokens(source: &str, range: Option<(usize, usize)>) -> Vec<u32> {
                     } else {
                         (name.clone(), 5, 0)
                     }
+                } else if CONTEXTUAL.contains(&name.as_str())
+                    && next != Some(&Tok::LParen)
+                    && prev != Some(&Tok::Dot)
+                {
+                    (name.clone(), 0, 0)
+                } else if is_param {
+                    (name.clone(), 9, decl_mod)
+                } else if name == "Self" {
+                    (name.clone(), 2, 0)
                 } else if const_names.contains(&name.as_str()) {
                     (name.clone(), 3, decl_mod | 2)
                 } else if fn_names.contains(&name.as_str())
@@ -1842,6 +2471,103 @@ fn semantic_tokens(source: &str, range: Option<(usize, usize)>) -> Vec<u32> {
         let (_, col16) = span_pos(source, t.span);
         found.push((line0, col16, len16, ty, mods));
     }
+    // Comment tokens (the lexer discards comments): scan the
+    // source outside strings, one token per line segment.
+    {
+        let chars: Vec<char> = source.chars().collect();
+        let mut i = 0usize;
+        let mut line0 = 0usize;
+        let mut line_start = 0usize; // char index of line start
+        let col16 = |from: usize, to: usize, chars: &[char]| -> usize {
+            chars[from..to].iter().map(|c| c.len_utf16()).sum()
+        };
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\n' {
+                line0 += 1;
+                i += 1;
+                line_start = i;
+            } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+                let start = i;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                if range.is_none_or(|(lo, hi)| line0 >= lo && line0 <= hi) {
+                    found.push((
+                        line0,
+                        col16(line_start, start, &chars),
+                        col16(start, i, &chars),
+                        8,
+                        0,
+                    ));
+                }
+            } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+                // Block comment: one token per line segment.
+                let mut seg_start = i;
+                let mut seg_line = line0;
+                let mut seg_line_start = line_start;
+                i += 2;
+                loop {
+                    if i >= chars.len() {
+                        break;
+                    }
+                    if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        i += 2;
+                        if range.is_none_or(|(lo, hi)| seg_line >= lo && seg_line <= hi) {
+                            found.push((
+                                seg_line,
+                                col16(seg_line_start, seg_start, &chars),
+                                col16(seg_start, i, &chars),
+                                8,
+                                0,
+                            ));
+                        }
+                        break;
+                    }
+                    if chars[i] == '\n' {
+                        if range.is_none_or(|(lo, hi)| seg_line >= lo && seg_line <= hi)
+                            && i > seg_start
+                        {
+                            found.push((
+                                seg_line,
+                                col16(seg_line_start, seg_start, &chars),
+                                col16(seg_start, i, &chars),
+                                8,
+                                0,
+                            ));
+                        }
+                        line0 += 1;
+                        i += 1;
+                        line_start = i;
+                        seg_start = i;
+                        seg_line = line0;
+                        seg_line_start = line_start;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if c == '"' || (c == 'f' && chars.get(i + 1) == Some(&'"')) {
+                if c == 'f' {
+                    i += 1;
+                }
+                i += 1;
+                while i < chars.len() && chars[i] != '\n' {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    found.sort_by_key(|a| (a.0, a.1));
     // Delta encoding per the LSP specification.
     let mut data = Vec::with_capacity(found.len() * 5);
     let (mut prev_line, mut prev_col) = (0usize, 0usize);
@@ -1947,6 +2673,2676 @@ fn scan_literal(source: &str, span: Span) -> String {
     out
 }
 
+// ---- declaration / local-scope model (wave 8) ----
+// One model drives hover, definition, type definition,
+// implementation, completion, signature help, references,
+// rename, highlight and inlay hints, so they agree with each
+// other instead of each scanning lines its own way.
+
+use crate::ast::{
+    ArmBody, Block, Expr, ExprKind, Pattern, SelectArmKind, Stmt, StmtOrBlock, TypeExpr,
+};
+
+#[derive(Clone, Debug)]
+struct DeclInfo {
+    name: String,
+    /// LSP SymbolKind.
+    kind: u32,
+    name_span: Span,
+    detail: String,
+    /// Owning type/trait for fields, methods and variants.
+    container: Option<String>,
+    /// (name, type) pairs for functions/methods/variants.
+    params: Vec<(String, String)>,
+    /// Base type name: field/const type or function return type.
+    ty_name: Option<String>,
+    is_top: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LocalInfo {
+    name: String,
+    name_span: Span,
+    detail: String,
+    ty_name: Option<String>,
+    scope_start: Span,
+    scope_end: Span,
+}
+
+fn span_le(a: Span, b: Span) -> bool {
+    (a.line, a.col) <= (b.line, b.col)
+}
+
+fn type_base_name(ty: &TypeExpr) -> Option<String> {
+    match ty {
+        TypeExpr::Named(name, _) => Some(name.clone()),
+        TypeExpr::Generic(name, _, _) => Some(name.clone()),
+        TypeExpr::List(_, _) => Some("List".into()),
+        TypeExpr::Option(_, _) => Some("Option".into()),
+        TypeExpr::Result(_, _, _) => Some("Result".into()),
+        TypeExpr::Ref(_, inner, _) => type_base_name(inner),
+        TypeExpr::Tuple(_, _) | TypeExpr::Fn(_, _, _) => None,
+    }
+}
+
+fn fn_params(f: &crate::ast::FnDecl) -> Vec<(String, String)> {
+    f.params
+        .iter()
+        .map(|(n, t, _)| (n.clone(), crate::fmt::ty(t)))
+        .collect()
+}
+
+fn fn_detail(f: &crate::ast::FnDecl) -> String {
+    let async_kw = if f.is_async { "async " } else { "" };
+    let generics = if f.type_params.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            f.type_params
+                .iter()
+                .map(|(n, bound)| match bound {
+                    Some(b) => format!("{n}: {b}"),
+                    None => n.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let params = fn_params(f)
+        .iter()
+        .map(|(n, t)| format!("{n}: {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{async_kw}fn {}{generics}({params}) -> {}",
+        f.name,
+        crate::fmt::ty(&f.ret)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decl_info(
+    source: &str,
+    name: &str,
+    kind: u32,
+    item_span: Span,
+    detail: String,
+    container: Option<String>,
+    params: Vec<(String, String)>,
+    ty_name: Option<String>,
+    is_top: bool,
+) -> Option<DeclInfo> {
+    if name.starts_with('$') {
+        return None;
+    }
+    let name_span = name_token_span(source, name, item_span)?;
+    Some(DeclInfo {
+        name: name.to_string(),
+        kind,
+        name_span,
+        detail,
+        container,
+        params,
+        ty_name,
+        is_top,
+    })
+}
+
+/// Every named declaration in the file: top-level items plus
+/// fields, variants, trait/class/impl methods and properties.
+fn all_decls(source: &str) -> Vec<DeclInfo> {
+    let Some(prog) = parse_doc(source) else {
+        return fallback_decls(source);
+    };
+    let mut out: Vec<DeclInfo> = Vec::new();
+    let mut push = |d: Option<DeclInfo>| {
+        if let Some(d) = d {
+            out.push(d);
+        }
+    };
+    for item in &prog.items {
+        match item {
+            Item::Import(_, _) => {}
+            Item::Fn(f) => push(decl_info(
+                source,
+                &f.name,
+                12,
+                f.span,
+                fn_detail(f),
+                None,
+                fn_params(f),
+                type_base_name(&f.ret),
+                true,
+            )),
+            Item::Struct(s) => {
+                let fields = s
+                    .fields
+                    .iter()
+                    .map(|(n, t, _)| format!("{n}: {}", crate::fmt::ty(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let generics = if s.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", s.type_params.join(", "))
+                };
+                push(decl_info(
+                    source,
+                    &s.name,
+                    23,
+                    s.span,
+                    format!("struct {}{generics} {{ {fields} }}", s.name),
+                    None,
+                    Vec::new(),
+                    Some(s.name.clone()),
+                    true,
+                ));
+                for (name, ty, span) in &s.fields {
+                    push(decl_info(
+                        source,
+                        name,
+                        8,
+                        *span,
+                        format!("{name}: {}", crate::fmt::ty(ty)),
+                        Some(s.name.clone()),
+                        Vec::new(),
+                        type_base_name(ty),
+                        false,
+                    ));
+                }
+            }
+            Item::Enum(e) => {
+                let variants = e
+                    .variants
+                    .iter()
+                    .map(|(n, payload, _)| {
+                        if payload.is_empty() {
+                            n.clone()
+                        } else {
+                            format!(
+                                "{n}({})",
+                                payload
+                                    .iter()
+                                    .map(crate::fmt::ty)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push(decl_info(
+                    source,
+                    &e.name,
+                    10,
+                    e.span,
+                    format!("enum {} {{ {variants} }}", e.name),
+                    None,
+                    Vec::new(),
+                    Some(e.name.clone()),
+                    true,
+                ));
+                for (name, payload, span) in &e.variants {
+                    let params: Vec<(String, String)> = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (format!("arg{}", i + 1), crate::fmt::ty(t)))
+                        .collect();
+                    let detail = if payload.is_empty() {
+                        format!("{}::{name}", e.name)
+                    } else {
+                        format!(
+                            "{}::{name}({})",
+                            e.name,
+                            payload
+                                .iter()
+                                .map(crate::fmt::ty)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    push(decl_info(
+                        source,
+                        name,
+                        22,
+                        *span,
+                        detail,
+                        Some(e.name.clone()),
+                        params,
+                        Some(e.name.clone()),
+                        false,
+                    ));
+                }
+            }
+            Item::Const(c) => push(decl_info(
+                source,
+                &c.name,
+                14,
+                c.span,
+                format!("const {}: {}", c.name, crate::fmt::ty(&c.ty)),
+                None,
+                Vec::new(),
+                type_base_name(&c.ty),
+                true,
+            )),
+            Item::TypeAlias(a) => push(decl_info(
+                source,
+                &a.name,
+                5,
+                a.span,
+                format!("type {} = {}", a.name, crate::fmt::ty(&a.ty)),
+                None,
+                Vec::new(),
+                type_base_name(&a.ty),
+                true,
+            )),
+            Item::Trait(t) => {
+                push(decl_info(
+                    source,
+                    &t.name,
+                    11,
+                    t.span,
+                    format!("trait {}", t.name),
+                    None,
+                    Vec::new(),
+                    Some(t.name.clone()),
+                    true,
+                ));
+                for m in &t.methods {
+                    let params: Vec<(String, String)> = m
+                        .params
+                        .iter()
+                        .map(|(n, ty, _)| (n.clone(), crate::fmt::ty(ty)))
+                        .collect();
+                    let detail = format!(
+                        "{}fn {}({}) -> {}",
+                        if m.is_async { "async " } else { "" },
+                        m.name,
+                        params
+                            .iter()
+                            .map(|(n, ty)| format!("{n}: {ty}"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        crate::fmt::ty(&m.ret)
+                    );
+                    push(decl_info(
+                        source,
+                        &m.name,
+                        6,
+                        m.span,
+                        detail,
+                        Some(t.name.clone()),
+                        params,
+                        type_base_name(&m.ret),
+                        false,
+                    ));
+                }
+            }
+            Item::Class(c) => {
+                let mut detail = format!("class {}", c.name);
+                if let Some((parent, _)) = &c.parent {
+                    detail.push_str(&format!(" extends {parent}"));
+                }
+                if !c.implements.is_empty() {
+                    detail.push_str(&format!(
+                        " implements {}",
+                        c.implements
+                            .iter()
+                            .map(|(n, _)| n.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                push(decl_info(
+                    source,
+                    &c.name,
+                    5,
+                    c.span,
+                    detail,
+                    None,
+                    Vec::new(),
+                    Some(c.name.clone()),
+                    true,
+                ));
+                for field in &c.fields {
+                    push(decl_info(
+                        source,
+                        &field.name,
+                        8,
+                        field.span,
+                        format!(
+                            "{} {}: {}",
+                            field.vis.keyword(),
+                            field.name,
+                            crate::fmt::ty(&field.ty)
+                        ),
+                        Some(c.name.clone()),
+                        Vec::new(),
+                        type_base_name(&field.ty),
+                        false,
+                    ));
+                }
+                for method in &c.methods {
+                    let f = &method.decl;
+                    if let Some(prop) = f
+                        .name
+                        .strip_prefix("$get$")
+                        .or_else(|| f.name.strip_prefix("$set$"))
+                    {
+                        push(decl_info(
+                            source,
+                            prop,
+                            7,
+                            f.span,
+                            format!(
+                                "{} {prop}: {}",
+                                method.vis.keyword(),
+                                crate::fmt::ty(&f.ret)
+                            ),
+                            Some(c.name.clone()),
+                            Vec::new(),
+                            type_base_name(&f.ret),
+                            false,
+                        ));
+                    } else {
+                        push(decl_info(
+                            source,
+                            &f.name,
+                            6,
+                            f.span,
+                            fn_detail(f),
+                            Some(c.name.clone()),
+                            fn_params(f),
+                            type_base_name(&f.ret),
+                            false,
+                        ));
+                    }
+                }
+            }
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    push(decl_info(
+                        source,
+                        &m.name,
+                        6,
+                        m.span,
+                        fn_detail(m),
+                        Some(im.type_name.clone()),
+                        fn_params(m),
+                        type_base_name(&m.ret),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Span of the `}` matching the first `{` at or after `from`.
+fn brace_end_span(source: &str, from: Span) -> Span {
+    let toks = tokens_of(source);
+    let mut depth = 0usize;
+    let mut seen_open = false;
+    for t in &toks {
+        if !span_le(from, t.span) {
+            continue;
+        }
+        match t.tok {
+            Tok::LBrace => {
+                depth += 1;
+                seen_open = true;
+            }
+            Tok::RBrace => {
+                if seen_open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return t.span;
+                    }
+                }
+            }
+            Tok::Eof => return t.span,
+            _ => {}
+        }
+    }
+    Span::new(usize::MAX / 2, 1)
+}
+
+/// Approximate end span of an expression starting at `from`:
+/// the token before the first top-level `,`, `;`, `)`, `]` or
+/// `}` that closes the surrounding construct.
+fn expr_end_span(source: &str, from: Span) -> Span {
+    let toks = tokens_of(source);
+    let mut depth = 0i64;
+    let mut last = from;
+    for t in &toks {
+        if !span_le(from, t.span) {
+            continue;
+        }
+        match t.tok {
+            Tok::LParen | Tok::LBrace | Tok::LBracket => depth += 1,
+            Tok::RParen | Tok::RBrace | Tok::RBracket => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Tok::Comma | Tok::Semi if depth == 0 => break,
+            Tok::Eof => break,
+            _ => {}
+        }
+        last = t.span;
+    }
+    last
+}
+
+/// Span just after the `;` ending the statement at `from`
+/// (where a `let` binding becomes visible), or `from` itself.
+fn after_semi_span(source: &str, from: Span) -> Span {
+    let toks = tokens_of(source);
+    let mut depth = 0i64;
+    for (i, t) in toks.iter().enumerate() {
+        if !span_le(from, t.span) {
+            continue;
+        }
+        match t.tok {
+            Tok::LParen | Tok::LBrace | Tok::LBracket => depth += 1,
+            Tok::RParen | Tok::RBrace | Tok::RBracket => depth -= 1,
+            Tok::Semi if depth == 0 => {
+                return toks.get(i + 1).map(|n| n.span).unwrap_or(t.span);
+            }
+            Tok::Eof => break,
+            _ => {}
+        }
+    }
+    from
+}
+
+fn pattern_bindings(pattern: &Pattern, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Binding(name) => out.push(name.clone()),
+        Pattern::Variant(_, names) => out.extend(names.iter().cloned()),
+        Pattern::Tuple(parts) | Pattern::Or(parts) => {
+            for part in parts {
+                pattern_bindings(part, out);
+            }
+        }
+        Pattern::At(name, inner) => {
+            out.push(name.clone());
+            pattern_bindings(inner, out);
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                pattern_bindings(sub, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
+    }
+}
+
+/// First identifier token `name` in `[from, to)`.
+fn ident_span_between(source: &str, name: &str, from: Span, to: Span) -> Option<Span> {
+    tokens_of(source).into_iter().find_map(|t| match &t.tok {
+        Tok::Ident(n) if n == name && span_le(from, t.span) && !span_le(to, t.span) => Some(t.span),
+        _ => None,
+    })
+}
+
+fn collect_locals(source: &str) -> Vec<LocalInfo> {
+    let Some(prog) = parse_doc(source) else {
+        return fallback_locals(source);
+    };
+    let mut out = Vec::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => fn_locals(source, f, &mut out),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    fn_locals(source, m, &mut out);
+                }
+            }
+            Item::Class(c) => {
+                for method in &c.methods {
+                    fn_locals(source, &method.decl, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn fn_locals(source: &str, f: &crate::ast::FnDecl, out: &mut Vec<LocalInfo>) {
+    let body_end = brace_end_span(source, f.body.span);
+    for (name, _) in &f.type_params {
+        if let Some(name_span) = name_token_span(source, name, f.span) {
+            out.push(LocalInfo {
+                name: name.clone(),
+                name_span,
+                detail: format!("type parameter {name}"),
+                ty_name: None,
+                scope_start: f.span,
+                scope_end: body_end,
+            });
+        }
+    }
+    for (name, ty, span) in &f.params {
+        if name.starts_with('$') {
+            continue;
+        }
+        out.push(LocalInfo {
+            name: name.clone(),
+            name_span: *span,
+            detail: format!("parameter {name}: {}", crate::fmt::ty(ty)),
+            ty_name: type_base_name(ty),
+            scope_start: f.body.span,
+            scope_end: body_end,
+        });
+    }
+    block_locals(source, &f.body, out);
+}
+
+fn block_locals(source: &str, block: &Block, out: &mut Vec<LocalInfo>) {
+    let end = brace_end_span(source, block.span);
+    for stmt in &block.stmts {
+        stmt_locals(source, stmt, end, out);
+    }
+    if let Some(tail) = &block.tail {
+        expr_locals(source, tail, out);
+    }
+}
+
+fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalInfo>) {
+    match stmt {
+        Stmt::Let {
+            name,
+            span,
+            mutable,
+            ty,
+            value,
+        } => {
+            expr_locals(source, value, out);
+            if let Some(name_span) = name_token_span(source, name, *span) {
+                let kw = if *mutable { "var" } else { "let" };
+                let detail = match ty {
+                    Some(t) => format!("{kw} {name}: {}", crate::fmt::ty(t)),
+                    None => format!("{kw} {name}"),
+                };
+                out.push(LocalInfo {
+                    name: name.clone(),
+                    name_span,
+                    detail,
+                    ty_name: ty.as_ref().and_then(type_base_name),
+                    scope_start: after_semi_span(source, *span),
+                    scope_end: block_end,
+                });
+            }
+        }
+        Stmt::LetTuple {
+            names,
+            span,
+            mutable,
+            value,
+        } => {
+            expr_locals(source, value, out);
+            let mut from = *span;
+            for name in names {
+                if let Some(name_span) = name_token_span(source, name, from) {
+                    out.push(LocalInfo {
+                        name: name.clone(),
+                        name_span,
+                        detail: format!("{} {name}", if *mutable { "var" } else { "let" }),
+                        ty_name: None,
+                        scope_start: after_semi_span(source, *span),
+                        scope_end: block_end,
+                    });
+                    from = Span::new(name_span.line, name_span.col + name.chars().count());
+                }
+            }
+        }
+        Stmt::For {
+            name,
+            span,
+            from,
+            to,
+            body,
+            ..
+        } => {
+            expr_locals(source, from, out);
+            expr_locals(source, to, out);
+            if let Some(name_span) = name_token_span(source, name, *span) {
+                out.push(LocalInfo {
+                    name: name.clone(),
+                    name_span,
+                    detail: format!("for {name}: Int"),
+                    ty_name: Some("Int".into()),
+                    scope_start: body.span,
+                    scope_end: brace_end_span(source, body.span),
+                });
+            }
+            block_locals(source, body, out);
+        }
+        Stmt::ForEach {
+            name,
+            span,
+            iter,
+            body,
+            ..
+        } => {
+            expr_locals(source, iter, out);
+            if let Some(name_span) = name_token_span(source, name, *span) {
+                out.push(LocalInfo {
+                    name: name.clone(),
+                    name_span,
+                    detail: format!("for {name}"),
+                    ty_name: None,
+                    scope_start: body.span,
+                    scope_end: brace_end_span(source, body.span),
+                });
+            }
+            block_locals(source, body, out);
+        }
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            expr_locals(source, cond, out);
+            block_locals(source, then, out);
+            if let Some(boxed) = els {
+                match &**boxed {
+                    StmtOrBlock::Block(b) => block_locals(source, b, out),
+                    StmtOrBlock::If(inner) => stmt_locals(source, inner, block_end, out),
+                }
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_locals(source, cond, out);
+            block_locals(source, body, out);
+        }
+        Stmt::Assign { place, value, .. } => {
+            expr_locals(source, place, out);
+            expr_locals(source, value, out);
+        }
+        Stmt::Return(value, _) => {
+            if let Some(value) = value {
+                expr_locals(source, value, out);
+            }
+        }
+        Stmt::Expr(expr) => expr_locals(source, expr, out),
+        Stmt::Break(_, _) | Stmt::Continue(_, _) => {}
+    }
+}
+
+fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
+    match &expr.kind {
+        ExprKind::Unary(_, inner)
+        | ExprKind::Field(inner, _)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner) => expr_locals(source, inner, out),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            expr_locals(source, a, out);
+            expr_locals(source, b, out);
+        }
+        ExprKind::Call(callee, args) => {
+            expr_locals(source, callee, out);
+            for arg in args {
+                expr_locals(source, arg, out);
+            }
+        }
+        ExprKind::GenericCall(_, _, args) => {
+            for arg in args {
+                expr_locals(source, arg, out);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, value, _) in fields {
+                expr_locals(source, value, out);
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+            for item in items {
+                expr_locals(source, item, out);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
+            let end = match &body.kind {
+                ExprKind::Block(block) => brace_end_span(source, block.span),
+                _ => expr_end_span(source, body.span),
+            };
+            for (name, ty, span) in params {
+                out.push(LocalInfo {
+                    name: name.clone(),
+                    name_span: *span,
+                    detail: match ty {
+                        Some(t) => format!("parameter {name}: {}", crate::fmt::ty(t)),
+                        None => format!("parameter {name}"),
+                    },
+                    ty_name: ty.as_ref().and_then(type_base_name),
+                    scope_start: body.span,
+                    scope_end: end,
+                });
+            }
+            expr_locals(source, body, out);
+        }
+        ExprKind::If(cond, then, els) => {
+            expr_locals(source, cond, out);
+            block_locals(source, then, out);
+            block_locals(source, els, out);
+        }
+        ExprKind::Match(scrutinee, arms) => {
+            expr_locals(source, scrutinee, out);
+            for arm in arms {
+                let mut names = Vec::new();
+                pattern_bindings(&arm.pattern, &mut names);
+                names.sort();
+                names.dedup();
+                let (body_start, body_end) = match &arm.body {
+                    ArmBody::Block(block) => (block.span, brace_end_span(source, block.span)),
+                    ArmBody::Expr(e) => (e.span, expr_end_span(source, e.span)),
+                };
+                for name in names {
+                    if name == "_" {
+                        continue;
+                    }
+                    let name_span =
+                        ident_span_between(source, &name, arm.span, body_start).unwrap_or(arm.span);
+                    out.push(LocalInfo {
+                        name: name.clone(),
+                        name_span,
+                        detail: format!("match binding {name}"),
+                        ty_name: None,
+                        scope_start: body_start,
+                        scope_end: body_end,
+                    });
+                }
+                if let Some(guard) = &arm.guard {
+                    expr_locals(source, guard, out);
+                }
+                match &arm.body {
+                    ArmBody::Block(block) => block_locals(source, block, out),
+                    ArmBody::Expr(e) => expr_locals(source, e, out),
+                }
+            }
+        }
+        ExprKind::Block(block) | ExprKind::Defer(block) => block_locals(source, block, out),
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                if let SelectArmKind::Recv { binding, channel } = &arm.kind {
+                    expr_locals(source, channel, out);
+                    if let Some(name) = binding {
+                        if name != "_" {
+                            let name_span =
+                                name_token_span(source, name, arm.span).unwrap_or(arm.span);
+                            out.push(LocalInfo {
+                                name: name.clone(),
+                                name_span,
+                                detail: format!("select binding {name}"),
+                                ty_name: None,
+                                scope_start: arm.body.span,
+                                scope_end: brace_end_span(source, arm.body.span),
+                            });
+                        }
+                    }
+                }
+                if let SelectArmKind::Timeout(e) = &arm.kind {
+                    expr_locals(source, e, out);
+                }
+                block_locals(source, &arm.body, out);
+            }
+        }
+        ExprKind::Guard { cond, els } => {
+            expr_locals(source, cond, out);
+            block_locals(source, els, out);
+        }
+        ExprKind::Yield(inner) => expr_locals(source, inner, out),
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Num(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::Qualified(_) => {}
+    }
+}
+
+/// The local binding of `name` visible at `pos`, if any: the
+/// innermost (latest-starting) scope that contains the
+/// position, or the binding whose declaration is at `pos`.
+fn local_at(locals: &[LocalInfo], name: &str, pos: Span) -> Option<LocalInfo> {
+    locals
+        .iter()
+        .filter(|l| {
+            l.name == name
+                && (l.name_span == pos
+                    || (span_le(l.scope_start, pos) && span_le(pos, l.scope_end)))
+        })
+        .max_by(|a, b| {
+            (a.scope_start.line, a.scope_start.col)
+                .cmp(&(b.scope_start.line, b.scope_start.col))
+                .then_with(|| {
+                    (b.scope_end.line, b.scope_end.col).cmp(&(a.scope_end.line, a.scope_end.col))
+                })
+        })
+        .cloned()
+}
+
+const BUILTIN_SIGS: &[(&str, &str)] = &[
+    ("print", "fn print(value) -> Unit"),
+    ("println", "fn println(value) -> Unit"),
+    ("eprint", "fn eprint(value) -> Unit"),
+    ("eprintln", "fn eprintln(value) -> Unit"),
+    ("panic", "fn panic(message: String) -> Never"),
+    ("read_file", "fn read_file(path: String) -> String"),
+    (
+        "write_file",
+        "fn write_file(path: String, contents: String) -> Unit",
+    ),
+    (
+        "append_file",
+        "fn append_file(path: String, contents: String) -> Unit",
+    ),
+    ("file_exists", "fn file_exists(path: String) -> Bool"),
+    ("remove_file", "fn remove_file(path: String) -> Unit"),
+    ("input", "fn input() -> String"),
+    ("env", "fn env(name: String) -> String"),
+    ("time_ms", "fn time_ms() -> Int"),
+    ("sleep_ms", "fn sleep_ms(ms: Int) -> Unit"),
+    ("arg", "fn arg(index: Int) -> String"),
+    ("arg_count", "fn arg_count() -> Int"),
+    ("exit", "fn exit(code: Int) -> Never"),
+    ("to_string", "fn to_string(value) -> String"),
+    ("char_string", "fn char_string(c: Char) -> String"),
+    ("byte_string", "fn byte_string(b: Byte) -> String"),
+    ("os_random", "fn os_random(count: Int) -> String"),
+    ("spawn", "fn spawn(task) -> Task"),
+    ("channel", "fn channel() -> Channel"),
+    ("cancel_token", "fn cancel_token() -> CancelToken"),
+];
+
+fn builtin_sig(name: &str) -> Option<&'static str> {
+    BUILTIN_SIGS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, sig)| *sig)
+}
+
+/// Builtin methods per builtin type (mirrors the checker's
+/// cannot-redefine lists), for member completion and hover.
+fn builtin_methods(type_name: &str) -> &'static [&'static str] {
+    match type_name {
+        "String" => &[
+            "len",
+            "byte_at",
+            "slice",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "trim",
+            "upper",
+            "lower",
+            "repeat",
+            "is_empty",
+        ],
+        "List" => &[
+            "push", "pop", "get", "remove", "insert", "clear", "contains", "is_empty", "len",
+        ],
+        "Task" => &["join"],
+        "Channel" => &[
+            "send",
+            "try_send",
+            "recv",
+            "try_recv",
+            "send_cancellable",
+            "recv_cancellable",
+            "close",
+            "is_closed",
+            "len",
+            "capacity",
+        ],
+        "Generator" => &["next", "take", "collect", "close", "is_closed"],
+        "CancelToken" => &["cancel", "is_cancelled"],
+        "Int" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt16" | "UInt32" | "UInt64" | "Float"
+        | "Float32" | "Char" => &[
+            "abs",
+            "min",
+            "max",
+            "checked_add",
+            "checked_sub",
+            "checked_mul",
+            "checked_div",
+            "checked_rem",
+            "checked_neg",
+            "saturating_add",
+            "saturating_sub",
+            "saturating_mul",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "wrapping_neg",
+            "is_nan",
+            "is_finite",
+            "is_infinite",
+            "to_string",
+        ],
+        _ => &[],
+    }
+}
+
+const BUILTIN_TYPES: &[&str] = &[
+    "Int",
+    "Int64",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Byte",
+    "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+    "Float",
+    "Float64",
+    "Float32",
+    "Char",
+    "Bool",
+    "String",
+    "Unit",
+    "Option",
+    "Result",
+    "List",
+    "Task",
+    "Channel",
+    "Never",
+    "Generator",
+    "CancelToken",
+    "Self",
+];
+
+/// What a name at a position resolved to.
+#[derive(Clone, Debug)]
+struct Resolved {
+    name: String,
+    detail: String,
+    kind: u32,
+    /// Declaration name span, in `target_source` coordinates.
+    name_span: Span,
+    /// `None` = current document; `Some(uri)` = imported file.
+    uri: Option<String>,
+    target_source: Option<String>,
+    params: Vec<(String, String)>,
+    container: Option<String>,
+    ty_name: Option<String>,
+    is_top: bool,
+    is_local: bool,
+    is_builtin: bool,
+    local: Option<LocalInfo>,
+}
+
+impl Resolved {
+    fn from_decl(decl: DeclInfo) -> Resolved {
+        Resolved {
+            name: decl.name,
+            detail: decl.detail,
+            kind: decl.kind,
+            name_span: decl.name_span,
+            uri: None,
+            target_source: None,
+            params: decl.params,
+            container: decl.container,
+            ty_name: decl.ty_name,
+            is_top: decl.is_top,
+            is_local: false,
+            is_builtin: false,
+            local: None,
+        }
+    }
+}
+
+/// Type name of a receiver identifier chain ending just before
+/// token index `dot_idx` (the `.`): `p`, `p.inner`, `self`.
+fn receiver_type(
+    source: &str,
+    toks: &[crate::lexer::Token],
+    dot_idx: usize,
+    pos: Span,
+    decls: &[DeclInfo],
+    locals: &[LocalInfo],
+) -> Option<String> {
+    // Collect the ident chain backwards: a . b . c .
+    let mut chain: Vec<String> = Vec::new();
+    let mut i = dot_idx;
+    loop {
+        if i == 0 {
+            break;
+        }
+        match &toks[i - 1].tok {
+            Tok::Ident(name) => {
+                chain.push(name.clone());
+                if i >= 3 && toks[i - 2].tok == Tok::Dot {
+                    i -= 2;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    chain.reverse();
+    let first = chain.first()?;
+    let mut ty = if first == "self" {
+        enclosing_type(source, pos)
+    } else if let Some(local) = local_at(locals, first, pos) {
+        local.ty_name
+    } else if let Some(decl) = decls.iter().find(|d| d.is_top && &d.name == first) {
+        decl.ty_name.clone()
+    } else {
+        None
+    }?;
+    for field in &chain[1..] {
+        let decl = member_decl(decls, &ty, field)?;
+        ty = decl.ty_name.clone()?;
+    }
+    Some(ty)
+}
+
+/// Member of `type_name` (following class `extends` chains),
+/// preferring a field/property over a method of the same name.
+fn member_decl(decls: &[DeclInfo], type_name: &str, name: &str) -> Option<DeclInfo> {
+    let mut current = Some(type_name.to_string());
+    let mut hops = 0;
+    while let Some(ty) = current {
+        hops += 1;
+        if hops > 16 {
+            break;
+        }
+        let candidates: Vec<&DeclInfo> = decls
+            .iter()
+            .filter(|d| !d.is_top && d.container.as_deref() == Some(ty.as_str()) && d.name == name)
+            .collect();
+        if let Some(found) = candidates
+            .iter()
+            .find(|d| d.kind == 8 || d.kind == 7)
+            .or_else(|| candidates.first())
+        {
+            return Some((*found).clone());
+        }
+        current = class_parent(decls, &ty);
+    }
+    None
+}
+
+fn class_parent(_decls: &[DeclInfo], _type_name: &str) -> Option<String> {
+    // Parent links live in the AST, not DeclInfo; the caller
+    // that needs inheritance passes through `member_decl_in`.
+    None
+}
+
+fn member_decl_in(
+    source: &str,
+    decls: &[DeclInfo],
+    type_name: &str,
+    name: &str,
+) -> Option<DeclInfo> {
+    if let Some(found) = member_decl(decls, type_name, name) {
+        return Some(found);
+    }
+    // Walk `extends` ancestors from the AST.
+    let prog = parse_doc(source)?;
+    let mut current = type_name.to_string();
+    for _ in 0..16 {
+        let parent = prog.items.iter().find_map(|item| match item {
+            Item::Class(c) if c.name == current => c.parent.as_ref().map(|(p, _)| p.clone()),
+            _ => None,
+        })?;
+        if let Some(found) = member_decl(decls, &parent, name) {
+            return Some(found);
+        }
+        current = parent;
+    }
+    None
+}
+
+/// Type whose impl/class body contains `pos` (for `self`).
+fn enclosing_type(source: &str, pos: Span) -> Option<String> {
+    let prog = parse_doc(source)?;
+    for item in &prog.items {
+        match item {
+            Item::Impl(im) => {
+                let end = brace_end_span(source, im.span);
+                if span_le(im.span, pos) && span_le(pos, end) {
+                    return Some(im.type_name.clone());
+                }
+            }
+            Item::Class(c) => {
+                let end = brace_end_span(source, c.span);
+                if span_le(c.span, pos) && span_le(pos, end) {
+                    return Some(c.name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Direct imports of a document: (written path, span).
+fn imports_of(source: &str) -> Vec<(String, Span)> {
+    match parse_doc(source) {
+        Some(prog) => prog
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Import(path, span) => Some((path.clone(), *span)),
+                _ => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Resolve the word at an LSP position to its declaration.
+/// `docs` maps open-document URIs to their buffer text, so an
+/// imported file that is open resolves against the buffer.
+fn resolve_at(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    line: usize,
+    character: usize,
+) -> Option<(String, Pos, Pos, Resolved)> {
+    let (word, start, end) = word_range_at(source, line, character)?;
+    // `get`/`set` are contextual (property accessors) and also
+    // ordinary method names, so they still resolve.
+    if KEYWORDS.contains(&word.as_str()) && word != "get" && word != "set" {
+        return None;
+    }
+    let line_text = source.lines().nth(line).unwrap_or("");
+    let char_col = char_index_at_utf16(line_text, start.1) + 1;
+    let pos = Span::new(line + 1, char_col);
+    let toks = tokens_of(source);
+    let tok_idx = toks.iter().position(|t| t.span == pos);
+    let prev = tok_idx.and_then(|i| if i > 0 { Some(&toks[i - 1].tok) } else { None });
+    let decls = all_decls(source);
+    let locals = collect_locals(source);
+
+    let resolved = if let Some(decl) = decls.iter().find(|d| d.name_span == pos && d.name == word) {
+        // Cursor on the declaration name itself (including
+        // methods/fields/variants, which are not top-level).
+        Some(Resolved::from_decl(decl.clone()))
+    } else if prev == Some(&Tok::Dot) {
+        let dot_idx = tok_idx.unwrap() - 1;
+        match receiver_type(source, &toks, dot_idx, pos, &decls, &locals) {
+            Some(ty) => match member_decl_in(source, &decls, &ty, &word) {
+                Some(decl) => Some(Resolved::from_decl(decl)),
+                None if builtin_methods(&ty).contains(&word.as_str()) => Some(Resolved {
+                    name: word.clone(),
+                    detail: format!("fn {ty}::{word}(...)  (builtin method)"),
+                    kind: 6,
+                    name_span: pos,
+                    uri: None,
+                    target_source: None,
+                    params: Vec::new(),
+                    container: Some(ty),
+                    ty_name: None,
+                    is_top: false,
+                    is_local: false,
+                    is_builtin: true,
+                    local: None,
+                }),
+                None => None,
+            },
+            None => {
+                // Unknown receiver: only a unique member name
+                // in the file is safe to jump to.
+                let candidates: Vec<&DeclInfo> = decls
+                    .iter()
+                    .filter(|d| !d.is_top && d.name == word)
+                    .collect();
+                if candidates.len() == 1 {
+                    Some(Resolved::from_decl(candidates[0].clone()))
+                } else {
+                    None
+                }
+            }
+        }
+    } else if prev == Some(&Tok::ColonColon) {
+        let owner = tok_idx
+            .and_then(|i| if i >= 2 { Some(&toks[i - 2].tok) } else { None })
+            .and_then(|t| match t {
+                Tok::Ident(name) => Some(name.clone()),
+                _ => None,
+            });
+        match owner {
+            Some(owner) => match member_decl_in(source, &decls, &owner, &word) {
+                Some(decl) => Some(Resolved::from_decl(decl)),
+                None if (owner == "Option" && (word == "Some" || word == "None"))
+                    || (owner == "Result" && (word == "Ok" || word == "Err")) =>
+                {
+                    Some(Resolved {
+                        name: word.clone(),
+                        detail: format!("{owner}::{word}  (builtin variant)"),
+                        kind: 22,
+                        name_span: pos,
+                        uri: None,
+                        target_source: None,
+                        params: Vec::new(),
+                        container: Some(owner),
+                        ty_name: None,
+                        is_top: false,
+                        is_local: false,
+                        is_builtin: true,
+                        local: None,
+                    })
+                }
+                None => {
+                    // Associated function of an imported type:
+                    // fall through to the import search by
+                    // member name in imported files.
+                    imported_member(source, uri, docs, &owner, &word)
+                }
+            },
+            None => None,
+        }
+    } else if let Some(local) = local_at(&locals, &word, pos) {
+        Some(Resolved {
+            name: word.clone(),
+            detail: local.detail.clone(),
+            kind: 13,
+            name_span: local.name_span,
+            uri: None,
+            target_source: None,
+            params: Vec::new(),
+            container: None,
+            ty_name: local.ty_name.clone(),
+            is_top: false,
+            is_local: true,
+            is_builtin: false,
+            local: Some(local),
+        })
+    } else if let Some(decl) = decls.iter().find(|d| d.is_top && d.name == word) {
+        Some(Resolved::from_decl(decl.clone()))
+    } else if let Some(found) = imported_decl(source, uri, docs, &word) {
+        Some(found)
+    } else if BUILTINS.contains(&word.as_str()) {
+        Some(Resolved {
+            name: word.clone(),
+            detail: builtin_sig(&word)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("fn {word}(...)  (YEV builtin)")),
+            kind: 12,
+            name_span: pos,
+            uri: None,
+            target_source: None,
+            params: Vec::new(),
+            container: None,
+            ty_name: None,
+            is_top: false,
+            is_local: false,
+            is_builtin: true,
+            local: None,
+        })
+    } else if BUILTIN_TYPES.contains(&word.as_str()) {
+        Some(Resolved {
+            name: word.clone(),
+            detail: format!("builtin type {word}"),
+            kind: 5,
+            name_span: pos,
+            uri: None,
+            target_source: None,
+            params: Vec::new(),
+            container: None,
+            ty_name: Some(word.clone()),
+            is_top: false,
+            is_local: false,
+            is_builtin: true,
+            local: None,
+        })
+    } else {
+        None
+    }?;
+    Some((word, start, end, resolved))
+}
+
+/// Read an imported file: the open buffer when the editor has
+/// it open, otherwise the disk copy. Returns (uri, text).
+fn read_import(
+    doc_uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    written: &str,
+) -> Option<(String, String)> {
+    if written.starts_with("pkg:") || written.contains("://") {
+        return None;
+    }
+    let doc_path = uri_to_path(doc_uri);
+    let dir = std::path::Path::new(&doc_path).parent()?;
+    let joined = dir.join(written);
+    // Prefer an open buffer for the same file.
+    for (open_uri, text) in docs {
+        let open_path = uri_to_path(open_uri);
+        if std::path::Path::new(&open_path) == joined
+            || std::fs::canonicalize(&open_path).ok() == std::fs::canonicalize(&joined).ok()
+                && std::fs::canonicalize(&joined).is_ok()
+        {
+            return Some((open_uri.clone(), text.clone()));
+        }
+    }
+    let text = std::fs::read_to_string(&joined).ok()?;
+    let canonical = std::fs::canonicalize(&joined).unwrap_or(joined);
+    Some((path_to_uri(&canonical.to_string_lossy()), text))
+}
+
+fn imported_decl(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    word: &str,
+) -> Option<Resolved> {
+    for (written, _) in imports_of(source) {
+        if let Some((file_uri, text)) = read_import(uri, docs, &written) {
+            if let Some(decl) = all_decls(&text)
+                .into_iter()
+                .find(|d| d.is_top && d.name == word)
+            {
+                let mut resolved = Resolved::from_decl(decl);
+                resolved.detail = format!("{}\n// from {written}", resolved.detail);
+                resolved.uri = Some(file_uri);
+                resolved.target_source = Some(text);
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+fn imported_member(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    owner: &str,
+    word: &str,
+) -> Option<Resolved> {
+    for (written, _) in imports_of(source) {
+        if let Some((file_uri, text)) = read_import(uri, docs, &written) {
+            let decls = all_decls(&text);
+            if let Some(decl) = member_decl_in(&text, &decls, owner, word) {
+                let mut resolved = Resolved::from_decl(decl);
+                resolved.detail = format!("{}\n// from {written}", resolved.detail);
+                resolved.uri = Some(file_uri);
+                resolved.target_source = Some(text);
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+/// Doc comment lines (`//` / `///`) immediately above a
+/// declaration, as markdown text.
+fn doc_comment(source: &str, decl_span: Span) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut idx = decl_span.line.saturating_sub(1);
+    let mut collected: Vec<String> = Vec::new();
+    while idx > 0 {
+        let prev = lines[idx - 1].trim();
+        if let Some(rest) = prev.strip_prefix("///").or_else(|| prev.strip_prefix("//")) {
+            collected.push(rest.trim().to_string());
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    collected.reverse();
+    collected.join("\n")
+}
+
+// ---- completion / signature help / folding / links / inlay /
+// code actions / workspace scan (wave 8) ----
+
+/// Is the cursor inside a string or comment? Scans the source
+/// up to the cursor with the same literal rules as the lexer.
+fn cursor_in_string_or_comment(source: &str, offset: usize) -> bool {
+    let chars: Vec<char> = source[..offset.min(source.len())].chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            // Line comment: inside only if no newline since.
+            let mut j = i;
+            while j < chars.len() && chars[j] != '\n' {
+                j += 1;
+            }
+            if j == chars.len() {
+                return true;
+            }
+            i = j;
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let mut j = i + 2;
+            let mut closed = false;
+            while j + 1 < chars.len() {
+                if chars[j] == '*' && chars[j + 1] == '/' {
+                    closed = true;
+                    j += 2;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return true;
+            }
+            i = j;
+        } else if c == '"' || (c == 'f' && chars.get(i + 1) == Some(&'"')) {
+            if c == 'f' {
+                i += 1;
+            }
+            i += 1; // opening quote
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => i += 2,
+                    '"' => {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    '\n' => break,
+                    _ => i += 1,
+                }
+            }
+            if !closed {
+                return true;
+            }
+        } else if c == '\'' {
+            // Char literal (a lifetime-like `'` does not exist
+            // in YEV); skip to the closing quote on this line.
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < chars.len() && chars[j] != '\n' {
+                if chars[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '\'' {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                i = j;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn completion_item(label: &str, kind: u32, detail: &str, sort: &str) -> String {
+    format!(
+        "{{\"label\":\"{}\",\"kind\":{kind},\"detail\":\"{}\",\"sortText\":\"{sort}{}\"}}",
+        json_escape(label),
+        json_escape(detail),
+        json_escape(label)
+    )
+}
+
+/// CompletionItemKind for a SymbolKind.
+fn completion_kind(symbol_kind: u32) -> u32 {
+    match symbol_kind {
+        6 => 2,   // Method
+        12 => 3,  // Function
+        8 => 5,   // Field
+        7 => 10,  // Property
+        5 => 7,   // Class
+        11 => 8,  // Interface
+        10 => 13, // Enum
+        22 => 20, // EnumMember
+        14 => 21, // Constant
+        23 => 22, // Struct
+        _ => 6,   // Variable
+    }
+}
+
+/// Context-aware completion items (JSON array body).
+fn completion_items(source: &str, uri: &str, line: usize, character: usize) -> Vec<String> {
+    let offset = offset_at(source, line, character);
+    let before = &source[..offset.min(source.len())];
+    // Import path completion: `import "hel|` -> sibling .yev files.
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_before = &before[line_start..];
+    if let Some(rest) = line_before.trim_start().strip_prefix("import") {
+        if let Some(quote) = rest.find('"') {
+            let partial = &rest[quote + 1..];
+            if !partial.contains('"') {
+                let doc_path = uri_to_path(uri);
+                if let Some(dir) = std::path::Path::new(&doc_path).parent() {
+                    let mut items = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        let mut names: Vec<String> = entries
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().to_string())
+                            .filter(|n| n.ends_with(".yev") && n.starts_with(partial))
+                            .collect();
+                        names.sort();
+                        for name in names {
+                            items.push(completion_item(&name, 17, "YEV module file", "0"));
+                        }
+                    }
+                    return items;
+                }
+            }
+        }
+    }
+    if cursor_in_string_or_comment(source, offset) {
+        return Vec::new();
+    }
+    let decls = all_decls(source);
+    let locals = collect_locals(source);
+    let pos = Span::new(
+        line + 1,
+        char_index_at_utf16(source.lines().nth(line).unwrap_or(""), character) + 1,
+    );
+    let trimmed = before.trim_end();
+    // Member completion after `.` (but not `..` ranges).
+    if trimmed.ends_with('.') && !trimmed.ends_with("..") {
+        let receiver: String = trimmed[..trimmed.len() - 1]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let mut items: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let ty = {
+            // Reuse receiver_type by locating the dot token.
+            let toks = tokens_of(source);
+            let dot_idx = toks
+                .iter()
+                .rposition(|t| t.tok == Tok::Dot && span_le(t.span, pos));
+            dot_idx.and_then(|i| receiver_type(source, &toks, i, pos, &decls, &locals))
+        };
+        let _ = receiver;
+        match ty {
+            Some(ty) => {
+                // Members of the type and its ancestors.
+                let mut types = vec![ty.clone()];
+                if let Some(prog) = parse_doc(source) {
+                    let mut current = ty.clone();
+                    for _ in 0..16 {
+                        let parent = prog.items.iter().find_map(|item| match item {
+                            Item::Class(c) if c.name == current => {
+                                c.parent.as_ref().map(|(p, _)| p.clone())
+                            }
+                            _ => None,
+                        });
+                        match parent {
+                            Some(p) => {
+                                types.push(p.clone());
+                                current = p;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                for decl in decls.iter().filter(|d| {
+                    !d.is_top && d.container.as_ref().is_some_and(|c| types.contains(c))
+                }) {
+                    if !seen.contains(&decl.name) {
+                        seen.push(decl.name.clone());
+                        items.push(completion_item(
+                            &decl.name,
+                            completion_kind(decl.kind),
+                            &decl.detail,
+                            "0",
+                        ));
+                    }
+                }
+                for method in builtin_methods(&ty) {
+                    if !seen.contains(&method.to_string()) {
+                        items.push(completion_item(
+                            method,
+                            2,
+                            &format!("builtin method of {ty}"),
+                            "1",
+                        ));
+                    }
+                }
+            }
+            None => {
+                // Unknown receiver type: every member in the
+                // file, deduplicated, rather than keywords.
+                for decl in decls.iter().filter(|d| !d.is_top) {
+                    if !seen.contains(&decl.name) {
+                        seen.push(decl.name.clone());
+                        items.push(completion_item(
+                            &decl.name,
+                            completion_kind(decl.kind),
+                            &decl.detail,
+                            "0",
+                        ));
+                    }
+                }
+            }
+        }
+        return items;
+    }
+    // Associated completion after `Type::`.
+    if trimmed.ends_with("::") {
+        let owner: String = trimmed
+            .strip_suffix("::")
+            .unwrap_or(trimmed)
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let mut items = Vec::new();
+        for decl in decls
+            .iter()
+            .filter(|d| !d.is_top && d.container.as_deref() == Some(owner.as_str()))
+        {
+            items.push(completion_item(
+                &decl.name,
+                completion_kind(decl.kind),
+                &decl.detail,
+                "0",
+            ));
+        }
+        if owner == "Option" {
+            items.push(completion_item("Some", 20, "Option::Some(value)", "0"));
+            items.push(completion_item("None", 20, "Option::None", "0"));
+        }
+        if owner == "Result" {
+            items.push(completion_item("Ok", 20, "Result::Ok(value)", "0"));
+            items.push(completion_item("Err", 20, "Result::Err(error)", "0"));
+        }
+        return items;
+    }
+    // General completion: locals in scope first, then top-level
+    // declarations, builtins and keywords. A local shadows a
+    // top-level name of the same label.
+    let mut items: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut in_scope: Vec<&LocalInfo> = locals
+        .iter()
+        .filter(|l| span_le(l.scope_start, pos) && span_le(pos, l.scope_end))
+        .collect();
+    in_scope.sort_by(|a, b| {
+        (b.scope_start.line, b.scope_start.col).cmp(&(a.scope_start.line, a.scope_start.col))
+    });
+    for local in in_scope {
+        if !seen.contains(&local.name) {
+            seen.push(local.name.clone());
+            items.push(completion_item(&local.name, 6, &local.detail, "0"));
+        }
+    }
+    for decl in decls.iter().filter(|d| d.is_top) {
+        if !seen.contains(&decl.name) {
+            seen.push(decl.name.clone());
+            items.push(completion_item(
+                &decl.name,
+                completion_kind(decl.kind),
+                &decl.detail,
+                "1",
+            ));
+        }
+    }
+    for builtin in BUILTINS {
+        if !seen.contains(&builtin.to_string()) {
+            items.push(completion_item(
+                builtin,
+                3,
+                builtin_sig(builtin).unwrap_or("YEV builtin"),
+                "2",
+            ));
+        }
+    }
+    for ty in BUILTIN_TYPES {
+        if *ty != "Self" && !seen.contains(&ty.to_string()) {
+            items.push(completion_item(ty, 7, "builtin type", "2"));
+        }
+    }
+    for kw in KEYWORDS {
+        items.push(completion_item(kw, 14, "keyword", "3"));
+    }
+    items
+}
+
+/// Signature help at a position: the innermost unclosed call,
+/// its callee signature and the active parameter index.
+fn signature_help(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    line: usize,
+    character: usize,
+) -> Option<String> {
+    let offset = offset_at(source, line, character);
+    if cursor_in_string_or_comment(source, offset) {
+        return None;
+    }
+    let pos = Span::new(
+        line + 1,
+        char_index_at_utf16(source.lines().nth(line).unwrap_or(""), character) + 1,
+    );
+    let toks = tokens_of(source);
+    // Token stack of open brackets before the cursor.
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !span_le(t.span, pos) || t.span == pos {
+            break;
+        }
+        match t.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => stack.push(i),
+            Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    // Innermost open paren that is a call (preceded by a name).
+    let mut call: Option<(usize, String, usize)> = None; // (paren idx, callee, active param)
+    for &open_idx in stack.iter().rev() {
+        if toks[open_idx].tok != Tok::LParen || open_idx == 0 {
+            continue;
+        }
+        let callee = match &toks[open_idx - 1].tok {
+            Tok::Ident(name) => name.clone(),
+            _ => continue,
+        };
+        // Active parameter: top-level commas since the paren.
+        let mut depth = 0i64;
+        let mut commas = 0usize;
+        for t in &toks[open_idx + 1..] {
+            if !span_le(t.span, pos) || t.span == pos {
+                break;
+            }
+            match t.tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+                Tok::Comma if depth == 0 => commas += 1,
+                _ => {}
+            }
+        }
+        call = Some((open_idx, callee, commas));
+        break;
+    }
+    let (open_idx, callee, active) = call?;
+    // Resolve the callee at its own position.
+    let callee_span = toks[open_idx - 1].span;
+    let callee_line = callee_span.line - 1;
+    let callee_col = utf16_col(
+        source.lines().nth(callee_line).unwrap_or(""),
+        callee_span.col,
+    );
+    let (label, params): (String, Vec<(String, String)>) =
+        match resolve_at(source, uri, docs, callee_line, callee_col) {
+            Some((_, _, _, resolved)) if !resolved.params.is_empty() || !resolved.is_builtin => {
+                (resolved.detail.clone(), resolved.params.clone())
+            }
+            _ => {
+                {
+                    let sig = builtin_sig(&callee)?;
+                    // Parse "fn name(a: T, b) -> R" parameter names.
+                    let inner = sig
+                        .split('(')
+                        .nth(1)
+                        .and_then(|rest| rest.split(')').next())
+                        .unwrap_or("");
+                    let params = inner
+                        .split(',')
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(|p| match p.split_once(':') {
+                            Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
+                            None => (p.to_string(), String::new()),
+                        })
+                        .collect();
+                    (sig.to_string(), params)
+                }
+            }
+        };
+    // Skip the implicit self parameter in the active index.
+    let display_params: Vec<&(String, String)> =
+        params.iter().filter(|(n, _)| n != "self").collect();
+    let active = if display_params.is_empty() {
+        0
+    } else {
+        active.min(display_params.len() - 1)
+    };
+    let param_json = display_params
+        .iter()
+        .map(|(n, t)| {
+            let label = if t.is_empty() {
+                n.clone()
+            } else {
+                format!("{n}: {t}")
+            };
+            format!("{{\"label\":\"{}\"}}", json_escape(&label))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!(
+        "{{\"signatures\":[{{\"label\":\"{}\",\"parameters\":[{param_json}]}}],\"activeSignature\":0,\"activeParameter\":{active}}}",
+        json_escape(&label)
+    ))
+}
+
+/// Folding ranges for brace blocks and consecutive comment
+/// lines. The closing-brace line stays visible (endLine is
+/// the line before it), as editors expect.
+fn folding_ranges(source: &str) -> Vec<String> {
+    let toks = tokens_of(source);
+    let mut out: Vec<String> = Vec::new();
+    let mut stack: Vec<Span> = Vec::new();
+    for t in &toks {
+        match t.tok {
+            Tok::LBrace => stack.push(t.span),
+            Tok::RBrace => {
+                if let Some(open) = stack.pop() {
+                    let start_line = open.line - 1;
+                    let close_line = t.span.line - 1;
+                    if close_line > start_line + 1 {
+                        let end_line = close_line - 1;
+                        let end_text = source.lines().nth(end_line).unwrap_or("");
+                        out.push(format!(
+                            "{{\"startLine\":{start_line},\"startCharacter\":{},\"endLine\":{end_line},\"endCharacter\":{},\"kind\":\"region\"}}",
+                            utf16_col(source.lines().nth(start_line).unwrap_or(""), open.col),
+                            end_text.chars().map(|c| c.len_utf16()).sum::<usize>()
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Consecutive // comment lines (3+).
+    let lines: Vec<&str> = source.lines().collect();
+    let mut run_start: Option<usize> = None;
+    for (i, text) in lines.iter().enumerate() {
+        if text.trim_start().starts_with("//") {
+            if run_start.is_none() {
+                run_start = Some(i);
+            }
+        } else {
+            if let Some(start) = run_start.take() {
+                if i - start >= 3 {
+                    out.push(format!(
+                        "{{\"startLine\":{start},\"startCharacter\":0,\"endLine\":{},\"endCharacter\":{},\"kind\":\"comment\"}}",
+                        i - 1,
+                        lines[i - 1].chars().map(|c| c.len_utf16()).sum::<usize>()
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        if lines.len() - start >= 3 {
+            out.push(format!(
+                "{{\"startLine\":{start},\"startCharacter\":0,\"endLine\":{},\"endCharacter\":{},\"kind\":\"comment\"}}",
+                lines.len() - 1,
+                lines[lines.len() - 1]
+                    .chars()
+                    .map(|c| c.len_utf16())
+                    .sum::<usize>()
+            ));
+        }
+    }
+    out
+}
+
+/// Document links for `import "file.yev";` statements.
+fn document_links(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (written, span) in imports_of(source) {
+        let Some((target_uri, _)) = read_import(uri, docs, &written) else {
+            continue;
+        };
+        // Range of the quoted path on the import line.
+        let line = span.line - 1;
+        let text = source.lines().nth(line).unwrap_or("");
+        let Some(quote_byte) = text.find('"') else {
+            continue;
+        };
+        let start_col = text[..quote_byte]
+            .chars()
+            .map(|c| c.len_utf16())
+            .sum::<usize>();
+        let width = written.chars().map(|c| c.len_utf16()).sum::<usize>() + 2;
+        out.push(format!(
+            "{{\"range\":{},\"target\":\"{}\",\"tooltip\":\"{}\"}}",
+            range_json((line, start_col), (line, start_col + width)),
+            json_escape(&target_uri),
+            json_escape(&written)
+        ));
+    }
+    out
+}
+
+/// Inlay hints: parameter names at call sites of known
+/// functions, and inferred types for `let`/`var` without an
+/// annotation when the initializer type is obvious.
+fn inlay_hints(source: &str, range: Option<(usize, usize)>) -> Vec<String> {
+    let Some(prog) = parse_doc(source) else {
+        return Vec::new();
+    };
+    let decls = all_decls(source);
+    let mut out: Vec<String> = Vec::new();
+    let in_range = |line0: usize| match range {
+        Some((lo, hi)) => line0 >= lo && line0 <= hi,
+        None => true,
+    };
+    fn walk_block(
+        source: &str,
+        block: &Block,
+        decls: &[DeclInfo],
+        in_range: &dyn Fn(usize) -> bool,
+        out: &mut Vec<String>,
+    ) {
+        for stmt in &block.stmts {
+            if let Stmt::Let {
+                name,
+                span,
+                ty: None,
+                value,
+                ..
+            } = stmt
+            {
+                if let Some(inferred) = infer_expr_type(value, decls) {
+                    if let Some(name_span) = name_token_span(source, name, *span) {
+                        let line0 = name_span.line - 1;
+                        if in_range(line0) {
+                            let (_, col) = span_end_pos(source, name_span, name);
+                            out.push(format!(
+                                "{{\"position\":{},\"label\":\": {}\",\"kind\":1,\"paddingLeft\":false}}",
+                                pos_json((line0, col)),
+                                json_escape(&inferred)
+                            ));
+                        }
+                    }
+                }
+            }
+            walk_stmt(source, stmt, decls, in_range, out);
+        }
+        if let Some(tail) = &block.tail {
+            walk_expr(source, tail, decls, in_range, out);
+        }
+    }
+    fn walk_stmt(
+        source: &str,
+        stmt: &Stmt,
+        decls: &[DeclInfo],
+        in_range: &dyn Fn(usize) -> bool,
+        out: &mut Vec<String>,
+    ) {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                walk_expr(source, value, decls, in_range, out)
+            }
+            Stmt::Assign { place, value, .. } => {
+                walk_expr(source, place, decls, in_range, out);
+                walk_expr(source, value, decls, in_range, out);
+            }
+            Stmt::Return(value, _) => {
+                if let Some(value) = value {
+                    walk_expr(source, value, decls, in_range, out);
+                }
+            }
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                walk_expr(source, cond, decls, in_range, out);
+                walk_block(source, then, decls, in_range, out);
+                if let Some(boxed) = els {
+                    match &**boxed {
+                        StmtOrBlock::Block(b) => walk_block(source, b, decls, in_range, out),
+                        StmtOrBlock::If(inner) => walk_stmt(source, inner, decls, in_range, out),
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(source, cond, decls, in_range, out);
+                walk_block(source, body, decls, in_range, out);
+            }
+            Stmt::For { from, to, body, .. } => {
+                walk_expr(source, from, decls, in_range, out);
+                walk_expr(source, to, decls, in_range, out);
+                walk_block(source, body, decls, in_range, out);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                walk_expr(source, iter, decls, in_range, out);
+                walk_block(source, body, decls, in_range, out);
+            }
+            Stmt::Expr(expr) => walk_expr(source, expr, decls, in_range, out),
+            Stmt::Break(_, _) | Stmt::Continue(_, _) => {}
+        }
+    }
+    fn walk_expr(
+        source: &str,
+        expr: &Expr,
+        decls: &[DeclInfo],
+        in_range: &dyn Fn(usize) -> bool,
+        out: &mut Vec<String>,
+    ) {
+        match &expr.kind {
+            ExprKind::Call(callee, args) => {
+                if let ExprKind::Name(name) = &callee.kind {
+                    if let Some(decl) = decls.iter().find(|d| d.is_top && &d.name == name) {
+                        for (arg, (param, _)) in args.iter().zip(decl.params.iter()) {
+                            // No hint when the argument already
+                            // is the parameter name.
+                            if matches!(&arg.kind, ExprKind::Name(n) if n == param) {
+                                continue;
+                            }
+                            let line0 = arg.span.line - 1;
+                            if in_range(line0) {
+                                let position = span_pos(source, arg.span);
+                                out.push(format!(
+                                    "{{\"position\":{},\"label\":\"{}:\",\"kind\":2,\"paddingRight\":true}}",
+                                    pos_json(position),
+                                    json_escape(param)
+                                ));
+                            }
+                        }
+                    }
+                }
+                walk_expr(source, callee, decls, in_range, out);
+                for arg in args {
+                    walk_expr(source, arg, decls, in_range, out);
+                }
+            }
+            ExprKind::Unary(_, inner)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner)
+            | ExprKind::Yield(inner) => walk_expr(source, inner, decls, in_range, out),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                walk_expr(source, a, decls, in_range, out);
+                walk_expr(source, b, decls, in_range, out);
+            }
+            ExprKind::GenericCall(_, _, args) => {
+                for arg in args {
+                    walk_expr(source, arg, decls, in_range, out);
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, value, _) in fields {
+                    walk_expr(source, value, decls, in_range, out);
+                }
+            }
+            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+                for item in items {
+                    walk_expr(source, item, decls, in_range, out);
+                }
+            }
+            ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+                walk_expr(source, body, decls, in_range, out)
+            }
+            ExprKind::If(cond, then, els) => {
+                walk_expr(source, cond, decls, in_range, out);
+                walk_block(source, then, decls, in_range, out);
+                walk_block(source, els, decls, in_range, out);
+            }
+            ExprKind::Match(scrutinee, arms) => {
+                walk_expr(source, scrutinee, decls, in_range, out);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        walk_expr(source, guard, decls, in_range, out);
+                    }
+                    match &arm.body {
+                        ArmBody::Block(block) => walk_block(source, block, decls, in_range, out),
+                        ArmBody::Expr(e) => walk_expr(source, e, decls, in_range, out),
+                    }
+                }
+            }
+            ExprKind::Block(block) | ExprKind::Defer(block) => {
+                walk_block(source, block, decls, in_range, out)
+            }
+            ExprKind::Select(arms) => {
+                for arm in arms {
+                    walk_block(source, &arm.body, decls, in_range, out);
+                }
+            }
+            ExprKind::Guard { cond, els } => {
+                walk_expr(source, cond, decls, in_range, out);
+                walk_block(source, els, decls, in_range, out);
+            }
+            _ => {}
+        }
+    }
+    fn infer_expr_type(expr: &Expr, decls: &[DeclInfo]) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Int(_) => Some("Int".into()),
+            ExprKind::Float(_) => Some("Float".into()),
+            ExprKind::Str(_) => Some("String".into()),
+            ExprKind::Bool(_) => Some("Bool".into()),
+            ExprKind::Num(value) => Some(value.type_name().into()),
+            ExprKind::StructLit(name, _) => Some(name.clone()),
+            ExprKind::Call(callee, _) => match &callee.kind {
+                ExprKind::Name(name) => decls
+                    .iter()
+                    .find(|d| d.is_top && &d.name == name)
+                    .and_then(|d| d.ty_name.clone()),
+                ExprKind::Qualified(parts) if parts.len() == 2 => {
+                    // Type::Variant(...) constructs the type.
+                    Some(parts[0].clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => walk_block(source, &f.body, &decls, &in_range, &mut out),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    walk_block(source, &m.body, &decls, &in_range, &mut out);
+                }
+            }
+            Item::Class(c) => {
+                for method in &c.methods {
+                    walk_block(source, &method.decl.body, &decls, &in_range, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Levenshtein distance, for unknown-name quick fixes.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i];
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Code actions: format-all, plus a quick fix renaming an
+/// unknown name (diagnostic E101) to the closest known name.
+fn code_actions(
+    source: &str,
+    uri: &str,
+    context_diags: &[Json],
+    only: Option<&[Json]>,
+) -> Vec<String> {
+    let wants = |kind: &str| match only {
+        None => true,
+        Some(kinds) => kinds
+            .iter()
+            .filter_map(|k| k.as_str())
+            .any(|k| kind == k || kind.starts_with(&format!("{k}."))),
+    };
+    let mut out: Vec<String> = Vec::new();
+    if wants("source.formatAll") {
+        if let Some(prog) = parse_doc(source) {
+            if !prog.meta_expanded {
+                let formatted = crate::fmt::format_program_with_source(&prog, source);
+                if formatted != source {
+                    let end = doc_end_pos(source);
+                    out.push(format!(
+                        "{{\"title\":\"Format document\",\"kind\":\"source.formatAll\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{},\"newText\":\"{}\"}}]}}}}}}",
+                        json_escape(uri),
+                        range_json((0, 0), end),
+                        json_escape(&formatted)
+                    ));
+                }
+            }
+        }
+    }
+    if wants("quickfix") {
+        let decls = all_decls(source);
+        let locals = collect_locals(source);
+        let mut known: Vec<String> = decls.iter().map(|d| d.name.clone()).collect();
+        known.extend(locals.iter().map(|l| l.name.clone()));
+        known.extend(BUILTINS.iter().map(|b| b.to_string()));
+        known.sort();
+        known.dedup();
+        for diag in context_diags {
+            let message = diag.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            // "unknown name `x`" / "unknown function `x`" / ...
+            let Some(unknown) = message
+                .split('`')
+                .nth(1)
+                .filter(|_| message.starts_with("unknown"))
+            else {
+                continue;
+            };
+            let range = diag.get("range");
+            let (Some(start), Some(end)) = (
+                range.and_then(|r| r.get("start")),
+                range.and_then(|r| r.get("end")),
+            ) else {
+                continue;
+            };
+            let (Some(sl), Some(sc), Some(el), Some(ec)) = (
+                start.get("line").and_then(|v| v.as_usize()),
+                start.get("character").and_then(|v| v.as_usize()),
+                end.get("line").and_then(|v| v.as_usize()),
+                end.get("character").and_then(|v| v.as_usize()),
+            ) else {
+                continue;
+            };
+            let mut candidates: Vec<(usize, &String)> = known
+                .iter()
+                .map(|k| (edit_distance(unknown, k), k))
+                .filter(|(d, k)| *d <= 2 && k.as_str() != unknown)
+                .collect();
+            candidates.sort();
+            for (_, candidate) in candidates.into_iter().take(3) {
+                out.push(format!(
+                    "{{\"title\":\"Change `{}` to `{}`\",\"kind\":\"quickfix\",\"diagnostics\":[{}],\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{},\"newText\":\"{}\"}}]}}}}}}",
+                    json_escape(unknown),
+                    json_escape(candidate),
+                    diag.to_compact(),
+                    json_escape(uri),
+                    range_json((sl, sc), (el, ec)),
+                    json_escape(candidate)
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn doc_end_pos(source: &str) -> Pos {
+    if source.ends_with('\n') || source.is_empty() {
+        (source.matches('\n').count(), 0)
+    } else {
+        let last = source.lines().last().unwrap_or("");
+        (
+            source.lines().count() - 1,
+            last.chars().map(|c| c.len_utf16()).sum(),
+        )
+    }
+}
+
+/// Scan workspace roots for .yev files (bounded), returning
+/// (uri, text) pairs. Open documents override disk copies in
+/// the caller.
+fn scan_workspace(roots: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut stack: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
+    while let Some(dir) = stack.pop() {
+        if out.len() >= 500 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<std::path::PathBuf> =
+            entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if path.is_dir() {
+                if !matches!(name.as_str(), "target" | ".git" | "node_modules")
+                    && !name.starts_with('.')
+                {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".yev") {
+                if let Ok(meta) = path.metadata() {
+                    if meta.len() > 1024 * 1024 {
+                        continue;
+                    }
+                }
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    out.push((path_to_uri(&path.to_string_lossy()), text));
+                    if out.len() >= 500 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Token-based declaration scan used when the document does
+/// not parse — the normal state while typing (`p.` with the
+/// cursor after the dot). Completion, signature help and
+/// hover must still know the declarations around the cursor,
+/// so this recovers top-level names, struct/class fields,
+/// enum variants, impl/trait methods and function parameters
+/// from tokens alone. Only used on parse failure; a parsing
+/// document always uses the exact AST model.
+fn fallback_decls(source: &str) -> Vec<DeclInfo> {
+    let toks = tokens_of(source);
+    let mut out: Vec<DeclInfo> = Vec::new();
+    let ident_at = |i: usize| -> Option<(String, Span)> {
+        match toks.get(i) {
+            Some(t) => match &t.tok {
+                Tok::Ident(name) => Some((name.clone(), t.span)),
+                _ => None,
+            },
+            None => None,
+        }
+    };
+    // Parameters of the parenthesized list starting at `open`.
+    let params_at = |open: usize| -> Vec<(String, String)> {
+        let mut params = Vec::new();
+        let mut depth = 0i64;
+        let mut i = open;
+        let mut current: Vec<String> = Vec::new();
+        let flush = |current: &mut Vec<String>, params: &mut Vec<(String, String)>| {
+            if let Some(first) = current.first() {
+                let ty = current
+                    .iter()
+                    .skip_while(|t| t.as_str() != ":")
+                    .nth(1)
+                    .cloned()
+                    .unwrap_or_default();
+                params.push((first.clone(), ty));
+            }
+            current.clear();
+        };
+        while i < toks.len() {
+            match &toks[i].tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        flush(&mut current, &mut params);
+                        break;
+                    }
+                }
+                Tok::Comma if depth == 1 => flush(&mut current, &mut params),
+                Tok::Ident(name) if depth == 1 => current.push(name.clone()),
+                Tok::Colon if depth == 1 => current.push(":".into()),
+                _ => {}
+            }
+            i += 1;
+        }
+        params
+    };
+    let mut i = 0usize;
+    // (container name, brace depth at which its members live)
+    let mut containers: Vec<(String, i64, u32)> = Vec::new();
+    let mut depth = 0i64;
+    while i < toks.len() {
+        match &toks[i].tok {
+            Tok::LBrace => depth += 1,
+            Tok::RBrace => {
+                depth -= 1;
+                containers.retain(|(_, member_depth, _)| *member_depth <= depth);
+            }
+            Tok::Fn
+            | Tok::Struct
+            | Tok::Enum
+            | Tok::Trait
+            | Tok::Interface
+            | Tok::Class
+            | Tok::Const
+            | Tok::Type => {
+                let kw = toks[i].tok.clone();
+                if let Some((name, name_span)) = ident_at(i + 1) {
+                    let (kind, is_top) = match kw {
+                        Tok::Fn => {
+                            if depth == 0 {
+                                (12, true)
+                            } else {
+                                (6, false)
+                            }
+                        }
+                        Tok::Struct => (23, true),
+                        Tok::Enum => (10, true),
+                        Tok::Trait | Tok::Interface => (11, true),
+                        Tok::Class => (5, true),
+                        Tok::Const => (14, true),
+                        _ => (5, true),
+                    };
+                    let container = if is_top {
+                        None
+                    } else {
+                        containers.last().map(|(c, _, _)| c.clone())
+                    };
+                    let params = if kw == Tok::Fn {
+                        // Find the parameter list.
+                        let mut j = i + 2;
+                        while j < toks.len()
+                            && toks[j].tok != Tok::LParen
+                            && toks[j].tok != Tok::LBrace
+                            && toks[j].tok != Tok::Semi
+                        {
+                            j += 1;
+                        }
+                        if toks.get(j).map(|t| &t.tok) == Some(&Tok::LParen) {
+                            params_at(j)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let detail = detail_line(source, toks[i].span);
+                    if !out
+                        .iter()
+                        .any(|d: &DeclInfo| d.name == name && d.name_span == name_span)
+                    {
+                        out.push(DeclInfo {
+                            name: name.clone(),
+                            kind,
+                            name_span,
+                            detail,
+                            container,
+                            params,
+                            ty_name: if is_top { Some(name.clone()) } else { None },
+                            is_top,
+                        });
+                    }
+                    if matches!(
+                        kw,
+                        Tok::Struct | Tok::Enum | Tok::Trait | Tok::Interface | Tok::Class
+                    ) {
+                        // Members live one brace deeper than here;
+                        // the opening brace is the next `{`.
+                        containers.push((name, depth + 1, kind));
+                    }
+                }
+            }
+            Tok::Impl => {
+                // impl [Trait for] Type { ... }
+                let mut names: Vec<String> = Vec::new();
+                let mut j = i + 1;
+                while j < toks.len() && toks[j].tok != Tok::LBrace {
+                    if let Tok::Ident(name) = &toks[j].tok {
+                        if name != "for" {
+                            names.push(name.clone());
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(type_name) = names.last() {
+                    containers.push((type_name.clone(), depth + 1, 5));
+                }
+            }
+            Tok::Ident(name) => {
+                // Field/variant inside a container at member depth.
+                if let Some((container, member_depth, container_kind)) = containers.last() {
+                    if depth == *member_depth {
+                        let next = toks.get(i + 1).map(|t| &t.tok);
+                        let prev = if i > 0 { Some(&toks[i - 1].tok) } else { None };
+                        let is_field =
+                            next == Some(&Tok::Colon) && matches!(container_kind, 23 | 5);
+                        let is_variant = *container_kind == 10
+                            && matches!(
+                                next,
+                                Some(Tok::Comma) | Some(Tok::LParen) | Some(Tok::RBrace)
+                            )
+                            && matches!(prev, Some(Tok::LBrace) | Some(Tok::Comma));
+                        if (is_field || is_variant)
+                            && !out
+                                .iter()
+                                .any(|d: &DeclInfo| d.name == *name && d.name_span == toks[i].span)
+                        {
+                            let ty_name = if is_field {
+                                ident_at(i + 2).map(|(n, _)| n)
+                            } else {
+                                Some(container.clone())
+                            };
+                            out.push(DeclInfo {
+                                name: name.clone(),
+                                kind: if is_field { 8 } else { 22 },
+                                name_span: toks[i].span,
+                                detail: name.to_string(),
+                                container: Some(container.clone()),
+                                params: Vec::new(),
+                                ty_name,
+                                is_top: false,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Token-based locals for unparseable documents: `let`/`var`
+/// bindings with optional type annotation, function parameters
+/// and `for` variables, scoped to the rest of the file (the
+/// exact scope is unknowable without a parse; completion only
+/// needs the names and types).
+fn fallback_locals(source: &str) -> Vec<LocalInfo> {
+    let toks = tokens_of(source);
+    let mut out: Vec<LocalInfo> = Vec::new();
+    let eof = Span::new(usize::MAX / 2, 1);
+    let mut i = 0usize;
+    while i < toks.len() {
+        match &toks[i].tok {
+            Tok::Let | Tok::Var => {
+                let kw = if toks[i].tok == Tok::Let {
+                    "let"
+                } else {
+                    "var"
+                };
+                if let Some(t) = toks.get(i + 1) {
+                    if let Tok::Ident(name) = &t.tok {
+                        let ty_name = if toks.get(i + 2).map(|t| &t.tok) == Some(&Tok::Colon) {
+                            match toks.get(i + 3) {
+                                Some(t) => match &t.tok {
+                                    Tok::Ident(ty) => Some(ty.clone()),
+                                    _ => None,
+                                },
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        out.push(LocalInfo {
+                            name: name.clone(),
+                            name_span: t.span,
+                            detail: match &ty_name {
+                                Some(ty) => format!("{kw} {name}: {ty}"),
+                                None => format!("{kw} {name}"),
+                            },
+                            ty_name,
+                            scope_start: toks[i].span,
+                            scope_end: eof,
+                        });
+                    }
+                }
+            }
+            Tok::For => {
+                if let Some(t) = toks.get(i + 1) {
+                    if let Tok::Ident(name) = &t.tok {
+                        out.push(LocalInfo {
+                            name: name.clone(),
+                            name_span: t.span,
+                            detail: format!("for {name}"),
+                            ty_name: None,
+                            scope_start: toks[i].span,
+                            scope_end: eof,
+                        });
+                    }
+                }
+            }
+            Tok::Fn => {
+                // Parameters: ident `:` type pairs in the list.
+                let mut j = i + 1;
+                while j < toks.len()
+                    && toks[j].tok != Tok::LParen
+                    && toks[j].tok != Tok::LBrace
+                    && toks[j].tok != Tok::Semi
+                {
+                    j += 1;
+                }
+                if toks.get(j).map(|t| &t.tok) == Some(&Tok::LParen) {
+                    let mut depth = 0i64;
+                    let mut k = j;
+                    while k < toks.len() {
+                        match &toks[k].tok {
+                            Tok::LParen => depth += 1,
+                            Tok::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            Tok::Ident(name)
+                                if depth == 1
+                                    && toks.get(k + 1).map(|t| &t.tok) == Some(&Tok::Colon) =>
+                            {
+                                let ty_name = match toks.get(k + 2) {
+                                    Some(t) => match &t.tok {
+                                        Tok::Ident(ty) => Some(ty.clone()),
+                                        _ => None,
+                                    },
+                                    None => None,
+                                };
+                                out.push(LocalInfo {
+                                    name: name.clone(),
+                                    name_span: toks[k].span,
+                                    detail: match &ty_name {
+                                        Some(ty) => {
+                                            format!("parameter {name}: {ty}")
+                                        }
+                                        None => format!("parameter {name}"),
+                                    },
+                                    ty_name,
+                                    scope_start: toks[i].span,
+                                    scope_end: eof,
+                                });
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1994,6 +5390,73 @@ mod tests {
     }
 
     #[test]
+    fn occurrences_exclude_shadowed_local() {
+        let src = "fn f(n: Int) -> Int { return n; }\n\
+            fn main() -> Int { println(f(1)); return 0; }\n\
+            fn shadow() -> Int { let f: Int = 5; return f + 1; }\n";
+        let decls = top_level_decls(src);
+        let f = decls.iter().find(|(n, _, _, _)| n == "f").unwrap();
+        // Declaration + call; not the shadowing local's use.
+        assert_eq!(occurrences(src, "f", f.2, true).len(), 2);
+    }
+
+    #[test]
+    fn word_range_refuses_past_eol_and_whitespace() {
+        let src = "fn helper() -> Int { return 0; }\n";
+        assert!(word_range_at(src, 0, 500).is_none());
+        // Cursor immediately after a word resolves that word;
+        // whitespace further away resolves nothing.
+        assert_eq!(word_range_at(src, 0, 2).unwrap().0, "fn");
+        assert!(word_range_at("fn  helper() -> Int { return 0; }\n", 0, 3).is_none());
+        let (word, start, end) = word_range_at(src, 0, 3).unwrap();
+        assert_eq!(word, "helper");
+        assert_eq!((start, end), ((0, 3), (0, 9)));
+        // Immediately after the word still resolves.
+        assert_eq!(word_range_at(src, 0, 9).unwrap().0, "helper");
+    }
+
+    #[test]
+    fn fallback_decls_cover_unparseable_code() {
+        // Mid-typing: `p.` does not parse.
+        let src = "struct Point { x: Int, y: Int }\n\
+            fn main() -> Int { let p: Point = Point { x: 1, y: 2 }; println(p.); return 0; }\n";
+        assert!(parse_doc(src).is_none());
+        let decls = all_decls(src);
+        assert!(decls.iter().any(|d| d.is_top && d.name == "Point"));
+        assert!(decls
+            .iter()
+            .any(|d| !d.is_top && d.name == "x" && d.container.as_deref() == Some("Point")));
+        let col = src.lines().nth(1).unwrap().find("p.").unwrap() + 2;
+        let items = completion_items(src, "file:///tmp/x.yev", 1, col);
+        assert!(items.iter().any(|i| i.contains("\"x\"")));
+        assert!(!items.iter().any(|i| i.contains("\"fn\"")));
+    }
+
+    #[test]
+    fn completion_contexts() {
+        let src = "enum Shape { Circle(Int), Square }\n\
+            fn main() -> Int { let s: String = \"x\"; println(s.upper()); return 0; }\n";
+        // Inside the string: nothing.
+        let in_string = completion_items(src, "file:///tmp/x.yev", 1, 36);
+        assert!(in_string.is_empty(), "{in_string:?}");
+        // After Shape::: variants only (unparseable tail).
+        let typing =
+            "enum Shape { Circle(Int), Square }\nfn main() -> Int { let s: Shape = Shape::";
+        let col = typing.lines().nth(1).unwrap().len();
+        let items = completion_items(typing, "file:///tmp/x.yev", 1, col);
+        assert_eq!(items.len(), 2, "{items:?}");
+    }
+
+    #[test]
+    fn uri_round_trip_with_spaces_and_arabic() {
+        let path = "/tmp/my dir/\u{645}\u{644}\u{641}.yev";
+        let uri = path_to_uri(path);
+        assert!(uri.starts_with("file:///tmp/my%20dir/"), "{uri}");
+        assert_eq!(uri_to_path(&uri), path);
+        assert_eq!(uri_to_path("file://localhost/tmp/x.yev"), "/tmp/x.yev");
+    }
+
+    #[test]
     fn semantic_tokens_delta_decode() {
         let data = semantic_tokens(SRC, None);
         assert_eq!(data.len() % 5, 0);
@@ -2009,7 +5472,7 @@ mod tests {
                 line += chunk[0];
                 col = chunk[1];
             }
-            assert!(chunk[2] > 0 && chunk[3] < 8);
+            assert!(chunk[2] > 0 && chunk[3] < 10);
             let _ = col;
         }
         assert!(line >= 7);

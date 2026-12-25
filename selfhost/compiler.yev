@@ -148,13 +148,35 @@
 // Float (including `impl Float` and the other numeric-type
 // owners), generic classes/traits/methods (generic traits and
 // methods are rejected by Stage 0 too), tuples,
-// import, spawn/channels, TCP builtins, type aliases, async
-// methods, and the
-// thread-backed language-wave features: `lazy generator fn`
-// (Generator<T>), `actor` declarations, CancelToken and the
-// cancellation builtins, `async fn`. Those need OS threads and
-// a mailbox/channel runtime this compiler does not emit yet;
+// import, channels, TCP builtins, type aliases, and the
+// remaining thread-backed language-wave features:
+// `lazy generator fn` (Generator<T>), `actor` declarations,
+// CancelToken and the cancellation builtins. Those need a
+// mailbox/channel runtime this compiler does not emit yet;
 // parser.yev/checker.yev do understand them.
+//   - Async/await (wave 8): `async fn` and the specification
+//     form `fn f(...) async -> T` for free functions (generic
+//     included), methods, associated functions, trait
+//     declarations/implementations and class methods (inherited
+//     async methods included; abstract/override async rejected
+//     as Stage 0), async closures, `async fn(A) -> R` types,
+//     async function values, `Task<T>`, `await`, `task.join()`
+//     and plain `spawn(|| -> T { ... })`. Like Stage 0 this is
+//     thread-backed, not stackless: calling an async function
+//     evaluates its arguments in the caller and runs the body
+//     immediately on a fresh OS thread (clone + futex, 8 MiB
+//     guard-paged stack, never unmapped like the arena);
+//     `await`/`join` block on the task's futex. The bump
+//     allocator is spinlock-guarded so concurrent tasks can
+//     allocate. Panic/exit/fatal errors exit the whole process
+//     (exit_group), including from inside a task, and returning
+//     from main exits immediately even with unjoined tasks;
+//     Stage 0 hangs or loses the exit code in those cases (see
+//     docs/deepen8-selfhost.md), and that defect is not copied.
+//     Borrowed parameters/receivers on async functions,
+//     closures and fn types are rejected, as is capturing a
+//     borrowed value in any closure. Ownership/move checking
+//     (await/join twice) remains checker.yev's job.
 // Values are one 8-byte slot; String/List/struct/enum values are
 // pointers to heap boxes allocated from a bump allocator (never
 // freed; a 1 GiB arena). This representation is private to
@@ -175,9 +197,10 @@ struct Tok {
 
 // Type registry. Type ids 0..3 are Int/Bool/String/Unit.
 // kind: 0 prim, 1 List, 2 Option, 3 Result, 4 struct, 5 enum,
-// 6 Self placeholder, 7 fn type, 8 generic type parameter.
+// 6 Self placeholder, 7 fn type, 8 generic type parameter,
+// 9 Task.
 // aux1/aux2: element / payload / Ok / Err type ids; for kind 7
-// aux1 is the return type. off/cnt: struct fields in fld_*,
+// aux1 is the return type and aux2 is 1 for `async fn` types. off/cnt: struct fields in fld_*,
 // enum variants in varnt_*, fn parameters in ptys (shared with
 // function signatures; offsets are recorded, never assumed
 // contiguous with anything else).
@@ -230,6 +253,8 @@ struct Ctx {
     last_stmt_diverges: Int,
     expr_diverges: Int,
     fn_gen: List<Int>,
+    fn_async: List<Int>,
+    cur_async: Int,
     cur_gen_elem: Int,
     gen_slot: Int,
     result_slot: Int,
@@ -254,6 +279,7 @@ struct Ctx {
     tm_ret: List<Int>,
     tm_poff: List<Int>,
     tm_self: List<Int>,
+    tm_async: List<Int>,
     imp_trait: List<Int>,
     imp_owner: List<Int>,
     imp_off: List<Int>,
@@ -297,6 +323,7 @@ struct Ctx {
     g_pcnt: List<Int>,
     g_ret: List<Int>,
     g_gen: List<Int>,
+    g_async: List<Int>,
     inst_g: List<Int>,
     inst_off: List<Int>,
     inst_cnt: List<Int>,
@@ -325,6 +352,7 @@ struct Ctx {
     cl_sub_name: List<String>,
     cl_sub_ty: List<Int>,
     cl_done: List<Int>,
+    cl_async: List<Int>,
     thunk_names: List<String>,
     tys_tmpl: List<Int>,
     tys_arg_off: List<Int>,
@@ -396,7 +424,8 @@ fn is_keyword(word: &String) -> Bool {
         || word == "mut" || word == "import" || word == "true"
         || word == "false" || word == "impl" || word == "trait"
         || word == "interface" || word == "class" || word == "type"
-        || word == "loop" || word == "pub";
+        || word == "loop" || word == "pub" || word == "async"
+        || word == "await";
 }
 
 fn int_to_string(n: Int) -> String {
@@ -678,7 +707,7 @@ fn eat(ctx: &mut Ctx, src: &String, pos: Int, text: &String) -> Int {
 }
 
 // Contextual words (`generator`, `lazy`, `actor`, `yield`,
-// `requires`, `ensures`, `async`) lex as plain identifiers, so
+// `requires`, `ensures`) lex as plain identifiers, so
 // at_text/eat (keyword/symbol only) cannot see them.
 fn bytes_match(src: &String, start: Int, text: &String) -> Bool {
     if start + text.len() > src.len() {
@@ -892,11 +921,18 @@ fn result_ty(ctx: &mut Ctx, ok: Int, err: Int) -> Int {
     return composite_ty(ctx, 3, ok, err);
 }
 
-// fn(A, ...) -> R, deduplicated by signature.
-fn fn_ty(ctx: &mut Ctx, params: &List<Int>, ret: Int) -> Int {
+fn task_ty(ctx: &mut Ctx, elem: Int) -> Int {
+    return composite_ty(ctx, 9, elem, 0);
+}
+
+// fn(A, ...) -> R / async fn(A, ...) -> R, deduplicated by
+// signature including the async flag (the two never unify).
+fn fn_ty(ctx: &mut Ctx, params: &List<Int>, ret: Int,
+         is_async: Int) -> Int {
     var i: Int = 0;
     while i < ctx.tys_kind.len() {
         if ctx.tys_kind[i] == 7 && ctx.tys_aux1[i] == ret
+            && ctx.tys_aux2[i] == is_async
             && ctx.tys_cnt[i] == params.len() {
             var same: Bool = true;
             var j: Int = 0;
@@ -912,7 +948,7 @@ fn fn_ty(ctx: &mut Ctx, params: &List<Int>, ret: Int) -> Int {
         }
         i = i + 1;
     }
-    let id: Int = add_type(ctx, 7, ret, 0, &"");
+    let id: Int = add_type(ctx, 7, ret, is_async, &"");
     ctx.tys_off[id] = ctx.ptys.len();
     ctx.tys_cnt[id] = params.len();
     var k: Int = 0;
@@ -966,7 +1002,7 @@ fn subst_ty(ctx: &mut Ctx, ty: Int, names: &List<String>,
         }
         return ty;
     }
-    if kind == 1 || kind == 2 {
+    if kind == 1 || kind == 2 || kind == 9 {
         return composite_ty(ctx, kind,
                             subst_ty(ctx, ctx.tys_aux1[ty],
                                      names, tys), 0);
@@ -987,7 +1023,8 @@ fn subst_ty(ctx: &mut Ctx, ty: Int, names: &List<String>,
             j = j + 1;
         }
         return fn_ty(ctx, &params,
-                     subst_ty(ctx, ctx.tys_aux1[ty], names, tys));
+                     subst_ty(ctx, ctx.tys_aux1[ty], names, tys),
+                     ctx.tys_aux2[ty]);
     }
     if ctx.tys_tmpl[ty] >= 0 && (ctx.tys_flags[ty] & 128) == 0 {
         var args: List<Int> = [];
@@ -1010,7 +1047,7 @@ fn subst_self(ctx: &mut Ctx, ty: Int, owner: Int) -> Int {
         return owner;
     }
     let kind: Int = ctx.tys_kind[ty];
-    if kind == 1 || kind == 2 {
+    if kind == 1 || kind == 2 || kind == 9 {
         return composite_ty(ctx, kind,
                             subst_self(ctx, ctx.tys_aux1[ty], owner), 0);
     }
@@ -1028,7 +1065,8 @@ fn subst_self(ctx: &mut Ctx, ty: Int, owner: Int) -> Int {
             j = j + 1;
         }
         return fn_ty(ctx, &params,
-                     subst_self(ctx, ctx.tys_aux1[ty], owner));
+                     subst_self(ctx, ctx.tys_aux1[ty], owner),
+                     ctx.tys_aux2[ty]);
     }
     if ctx.tys_tmpl[ty] >= 0 && (ctx.tys_flags[ty] & 128) == 0 {
         var args: List<Int> = [];
@@ -1056,7 +1094,7 @@ fn subst_owner(ctx: &mut Ctx, ty: Int, placeholder: Int,
         return recv;
     }
     let kind: Int = ctx.tys_kind[ty];
-    if kind == 1 || kind == 2 {
+    if kind == 1 || kind == 2 || kind == 9 {
         return composite_ty(ctx, kind,
                             subst_owner(ctx, ctx.tys_aux1[ty],
                                         placeholder, recv), 0);
@@ -1079,7 +1117,8 @@ fn subst_owner(ctx: &mut Ctx, ty: Int, placeholder: Int,
         }
         return fn_ty(ctx, &params,
                      subst_owner(ctx, ctx.tys_aux1[ty],
-                                 placeholder, recv));
+                                 placeholder, recv),
+                     ctx.tys_aux2[ty]);
     }
     if ctx.tys_tmpl[ty] >= 0 && (ctx.tys_flags[ty] & 128) == 0 {
         var args: List<Int> = [];
@@ -1117,7 +1156,11 @@ fn type_name(ctx: &mut Ctx, ty: Int) -> String {
         return dup(&ctx.tys_name[ty]);
     }
     if kind == 7 {
-        var out: String = "fn(";
+        var out: String = if ctx.tys_aux2[ty] == 1 {
+            "async fn("
+        } else {
+            "fn("
+        };
         var j: Int = 0;
         while j < ctx.tys_cnt[ty] {
             if j > 0 {
@@ -1133,6 +1176,15 @@ fn type_name(ctx: &mut Ctx, ty: Int) -> String {
     }
     if kind == 1 {
         var out: String = "List<";
+        out = out + type_name(ctx, ctx.tys_aux1[ty]);
+        out = out + ">";
+        return out;
+    }
+    if kind == 9 {
+        if ctx.tys_aux1[ty] == TY_SELF {
+            return "Task";
+        }
+        var out: String = "Task<";
         out = out + type_name(ctx, ctx.tys_aux1[ty]);
         out = out + ">";
         return out;
@@ -1356,6 +1408,11 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         p = eat(ctx, src, p, &"mut");
         return parse_type(ctx, src, p);
     }
+    var fn_is_async: Int = 0;
+    if at_text(ctx, src, p, &"async") {
+        fn_is_async = 1;
+        p = expect(ctx, src, p, &"async");
+    }
     if at_text(ctx, src, p, &"fn") {
         p = expect(ctx, src, p, &"fn");
         p = expect(ctx, src, p, &"(");
@@ -1363,6 +1420,10 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         if !at_text(ctx, src, p, &")") {
             var more: Bool = true;
             while more {
+                if fn_is_async == 1 && at_text(ctx, src, p, &"&") {
+                    return die_res(src, pos,
+                        &"`async fn` type cannot take a borrowed parameter; arguments move to the spawned thread and the task may outlive the caller");
+                }
                 var param_r: Res = parse_type(ctx, src, p);
                 p = param_r.pos;
                 params.push(param_r.ty);
@@ -1381,7 +1442,12 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         p = expect(ctx, src, p, &"->");
         var ret_r: Res = parse_type(ctx, src, p);
         return Res { text: "", pos: ret_r.pos,
-                     ty: fn_ty(ctx, &params, ret_r.ty) };
+                     ty: fn_ty(ctx, &params, ret_r.ty,
+                               fn_is_async) };
+    }
+    if fn_is_async == 1 {
+        return Res { text: "", ty: 0,
+                     pos: expected_die(ctx, src, p, &"`fn`") };
     }
     let tok: Tok = peek(ctx, src, p);
     if tok.kind != K_IDENT {
@@ -1429,11 +1495,23 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         return subset_die(src, pos,
             &"`Generator<T>` (lazy generators run on a producer thread)");
     }
-    if str_eq(&name, &"Channel") || str_eq(&name, &"Task") {
-        var what: String = "`";
-        what = what + &name;
-        what = what + "<T>` (spawn/channels run on OS threads)";
-        return subset_die(src, pos, &what);
+    if str_eq(&name, &"Channel") {
+        return subset_die(src, pos,
+            &"`Channel<T>` (channels run on OS threads)");
+    }
+    if str_eq(&name, &"Task") {
+        if !at_text(ctx, src, p, &"<") {
+            return die_res(src, pos, &"unknown type `Task`");
+        }
+        p = expect(ctx, src, p, &"<");
+        var elem: Res = parse_type(ctx, src, p);
+        if at_text(ctx, src, elem.pos, &",") {
+            return die_res(src, pos,
+                           &"unknown generic type `Task`");
+        }
+        p = expect_gt(ctx, src, elem.pos);
+        return Res { text: "", pos: p,
+                     ty: task_ty(ctx, elem.ty) };
     }
     if str_eq(&name, &"CancelToken") {
         return subset_die(src, pos,
@@ -1732,8 +1810,31 @@ fn check_visibility(ctx: &mut Ctx, src: &String, pos: Int,
 // Nearest method declaration for name starting at ty and
 // walking ancestors (single inheritance gives a total order),
 // or -1. The declaring owner is m_owner[result].
+// Placeholder owner for `impl Task { ... }`: a Task type
+// whose element is the Self placeholder, so extra methods
+// register on it and every Task<T> resolves through it (the
+// builtin `join` cannot be redefined). Never a value type.
+fn task_placeholder_ty(ctx: &mut Ctx) -> Int {
+    var i: Int = 0;
+    while i < ctx.tys_kind.len() {
+        if ctx.tys_kind[i] == 9 && ctx.tys_aux1[i] == TY_SELF {
+            return i;
+        }
+        i = i + 1;
+    }
+    return add_type(ctx, 9, TY_SELF, 0, &"Task");
+}
+
 fn find_method_chain(ctx: &mut Ctx, ty: Int,
                      name: &String) -> Int {
+    if ty >= 0 && ctx.tys_kind[ty] == 9
+        && ctx.tys_aux1[ty] != TY_SELF {
+        let direct: Int = find_method(ctx, ty, name);
+        if direct >= 0 {
+            return direct;
+        }
+        return find_method(ctx, task_placeholder_ty(ctx), name);
+    }
     // Methods on a generic type live on its placeholder
     // (`impl Box`); an instantiation resolves through it.
     if ty >= 0 && ctx.tys_tmpl[ty] >= 0
@@ -1764,9 +1865,10 @@ fn find_method_chain(ctx: &mut Ctx, ty: Int,
 // Owner type id for an `impl` header or `Type::name` path:
 // a declared struct/enum/class or Int/Bool/String/Unit.
 // -1 unknown, -2 a real YEV owner this subset cannot represent
-// (Float and the other numeric types, List/Option/Result/Task/
+// (Float and the other numeric types, List/Option/Result/
 // Channel/Generator/CancelToken, whose syntax or runtime is
-// outside the subset).
+// outside the subset). `impl Task` resolves to a placeholder
+// owner so extra Task methods work.
 fn owner_type(ctx: &mut Ctx, name: &String) -> Int {
     if str_eq(name, &"Int") {
         return TY_INT;
@@ -1780,13 +1882,16 @@ fn owner_type(ctx: &mut Ctx, name: &String) -> Int {
     if str_eq(name, &"Unit") {
         return TY_UNIT;
     }
+    if str_eq(name, &"Task") {
+        return task_placeholder_ty(ctx);
+    }
     if str_eq(name, &"Float") || str_eq(name, &"Float32")
         || str_eq(name, &"Int8") || str_eq(name, &"Int16")
         || str_eq(name, &"Int32") || str_eq(name, &"Byte")
         || str_eq(name, &"UInt16") || str_eq(name, &"UInt32")
         || str_eq(name, &"UInt64") || str_eq(name, &"Char")
         || str_eq(name, &"List") || str_eq(name, &"Option")
-        || str_eq(name, &"Result") || str_eq(name, &"Task")
+        || str_eq(name, &"Result")
         || str_eq(name, &"Channel") || str_eq(name, &"Generator")
         || str_eq(name, &"CancelToken") || str_eq(name, &"Tuple")
         || str_eq(name, &"Fn") {
@@ -1797,6 +1902,9 @@ fn owner_type(ctx: &mut Ctx, name: &String) -> Int {
 
 // Builtin methods a user impl may not redefine (Stage 0).
 fn is_builtin_method(owner_name: &String, name: &String) -> Bool {
+    if str_eq(owner_name, &"Task") {
+        return str_eq(name, &"join");
+    }
     if str_eq(owner_name, &"String") {
         return str_eq(name, &"len") || str_eq(name, &"byte_at")
             || str_eq(name, &"slice") || str_eq(name, &"contains")
@@ -1963,6 +2071,68 @@ fn emit_call(label: &String, argc: Int) -> String {
     return out;
 }
 
+// Spawn sequence for arguments already pushed left to right:
+// build the task cell [done][result][code][env][argc][args...]
+// (done/result zeroed by the allocator), copy the arguments
+// in, drop the pushed slots, and start the thread. The task
+// pointer is the result in rax.
+fn emit_spawn_direct(label: &String, argc: Int) -> String {
+    var out: String = "    mov rdi, ";
+    out = out + int_to_string((5 + argc) * 8);
+    out = out + "\n    call yev_alloc\n";
+    var j: Int = 0;
+    while j < argc {
+        out = out + "    mov rcx, [rsp + ";
+        out = out + int_to_string((argc - 1 - j) * 8);
+        out = out + "]\n    mov [rax + ";
+        out = out + int_to_string(40 + j * 8);
+        out = out + "], rcx\n";
+        j = j + 1;
+    }
+    out = out + "    lea rcx, [rip + ";
+    out = out + label;
+    out = out + "]\n    mov [rax + 16], rcx\n";
+    out = out + "    mov qword ptr [rax + 24], 0\n";
+    out = out + "    mov qword ptr [rax + 32], ";
+    out = out + int_to_string(argc);
+    out = out + "\n";
+    if argc > 0 {
+        out = out + "    add rsp, ";
+        out = out + int_to_string(argc * 8);
+        out = out + "\n";
+    }
+    out = out + "    mov rdi, rax\n    call yev_task_start\n";
+    return out;
+}
+
+// Spawn for a closure/fn-value cell pushed below the
+// arguments: the cell becomes the env (r12 in the body) and
+// its first slot is the code pointer.
+fn emit_spawn_indirect(argc: Int) -> String {
+    var out: String = "    mov rdi, ";
+    out = out + int_to_string((5 + argc) * 8);
+    out = out + "\n    call yev_alloc\n";
+    var j: Int = 0;
+    while j < argc {
+        out = out + "    mov rcx, [rsp + ";
+        out = out + int_to_string((argc - 1 - j) * 8);
+        out = out + "]\n    mov [rax + ";
+        out = out + int_to_string(40 + j * 8);
+        out = out + "], rcx\n";
+        j = j + 1;
+    }
+    out = out + "    mov rcx, [rsp + ";
+    out = out + int_to_string(argc * 8);
+    out = out + "]\n    mov [rax + 24], rcx\n";
+    out = out + "    mov rcx, [rcx]\n    mov [rax + 16], rcx\n";
+    out = out + "    mov qword ptr [rax + 32], ";
+    out = out + int_to_string(argc);
+    out = out + "\n    add rsp, ";
+    out = out + int_to_string((argc + 1) * 8);
+    out = out + "\n    mov rdi, rax\n    call yev_task_start\n";
+    return out;
+}
+
 // Registers a string literal (deduplicated) and returns code that
 // loads its address into rax. The data is [len][bytes...].
 fn string_literal_code(ctx: &mut Ctx, value: &String) -> String {
@@ -2039,10 +2209,20 @@ fn runtime_asm() -> String {
     parts.push("yev_alloc:\n    push rbx\n    mov rbx, rdi\n");
     parts.push("    add rbx, 15\n    and rbx, -16\n");
     parts.push("    cmp rbx, 16\n    jae .Lyev_al_size\n    mov rbx, 16\n");
-    parts.push(".Lyev_al_size:\n    mov rax, [rip + yev_heap_ptr]\n");
+    // Spinlock around the bump-pointer reservation only:
+    // tasks allocate concurrently, and the reserved region is
+    // exclusively ours, so zeroing happens after release.
+    parts.push(".Lyev_al_size:\n");
+    parts.push(".Lyev_al_lock:\n    mov eax, 1\n");
+    parts.push("    xchg [rip + yev_alloc_lock], eax\n");
+    parts.push("    test eax, eax\n    jz .Lyev_al_locked\n");
+    parts.push("    pause\n    jmp .Lyev_al_lock\n");
+    parts.push(".Lyev_al_locked:\n");
+    parts.push("    mov rax, [rip + yev_heap_ptr]\n");
     parts.push("    lea rcx, [rax + rbx]\n");
     parts.push("    cmp rcx, [rip + yev_heap_end]\n    ja yev_oom\n");
     parts.push("    mov [rip + yev_heap_ptr], rcx\n");
+    parts.push("    mov dword ptr [rip + yev_alloc_lock], 0\n");
     parts.push("    mov r8, rax\n    mov rdi, rax\n    mov rcx, rbx\n");
     parts.push("    xor eax, eax\n    rep stosb\n    mov rax, r8\n");
     parts.push("    pop rbx\n    ret\n");
@@ -2099,35 +2279,36 @@ fn runtime_asm() -> String {
     parts.push("    lea rax, [rip + .Lyev_true_str]\n    ret\n");
     parts.push(".Lyev_bts_false:\n");
     parts.push("    lea rax, [rip + .Lyev_false_str]\n    ret\n");
-    // fatal exits, all code 101 like full YEV
+    // fatal exits, all code 101 like full YEV; exit_group
+    // (231) so a fatal inside a task ends the process
     parts.push("yev_overflow:\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_overflow]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     parts.push("yev_div_zero:\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_div_zero]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     parts.push("yev_bounds:\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_bounds]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 30\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     parts.push("yev_shift_panic:\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_shift]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 31\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     parts.push("yev_match_panic:\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_match]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 27\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     parts.push("yev_no_value:\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_no_value]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 19\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     parts.push("yev_oom:\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_oom]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 20\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     parts.push("yev_panic_msg:\n    push rbx\n    mov rbx, rdi\n");
     parts.push("    lea rsi, [rip + .Lyev_msg_panic]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 11\n    call yev_write_all\n");
@@ -2135,7 +2316,7 @@ fn runtime_asm() -> String {
     parts.push("    mov rdi, 2\n    call yev_write_all\n");
     parts.push("    lea rsi, [rip + .Lyev_newline]\n");
     parts.push("    mov rdi, 2\n    mov rdx, 1\n    call yev_write_all\n");
-    parts.push("    mov rax, 60\n    mov rdi, 101\n    syscall\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
     // enum_make: rdi = tag, rsi = payload
     parts.push("yev_enum_make:\n    push rbx\n    push r12\n");
     parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, 16\n");
@@ -2545,6 +2726,73 @@ fn runtime_asm() -> String {
     parts.push("    mov rdi, 16\n    call yev_alloc\n");
     parts.push("    mov qword ptr [rax], 1\n    mov [rax + 8], bl\n");
     parts.push("    pop rbx\n    ret\n");
+    // Task runtime. Cell: [done][result][code][env][argc]
+    // [args...]. task_start mmaps an 8 MiB stack plus a
+    // PROT_NONE guard page (never unmapped, like the arena)
+    // and clones a thread sharing the address space; the
+    // child loads the arguments, calls the body with the env
+    // cell in r12, stores the result, publishes done with an
+    // atomic exchange and wakes joiners on the futex.
+    // task_join waits on that futex. A task that panics,
+    // exits or hits a fatal error takes the whole process
+    // down via exit_group (see the fatal routines above).
+    parts.push("yev_task_join:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push(".Lyev_tj_loop:\n    mov eax, [rbx]\n");
+    parts.push("    test eax, eax\n    jnz .Lyev_tj_done\n");
+    parts.push("    mov rax, 202\n    mov rdi, rbx\n");
+    parts.push("    xor esi, esi\n    xor edx, edx\n");
+    parts.push("    xor r10d, r10d\n    syscall\n");
+    parts.push("    jmp .Lyev_tj_loop\n");
+    parts.push(".Lyev_tj_done:\n    mov rax, [rbx + 8]\n");
+    parts.push("    pop rbx\n    ret\n");
+    parts.push("yev_task_start:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n");
+    parts.push("    mov rax, 9\n    xor edi, edi\n");
+    parts.push("    mov rsi, 8392704\n    mov rdx, 3\n");
+    parts.push("    mov r10, 34\n    mov r8, -1\n    xor r9d, r9d\n");
+    parts.push("    syscall\n    test rax, rax\n    js yev_oom\n");
+    parts.push("    mov r12, rax\n");
+    parts.push("    mov rax, 10\n    mov rdi, r12\n");
+    parts.push("    mov rsi, 4096\n    xor edx, edx\n    syscall\n");
+    parts.push("    lea rsi, [r12 + 8392688]\n");
+    parts.push("    mov rax, 56\n    mov rdi, 331520\n");
+    parts.push("    xor edx, edx\n    xor r10d, r10d\n");
+    parts.push("    xor r8d, r8d\n    syscall\n");
+    parts.push("    test rax, rax\n    jz .Lyev_task_child\n");
+    parts.push("    js yev_oom\n    mov rax, rbx\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    parts.push(".Lyev_task_child:\n");
+    parts.push("    mov rcx, [rbx + 32]\n");
+    parts.push("    lea rdx, [rcx - 1]\n");
+    parts.push(".Lyev_tc_stack:\n    cmp rdx, 6\n");
+    parts.push("    jl .Lyev_tc_regs\n");
+    parts.push("    push qword ptr [rbx + rdx * 8 + 40]\n");
+    parts.push("    dec rdx\n    jmp .Lyev_tc_stack\n");
+    parts.push(".Lyev_tc_regs:\n    mov r10, rcx\n");
+    parts.push("    cmp r10, 6\n    jl .Lyev_tc_no6\n");
+    parts.push("    mov r9, [rbx + 80]\n.Lyev_tc_no6:\n");
+    parts.push("    cmp r10, 5\n    jl .Lyev_tc_no5\n");
+    parts.push("    mov r8, [rbx + 72]\n.Lyev_tc_no5:\n");
+    parts.push("    cmp r10, 1\n    jl .Lyev_tc_call\n");
+    parts.push("    mov rdi, [rbx + 40]\n");
+    parts.push("    cmp r10, 2\n    jl .Lyev_tc_call\n");
+    parts.push("    mov rsi, [rbx + 48]\n");
+    parts.push("    cmp r10, 3\n    jl .Lyev_tc_call\n");
+    parts.push("    mov rdx, [rbx + 56]\n");
+    parts.push("    cmp r10, 4\n    jl .Lyev_tc_call\n");
+    parts.push("    mov rcx, [rbx + 64]\n");
+    parts.push(".Lyev_tc_call:\n    mov r12, [rbx + 24]\n");
+    parts.push("    call qword ptr [rbx + 16]\n");
+    parts.push("    mov rcx, [rbx + 32]\n");
+    parts.push("    cmp rcx, 6\n    jle .Lyev_tc_done\n");
+    parts.push("    lea rcx, [rcx - 6]\n");
+    parts.push("    lea rsp, [rsp + rcx * 8]\n");
+    parts.push(".Lyev_tc_done:\n    mov [rbx + 8], rax\n");
+    parts.push("    mov eax, 1\n    xchg [rbx], eax\n");
+    parts.push("    mov rax, 202\n    mov rdi, rbx\n");
+    parts.push("    mov rsi, 1\n    mov rdx, 2147483647\n");
+    parts.push("    syscall\n");
+    parts.push("    mov rax, 60\n    xor edi, edi\n    syscall\n");
     parts.push("    .section .rodata\n");
     parts.push(".Lyev_newline: .byte 10\n");
     parts.push(".Lyev_msg_overflow: .asciz \"yev: integer overflow\\n\"\n");
@@ -2563,6 +2811,7 @@ fn runtime_asm() -> String {
     parts.push(", 32, 102, 105, 108, 101\n");
     parts.push("    .section .bss\n");
     parts.push("yev_heap_ptr: .quad 0\nyev_heap_end: .quad 0\n");
+    parts.push("yev_alloc_lock: .quad 0\n");
     parts.push("yev_argc: .quad 0\nyev_argv: .quad 0\nyev_envp: .quad 0\n");
     return join_texts(&parts);
 }
@@ -2846,9 +3095,13 @@ fn skip_primary(ctx: &mut Ctx, src: &String, pos: Int,
     if at_text(ctx, src, pos, &"{") {
         return skip_balanced(ctx, src, pos, &"{", &"}");
     }
-    if at_text(ctx, src, pos, &"|") || at_text(ctx, src, pos, &"||") {
-        // Closure: |params| [-> Type] body, or || [-> Type] body.
-        var p: Int = pos;
+    if at_text(ctx, src, pos, &"|") || at_text(ctx, src, pos, &"||")
+        || (at_text(ctx, src, pos, &"async")
+            && (str_eq(&peek2(ctx, src, pos).text, &"|")
+                || str_eq(&peek2(ctx, src, pos).text, &"||"))) {
+        // Closure: |params| [-> Type] body, or || [-> Type] body,
+        // optionally prefixed with `async`.
+        var p: Int = eat(ctx, src, pos, &"async");
         if at_text(ctx, src, p, &"||") {
             p = expect(ctx, src, p, &"||");
         } else {
@@ -2993,7 +3246,7 @@ fn skip_contract_clauses(ctx: &mut Ctx, src: &String,
 // Syntax-only type skipper for prescan mode 0, where not all
 // type names are registered yet.
 fn skip_type_tokens(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
-    var p: Int = pos;
+    var p: Int = eat(ctx, src, pos, &"async");
     if at_text(ctx, src, p, &"fn") {
         p = expect(ctx, src, p, &"fn");
         p = skip_balanced(ctx, src, p, &"(", &")");
@@ -3033,11 +3286,8 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
             subset_die(src, p,
                 &"`actor` declarations (handlers run on an actor thread behind a typed mailbox; build with Stage 0)");
             p = p + 1;
-        } else if at_word(ctx, src, p, &"async") {
-            subset_die(src, p,
-                &"`async fn` (async calls run on OS threads; build with Stage 0)");
-            p = p + 1;
-        } else if at_text(ctx, src, p, &"fn")
+        } else if at_text(ctx, src, p, &"async")
+            || at_text(ctx, src, p, &"fn")
             || at_word(ctx, src, p, &"generator") {
             p = prescan_fn(ctx, src, p, mode);
         } else if at_text(ctx, src, p, &"struct") {
@@ -3077,18 +3327,26 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
 
 fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     var p: Int = pos;
-    if at_word(ctx, src, p, &"async") {
-        subset_die(src, pos,
-            &"`async fn` (async calls run on OS threads; build with Stage 0)");
+    var is_async: Int = 0;
+    if at_text(ctx, src, p, &"async") {
+        is_async = 1;
+        p = expect(ctx, src, p, &"async");
+        if at_text(ctx, src, p, &"async") {
+            die_int(src, pos, &"duplicate `async` modifier");
+        }
+        if at_word(ctx, src, p, &"generator") {
+            die_int(src, pos,
+                &"an `async fn` cannot be a `generator fn`");
+        }
     }
     var gen: Int = 0;
     let gen_end: Int = eat_word(ctx, src, p, &"generator");
     if gen_end != p {
         gen = 1;
         p = gen_end;
-        if at_word(ctx, src, p, &"async") {
-            subset_die(src, pos,
-                &"`generator async fn` (async calls run on OS threads; build with Stage 0)");
+        if at_text(ctx, src, p, &"async") {
+            die_int(src, pos,
+                &"a `generator fn` cannot be `async`");
         }
     }
     p = expect(ctx, src, p, &"fn");
@@ -3166,13 +3424,22 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     }
     if mode == 0 {
         p = skip_balanced(ctx, src, p, &"(", &")");
-        if at_word(ctx, src, p, &"async") {
-            subset_die(src, pos,
-                &"`async fn` (async calls run on OS threads; build with Stage 0)");
+        if at_text(ctx, src, p, &"async") {
+            if is_async == 1 {
+                die_int(src, pos, &"duplicate `async` modifier");
+            }
+            is_async = 1;
+            p = expect(ctx, src, p, &"async");
         }
         let arrow_end0: Int = eat(ctx, src, p, &"->");
         if arrow_end0 != p {
             p = skip_type_tokens(ctx, src, arrow_end0);
+        }
+        if is_async == 1
+            && (at_word(ctx, src, p, &"requires")
+                || at_word(ctx, src, p, &"ensures")) {
+            die_int(src, pos,
+                &"contract clauses are not allowed on an `async fn`");
         }
         p = skip_contract_clauses(ctx, src, p);
         return skip_balanced(ctx, src, p, &"{", &"}");
@@ -3217,9 +3484,26 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         }
     }
     p = expect(ctx, src, p, &")");
-    if at_word(ctx, src, p, &"async") {
-        subset_die(src, pos,
-            &"`async fn` (async calls run on OS threads; build with Stage 0)");
+    if at_text(ctx, src, p, &"async") {
+        if is_async == 1 {
+            die_int(src, pos, &"duplicate `async` modifier");
+        }
+        if gen == 1 {
+            die_int(src, pos,
+                &"a `generator fn` cannot be `async`");
+        }
+        is_async = 1;
+        p = expect(ctx, src, p, &"async");
+    }
+    if is_async == 1 {
+        var bi: Int = 0;
+        while bi < param_borrows.len() {
+            if param_borrows[bi] != 0 {
+                die_int(src, pos,
+                    &"`async fn` cannot take a borrowed parameter; arguments move to the spawned thread and the task may outlive the caller");
+            }
+            bi = bi + 1;
+        }
     }
     if param_tys.len() > 12 {
         subset_die(src, pos, &"more than 12 parameters");
@@ -3261,8 +3545,15 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         }
         ctx.g_ret.push(ret_ty);
         ctx.g_gen.push(gen);
+        ctx.g_async.push(is_async);
         ctx.subst_names = [];
         ctx.subst_tys = [];
+        if is_async == 1
+            && (at_word(ctx, src, p, &"requires")
+                || at_word(ctx, src, p, &"ensures")) {
+            die_int(src, pos,
+                &"contract clauses are not allowed on an `async fn`");
+        }
         p = skip_contract_clauses(ctx, src, p);
         return skip_balanced(ctx, src, p, &"{", &"}");
     }
@@ -3308,12 +3599,14 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         ctx.fn_ret[ctx.fn_count] = ret_ty;
         ctx.fn_poff[ctx.fn_count] = poff;
         ctx.fn_gen[ctx.fn_count] = gen;
+        ctx.fn_async[ctx.fn_count] = is_async;
     } else {
         ctx.fns.push(dup(&reg_name));
         ctx.fn_params.push(param_tys.len());
         ctx.fn_ret.push(ret_ty);
         ctx.fn_poff.push(poff);
         ctx.fn_gen.push(gen);
+        ctx.fn_async.push(is_async);
     }
     ctx.fn_count = ctx.fn_count + 1;
     if ctx.cur_owner >= 0 {
@@ -3328,6 +3621,10 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         ctx.m_fn_pos.push(pos);
     }
     if (ctx.cur_meth_flags & 1) != 0 {
+        if is_async == 1 {
+            die_int(src, pos,
+                &"an `abstract` method cannot be `async`; async methods take `self` by value and cannot dispatch dynamically");
+        }
         if gen == 1 {
             die_int(src, pos,
                 &"an `abstract` method cannot be a `generator fn`");
@@ -3338,6 +3635,12 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
                 &"an `abstract` method cannot have contract clauses");
         }
         return expect(ctx, src, p, &";");
+    }
+    if is_async == 1
+        && (at_word(ctx, src, p, &"requires")
+            || at_word(ctx, src, p, &"ensures")) {
+        die_int(src, pos,
+            &"contract clauses are not allowed on an `async fn`");
     }
     p = skip_contract_clauses(ctx, src, p);
     return skip_balanced(ctx, src, p, &"{", &"}");
@@ -3703,9 +4006,13 @@ fn prescan_trait(ctx: &mut Ctx, src: &String, pos: Int,
     ctx.cur_owner = TY_SELF;
     ctx.cur_owner_name = "Self";
     while !at_text(ctx, src, p, &"}") {
-        if at_word(ctx, src, p, &"async") {
-            subset_die(src, p,
-                &"`async fn` (async calls run on OS threads; build with Stage 0)");
+        var meth_async: Int = 0;
+        if at_text(ctx, src, p, &"async") {
+            meth_async = 1;
+            p = expect(ctx, src, p, &"async");
+            if at_text(ctx, src, p, &"async") {
+                die_int(src, pos, &"duplicate `async` modifier");
+            }
         }
         p = expect(ctx, src, p, &"fn");
         var meth_r: Res = expect_ident(ctx, src, p);
@@ -3768,6 +4075,23 @@ fn prescan_trait(ctx: &mut Ctx, src: &String, pos: Int,
             }
         }
         p = expect(ctx, src, p, &")");
+        if at_text(ctx, src, p, &"async") {
+            if meth_async == 1 {
+                die_int(src, pos, &"duplicate `async` modifier");
+            }
+            meth_async = 1;
+            p = expect(ctx, src, p, &"async");
+        }
+        if meth_async == 1 {
+            var bi: Int = 0;
+            while bi < param_borrows.len() {
+                if param_borrows[bi] != 0 {
+                    die_int(src, pos,
+                        &"`async fn` cannot take a borrowed parameter; arguments move to the spawned thread and the task may outlive the caller");
+                }
+                bi = bi + 1;
+            }
+        }
         if param_tys.len() > 12 {
             subset_die(src, pos, &"more than 12 parameters");
         }
@@ -3791,6 +4115,7 @@ fn prescan_trait(ctx: &mut Ctx, src: &String, pos: Int,
         ctx.tm_ret.push(ret_ty);
         ctx.tm_poff.push(poff);
         ctx.tm_self.push(self_kind);
+        ctx.tm_async.push(meth_async);
         count = count + 1;
     }
     ctx.cur_owner = 0 - 1;
@@ -4412,6 +4737,16 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     msg = msg + "` conflicts with the associated function/method of the same name in an ancestor";
                     die_int(src, ctx.m_pos[m], &msg);
                 } else {
+                    if ctx.fn_async[ctx.m_fn[m]]
+                        != ctx.fn_async[ctx.m_fn[ancestor]] {
+                        var msg: String = "method `";
+                        msg = msg + &mname;
+                        msg = msg + "` in class `";
+                        msg = msg + type_name(ctx, owner);
+                        msg = msg
+                            + "` cannot override an ancestor method with a different `async` effect; async methods take `self` by value and cannot dispatch dynamically";
+                        die_int(src, ctx.m_pos[m], &msg);
+                    }
                     if ctx.m_trait[m] < 0
                         && (ctx.m_flags[m] & 4) == 0 {
                         var msg: String = "method `";
@@ -4533,7 +4868,9 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     ctx, owner, &tm_name);
                 if nearest < 0
                     || (ctx.m_flags[nearest] & 1) == 0
-                    || ctx.m_self[nearest] != ctx.tm_self[tm] {
+                    || ctx.m_self[nearest] != ctx.tm_self[tm]
+                    || ctx.fn_async[ctx.m_fn[nearest]]
+                        != ctx.tm_async[tm] {
                     all_abstract = false;
                 } else {
                     // Compare against the trait signature with
@@ -4628,6 +4965,9 @@ fn validate_impls(ctx: &mut Ctx, src: &String) -> Unit {
                 if ctx.m_self[found] != ctx.tm_self[tm] {
                     mismatch = true;
                 }
+                if ctx.fn_async[fn_idx] != ctx.tm_async[tm] {
+                    mismatch = true;
+                }
                 if ctx.fn_params[fn_idx] != ctx.tm_params[tm] {
                     mismatch = true;
                 }
@@ -4694,14 +5034,16 @@ fn validate_impls(ctx: &mut Ctx, src: &String) -> Unit {
 
 fn fn_decl_is_generic(ctx: &mut Ctx, src: &String,
                       pos: Int) -> Bool {
-    var p: Int = eat_word(ctx, src, pos, &"generator");
+    var p: Int = eat(ctx, src, pos, &"async");
+    p = eat_word(ctx, src, p, &"generator");
     p = expect(ctx, src, p, &"fn");
     var name_r: Res = expect_ident(ctx, src, p);
     return at_text(ctx, src, name_r.pos, &"<");
 }
 
 fn skip_fn_decl(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
-    var p: Int = eat_word(ctx, src, pos, &"generator");
+    var p: Int = eat(ctx, src, pos, &"async");
+    p = eat_word(ctx, src, p, &"generator");
     p = expect(ctx, src, p, &"fn");
     var name_r: Res = expect_ident(ctx, src, p);
     p = name_r.pos;
@@ -4709,6 +5051,7 @@ fn skip_fn_decl(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
         p = skip_angle(ctx, src, p);
     }
     p = skip_balanced(ctx, src, p, &"(", &")");
+    p = eat(ctx, src, p, &"async");
     let arrow_end: Int = eat(ctx, src, p, &"->");
     if arrow_end != p {
         p = skip_type_tokens(ctx, src, arrow_end);
@@ -4860,13 +5203,14 @@ fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     parts.push("    mov rdi, [rsp]\n    lea rsi, [rsp + 8]\n");
     parts.push("    call yev_init\n");
     parts.push("    call main\n    mov rdi, rax\n");
-    parts.push("    mov rax, 60\n    syscall\n");
+    parts.push("    mov rax, 231\n    syscall\n");
     while !at_kind(ctx, src, p, K_EOF) {
         p = eat(ctx, src, p, &"pub");
         ctx.cur_owner = 0 - 1;
         ctx.cur_owner_name = "";
         ctx.cur_trait = 0 - 1;
         if at_text(ctx, src, p, &"fn")
+            || at_text(ctx, src, p, &"async")
             || at_word(ctx, src, p, &"generator") {
             if fn_decl_is_generic(ctx, src, p) {
                 // Template only; bodies compile per
@@ -5193,6 +5537,11 @@ fn compile_class(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
 
 fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var p: Int = pos;
+    var is_async: Int = 0;
+    if at_text(ctx, src, p, &"async") {
+        is_async = 1;
+        p = expect(ctx, src, p, &"async");
+    }
     var gen: Int = 0;
     let gen_end: Int = eat_word(ctx, src, p, &"generator");
     if gen_end != p {
@@ -5237,7 +5586,12 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         while more {
             var param_r: Res = expect_ident(ctx, src, p);
             p = expect(ctx, src, param_r.pos, &":");
-            let mutable: Int = if type_is_mut_borrow(ctx, src, p) { 2 } else { 0 };
+            var mutable: Int = 0;
+            if type_is_mut_borrow(ctx, src, p) {
+                mutable = 2;
+            } else if at_text(ctx, src, p, &"&") {
+                mutable = 3;
+            }
             var ty_r: Res = parse_type(ctx, src, p);
             p = ty_r.pos;
             param_names.push(dup(&param_r.text));
@@ -5254,11 +5608,16 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         }
     }
     p = expect(ctx, src, p, &")");
+    if at_text(ctx, src, p, &"async") {
+        is_async = 1;
+        p = expect(ctx, src, p, &"async");
+    }
     let arrow_end: Int = eat(ctx, src, p, &"->");
     if arrow_end != p {
         var ret_r: Res = parse_type(ctx, src, arrow_end);
         p = ret_r.pos;
     }
+    ctx.cur_async = ctx.fn_async[fn_idx];
     ctx.count = 0;
     ctx.next_slot = 1;
     ctx.max_slot = 0;
@@ -6758,7 +7117,7 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             msg = msg + "`";
             return die_res(src, pos, &msg);
         }
-    } else if base_mut == 0 {
+    } else if base_mut == 0 || base_mut == 3 {
         var msg: String = "cannot mutate through immutable `";
         msg = msg + &name_r.text;
         msg = msg + "`";
@@ -6939,6 +7298,12 @@ fn check_binary(ctx: &mut Ctx, src: &String, pos: Int, op: &String,
         }
         if lhs_ty == TY_INT || lhs_ty == TY_BOOL || lhs_ty == TY_STRING {
             return TY_BOOL;
+        }
+        if ctx.tys_kind[lhs_ty] == 9 {
+            var tmsg: String = "cannot compare ";
+            tmsg = tmsg + type_name(ctx, lhs_ty);
+            tmsg = tmsg + " values with `==`; `await` or `join` the task first";
+            return die_int(src, pos, &tmsg);
         }
         subset_die(src, pos, &"equality on composite values");
         return TY_BOOL;
@@ -7161,6 +7526,27 @@ fn compile_binary_level(ctx: &mut Ctx, src: &String, pos: Int,
 }
 
 fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    if at_text(ctx, src, pos, &"await") {
+        if ctx.cur_async == 0 {
+            return die_res(src, pos,
+                &"`await` is only allowed inside an `async fn` or async closure; in plain code use `task.join()`");
+        }
+        let p: Int = expect(ctx, src, pos, &"await");
+        if at_text(ctx, src, p, &"&") {
+            return die_res(src, pos,
+                &"cannot `await` through a borrowed value; await consumes the task");
+        }
+        var inner: Res = compile_unary(ctx, src, p);
+        let inner_end: Int = inner.pos;
+        var result_ty: Int = inner.ty;
+        var out: String = inner.text;
+        if ctx.tys_kind[result_ty] == 9 {
+            out = out + "    mov rdi, rax\n    call yev_task_join\n";
+            result_ty = ctx.tys_aux1[result_ty];
+        }
+        ctx.expr_diverges = 0;
+        return Res { text: out, pos: inner_end, ty: result_ty };
+    }
     if at_text(ctx, src, pos, &"-") {
         let p: Int = expect(ctx, src, pos, &"-");
         ctx.want = 0 - 1;
@@ -7443,7 +7829,8 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
         }
         if ctx.m_self[meth_idx] == 3
             && (recv_var == 0 - 2
-                || (recv_var >= 0 && ctx.muts[recv_var] == 0)) {
+                || (recv_var >= 0 && ctx.muts[recv_var] != 1
+                    && ctx.muts[recv_var] != 2)) {
             var mut_msg: String = "cannot call `&mut self` method `";
             mut_msg = mut_msg + name;
             mut_msg = mut_msg + "` on immutable receiver";
@@ -7455,6 +7842,13 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
                 mut_msg = mut_msg + "`; declare it with `var`";
             }
             return die_res(src, paren_pos, &mut_msg);
+        }
+        if direct == 1 && ctx.m_self[meth_idx] == 1 {
+            var smsg: String = "cannot call owning-`self` method `";
+            smsg = smsg + name;
+            smsg = smsg
+                + "` through `super`; `super` borrows the current object";
+            return die_res(src, paren_pos, &smsg);
         }
         if direct == 1 && (ctx.m_flags[meth_idx] & 1) != 0 {
             var msg: String = "`super.";
@@ -7512,14 +7906,23 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
                 out = out + "    add rsp, ";
                 out = out + int_to_string(argc * 8);
                 out = out + "\n    call yev_no_value\n";
-            } else if call_label.len() > 0 {
-                out = out + emit_call(&call_label, argc);
-            } else {
-                var label: String = type_name(ctx, decl);
+                return Res { text: dup(&out), pos: args_end,
+                             ty: ctx.fn_ret[fn_idx] };
+            }
+            var label: String = dup(&call_label);
+            if label.len() == 0 {
+                label = type_name(ctx, decl);
                 label = label + "::";
                 label = label + name;
-                out = out + emit_call(&fn_label(&label), argc);
+                label = fn_label(&label);
             }
+            if ctx.fn_async[fn_idx] == 1 {
+                out = out + emit_spawn_direct(&label, argc);
+                return Res { text: dup(&out), pos: args_end,
+                             ty: task_ty(ctx,
+                                         ctx.fn_ret[fn_idx]) };
+            }
+            out = out + emit_call(&label, argc);
             return Res { text: dup(&out), pos: args_end,
                          ty: ctx.fn_ret[fn_idx] };
         }
@@ -7610,6 +8013,27 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
         out = out + ":\n";
         return Res { text: out, pos: args_end,
                      ty: ctx.fn_ret[fn_idx] };
+    }
+    if ctx.tys_kind[recv_ty] == 9 {
+        if str_eq(name, &"join") {
+            if recv_var == 0 - 2 {
+                return die_res(src, paren_pos,
+                    &"cannot `join` a task through a borrowed value; join consumes the task");
+            }
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    call yev_task_join\n";
+            return Res { text: out, pos: args_end,
+                         ty: ctx.tys_aux1[recv_ty] };
+        }
+        var jmsg: String = type_name(ctx, recv_ty);
+        jmsg = jmsg + " has no method `";
+        jmsg = jmsg + name;
+        jmsg = jmsg + "`";
+        return die_res(src, paren_pos, &jmsg);
     }
     if recv_ty == TY_STRING {
         if str_eq(name, &"len") {
@@ -7742,7 +8166,8 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
             // immutable variable is rejected here (full borrow
             // checking is checker.yev's job).
             if recv_var == 0 - 2
-                || (recv_var >= 0 && ctx.muts[recv_var] == 0) {
+                || (recv_var >= 0 && ctx.muts[recv_var] != 1
+                    && ctx.muts[recv_var] != 2) {
                 var msg: String = "cannot mutate immutable receiver";
                 if recv_var >= 0 {
                     msg = "cannot mutate immutable `";
@@ -8135,7 +8560,12 @@ fn compile_generic_assoc(ctx: &mut Ctx, src: &String, pos: Int,
         return die_res(src, pos, &msg);
     }
     if ctx.want >= 0 {
-        unify_ty(ctx, ctx.fn_ret[orig_fn], ctx.want,
+        var want_ret: Int = ctx.want;
+        if ctx.fn_async[orig_fn] == 1
+            && ctx.tys_kind[want_ret] == 9 {
+            want_ret = ctx.tys_aux1[want_ret];
+        }
+        unify_ty(ctx, ctx.fn_ret[orig_fn], want_ret,
                  &tp_names, &mut subst);
     }
     var any_bound: Bool = false;
@@ -8168,6 +8598,11 @@ fn compile_generic_assoc(ctx: &mut Ctx, src: &String, pos: Int,
     }
     var label: String = "yev_meth_";
     label = label + int_to_string(mi);
+    if ctx.fn_async[fn_idx] == 1 {
+        let tty: Int = task_ty(ctx, ctx.fn_ret[fn_idx]);
+        out = out + emit_spawn_direct(&label, arg_tys.len());
+        return Res { text: dup(&out), pos: p, ty: tty };
+    }
     out = out + emit_call(&label, arg_tys.len());
     return Res { text: out, pos: p, ty: ctx.fn_ret[fn_idx] };
 }
@@ -8264,6 +8699,13 @@ fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
             var label: String = type_name(ctx, decl);
             label = label + "::";
             label = label + &var_r.text;
+            if ctx.fn_async[fn_idx] == 1 {
+                let tty: Int = task_ty(ctx, ctx.fn_ret[fn_idx]);
+                out = out + emit_spawn_direct(
+                    &fn_label(&label), argc);
+                return Res { text: dup(&out), pos: args_end,
+                             ty: tty };
+            }
             out = out + emit_call(&fn_label(&label), argc);
             return Res { text: out, pos: args_end,
                          ty: ctx.fn_ret[fn_idx] };
@@ -8403,7 +8845,10 @@ fn compile_class_literal(ctx: &mut Ctx, src: &String, pos: Int,
             ctx.count = 0;
             ctx.cur_owner = decl;
             ctx.cur_owner_name = type_name(ctx, decl);
+            let saved_async: Int = ctx.cur_async;
+            ctx.cur_async = 0;
             value_r = compile_expr(ctx, src, def_pos);
+            ctx.cur_async = saved_async;
             ctx.count = saved_count;
             ctx.next_slot = saved_next;
             ctx.cur_owner = saved_owner;
@@ -8949,9 +9394,23 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     }
     if at_text(ctx, src, pos, &"|")
         || at_text(ctx, src, pos, &"||") {
-        var closure_r: Res = compile_closure_literal(ctx, src, pos);
+        var closure_r: Res = compile_closure_literal(
+            ctx, src, pos, 0);
         ctx.expr_diverges = 0;
         return closure_r;
+    }
+    if at_text(ctx, src, pos, &"async") {
+        let next_tok: Tok = peek2(ctx, src, pos);
+        if str_eq(&next_tok.text, &"|")
+            || str_eq(&next_tok.text, &"||") {
+            var closure_r: Res = compile_closure_literal(
+                ctx, src, pos, 1);
+            ctx.expr_diverges = 0;
+            return closure_r;
+        }
+        return Res { text: "", ty: 0,
+                     pos: expected_die(ctx, src, pos,
+                                       &"expression") };
     }
     if tok.kind == K_IDENT {
         let name: String = dup(&tok.text);
@@ -9247,6 +9706,16 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         }
         let var_idx: Int = find_var(ctx, &name);
         if var_idx >= 0 {
+            if ctx.in_closure == 1 && ctx.slots[var_idx] < 0
+                && (ctx.muts[var_idx] == 2
+                    || ctx.muts[var_idx] == 3) {
+                var cap_msg: String =
+                    "closure cannot capture borrowed value `";
+                cap_msg = cap_msg + &name;
+                cap_msg = cap_msg
+                    + "`; borrows do not escape their scope";
+                return die_res(src, pos, &cap_msg);
+            }
             ctx.recv_var = var_idx;
             return Res { text: var_load(ctx, var_idx), pos: p,
                          ty: ctx.var_tys[var_idx] };
@@ -9301,7 +9770,8 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             out = out + "]\n    mov [rax], rcx\n";
             return Res { text: out, pos: p,
                          ty: fn_ty(ctx, &params,
-                                   ctx.fn_ret[value_fn_idx]) };
+                                   ctx.fn_ret[value_fn_idx],
+                                   ctx.fn_async[value_fn_idx]) };
         }
         var msg: String = "unknown name `";
         msg = msg + &name;
@@ -10126,6 +10596,11 @@ fn compile_indirect_call(ctx: &mut Ctx, src: &String, pos: Int,
                                  ctx.tys_cnt[fnty]);
     let args_end: Int = args.pos;
     out = out + args.text;
+    if ctx.tys_aux2[fnty] == 1 {
+        let tty: Int = task_ty(ctx, ctx.tys_aux1[fnty]);
+        out = out + emit_spawn_indirect(ctx.tys_cnt[fnty]);
+        return Res { text: dup(&out), pos: args_end, ty: tty };
+    }
     out = out + emit_indirect_call(ctx.tys_cnt[fnty]);
     return Res { text: out, pos: args_end,
                  ty: ctx.tys_aux1[fnty] };
@@ -10141,9 +10616,21 @@ fn compile_indirect_call(ctx: &mut Ctx, src: &String, pos: Int,
 // in this compiler, and keeps shadowing exact (the body's
 // variable table starts as this snapshot, last binding wins).
 fn compile_closure_literal(ctx: &mut Ctx, src: &String,
-                           pos: Int) -> Res {
+                           pos: Int, is_async: Int) -> Res {
     let want: Int = ctx.want;
     ctx.want = 0 - 1;
+    if want >= 0 && ctx.tys_kind[want] == 7
+        && ctx.tys_aux2[want] != is_async {
+        var wmsg: String = "type mismatch: expected ";
+        wmsg = wmsg + type_name(ctx, want);
+        wmsg = wmsg + ", found ";
+        wmsg = wmsg + if is_async == 1 {
+            "an async closure"
+        } else {
+            "a plain closure"
+        };
+        return die_res(src, pos, &wmsg);
+    }
     var want_params: List<Int> = [];
     var want_ret: Int = 0 - 1;
     if want >= 0 && ctx.tys_kind[want] == 7 {
@@ -10154,7 +10641,7 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
             wi = wi + 1;
         }
     }
-    var p: Int = pos;
+    var p: Int = eat(ctx, src, pos, &"async");
     var param_names: List<String> = [];
     var param_tys: List<Int> = [];
     var param_muts: List<Int> = [];
@@ -10178,6 +10665,13 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
             if colon_end != p {
                 if type_is_mut_borrow(ctx, src, colon_end) {
                     mut_kind = 2;
+                } else if at_text(ctx, src, colon_end, &"&") {
+                    mut_kind = 3;
+                }
+                if is_async == 1
+                    && at_text(ctx, src, colon_end, &"&") {
+                    return die_res(src, pos,
+                        &"`async closure` cannot take a borrowed parameter; arguments move to the spawned thread and the task may outlive the caller");
                 }
                 var ty_r: Res = parse_type(ctx, src, colon_end);
                 p = ty_r.pos;
@@ -10270,6 +10764,7 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
         i = i + 1;
     }
     ctx.cl_done.push(0);
+    ctx.cl_async.push(is_async);
     var out: String = "    mov rdi, ";
     out = out + int_to_string((ctx.count + 1) * 8);
     out = out + "\n    call yev_alloc\n    push rax\n";
@@ -10286,7 +10781,7 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
     }
     out = out + "    pop rax\n";
     return Res { text: out, pos: end_pos,
-                 ty: fn_ty(ctx, &param_tys, ret_ty) };
+                 ty: fn_ty(ctx, &param_tys, ret_ty, is_async) };
 }
 
 // Deferred closure body: a fresh function frame whose variable
@@ -10301,6 +10796,7 @@ fn compile_closure_body(ctx: &mut Ctx, src: &String,
     let env_slot: Int = add_var(ctx, &"$env", 0, TY_UNIT);
     ctx.env_slot = env_slot;
     ctx.in_closure = 1;
+    ctx.cur_async = ctx.cl_async[idx];
     var i: Int = 0;
     while i < ctx.cl_cap_cnt[idx] {
         let cap_name: String =
@@ -10430,7 +10926,7 @@ fn contains_placeholder(ctx: &mut Ctx, ty: Int) -> Bool {
     if kind == 8 {
         return true;
     }
-    if kind == 1 || kind == 2 {
+    if kind == 1 || kind == 2 || kind == 9 {
         return contains_placeholder(ctx, ctx.tys_aux1[ty]);
     }
     if kind == 3 {
@@ -10469,7 +10965,7 @@ fn contains_named_placeholder(ctx: &mut Ctx, ty: Int,
     if kind == 8 {
         return str_eq(&ctx.tys_name[ty], name);
     }
-    if kind == 1 || kind == 2 {
+    if kind == 1 || kind == 2 || kind == 9 {
         return contains_named_placeholder(ctx, ctx.tys_aux1[ty],
                                           name);
     }
@@ -10540,7 +11036,8 @@ fn unify_ty(ctx: &mut Ctx, pattern: Int, actual: Int,
         }
         return;
     }
-    if (kind == 1 || kind == 2) && ctx.tys_kind[actual] == kind {
+    if (kind == 1 || kind == 2 || kind == 9)
+        && ctx.tys_kind[actual] == kind {
         unify_ty(ctx, ctx.tys_aux1[pattern],
                  ctx.tys_aux1[actual], tp_names, subst);
         return;
@@ -10553,6 +11050,7 @@ fn unify_ty(ctx: &mut Ctx, pattern: Int, actual: Int,
         return;
     }
     if kind == 7 && ctx.tys_kind[actual] == 7
+        && ctx.tys_aux2[pattern] == ctx.tys_aux2[actual]
         && ctx.tys_cnt[pattern] == ctx.tys_cnt[actual] {
         var i: Int = 0;
         while i < ctx.tys_cnt[pattern] {
@@ -10738,7 +11236,12 @@ fn compile_generic_call(ctx: &mut Ctx, src: &String, pos: Int,
         i = i + 1;
     }
     if ctx.want >= 0 {
-        unify_ty(ctx, ctx.g_ret[g_idx], ctx.want,
+        var want_ret: Int = ctx.want;
+        if ctx.g_async[g_idx] == 1
+            && ctx.tys_kind[want_ret] == 9 {
+            want_ret = ctx.tys_aux1[want_ret];
+        }
+        unify_ty(ctx, ctx.g_ret[g_idx], want_ret,
                  &tp_names, &mut subst);
     }
     var unbound: String = "";
@@ -10909,6 +11412,7 @@ fn compile_generic_call(ctx: &mut Ctx, src: &String, pos: Int,
                 ctx, ctx.g_ret[g_idx], &tp_names, &subst);
             ctx.fn_poff[ctx.fn_count] = poff;
             ctx.fn_gen[ctx.fn_count] = ctx.g_gen[g_idx];
+            ctx.fn_async[ctx.fn_count] = ctx.g_async[g_idx];
         } else {
             ctx.fns.push(mangled);
             ctx.fn_params.push(ctx.g_pcnt[g_idx]);
@@ -10916,6 +11420,7 @@ fn compile_generic_call(ctx: &mut Ctx, src: &String, pos: Int,
                 ctx, ctx.g_ret[g_idx], &tp_names, &subst));
             ctx.fn_poff.push(poff);
             ctx.fn_gen.push(ctx.g_gen[g_idx]);
+            ctx.fn_async.push(ctx.g_async[g_idx]);
         }
         ctx.fn_count = ctx.fn_count + 1;
         ctx.inst_fn.push(fn_idx);
@@ -10923,11 +11428,16 @@ fn compile_generic_call(ctx: &mut Ctx, src: &String, pos: Int,
     }
     var label: String = "yev_gen_";
     label = label + int_to_string(inst_idx);
-    out = out + emit_call(&label, arg_tys.len());
     ctx.expr_diverges = 0;
-    return Res { text: out, pos: p,
-                 ty: subst_ty(ctx, ctx.g_ret[g_idx],
-                              &tp_names, &subst) };
+    let subst_ret: Int = subst_ty(ctx, ctx.g_ret[g_idx],
+                                  &tp_names, &subst);
+    if ctx.g_async[g_idx] == 1 {
+        let tty: Int = task_ty(ctx, subst_ret);
+        out = out + emit_spawn_direct(&label, arg_tys.len());
+        return Res { text: dup(&out), pos: p, ty: tty };
+    }
+    out = out + emit_call(&label, arg_tys.len());
+    return Res { text: out, pos: p, ty: subst_ret };
 }
 
 fn compile_instantiation(ctx: &mut Ctx, src: &String,
@@ -11039,12 +11549,14 @@ fn register_method_inst(ctx: &mut Ctx, src: &String, pos: Int,
         ctx.fn_ret[ctx.fn_count] = ret_ty;
         ctx.fn_poff[ctx.fn_count] = poff;
         ctx.fn_gen[ctx.fn_count] = ctx.fn_gen[orig_fn];
+        ctx.fn_async[ctx.fn_count] = ctx.fn_async[orig_fn];
     } else {
         ctx.fns.push(mangled);
         ctx.fn_params.push(ctx.fn_params[orig_fn]);
         ctx.fn_ret.push(ret_ty);
         ctx.fn_poff.push(poff);
         ctx.fn_gen.push(ctx.fn_gen[orig_fn]);
+        ctx.fn_async.push(ctx.fn_async[orig_fn]);
     }
     ctx.fn_count = ctx.fn_count + 1;
     ctx.mi_meth.push(meth_idx);
@@ -11205,6 +11717,12 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
         let args_end: Int = args.pos;
         let argc: Int = args.ty;
         var out: String = args.text;
+        if ctx.fn_async[fn_idx] == 1 {
+            let tty: Int = task_ty(ctx, ctx.fn_ret[fn_idx]);
+            out = out + emit_spawn_direct(&fn_label(name), argc);
+            return Res { text: dup(&out), pos: args_end,
+                         ty: tty };
+        }
         out = out + emit_call(&fn_label(name), argc);
         return Res { text: out, pos: args_end, ty: ctx.fn_ret[fn_idx] };
     }
@@ -11231,6 +11749,11 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
             out = out + "    call yev_print_bool\n";
         } else if arg_ty == TY_STRING {
             out = out + "    call yev_print_str\n";
+        } else if ctx.tys_kind[arg_ty] == 9 {
+            var msg: String = "cannot print ";
+            msg = msg + type_name(ctx, arg_ty);
+            msg = msg + "; `await` or `join` the task first";
+            return die_res(src, pos, &msg);
         } else {
             var msg: String = "printing ";
             msg = msg + type_name(ctx, arg_ty);
@@ -11272,7 +11795,7 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
                                      &one_want(TY_INT), 1);
         let args_end: Int = args.pos;
         var out: String = args.text;
-        out = out + "    pop rdi\n    mov rax, 60\n    syscall\n";
+        out = out + "    pop rdi\n    mov rax, 231\n    syscall\n";
         out = out + "    mov rax, 0\n";
         ctx.expr_diverges = 1;
         return Res { text: out, pos: args_end, ty: TY_UNIT };
@@ -11372,7 +11895,43 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
         }
         return Res { text: out, pos: args_end, ty: TY_STRING };
     }
-    if str_eq(name, &"spawn") || str_eq(name, &"channel")
+    if str_eq(name, &"spawn") {
+        var p: Int = expect(ctx, src, paren_pos, &"(");
+        let first_tok: Tok = peek(ctx, src, p);
+        if first_tok.kind == K_IDENT
+            && find_var(ctx, &first_tok.text) < 0
+            && (find_fn(ctx, &first_tok.text) >= 0
+                || find_generic(ctx, &first_tok.text) >= 0)
+            && (at_text(ctx, src, first_tok.end, &")")
+                || at_text(ctx, src, first_tok.end, &",")) {
+            var nmsg: String = "unknown name `";
+            nmsg = nmsg + &first_tok.text;
+            nmsg = nmsg + "`";
+            return die_res(src, pos, &nmsg);
+        }
+        ctx.want = 0 - 1;
+        var arg_r: Res = compile_expr(ctx, src, p);
+        p = expect(ctx, src, arg_r.pos, &")");
+        if ctx.tys_kind[arg_r.ty] != 7 {
+            var msg: String = "`spawn` needs a closure, found ";
+            msg = msg + type_name(ctx, arg_r.ty);
+            return die_res(src, pos, &msg);
+        }
+        if ctx.tys_aux2[arg_r.ty] == 1 {
+            return die_res(src, pos,
+                &"`spawn` takes a plain closure; an async closure already returns a `Task` when called");
+        }
+        if ctx.tys_cnt[arg_r.ty] != 0 {
+            return die_res(src, pos,
+                &"`spawn` closure must take no parameters");
+        }
+        let tty: Int = task_ty(ctx, ctx.tys_aux1[arg_r.ty]);
+        var out: String = arg_r.text;
+        out = out + "    push rax\n";
+        out = out + emit_spawn_indirect(0);
+        return Res { text: out, pos: p, ty: tty };
+    }
+    if str_eq(name, &"channel")
         || str_eq(name, &"tcp_connect") || str_eq(name, &"tcp_send")
         || str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
         || str_eq(name, &"tcp_listen") || str_eq(name, &"tcp_accept") {
@@ -11448,7 +12007,7 @@ fn main() -> Int {
         last_block_diverges: 0,
         last_stmt_diverges: 0,
         expr_diverges: 0,
-        fn_gen: [],
+        fn_gen: [], fn_async: [], cur_async: 0,
         cur_gen_elem: 0 - 1,
         gen_slot: 0,
         result_slot: 0,
@@ -11472,7 +12031,7 @@ fn main() -> Int {
         tm_params: [],
         tm_ret: [],
         tm_poff: [],
-        tm_self: [],
+        tm_self: [], tm_async: [],
         imp_trait: [],
         imp_owner: [],
         imp_off: [],
@@ -11515,7 +12074,7 @@ fn main() -> Int {
         g_poff: [],
         g_pcnt: [],
         g_ret: [],
-        g_gen: [],
+        g_gen: [], g_async: [],
         inst_g: [],
         inst_off: [],
         inst_cnt: [],
@@ -11543,7 +12102,7 @@ fn main() -> Int {
         cl_sub_cnt: [],
         cl_sub_name: [],
         cl_sub_ty: [],
-        cl_done: [],
+        cl_done: [], cl_async: [],
         thunk_names: [],
         tys_tmpl: [],
         tys_arg_off: [],

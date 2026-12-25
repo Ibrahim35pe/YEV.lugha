@@ -7,7 +7,7 @@
 | `lexer.yev` | محلل معجمي: يطبع توكن واحدًا في كل سطر `kind:text` |
 | `parser.yev` | محلل قواعد لنحو اللغة كاملًا بما فيه موجات العمق: يقرأ ملف `.yev` ويطبع AST بصيغة S-expression ثابتة |
 | `checker.yev` | فاحص دلالي: أسماء/أنواع أساسية/قابلية تعديل/شمولية match/ملكية مبسطة، ويرفض البرامج الخاطئة بأكواد `E1xx/E2xx/E3xx` |
-| `compiler.yev` | مترجم لنطاق فرعي واسع (Int/Bool/String/List/struct/enum/match/Option/Result/عقود/مولّدات فورية) يولّد Assembly x86-64؛ يترجم مصدره نفسه بنقطة ثبات حرفية |
+| `compiler.yev` | مترجم لنطاق فرعي واسع (Int/Bool/String/List/struct/enum/match/Option/Result/عقود/مولّدات فورية/async-await بخيوط حقيقية) يولّد Assembly x86-64؛ يترجم مصدره نفسه بنقطة ثبات حرفية |
 
 الاستضافة الذاتية الكاملة (مترجم YEV كامل بـYEV يبني نفسه) لم
 تكتمل بعد؛ هذا تقدم Stage 1: الـparser والـchecker يغطيان نحو
@@ -317,14 +317,24 @@ cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
   `[len][cap][elems]`، enum/Option/Result مؤشر
   `[tag][payload...]`، struct مؤشر لخانات الحقول.
 
+يدعم async/await تنفيذيًا (الموجة الثامنة أدناه):
+`async fn` وصيغة المواصفة `fn f(...) async -> T` للدوال
+الحرة والعامة والطرق والدوال المرتبطة وtraits وclasses
+(بما فيها الموروثة)، إغلاقات async، أنواع
+`async fn(A) -> R` وقيم دوال async، `Task<T>` و`await`
+و`join` و`spawn` العادي — على خيوط OS حقيقية
+(clone+futex) كما في Stage 0، لا محاكاة متزامنة.
+
 ما لا يدعمه، بصراحة: Float، generics للـclasses/traits/
 الطرق (الtraits والطرق العامة يرفضها Stage 0 أيضًا)،
 tuples وأنماط tuple (فك tuple بـ`let` مرفوض هنا رغم قبول
-parser/checker/Stage 0 له)، imports، spawn/channels، TCP
+parser/checker/Stage 0 له)، imports، channels، TCP
 builtins، type aliases، مساواة مركبة، والمزايا المعتمدة على
-خيوط runtime: `lazy generator`/`Generator<T>` و`actor`
-و`CancelToken` و`async` — تُرفض برسالة نطاق فرعي واضحة
-(parser/checker يفهمانها دلاليًا؛ انظر الموجة الثالثة). وحدود داخل النطاق:
+خيوط runtime الباقية: `lazy generator`/`Generator<T>`
+و`actor` و`CancelToken` — تُرفض برسالة نطاق فرعي واضحة
+(parser/checker يفهمانها دلاليًا؛ انظر الموجة الثالثة).
+و`defer`/`guard` والوسائط الافتراضية/المسماة يقبلها
+Stage 0 وترفضها أدوات selfhost. وحدود داخل النطاق:
 
 - بدائل Or التي تربط الاسم نفسه من مواضع مختلفة في
   scrutinee (مثل `Point { x: v, y: _ } | Point { x: _, y: v }`)
@@ -344,6 +354,38 @@ builtins، type aliases، مساواة مركبة، والمزايا المعت�
   (Unit مقابل Int)؛ تساهل معروف.
 - لا تحسينات؛ كل متغير خانة مكدس وتُعاد الخانات بين الكتل
   الشقيقة. الذاكرة لا تُحرّر أبدًا (arena).
+
+## نتائج الموجة الثامنة: async/await تنفيذيًا (2026-12-25)
+
+الاختيار بالفحص: async/await كاملة في الأدوات الثلاث لا
+actors (تنفيذها يحتاج mailbox runtime وgeneric actors
+ورجوع tuple، وtuples نفسها خارج نطاق الـcompiler؛ تبقى
+رفض نطاق فرعي واضحًا في الـcompiler بينما parser/checker
+يفهمانها). المعيار المعلن في `docs/deepen8-selfhost.md`:
+parser ينتج صيغ S-expression جديدة فقط
+(`async-fn`/`async-method`/`async-fn-type`/`async-closure`/
+`await`) و`async`/`await` محجوزتان؛ checker يرفض
+await خارج async ‏(E204) والمعاملات/المستقبِلات المقترضة
+والتقاط المقترض ‏(E203) وعدم تطابق أثر async في trait/
+override/abstract ‏(E102)؛ والـcompiler ينفّذ على خيوط OS
+حقيقية (clone+futex، مكدس 8MiB بصفحة حماية، مخصّص
+bump بقفل spinlock) بمعنى Stage 0 نفسه: الوسائط تُقيَّم
+في المستدعي والجسم يبدأ فورًا على خيط جديد والاستدعاء
+يرجع `Task<T>`. الاختبار التفاضلي
+`scripts/check_deepen8_selfhost.py`: **453/453 فحصًا
+ناجحًا** — 39 برنامجًا صحيحًا مطابقًا حرفيًا لـStage 0
+مع إثبات تزامن بالتوقيت (مهمتان 300ms تنتهيان معًا)،
+43 خاطئًا مرفوضًا من الأدوات الثلاث بأكواد مجمدة،
+10 رفض نطاق فرعي، 4 فجوات مسماة (الملكية عمل الـchecker:
+await/join مرتين؛ وawait في default لكلاس غير مستنسخ)،
+6 عيوب Stage 0 مؤكدة ولا تُنسخ (panic/exit/overflow داخل
+مهمة يعلّق join في Stage 0، ومهمة غير منضمّة تؤخر/تضيّع
+كود خروج main، ودالة مرتبطة في `impl Task` تفشل ربطًا)،
+ونقطة ثابتة byte-identical ‏(2,181,893 بايت) مع مترجم
+جيل ثانٍ يترجم ويشغّل برنامج async. الفجوات الباقية
+بصراحة: actors/lazy/channels/select/إلغاء تنفيذيًا،
+defer/guard، وسائط افتراضية/مسماة، Float، tuples،
+imports، aliases؛ ومكدسات المهام والـarena لا تُحرَّر.
 
 ## نتائج الموجة السابعة: بنى/enums عامة (2026-12-25)
 

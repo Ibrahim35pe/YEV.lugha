@@ -1178,6 +1178,9 @@ impl Parser {
     /// -> T { return self.value; }` is rejected); handlers may
     /// store, replace, echo and compute over `T` values they own.
     fn parse_actor(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        // The actor declaration expands to state/message/handle
+        // items; the formatter cannot reproduce the source form.
+        self.meta_expanded = true;
         reject_annotations(&anns, "an `actor` declaration")?;
         let span = self.bump().span; // `actor`
         let (name, _) = self.ident()?;

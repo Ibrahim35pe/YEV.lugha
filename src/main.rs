@@ -6,6 +6,7 @@ mod ast;
 mod checker;
 mod codegen;
 mod codegen_aarch64;
+mod debugger;
 mod diag;
 mod fmt;
 mod lexer;
@@ -688,7 +689,7 @@ fn usage_text() -> String {
          \x20 yevc bench <file.yev|project-dir> [--runs N] [--warmup N] [--opt] [--json] [-- args...]\n\
          \x20 yevc trace <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc profile <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
-         \x20 yevc debug <file.yev> [--break <fn>] [--all] [-- args...]\n\
+         \x20 yevc debug <file.yev> [--break <fn|line>]... [--all] [-- args...]\n\
          \x20 yevc mobile init <dir> --name <app name> --id <com.example.app> [--platforms android,ios] [--permission camera=\"reason\"]\n\
          \x20 yevc mobile check <dir> [--json]\n\
          \x20 yevc mobile privacy <dir> [--json] [--out <dir>]\n\
@@ -3701,20 +3702,23 @@ fn parse_trace_args(cmd: &str, args: &[String]) -> Result<TraceOptions, ExitCode
     Ok(opts)
 }
 
-/// Build an instrumented binary for trace/debug/profile.
-/// Returns (temp dir, binary, traced names, skipped names).
+struct BuiltInstrumented {
+    tmp_dir: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    traced: Vec<String>,
+    skipped: Vec<String>,
+    lines: Vec<(usize, String, usize)>,
+    settable: std::collections::HashMap<(usize, String, usize), Vec<(String, String)>>,
+    files: Vec<String>,
+    source: Vec<String>,
+}
+
+/// Build an instrumented binary for trace/debug/profile
+/// (instrumentation lives in src/debugger.rs).
 fn build_instrumented(
     opts: &TraceOptions,
-    pause: bool,
-) -> Result<
-    (
-        std::path::PathBuf,
-        std::path::PathBuf,
-        Vec<String>,
-        Vec<String>,
-    ),
-    ExitCode,
-> {
+    mode: debugger::Mode,
+) -> Result<BuiltInstrumented, ExitCode> {
     let src = read_source(&opts.file)?;
     let front = frontend(&opts.file, &src).map_err(|errors| {
         print_errors(&errors);
@@ -3726,7 +3730,7 @@ fn build_instrumented(
         Some(opts.only.iter().cloned().collect())
     };
     let instrumented =
-        tools::instrument_program(&front.prog, pause, !opts.all, LINE_OFFSET, only.as_ref());
+        debugger::instrument(&front.prog, mode, !opts.all, LINE_OFFSET, only.as_ref());
     if instrumented.traced.is_empty() {
         eprintln!(
             "yevc: no functions could be traced in {} (generic/async/reference-returning \
@@ -3763,16 +3767,16 @@ fn build_instrumented(
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(code);
     }
-    Ok((tmp_dir, bin, instrumented.traced, instrumented.skipped))
-}
-
-fn parse_trace_marker(line: &str) -> Option<(&str, &str, usize)> {
-    let rest = line.strip_prefix(tools::TRACE_MARKER)?.trim_start();
-    let mut parts = rest.split_whitespace();
-    let kind = parts.next()?;
-    let name = parts.next()?;
-    let line_no: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some((kind, name, line_no))
+    Ok(BuiltInstrumented {
+        tmp_dir,
+        bin,
+        traced: instrumented.traced,
+        skipped: instrumented.skipped,
+        lines: instrumented.lines,
+        settable: instrumented.settable,
+        files: front.files.clone(),
+        source: src.lines().map(|l| l.to_string()).collect(),
+    })
 }
 
 fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
@@ -3780,7 +3784,13 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
         Ok(o) => o,
         Err(code) => return code,
     };
-    let (tmp_dir, bin, traced, skipped) = match build_instrumented(&opts, false) {
+    let BuiltInstrumented {
+        tmp_dir,
+        bin,
+        traced,
+        skipped,
+        ..
+    } = match build_instrumented(&opts, debugger::Mode::Trace) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -3808,23 +3818,48 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
     let run_start = std::time::Instant::now();
     for line in std::io::BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
-        match parse_trace_marker(&line) {
-            Some(("enter", name, line_no)) => {
-                *calls.entry(name.to_string()).or_insert(0) += 1;
+        match debugger::parse_event(&line) {
+            Some(ev) if ev.kind == debugger::EventKind::Enter => {
+                let name = &ev.fn_name;
+                *calls.entry(name.clone()).or_insert(0) += 1;
+                let args_text = ev
+                    .vars
+                    .iter()
+                    .map(|(n, v)| format!("{n}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 if opts.json {
+                    let args_json = ev
+                        .vars
+                        .iter()
+                        .map(|(n, v)| {
+                            format!(
+                                "\"{}\":\"{}\"",
+                                tools::json_escape(n),
+                                tools::json_escape(v)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
                     events_json.push(format!(
-                        "{{\"event\":\"enter\",\"fn\":\"{}\",\"line\":{},\"depth\":{}}}",
+                        "{{\"event\":\"enter\",\"fn\":\"{}\",\"line\":{},\"depth\":{},\"args\":{{{}}}}}",
                         tools::json_escape(name),
-                        line_no,
-                        stack.len() + 1
+                        ev.line,
+                        stack.len() + 1,
+                        args_json
                     ));
                 } else if !summary_only {
-                    println!("{}> {name} (line {line_no})", "  ".repeat(stack.len()));
+                    println!(
+                        "{}> {name}({args_text}) (line {})",
+                        "  ".repeat(stack.len()),
+                        ev.line
+                    );
                 }
-                stack.push((name.to_string(), std::time::Instant::now()));
+                stack.push((name.clone(), std::time::Instant::now()));
                 max_depth = max_depth.max(stack.len());
             }
-            Some(("exit", name, _)) => {
+            Some(ev) if ev.kind == debugger::EventKind::Exit => {
+                let name = &ev.fn_name;
                 let elapsed = match stack.iter().rposition(|(n, _)| n == name) {
                     Some(pos) => {
                         let (_, start) = stack.remove(pos);
@@ -3832,16 +3867,32 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
                     }
                     None => 0.0,
                 };
-                *total_ms.entry(name.to_string()).or_insert(0.0) += elapsed;
+                *total_ms.entry(name.clone()).or_insert(0.0) += elapsed;
+                let ret = ev
+                    .vars
+                    .iter()
+                    .find(|(n, _)| n == "return")
+                    .map(|(_, v)| v.clone());
                 if opts.json {
                     events_json.push(format!(
-                        "{{\"event\":\"exit\",\"fn\":\"{}\",\"depth\":{},\"elapsed_ms\":{:.3}}}",
+                        "{{\"event\":\"exit\",\"fn\":\"{}\",\"depth\":{},\"elapsed_ms\":{:.3},\"return\":{}}}",
                         tools::json_escape(name),
                         stack.len() + 1,
-                        elapsed
+                        elapsed,
+                        match &ret {
+                            Some(v) => format!("\"{}\"", tools::json_escape(v)),
+                            None => "null".to_string(),
+                        }
                     ));
                 } else if !summary_only {
-                    println!("{}< {name} ({elapsed:.2} ms)", "  ".repeat(stack.len()));
+                    println!(
+                        "{}< {name}{} ({elapsed:.2} ms)",
+                        "  ".repeat(stack.len()),
+                        match &ret {
+                            Some(v) => format!(" = {v}"),
+                            None => String::new(),
+                        }
+                    );
                 }
             }
             _ => {
@@ -3933,16 +3984,6 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum DebugMode {
-    Continue,
-    Step,
-    /// Pause at the next entry at depth <= this depth.
-    Next(usize),
-    /// Pause at the very first entry (no breakpoints given).
-    Initial,
-}
-
 fn cmd_debug(args: &[String]) -> ExitCode {
     let opts = match parse_trace_args("debug", args) {
         Ok(o) => o,
@@ -3951,180 +3992,24 @@ fn cmd_debug(args: &[String]) -> ExitCode {
     if opts.json {
         return usage_error("`debug` does not take --json");
     }
-    let (tmp_dir, bin, traced, skipped) = match build_instrumented(&opts, true) {
+    let built = match build_instrumented(&opts, debugger::Mode::Debug) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let mut breakpoints: std::collections::HashSet<String> =
-        opts.breakpoints.iter().cloned().collect();
-    for bp in &breakpoints {
-        if !traced.contains(bp) {
-            eprintln!(
-                "yevc: warning: breakpoint `{bp}` is not a traced function (traced: {})",
-                traced.join(", ")
-            );
-        }
-    }
-    if !skipped.is_empty() {
-        eprintln!(
-            "yevc: not traced (generic/async/reference-returning): {}",
-            skipped.join(", ")
-        );
-    }
-    let mut child = match std::process::Command::new(&bin)
-        .args(&opts.prog_args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("yevc: cannot run instrumented program: {e}");
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return ExitCode::from(2);
-        }
-    };
-    use std::io::{BufRead, Write};
-    let mut child_in = child.stdin.take().expect("piped stdin");
-    let child_out = child.stdout.take().expect("piped stdout");
-    let stdin = std::io::stdin();
-    let mut mode = if breakpoints.is_empty() {
-        DebugMode::Initial
-    } else {
-        DebugMode::Continue
-    };
-    let mut stack: Vec<String> = Vec::new();
-    let mut quit = false;
-    println!(
-        "yev-debug: {} (breakpoints: {}) — commands: continue, step, next, break <fn>, stack, list, quit",
-        opts.file,
-        if breakpoints.is_empty() {
-            "none, pausing at first call".to_string()
-        } else {
-            opts.breakpoints.join(", ")
-        }
+    let code = debugger::run_session(
+        &built.bin,
+        &opts.prog_args,
+        debugger::SessionInfo {
+            label: opts.file.clone(),
+            files: built.files,
+            source: built.source,
+            traced: built.traced,
+            skipped: built.skipped,
+            initial_breaks: opts.breakpoints.clone(),
+            lines: built.lines,
+            settable: built.settable,
+        },
     );
-    println!("note: the program's stdin belongs to the debugger; input() in the program is not available");
-    for line in std::io::BufReader::new(child_out).lines() {
-        let Ok(line) = line else { break };
-        match parse_trace_marker(&line) {
-            Some(("enter", name, line_no)) => {
-                let depth = stack.len() + 1;
-                println!("{}> {name} (line {line_no})", "  ".repeat(stack.len()));
-                stack.push(name.to_string());
-                let pause = breakpoints.contains(name)
-                    || mode == DebugMode::Initial
-                    || mode == DebugMode::Step
-                    || matches!(mode, DebugMode::Next(d) if depth <= d);
-                if pause && !quit {
-                    // The child is blocked in input() inside the
-                    // wrapper; run the REPL until a resume command.
-                    loop {
-                        print!("(yev-debug) paused at {name} depth {depth}> ");
-                        let _ = std::io::stdout().flush();
-                        let mut command = String::new();
-                        match stdin.read_line(&mut command) {
-                            Ok(0) | Err(_) => {
-                                // EOF: run to completion.
-                                mode = DebugMode::Continue;
-                                breakpoints.clear();
-                                break;
-                            }
-                            Ok(_) => {}
-                        }
-                        let parts: Vec<&str> = command.split_whitespace().collect();
-                        match parts.first().copied() {
-                            Some("c" | "continue") => {
-                                mode = DebugMode::Continue;
-                                break;
-                            }
-                            Some("s" | "step") => {
-                                mode = DebugMode::Step;
-                                break;
-                            }
-                            Some("n" | "next") => {
-                                mode = DebugMode::Next(depth);
-                                break;
-                            }
-                            Some("b" | "break") => match parts.get(1) {
-                                Some(fn_name) => {
-                                    breakpoints.insert(fn_name.to_string());
-                                    println!("breakpoint set at {fn_name}");
-                                }
-                                None => println!("usage: break <fn>"),
-                            },
-                            Some("stack" | "bt") => {
-                                for (i, frame) in stack.iter().enumerate() {
-                                    println!("  #{i} {frame}");
-                                }
-                            }
-                            Some("list" | "breakpoints") => {
-                                let mut list: Vec<&String> = breakpoints.iter().collect();
-                                list.sort();
-                                println!(
-                                    "breakpoints: {}",
-                                    list.iter()
-                                        .map(|s| s.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                );
-                                println!("traced functions: {}", traced.join(", "));
-                            }
-                            Some("q" | "quit") => {
-                                quit = true;
-                                mode = DebugMode::Continue;
-                                breakpoints.clear();
-                                let _ = child.kill();
-                                break;
-                            }
-                            Some("help" | "h" | "?") => {
-                                println!(
-                                    "continue (c), step (s) into next call, next (n) over calls, \
-                                     break <fn> (b), stack (bt), list, quit (q)"
-                                );
-                            }
-                            Some(other) => println!("unknown command `{other}` (help for list)"),
-                            None => {}
-                        }
-                    }
-                }
-                if child_in.write_all(b"go\n").is_err() {
-                    break;
-                }
-                let _ = child_in.flush();
-            }
-            Some(("exit", name, _)) => {
-                if let Some(pos) = stack.iter().rposition(|n| n == name) {
-                    stack.remove(pos);
-                }
-                println!("{}< {name}", "  ".repeat(stack.len()));
-            }
-            _ => println!("{}{line}", "  ".repeat(stack.len())),
-        }
-        if quit {
-            break;
-        }
-    }
-    drop(child_in);
-    let status = child.wait();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    if quit {
-        println!("yev-debug: quit");
-        return ExitCode::SUCCESS;
-    }
-    match status {
-        Ok(s) if s.success() => {
-            println!("yev-debug: program exited ok");
-            ExitCode::SUCCESS
-        }
-        Ok(s) => {
-            println!("yev-debug: program exited with {s}");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("yevc: cannot wait for program: {e}");
-            ExitCode::from(2)
-        }
-    }
+    let _ = std::fs::remove_dir_all(&built.tmp_dir);
+    code
 }

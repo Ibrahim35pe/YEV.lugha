@@ -11,8 +11,9 @@
 // `if let` / `while let` let-chains, pattern `let` / `let ... else`,
 // loop labels, contract clauses (`requires`/`ensures`, with
 // `old(...)` as an ordinary call), eager `generator fn` and
-// `lazy generator fn` with `yield` / `yield from`, and `actor`
-// declarations. It does not type-check (that is checker.yev);
+// `lazy generator fn` with `yield` / `yield from`, `actor`
+// declarations, and `async fn` (both spellings) with `await`,
+// async closures and `async fn(...) -> T` types (wave 8). It does not type-check (that is checker.yev);
 // see README.md.
 //
 // S-expression format (stable; atoms are bare unless quoted):
@@ -20,6 +21,8 @@
 //   (import "path")
 //   (fn NAME [(type-params (NAME [BOUND])...)] (params (NAME TYPE)...)
 //       TYPE [(requires EXPR)|(ensures EXPR)]... BLOCK)
+//   (async-fn NAME ...same as fn, no contract clauses...)
+//       ; `async fn f(...) -> T` and `fn f(...) async -> T`
 //   (generator-fn NAME ...same as fn...)   ; returns List<TYPE>
 //   (lazy-generator-fn NAME ...same...)    ; returns Generator<TYPE>;
 //       contract clauses on it are rejected, as in Stage 0
@@ -30,7 +33,8 @@
 //   (const NAME TYPE EXPR)
 //   (type-alias NAME TYPE)
 //   (impl TYPE (fn ...)...) | (impl-for TRAIT TYPE (fn ...)..)
-//   (trait NAME (method NAME (params (NAME TYPE)...) TYPE)...)
+//   (trait NAME (method NAME (params (NAME TYPE)...) TYPE)
+//               |(async-method NAME (params...) TYPE)...)
 //   (interface NAME (method ...)...)   ; keyword preserved
 //   (class NAME (field NAME TYPE)|(fn ...)...)  ; source order kept,
 //       not desugared to struct+impl the way the Rust parser does
@@ -38,6 +42,7 @@
 //         | (Option TYPE) | (Result TYPE TYPE) | (List TYPE)
 //         | (generic NAME TYPE...) | (tuple-type TYPE...)
 //         | (& TYPE) | (&mut TYPE) | (fn-type (params TYPE...) TYPE)
+//         | (async-fn-type (params TYPE...) TYPE)
 //   BLOCK = (block STMT... [(tail EXPR)])
 //   STMT  = (let NAME TYPE|_ EXPR) | (var NAME TYPE|_ EXPR)
 //         | (let-tuple (names NAME...) EXPR)
@@ -61,6 +66,8 @@
 //         | (name NAME) | (qualified NAME NAME...)
 //         | (generic-call NAME (type-args TYPE...) EXPR...)
 //         | (closure (params (NAME TYPE|_)...) TYPE|_ EXPR|BLOCK)
+//         | (async-closure (params...) TYPE|_ EXPR|BLOCK)
+//         | (await EXPR)
 //         | (tuple EXPR...)
 //         | (unary -|!|~ EXPR) | (ref EXPR) | (ref-mut EXPR)
 //         | (binary OP EXPR EXPR) | (call EXPR EXPR...) | (try EXPR)
@@ -156,14 +163,13 @@ fn is_keyword(word: &String) -> Bool {
         || word == "mut" || word == "import" || word == "true"
         || word == "false" || word == "class" || word == "interface"
         || word == "trait" || word == "impl" || word == "loop"
-        || word == "type";
+        || word == "type" || word == "async" || word == "await";
 }
 
 fn is_reserved_later(word: &String) -> Bool {
     // `actor`/`generator`/`lazy`/`yield`/`requires`/`ensures`
     // are contextual and handled by the grammar below.
-    return word == "async" || word == "await"
-        || word == "module" || word == "pub" || word == "unsafe"
+    return word == "module" || word == "pub" || word == "unsafe"
         || word == "throws" || word == "try";
 }
 
@@ -862,10 +868,15 @@ fn parse_type(src: &String, pos: Int, depth: Int) -> Res {
         out = out + ")";
         return Res { text: out, pos: p };
     }
-    if at_text(src, p, &"fn") {
+    if at_text(src, p, &"async") || at_text(src, p, &"fn") {
+        var type_head: String = "(fn-type (params";
+        if at_text(src, p, &"async") {
+            p = expect(src, p, &"async");
+            type_head = "(async-fn-type (params";
+        }
         p = expect(src, p, &"fn");
         p = expect(src, p, &"(");
-        var pieces: List<String> = ["(fn-type (params"];
+        var pieces: List<String> = [type_head];
         if !at_text(src, p, &")") {
             var more_params: Bool = true;
             while more_params {
@@ -1057,7 +1068,8 @@ fn parse_item(src: &String, pos: Int) -> Res {
         out = out + ")";
         return Res { text: out, pos: p };
     }
-    if at_text(src, pos, &"fn") || at_word(src, pos, &"generator")
+    if at_text(src, pos, &"fn") || at_text(src, pos, &"async")
+        || at_word(src, pos, &"generator")
         || at_word(src, pos, &"lazy") {
         return parse_fn(src, pos);
     }
@@ -1090,7 +1102,7 @@ fn parse_item(src: &String, pos: Int) -> Res {
         return parse_type_alias(src, pos);
     }
     return Res { text: "",
-                 pos: expected_die(src, pos, &"`fn`, `generator fn`, `lazy generator fn`, `actor`, `struct`, `enum`, `const`, `impl`, `trait`, `interface`, `class`, `type` or `import`") };
+                 pos: expected_die(src, pos, &"`fn`, `async fn`, `generator fn`, `lazy generator fn`, `actor`, `struct`, `enum`, `const`, `impl`, `trait`, `interface`, `class`, `type` or `import`") };
 }
 
 // True when the token range contains an `old(` call.
@@ -1124,8 +1136,21 @@ fn parse_fn(src: &String, pos: Int) -> Res {
 fn parse_fn_ctx(src: &String, pos: Int, ctx: Int) -> Res {
     var p: Int = pos;
     var gen: Int = 0;
+    var is_async: Bool = false;
     var head: String = "(fn ";
-    if at_word(src, p, &"lazy") {
+    if at_text(src, p, &"async") {
+        p = expect(src, p, &"async");
+        if at_word(src, p, &"generator") || at_word(src, p, &"lazy") {
+            return Res { text: "", pos: die_int(src, pos,
+                &"an `async fn` cannot be a generator; `async` and `generator` are different effects") };
+        }
+        if ctx == 1 {
+            return Res { text: "", pos: die_int(src, pos,
+                &"an actor method cannot be `async fn`; the handler runs on the actor thread and replies with its return value") };
+        }
+        is_async = true;
+        head = "(async-fn ";
+    } else if at_word(src, p, &"lazy") {
         p = eat_word(src, p, &"lazy");
         if !at_word(src, p, &"generator") {
             return Res { text: "", pos: expected_die(
@@ -1138,6 +1163,10 @@ fn parse_fn_ctx(src: &String, pos: Int, ctx: Int) -> Res {
         p = eat_word(src, p, &"generator");
         gen = 1;
         head = "(generator-fn ";
+    }
+    if gen > 0 && at_text(src, p, &"async") {
+        return Res { text: "", pos: die_int(src, pos,
+            &"a generator cannot be `async`; `async` and `generator` are different effects") };
     }
     if gen > 0 && ctx == 1 {
         return Res { text: "", pos: die_int(src, pos,
@@ -1182,6 +1211,24 @@ fn parse_fn_ctx(src: &String, pos: Int, ctx: Int) -> Res {
     }
     p = expect(src, p, &")");
     out = out + ")";
+    if at_text(src, p, &"async") {
+        // Specification form: `fn f(...) async -> T`.
+        if is_async {
+            return Res { text: "", pos: die_int(src, pos,
+                &"duplicate `async` on one function") };
+        }
+        if gen > 0 {
+            return Res { text: "", pos: die_int(src, pos,
+                &"a generator cannot be `async`; `async` and `generator` are different effects") };
+        }
+        if ctx == 1 {
+            return Res { text: "", pos: die_int(src, pos,
+                &"an actor method cannot be `async fn`; the handler runs on the actor thread and replies with its return value") };
+        }
+        p = expect(src, p, &"async");
+        is_async = true;
+        out = "(async-fn " + out.slice(4, out.len());
+    }
     p = expect(src, p, &"->");
     var ret_r: Res = parse_type(src, p, 1);
     p = ret_r.pos;
@@ -1192,6 +1239,10 @@ fn parse_fn_ctx(src: &String, pos: Int, ctx: Int) -> Res {
         || at_word(src, p, &"ensures") {
         let is_ensures: Bool = at_word(src, p, &"ensures");
         let clause_pos: Int = p;
+        if is_async {
+            return Res { text: "", pos: die_int(src, clause_pos,
+                &"contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body") };
+        }
         if gen == 2 {
             return Res { text: "", pos: die_int(src, clause_pos,
                 &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body") };
@@ -1249,7 +1300,8 @@ fn parse_actor(src: &String, pos: Int) -> Res {
     var pieces: List<String> = ["(actor ", name_r.text, tp_r.text];
     p = expect(src, p, &"{");
     while !at_text(src, p, &"}") {
-        if at_text(src, p, &"fn") || at_word(src, p, &"generator")
+        if at_text(src, p, &"fn") || at_text(src, p, &"async")
+            || at_word(src, p, &"generator")
             || at_word(src, p, &"lazy") {
             var method_r: Res = parse_fn_ctx(src, p, 1);
             p = method_r.pos;
@@ -1433,7 +1485,8 @@ fn parse_impl(src: &String, pos: Int) -> Res {
             }
         }
         var node: String = "";
-        if is_abstract && at_text(src, p, &"fn") {
+        if is_abstract && (at_text(src, p, &"fn")
+            || at_text(src, p, &"async")) {
             var method_r: Res = parse_abstract_fn(src, p);
             p = method_r.pos;
             node = method_r.text;
@@ -1472,10 +1525,15 @@ fn parse_trait(src: &String, pos: Int) -> Res {
     var pieces: List<String> = [head, name_r.text];
     p = expect(src, p, &"{");
     while !at_text(src, p, &"}") {
+        var method_head: String = " (method ";
+        if at_text(src, p, &"async") {
+            p = expect(src, p, &"async");
+            method_head = " (async-method ";
+        }
         p = expect(src, p, &"fn");
         var method_r: Res = expect_ident(src, p);
         p = method_r.pos;
-        pieces.push(" (method ");
+        pieces.push(method_head);
         pieces.push(method_r.text);
         pieces.push(" (params");
         p = expect(src, p, &"(");
@@ -1502,6 +1560,24 @@ fn parse_trait(src: &String, pos: Int) -> Res {
         }
         p = expect(src, p, &")");
         pieces.push(")");
+        if at_text(src, p, &"async") {
+            p = expect(src, p, &"async");
+            // Specification form; rewrite the node head piece.
+            var hi: Int = pieces.len() - 1;
+            var scanning: Bool = true;
+            while scanning && hi >= 0 {
+                if str_eq(&pieces[hi], &" (method ") {
+                    pieces[hi] = " (async-method ";
+                    scanning = false;
+                } else if str_eq(&pieces[hi],
+                                  &" (async-method ") {
+                    return Res { text: "", pos: die_int(src, pos,
+                        &"duplicate `async` on one method") };
+                } else {
+                    hi = hi - 1;
+                }
+            }
+        }
         p = expect(src, p, &"->");
         var ret_r: Res = parse_type(src, p, 1);
         p = ret_r.pos;
@@ -1527,10 +1603,15 @@ fn parse_trait(src: &String, pos: Int) -> Res {
 // The self-hosted checker/compiler implement the extended
 // forms (wave 5), except properties, which they subset-reject.
 fn parse_abstract_fn(src: &String, pos: Int) -> Res {
-    var p: Int = expect(src, pos, &"fn");
+    var p: Int = pos;
+    var out: String = "(abstract-fn ";
+    if at_text(src, p, &"async") {
+        p = expect(src, p, &"async");
+        out = "(abstract-async-fn ";
+    }
+    p = expect(src, p, &"fn");
     var name_r: Res = expect_ident(src, p);
     p = name_r.pos;
-    var out: String = "(abstract-fn ";
     out = out + name_r.text;
     out = out + " (params";
     p = expect(src, p, &"(");
@@ -1556,6 +1637,14 @@ fn parse_abstract_fn(src: &String, pos: Int) -> Res {
     }
     p = expect(src, p, &")");
     out = out + ")";
+    if at_text(src, p, &"async") {
+        p = expect(src, p, &"async");
+        if text_starts_with(&out, &"(abstract-async-fn ") {
+            return Res { text: "", pos: die_int(src, pos,
+                &"duplicate `async` on one method") };
+        }
+        out = "(abstract-async-fn " + out.slice(13, out.len());
+    }
     p = expect(src, p, &"->");
     var ret_r: Res = parse_type(src, p, 1);
     p = ret_r.pos;
@@ -1646,11 +1735,12 @@ fn parse_class(src: &String, pos: Int) -> Res {
             }
         }
         var node: String = "";
-        if at_text(src, p, &"fn") && is_abstract {
+        if (at_text(src, p, &"fn") || at_text(src, p, &"async"))
+            && is_abstract {
             var method_r: Res = parse_abstract_fn(src, p);
             p = method_r.pos;
             node = method_r.text;
-        } else if at_text(src, p, &"fn")
+        } else if at_text(src, p, &"fn") || at_text(src, p, &"async")
             || at_word(src, p, &"generator")
             || at_word(src, p, &"lazy") {
             var method_r: Res = parse_fn(src, p);
@@ -2921,7 +3011,10 @@ fn parse_unary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
     check_depth(src, pos, depth);
     var head: String = "";
     var p: Int = pos;
-    if at_text(src, p, &"-") {
+    if at_text(src, p, &"await") {
+        head = "(await ";
+        p = expect(src, p, &"await");
+    } else if at_text(src, p, &"-") {
         head = "(unary - ";
         p = expect(src, p, &"-");
     } else if at_text(src, p, &"!") {
@@ -3061,8 +3154,17 @@ fn parse_primary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
     if tok.kind == K_FSTRING {
         return parse_fstring(src, tok.start, depth);
     }
+    if at_text(src, pos, &"async") {
+        let after_async: Int = expect(src, pos, &"async");
+        if at_text(src, after_async, &"||")
+            || at_text(src, after_async, &"|") {
+            return parse_closure(src, pos, ns, depth, true);
+        }
+        return Res { text: "", pos: expected_die(
+            src, after_async, &"closure after `async`") };
+    }
     if at_text(src, pos, &"||") || at_text(src, pos, &"|") {
-        return parse_closure(src, pos, ns, depth);
+        return parse_closure(src, pos, ns, depth, false);
     }
     if tok.kind == K_INT {
         var out: String = "(int ";
@@ -3295,9 +3397,14 @@ fn parse_primary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
     return Res { text: "", pos: expected_die(src, pos, &"expression") };
 }
 
-fn parse_closure(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
+fn parse_closure(src: &String, pos: Int, ns: Bool, depth: Int,
+                 is_async: Bool) -> Res {
     var p: Int = pos;
     var pieces: List<String> = ["(closure (params"];
+    if is_async {
+        p = expect(src, p, &"async");
+        pieces[0] = "(async-closure (params";
+    }
     let empty_end: Int = eat(src, p, &"||");
     if empty_end != p {
         p = empty_end;

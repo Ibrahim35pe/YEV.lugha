@@ -22,7 +22,7 @@ use crate::ast::*;
 
 /// Why formatting was refused for a metaprogramming file; shared
 /// by `yevc fmt` and LSP `textDocument/formatting`.
-pub const META_REFUSAL: &str = "formatting refused: this file uses a metaprogramming form (annotation/@derive, macro, reflection, named argument, default parameter, or contract clause) that the parser expands away, so the formatter cannot reproduce the source form; the file was left unchanged";
+pub const META_REFUSAL: &str = "formatting refused: this file uses a metaprogramming form (annotation/@derive, macro, reflection, named argument, default parameter, contract clause, or actor declaration) that the parser expands away, so the formatter cannot reproduce the source form; the file was left unchanged";
 
 pub fn format_program(prog: &Program) -> String {
     format_program_with_source(prog, "")
