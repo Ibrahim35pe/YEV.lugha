@@ -32,6 +32,16 @@ pub struct Parser {
     /// Set when a metaprogramming form is expanded away; see
     /// `Program::meta_expanded`.
     meta_expanded: bool,
+    /// Source-preserving mode for the formatter: desugarings
+    /// that erase the written form (annotations/`@derive`,
+    /// macros, reflection, named/default arguments, contracts,
+    /// loop/class invariants, actors, generators, plain
+    /// classes) are skipped and the written form is recorded
+    /// in the AST instead. `parse_program` first runs a normal
+    /// parse of the same tokens for validation, so a
+    /// source-preserving parse rejects exactly what a normal
+    /// parse rejects. Checking/codegen never see this AST.
+    preserve_source: bool,
     /// Identity of this source file for `sealed` classes: one
     /// id per parser (imports are parsed by their own parsers).
     file_id: u64,
@@ -174,6 +184,41 @@ fn min_literal_kind(sfx: NumSuffix) -> ExprKind {
     }
 }
 
+/// Record a construct's end position on its span.
+fn set_item_end(item: &mut Item, end: Span) {
+    let span = match item {
+        Item::Import(_, span) => span,
+        Item::Fn(f) => &mut f.span,
+        Item::Struct(d) => &mut d.span,
+        Item::Enum(d) => &mut d.span,
+        Item::Const(d) => &mut d.span,
+        Item::Impl(d) => &mut d.span,
+        Item::Trait(d) => &mut d.span,
+        Item::TypeAlias(d) => &mut d.span,
+        Item::Class(d) => &mut d.span,
+        Item::Macro(d) => &mut d.span,
+        Item::Actor(d) => &mut d.span,
+    };
+    *span = span.with_end(end);
+}
+
+fn set_stmt_end(stmt: &mut Stmt, end: Span) {
+    let span = match stmt {
+        Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::Return(_, span)
+        | Stmt::Break(_, span)
+        | Stmt::Continue(_, span)
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
+        | Stmt::LetTuple { span, .. } => span,
+        Stmt::Expr(e) => &mut e.span,
+    };
+    *span = span.with_end(end);
+}
+
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         Self {
@@ -187,6 +232,7 @@ impl Parser {
             in_actor: false,
             let_pattern_depth: 0,
             meta_expanded: false,
+            preserve_source: false,
             file_id: NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             source_name: String::new(),
             contract_registry: std::collections::HashMap::new(),
@@ -194,6 +240,13 @@ impl Parser {
             pending_contract_parent: None,
             class_parents: std::collections::HashMap::new(),
         }
+    }
+
+    /// Parse in source-preserving mode (formatter only; see
+    /// the `preserve_source` field).
+    pub fn for_formatting(mut self) -> Self {
+        self.preserve_source = true;
+        self
     }
 
     pub fn set_source_name(&mut self, name: &str) {
@@ -213,6 +266,14 @@ impl Parser {
     }
     fn span(&self) -> Span {
         self.toks[self.pos].span
+    }
+    /// Span of the last consumed token (a construct's end).
+    fn prev_span(&self) -> Span {
+        if self.pos == 0 {
+            self.span()
+        } else {
+            self.toks[self.pos - 1].span
+        }
     }
     fn bump(&mut self) -> Token {
         let t = self.toks[self.pos].clone();
@@ -308,8 +369,20 @@ impl Parser {
     }
 
     pub fn parse_program(&mut self) -> PResult<Program> {
+        if self.preserve_source {
+            // Validation: a normal parse of the same tokens
+            // performs every expansion-time check (unknown
+            // annotation/macro, bad derive, named-argument and
+            // contract rules, actor handler rules, generator
+            // body rules). The preserving parse below then only
+            // has to record the written form.
+            let mut validator = Parser::new(self.toks.clone());
+            validator.set_source_name(&self.source_name.clone());
+            validator.parse_program()?;
+        }
         let mut items = Vec::new();
         while *self.peek() != Tok::Eof {
+            let first_new = items.len();
             let anns = self.parse_annotations()?;
             if self.at_macro_decl() {
                 if !anns.is_empty() {
@@ -319,7 +392,15 @@ impl Parser {
                         "annotations are not supported on a `macro` definition",
                     ));
                 }
-                self.parse_macro_decl()?;
+                let decl = self.parse_macro_decl()?;
+                if self.preserve_source {
+                    items.push(Item::Macro(crate::ast::MacroDecl {
+                        name: decl.name,
+                        span: decl.span,
+                        params: decl.params,
+                        body: decl.body,
+                    }));
+                }
             } else if *self.peek() == Tok::Class || self.at_class_decl() {
                 items.extend(self.parse_class(anns)?);
             } else if self.at_actor_decl() {
@@ -334,8 +415,21 @@ impl Parser {
             } else {
                 items.extend(self.parse_item(anns)?);
             }
+            // Record each new item's end position (last token
+            // of the source item) for comment attachment. In a
+            // normal parse one source item may yield several
+            // items; they share the end, which only the
+            // formatter reads.
+            let end = self.prev_span();
+            for item in &mut items[first_new..] {
+                set_item_end(item, end);
+            }
         }
-        let items = self.expand_program(items)?;
+        let items = if self.preserve_source {
+            items
+        } else {
+            self.expand_program(items)?
+        };
         Ok(Program {
             items,
             meta_expanded: self.meta_expanded,
@@ -395,7 +489,7 @@ impl Parser {
             && matches!(self.peek2(), Tok::Ident(_))
     }
 
-    fn parse_macro_decl(&mut self) -> PResult<()> {
+    fn parse_macro_decl(&mut self) -> PResult<MacroDecl> {
         self.meta_expanded = true;
         let span = self.bump().span; // `macro`
         let (name, _) = self.ident()?;
@@ -421,13 +515,14 @@ impl Parser {
         self.expect(&Tok::FatArrow, "`=>` before the macro template")?;
         let body = self.parse_expr()?;
         self.expect(&Tok::Semi, "`;` after the macro template")?;
-        self.macros.push(MacroDecl {
+        let decl = MacroDecl {
             name,
             params,
             body,
             span,
-        });
-        Ok(())
+        };
+        self.macros.push(decl.clone());
+        Ok(decl)
     }
 
     /// `@name` / `@name(arg, ...)` where an argument is an
@@ -597,6 +692,8 @@ impl Parser {
         let mut extra = Vec::new();
         let mut extra_methods: Vec<FnDecl> = Vec::new();
         while *self.peek() != Tok::RBrace {
+            let member_fields = fields.len();
+            let member_methods = methods.len();
             let manns = self.parse_annotations()?;
             // Member modifiers. A modifier word followed by `:`
             // is a field of that name (`final: Int`), not a
@@ -686,7 +783,8 @@ impl Parser {
                     ));
                 }
                 self.bump(); // `invariant`
-                let clause = self.parse_cond()?;
+                let mut clause = self.parse_cond()?;
+                clause.span = Span::new(ispan.line, ispan.col).with_end(self.prev_span());
                 if contains_old_call(&clause) {
                     return Err(Diagnostic::new(
                         clause.span,
@@ -805,6 +903,20 @@ impl Parser {
                 });
                 self.eat(&Tok::Comma);
             }
+            // Record the member's end position for the
+            // formatter's trailing-comment attachment: the
+            // member just pushed is whichever of fields /
+            // methods grew (invariants record their own end
+            // and `continue` above).
+            let end = self.prev_span();
+            if fields.len() > member_fields {
+                let f = fields.last_mut().unwrap();
+                f.span = f.span.with_end(end);
+            }
+            if methods.len() > member_methods {
+                let m = methods.last_mut().unwrap();
+                m.decl.span = m.decl.span.with_end(end);
+            }
         }
         self.expect(&Tok::RBrace, "`}`")?;
         if let Some((pname, _)) = &parent {
@@ -819,8 +931,13 @@ impl Parser {
             .filter(|(pname, _)| self.classes_with_invariant.contains(pname))
             .map(|(pname, _)| pname.clone());
         let has_invariant = !invariants.is_empty() || parent_with_invariant.is_some();
+        let decl_invariants = if self.preserve_source {
+            invariants.clone()
+        } else {
+            Vec::new()
+        };
         let mut invariant_check: Option<FnDecl> = None;
-        if has_invariant {
+        if has_invariant && !self.preserve_source {
             self.classes_with_invariant.insert(name.clone());
             let source = self.source_name.clone();
             invariant_check = Some(invariant_check_decl(
@@ -834,6 +951,14 @@ impl Parser {
                 let decl = std::mem::replace(
                     &mut m.decl,
                     FnDecl {
+                        annotations: Vec::new(),
+                        defaults: Vec::new(),
+                        requires: Vec::new(),
+                        ensures: Vec::new(),
+                        generator: GeneratorKind::None,
+                        vis: None,
+                        is_final: false,
+                        is_override: false,
                         name: String::new(),
                         is_async: false,
                         span,
@@ -865,11 +990,12 @@ impl Parser {
             || methods
                 .iter()
                 .any(|m| m.vis.is_some() || m.is_abstract || m.is_final || m.is_override);
-        if !extended {
+        if !extended && !self.preserve_source {
             // Historical plain class: struct + impl, plus the
             // `$class$` marker so the checker knows it may be
             // extended from another file.
             let decl = StructDecl {
+                annotations: Vec::new(),
                 name: name.clone(),
                 span,
                 type_params: Vec::new(),
@@ -889,6 +1015,7 @@ impl Parser {
                 methods: plain_methods,
             }));
             items.push(Item::Const(ConstDecl {
+                annotations: Vec::new(),
                 name: format!("$class${name}"),
                 span,
                 ty: named_ty("String", span),
@@ -897,20 +1024,23 @@ impl Parser {
             items.extend(extra);
             return Ok(items);
         }
-        if let Some(ann) = anns.first() {
-            return Err(Diagnostic::new(
-                ann.span,
-                "E205",
-                if ann.name == "derive" {
-                    "`@derive` is not supported on a class that uses inheritance, visibility or field defaults; write the methods explicitly"
-                } else {
-                    "annotations are not supported on a class that uses inheritance, visibility or field defaults; annotate its methods"
-                },
-            ));
+        if !self.preserve_source {
+            if let Some(ann) = anns.first() {
+                return Err(Diagnostic::new(
+                    ann.span,
+                    "E205",
+                    if ann.name == "derive" {
+                        "`@derive` is not supported on a class that uses inheritance, visibility or field defaults; write the methods explicitly"
+                    } else {
+                        "annotations are not supported on a class that uses inheritance, visibility or field defaults; annotate its methods"
+                    },
+                ));
+            }
         }
         let mut class_methods: Vec<ClassMethod> = methods
             .into_iter()
             .map(|m| ClassMethod {
+                vis_written: m.vis.is_some(),
                 vis: m.vis.unwrap_or(Visibility::Public),
                 is_abstract: m.is_abstract,
                 is_final: m.is_final,
@@ -920,6 +1050,7 @@ impl Parser {
             .collect();
         if let Some(check) = invariant_check {
             class_methods.push(ClassMethod {
+                vis_written: false,
                 vis: Visibility::Protected,
                 is_abstract: false,
                 is_final: true,
@@ -928,6 +1059,12 @@ impl Parser {
             });
         }
         let decl = ClassDecl {
+            annotations: if self.preserve_source {
+                anns
+            } else {
+                Vec::new()
+            },
+            invariants: decl_invariants,
             name: name.clone(),
             span,
             parent,
@@ -938,12 +1075,19 @@ impl Parser {
             fields: fields
                 .into_iter()
                 .map(|f| ClassField {
+                    vis_written: f.vis.is_some(),
                     name: f.name,
                     span: f.span,
                     // Specification default: fields are private
                     // in an extended class unless written `pub`
-                    // or `protected`.
-                    vis: f.vis.unwrap_or(Visibility::Private),
+                    // or `protected`; a plain class (only kept
+                    // as a class in a source-preserving parse)
+                    // defaults to public.
+                    vis: f.vis.unwrap_or(if extended {
+                        Visibility::Private
+                    } else {
+                        Visibility::Public
+                    }),
                     ty: f.ty,
                     default: f.default,
                 })
@@ -1017,7 +1161,13 @@ impl Parser {
         // implementation must honor; it is registered here and
         // merged into each override later in this file.
         let (requires, ensures) = self.parse_contract_clauses()?;
-        let (requires, ensures) = self.inherit_contract(&name, &params, requires, ensures);
+        let written_requires = requires.clone();
+        let written_ensures = ensures.clone();
+        let (requires, ensures) = if self.preserve_source {
+            (requires, ensures)
+        } else {
+            self.inherit_contract(&name, &params, requires, ensures)
+        };
         if (!requires.is_empty() || !ensures.is_empty()) && (async_prefix || async_postfix) {
             return Err(Diagnostic::new(
                 span,
@@ -1056,6 +1206,22 @@ impl Parser {
         }
         self.expect(&Tok::Semi, "`;` after an abstract method signature")?;
         Ok(FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: if self.preserve_source {
+                written_requires
+            } else {
+                Vec::new()
+            },
+            ensures: if self.preserve_source {
+                written_ensures
+            } else {
+                Vec::new()
+            },
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name,
             is_async: async_prefix || async_postfix,
             span,
@@ -1115,6 +1281,14 @@ impl Parser {
         };
         self.expect(&Tok::Semi, "`;` after an abstract property signature")?;
         Ok(FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name: format!("${kw}${name}"),
             is_async: false,
             span,
@@ -1179,7 +1353,8 @@ impl Parser {
     /// store, replace, echo and compute over `T` values they own.
     fn parse_actor(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
         // The actor declaration expands to state/message/handle
-        // items; the formatter cannot reproduce the source form.
+        // items in a normal parse; a source-preserving parse
+        // keeps it as written for the formatter.
         self.meta_expanded = true;
         reject_annotations(&anns, "an `actor` declaration")?;
         let span = self.bump().span; // `actor`
@@ -1218,6 +1393,8 @@ impl Parser {
         let mut fields: Vec<(String, TypeExpr, Span)> = Vec::new();
         let mut methods: Vec<FnDecl> = Vec::new();
         while *self.peek() != Tok::RBrace {
+            let member_fields = fields.len();
+            let member_methods = methods.len();
             let manns = self.parse_annotations()?;
             if matches!(self.peek(), Tok::Fn | Tok::Async)
                 || self.at_generator_decl()
@@ -1256,6 +1433,15 @@ impl Parser {
                 let ty = self.parse_type()?;
                 fields.push((fname, ty, fspan));
                 self.eat(&Tok::Comma);
+            }
+            let end = self.prev_span();
+            if fields.len() > member_fields {
+                let f = fields.last_mut().unwrap();
+                f.2 = f.2.with_end(end);
+            }
+            if methods.len() > member_methods {
+                let m = methods.last_mut().unwrap();
+                m.span = m.span.with_end(end);
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
@@ -1348,6 +1534,18 @@ impl Parser {
             }
         }
         let is_tell = |m: &FnDecl| matches!(&m.ret, TypeExpr::Named(n, _) if n == "Unit");
+        if self.preserve_source {
+            // The written form, for the formatter. Validation
+            // above (and the normal-parse validation in
+            // `parse_program`) has already run.
+            return Ok(vec![Item::Actor(ActorDecl {
+                name,
+                span,
+                type_params,
+                fields,
+                methods,
+            })]);
+        }
 
         // ---- message enum ----
         let mut variants: Vec<(String, Vec<TypeExpr>, Span)> =
@@ -1433,6 +1631,14 @@ impl Parser {
                     span: mspan,
                 };
                 handle_methods.push(FnDecl {
+                    annotations: Vec::new(),
+                    defaults: Vec::new(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    generator: GeneratorKind::None,
+                    vis: None,
+                    is_final: false,
+                    is_override: false,
                     name: method.name.clone(),
                     is_async: false,
                     span: mspan,
@@ -1557,6 +1763,14 @@ impl Parser {
                     span: mspan,
                 };
                 handle_methods.push(FnDecl {
+                    annotations: Vec::new(),
+                    defaults: Vec::new(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    generator: GeneratorKind::None,
+                    vis: None,
+                    is_final: false,
+                    is_override: false,
                     name: method.name.clone(),
                     is_async: false,
                     span: mspan,
@@ -1575,6 +1789,14 @@ impl Parser {
             ("mailbox_capacity", "capacity", "Int"),
         ] {
             handle_methods.push(FnDecl {
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
                 name: lname.to_string(),
                 is_async: false,
                 span,
@@ -1608,6 +1830,14 @@ impl Parser {
             span,
         );
         handle_methods.push(FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name: "spawn".to_string(),
             is_async: false,
             span,
@@ -1748,6 +1978,14 @@ impl Parser {
             });
         }
         let run_fn = FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name: run_name,
             is_async: false,
             span,
@@ -1779,6 +2017,9 @@ impl Parser {
                         value: name_ex("$state", span),
                     },
                     Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
                         cond: ex(ExprKind::Bool(true), span),
                         body: Block {
                             stmts: vec![Stmt::Expr(ex(
@@ -1840,18 +2081,21 @@ impl Parser {
 
         Ok(vec![
             Item::Struct(StructDecl {
+                annotations: Vec::new(),
                 name: state_name.clone(),
                 span,
                 type_params: type_params.clone(),
                 fields,
             }),
             Item::Enum(EnumDecl {
+                annotations: Vec::new(),
                 name: msg_name.clone(),
                 span,
                 type_params: type_params.clone(),
                 variants,
             }),
             Item::Struct(StructDecl {
+                annotations: Vec::new(),
                 name: name.clone(),
                 span,
                 type_params: type_params.clone(),
@@ -1992,9 +2236,9 @@ impl Parser {
             }
         }
         if !requires.is_empty() || !ensures.is_empty() {
-            // Clauses desugar to a wrapper + synthetic inner;
-            // fmt must refuse rather than print (and with -w,
-            // destroy) the desugaring.
+            // Clauses desugar to a wrapper + synthetic inner in
+            // a normal parse; a source-preserving parse keeps
+            // them as written for the formatter.
             self.meta_expanded = true;
         }
         Ok((requires, ensures))
@@ -2196,9 +2440,13 @@ impl Parser {
                 }
             }
         }
-        let (requires2, ensures2) = self.inherit_contract(&name, &params, requires, ensures);
-        requires = requires2;
-        ensures = ensures2;
+        if !self.preserve_source {
+            // Merged clauses are an expansion; a preserving
+            // parse keeps only the clauses as written.
+            let (requires2, ensures2) = self.inherit_contract(&name, &params, requires, ensures);
+            requires = requires2;
+            ensures = ensures2;
+        }
         if !requires.is_empty() || !ensures.is_empty() {
             if self.in_actor {
                 return Err(Diagnostic::new(
@@ -2241,7 +2489,10 @@ impl Parser {
         self.in_generator = saved_generator;
         let mut body = body?;
         let mut extra: Vec<FnDecl> = Vec::new();
-        if is_generator && !is_lazy {
+        if self.preserve_source {
+            // Body and return type stay as written; the
+            // generator kind is recorded on the declaration.
+        } else if is_generator && !is_lazy {
             let elem = ret.clone();
             ret = TypeExpr::List(Box::new(elem.clone()), span);
             body = generator_body(body, &elem, span)?;
@@ -2256,6 +2507,14 @@ impl Parser {
                 span,
             ));
             extra.push(FnDecl {
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
                 name: producer_name.clone(),
                 is_async: false,
                 span,
@@ -2266,6 +2525,7 @@ impl Parser {
             });
             body = lazy_generator_wrapper(owner, &producer_name, &params, &elem, span);
         }
+        let decl_defaults: Vec<Option<Expr>> = defaults.iter().map(|(_, d)| d.clone()).collect();
         if owner.is_none() {
             self.fn_sigs.entry(name.clone()).or_insert(defaults);
         }
@@ -2273,8 +2533,20 @@ impl Parser {
             Some(owner) => format!("{owner}${name}"),
             None => name.clone(),
         };
-        let meta = fn_annotation_items(&anns, &key, &name)?;
-        let decl = FnDecl {
+        let meta = if self.preserve_source {
+            Vec::new()
+        } else {
+            fn_annotation_items(&anns, &key, &name)?
+        };
+        let mut decl = FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name: name.clone(),
             is_async,
             span,
@@ -2283,6 +2555,22 @@ impl Parser {
             ret: ret.clone(),
             body,
         };
+        decl.generator = if is_lazy {
+            GeneratorKind::Lazy
+        } else if is_generator {
+            GeneratorKind::Eager
+        } else {
+            GeneratorKind::None
+        };
+        if self.preserve_source {
+            decl.annotations = anns;
+            if decl_defaults.iter().any(|d| d.is_some()) {
+                decl.defaults = decl_defaults;
+            }
+            decl.requires = requires.clone();
+            decl.ensures = ensures.clone();
+            return Ok((decl, meta, extra));
+        }
         if requires.is_empty() && ensures.is_empty() {
             return Ok((decl, meta, extra));
         }
@@ -2379,12 +2667,14 @@ impl Parser {
             match ann.name.as_str() {
                 "deprecated" => {
                     let msg = deprecated_message(ann)?;
-                    meta.push(meta_const(
-                        "deprecated",
-                        &format!("{owner}${method_name}"),
-                        &msg,
-                        ann.span,
-                    ));
+                    if !self.preserve_source {
+                        meta.push(meta_const(
+                            "deprecated",
+                            &format!("{owner}${method_name}"),
+                            &msg,
+                            ann.span,
+                        ));
+                    }
                 }
                 other => {
                     return Err(Diagnostic::new(
@@ -2399,6 +2689,18 @@ impl Parser {
         }
         Ok((
             FnDecl {
+                annotations: if self.preserve_source {
+                    anns
+                } else {
+                    Vec::new()
+                },
+                defaults: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
                 name: method_name,
                 is_async: false,
                 span,
@@ -2433,20 +2735,27 @@ impl Parser {
             let (fname, fspan) = self.ident()?;
             self.expect(&Tok::Colon, "`:`")?;
             let ty = self.parse_type()?;
-            fields.push((fname, ty, fspan));
+            fields.push((fname, ty, fspan.with_end(self.prev_span())));
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
         let decl = StructDecl {
+            annotations: if self.preserve_source {
+                anns.clone()
+            } else {
+                Vec::new()
+            },
             name,
             span,
             type_params,
             fields,
         };
         let mut items = vec![Item::Struct(decl.clone())];
-        items.extend(derive_items_struct(&decl, &anns)?);
+        if !self.preserve_source {
+            items.extend(derive_items_struct(&decl, &anns)?);
+        }
         Ok(items)
     }
 
@@ -2480,7 +2789,7 @@ impl Parser {
                 }
                 self.expect(&Tok::RParen, "`)`")?;
             }
-            variants.push((vname, tys, vspan));
+            variants.push((vname, tys, vspan.with_end(self.prev_span())));
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -2490,13 +2799,20 @@ impl Parser {
         }
         self.expect(&Tok::RBrace, "`}`")?;
         let decl = EnumDecl {
+            annotations: if self.preserve_source {
+                anns.clone()
+            } else {
+                Vec::new()
+            },
             name,
             span,
             type_params,
             variants,
         };
         let mut items = vec![Item::Enum(decl.clone())];
-        items.extend(derive_items_enum(&decl, &anns)?);
+        if !self.preserve_source {
+            items.extend(derive_items_enum(&decl, &anns)?);
+        }
         Ok(items)
     }
 
@@ -2509,6 +2825,11 @@ impl Parser {
         let value = self.parse_expr()?;
         self.expect(&Tok::Semi, "`;`")?;
         let mut items = vec![Item::Const(ConstDecl {
+            annotations: if self.preserve_source {
+                anns.clone()
+            } else {
+                Vec::new()
+            },
             name: name.clone(),
             span,
             ty,
@@ -2518,7 +2839,9 @@ impl Parser {
             match ann.name.as_str() {
                 "deprecated" => {
                     let msg = deprecated_message(ann)?;
-                    items.push(meta_const("deprecated", &name, &msg, ann.span));
+                    if !self.preserve_source {
+                        items.push(meta_const("deprecated", &name, &msg, ann.span));
+                    }
                 }
                 "must_use" | "allow" | "derive" => {
                     return Err(Diagnostic::new(
@@ -2626,7 +2949,18 @@ impl Parser {
                     _ => unreachable!(),
                 }
             }
-            let record_mods = |extra: &mut Vec<Item>, method: &FnDecl| {
+            let preserve = self.preserve_source;
+            let record_mods = |extra: &mut Vec<Item>, method: &mut FnDecl, end: Span| {
+                // Written modifiers live on the declaration for
+                // the formatter; the checker reads the synthetic
+                // constants a normal parse also emits.
+                method.vis = vis;
+                method.is_final = m_final;
+                method.is_override = m_override;
+                method.span = method.span.with_end(end);
+                if preserve {
+                    return;
+                }
                 let key = format!("{type_name}${}", method.name);
                 if m_override {
                     extra.push(meta_const("override", &key, "", method.span));
@@ -2646,8 +2980,8 @@ impl Parser {
                         "computed properties cannot be declared in a trait implementation; declare the property in an inherent `impl` block",
                     ));
                 }
-                let (method, meta) = self.parse_property(&type_name, anns)?;
-                record_mods(&mut extra, &method);
+                let (mut method, meta) = self.parse_property(&type_name, anns)?;
+                record_mods(&mut extra, &mut method, self.prev_span());
                 methods.push(method);
                 extra.extend(meta);
                 continue;
@@ -2659,8 +2993,8 @@ impl Parser {
             };
             let parsed = self.parse_fn(Some(&type_name), anns, trait_name.is_some());
             self.pending_contract_parent = None;
-            let (method, meta, extra_methods) = parsed?;
-            record_mods(&mut extra, &method);
+            let (mut method, meta, extra_methods) = parsed?;
+            record_mods(&mut extra, &mut method, self.prev_span());
             methods.push(method);
             // Contract inners of a trait implementation travel
             // in a separate inherent impl: the trait fixes the
@@ -2771,6 +3105,11 @@ impl Parser {
                     ));
                 }
             }
+            let written = if self.preserve_source {
+                (requires.clone(), ensures.clone())
+            } else {
+                (Vec::new(), Vec::new())
+            };
             if !requires.is_empty() || !ensures.is_empty() {
                 self.contract_registry
                     .entry(name.clone())
@@ -2786,9 +3125,11 @@ impl Parser {
             }
             self.expect(&Tok::Semi, "`;`")?;
             methods.push(TraitMethod {
+                requires: written.0,
+                ensures: written.1,
                 name: mname,
                 is_async: async_prefix || async_postfix,
-                span: mspan,
+                span: mspan.with_end(self.prev_span()),
                 params,
                 ret,
             });
@@ -2926,16 +3267,28 @@ impl Parser {
         let saved = self.no_struct_lit;
         self.no_struct_lit = false;
         let contents = self.parse_block_contents();
-        let (stmts, tail) = match contents {
+        let (mut stmts, mut tail) = match contents {
             Ok(pair) => pair,
             Err(e) => {
                 self.no_struct_lit = saved;
                 return Err(e);
             }
         };
-        self.expect(&Tok::RBrace, "`}`")?;
+        if let Some(last) = stmts.last_mut() {
+            let end = self.prev_span();
+            set_stmt_end(last, end);
+        }
+        if let Some(tail) = &mut tail {
+            let end = self.prev_span();
+            tail.span = tail.span.with_end(end);
+        }
+        let close = self.expect(&Tok::RBrace, "`}`")?;
         self.no_struct_lit = saved;
-        Ok(Block { stmts, tail, span })
+        Ok(Block {
+            stmts,
+            tail,
+            span: span.with_end(close),
+        })
     }
 
     /// Statements and tail of a block whose `{` is already
@@ -2952,6 +3305,13 @@ impl Parser {
         while *self.peek() != Tok::RBrace {
             if *self.peek() == Tok::Eof {
                 return Err(self.err_expected("`}`"));
+            }
+            // The previous statement's end is the last token
+            // consumed before this one starts (comments are
+            // not tokens), recorded for comment attachment.
+            if let Some(last) = stmts.last_mut() {
+                let end = self.prev_span();
+                set_stmt_end(last, end);
             }
             match self.peek() {
                 Tok::Let | Tok::Var => {
@@ -3052,7 +3412,16 @@ impl Parser {
                         self.bump(); // `from`
                         let iter = self.parse_expr()?;
                         self.expect(&Tok::Semi, "`;` after `yield from` expression")?;
+                        if self.preserve_source {
+                            stmts.push(Stmt::Expr(Expr {
+                                kind: ExprKind::YieldFrom(Box::new(iter)),
+                                span: sp,
+                            }));
+                            continue;
+                        }
                         stmts.push(Stmt::ForEach {
+                            invariants: Vec::new(),
+                            variant: None,
                             name: "$yield_from_value".to_string(),
                             span: sp,
                             iter,
@@ -3158,6 +3527,14 @@ impl Parser {
                     }
                 }
             }
+        }
+        if let Some(last) = stmts.last_mut() {
+            let end = self.prev_span();
+            set_stmt_end(last, end);
+        }
+        if let Some(tail) = &mut tail {
+            let end = self.prev_span();
+            tail.span = tail.span.with_end(end);
         }
         Ok((stmts, tail))
     }
@@ -3670,11 +4047,25 @@ impl Parser {
                 },
                 span,
                 label,
+                is_loop: false,
+                invariants: Vec::new(),
+                variant: None,
             });
         }
         let cond = self.parse_cond()?;
         let (invariants, variant) = self.parse_loop_clauses()?;
         let body = self.parse_block()?;
+        if self.preserve_source {
+            return Ok(Stmt::While {
+                cond,
+                body,
+                span,
+                label,
+                is_loop: false,
+                invariants,
+                variant: variant.map(Box::new),
+            });
+        }
         let source = self.source_name.clone();
         Ok(loop_contract_stmt(
             Stmt::While {
@@ -3682,6 +4073,9 @@ impl Parser {
                 body,
                 span,
                 label: label.clone(),
+                is_loop: false,
+                invariants: Vec::new(),
+                variant: None,
             },
             invariants,
             variant,
@@ -3696,6 +4090,20 @@ impl Parser {
         let span = self.expect(&Tok::Loop, "`loop`")?;
         let (invariants, variant) = self.parse_loop_clauses()?;
         let body = self.parse_block()?;
+        if self.preserve_source {
+            return Ok(Stmt::While {
+                cond: Expr {
+                    kind: ExprKind::Bool(true),
+                    span,
+                },
+                body,
+                span,
+                label,
+                is_loop: true,
+                invariants,
+                variant: variant.map(Box::new),
+            });
+        }
         let source = self.source_name.clone();
         Ok(loop_contract_stmt(
             Stmt::While {
@@ -3706,6 +4114,9 @@ impl Parser {
                 body,
                 span,
                 label: label.clone(),
+                is_loop: true,
+                invariants: Vec::new(),
+                variant: None,
             },
             invariants,
             variant,
@@ -3727,6 +4138,19 @@ impl Parser {
             let to = self.parse_cond()?;
             let (invariants, variant) = self.parse_loop_clauses()?;
             let body = self.parse_block()?;
+            if self.preserve_source {
+                return Ok(Stmt::For {
+                    name,
+                    span,
+                    from,
+                    to,
+                    inclusive,
+                    body,
+                    label,
+                    invariants,
+                    variant: variant.map(Box::new),
+                });
+            }
             let source = self.source_name.clone();
             Ok(loop_contract_stmt(
                 Stmt::For {
@@ -3737,6 +4161,8 @@ impl Parser {
                     inclusive,
                     body,
                     label: label.clone(),
+                    invariants: Vec::new(),
+                    variant: None,
                 },
                 invariants,
                 variant,
@@ -3748,6 +4174,17 @@ impl Parser {
         } else {
             let (invariants, variant) = self.parse_loop_clauses()?;
             let body = self.parse_block()?;
+            if self.preserve_source {
+                return Ok(Stmt::ForEach {
+                    name,
+                    span,
+                    iter: from,
+                    body,
+                    label,
+                    invariants,
+                    variant: variant.map(Box::new),
+                });
+            }
             let source = self.source_name.clone();
             Ok(loop_contract_stmt(
                 Stmt::ForEach {
@@ -3756,6 +4193,8 @@ impl Parser {
                     iter: from,
                     body,
                     label: label.clone(),
+                    invariants: Vec::new(),
+                    variant: None,
                 },
                 invariants,
                 variant,
@@ -3867,7 +4306,7 @@ impl Parser {
             arms.push(SelectArm {
                 kind,
                 body,
-                span: aspan,
+                span: aspan.with_end(self.prev_span()),
             });
             self.eat(&Tok::Comma);
         }
@@ -3882,7 +4321,7 @@ impl Parser {
         }
         Ok(Stmt::Expr(Expr {
             kind: ExprKind::Select(arms),
-            span,
+            span: span.with_end(self.prev_span()),
         }))
     }
 
@@ -4199,13 +4638,20 @@ impl Parser {
                     let (aname, aspan) = self.ident()?;
                     self.bump(); // `:`
                     let value = self.parse_expr()?;
-                    args.push(Expr {
-                        kind: ExprKind::StructLit(
-                            "$named".to_string(),
-                            vec![(aname, value, aspan)],
-                        ),
-                        span: aspan,
-                    });
+                    if self.preserve_source {
+                        args.push(Expr {
+                            kind: ExprKind::NamedArg(aname, Box::new(value)),
+                            span: aspan,
+                        });
+                    } else {
+                        args.push(Expr {
+                            kind: ExprKind::StructLit(
+                                "$named".to_string(),
+                                vec![(aname, value, aspan)],
+                            ),
+                            span: aspan,
+                        });
+                    }
                 } else {
                     args.push(self.parse_expr()?);
                 }
@@ -4390,6 +4836,7 @@ impl Parser {
                             })?;
                             let mut sub = Parser::new(toks);
                             sub.depth = self.depth;
+                            sub.preserve_source = self.preserve_source;
                             let mut inner = sub.parse_expr().map_err(|mut d| {
                                 shift_span(&mut d.span, expr_span);
                                 d
@@ -4514,6 +4961,12 @@ impl Parser {
                     self.bump(); // name
                     self.bump(); // !
                     let args = self.parse_call_args()?;
+                    if self.preserve_source {
+                        return Ok(Expr {
+                            kind: ExprKind::MacroCall(name, args),
+                            span,
+                        });
+                    }
                     return Ok(Expr {
                         kind: ExprKind::Call(
                             Box::new(Expr {
@@ -4629,7 +5082,7 @@ impl Parser {
                 pattern,
                 guard,
                 body,
-                span: aspan,
+                span: aspan.with_end(self.prev_span()),
             });
             if !self.eat(&Tok::Comma) {
                 break;
@@ -4638,7 +5091,7 @@ impl Parser {
         self.expect(&Tok::RBrace, "`}`")?;
         Ok(Expr {
             kind: ExprKind::Match(Box::new(scrutinee), arms),
-            span,
+            span: span.with_end(self.prev_span()),
         })
     }
 
@@ -5321,6 +5774,14 @@ fn contract_wrap(
     }));
     stmts.push(Stmt::Return(Some(name_ex("result", span)), span));
     let wrapper = FnDecl {
+        annotations: Vec::new(),
+        defaults: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        generator: GeneratorKind::None,
+        vis: None,
+        is_final: false,
+        is_override: false,
         name: decl.name.clone(),
         is_async: false,
         span: decl.span,
@@ -5334,6 +5795,14 @@ fn contract_wrap(
         },
     };
     let inner = FnDecl {
+        annotations: Vec::new(),
+        defaults: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        generator: GeneratorKind::None,
+        vis: None,
+        is_final: false,
+        is_override: false,
         name: inner_name,
         is_async: false,
         span: decl.span,
@@ -5395,6 +5864,14 @@ fn invariant_check_decl(
         ));
     }
     FnDecl {
+        annotations: Vec::new(),
+        defaults: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        generator: GeneratorKind::None,
+        vis: None,
+        is_final: false,
+        is_override: false,
         name: invariant_check_name(class),
         is_async: false,
         span,
@@ -5525,6 +6002,14 @@ fn invariant_wrap_decl(
             stmts.push(invariant_check_stmt(class, receiver, span));
             stmts.push(Stmt::Return(Some(name_ex("result", span)), span));
             let inner = FnDecl {
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
                 name: inner_name,
                 is_async: false,
                 span: decl.span,
@@ -5589,8 +6074,12 @@ fn loop_contract_stmt(
             body,
             span: s,
             label: l,
+            ..
         } => (
             Stmt::While {
+                is_loop: false,
+                invariants: Vec::new(),
+                variant: None,
                 cond,
                 body: Block {
                     stmts: Vec::new(),
@@ -5610,8 +6099,11 @@ fn loop_contract_stmt(
             inclusive,
             body,
             label: l,
+            ..
         } => (
             Stmt::For {
+                invariants: Vec::new(),
+                variant: None,
                 name,
                 span: s,
                 from,
@@ -5632,8 +6124,11 @@ fn loop_contract_stmt(
             iter,
             body,
             label: l,
+            ..
         } => (
             Stmt::ForEach {
+                invariants: Vec::new(),
+                variant: None,
                 name,
                 span: s,
                 iter,
@@ -6478,11 +6973,20 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
 
 fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
     match &mut e.kind {
-        ExprKind::Yield(_) => Err(Diagnostic::new(
+        ExprKind::Yield(_) | ExprKind::YieldFrom(_) => Err(Diagnostic::new(
             e.span,
             "E002",
             "`yield` is a statement, not a value; write `yield expr;`",
         )),
+        // Source-preserving-parse nodes never reach here (a
+        // generator body is rewritten only in a normal parse).
+        ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                gen_transform_expr(arg, in_defer, lazy)?;
+            }
+            Ok(())
+        }
+        ExprKind::NamedArg(_, inner) => gen_transform_expr(inner, in_defer, lazy),
         // A closure is a new function: `yield` inside it is left
         // for the checker to reject as misplaced.
         ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. } => Ok(()),
@@ -6613,6 +7117,7 @@ fn deprecated_message(ann: &Annotation) -> PResult<String> {
 /// checker: `$meta$<kind>$<key>` with a String payload.
 fn meta_const(kind: &str, key: &str, msg: &str, span: Span) -> Item {
     Item::Const(ConstDecl {
+        annotations: Vec::new(),
         name: format!("{META_PREFIX}{kind}${key}"),
         span,
         ty: TypeExpr::Named("String".to_string(), span),
@@ -6892,6 +7397,9 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         value: ex(ExprKind::Int(0), span),
                     },
                     Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
                         label: None,
                         cond: ex(
                             ExprKind::Binary(
@@ -7134,6 +7642,9 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                         value: ex(ExprKind::Int(0), span),
                     },
                     Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
                         label: None,
                         cond: ex(
                             ExprKind::Binary(
@@ -7293,6 +7804,9 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         value: ex(ExprKind::Int(0), span),
                     },
                     Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
                         label: None,
                         cond: ex(
                             ExprKind::Binary(
@@ -7453,6 +7967,14 @@ fn derive_method(
     span: Span,
 ) -> FnDecl {
     FnDecl {
+        annotations: Vec::new(),
+        defaults: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        generator: GeneratorKind::None,
+        vis: None,
+        is_final: false,
+        is_override: false,
         name: name.to_string(),
         is_async: false,
         span,
@@ -7877,7 +8399,14 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         | ExprKind::Try(inner)
         | ExprKind::Await(inner)
         | ExprKind::Yield(inner)
+        | ExprKind::YieldFrom(inner)
+        | ExprKind::NamedArg(_, inner)
         | ExprKind::Field(inner, _) => map_expr(inner, f)?,
+        ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                map_expr(arg, f)?;
+            }
+        }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             map_expr(a, f)?;
             map_expr(b, f)?;
@@ -8015,7 +8544,14 @@ impl Subst<'_> {
             | ExprKind::Try(inner)
             | ExprKind::Await(inner)
             | ExprKind::Yield(inner)
+            | ExprKind::YieldFrom(inner)
+            | ExprKind::NamedArg(_, inner)
             | ExprKind::Field(inner, _) => self.expr(inner),
+            ExprKind::MacroCall(_, args) => {
+                for arg in args {
+                    self.expr(arg);
+                }
+            }
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 self.expr(a);
                 self.expr(b);
@@ -8863,6 +9399,14 @@ impl Parser {
                     declared.insert(decl.name.clone());
                 }
                 Item::Import(..) | Item::Impl(_) => {}
+                // Source-preserving-parse items; expansion only
+                // runs on a normal parse.
+                Item::Macro(decl) => {
+                    declared.insert(decl.name.clone());
+                }
+                Item::Actor(decl) => {
+                    declared.insert(decl.name.clone());
+                }
             }
         }
         // Reflection over a class sees its inherited fields too

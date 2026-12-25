@@ -370,17 +370,40 @@ fn lint_block(b: &Block, warnings: &mut Vec<LintWarning>) {
     }
 }
 
+#[derive(Clone)]
 pub struct Manifest {
     pub name: String,
     pub version: String,
     pub entry: String,
     pub license: Option<String>,
     pub repository: Option<String>,
+    /// (name, version requirement) — a bare `1.2.3` requirement is
+    /// exact (historical YEV semantics); see `parse_requirement`.
     pub dependencies: Vec<(String, String)>,
+    /// (name, relative path) for `name = { path = "../name" }`
+    /// dependencies; the matching `dependencies` entry holds the
+    /// version requirement (`*` when only a path was declared).
+    pub path_dependencies: Vec<(String, String)>,
+    /// `[workspace] members = [...]` relative member directories.
+    /// Empty for a plain package.
+    pub workspace_members: Vec<String>,
     /// Whether each field was actually declared (vs. defaulted).
     pub has_name: bool,
     pub has_version: bool,
     pub has_entry: bool,
+}
+
+impl Manifest {
+    pub fn is_workspace(&self) -> bool {
+        !self.workspace_members.is_empty()
+    }
+
+    pub fn path_dependency(&self, name: &str) -> Option<&str> {
+        self.path_dependencies
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p.as_str())
+    }
 }
 
 /// Strip a `#` comment that is outside any quoted string.
@@ -443,6 +466,68 @@ pub fn read_manifest(dir: &std::path::Path) -> Result<Manifest, String> {
     parse_manifest(&text)
 }
 
+/// Split a TOML inline value list on top-level commas (quotes and
+/// nested brackets/braces respected).
+fn split_top_level(v: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for c in v.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
+        match c {
+            '\\' if in_double => {
+                escaped = true;
+                cur.push(c);
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(c);
+            }
+            '[' | '{' if !in_single && !in_double => {
+                depth += 1;
+                cur.push(c);
+            }
+            ']' | '}' if !in_single && !in_double => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 && !in_single && !in_double => {
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Parse `["a", "b"]` (a TOML string array) into its strings.
+fn toml_string_array(v: &str) -> Option<Vec<String>> {
+    let inner = v.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for item in split_top_level(inner) {
+        if item.is_empty() {
+            continue;
+        }
+        out.push(toml_string(&item));
+    }
+    Some(out)
+}
+
 pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut m = Manifest {
         name: "app".into(),
@@ -451,58 +536,162 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         license: None,
         repository: None,
         dependencies: Vec::new(),
+        path_dependencies: Vec::new(),
+        workspace_members: Vec::new(),
         has_name: false,
         has_version: false,
         has_entry: false,
     };
     let mut section = String::new();
-    for (lineno, raw) in text.lines().enumerate() {
-        let line = strip_comment(raw).trim();
+    // A value whose brackets are still open (multi-line array).
+    let mut pending: Option<(usize, String, String)> = None; // (lineno, key, value-so-far)
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let mut lineno = 0usize;
+    while lineno < raw_lines.len() {
+        let raw = raw_lines[lineno];
+        lineno += 1;
+        let line = strip_comment(raw).trim().to_string();
+        if let Some((start_line, key, mut value)) = pending.take() {
+            value.push(' ');
+            value.push_str(&line);
+            let depth: i32 = value
+                .chars()
+                .map(|c| match c {
+                    '[' | '{' => 1,
+                    ']' | '}' => -1,
+                    _ => 0,
+                })
+                .sum();
+            if depth > 0 {
+                pending = Some((start_line, key, value));
+                continue;
+            }
+            apply_manifest_value(&mut m, &section, &key, &value, start_line)?;
+            continue;
+        }
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') {
-            if !line.ends_with(']') {
-                return Err(format!("yev.toml:{}: malformed section header", lineno + 1));
-            }
+        if line.starts_with('[') && line.ends_with(']') && !line.contains('=') {
             section = line[1..line.len() - 1].trim().to_string();
             continue;
         }
+        if line.starts_with('[') && !line.contains('=') {
+            return Err(format!("yev.toml:{lineno}: malformed section header"));
+        }
         let Some((k, v)) = line.split_once('=') else {
-            return Err(format!("yev.toml:{}: expected `key = value`", lineno + 1));
+            return Err(format!("yev.toml:{lineno}: expected `key = value`"));
         };
         let key = toml_key(k);
-        let value = toml_string(v);
-        if section == "dependencies" {
-            if let Some(existing) = m.dependencies.iter_mut().find(|(n, _)| *n == key) {
-                existing.1 = value;
-            } else {
-                m.dependencies.push((key, value));
-            }
+        let value = v.trim().to_string();
+        let depth: i32 = value
+            .chars()
+            .map(|c| match c {
+                '[' | '{' => 1,
+                ']' | '}' => -1,
+                _ => 0,
+            })
+            .sum();
+        if depth > 0 && (value.starts_with('[') || value.starts_with('{')) {
+            pending = Some((lineno, key, value));
             continue;
         }
-        // [package] keys; also accept them at top level for old manifests.
-        if section.is_empty() || section == "package" {
-            match key.as_str() {
-                "name" => {
-                    m.name = value;
-                    m.has_name = true;
-                }
-                "version" => {
-                    m.version = value;
-                    m.has_version = true;
-                }
-                "entry" => {
-                    m.entry = value;
-                    m.has_entry = true;
-                }
-                "license" => m.license = Some(value),
-                "repository" => m.repository = Some(value),
-                _ => {}
-            }
-        }
+        apply_manifest_value(&mut m, &section, &key, &value, lineno)?;
+    }
+    if let Some((start_line, key, _)) = pending {
+        return Err(format!(
+            "yev.toml:{start_line}: unterminated array/table value for `{key}`"
+        ));
     }
     Ok(m)
+}
+
+fn apply_manifest_value(
+    m: &mut Manifest,
+    section: &str,
+    key: &str,
+    raw_value: &str,
+    lineno: usize,
+) -> Result<(), String> {
+    if section == "dependencies" {
+        if m.dependencies.iter().any(|(n, _)| n == key) {
+            return Err(format!(
+                "yev.toml:{lineno}: duplicate dependency `{key}` (declare it once)"
+            ));
+        }
+        let value = raw_value.trim();
+        if value.starts_with('{') {
+            // Inline table: { version = "^1.0", path = "../name" }
+            let inner = value
+                .strip_prefix('{')
+                .and_then(|v| v.strip_suffix('}'))
+                .ok_or_else(|| {
+                    format!("yev.toml:{lineno}: malformed inline table for dependency `{key}`")
+                })?;
+            let mut req: Option<String> = None;
+            let mut path: Option<String> = None;
+            for part in split_top_level(inner) {
+                let Some((k, v)) = part.split_once('=') else {
+                    return Err(format!(
+                        "yev.toml:{lineno}: malformed inline table for dependency `{key}`"
+                    ));
+                };
+                match toml_key(k).as_str() {
+                    "version" => req = Some(toml_string(v)),
+                    "path" => path = Some(toml_string(v)),
+                    other => {
+                        return Err(format!(
+                            "yev.toml:{lineno}: unknown key `{other}` in dependency `{key}` \
+                             (supported: version, path)"
+                        ));
+                    }
+                }
+            }
+            if req.is_none() && path.is_none() {
+                return Err(format!(
+                    "yev.toml:{lineno}: dependency `{key}` declares neither version nor path"
+                ));
+            }
+            m.dependencies
+                .push((key.to_string(), req.unwrap_or_else(|| "*".to_string())));
+            if let Some(path) = path {
+                m.path_dependencies.push((key.to_string(), path));
+            }
+        } else {
+            m.dependencies.push((key.to_string(), toml_string(value)));
+        }
+        return Ok(());
+    }
+    if section == "workspace" {
+        if key == "members" {
+            m.workspace_members = toml_string_array(raw_value).ok_or_else(|| {
+                format!("yev.toml:{lineno}: [workspace] members must be an array of paths")
+            })?;
+        }
+        return Ok(());
+    }
+    // [package] keys; also accept them at top level for old manifests.
+    if section.is_empty() || section == "package" {
+        let value = toml_string(raw_value);
+        match key {
+            "name" => {
+                m.name = value;
+                m.has_name = true;
+            }
+            "version" => {
+                m.version = value;
+                m.has_version = true;
+            }
+            "entry" => {
+                m.entry = value;
+                m.has_entry = true;
+            }
+            "license" => m.license = Some(value),
+            "repository" => m.repository = Some(value),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// A package name is a single path component: letters, digits, `-`, `_`.
@@ -524,6 +713,511 @@ pub fn valid_version(version: &str) -> bool {
         && version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+// ---------------------------------------------------------------------
+// Semantic versions and version requirements
+//
+// A dependency value in yev.toml is a requirement:
+//   "1.2.3"          exact (the historical YEV meaning, unchanged)
+//   "=1.2.3"         exact
+//   "^1.2.3"         >=1.2.3 <2.0.0   (^0.2.3 <0.3.0, ^0.0.3 <0.0.4)
+//   "~1.2.3"         >=1.2.3 <1.3.0   (~1.2 <1.3.0, ~1 <2.0.0)
+//   ">=1.2.0, <2.0"  comma/space-separated comparators, ANDed
+//   "1.2" / "1"      partial: >=1.2.0 <1.3.0 / >=1.0.0 <2.0.0
+//   "1.2.x" "1.x" "*"  wildcards
+// Precedence is semver 2.0.0 (prerelease < release, numeric
+// prerelease identifiers compare numerically and below alphanumeric
+// ones, build metadata ignored). A prerelease version matches only a
+// requirement mentioning a prerelease of the same major.minor.patch
+// (the npm rule), so ranges never silently pull prereleases.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    /// Dot-separated prerelease identifiers; empty = stable release.
+    pub pre: Vec<String>,
+}
+
+impl SemVer {
+    pub fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
+
+    fn core(&self) -> (u64, u64, u64) {
+        (self.major, self.minor, self.patch)
+    }
+}
+
+/// Parse a version as semver. The core may be partial (`1`, `1.2`)
+/// when `allow_partial`; missing components are 0. Returns the
+/// version plus how many core components were written.
+fn parse_semver_partial(text: &str) -> Option<(SemVer, usize)> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 64 {
+        return None;
+    }
+    // Build metadata does not affect precedence.
+    let (text, build) = match text.split_once('+') {
+        Some((v, b)) => (v, Some(b)),
+        None => (text, None),
+    };
+    if let Some(build) = build {
+        if build.is_empty()
+            || !build.split('.').all(|id| {
+                !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+        {
+            return None;
+        }
+    }
+    let (core, pre) = match text.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (text, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut nums = [0u64; 3];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        // Semver forbids leading zeroes in numeric identifiers.
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        nums[i] = part.parse().ok()?;
+    }
+    let mut pre_ids = Vec::new();
+    if let Some(pre) = pre {
+        if pre.is_empty() {
+            return None;
+        }
+        for id in pre.split('.') {
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return None;
+            }
+            if id.len() > 1 && id.starts_with('0') && id.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            pre_ids.push(id.to_string());
+        }
+    }
+    Some((
+        SemVer {
+            major: nums[0],
+            minor: nums[1],
+            patch: nums[2],
+            pre: pre_ids,
+        },
+        parts.len(),
+    ))
+}
+
+/// Parse a full `major.minor.patch[-pre][+build]` version.
+pub fn parse_semver(text: &str) -> Option<SemVer> {
+    let (v, written) = parse_semver_partial(text)?;
+    if written != 3 {
+        return None;
+    }
+    Some(v)
+}
+
+/// Semver precedence ordering. Versions that are not semver (legacy
+/// registry entries) order below semver ones, lexically among
+/// themselves, so ordering stays total and deterministic.
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (parse_semver(a), parse_semver(b)) {
+        (Some(va), Some(vb)) => compare_semver(&va, &vb).then_with(|| a.cmp(b)),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => version_key(a).cmp(&version_key(b)).then_with(|| a.cmp(b)),
+    }
+}
+
+fn compare_semver(a: &SemVer, b: &SemVer) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ord = a.core().cmp(&b.core());
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    match (a.pre.is_empty(), b.pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater, // release > prerelease
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (x, y) in a.pre.iter().zip(b.pre.iter()) {
+                let ord = compare_pre_id(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.pre.len().cmp(&b.pre.len())
+        }
+    }
+}
+
+fn compare_pre_id(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let na: Option<u64> = if a.chars().all(|c| c.is_ascii_digit()) {
+        a.parse().ok()
+    } else {
+        None
+    };
+    let nb: Option<u64> = if b.chars().all(|c| c.is_ascii_digit()) {
+        b.parse().ok()
+    } else {
+        None
+    };
+    match (na, nb) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Less, // numeric < alphanumeric
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Clone, Debug)]
+struct Comparator {
+    op: CmpOp,
+    version: SemVer,
+}
+
+/// A parsed version requirement: a conjunction of comparators.
+#[derive(Clone, Debug)]
+pub struct VersionReq {
+    comparators: Vec<Comparator>,
+    /// True for `*` / empty: matches every stable version.
+    any: bool,
+}
+
+impl VersionReq {
+    pub fn matches(&self, version: &str) -> bool {
+        let Some(v) = parse_semver(version) else {
+            // A non-semver legacy version only matches an exact
+            // requirement naming it (handled by the caller through
+            // `requirement_exact`); ranges never select it.
+            return false;
+        };
+        self.matches_semver(&v)
+    }
+
+    fn matches_semver(&self, v: &SemVer) -> bool {
+        if v.is_prerelease() {
+            // npm rule: a prerelease only matches when some
+            // comparator mentions a prerelease of the same core.
+            let mentioned = self
+                .comparators
+                .iter()
+                .any(|c| c.version.is_prerelease() && c.version.core() == v.core());
+            if !mentioned {
+                return false;
+            }
+        }
+        if self.any {
+            return true;
+        }
+        self.comparators.iter().all(|c| {
+            let ord = compare_semver(v, &c.version);
+            match c.op {
+                CmpOp::Eq => ord == std::cmp::Ordering::Equal,
+                CmpOp::Gt => ord == std::cmp::Ordering::Greater,
+                CmpOp::Ge => ord != std::cmp::Ordering::Less,
+                CmpOp::Lt => ord == std::cmp::Ordering::Less,
+                CmpOp::Le => ord != std::cmp::Ordering::Greater,
+            }
+        })
+    }
+}
+
+/// Parse a version requirement (see the table above). `Err` carries
+/// a human-readable reason.
+pub fn parse_requirement(text: &str) -> Result<VersionReq, String> {
+    let text = text.trim();
+    if text.is_empty() || text == "*" || text.eq_ignore_ascii_case("x") {
+        return Ok(VersionReq {
+            comparators: Vec::new(),
+            any: true,
+        });
+    }
+    let mut comparators = Vec::new();
+    for token in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        parse_comparator(token, &mut comparators)
+            .map_err(|e| format!("invalid version requirement `{text}`: {e}"))?;
+    }
+    if comparators.is_empty() {
+        return Err(format!("invalid version requirement `{text}`: empty"));
+    }
+    Ok(VersionReq {
+        comparators,
+        any: false,
+    })
+}
+
+fn parse_comparator(token: &str, out: &mut Vec<Comparator>) -> Result<(), String> {
+    let (op_text, rest) = {
+        let mut split = 0;
+        for c in token.chars() {
+            if matches!(c, '^' | '~' | '>' | '<' | '=') {
+                split += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        token.split_at(split)
+    };
+    if rest.is_empty() {
+        return Err(format!("`{token}` has no version"));
+    }
+    // Wildcards: 1.2.x, 1.x, 1.2.*, x (bare only, no operator).
+    let lower = rest.to_ascii_lowercase();
+    if lower == "x" || lower == "*" {
+        if !op_text.is_empty() {
+            return Err(format!("`{token}`: wildcard takes no operator"));
+        }
+        return Ok(()); // matches any stable version
+    }
+    if let Some(prefix) = lower
+        .strip_suffix(".x")
+        .or_else(|| lower.strip_suffix(".*"))
+    {
+        if !op_text.is_empty() {
+            return Err(format!("`{token}`: wildcard takes no operator"));
+        }
+        let (base, written) = parse_semver_partial(prefix)
+            .ok_or_else(|| format!("`{token}` is not a valid version"))?;
+        if base.is_prerelease() || written > 2 {
+            return Err(format!("`{token}` is not a valid wildcard range"));
+        }
+        push_partial_range(out, &base, written);
+        return Ok(());
+    }
+    let (version, written) =
+        parse_semver_partial(rest).ok_or_else(|| format!("`{token}` is not a valid version"))?;
+    match op_text {
+        "" => {
+            if written == 3 {
+                // Bare full version: exact (historical YEV meaning).
+                out.push(Comparator {
+                    op: CmpOp::Eq,
+                    version,
+                });
+            } else {
+                if version.is_prerelease() {
+                    return Err(format!(
+                        "`{token}`: a partial version cannot carry a prerelease"
+                    ));
+                }
+                push_partial_range(out, &version, written);
+            }
+        }
+        "=" => {
+            if written != 3 {
+                return Err(format!("`{token}`: `=` needs a full version"));
+            }
+            out.push(Comparator {
+                op: CmpOp::Eq,
+                version,
+            });
+        }
+        "^" => {
+            if written != 3 && version.is_prerelease() {
+                return Err(format!(
+                    "`{token}`: a partial version cannot carry a prerelease"
+                ));
+            }
+            // Caret upper bound: first non-zero component (counting
+            // only written components for partials) may not change.
+            let upper = if version.major > 0 || written == 1 {
+                SemVer {
+                    major: version.major + 1,
+                    minor: 0,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            } else if version.minor > 0 || written == 2 {
+                SemVer {
+                    major: 0,
+                    minor: version.minor + 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            } else {
+                SemVer {
+                    major: 0,
+                    minor: 0,
+                    patch: version.patch + 1,
+                    pre: Vec::new(),
+                }
+            };
+            out.push(Comparator {
+                op: CmpOp::Ge,
+                version,
+            });
+            out.push(Comparator {
+                op: CmpOp::Lt,
+                version: upper,
+            });
+        }
+        "~" => {
+            if written != 3 && version.is_prerelease() {
+                return Err(format!(
+                    "`{token}`: a partial version cannot carry a prerelease"
+                ));
+            }
+            let upper = if written == 1 {
+                SemVer {
+                    major: version.major + 1,
+                    minor: 0,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            } else {
+                SemVer {
+                    major: version.major,
+                    minor: version.minor + 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            };
+            out.push(Comparator {
+                op: CmpOp::Ge,
+                version,
+            });
+            out.push(Comparator {
+                op: CmpOp::Lt,
+                version: upper,
+            });
+        }
+        ">" | ">=" | "<" | "<=" => {
+            if written != 3 {
+                return Err(format!("`{token}`: `{op_text}` needs a full version"));
+            }
+            let op = match op_text {
+                ">" => CmpOp::Gt,
+                ">=" => CmpOp::Ge,
+                "<" => CmpOp::Lt,
+                _ => CmpOp::Le,
+            };
+            out.push(Comparator { op, version });
+        }
+        other => return Err(format!("unknown operator `{other}` in `{token}`")),
+    }
+    Ok(())
+}
+
+/// `1` => >=1.0.0 <2.0.0; `1.2` => >=1.2.0 <1.3.0.
+fn push_partial_range(out: &mut Vec<Comparator>, base: &SemVer, written: usize) {
+    let upper = if written <= 1 {
+        SemVer {
+            major: base.major + 1,
+            minor: 0,
+            patch: 0,
+            pre: Vec::new(),
+        }
+    } else {
+        SemVer {
+            major: base.major,
+            minor: base.minor + 1,
+            patch: 0,
+            pre: Vec::new(),
+        }
+    };
+    out.push(Comparator {
+        op: CmpOp::Ge,
+        version: base.clone(),
+    });
+    out.push(Comparator {
+        op: CmpOp::Lt,
+        version: upper,
+    });
+}
+
+pub fn valid_requirement(text: &str) -> bool {
+    parse_requirement(text).is_ok()
+}
+
+/// When a requirement names exactly one version (bare/`=` full
+/// version), that version. Legacy non-semver exact strings (a
+/// published version like `1.0` used as a dependency value before
+/// requirements existed) also count as exact so old manifests keep
+/// resolving the version they named.
+pub fn requirement_exact(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('=') {
+        let rest = rest.trim();
+        if parse_semver(rest).is_some() {
+            return Some(rest.to_string());
+        }
+        return None;
+    }
+    if parse_semver(text).is_some() {
+        return Some(text.to_string());
+    }
+    // Legacy exact: a single path-component version with no
+    // requirement syntax.
+    if valid_version(text)
+        && !text.contains(['^', '~', '>', '<', '=', ',', ' ', '*'])
+        && parse_requirement(text).is_err()
+    {
+        return Some(text.to_string());
+    }
+    None
+}
+
+/// Does `version` satisfy requirement `req`? Exact requirements
+/// compare as strings (so build metadata must match when written);
+/// ranged requirements use semver precedence.
+pub fn requirement_matches(req: &str, version: &str) -> bool {
+    if let Some(exact) = requirement_exact(req) {
+        return exact == version;
+    }
+    match parse_requirement(req) {
+        Ok(parsed) => parsed.matches(version),
+        Err(_) => false,
+    }
+}
+
+/// The highest version in `versions` satisfying every requirement,
+/// or `None`. Prereleases are excluded by the requirement rules
+/// themselves (see `VersionReq::matches`).
+pub fn best_satisfying<'a>(versions: &'a [String], reqs: &[&str]) -> Option<&'a String> {
+    versions
+        .iter()
+        .filter(|v| reqs.iter().all(|r| requirement_matches(r, v)))
+        .max_by(|a, b| compare_versions(a, b))
+}
+
+/// "Latest": highest stable version, else highest prerelease, else
+/// highest legacy version. Never a prerelease when a stable exists.
+pub fn latest_version(versions: &[String]) -> Option<&String> {
+    let stable: Vec<&String> = versions
+        .iter()
+        .filter(|v| parse_semver(v).is_some_and(|s| !s.is_prerelease()))
+        .collect();
+    if let Some(best) = stable.iter().max_by(|a, b| compare_versions(a, b)) {
+        return Some(best);
+    }
+    versions.iter().max_by(|a, b| compare_versions(a, b))
 }
 
 /// Escape a string for inclusion in JSON output.
@@ -772,6 +1466,24 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                     }
                 }
             }
+            Item::Macro(m) => {
+                out.push_str(&format!(
+                    "\n## `macro {}({})`\n",
+                    m.name,
+                    m.params.join(", ")
+                ));
+            }
+            Item::Actor(a) => {
+                out.push_str(&format!("\n## `actor {}`\n\n", a.name));
+                for (name, t, _) in &a.fields {
+                    out.push_str(&format!("- `{name}: {}`\n", ty_str(t)));
+                }
+                for method in &a.methods {
+                    if !method.name.starts_with('$') {
+                        out.push_str(&format!("- `{}`\n", fn_signature(method)));
+                    }
+                }
+            }
             Item::Import(_, _) => {}
         }
     }
@@ -795,21 +1507,131 @@ pub struct ResolvedPackage {
     /// Signer public key hex when the package is signed and the
     /// signature verified; `None` for an unsigned package.
     pub signer: Option<String>,
+    /// Resolved from a local tree (workspace member / path
+    /// dependency) rather than a registry or vendor directory.
+    /// Local packages are never vendored and carry no signer.
+    pub local: bool,
 }
 
-/// Registry directories to search, in order: $YEV_REGISTRY if set,
-/// then each of `extra` (e.g. `<project>/yev-registry`), then
-/// `./yev-registry`.
-pub fn registry_candidates(extra: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
-    if let Ok(reg) = std::env::var("YEV_REGISTRY") {
-        if !reg.is_empty() {
-            return vec![std::path::PathBuf::from(reg)];
+impl ResolvedPackage {
+    /// SHA-256 over the canonical package payload (name, version,
+    /// entry, entry hash, every file's SHA-256/size): one digest
+    /// pinning the whole package, as recorded in yev.lock.
+    pub fn package_digest(&self) -> String {
+        let entry_rel = self
+            .entry
+            .strip_prefix(&self.dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        sha256_hex(&canonical_package_payload(
+            &self.name,
+            &self.version,
+            &entry_rel,
+            &self.entry_hash,
+            &self.files,
+        ))
+    }
+}
+
+/// A directory is a vendor directory when `yevc vendor` marked it.
+pub fn is_vendor_dir(dir: &std::path::Path) -> bool {
+    dir.join(".yev-vendor.json").is_file()
+}
+
+/// Vendor directories to consult before any registry: $YEV_VENDOR,
+/// then vendor-marked entries of `extra` (project/workspace vendor/).
+pub fn vendor_candidates(extra: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(vendor) = std::env::var("YEV_VENDOR") {
+        if !vendor.is_empty() {
+            out.push(std::path::PathBuf::from(vendor));
         }
     }
-    let mut out: Vec<std::path::PathBuf> = extra.to_vec();
-    out.push(std::path::PathBuf::from("yev-registry"));
-    out.dedup();
+    for dir in extra {
+        if is_vendor_dir(dir) && !out.contains(dir) {
+            out.push(dir.clone());
+        }
+    }
     out
+}
+
+/// `YEV_OFFLINE=1`: never fetch from a network registry (vendor,
+/// local registries and the verified HTTP cache still work).
+pub fn offline_mode() -> bool {
+    std::env::var("YEV_OFFLINE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+/// Registry directories to search, in order: vendor directories,
+/// then $YEV_REGISTRY when set (a local directory here; http(s)
+/// URLs are handled by `resolve_package`) — an explicitly
+/// configured registry is authoritative, project registries are
+/// not consulted behind its back. Without $YEV_REGISTRY: each of
+/// `extra` (e.g. `<project>/yev-registry`), then `./yev-registry`.
+pub fn registry_candidates(extra: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = vendor_candidates(extra);
+    if let Ok(reg) = std::env::var("YEV_REGISTRY") {
+        let reg = reg.trim();
+        if !reg.is_empty() && !reg.starts_with("http://") && !reg.starts_with("https://") {
+            let reg = std::path::PathBuf::from(reg);
+            if !out.contains(&reg) {
+                out.push(reg);
+            }
+            return out;
+        }
+    }
+    for dir in extra {
+        if !out.contains(dir) {
+            out.push(dir.clone());
+        }
+    }
+    let fallback = std::path::PathBuf::from("yev-registry");
+    if !out.contains(&fallback) {
+        out.push(fallback);
+    }
+    out
+}
+
+/// Published (non-yanked) versions of `name` in one local registry
+/// directory, sorted by semver precedence. Symlinked version
+/// directories are not versions (see `resolve_in_registry`).
+pub fn available_versions_in_registry(
+    registry: &std::path::Path,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    if !valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    let pkg_dir = registry.join(name);
+    if std::fs::symlink_metadata(&pkg_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "package `{name}` in registry {} is a symlink; refusing to resolve through it",
+            registry.display()
+        ));
+    }
+    let yanked = yanked_versions(registry, name)?;
+    let mut versions: Vec<String> = std::fs::read_dir(&pkg_dir)
+        .map_err(|e| {
+            format!(
+                "package `{name}` not found in registry {}: {e}",
+                registry.display()
+            )
+        })?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type()
+                .map(|t| t.is_dir() && !t.is_symlink())
+                .unwrap_or(false)
+        })
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|v| valid_version(v))
+        .filter(|v| allow_yanked() || !yanked.iter().any(|y| y == v))
+        .collect();
+    versions.sort_by(|a, b| compare_versions(a, b));
+    versions.dedup();
+    Ok(versions)
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -861,10 +1683,13 @@ fn json_field(text: &str, key: &str) -> Option<String> {
     }
 }
 
-/// Resolve one package inside one registry. `version` is exact when
-/// given (from yev.toml); otherwise the highest published version.
-/// Verifies yev-package.json (name/version/entry) and the entry hash
-/// when metadata is present.
+/// Resolve one package inside one registry. `version` is a version
+/// requirement when given (a bare `1.2.3` is exact; ranges pick the
+/// highest satisfying published version); `None` picks the latest
+/// stable version. Verifies yev-package.json (name/version/entry)
+/// and the entry hash when metadata is present. Symlinked package
+/// or version directories are refused: a registry entry must be a
+/// real directory inside the registry, never a link out of it.
 pub fn resolve_in_registry(
     registry: &std::path::Path,
     name: &str,
@@ -873,46 +1698,58 @@ pub fn resolve_in_registry(
     if !valid_package_name(name) {
         return Err(format!("invalid package name `{name}`"));
     }
-    if let Some(v) = version {
-        if !valid_version(v) {
-            return Err(format!("invalid version `{v}` for package `{name}`"));
-        }
-    }
     let pkg_dir = registry.join(name);
+    if std::fs::symlink_metadata(&pkg_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "package `{name}` in registry {} is a symlink; refusing to resolve through it",
+            registry.display()
+        ));
+    }
     // Yanked versions (registry/.registry/yanked.json) are never
-    // chosen as "latest" and an exact yanked version is refused
-    // unless YEV_ALLOW_YANKED=1 (lockfile reproduction). A cache
-    // directory has no .registry state, so already-downloaded
-    // packages keep resolving offline after a yank.
+    // chosen by a range or as "latest" and an exact yanked version
+    // is refused unless YEV_ALLOW_YANKED=1 (lockfile reproduction).
+    // A cache/vendor directory has no .registry state, so
+    // already-downloaded packages keep resolving offline after a yank.
     let yanked = yanked_versions(registry, name)?;
     let version = match version {
-        Some(v) => {
-            if yanked.iter().any(|y| y == v) && !allow_yanked() {
-                return Err(format!(
-                    "package `{name}` {v} is yanked in registry {}; \
-                     refusing to resolve it (set YEV_ALLOW_YANKED=1 only to \
-                     reproduce an existing lockfile)",
-                    registry.display()
-                ));
-            }
-            v.to_string()
-        }
-        None => {
-            let mut versions: Vec<String> = std::fs::read_dir(&pkg_dir)
-                .map_err(|e| {
-                    format!(
-                        "package `{name}` not found in registry {}: {e}",
+        Some(req) => match requirement_exact(req) {
+            Some(exact) => {
+                if !valid_version(&exact) {
+                    return Err(format!("invalid version `{exact}` for package `{name}`"));
+                }
+                if yanked.iter().any(|y| y == &exact) && !allow_yanked() {
+                    return Err(format!(
+                        "package `{name}` {exact} is yanked in registry {}; \
+                         refusing to resolve it (set YEV_ALLOW_YANKED=1 only to \
+                         reproduce an existing lockfile)",
                         registry.display()
+                    ));
+                }
+                exact
+            }
+            None => {
+                parse_requirement(req).map_err(|e| format!("package `{name}`: {e}"))?;
+                let versions = available_versions_in_registry(registry, name)?;
+                best_satisfying(&versions, &[req]).cloned().ok_or_else(|| {
+                    format!(
+                        "no published version of `{name}` in registry {} satisfies \
+                         requirement `{req}` (available: {})",
+                        registry.display(),
+                        if versions.is_empty() {
+                            "none".to_string()
+                        } else {
+                            versions.join(", ")
+                        }
                     )
                 })?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|v| valid_version(v))
-                .filter(|v| allow_yanked() || !yanked.iter().any(|y| y == v))
-                .collect();
-            versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
-            versions.pop().ok_or_else(|| {
+            }
+        },
+        None => {
+            let versions = available_versions_in_registry(registry, name)?;
+            latest_version(&versions).cloned().ok_or_else(|| {
                 format!(
                     "package `{name}` has no published (non-yanked) versions in registry {}",
                     registry.display()
@@ -921,6 +1758,15 @@ pub fn resolve_in_registry(
         }
     };
     let dir = pkg_dir.join(&version);
+    if std::fs::symlink_metadata(&dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "package `{name}` {version} in registry {} is a symlink;              refusing to resolve through it",
+            registry.display()
+        ));
+    }
     if !dir.is_dir() {
         return Err(format!(
             "package `{name}` version {version} not found in registry {}",
@@ -970,6 +1816,14 @@ pub fn resolve_in_registry(
         ));
     }
     let entry = dir.join(entry_path);
+    if std::fs::symlink_metadata(&entry)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "package `{name}` {version} entry `{entry_rel}` is a symlink; refusing it"
+        ));
+    }
     let bytes = std::fs::read(&entry).map_err(|e| {
         format!(
             "package `{name}` {version} entry {} cannot be read: {e}",
@@ -1000,20 +1854,170 @@ pub fn resolve_in_registry(
         entry_hash,
         files: verified_files,
         signer,
+        local: false,
     })
 }
 
-/// Resolve `import "pkg:name";`: exact `version` when the importing
-/// project's yev.toml declares one, highest published otherwise.
-/// Searches $YEV_REGISTRY, then `extra` registries, then ./yev-registry.
-/// When $YEV_REGISTRY is an `http://` URL, the package is fetched from
-/// that registry server (see the HTTP registry section below), verified
-/// file by file against SHA-256 hashes, and cached locally.
+/// Resolve a package from a local project directory (workspace
+/// member or path dependency). The directory's own yev.toml is the
+/// source of truth for name/version/entry; the entry must stay
+/// inside the directory and may not be a symlink. Local packages
+/// are unsigned by definition and are not subject to the registry
+/// signature policy (they are the user's own tree).
+pub fn resolve_local_package(
+    dir: &std::path::Path,
+    expected_name: &str,
+) -> Result<ResolvedPackage, String> {
+    let manifest = read_manifest(dir)?;
+    if manifest.name != expected_name {
+        return Err(format!(
+            "local package at {} is named `{}`, expected `{expected_name}`",
+            dir.display(),
+            manifest.name
+        ));
+    }
+    if !valid_package_name(&manifest.name) || !valid_version(&manifest.version) {
+        return Err(format!(
+            "local package `{}` at {} has invalid name/version `{} {}`",
+            expected_name,
+            dir.display(),
+            manifest.name,
+            manifest.version
+        ));
+    }
+    let entry_path = std::path::Path::new(&manifest.entry);
+    if entry_path.is_absolute()
+        || entry_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "local package `{expected_name}` entry `{}` must be a relative path inside {}",
+            manifest.entry,
+            dir.display()
+        ));
+    }
+    let entry = dir.join(entry_path);
+    if std::fs::symlink_metadata(&entry)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "local package `{expected_name}` entry `{}` is a symlink; refusing it",
+            manifest.entry
+        ));
+    }
+    let bytes = std::fs::read(&entry).map_err(|e| {
+        format!(
+            "local package `{expected_name}` entry {} cannot be read: {e}",
+            entry.display()
+        )
+    })?;
+    if let (Ok(canon_dir), Ok(canon_entry)) = (dir.canonicalize(), entry.canonicalize()) {
+        if !canon_entry.starts_with(&canon_dir) {
+            return Err(format!(
+                "local package `{expected_name}` entry escapes {}",
+                dir.display()
+            ));
+        }
+    }
+    let files = collect_package_files(dir, false)?;
+    Ok(ResolvedPackage {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        dir: dir.to_path_buf(),
+        entry,
+        entry_sha256: sha256_hex(&bytes),
+        entry_hash: fnv_hash(&bytes),
+        files,
+        signer: None,
+        local: true,
+    })
+}
+
+/// Published (non-yanked) versions of `name` from the configured
+/// source: the vendor directory when the package is vendored, the
+/// HTTP registry index when $YEV_REGISTRY is a URL (the verified
+/// cache when offline), otherwise the union of local registries.
+/// Sorted by semver precedence.
+pub fn available_versions(name: &str, extra: &[std::path::PathBuf]) -> Result<Vec<String>, String> {
+    if !valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    for vendor in vendor_candidates(extra) {
+        if vendor.join(name).is_dir() {
+            return available_versions_in_registry(&vendor, name);
+        }
+    }
+    if let Ok(reg) = std::env::var("YEV_REGISTRY") {
+        let reg = reg.trim();
+        if reg.starts_with("http://") || reg.starts_with("https://") {
+            if offline_mode() {
+                return available_versions_in_registry(&http_cache_root(reg), name).map_err(|e| {
+                    format!("{e} (offline mode: only the verified cache is available)")
+                });
+            }
+            return http_index_versions(reg, name);
+        }
+    }
+    let candidates = registry_candidates(extra);
+    let mut all: Vec<String> = Vec::new();
+    let mut last_err = String::new();
+    for registry in &candidates {
+        match available_versions_in_registry(registry, name) {
+            Ok(versions) => all.extend(versions),
+            Err(e) => last_err = e,
+        }
+    }
+    if all.is_empty() {
+        return Err(format!(
+            "{last_err} (searched: {}; set YEV_REGISTRY to your registry directory)",
+            candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    all.sort_by(|a, b| compare_versions(a, b));
+    all.dedup();
+    Ok(all)
+}
+
+/// Resolve `import "pkg:name"`: `version` is a version requirement
+/// when the importing project's yev.toml declares one (a bare
+/// `1.2.3` is exact), otherwise the latest stable published
+/// version. A vendored copy (project/workspace `vendor/` or
+/// $YEV_VENDOR) wins over every registry and a vendored package
+/// that fails verification fails resolution instead of falling
+/// through to the network. When $YEV_REGISTRY is an http(s) URL the
+/// package is fetched from that registry server (see the HTTP
+/// registry section below), verified file by file against SHA-256
+/// hashes, and cached locally; `YEV_OFFLINE=1` restricts that to
+/// the verified cache.
 pub fn resolve_package(
     name: &str,
     version: Option<&str>,
     extra: &[std::path::PathBuf],
 ) -> Result<ResolvedPackage, String> {
+    if !valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    if let Some(req) = version {
+        if requirement_exact(req).is_none() {
+            parse_requirement(req).map_err(|e| format!("package `{name}`: {e}"))?;
+        }
+    }
+    for vendor in vendor_candidates(extra) {
+        if vendor.join(name).is_dir() {
+            return resolve_in_registry(&vendor, name, version).map_err(|e| {
+                format!(
+                    "{e} (vendored copy in {}; not falling through to a registry)",
+                    vendor.display()
+                )
+            });
+        }
+    }
     if let Ok(reg) = std::env::var("YEV_REGISTRY") {
         let reg = reg.trim();
         if reg.starts_with("http://") || reg.starts_with("https://") {
@@ -1025,7 +2029,17 @@ pub fn resolve_package(
     for registry in &candidates {
         match resolve_in_registry(registry, name, version) {
             Ok(pkg) => return Ok(pkg),
-            Err(e) => last_err = e,
+            Err(e) => {
+                // A registry that has the package but fails to
+                // resolve it (tampered, symlinked, yanked, no
+                // satisfying version) is authoritative for that
+                // package: never fall through to another registry
+                // that might serve different bytes under the name.
+                if std::fs::symlink_metadata(registry.join(name)).is_ok() {
+                    return Err(e);
+                }
+                last_err = e;
+            }
         }
     }
     Err(format!(
@@ -1941,6 +2955,51 @@ fn cache_is_valid(
     })
 }
 
+/// Published (non-yanked) versions from an HTTP registry index.
+fn http_index_versions(base_url: &str, name: &str) -> Result<Vec<String>, String> {
+    let base = parse_http_base(base_url)?;
+    let body = http_get(&base, &format!("/packages/{}", url_encode_segment(name)))?;
+    let text = String::from_utf8(body).map_err(|_| {
+        format!(
+            "registry {} sent a non-UTF-8 index for `{name}`",
+            base.display
+        )
+    })?;
+    let json = parse_json(&text).map_err(|e| {
+        format!(
+            "registry {} sent an invalid index for `{name}`: {e}",
+            base.display
+        )
+    })?;
+    let yanked: Vec<String> = json
+        .get("yanked")
+        .and_then(Json::as_arr)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut versions: Vec<String> = json
+        .get("versions")
+        .and_then(Json::as_arr)
+        .ok_or_else(|| {
+            format!(
+                "registry {} index for `{name}` has no \"versions\" list",
+                base.display
+            )
+        })?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .filter(|v| valid_version(v))
+        .filter(|v| allow_yanked() || !yanked.iter().any(|y| y == v))
+        .collect();
+    versions.sort_by(|a, b| compare_versions(a, b));
+    versions.dedup();
+    Ok(versions)
+}
+
 fn resolve_package_http(
     base_url: &str,
     name: &str,
@@ -1950,61 +3009,63 @@ fn resolve_package_http(
     if !valid_package_name(name) {
         return Err(format!("invalid package name `{name}`"));
     }
-    if let Some(v) = version {
-        if !valid_version(v) {
-            return Err(format!("invalid version `{v}` for package `{name}`"));
-        }
-    }
     let base = parse_http_base(base_url)?;
-    let version = match version {
-        Some(v) => v.to_string(),
+    // Exact requirements resolve directly; ranges and "latest" pick
+    // from the index (or, offline, from the verified cache).
+    let version = match version.and_then(requirement_exact) {
+        Some(exact) => {
+            if !valid_version(&exact) {
+                return Err(format!("invalid version `{exact}` for package `{name}`"));
+            }
+            exact
+        }
         None => {
-            let body = http_get(&base, &format!("/packages/{}", url_encode_segment(name)))?;
-            let text = String::from_utf8(body).map_err(|_| {
-                format!(
-                    "registry {} sent a non-UTF-8 index for `{name}`",
-                    base.display
-                )
-            })?;
-            let json = parse_json(&text).map_err(|e| {
-                format!(
-                    "registry {} sent an invalid index for `{name}`: {e}",
-                    base.display
-                )
-            })?;
-            let yanked: Vec<String> = json
-                .get("yanked")
-                .and_then(Json::as_arr)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut versions: Vec<String> = json
-                .get("versions")
-                .and_then(Json::as_arr)
-                .ok_or_else(|| {
+            let versions = if offline_mode() {
+                available_versions_in_registry(cache_root, name).map_err(|e| {
                     format!(
-                        "registry {} index for `{name}` has no \"versions\" list",
-                        base.display
+                        "{e} (offline mode: `{name}` is not in the verified cache; \
+                         vendor it with `yevc vendor` or unset YEV_OFFLINE)"
                     )
                 })?
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .filter(|v| valid_version(v))
-                .filter(|v| allow_yanked() || !yanked.iter().any(|y| y == v))
-                .collect();
-            versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
-            versions.pop().ok_or_else(|| {
-                format!(
-                    "package `{name}` has no published versions in registry {}",
-                    base.display
-                )
-            })?
+            } else {
+                http_index_versions(base_url, name)?
+            };
+            let picked = match version {
+                Some(req) => best_satisfying(&versions, &[req]).cloned().ok_or_else(|| {
+                    format!(
+                        "no published version of `{name}` in registry {} satisfies \
+                         requirement `{req}` (available: {})",
+                        base.display,
+                        if versions.is_empty() {
+                            "none".to_string()
+                        } else {
+                            versions.join(", ")
+                        }
+                    )
+                })?,
+                None => latest_version(&versions).cloned().ok_or_else(|| {
+                    format!(
+                        "package `{name}` has no published versions in registry {}",
+                        base.display
+                    )
+                })?,
+            };
+            picked
         }
     };
+    if offline_mode() {
+        // Cache only: a verified cache entry resolves, anything
+        // else is an offline error rather than a network fetch.
+        if cache_is_valid(cache_root, name, &version, &base) {
+            return resolve_in_registry(cache_root, name, Some(&version));
+        }
+        return Err(format!(
+            "package `{name}` {version} is not in the verified cache and \
+             YEV_OFFLINE=1 forbids fetching it from {}; vendor it with \
+             `yevc vendor` or unset YEV_OFFLINE",
+            base.display
+        ));
+    }
     let no_cache = std::env::var("YEV_NO_CACHE").is_ok_and(|v| !v.is_empty() && v != "0");
     if !no_cache && cache_is_valid(cache_root, name, &version, &base) {
         return resolve_in_registry(cache_root, name, Some(&version));
@@ -3423,7 +4484,7 @@ pub fn collect_package_files(
                 continue;
             }
             if file_type.is_dir() {
-                if matches!(name.as_str(), ".git" | "build" | "target") {
+                if matches!(name.as_str(), ".git" | "build" | "target" | "vendor") {
                     continue;
                 }
                 walk(base, &path, strict, out)?;
@@ -3743,47 +4804,694 @@ pub fn verify_package_dir(
     })
 }
 
+// ---------------------------------------------------------------------
+// Lockfile (yev.lock v2) and dependency-graph resolution
+//
+// v2 pins per external dependency: exact version, entry FNV hash
+// (kept from v1), a SHA-256 package digest over the canonical
+// payload, and the signer key when signed. Workspace locks also
+// list members. Local (workspace/path) packages are not pinned by
+// digest: editing a sibling is normal development, not tampering.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct LockedDep {
+    pub name: String,
+    pub version: String,
+    pub entry_hash: Option<String>,
+    pub sha256: Option<String>,
+    pub signer: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Lockfile {
+    pub name: String,
+    pub version: String,
+    pub entry_hash: Option<String>,
+    pub entry_sha256: Option<String>,
+    pub members: Vec<(String, String)>,
+    pub deps: Vec<LockedDep>,
+    /// 2 for locks written by this wave, 1 for historical locks.
+    pub lock_version: u32,
+}
+
+impl Lockfile {
+    pub fn pin(&self, name: &str) -> Option<&LockedDep> {
+        self.deps.iter().find(|d| d.name == name)
+    }
+}
+
+/// Parse yev.lock (v1 and v2). Malformed or duplicated pins are an
+/// error: a lockfile that cannot be parsed cannot be trusted.
+pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
+    let mut lock = Lockfile {
+        lock_version: 1,
+        ..Default::default()
+    };
+    let mut sha256s: Vec<(String, String)> = Vec::new();
+    let mut signers: Vec<(String, String)> = Vec::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "yev.lock:{}: expected `key = \"value\"`",
+                lineno + 1
+            ));
+        };
+        let key = k.trim();
+        let value = toml_string(v);
+        match key {
+            "lock-version" => {
+                lock.lock_version = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("yev.lock:{}: bad lock-version", lineno + 1))?;
+            }
+            "name" => lock.name = value,
+            "version" => lock.version = value,
+            "entry-hash" => lock.entry_hash = Some(value),
+            "entry-sha256" => lock.entry_sha256 = Some(value),
+            "member" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() != 2 || !valid_package_name(parts[0]) || !valid_version(parts[1]) {
+                    return Err(format!("yev.lock:{}: malformed member pin", lineno + 1));
+                }
+                if lock.members.iter().any(|(n, _)| n == parts[0]) {
+                    return Err(format!(
+                        "yev.lock:{}: duplicate member pin `{}`",
+                        lineno + 1,
+                        parts[0]
+                    ));
+                }
+                lock.members
+                    .push((parts[0].to_string(), parts[1].to_string()));
+            }
+            "dependency" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() != 3 || !valid_package_name(parts[0]) || !valid_version(parts[1]) {
+                    return Err(format!("yev.lock:{}: malformed dependency pin", lineno + 1));
+                }
+                if lock.deps.iter().any(|d| d.name == parts[0]) {
+                    return Err(format!(
+                        "yev.lock:{}: duplicate dependency pin `{}`",
+                        lineno + 1,
+                        parts[0]
+                    ));
+                }
+                lock.deps.push(LockedDep {
+                    name: parts[0].to_string(),
+                    version: parts[1].to_string(),
+                    entry_hash: Some(parts[2].to_string()),
+                    sha256: None,
+                    signer: None,
+                });
+            }
+            "dependency-sha256" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() != 2
+                    || parts[1].len() != 64
+                    || !parts[1].chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err(format!(
+                        "yev.lock:{}: malformed dependency-sha256 pin",
+                        lineno + 1
+                    ));
+                }
+                sha256s.push((parts[0].to_string(), parts[1].to_ascii_lowercase()));
+            }
+            "dependency-signer" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "yev.lock:{}: malformed dependency-signer pin",
+                        lineno + 1
+                    ));
+                }
+                signers.push((parts[0].to_string(), parts[1].to_string()));
+            }
+            _ => {} // forward compatibility: ignore unknown keys
+        }
+    }
+    for (name, sha) in sha256s {
+        match lock.deps.iter_mut().find(|d| d.name == name) {
+            Some(dep) => {
+                if dep.sha256.is_some() {
+                    return Err(format!(
+                        "yev.lock: duplicate dependency-sha256 pin `{name}`"
+                    ));
+                }
+                dep.sha256 = Some(sha);
+            }
+            None => {
+                return Err(format!(
+                    "yev.lock: dependency-sha256 pin for `{name}` has no dependency pin"
+                ));
+            }
+        }
+    }
+    for (name, signer) in signers {
+        match lock.deps.iter_mut().find(|d| d.name == name) {
+            Some(dep) => dep.signer = Some(signer),
+            None => {
+                return Err(format!(
+                    "yev.lock: dependency-signer pin for `{name}` has no dependency pin"
+                ));
+            }
+        }
+    }
+    Ok(lock)
+}
+
+/// Read and parse `<dir>/yev.lock`; `Ok(None)` when absent.
+pub fn read_lockfile(dir: &std::path::Path) -> Result<Option<Lockfile>, String> {
+    match std::fs::read_to_string(dir.join("yev.lock")) {
+        Ok(text) => parse_lockfile(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "cannot read {}: {e}",
+            dir.join("yev.lock").display()
+        )),
+    }
+}
+
+/// Integrity check: every resolved external package that the lock
+/// pins at the same version must match the pinned entry hash,
+/// SHA-256 digest and signer. A mismatch means the lock or the
+/// package was tampered with; version/set drift is *not* checked
+/// here (that is staleness, handled by `--locked` / `lock --check`).
+pub fn verify_lock_integrity(lock: &Lockfile, resolved: &[ResolvedPackage]) -> Result<(), String> {
+    for pkg in resolved.iter().filter(|p| !p.local) {
+        let Some(pin) = lock.pin(&pkg.name) else {
+            continue;
+        };
+        if pin.version != pkg.version {
+            continue;
+        }
+        if let Some(expected) = &pin.entry_hash {
+            if *expected != pkg.entry_hash {
+                return Err(format!(
+                    "yev.lock integrity failure: `{}` {} entry hash is pinned as \
+                     {expected} but the resolved package hashes to {} — the lockfile \
+                     or the package was modified; refusing to build (delete yev.lock \
+                     and run `yevc lock` only if you trust the new contents)",
+                    pkg.name, pkg.version, pkg.entry_hash
+                ));
+            }
+        }
+        if let Some(expected) = &pin.sha256 {
+            let actual = pkg.package_digest();
+            if *expected != actual {
+                return Err(format!(
+                    "yev.lock integrity failure: `{}` {} SHA-256 digest is pinned as \
+                     {expected} but the resolved package digests to {actual} — the \
+                     lockfile or the package was modified; refusing to build (delete \
+                     yev.lock and run `yevc lock` only if you trust the new contents)",
+                    pkg.name, pkg.version
+                ));
+            }
+        }
+        if pin.signer != pkg.signer {
+            return Err(format!(
+                "yev.lock integrity failure: `{}` {} signer changed (pinned: {}, \
+                 resolved: {}) — the lockfile or the package was modified; \
+                 refusing to build",
+                pkg.name,
+                pkg.version,
+                pin.signer
+                    .as_deref()
+                    .map(key_fingerprint)
+                    .unwrap_or_else(|| "unsigned".to_string()),
+                pkg.signer
+                    .as_deref()
+                    .map(key_fingerprint)
+                    .unwrap_or_else(|| "unsigned".to_string()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Workspaces and project context
+// ---------------------------------------------------------------------
+
+/// A loaded workspace: root directory/manifest plus every member
+/// (directory, manifest). The root package, when the root manifest
+/// also declares one, is included in `members` first.
+#[derive(Clone)]
+pub struct Workspace {
+    pub root: std::path::PathBuf,
+    pub root_manifest: Manifest,
+    pub members: Vec<(std::path::PathBuf, Manifest)>,
+}
+
+/// Load and validate the workspace rooted at `root` (whose manifest
+/// declares `[workspace] members`).
+pub fn load_workspace(root: &std::path::Path) -> Result<Workspace, String> {
+    let root_manifest = read_manifest(root)?;
+    validate_manifest_basic(&root_manifest, false)?;
+    if !root_manifest.is_workspace() {
+        return Err(format!(
+            "{} does not declare [workspace] members",
+            root.join("yev.toml").display()
+        ));
+    }
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("cannot read workspace root {}: {e}", root.display()))?;
+    let mut members: Vec<(std::path::PathBuf, Manifest)> = Vec::new();
+    if root_manifest.has_name {
+        members.push((root.to_path_buf(), root_manifest.clone()));
+    }
+    for member in &root_manifest.workspace_members {
+        let dir = root.join(member);
+        if std::fs::symlink_metadata(&dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "workspace member `{member}` ({}) is a symlink; refusing it",
+                dir.display()
+            ));
+        }
+        let canon = dir.canonicalize().map_err(|e| {
+            format!(
+                "workspace member `{member}` ({}) cannot be read: {e}",
+                dir.display()
+            )
+        })?;
+        if !canon.starts_with(&root_canon) {
+            return Err(format!(
+                "workspace member `{member}` escapes the workspace root {}",
+                root.display()
+            ));
+        }
+        let manifest =
+            read_manifest(&dir).map_err(|e| format!("workspace member `{member}`: {e}"))?;
+        validate_manifest_basic(&manifest, true)
+            .map_err(|e| format!("workspace member `{member}`: {e}"))?;
+        if manifest.is_workspace() {
+            return Err(format!(
+                "workspace member `{member}` declares its own [workspace]; nested workspaces are not supported"
+            ));
+        }
+        if members.iter().any(|(_, m)| m.name == manifest.name) {
+            return Err(format!(
+                "workspace has two members named `{}`",
+                manifest.name
+            ));
+        }
+        if members
+            .iter()
+            .any(|(d, _)| d.canonicalize().ok().as_ref() == Some(&canon))
+        {
+            return Err(format!("workspace member `{member}` is listed twice"));
+        }
+        members.push((dir, manifest));
+    }
+    Ok(Workspace {
+        root: root.to_path_buf(),
+        root_manifest,
+        members,
+    })
+}
+
+/// Find the workspace `dir` belongs to: `dir` itself is a root, or
+/// an ancestor declares `dir` as a member. `Ok(None)` for a plain
+/// project.
+pub fn find_workspace(dir: &std::path::Path) -> Result<Option<Workspace>, String> {
+    let manifest = read_manifest(dir)?;
+    if manifest.is_workspace() {
+        return load_workspace(dir).map(Some);
+    }
+    let Ok(dir_canon) = dir.canonicalize() else {
+        return Ok(None);
+    };
+    let mut cur = dir_canon.parent().map(|p| p.to_path_buf());
+    while let Some(ancestor) = cur {
+        if ancestor.join("yev.toml").is_file() {
+            if let Ok(ancestor_manifest) = read_manifest(&ancestor) {
+                if ancestor_manifest.is_workspace() {
+                    let ws = load_workspace(&ancestor)?;
+                    if ws
+                        .members
+                        .iter()
+                        .any(|(d, _)| d.canonicalize().ok().as_ref() == Some(&dir_canon))
+                    {
+                        return Ok(Some(ws));
+                    }
+                    // An enclosing workspace that does not list this
+                    // directory does not claim it; keep walking up.
+                }
+            }
+        }
+        cur = ancestor.parent().map(|p| p.to_path_buf());
+    }
+    Ok(None)
+}
+
+#[derive(Clone)]
+/// Everything resolution needs for a project directory: its
+/// manifest, its workspace (when any), registry search dirs
+/// (including vendor directories), workspace-member locals, and the
+/// lockfile pins in force.
+pub struct ProjectContext {
+    /// The directory the user named.
+    pub dir: std::path::PathBuf,
+    pub manifest: Manifest,
+    pub workspace: Option<Workspace>,
+    /// Directory holding the shared yev.lock (workspace root or dir).
+    pub lock_dir: std::path::PathBuf,
+    pub lock: Option<Lockfile>,
+    pub extra: Vec<std::path::PathBuf>,
+}
+
+impl ProjectContext {
+    /// Root manifests for graph resolution: every workspace member,
+    /// or just this project.
+    pub fn roots(&self) -> Vec<(Manifest, std::path::PathBuf)> {
+        match &self.workspace {
+            Some(ws) => ws
+                .members
+                .iter()
+                .map(|(dir, m)| (m.clone(), dir.clone()))
+                .collect(),
+            None => vec![(self.manifest.clone(), self.dir.clone())],
+        }
+    }
+
+    /// Workspace members as local packages (name -> directory).
+    pub fn locals(&self) -> Vec<(String, std::path::PathBuf)> {
+        match &self.workspace {
+            Some(ws) => ws
+                .members
+                .iter()
+                .map(|(dir, m)| (m.name.clone(), dir.clone()))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn pins(&self) -> Vec<LockedDep> {
+        self.lock
+            .as_ref()
+            .map(|l| l.deps.clone())
+            .unwrap_or_default()
+    }
+}
+
+pub fn project_context(dir: &std::path::Path) -> Result<ProjectContext, String> {
+    let manifest = read_manifest(dir)?;
+    let workspace = find_workspace(dir)?;
+    let lock_dir = match &workspace {
+        Some(ws) => ws.root.clone(),
+        None => dir.to_path_buf(),
+    };
+    let lock = read_lockfile(&lock_dir)?;
+    let mut extra: Vec<std::path::PathBuf> = Vec::new();
+    let mut push_extra = |p: std::path::PathBuf| {
+        if !extra.contains(&p) {
+            extra.push(p);
+        }
+    };
+    // Vendor directories first (resolve_package prioritises marked
+    // vendor dirs over the network), then project registries.
+    push_extra(dir.join("vendor"));
+    push_extra(lock_dir.join("vendor"));
+    push_extra(dir.join("yev-registry"));
+    push_extra(lock_dir.join("yev-registry"));
+    Ok(ProjectContext {
+        dir: dir.to_path_buf(),
+        manifest,
+        workspace,
+        lock_dir,
+        lock,
+        extra,
+    })
+}
+
+/// Resolve the full dependency graph for a project/workspace
+/// directory, honouring lock pins, vendor directories, workspace
+/// members and path dependencies.
+pub fn resolve_project_graph(
+    dir: &std::path::Path,
+) -> Result<(ProjectContext, Vec<ResolvedPackage>), String> {
+    let ctx = project_context(dir)?;
+    let resolved = resolve_graph(&ctx.roots(), &ctx.extra, &ctx.locals(), &ctx.pins())?;
+    if let Some(lock) = &ctx.lock {
+        verify_lock_integrity(lock, &resolved)?;
+    }
+    Ok((ctx, resolved))
+}
+
+struct Constraint {
+    req: String,
+    required_by: String,
+    /// Local directory when this requirement is a path dependency
+    /// or names a workspace member.
+    local_dir: Option<std::path::PathBuf>,
+}
+
+/// Resolve the dependency graph of `roots` (manifest + its
+/// directory), unifying one version per package: the chosen version
+/// satisfies every requirement in the graph, preferring the lock
+/// pin when it still satisfies them all, otherwise the highest
+/// satisfying published version. Workspace members (`locals`) and
+/// path dependencies resolve from the local tree. Transitive
+/// requirements come from each resolved package's own yev.toml;
+/// path dependencies of registry packages are ignored in favour of
+/// their version requirement (as cargo strips `path` on publish).
+pub fn resolve_graph(
+    roots: &[(Manifest, std::path::PathBuf)],
+    extra: &[std::path::PathBuf],
+    locals: &[(String, std::path::PathBuf)],
+    pins: &[LockedDep],
+) -> Result<Vec<ResolvedPackage>, String> {
+    let root_names: Vec<&str> = roots.iter().map(|(m, _)| m.name.as_str()).collect();
+    // Fixpoint: collect constraints from roots + currently chosen
+    // packages, re-pick every version, repeat until stable. A
+    // version change can change the transitive constraint set, so
+    // constraints are rebuilt from scratch each round.
+    let mut chosen: Vec<ResolvedPackage> = Vec::new();
+    // Resolution cache across fixpoint rounds: re-picking the same
+    // version must not re-download/re-verify the package.
+    let mut resolve_cache: std::collections::HashMap<(String, String, bool), ResolvedPackage> =
+        std::collections::HashMap::new();
+    for _round in 0..64 {
+        let mut constraints: Vec<(String, Constraint)> = Vec::new();
+        let add_constraints =
+            |manifest: &Manifest,
+             manifest_dir: &std::path::Path,
+             local_source: bool,
+             required_by: String,
+             constraints: &mut Vec<(String, Constraint)>| {
+                for (name, req) in &manifest.dependencies {
+                    let local_dir = if local_source {
+                        if let Some(path) = manifest.path_dependency(name) {
+                            Some(manifest_dir.join(path))
+                        } else {
+                            locals
+                                .iter()
+                                .find(|(n, _)| n == name)
+                                .map(|(_, d)| d.clone())
+                        }
+                    } else {
+                        // A registry package's dependencies resolve from
+                        // the registry: workspace members and its own
+                        // (publish-stripped) path entries never shadow.
+                        None
+                    };
+                    constraints.push((
+                        name.clone(),
+                        Constraint {
+                            req: req.clone(),
+                            required_by: required_by.clone(),
+                            local_dir,
+                        },
+                    ));
+                }
+            };
+        for (manifest, dir) in roots {
+            add_constraints(
+                manifest,
+                dir,
+                true,
+                format!("`{}`", manifest.name),
+                &mut constraints,
+            );
+        }
+        for pkg in &chosen {
+            if pkg.dir.join("yev.toml").is_file() {
+                if let Ok(dep_manifest) = read_manifest(&pkg.dir) {
+                    add_constraints(
+                        &dep_manifest,
+                        &pkg.dir,
+                        pkg.local,
+                        format!("`{}` {}", pkg.name, pkg.version),
+                        &mut constraints,
+                    );
+                }
+            }
+        }
+        // Group by package name, preserving first-seen order.
+        let mut names: Vec<String> = Vec::new();
+        for (name, _) in &constraints {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        let mut next: Vec<ResolvedPackage> = Vec::new();
+        for name in &names {
+            let cons: Vec<&Constraint> = constraints
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, c)| c)
+                .collect();
+            let reqs: Vec<&str> = cons.iter().map(|c| c.req.as_str()).collect();
+            let describe = |cons: &[&Constraint]| {
+                cons.iter()
+                    .map(|c| format!("`{}` (required by {})", c.req, c.required_by))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            // Local sources (path dependency / workspace member).
+            let mut local_dirs: Vec<std::path::PathBuf> = Vec::new();
+            for c in &cons {
+                if let Some(dir) = &c.local_dir {
+                    let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    if !local_dirs
+                        .iter()
+                        .any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == canon)
+                    {
+                        local_dirs.push(dir.clone());
+                    }
+                }
+            }
+            if local_dirs.len() > 1 {
+                return Err(format!(
+                    "conflicting local sources for `{name}`: {}",
+                    local_dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if let Some(dir) = local_dirs.first() {
+                let cache_key = (name.clone(), dir.display().to_string(), true);
+                let pkg = match resolve_cache.get(&cache_key) {
+                    Some(pkg) => pkg.clone(),
+                    None => {
+                        let pkg = resolve_local_package(dir, name)?;
+                        resolve_cache.insert(cache_key, pkg.clone());
+                        pkg
+                    }
+                };
+                for c in &cons {
+                    if !requirement_matches(&c.req, &pkg.version) {
+                        return Err(format!(
+                            "local package `{name}` {} at {} does not satisfy \
+                             requirement `{}` (required by {})",
+                            pkg.version,
+                            dir.display(),
+                            c.req,
+                            c.required_by
+                        ));
+                    }
+                }
+                next.push(pkg);
+                continue;
+            }
+            if root_names.contains(&name.as_str()) {
+                return Err(format!(
+                    "package `{name}` depends on itself (requirements: {})",
+                    describe(&cons)
+                ));
+            }
+            // Registry/vendor resolution with unification.
+            let exacts: Vec<String> = reqs.iter().filter_map(|r| requirement_exact(r)).collect();
+            let version = if let Some(pin) = pins.iter().find(|p| &p.name == name) {
+                if reqs.iter().all(|r| requirement_matches(r, &pin.version)) {
+                    Some(pin.version.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let version = match version {
+                Some(v) => v,
+                None if !exacts.is_empty() => {
+                    let exact = exacts[0].clone();
+                    if !reqs.iter().all(|r| requirement_matches(r, &exact)) {
+                        return Err(format!(
+                            "conflicting requirements for `{name}`: {} — no single \
+                             version satisfies all of them",
+                            describe(&cons)
+                        ));
+                    }
+                    exact
+                }
+                None => {
+                    let versions = available_versions(name, extra)
+                        .map_err(|e| format!("dependency `{name}` ({}): {e}", describe(&cons)))?;
+                    best_satisfying(&versions, &reqs).cloned().ok_or_else(|| {
+                        format!(
+                            "conflicting requirements for `{name}`: {} — no published \
+                             version satisfies all of them (available: {})",
+                            describe(&cons),
+                            if versions.is_empty() {
+                                "none".to_string()
+                            } else {
+                                versions.join(", ")
+                            }
+                        )
+                    })?
+                }
+            };
+            let cache_key = (name.clone(), version.clone(), false);
+            let pkg = match resolve_cache.get(&cache_key) {
+                Some(pkg) => pkg.clone(),
+                None => {
+                    let pkg = resolve_package(name, Some(&version), extra).map_err(|e| {
+                        format!("dependency `{name}` {version} ({}): {e}", describe(&cons))
+                    })?;
+                    resolve_cache.insert(cache_key, pkg.clone());
+                    pkg
+                }
+            };
+            next.push(pkg);
+        }
+        next.sort_by(|a, b| a.name.cmp(&b.name));
+        let stable = next.len() == chosen.len()
+            && next
+                .iter()
+                .zip(chosen.iter())
+                .all(|(a, b)| a.name == b.name && a.version == b.version && a.local == b.local);
+        chosen = next;
+        if stable {
+            return Ok(chosen);
+        }
+    }
+    Err("dependency resolution did not converge (conflicting requirements?)".to_string())
+}
+
 /// Resolve the full dependency graph (direct + transitive) of a
-/// manifest at exact versions. Transitive dependencies come from
-/// each resolved package's own yev.toml when it has one.
+/// manifest. Prefer `resolve_project_graph` when the project
+/// directory is known (lock pins, vendor, workspace, path deps).
 pub fn resolve_dependency_graph(
     root: &Manifest,
     extra: &[std::path::PathBuf],
 ) -> Result<Vec<ResolvedPackage>, String> {
-    let mut resolved: Vec<ResolvedPackage> = Vec::new();
-    let mut queue: Vec<(String, String, String)> = root
-        .dependencies
-        .iter()
-        .map(|(n, v)| (n.clone(), v.clone(), format!("`{}`", root.name)))
-        .collect();
-    while let Some((name, version, required_by)) = queue.pop() {
-        if let Some(existing) = resolved.iter().find(|p| p.name == name) {
-            if existing.version != version {
-                return Err(format!(
-                    "conflicting versions of `{name}`: {} and {version} (required by {required_by})",
-                    existing.version
-                ));
-            }
-            continue;
-        }
-        let pkg = resolve_package(&name, Some(&version), extra).map_err(|e| {
-            format!("dependency `{name}` {version} (required by {required_by}): {e}")
-        })?;
-        if pkg.dir.join("yev.toml").is_file() {
-            if let Ok(dep_manifest) = read_manifest(&pkg.dir) {
-                for (dep_name, dep_version) in &dep_manifest.dependencies {
-                    queue.push((
-                        dep_name.clone(),
-                        dep_version.clone(),
-                        format!("`{name}` {version}"),
-                    ));
-                }
-            }
-        }
-        resolved.push(pkg);
-    }
-    resolved.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(resolved)
+    resolve_graph(
+        &[(root.clone(), std::path::PathBuf::from("."))],
+        extra,
+        &[],
+        &[],
+    )
 }
 
 // ---- SBOM ----
@@ -4068,7 +5776,7 @@ pub fn audit_project(
                 continue;
             };
             if file_type.is_dir() {
-                if !matches!(name.as_str(), ".git" | "build" | "target") {
+                if !matches!(name.as_str(), ".git" | "build" | "target" | "vendor") {
                     scan_secrets(base, &entry.path(), out);
                 }
             } else if file_type.is_file()
@@ -4100,14 +5808,28 @@ pub fn audit_project(
             ),
         );
     }
-    let deps = match resolve_dependency_graph(&manifest, extra) {
-        Ok(deps) => deps,
+    let _ = extra; // resolution sources come from the project context
+    let (audit_ctx, deps) = match resolve_project_graph(dir) {
+        Ok((ctx, deps)) => (Some(ctx), deps),
         Err(e) => {
             push("error", "dependency", e);
-            Vec::new()
+            (None, Vec::new())
         }
     };
     for dep in &deps {
+        if dep.local {
+            push(
+                "info",
+                "local",
+                format!(
+                    "dependency `{} {}` is a local workspace/path package ({})",
+                    dep.name,
+                    dep.version,
+                    dep.dir.display()
+                ),
+            );
+            continue;
+        }
         match &dep.signer {
             Some(key) => push(
                 "info",
@@ -4129,64 +5851,28 @@ pub fn audit_project(
             ),
         }
     }
-    // Lockfile drift.
-    let lock_path = dir.join("yev.lock");
-    if !lock_path.is_file() {
-        if !manifest.dependencies.is_empty() {
-            push(
-                "warning",
-                "no-lockfile",
-                "no yev.lock; run `yevc build` to pin exact dependency hashes".into(),
-            );
-        }
-    } else {
-        let lock = std::fs::read_to_string(&lock_path).unwrap_or_default();
-        let mut locked: Vec<(String, String, String)> = Vec::new();
-        for line in lock.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("dependency = \"") {
-                if let Some(inner) = rest.strip_suffix('"') {
-                    let parts: Vec<&str> = inner.split_whitespace().collect();
-                    if parts.len() == 3 {
-                        locked.push((
-                            parts[0].to_string(),
-                            parts[1].to_string(),
-                            parts[2].to_string(),
-                        ));
-                    }
+    // Lockfile drift / tampering (shared workspace lock included).
+    if let Some(ctx) = &audit_ctx {
+        match &ctx.lock {
+            None => {
+                if !manifest.dependencies.is_empty() {
+                    push(
+                        "warning",
+                        "no-lockfile",
+                        "no yev.lock; run `yevc build` to pin exact dependency hashes".into(),
+                    );
                 }
             }
-        }
-        for dep in &deps {
-            match locked.iter().find(|(n, _, _)| n == &dep.name) {
-                None => push(
-                    "error",
-                    "lockfile-drift",
-                    format!(
-                        "dependency `{} {}` is not in yev.lock (stale lockfile)",
-                        dep.name, dep.version
-                    ),
-                ),
-                Some((_, version, hash)) if *version != dep.version || *hash != dep.entry_hash => {
+            Some(lock) => {
+                if let Err(e) = verify_lock_integrity(lock, &deps) {
+                    push("error", "lockfile-integrity", e);
+                } else if let Some(reason) = lock_staleness(ctx, lock, &deps) {
                     push(
                         "error",
                         "lockfile-drift",
-                        format!(
-                            "dependency `{}` locked as {version} {hash} but resolves to {} {}",
-                            dep.name, dep.version, dep.entry_hash
-                        ),
-                    )
+                        format!("yev.lock is stale: {reason}"),
+                    );
                 }
-                _ => {}
-            }
-        }
-        for (name, version, _) in &locked {
-            if !deps.iter().any(|d| &d.name == name) {
-                push(
-                    "error",
-                    "lockfile-drift",
-                    format!("yev.lock pins `{name} {version}` which is no longer a dependency"),
-                );
             }
         }
     }
@@ -4343,6 +6029,14 @@ pub fn instrument_program(
         orig.name = orig_name;
         items.push(Item::Fn(orig));
         items.push(Item::Fn(FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             body: Block {
                 stmts,
                 tail: None,
@@ -4400,45 +6094,91 @@ impl std::fmt::Display for ToolError {
 
 type ToolResult<T> = Result<T, ToolError>;
 
-/// Numeric dotted-version ordering (`1.10.0` > `1.9.0`); ties break
-/// lexically so pre-release suffixes still order deterministically.
-pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    version_key(a).cmp(&version_key(b)).then_with(|| a.cmp(b))
-}
-
 /// The same manifest validation build/publish apply, for tools that
 /// only have tools.rs in scope.
 pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(), String> {
-    if require_declared && (!m.has_name || !m.has_version || !m.has_entry) {
+    // A virtual workspace root declares no [package] at all.
+    let virtual_workspace = m.is_workspace() && !m.has_name && !m.has_version && !m.has_entry;
+    if require_declared && !virtual_workspace && (!m.has_name || !m.has_version || !m.has_entry) {
         return Err("yev.toml must declare name, version and entry in [package]".to_string());
     }
-    if !valid_package_name(&m.name) {
-        return Err(format!(
-            "invalid package name `{}` in yev.toml (letters, digits, `-`, `_` only)",
-            m.name
-        ));
-    }
-    if !valid_version(&m.version) {
-        return Err(format!(
-            "invalid version `{}` in yev.toml (no `/` or `..`)",
-            m.version
-        ));
-    }
-    let entry = std::path::Path::new(&m.entry);
-    if entry.is_absolute()
-        || entry
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "entry `{}` in yev.toml must be a relative path inside the project",
-            m.entry
-        ));
-    }
-    for (dep_name, dep_version) in &m.dependencies {
-        if !valid_package_name(dep_name) || !valid_version(dep_version) {
+    if !virtual_workspace {
+        if !valid_package_name(&m.name) {
             return Err(format!(
-                "invalid dependency `{dep_name} = \"{dep_version}\"` in yev.toml"
+                "invalid package name `{}` in yev.toml (letters, digits, `-`, `_` only)",
+                m.name
+            ));
+        }
+        if !valid_version(&m.version) {
+            return Err(format!(
+                "invalid version `{}` in yev.toml (no `/` or `..`)",
+                m.version
+            ));
+        }
+        let entry = std::path::Path::new(&m.entry);
+        if entry.is_absolute()
+            || entry
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "entry `{}` in yev.toml must be a relative path inside the project",
+                m.entry
+            ));
+        }
+    }
+    for (dep_name, dep_req) in &m.dependencies {
+        if !valid_package_name(dep_name) {
+            return Err(format!(
+                "invalid dependency name `{dep_name}` in yev.toml (letters, digits, `-`, `_` only)"
+            ));
+        }
+        if requirement_exact(dep_req).is_none() {
+            parse_requirement(dep_req).map_err(|e| {
+                format!("invalid dependency `{dep_name} = \"{dep_req}\"` in yev.toml: {e}")
+            })?;
+        }
+    }
+    for (dep_name, path) in &m.path_dependencies {
+        if path.is_empty() {
+            return Err(format!(
+                "path dependency `{dep_name}` in yev.toml has an empty path"
+            ));
+        }
+    }
+    for member in &m.workspace_members {
+        let path = std::path::Path::new(member);
+        if member.is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "workspace member `{member}` in yev.toml must be a relative path inside the workspace root"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A manifest that may be published: a real package (not a virtual
+/// workspace root) whose dependencies all carry a version
+/// requirement registry consumers can resolve. A path-only
+/// dependency has nothing to resolve against once published.
+pub fn validate_publishable(m: &Manifest) -> Result<(), String> {
+    if !m.has_name || !m.has_version || !m.has_entry {
+        return Err(
+            "yev.toml must declare name, version and entry in [package] to publish \
+             (a virtual workspace root is not a package)"
+                .to_string(),
+        );
+    }
+    for (name, req) in &m.dependencies {
+        if req.trim() == "*" && m.path_dependency(name).is_some() {
+            return Err(format!(
+                "dependency `{name}` is path-only; add a version requirement \
+                 (`{name} = {{ version = \"...\", path = \"...\" }}`) before publishing"
             ));
         }
     }
@@ -4515,25 +6255,18 @@ pub fn remove_dependency_text(text: &str, name: &str) -> Option<String> {
     Some(out)
 }
 
-/// The exact yev.lock text `yevc build <project>` writes, so `lock`,
-/// `update` and `doctor` agree with the build byte for byte.
-pub fn lockfile_text(
-    manifest: &Manifest,
-    entry_bytes: &[u8],
-    resolved: &[ResolvedPackage],
-) -> String {
-    let mut sorted: Vec<&ResolvedPackage> = resolved.iter().collect();
+fn dependency_lock_lines(resolved: &[ResolvedPackage]) -> String {
+    let mut sorted: Vec<&ResolvedPackage> = resolved.iter().filter(|p| !p.local).collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut lock = format!(
-        "# yev.lock - generated by yevc\nname = \"{}\"\nversion = \"{}\"\nentry-hash = \"{}\"\n",
-        manifest.name,
-        manifest.version,
-        fnv_hash(entry_bytes)
-    );
+    let mut lock = String::new();
     for pkg in sorted {
         lock.push_str(&format!(
-            "dependency = \"{} {} {}\"\n",
-            pkg.name, pkg.version, pkg.entry_hash
+            "dependency = \"{} {} {}\"\ndependency-sha256 = \"{} {}\"\n",
+            pkg.name,
+            pkg.version,
+            pkg.entry_hash,
+            pkg.name,
+            pkg.package_digest()
         ));
         if let Some(signer) = &pkg.signer {
             lock.push_str(&format!(
@@ -4545,8 +6278,54 @@ pub fn lockfile_text(
     lock
 }
 
+/// The exact yev.lock (v2) text for a single project, so `lock`,
+/// `update`, `build` and `doctor` agree byte for byte.
+pub fn lockfile_text(
+    manifest: &Manifest,
+    entry_bytes: &[u8],
+    resolved: &[ResolvedPackage],
+) -> String {
+    let mut lock = format!(
+        "# yev.lock - generated by yevc\nlock-version = \"2\"\nname = \"{}\"\nversion = \"{}\"\nentry-hash = \"{}\"\nentry-sha256 = \"{}\"\n",
+        manifest.name,
+        manifest.version,
+        fnv_hash(entry_bytes),
+        sha256_hex(entry_bytes)
+    );
+    lock.push_str(&dependency_lock_lines(resolved));
+    lock
+}
+
+/// The shared workspace yev.lock text: members by name/version plus
+/// the union of external dependency pins.
+pub fn workspace_lockfile_text(workspace: &Workspace, resolved: &[ResolvedPackage]) -> String {
+    let (name, version) = if workspace.root_manifest.has_name {
+        (
+            workspace.root_manifest.name.clone(),
+            workspace.root_manifest.version.clone(),
+        )
+    } else {
+        ("workspace".to_string(), "0.0.0".to_string())
+    };
+    let mut lock = format!(
+        "# yev.lock - generated by yevc\nlock-version = \"2\"\nname = \"{name}\"\nversion = \"{version}\"\n"
+    );
+    let mut members: Vec<&(std::path::PathBuf, Manifest)> = workspace.members.iter().collect();
+    members.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    for (_, member) in members {
+        lock.push_str(&format!(
+            "member = \"{} {}\"\n",
+            member.name, member.version
+        ));
+    }
+    lock.push_str(&dependency_lock_lines(resolved));
+    lock
+}
+
 /// Resolve the full dependency graph and compute the lockfile text
-/// for a project without building it.
+/// for a project (or workspace) without building it. Existing lock
+/// pins that still satisfy every requirement are kept, and a
+/// tampered lock fails here instead of being silently rewritten.
 pub fn expected_lockfile(
     dir: &std::path::Path,
 ) -> ToolResult<(Manifest, Vec<ResolvedPackage>, String)> {
@@ -4556,30 +6335,129 @@ pub fn expected_lockfile(
             dir.display()
         )));
     }
-    let manifest = read_manifest(dir).map_err(ToolError::io)?;
-    validate_manifest_basic(&manifest, false).map_err(ToolError::io)?;
-    let entry_bytes = std::fs::read(dir.join(&manifest.entry)).map_err(|e| {
-        ToolError::io(format!(
-            "cannot read entry {}: {e}",
-            dir.join(&manifest.entry).display()
-        ))
+    let (ctx, resolved) = resolve_project_graph(dir).map_err(|e| {
+        // Manifest/IO problems keep exit code 2, resolution and
+        // integrity failures are refusals (1), matching `build`.
+        if e.contains("integrity failure") || e.contains("conflicting") {
+            ToolError::refused(e)
+        } else {
+            ToolError::io(e)
+        }
     })?;
-    let extra = vec![dir.join("yev-registry")];
-    let resolved = resolve_dependency_graph(&manifest, &extra).map_err(ToolError::refused)?;
-    let text = lockfile_text(&manifest, &entry_bytes, &resolved);
+    let text = match &ctx.workspace {
+        Some(ws) => workspace_lockfile_text(ws, &resolved),
+        None => {
+            let entry_bytes = std::fs::read(dir.join(&ctx.manifest.entry)).map_err(|e| {
+                ToolError::io(format!(
+                    "cannot read entry {}: {e}",
+                    dir.join(&ctx.manifest.entry).display()
+                ))
+            })?;
+            lockfile_text(&ctx.manifest, &entry_bytes, &resolved)
+        }
+    };
+    let manifest = match &ctx.workspace {
+        Some(ws) => {
+            let mut root = ws.root_manifest.clone();
+            if !root.has_name {
+                root.name = "workspace".to_string();
+                root.version = "0.0.0".to_string();
+            }
+            root
+        }
+        None => ctx.manifest.clone(),
+    };
     Ok((manifest, resolved, text))
 }
 
-/// `yevc lock`: write yev.lock from the resolved graph.
+/// `yevc lock`: write yev.lock (the shared workspace lock when run
+/// in a workspace member) from the resolved graph.
 pub fn write_lockfile(dir: &std::path::Path) -> ToolResult<(Manifest, Vec<ResolvedPackage>)> {
     let (manifest, resolved, text) = expected_lockfile(dir)?;
-    std::fs::write(dir.join("yev.lock"), text).map_err(|e| {
-        ToolError::io(format!(
-            "cannot write {}: {e}",
-            dir.join("yev.lock").display()
-        ))
-    })?;
+    let ctx = project_context(dir).map_err(ToolError::io)?;
+    let lock_path = ctx.lock_dir.join("yev.lock");
+    std::fs::write(&lock_path, text)
+        .map_err(|e| ToolError::io(format!("cannot write {}: {e}", lock_path.display())))?;
     Ok((manifest, resolved))
+}
+
+/// Is `lock` exactly current for this resolved graph (the
+/// `--locked` / `lock --check` question)? Returns the reason when
+/// stale. Integrity (tampering) is checked separately by
+/// `verify_lock_integrity` and reported first by callers.
+pub fn lock_staleness(
+    ctx: &ProjectContext,
+    lock: &Lockfile,
+    resolved: &[ResolvedPackage],
+) -> Option<String> {
+    if lock.lock_version < 2 {
+        return Some("yev.lock is a v1 lockfile without SHA-256 pins".to_string());
+    }
+    match &ctx.workspace {
+        Some(ws) => {
+            let mut expected: Vec<(String, String)> = ws
+                .members
+                .iter()
+                .map(|(_, m)| (m.name.clone(), m.version.clone()))
+                .collect();
+            expected.sort();
+            let mut actual = lock.members.clone();
+            actual.sort();
+            if expected != actual {
+                return Some("workspace members changed since yev.lock was written".to_string());
+            }
+        }
+        None => {
+            if lock.name != ctx.manifest.name || lock.version != ctx.manifest.version {
+                return Some(format!(
+                    "yev.lock is for {} {} but the project is {} {}",
+                    lock.name, lock.version, ctx.manifest.name, ctx.manifest.version
+                ));
+            }
+            if let Some(expected) = &lock.entry_sha256 {
+                if let Ok(bytes) = std::fs::read(ctx.dir.join(&ctx.manifest.entry)) {
+                    if sha256_hex(&bytes) != *expected {
+                        return Some(
+                            "the project entry changed since yev.lock was written".to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let external: Vec<&ResolvedPackage> = resolved.iter().filter(|p| !p.local).collect();
+    for pkg in &external {
+        match lock.pin(&pkg.name) {
+            None => {
+                return Some(format!(
+                    "dependency `{} {}` is not pinned in yev.lock",
+                    pkg.name, pkg.version
+                ));
+            }
+            Some(pin) if pin.version != pkg.version => {
+                return Some(format!(
+                    "dependency `{}` is pinned at {} in yev.lock but resolves to {}",
+                    pkg.name, pin.version, pkg.version
+                ));
+            }
+            Some(pin) if pin.sha256.is_none() => {
+                return Some(format!(
+                    "dependency `{}` has no SHA-256 pin in yev.lock",
+                    pkg.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    for pin in &lock.deps {
+        if !external.iter().any(|p| p.name == pin.name) {
+            return Some(format!(
+                "yev.lock pins `{}` {} which is no longer a dependency",
+                pin.name, pin.version
+            ));
+        }
+    }
+    None
 }
 
 pub struct InitReport {
@@ -4662,7 +6540,8 @@ pub fn init_project(dir: &std::path::Path, name_override: Option<&str>) -> ToolR
 }
 
 /// `yevc remove`: drop a dependency from yev.toml and from yev.lock
-/// (when present). The registry copy is untouched.
+/// (the shared workspace lock when run in a member). The registry
+/// copy is untouched.
 pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String> {
     if !valid_package_name(name) {
         return Err(ToolError::io(format!("invalid package name `{name}`")));
@@ -4678,13 +6557,17 @@ pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String
     };
     std::fs::write(&toml_path, new_text)
         .map_err(|e| ToolError::io(format!("cannot write {}: {e}", toml_path.display())))?;
-    let lock_path = dir.join("yev.lock");
+    let lock_dir = project_context(dir)
+        .map(|ctx| ctx.lock_dir)
+        .unwrap_or_else(|_| dir.to_path_buf());
+    let lock_path = lock_dir.join("yev.lock");
     if let Ok(lock) = std::fs::read_to_string(&lock_path) {
         let kept: Vec<&str> = lock
             .lines()
             .filter(|line| {
                 let line = line.trim();
                 !line.starts_with(&format!("dependency = \"{name} "))
+                    && !line.starts_with(&format!("dependency-sha256 = \"{name} "))
                     && !line.starts_with(&format!("dependency-signer = \"{name} "))
             })
             .collect();
@@ -4695,49 +6578,410 @@ pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String
     Ok(format!("removed dependency {name}"))
 }
 
-/// `yevc update`: move each dependency (or one named dependency) to
-/// the highest published version in the registry, then refresh
-/// yev.lock. All resolutions happen before yev.toml is touched, so a
-/// missing package leaves the project unchanged. Returns the
-/// (name, old, new) changes actually made.
+/// `yevc update`: exact dependencies move to the latest stable
+/// published version (yev.toml rewritten, the historical behaviour
+/// — never to a prerelease); ranged dependencies keep their
+/// requirement and move only the lock pin to the highest satisfying
+/// version; path/workspace dependencies are left alone. With
+/// `only`, other packages keep their lock pins. Everything
+/// resolves before any file is written, so a failure (or a
+/// tampered package/lock) leaves the project unchanged. Returns
+/// the (name, old, new) version changes actually made.
 pub fn update_dependencies(
     dir: &std::path::Path,
     only: Option<&str>,
 ) -> ToolResult<Vec<(String, String, String)>> {
-    let manifest = read_manifest(dir).map_err(ToolError::io)?;
-    validate_manifest_basic(&manifest, false).map_err(ToolError::io)?;
+    let ctx = project_context(dir).map_err(ToolError::io)?;
+    let roots = ctx.roots();
+    let locals = ctx.locals();
+    let is_local_dep = |manifest: &Manifest, name: &str| {
+        manifest.path_dependency(name).is_some() || locals.iter().any(|(n, _)| n == name)
+    };
     if let Some(name) = only {
-        if !manifest.dependencies.iter().any(|(n, _)| n == name) {
+        if !roots
+            .iter()
+            .any(|(m, _)| m.dependencies.iter().any(|(n, _)| n == name))
+        {
             return Err(ToolError::refused(format!(
                 "`{name}` is not a dependency of {}",
                 dir.display()
             )));
         }
     }
-    let extra = vec![dir.join("yev-registry")];
-    let mut changes: Vec<(String, String, String)> = Vec::new();
-    for (name, current) in &manifest.dependencies {
-        if only.is_some_and(|o| o != name) {
-            continue;
-        }
-        let latest = resolve_package(name, None, &extra)
-            .map_err(|e| ToolError::refused(format!("cannot update `{name}`: {e}")))?;
-        if compare_versions(&latest.version, current) == std::cmp::Ordering::Greater {
-            changes.push((name.clone(), current.clone(), latest.version));
+    // Plan manifest rewrites for exact dependencies.
+    let mut rewrites: Vec<(std::path::PathBuf, String, String)> = Vec::new(); // (dir, name, new)
+    let mut targeted: Vec<String> = Vec::new();
+    for (manifest, manifest_dir) in &roots {
+        for (name, req) in &manifest.dependencies {
+            if only.is_some_and(|o| o != name) || is_local_dep(manifest, name) {
+                continue;
+            }
+            if !targeted.contains(name) {
+                targeted.push(name.clone());
+            }
+            if let Some(exact) = requirement_exact(req) {
+                let versions = available_versions(name, &ctx.extra)
+                    .map_err(|e| ToolError::refused(format!("cannot update `{name}`: {e}")))?;
+                if let Some(latest) = latest_version(&versions) {
+                    if compare_versions(latest, &exact) == std::cmp::Ordering::Greater {
+                        rewrites.push((manifest_dir.clone(), name.clone(), latest.clone()));
+                    }
+                }
+            }
         }
     }
-    if !changes.is_empty() {
-        let toml_path = dir.join("yev.toml");
-        let mut text = std::fs::read_to_string(&toml_path)
-            .map_err(|e| ToolError::io(format!("cannot read {}: {e}", toml_path.display())))?;
-        for (name, _, new_version) in &changes {
-            text = set_dependency_text(&text, name, new_version);
+    // Resolve the graph as it will look after the rewrites, before
+    // touching any file.
+    let mut new_roots = roots.clone();
+    for (manifest, manifest_dir) in &mut new_roots {
+        for (rewrite_dir, name, new_version) in &rewrites {
+            if rewrite_dir == manifest_dir {
+                for (dep_name, dep_req) in &mut manifest.dependencies {
+                    if dep_name == name && requirement_exact(dep_req).is_some() {
+                        *dep_req = new_version.clone();
+                    }
+                }
+            }
         }
-        std::fs::write(&toml_path, text)
+    }
+    let pins: Vec<LockedDep> = match only {
+        Some(name) => ctx.pins().into_iter().filter(|p| p.name != name).collect(),
+        None => Vec::new(),
+    };
+    let resolved = resolve_graph(&new_roots, &ctx.extra, &locals, &pins)
+        .map_err(|e| ToolError::refused(format!("cannot update: {e}")))?;
+    if let Some(lock) = &ctx.lock {
+        verify_lock_integrity(lock, &resolved).map_err(ToolError::refused)?;
+    }
+    // All resolution succeeded: write manifests, then the lock.
+    let mut toml_edits: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for (rewrite_dir, name, new_version) in &rewrites {
+        let toml_path = rewrite_dir.join("yev.toml");
+        let text = match toml_edits.iter().find(|(p, _)| p == &toml_path) {
+            Some((_, text)) => text.clone(),
+            None => std::fs::read_to_string(&toml_path)
+                .map_err(|e| ToolError::io(format!("cannot read {}: {e}", toml_path.display())))?,
+        };
+        let text = set_dependency_text(&text, name, new_version);
+        match toml_edits.iter_mut().find(|(p, _)| p == &toml_path) {
+            Some(entry) => entry.1 = text,
+            None => toml_edits.push((toml_path, text)),
+        }
+    }
+    for (toml_path, text) in &toml_edits {
+        std::fs::write(toml_path, text)
             .map_err(|e| ToolError::io(format!("cannot write {}: {e}", toml_path.display())))?;
     }
-    write_lockfile(dir)?;
+    let lock_text = match &ctx.workspace {
+        Some(ws) => workspace_lockfile_text(ws, &resolved),
+        None => {
+            let entry_bytes = std::fs::read(dir.join(&ctx.manifest.entry)).map_err(|e| {
+                ToolError::io(format!(
+                    "cannot read entry {}: {e}",
+                    dir.join(&ctx.manifest.entry).display()
+                ))
+            })?;
+            lockfile_text(&ctx.manifest, &entry_bytes, &resolved)
+        }
+    };
+    let lock_path = ctx.lock_dir.join("yev.lock");
+    std::fs::write(&lock_path, lock_text)
+        .map_err(|e| ToolError::io(format!("cannot write {}: {e}", lock_path.display())))?;
+    // Report version changes against the old pins (or old exact
+    // requirements for packages that had no pin).
+    let mut changes: Vec<(String, String, String)> = Vec::new();
+    for pkg in resolved.iter().filter(|p| !p.local) {
+        let old = ctx
+            .lock
+            .as_ref()
+            .and_then(|l| l.pin(&pkg.name))
+            .map(|pin| pin.version.clone())
+            .or_else(|| {
+                roots.iter().find_map(|(m, _)| {
+                    m.dependencies
+                        .iter()
+                        .find(|(n, _)| n == &pkg.name)
+                        .and_then(|(_, req)| requirement_exact(req))
+                })
+            });
+        if let Some(old) = old {
+            if old != pkg.version {
+                changes.push((pkg.name.clone(), old, pkg.version.clone()));
+            }
+        }
+    }
+    changes.sort();
     Ok(changes)
+}
+
+pub struct OutdatedRow {
+    pub name: String,
+    pub requirement: String,
+    pub current: Option<String>,
+    /// Highest version satisfying the requirement(s).
+    pub wanted: Option<String>,
+    /// Highest stable published version.
+    pub latest: Option<String>,
+    /// Workspace/path dependency (no registry versions).
+    pub local: bool,
+}
+
+impl OutdatedRow {
+    pub fn is_outdated(&self) -> bool {
+        match (&self.current, &self.wanted) {
+            (Some(current), Some(wanted)) => {
+                compare_versions(wanted, current) == std::cmp::Ordering::Greater
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `yevc outdated`: per direct dependency, the requirement, the
+/// locked/current version, the highest version the requirement
+/// allows (wanted), and the latest stable published version.
+pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRow>> {
+    let (ctx, resolved) = resolve_project_graph(dir).map_err(ToolError::refused)?;
+    let roots = ctx.roots();
+    let locals = ctx.locals();
+    let mut names: Vec<String> = Vec::new();
+    for (manifest, _) in &roots {
+        for (name, _) in &manifest.dependencies {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names.sort();
+    let mut rows = Vec::new();
+    for name in names {
+        let mut reqs: Vec<String> = Vec::new();
+        let mut local = false;
+        for (manifest, _) in &roots {
+            for (dep_name, req) in &manifest.dependencies {
+                if dep_name == &name {
+                    if !reqs.contains(req) {
+                        reqs.push(req.clone());
+                    }
+                    if manifest.path_dependency(&name).is_some()
+                        || locals.iter().any(|(n, _)| n == &name)
+                    {
+                        local = true;
+                    }
+                }
+            }
+        }
+        let current = resolved
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.version.clone());
+        if local {
+            rows.push(OutdatedRow {
+                name,
+                requirement: reqs.join(", "),
+                current: current.clone(),
+                wanted: current.clone(),
+                latest: current,
+                local: true,
+            });
+            continue;
+        }
+        let versions = available_versions(&name, &ctx.extra)
+            .map_err(|e| ToolError::refused(format!("cannot check `{name}` for updates: {e}")))?;
+        let req_refs: Vec<&str> = reqs.iter().map(|r| r.as_str()).collect();
+        rows.push(OutdatedRow {
+            wanted: best_satisfying(&versions, &req_refs).cloned(),
+            latest: latest_version(&versions).cloned(),
+            name,
+            requirement: reqs.join(", "),
+            current,
+            local: false,
+        });
+    }
+    Ok(rows)
+}
+
+pub struct VendorReport {
+    pub dir: std::path::PathBuf,
+    /// (name, version, SHA-256 package digest)
+    pub packages: Vec<(String, String, String)>,
+}
+
+/// `yevc vendor`: copy the full resolved graph (transitive
+/// included; workspace/path packages excluded) into a vendor
+/// directory in registry layout with a `.yev-vendor.json` manifest,
+/// verifying every package before and after the copy. The copy is
+/// staged beside the destination and swapped in only when complete
+/// and verified; an existing destination is replaced only when it
+/// is a marked vendor directory (or empty), never blindly deleted.
+pub fn vendor_project(
+    dir: &std::path::Path,
+    out: Option<&std::path::Path>,
+) -> ToolResult<VendorReport> {
+    let (ctx, resolved) = resolve_project_graph(dir).map_err(ToolError::refused)?;
+    let out_dir = out
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| ctx.lock_dir.join("vendor"));
+    if std::fs::symlink_metadata(&out_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(ToolError::refused(format!(
+            "vendor directory {} is a symlink; refusing to write through it",
+            out_dir.display()
+        )));
+    }
+    if out_dir.exists() && !is_vendor_dir(&out_dir) {
+        let empty = std::fs::read_dir(&out_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return Err(ToolError::refused(format!(
+                "{} exists and is not a vendor directory (no .yev-vendor.json); \
+                 refusing to replace it",
+                out_dir.display()
+            )));
+        }
+    }
+    let parent = out_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| ToolError::io(format!("cannot create {}: {e}", parent.display())))?;
+    let staging = parent.join(format!(".yev-vendor-staging-{}", std::process::id()));
+    if std::fs::symlink_metadata(&staging).is_ok() {
+        // A planted symlink/file at the staging path is never followed.
+        let _ = std::fs::remove_file(&staging);
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)
+                .map_err(|e| ToolError::io(format!("cannot clear {}: {e}", staging.display())))?;
+        }
+    }
+    let external: Vec<&ResolvedPackage> = resolved.iter().filter(|p| !p.local).collect();
+    let build_staging = |staging: &std::path::Path| -> ToolResult<Vec<(String, String, String)>> {
+        std::fs::create_dir_all(staging)
+            .map_err(|e| ToolError::io(format!("cannot create {}: {e}", staging.display())))?;
+        let mut packages = Vec::new();
+        for pkg in &external {
+            let dest = staging.join(&pkg.name).join(&pkg.version);
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| ToolError::io(format!("cannot create {}: {e}", dest.display())))?;
+            let files: Vec<String> = if !pkg.files.is_empty() {
+                pkg.files.iter().map(|f| f.path.clone()).collect()
+            } else {
+                // Legacy package without metadata: vendor its
+                // publishable file set.
+                collect_package_files(&pkg.dir, false)
+                    .map_err(ToolError::refused)?
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect()
+            };
+            for rel in &files {
+                if !safe_package_path(rel) {
+                    return Err(ToolError::refused(format!(
+                        "package `{}` {} has unsafe file path `{rel}`; not vendoring it",
+                        pkg.name, pkg.version
+                    )));
+                }
+                let source = pkg.dir.join(rel);
+                if std::fs::symlink_metadata(&source)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+                {
+                    return Err(ToolError::refused(format!(
+                        "package `{}` {} file `{rel}` is a symlink or missing; not vendoring it",
+                        pkg.name, pkg.version
+                    )));
+                }
+                let bytes = std::fs::read(&source)
+                    .map_err(|e| ToolError::io(format!("cannot read {}: {e}", source.display())))?;
+                let target = dest.join(rel);
+                if let Some(target_parent) = target.parent() {
+                    std::fs::create_dir_all(target_parent).map_err(|e| {
+                        ToolError::io(format!("cannot create {}: {e}", target_parent.display()))
+                    })?;
+                }
+                std::fs::write(&target, &bytes).map_err(|e| {
+                    ToolError::io(format!("cannot write {}: {e}", target.display()))
+                })?;
+            }
+            let meta_source = pkg.dir.join("yev-package.json");
+            if meta_source.is_file() {
+                if std::fs::symlink_metadata(&meta_source)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(ToolError::refused(format!(
+                        "package `{}` {} metadata is a symlink; not vendoring it",
+                        pkg.name, pkg.version
+                    )));
+                }
+                let bytes = std::fs::read(&meta_source).map_err(|e| {
+                    ToolError::io(format!("cannot read {}: {e}", meta_source.display()))
+                })?;
+                std::fs::write(dest.join("yev-package.json"), &bytes)
+                    .map_err(|e| ToolError::io(format!("cannot write vendored metadata: {e}")))?;
+            }
+            packages.push((pkg.name.clone(), pkg.version.clone(), pkg.package_digest()));
+        }
+        // Manifest with per-package digests and signers.
+        let mut manifest = String::from("{\"format\":\"yev-vendor 1\",\"packages\":[");
+        for (i, pkg) in external.iter().enumerate() {
+            if i > 0 {
+                manifest.push(',');
+            }
+            let signer = match &pkg.signer {
+                Some(key) => format!("\"{key}\""),
+                None => "null".to_string(),
+            };
+            manifest.push_str(&format!(
+                "{{\"name\":\"{}\",\"version\":\"{}\",\"sha256\":\"{}\",\"signer\":{signer}}}",
+                json_escape(&pkg.name),
+                json_escape(&pkg.version),
+                pkg.package_digest()
+            ));
+        }
+        manifest.push_str("]}\n");
+        std::fs::write(staging.join(".yev-vendor.json"), manifest)
+            .map_err(|e| ToolError::io(format!("cannot write vendor manifest: {e}")))?;
+        // Verify the staged copy resolves and digests identically.
+        for pkg in &external {
+            let vendored =
+                resolve_in_registry(staging, &pkg.name, Some(&pkg.version)).map_err(|e| {
+                    ToolError::refused(format!("vendored copy failed verification: {e}"))
+                })?;
+            if vendored.package_digest() != pkg.package_digest() {
+                return Err(ToolError::refused(format!(
+                    "vendored copy of `{}` {} does not digest identically; not installing it",
+                    pkg.name, pkg.version
+                )));
+            }
+        }
+        Ok(packages)
+    };
+    let packages = match build_staging(&staging) {
+        Ok(packages) => packages,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    if out_dir.exists() {
+        std::fs::remove_dir_all(&out_dir)
+            .map_err(|e| ToolError::io(format!("cannot replace {}: {e}", out_dir.display())))?;
+    }
+    std::fs::rename(&staging, &out_dir).map_err(|e| {
+        ToolError::io(format!(
+            "cannot move vendor directory into {}: {e}",
+            out_dir.display()
+        ))
+    })?;
+    Ok(VendorReport {
+        dir: out_dir,
+        packages,
+    })
 }
 
 /// `yevc clean`: remove the project's build/ output directory.
@@ -4919,8 +7163,7 @@ pub fn doctor_checks(project: Option<&std::path::Path>, version: &str) -> Vec<Do
                             format!("{} does not exist", entry.display()),
                         );
                     }
-                    let extra = vec![dir.join("yev-registry")];
-                    match resolve_dependency_graph(&manifest, &extra) {
+                    match resolve_project_graph(dir).map(|(_, deps)| deps) {
                         Ok(deps) => push(
                             "dependencies",
                             "ok",
@@ -4930,7 +7173,9 @@ pub fn doctor_checks(project: Option<&std::path::Path>, version: &str) -> Vec<Do
                     }
                     match expected_lockfile(dir) {
                         Ok((_, _, expected)) => {
-                            let lock_path = dir.join("yev.lock");
+                            let lock_path = project_context(dir)
+                                .map(|ctx| ctx.lock_dir.join("yev.lock"))
+                                .unwrap_or_else(|_| dir.join("yev.lock"));
                             match std::fs::read_to_string(&lock_path) {
                                 Ok(actual) if actual == expected => {
                                     push("lockfile", "ok", "yev.lock is up to date".into())
@@ -5025,9 +7270,10 @@ pub fn inspect_dir(dir: &std::path::Path, json: bool) -> ToolResult<String> {
     let entry_bytes = std::fs::read(dir.join(&manifest.entry)).unwrap_or_default();
     let files = collect_package_files(dir, false).map_err(ToolError::io)?;
     let total: u64 = files.iter().map(|f| f.size).sum();
-    let extra = vec![dir.join("yev-registry")];
-    let resolved = resolve_dependency_graph(&manifest, &extra);
-    let has_lock = dir.join("yev.lock").is_file();
+    let resolved = resolve_project_graph(dir).map(|(_, deps)| deps);
+    let has_lock = project_context(dir)
+        .map(|ctx| ctx.lock.is_some())
+        .unwrap_or(false);
     if json {
         let deps: Vec<String> = manifest
             .dependencies
@@ -6128,7 +8374,7 @@ pub fn snapshot_registry(
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|v| valid_version(v))
             .collect();
-        versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+        versions.sort_by(|a, b| compare_versions(a, b));
         if versions.is_empty() {
             continue;
         }
@@ -6734,7 +8980,7 @@ fn set_yanked(
     let present = versions.iter().any(|v| v == version);
     if yank && !present {
         versions.push(version.to_string());
-        versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+        versions.sort_by(|a, b| compare_versions(a, b));
     } else if !yank && present {
         versions.retain(|v| v != version);
     } else {
@@ -7013,7 +9259,7 @@ fn registry_package_versions(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read {}: {e}", pkg_dir.display())),
     };
-    versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+    versions.sort_by(|a, b| compare_versions(a, b));
     Ok(versions)
 }
 
@@ -8575,5 +10821,201 @@ mod registry_tests {
         traversal[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
         let err = parse_tar(&traversal).unwrap_err();
         assert!(err.contains("unsafe path"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod pkg9_tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn semver_precedence_chain() {
+        // The semver 2.0.0 spec ordering example.
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in chain.windows(2) {
+            assert_eq!(
+                compare_versions(pair[0], pair[1]),
+                Ordering::Less,
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert_eq!(compare_versions(pair[1], pair[0]), Ordering::Greater);
+        }
+        assert_eq!(compare_versions("1.10.0", "1.9.0"), Ordering::Greater);
+        assert_eq!(compare_versions("2.0.0-alpha", "1.9.9"), Ordering::Greater);
+        // Build metadata does not affect precedence (lexical tiebreak
+        // only keeps the order total).
+        let a = parse_semver("1.0.0+build.1").unwrap();
+        let b = parse_semver("1.0.0+build.2").unwrap();
+        assert_eq!(compare_semver(&a, &b), Ordering::Equal);
+        assert!(parse_semver("1.0").is_none());
+        assert!(parse_semver("01.0.0").is_none());
+        assert!(parse_semver("1.0.0-").is_none());
+        assert!(parse_semver("1.0.0-alpha..1").is_none());
+    }
+
+    #[test]
+    fn requirement_matching() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("1.2.3", "1.2.3", true),
+            ("1.2.3", "1.2.4", false),
+            ("=1.2.3", "1.2.3", true),
+            ("^1.2.3", "1.9.9", true),
+            ("^1.2.3", "2.0.0", false),
+            ("^1.2.3", "1.2.2", false),
+            ("^0.2.3", "0.2.9", true),
+            ("^0.2.3", "0.3.0", false),
+            ("^0.0.3", "0.0.3", true),
+            ("^0.0.3", "0.0.4", false),
+            ("^0.0", "0.0.9", true),
+            ("^0.0", "0.1.0", false),
+            ("^0", "0.9.9", true),
+            ("^0", "1.0.0", false),
+            ("~1.2.3", "1.2.9", true),
+            ("~1.2.3", "1.3.0", false),
+            ("~1.2", "1.2.0", true),
+            ("~1.2", "1.3.0", false),
+            ("~1", "1.9.0", true),
+            ("~1", "2.0.0", false),
+            (">=1.2.0, <2.0.0", "1.5.0", true),
+            (">=1.2.0 <2.0.0", "2.0.0", false),
+            (">1.2.3", "1.2.3", false),
+            ("<=1.2.3", "1.2.3", true),
+            ("1.2", "1.2.7", true),
+            ("1.2", "1.3.0", false),
+            ("1", "1.9.9", true),
+            ("1", "2.0.0", false),
+            ("1.2.x", "1.2.9", true),
+            ("1.x", "1.9.0", true),
+            ("1.x", "2.0.0", false),
+            ("*", "3.4.5", true),
+            ("*", "3.4.5-beta", false),
+            // Prereleases: only when the requirement mentions one
+            // of the same core.
+            ("^1.0.0", "1.5.0-beta", false),
+            ("^1.0.0", "2.0.0-alpha", false),
+            ("^1.0.0-beta", "1.0.0-rc.1", true),
+            ("^1.0.0-beta", "1.0.0", true),
+            ("^1.0.0-beta", "1.2.0-beta", false),
+            ("1.0.0-beta", "1.0.0-beta", true),
+            (">=1.0.0-alpha, <1.0.0", "1.0.0-rc.1", true),
+        ];
+        for (req, version, expected) in cases {
+            assert_eq!(
+                requirement_matches(req, version),
+                *expected,
+                "{req} vs {version}"
+            );
+        }
+        for bad in [
+            "^",
+            ">=1.2",
+            "1.2.3.4",
+            "^x.y",
+            "=>1.0.0",
+            "~1.2.3.4",
+            "1.2.3 || 2.0.0",
+        ] {
+            assert!(parse_requirement(bad).is_err(), "{bad} must be invalid");
+        }
+    }
+
+    #[test]
+    fn best_and_latest_skip_prereleases() {
+        let versions: Vec<String> = ["1.0.0", "1.2.0", "2.0.0-alpha", "1.2.1-beta"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            best_satisfying(&versions, &["^1.0.0"]).map(|s| s.as_str()),
+            Some("1.2.0")
+        );
+        assert_eq!(latest_version(&versions).map(|s| s.as_str()), Some("1.2.0"));
+        let pre_only: Vec<String> = vec!["0.1.0-alpha".into(), "0.1.0-beta".into()];
+        assert_eq!(
+            latest_version(&pre_only).map(|s| s.as_str()),
+            Some("0.1.0-beta")
+        );
+        // Unification: intersection of two requirements.
+        let versions: Vec<String> = ["1.2.0", "1.5.0", "1.9.0", "2.0.0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            best_satisfying(&versions, &["^1.0.0", "<1.6.0"]).map(|s| s.as_str()),
+            Some("1.5.0")
+        );
+        assert!(best_satisfying(&versions, &["^1.0.0", "^2.0.0"]).is_none());
+    }
+
+    #[test]
+    fn lockfile_parse_v1_v2_and_tamper_shapes() {
+        let v2 = "# yev.lock - generated by yevc\nlock-version = \"2\"\nname = \"app\"\n\
+                  version = \"0.1.0\"\nentry-hash = \"abc\"\n\
+                  dependency = \"mathx 1.2.0 deadbeef\"\n\
+                  dependency-sha256 = \"mathx 0000000000000000000000000000000000000000000000000000000000000000\"\n\
+                  dependency-signer = \"mathx aabb\"\nmember = \"lib 0.3.0\"\n";
+        let lock = parse_lockfile(v2).unwrap();
+        assert_eq!(lock.lock_version, 2);
+        assert_eq!(lock.members, vec![("lib".to_string(), "0.3.0".to_string())]);
+        let pin = lock.pin("mathx").unwrap();
+        assert_eq!(pin.version, "1.2.0");
+        assert!(pin.sha256.is_some());
+        assert_eq!(pin.signer.as_deref(), Some("aabb"));
+        let v1 = "name = \"app\"\nversion = \"0.1.0\"\ndependency = \"mathx 1.0.0 abc\"\n";
+        let lock = parse_lockfile(v1).unwrap();
+        assert_eq!(lock.lock_version, 1);
+        assert!(lock.pin("mathx").unwrap().sha256.is_none());
+        // Duplicate and orphan pins are refused.
+        assert!(
+            parse_lockfile("dependency = \"a 1.0.0 x\"\ndependency = \"a 1.0.0 y\"\n").is_err()
+        );
+        assert!(parse_lockfile(
+            "dependency-sha256 = \"a 0000000000000000000000000000000000000000000000000000000000000000\"\n"
+        )
+        .is_err());
+        assert!(parse_lockfile("dependency = \"../evil 1.0.0 x\"\n").is_err());
+        assert!(parse_lockfile("not a lock line\n").is_err());
+    }
+
+    #[test]
+    fn manifest_workspace_path_and_duplicates() {
+        let m = parse_manifest("[workspace]\nmembers = [\n  \"crates/a\",\n  \"crates/b\",\n]\n")
+            .unwrap();
+        assert_eq!(m.workspace_members, vec!["crates/a", "crates/b"]);
+        let m = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.yev\"\n\
+             [dependencies]\nmathx = { version = \"^0.3.0\", path = \"../mathx\" }\n\
+             ext = \"^1.0.0\"\nlocal = { path = \"../local\" }\n",
+        )
+        .unwrap();
+        assert_eq!(m.path_dependency("mathx"), Some("../mathx"));
+        assert_eq!(m.path_dependency("local"), Some("../local"));
+        assert_eq!(
+            m.dependencies.iter().find(|(n, _)| n == "local").unwrap().1,
+            "*"
+        );
+        assert!(validate_manifest_basic(&m, true).is_ok());
+        assert!(validate_publishable(&m).is_err()); // path-only `local`
+                                                    // Duplicate dependency keys are an error, not an overwrite.
+        assert!(parse_manifest("[dependencies]\na = \"1.0.0\"\na = \"2.0.0\"\n").is_err());
+        // Unknown inline-table keys are an error.
+        assert!(parse_manifest("[dependencies]\na = { git = \"https://x\" }\n").is_err());
+        // A range requirement validates; a malformed one does not.
+        let m = parse_manifest("[dependencies]\na = \"^1.0.0\"\n").unwrap();
+        assert!(validate_manifest_basic(&m, false).is_ok());
+        let m = parse_manifest("[dependencies]\na = \"^^1\"\n").unwrap();
+        assert!(validate_manifest_basic(&m, false).is_err());
     }
 }

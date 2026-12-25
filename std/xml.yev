@@ -336,7 +336,22 @@ fn xml_parse_name(p: &mut XmlParser) -> String {
     while p.pos < p.src.len() && xml_is_name_char(p.src.byte_at(p.pos)) {
         p.pos = p.pos + 1;
     }
-    return p.src.slice(start, p.pos);
+    let name = p.src.slice(start, p.pos);
+    // Namespaces in XML: at most one colon, never first or last
+    // ("a:b:c", ":a" and "a:" are not well-formed names).
+    var colons = 0;
+    var i = 0;
+    while i < name.len() {
+        if name.byte_at(i) == 58 {
+            colons = colons + 1;
+        }
+        i = i + 1;
+    }
+    if colons > 1 || name.byte_at(0) == 58
+        || name.byte_at(name.len() - 1) == 58 {
+        xml_fail(p, &"invalid name (colon misuse)");
+    }
+    return name;
 }
 fn xml_valid_char(cp: Int) -> Bool {
     if cp == 9 || cp == 10 || cp == 13 {
@@ -441,7 +456,7 @@ fn xml_parse_text(p: &mut XmlParser) -> String {
             xml_fail(p, &"']]>' is not allowed in text");
             return out.slice(0, out.len());
         } else {
-            if (b < 32 && b != 9 && b != 10) || b == 127 {
+            if b < 32 && b != 9 && b != 10 {
                 xml_fail(p, &"control character in text");
                 return out.slice(0, out.len());
             }
@@ -468,7 +483,10 @@ fn xml_parse_comment(p: &mut XmlParser) -> XmlNode {
             done = true;
         } else {
             let b = p.src.byte_at(p.pos);
-            if b == 13 {
+            if b < 32 && b != 9 && b != 10 && b != 13 {
+                xml_fail(p, &"control character in comment");
+                done = true;
+            } else if b == 13 {
                 out = out + "\n";
                 p.pos = p.pos + 1;
                 if xml_peek(p) == 10 {
@@ -488,7 +506,11 @@ fn xml_parse_pi(p: &mut XmlParser) -> XmlNode {
     // At "<?".
     p.pos = p.pos + 2;
     let target = xml_parse_name(p);
-    if target == "xml" || target == "XML" {
+    if target.len() == 3
+        && (target.byte_at(0) == 120 || target.byte_at(0) == 88)
+        && (target.byte_at(1) == 109 || target.byte_at(1) == 77)
+        && (target.byte_at(2) == 108 || target.byte_at(2) == 76) {
+        // "xml" in any case is reserved (XML 1.0 section 2.6).
         xml_fail(p, &"XML declaration is only allowed at the start");
     }
     var data = "";
@@ -507,8 +529,15 @@ fn xml_parse_pi(p: &mut XmlParser) -> XmlNode {
                 p.pos = p.pos + 2;
                 done = true;
             } else {
-                data = data + p.src.slice(p.pos, p.pos + 1);
-                p.pos = p.pos + 1;
+                let b = p.src.byte_at(p.pos);
+                if b < 32 && b != 9 && b != 10 && b != 13 {
+                    xml_fail(p,
+                        &"control character in processing instruction");
+                    done = true;
+                } else {
+                    data = data + p.src.slice(p.pos, p.pos + 1);
+                    p.pos = p.pos + 1;
+                }
             }
         }
     }
@@ -531,7 +560,10 @@ fn xml_parse_cdata(p: &mut XmlParser) -> XmlNode {
             done = true;
         } else {
             let b = p.src.byte_at(p.pos);
-            if b == 13 {
+            if b < 32 && b != 9 && b != 10 && b != 13 {
+                xml_fail(p, &"control character in CDATA section");
+                done = true;
+            } else if b == 13 {
                 out = out + "\n";
                 p.pos = p.pos + 1;
                 if xml_peek(p) == 10 {
@@ -582,7 +614,7 @@ fn xml_parse_attr_value(p: &mut XmlParser) -> String {
                     p.pos = p.pos + 1;
                 }
             } else {
-                if b < 32 || b == 127 {
+                if b < 32 {
                     xml_fail(p, &"control character in attribute value");
                     done = true;
                 } else {
@@ -733,6 +765,118 @@ fn xml_skip_doctype(p: &mut XmlParser) -> Unit {
         }
     }
 }
+
+// Validate an XML declaration body (between "<?xml" and "?>"):
+// version required ("1." + digits), then optional encoding
+// (a valid encoding name; the input is still treated as UTF-8
+// bytes, see header), then optional standalone yes/no, in that
+// order. "<?xml garbage?>" is rejected.
+fn xml_declaration_ok(body: &String) -> Bool {
+    var pos = 0;
+    var stage = 0;
+    while stage < 3 {
+        var spaces = 0;
+        while pos < body.len() && xml_is_ws(body.byte_at(pos)) {
+            pos = pos + 1;
+            spaces = spaces + 1;
+        }
+        if pos >= body.len() {
+            return stage >= 1;
+        }
+        if spaces == 0 {
+            return false;
+        }
+        var name = "";
+        if stage == 0 {
+            name = "version";
+        } else if stage == 1 {
+            name = "encoding";
+        } else {
+            name = "standalone";
+        }
+        // Optional stages may be skipped: peek at the next name.
+        var name_end = pos;
+        while name_end < body.len()
+            && ((body.byte_at(name_end) >= 97
+                    && body.byte_at(name_end) <= 122)) {
+            name_end = name_end + 1;
+        }
+        let found = body.slice(pos, name_end);
+        if found != name {
+            if stage == 0 {
+                return false;
+            }
+            stage = stage + 1;
+        } else {
+            pos = name_end;
+            while pos < body.len() && xml_is_ws(body.byte_at(pos)) {
+                pos = pos + 1;
+            }
+            if pos >= body.len() || body.byte_at(pos) != 61 {
+                return false;
+            }
+            pos = pos + 1;
+            while pos < body.len() && xml_is_ws(body.byte_at(pos)) {
+                pos = pos + 1;
+            }
+            if pos >= body.len() || (body.byte_at(pos) != 34
+                && body.byte_at(pos) != 39) {
+                return false;
+            }
+            let quote = body.byte_at(pos);
+            pos = pos + 1;
+            let value_start = pos;
+            while pos < body.len() && body.byte_at(pos) != quote {
+                pos = pos + 1;
+            }
+            if pos >= body.len() {
+                return false;
+            }
+            let value = body.slice(value_start, pos);
+            pos = pos + 1;
+            if stage == 0 {
+                if value.len() < 3 || value.byte_at(0) != 49
+                    || value.byte_at(1) != 46 {
+                    return false;
+                }
+                var i = 2;
+                while i < value.len() {
+                    if value.byte_at(i) < 48
+                        || value.byte_at(i) > 57 {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+            } else if stage == 1 {
+                if value.len() == 0 {
+                    return false;
+                }
+                let first = value.byte_at(0);
+                if !((first >= 65 && first <= 90)
+                    || (first >= 97 && first <= 122)) {
+                    return false;
+                }
+                var i = 1;
+                while i < value.len() {
+                    let b = value.byte_at(i);
+                    if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                        || (b >= 48 && b <= 57) || b == 46
+                        || b == 95 || b == 45) {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+            } else if value != "yes" && value != "no" {
+                return false;
+            }
+            stage = stage + 1;
+        }
+    }
+    while pos < body.len() && xml_is_ws(body.byte_at(pos)) {
+        pos = pos + 1;
+    }
+    return pos >= body.len();
+}
 // Parse a complete document; Ok(root element) or Err(message).
 // Prolog/epilog comments and PIs are validated but not returned.
 fn xml_parse(src: &String) -> Result<XmlNode, String> {
@@ -742,15 +886,21 @@ fn xml_parse(src: &String) -> Result<XmlNode, String> {
         && p.src.byte_at(1) == 187 && p.src.byte_at(2) == 191 {
         p.pos = 3;
     }
-    // Optional XML declaration.
+    // Optional XML declaration, grammar-validated.
     if xml_starts_with(&p, &"<?xml")
         && xml_is_ws(xml_peek_at(&p, 5)) {
+        let body_start = p.pos + 5;
         var done = false;
         while !done {
             if p.pos >= p.src.len() {
                 xml_fail(&mut p, &"unterminated XML declaration");
                 done = true;
             } else if xml_starts_with(&p, &"?>") {
+                let body = p.src.slice(body_start, p.pos);
+                if !xml_declaration_ok(&body) {
+                    xml_fail(&mut p,
+                        &"malformed XML declaration");
+                }
                 p.pos = p.pos + 2;
                 done = true;
             } else {
@@ -816,4 +966,319 @@ fn xml_is_valid(src: &String) -> Bool {
         Ok(v) => true,
         Err(e) => false
     };
+}
+
+// ---------- Deepen wave 9 additions ----------
+fn xml_remove_attr(node: &mut XmlNode, name: &String) -> Bool {
+    if node.kind != XML_ELEMENT {
+        return false;
+    }
+    var i = 0;
+    while i < node.attr_keys.len() {
+        if node.attr_keys[i] == name {
+            node.attr_keys.remove(i);
+            node.attr_values.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// ElementTree-style path search, subset: steps separated by
+// "/", a leading "//" or a "//" step searches all descendants,
+// "*" matches any element, and a step may carry one predicate
+// "[@attr='value']" or "[n]" (1-based position among matching
+// siblings). The first step matches against the node's children
+// (or descendants after "//"); the node itself is not matched.
+// Returns clones in document order; an unparseable path gives
+// an empty list.
+fn xml_path_step_ok(step: &String) -> Bool {
+    return step.len() > 0;
+}
+fn xml_find_path_into(node: &XmlNode, steps: &List<String>,
+        at: Int, out: &mut List<XmlNode>) -> Unit {
+    if at >= steps.len() {
+        out.push(xml_clone(node));
+        return;
+    }
+    let step = &steps[at];
+    if step == "//" {
+        // Descendant-or-self, then continue with the next step.
+        xml_find_path_into(node, steps, at + 1, out);
+        var i = 0;
+        while i < node.children.len() {
+            if node.children[i].kind == XML_ELEMENT {
+                xml_find_path_into(&node.children[i], steps, at,
+                    out);
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    // Parse name + optional predicate.
+    var name = step.slice(0, step.len());
+    var pred_attr = "";
+    var pred_value = "";
+    var pred_index = 0;
+    var has_pred = false;
+    var bracket = 0 - 1;
+    var bi = 0;
+    while bi < step.len() {
+        if step.byte_at(bi) == 91 {
+            bracket = bi;
+            bi = step.len();
+        } else {
+            bi = bi + 1;
+        }
+    }
+    if bracket >= 0 {
+        if step.byte_at(step.len() - 1) != 93 {
+            return;
+        }
+        name = step.slice(0, bracket);
+        let pred = step.slice(bracket + 1, step.len() - 1);
+        if pred.len() > 0 && pred.byte_at(0) == 64 {
+            var eq = 0 - 1;
+            var ei = 0;
+            while ei < pred.len() {
+                if pred.byte_at(ei) == 61 {
+                    eq = ei;
+                    ei = pred.len();
+                } else {
+                    ei = ei + 1;
+                }
+            }
+            if eq < 0 {
+                return;
+            }
+            pred_attr = pred.slice(1, eq);
+            var raw = pred.slice(eq + 1, pred.len());
+            if raw.len() >= 2
+                && (raw.byte_at(0) == 39 || raw.byte_at(0) == 34)
+                && raw.byte_at(raw.len() - 1) == raw.byte_at(0) {
+                raw = raw.slice(1, raw.len() - 1);
+            }
+            pred_value = raw;
+            has_pred = true;
+        } else {
+            var value = 0;
+            var di = 0;
+            if pred.len() == 0 {
+                return;
+            }
+            while di < pred.len() {
+                if pred.byte_at(di) < 48 || pred.byte_at(di) > 57 {
+                    return;
+                }
+                value = value * 10 + (pred.byte_at(di) - 48);
+                di = di + 1;
+            }
+            pred_index = value;
+            has_pred = true;
+        }
+    }
+    var matched = 0;
+    var i = 0;
+    while i < node.children.len() {
+        let child = &node.children[i];
+        if child.kind == XML_ELEMENT
+            && (name == "*" || child.name == name) {
+            var ok = true;
+            if has_pred && pred_attr.len() > 0 {
+                ok = false;
+                match xml_attr(child, &pred_attr) {
+                    Some(v) => { ok = v == pred_value; },
+                    None => { ok = false; }
+                };
+            }
+            if ok {
+                matched = matched + 1;
+                if pred_index == 0 || matched == pred_index {
+                    xml_find_path_into(child, steps, at + 1, out);
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+fn xml_find_path(node: &XmlNode, path: &String) -> List<XmlNode> {
+    var steps: List<String> = [];
+    var rest = path.slice(0, path.len());
+    if rest.len() >= 2 && rest.slice(0, 2) == "//" {
+        steps.push("//");
+        rest = rest.slice(2, rest.len());
+    } else if rest.len() >= 1 && rest.byte_at(0) == 47 {
+        rest = rest.slice(1, rest.len());
+    }
+    var start = 0;
+    var i = 0;
+    while i <= rest.len() {
+        if i == rest.len() || rest.byte_at(i) == 47 {
+            let step = rest.slice(start, i);
+            if step.len() == 0 {
+                // "//" inside the path.
+                if i < rest.len() {
+                    steps.push("//");
+                }
+            } else {
+                steps.push(step);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var out: List<XmlNode> = [];
+    if steps.len() > 0 {
+        xml_find_path_into(node, &steps, 0, &mut out);
+    }
+    return out;
+}
+// Serialise only when the tree is well-formed enough to
+// re-parse to itself: valid names, no "--" or trailing "-" in
+// comments, no "?>" in PI data, PI target not "xml" (any case),
+// and no invalid XML characters in text/attribute values.
+// None otherwise (xml_serialize itself stays total).
+fn xml_node_serializable(node: &XmlNode) -> Bool {
+    var i = 0;
+    while i < node.text.len() {
+        let b = node.text.byte_at(i);
+        if b < 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if node.kind == XML_COMMENT {
+        if node.text.len() > 0
+            && node.text.byte_at(node.text.len() - 1) == 45 {
+            return false;
+        }
+        i = 0;
+        while i + 1 < node.text.len() {
+            if node.text.byte_at(i) == 45
+                && node.text.byte_at(i + 1) == 45 {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if node.kind == XML_PI {
+        if node.name.len() == 0 {
+            return false;
+        }
+        if node.name.len() == 3
+            && (node.name.byte_at(0) == 120
+                || node.name.byte_at(0) == 88)
+            && (node.name.byte_at(1) == 109
+                || node.name.byte_at(1) == 77)
+            && (node.name.byte_at(2) == 108
+                || node.name.byte_at(2) == 76) {
+            return false;
+        }
+        i = 0;
+        while i + 1 < node.text.len() {
+            if node.text.byte_at(i) == 63
+                && node.text.byte_at(i + 1) == 62 {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if node.kind != XML_ELEMENT {
+        return true;
+    }
+    if node.name.len() == 0 {
+        return false;
+    }
+    var colons = 0;
+    i = 0;
+    while i < node.name.len() {
+        let b = node.name.byte_at(i);
+        if i == 0 {
+            if !xml_is_name_start(b) {
+                return false;
+            }
+        } else if !xml_is_name_char(b) {
+            return false;
+        }
+        if b == 58 {
+            colons = colons + 1;
+        }
+        i = i + 1;
+    }
+    if colons > 1 || node.name.byte_at(0) == 58
+        || node.name.byte_at(node.name.len() - 1) == 58 {
+        return false;
+    }
+    i = 0;
+    while i < node.attr_keys.len() {
+        var j = 0;
+        while j < node.attr_values[i].len() {
+            let b = node.attr_values[i].byte_at(j);
+            if b < 32 && b != 9 && b != 10 && b != 13 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < node.children.len() {
+        if !xml_node_serializable(&node.children[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn xml_serialize_checked(node: &XmlNode) -> Option<String> {
+    if !xml_node_serializable(node) {
+        return Option::None;
+    }
+    return Option::Some(xml_serialize(node));
+}
+// Pretty-print with two-space indent. Only element-only content
+// is indented; mixed/text content is serialised inline so the
+// text is never altered.
+fn xml_pretty_at(node: &XmlNode, depth: Int) -> String {
+    var indent = "";
+    var i = 0;
+    while i < depth {
+        indent = indent + "  ";
+        i = i + 1;
+    }
+    if node.kind != XML_ELEMENT {
+        return indent + xml_serialize(node);
+    }
+    var element_only = node.children.len() > 0;
+    i = 0;
+    while i < node.children.len() {
+        if node.children[i].kind == XML_TEXT
+            || node.children[i].kind == XML_CDATA {
+            element_only = false;
+        }
+        i = i + 1;
+    }
+    if !element_only {
+        return indent + xml_serialize(node);
+    }
+    var out = indent + "<" + &node.name;
+    i = 0;
+    while i < node.attr_keys.len() {
+        out = out + " " + &node.attr_keys[i] + "=\""
+            + xml_escape_attr(&node.attr_values[i]) + "\"";
+        i = i + 1;
+    }
+    out = out + ">\n";
+    i = 0;
+    while i < node.children.len() {
+        out = out + xml_pretty_at(&node.children[i], depth + 1)
+            + "\n";
+        i = i + 1;
+    }
+    return out + indent + "</" + &node.name + ">";
+}
+fn xml_serialize_pretty(node: &XmlNode) -> String {
+    return xml_pretty_at(node, 0) + "\n";
 }

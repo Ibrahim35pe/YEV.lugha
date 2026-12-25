@@ -23,12 +23,16 @@
 // exponent magnitude at parse time at 1000000, so a hostile literal
 // cannot force an unbounded allocation in to_string.
 
+import "text.yev";
+
 const DECIMAL_ROUND_HALF_EVEN: Int = 0;
 const DECIMAL_ROUND_HALF_UP: Int = 1;
 const DECIMAL_ROUND_DOWN: Int = 2;
 const DECIMAL_ROUND_UP: Int = 3;
 const DECIMAL_ROUND_FLOOR: Int = 4;
 const DECIMAL_ROUND_CEILING: Int = 5;
+const DECIMAL_ROUND_HALF_DOWN: Int = 6;
+const DECIMAL_ROUND_05UP: Int = 7;
 
 struct Decimal {
     sign: Int,
@@ -610,6 +614,15 @@ fn decimal_should_round_up(mode: Int, sign: Int, kept_last: Int,
     if mode == DECIMAL_ROUND_HALF_UP {
         return first_dropped >= 5;
     }
+    if mode == DECIMAL_ROUND_HALF_DOWN {
+        return first_dropped > 5
+            || (first_dropped == 5 && rest_nonzero);
+    }
+    if mode == DECIMAL_ROUND_05UP {
+        // Python ROUND_05UP: round away from zero when the last
+        // kept digit is 0 or 5 (and anything was dropped).
+        return kept_last == 0 || kept_last == 5;
+    }
     // HALF_EVEN (and any unknown mode): > half up, < half down,
     // exactly half to the even neighbour.
     if first_dropped > 5 {
@@ -624,7 +637,7 @@ fn decimal_should_round_up(mode: Int, sign: Int, kept_last: Int,
     return kept_last % 2 == 1;
 }
 fn decimal_mode_valid(mode: Int) -> Bool {
-    return mode >= 0 && mode <= 5;
+    return mode >= 0 && mode <= 7;
 }
 // Round d to the given exponent (Python quantize): quantize to exp -2
 // keeps cents. None for an invalid mode or an exponent shift so large
@@ -788,12 +801,12 @@ fn decimal_pow_int(d: &Decimal, n: Int, precision: Int, mode: Int) -> Option<Dec
     if n == 0 {
         return Option::Some(decimal_from_int(1));
     }
+    if n > 100000 || n < 0 - 100000 {
+        return Option::None;
+    }
     var e = n;
     if e < 0 {
         e = 0 - e;
-    }
-    if e > 100000 {
-        return Option::None;
     }
     var result = decimal_from_int(1);
     var base = decimal_clone(d);
@@ -821,7 +834,13 @@ fn decimal_sqrt(d: &Decimal, precision: Int, mode: Int) -> Option<Decimal> {
         return Option::None;
     }
     if d.sign == 0 {
-        return Option::Some(decimal_zero());
+        var zero_exp = d.exp / 2;
+        if d.exp < 0 && d.exp % 2 != 0 {
+            zero_exp = zero_exp - 1;
+        }
+        return Option::Some(Decimal {
+            sign: 0, digits: "0", exp: zero_exp
+        });
     }
     // Work at guard precision, then round once at the end.
     let work = precision + 10;
@@ -933,36 +952,106 @@ fn decimal_is_integer(d: &Decimal) -> Bool {
     }
     return true;
 }
-// Approximate Float value (may overflow to infinity / underflow to 0
-// for extreme exponents, like float(Decimal) in Python).
+// Correctly rounded Float value (round-to-nearest-even, exactly
+// float(Decimal) in Python, including subnormals and overflow to
+// Infinity), via std/text's exact decimal conversion. At most
+// 1100 significant digits are passed on; dropped nonzero digits
+// set the sticky bit, which is exact for midpoint comparisons.
 fn decimal_to_float(d: &Decimal) -> Float {
     if d.sign == 0 {
         return 0.0;
     }
-    var value = 0.0;
-    var i = 0;
-    let take = if d.digits.len() < 19 { d.digits.len() } else { 19 };
-    while i < take {
-        value = value * 10.0 + toFloat(d.digits.byte_at(i) - 48);
-        i = i + 1;
-    }
-    var exp = d.exp + (d.digits.len() - take);
-    while exp > 0 {
-        value = value * 10.0;
-        exp = exp - 1;
-        if value * 2.0 == value {
-            exp = 0;
+    var digits = d.digits.slice(0, d.digits.len());
+    var exp = d.exp;
+    var sticky = false;
+    if digits.len() > 1100 {
+        var j = 1100;
+        while j < digits.len() {
+            if digits.byte_at(j) != 48 {
+                sticky = true;
+            }
+            j = j + 1;
         }
+        exp = exp + (digits.len() - 1100);
+        digits = digits.slice(0, 1100);
     }
-    while exp < 0 {
-        value = value / 10.0;
-        exp = exp + 1;
-        if value == 0.0 {
-            exp = 0;
-        }
-    }
+    let value = text_decimal_to_float(&digits, exp, sticky);
     if d.sign < 0 {
         return 0.0 - value;
     }
     return value;
+}
+
+// ---------- Deepen wave 9 additions ----------
+// Floor division and modulo: the quotient rounds toward
+// negative infinity and the remainder takes the divisor's sign
+// (like Python int // and %). Note Python's Decimal // and %
+// truncate instead; decimal_rem matches those. Both exact; None
+// when b is zero. The quotient is an integer Decimal.
+fn decimal_floor_div(a: &Decimal, b: &Decimal) -> Option<Decimal> {
+    if b.sign == 0 {
+        return Option::None;
+    }
+    let shift = a.exp - b.exp;
+    var num = a.digits.slice(0, a.digits.len());
+    var den = b.digits.slice(0, b.digits.len());
+    if a.sign == 0 {
+        num = "0";
+    }
+    if shift >= 0 {
+        num = num + decimal_zeros(shift);
+    } else {
+        den = den + decimal_zeros(0 - shift);
+    }
+    let (q_digits, rem_digits) = decimal_digits_divmod(&num, &den);
+    var q = decimal_make(a.sign * b.sign, &q_digits, 0);
+    if a.sign != 0 && a.sign != b.sign && rem_digits != "0" {
+        let one = decimal_from_int(1);
+        q = decimal_sub(&q, &one);
+    }
+    return Option::Some(q);
+}
+fn decimal_mod(a: &Decimal, b: &Decimal) -> Option<Decimal> {
+    if b.sign == 0 {
+        return Option::None;
+    }
+    var q = decimal_zero();
+    match decimal_floor_div(a, b) {
+        Some(v) => { q = v; },
+        None => { return Option::None; }
+    };
+    let product = decimal_mul(&q, b);
+    return Option::Some(decimal_sub(a, &product));
+}
+// Round to an integral value (Python to_integral_value) with the
+// given mode; the result exponent is 0. None for a bad mode.
+fn decimal_to_integral(d: &Decimal, mode: Int) -> Option<Decimal> {
+    return decimal_quantize(d, 0, mode);
+}
+// Multiply by 10^n exactly by adjusting the exponent (Python
+// scaleb, without context rounding). n may be any Int whose
+// addition to the exponent does not overflow; saturates the
+// exponent shift at +-1000000 like the parser cap.
+fn decimal_scaleb(d: &Decimal, n: Int) -> Decimal {
+    var shift = n;
+    if shift > 1000000 {
+        shift = 1000000;
+    }
+    if shift < 0 - 1000000 {
+        shift = 0 - 1000000;
+    }
+    var out = decimal_clone(d);
+    out.exp = out.exp + shift;
+    return out;
+}
+// Copy with the sign of other (Python copy_sign); zero takes the
+// sign as a signed zero internally only through sign field of a
+// nonzero value -- a zero result stays sign 0 (no negative zero
+// in this unit, see header).
+fn decimal_copy_sign(d: &Decimal, other: &Decimal) -> Decimal {
+    var out = decimal_abs(d);
+    if other.sign < 0 && out.sign != 0 {
+        out.sign = 0 - 1;
+    }
+    return out;
 }

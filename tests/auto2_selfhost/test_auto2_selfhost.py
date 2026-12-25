@@ -657,9 +657,11 @@ fn main() -> Int { let e: E = E::B(7);
     h.compile_subset_reject("or-pattern different paths", POINT + """
 fn main() -> Int { let p: Point = Point { x: 1, y: 2 };
     return match p { Point { x: v, y: _ } | Point { x: _, y: v } => v }; }""")
-    h.compile_subset_reject("tuple pattern let", POINT + """
+    # Wave 9: tuples landed in the self compiler; this former subset
+    # limit is now a valid differential case (exit code 3 + 4).
+    h.compile_run_both("tuple pattern let", POINT + """
 fn main() -> Int { let pair: (Int, Point) = (3, Point { x: 4, y: 5 });
-    let (a, Point { x, .. }) = pair; return a + x; }""")
+    let (a, Point { x, .. }) = pair; return a + x; }""", "", 7)
 
 
 def regression_tests(h):

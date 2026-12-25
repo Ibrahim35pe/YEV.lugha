@@ -122,13 +122,20 @@ fn csv_parse(s: &String) -> Result<List<List<String> >, String> {
     return Result::Ok(rows);
 }
 // Parse one record (a trailing LF/CRLF is ignored). Empty input is
-// one empty field, matching a blank line.
+// one empty field, matching a blank line. Input holding more than
+// one record is an Err, never silently truncated to the first row
+// (a quoted field may still contain newlines).
 fn csv_parse_line(s: &String) -> Result<List<String>, String> {
     let parsed: Result<List<List<String> >, String> = csv_parse(s);
     var result: Result<List<String>, String> = Result::Err("unreachable");
     match parsed {
         Ok(rows) => {
             var out: List<String> = [];
+            if rows.len() > 1 {
+                result = Result::Err(
+                    "expected a single record, found more");
+                return result;
+            }
             if rows.len() == 0 {
                 out.push("");
             } else {
@@ -597,4 +604,126 @@ fn csv_sniff_delimiter(s: &String) -> Int {
         c = c + 1;
     }
     return best_delim;
+}
+
+// ---------- Deepen wave 9 additions ----------
+const CSV_QUOTE_MINIMAL: Int = 0;
+const CSV_QUOTE_ALL: Int = 1;
+const CSV_QUOTE_NONNUMERIC: Int = 2;
+const CSV_QUOTE_NONE: Int = 3;
+
+fn csv_field_is_number(s: &String) -> Bool {
+    // Python float() shape, for QUOTE_NONNUMERIC: optional sign,
+    // digits with optional fraction/exponent, or inf/nan.
+    var i = 0;
+    if i < s.len() && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
+        i = i + 1;
+    }
+    let rest = s.slice(i, s.len());
+    if rest == "inf" || rest == "infinity" || rest == "nan"
+        || rest == "INF" || rest == "Infinity" || rest == "NaN" {
+        return true;
+    }
+    var digits = 0;
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if i < s.len() && s.byte_at(i) == 46 {
+        i = i + 1;
+        while i < s.len() && s.byte_at(i) >= 48
+            && s.byte_at(i) <= 57 {
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < s.len() && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
+        i = i + 1;
+        if i < s.len() && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
+            i = i + 1;
+        }
+        var exp_digits = 0;
+        while i < s.len() && s.byte_at(i) >= 48
+            && s.byte_at(i) <= 57 {
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 {
+            return false;
+        }
+    }
+    return i == s.len();
+}
+fn csv_quote_field(s: &String) -> String {
+    var pieces: List<String> = ["\""];
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 34 {
+            pieces.push("\"\"");
+            i = i + 1;
+        } else {
+            let start = i;
+            while i < s.len() && s.byte_at(i) != 34 {
+                i = i + 1;
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    pieces.push("\"");
+    return csv_join_pieces(pieces);
+}
+// Format with a Python csv quoting mode and a chosen line
+// terminator ("\n" or "\r\n" for RFC 4180). QUOTE_NONE rejects
+// (Err) any field containing the delimiter, a quote, CR or LF
+// instead of escaping it. Err on an unknown mode, a terminator
+// other than LF/CRLF, or a zero-field row.
+fn csv_format_quoting(rows: &List<List<String> >, mode: Int,
+                      terminator: &String)
+                      -> Result<String, String> {
+    if mode < 0 || mode > 3 {
+        return Result::Err("unknown quoting mode");
+    }
+    if terminator != "\n" && terminator != "\r\n" {
+        return Result::Err("terminator must be LF or CRLF");
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < rows.len() {
+        if rows[i].len() == 0 {
+            return Result::Err("cannot format a row with no fields");
+        }
+        var j = 0;
+        while j < rows[i].len() {
+            if j > 0 {
+                pieces.push(",");
+            }
+            let field = &rows[i][j];
+            if mode == CSV_QUOTE_ALL {
+                pieces.push(csv_quote_field(field));
+            } else if mode == CSV_QUOTE_NONNUMERIC
+                && !csv_field_is_number(field) {
+                pieces.push(csv_quote_field(field));
+            } else if mode == CSV_QUOTE_NONE {
+                if csv_needs_quotes(field) {
+                    return Result::Err(
+                        "field needs quoting under QUOTE_NONE");
+                }
+                pieces.push(field.slice(0, field.len()));
+            } else {
+                pieces.push(csv_escape_field(field));
+            }
+            j = j + 1;
+        }
+        pieces.push(terminator.slice(0, terminator.len()));
+        i = i + 1;
+    }
+    return Result::Ok(csv_join_pieces(pieces));
+}
+// RFC 4180 line endings (CRLF), minimal quoting.
+fn csv_format_crlf(rows: &List<List<String> >)
+                   -> Result<String, String> {
+    return csv_format_quoting(rows, CSV_QUOTE_MINIMAL, &"\r\n");
 }

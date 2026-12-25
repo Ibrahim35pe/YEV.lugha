@@ -46,6 +46,11 @@ const PHOTO_ACCESS_NONE: Int = 0;
 const PHOTO_ACCESS_LIMITED: Int = 1;
 const PHOTO_ACCESS_FULL: Int = 2;
 
+// Largest plausible photo side. Far beyond any real sensor
+// (a 100000px side is a 10-gigapixel square), and it keeps
+// width*height*bytes-per-pixel far from Int overflow.
+const PHOTO_MAX_DIMENSION: Int = 100000;
+
 struct PhotoMeta {
     id: String,
     width: Int,
@@ -182,6 +187,27 @@ fn photo_meta_new(id: &String, width: Int, height: Int,
                   format: Int, orientation: Int, bytes: Int,
                   taken_at: Int, hash: &String,
                   tags: List<String>) -> PhotoMeta {
+    // Normalise tags at construction: blanks dropped,
+    // duplicates removed (first occurrence wins), so tag
+    // queries and counts cannot double-count one tag.
+    var clean: List<String> = [];
+    var i = 0;
+    while i < tags.len() {
+        if !photo_is_blank(&tags[i]) {
+            var seen = false;
+            var j = 0;
+            while j < clean.len() {
+                if clean[j] == tags[i] {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                clean.push(photo_copy(&tags[i]));
+            }
+        }
+        i = i + 1;
+    }
     return PhotoMeta {
         id: photo_copy(id),
         width: width,
@@ -191,11 +217,13 @@ fn photo_meta_new(id: &String, width: Int, height: Int,
         bytes: bytes,
         taken_at: taken_at,
         hash: photo_copy(hash),
-        tags: tags
+        tags: clean
     };
 }
 fn photo_is_valid(m: &PhotoMeta) -> Bool {
-    if photo_is_blank(&m.id) || m.width <= 0 || m.height <= 0 {
+    if photo_is_blank(&m.id) || m.width <= 0 || m.height <= 0
+        || m.width > PHOTO_MAX_DIMENSION
+        || m.height > PHOTO_MAX_DIMENSION {
         return false;
     }
     if m.format < PHOTO_FORMAT_JPEG || m.format > PHOTO_FORMAT_WEBP {
@@ -204,7 +232,9 @@ fn photo_is_valid(m: &PhotoMeta) -> Bool {
     if m.orientation < 1 || m.orientation > 8 {
         return false;
     }
-    if m.bytes < 0 || m.taken_at < 0 {
+    // A real encoded photo occupies bytes; 0 is a placeholder
+    // or a failed write, not a photo.
+    if m.bytes <= 0 || m.taken_at < 0 {
         return false;
     }
     return true;
@@ -218,8 +248,14 @@ fn photo_effective_size(m: &PhotoMeta) -> PhotoSize {
     }
     return PhotoSize { width: m.width, height: m.height };
 }
-// Clockwise rotation to apply for display, per EXIF: 1,2 -> 0;
-// 3,4 -> 180; 5,6 -> 90; 7,8 -> 270. Invalid orientation -> -1.
+// Clockwise rotation to apply for display, per EXIF, in the
+// mirror-then-rotate convention (apply photo_is_mirrored's
+// horizontal flip first, then rotate clockwise by this many
+// degrees; the composition equals photo_orient_point for all
+// eight orientations): 1,2 -> 0; 3,4 -> 180; 6,7 -> 90;
+// 5,8 -> 270. Note 5 and 7: 5 is mirror + 270 CW and 7 is
+// mirror + 90 CW -- swapping them transposes mirrored photos
+// the wrong way. Invalid orientation -> -1.
 fn photo_rotation_deg(orientation: Int) -> Int {
     if orientation == 1 || orientation == 2 {
         return 0;
@@ -227,10 +263,10 @@ fn photo_rotation_deg(orientation: Int) -> Int {
     if orientation == 3 || orientation == 4 {
         return 180;
     }
-    if orientation == 5 || orientation == 6 {
+    if orientation == 6 || orientation == 7 {
         return 90;
     }
-    if orientation == 7 || orientation == 8 {
+    if orientation == 5 || orientation == 8 {
         return 270;
     }
     return 0 - 1;
@@ -242,14 +278,15 @@ fn photo_is_mirrored(orientation: Int) -> Bool {
         || orientation == 5 || orientation == 7;
 }
 fn photo_megapixels_milli(width: Int, height: Int) -> Int {
-    if width <= 0 || height <= 0 {
+    if width <= 0 || height <= 0
+        || width > 100000000 || height > 100000000 {
         return 0;
     }
     return width * height / 1000;
 }
 // Width/height in milli-units (4:3 -> 1333, 16:9 -> 1777).
 fn photo_aspect_milli(width: Int, height: Int) -> Int {
-    if width <= 0 || height <= 0 {
+    if width <= 0 || height <= 0 || width > 1000000000000 {
         return 0;
     }
     return width * 1000 / height;
@@ -259,6 +296,9 @@ fn photo_is_portrait(m: &PhotoMeta) -> Bool {
     return size.height > size.width;
 }
 fn photo_has_tag(m: &PhotoMeta, tag: &String) -> Bool {
+    if photo_is_blank(tag) {
+        return false;
+    }
     var i = 0;
     while i < m.tags.len() {
         if m.tags[i] == tag {
@@ -278,7 +318,8 @@ fn photo_has_tag(m: &PhotoMeta, tag: &String) -> Bool {
 // PNG nearly does. Returns -1 for invalid inputs.
 fn photo_estimate_bytes(width: Int, height: Int, format: Int,
                         quality: Int) -> Int {
-    if width <= 0 || height <= 0 || quality < 1 || quality > 100 {
+    if width <= 0 || height <= 0 || quality < 1 || quality > 100
+        || width > 10000000 || height > 10000000 {
         return 0 - 1;
     }
     var milli_bpp = 0;
@@ -301,7 +342,13 @@ fn photo_estimate_bytes(width: Int, height: Int, format: Int,
         // Quality 1 still costs a floor of 10% of the q100 size.
         scaled = milli_bpp * (10 + quality * 90 / 100) / 100;
     }
-    return width * height * scaled / 1000;
+    let estimate = width * height * scaled / 1000;
+    // A valid image never encodes to 0 bytes (headers alone
+    // exceed that); floor the planning figure at 1.
+    if estimate < 1 {
+        return 1;
+    }
+    return estimate;
 }
 // Largest size with the source aspect that fits the box. Without
 // allow_upscale a source already inside the box keeps its size
@@ -309,7 +356,9 @@ fn photo_estimate_bytes(width: Int, height: Int, format: Int,
 // for valid inputs; invalid inputs give 0x0.
 fn photo_fit_size(width: Int, height: Int, max_w: Int, max_h: Int,
                    allow_upscale: Bool) -> PhotoSize {
-    if width <= 0 || height <= 0 || max_w <= 0 || max_h <= 0 {
+    if width <= 0 || height <= 0 || max_w <= 0 || max_h <= 0
+        || width > 100000000 || height > 100000000
+        || max_w > 100000000 || max_h > 100000000 {
         return PhotoSize { width: 0, height: 0 };
     }
     if !allow_upscale && width <= max_w && height <= max_h {
@@ -341,7 +390,9 @@ fn photo_thumbnail_size(m: &PhotoMeta, max_w: Int,
 // Scale by milli-factor (500 = half size), at least 1x1.
 fn photo_scaled_size(width: Int, height: Int,
                       scale_milli: Int) -> PhotoSize {
-    if width <= 0 || height <= 0 || scale_milli <= 0 {
+    if width <= 0 || height <= 0 || scale_milli <= 0
+        || width > 100000000 || height > 100000000
+        || scale_milli > 1000000 {
         return PhotoSize { width: 0, height: 0 };
     }
     var w = width * scale_milli / 1000;
@@ -359,7 +410,11 @@ fn photo_scaled_size(width: Int, height: Int,
 // must check, an empty crop is never silently widened.
 fn photo_crop_clamp(width: Int, height: Int, x: Int, y: Int,
                     w: Int, h: Int) -> PhotoRect {
-    if width <= 0 || height <= 0 || w <= 0 || h <= 0 {
+    if width <= 0 || height <= 0 || w <= 0 || h <= 0
+        || width > 1000000000 || height > 1000000000
+        || w > 1000000000 || h > 1000000000
+        || x > 1000000000 || x < 0 - 1000000000
+        || y > 1000000000 || y < 0 - 1000000000 {
         return PhotoRect { x: 0, y: 0, w: 0, h: 0 };
     }
     var sx = x;
@@ -598,8 +653,13 @@ fn photo_selection_contains(sel: &PhotoSelection,
 // Select a photo that exists in the library. Selecting twice is a
 // duplicate, exceeding the declared maximum is PHOTO_LIMIT, and
 // an unknown id is PHOTO_NOT_FOUND -- three different UI stories.
+// With no access the library is not readable at all, so
+// selecting from it is PHOTO_DENIED even for a held record.
 fn photo_select(sel: &mut PhotoSelection, lib: &PhotoLibrary,
                 id: &String) -> Int {
+    if lib.access == PHOTO_ACCESS_NONE {
+        return PHOTO_DENIED;
+    }
     if photo_find(lib, id) < 0 {
         return PHOTO_NOT_FOUND;
     }
@@ -662,6 +722,12 @@ fn photo_selection_clear(sel: &mut PhotoSelection) -> Unit {
 fn photo_picker_finish(access: Int, os_outcome: Int,
                        picked_count: Int,
                        max_pick: Int) -> PhotoPickResult {
+    // An out-of-range access level or a negative pick count is
+    // a broken adapter report, whatever outcome it claims.
+    if access < PHOTO_ACCESS_NONE || access > PHOTO_ACCESS_FULL
+        || picked_count < 0 {
+        return PhotoPickResult { outcome: PHOTO_INVALID, picked: 0 };
+    }
     if os_outcome == PHOTO_CANCELLED {
         return PhotoPickResult { outcome: PHOTO_CANCELLED,
                                  picked: 0 };
@@ -761,5 +827,40 @@ fn photo_orient_point(orientation: Int, w: Int, h: Int,
     out.push(dy);
     out.push(dw);
     out.push(dh);
+    return out;
+}
+// Inverse of photo_orient_point: map a point in displayed
+// pixels (a tap, a crop corner in the UI) back to stored
+// pixels. `w`/`h` are the stored size; the display size is
+// derived from the orientation. Returns [x, y] in stored
+// coordinates; invalid orientation/size/point -> empty list.
+// Round-trips exactly with photo_orient_point for all eight
+// orientations.
+fn photo_orient_inverse_point(orientation: Int, w: Int, h: Int,
+                              dx: Int, dy: Int) -> List<Int> {
+    if orientation < 1 || orientation > 8 || w <= 0 || h <= 0 {
+        return [];
+    }
+    var dw = w;
+    var dh = h;
+    if orientation >= 5 {
+        dw = h;
+        dh = w;
+    }
+    if dx < 0 || dx >= dw || dy < 0 || dy >= dh {
+        return [];
+    }
+    var x = dx;
+    var y = dy;
+    if orientation == 2 { x = w - 1 - dx; }
+    if orientation == 3 { x = w - 1 - dx; y = h - 1 - dy; }
+    if orientation == 4 { y = h - 1 - dy; }
+    if orientation == 5 { x = dy; y = dx; }
+    if orientation == 6 { x = dy; y = h - 1 - dx; }
+    if orientation == 7 { x = w - 1 - dy; y = h - 1 - dx; }
+    if orientation == 8 { x = w - 1 - dy; y = dx; }
+    var out: List<Int> = [];
+    out.push(x);
+    out.push(y);
     return out;
 }

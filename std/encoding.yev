@@ -927,3 +927,374 @@ fn base58_decode(s: &String) -> Option<String> {
         None => Option::None
     };
 }
+
+// ---------- Deepen wave 9 additions ----------
+// --- Base32hex (RFC 4648 section 7, alphabet 0-9A-V) ---
+fn base32hex_encode_bytes(bytes: &List<Int>) -> Option<String> {
+    if !encoding_bytes_valid(bytes) {
+        return Option::None;
+    }
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        var acc = 0;
+        var count = 0;
+        while count < 5 && i + count < bytes.len() {
+            acc = acc * 256 + bytes[i + count];
+            count = count + 1;
+        }
+        var chars = 8;
+        if count == 1 {
+            chars = 2;
+        } else if count == 2 {
+            chars = 4;
+        } else if count == 3 {
+            chars = 5;
+        } else if count == 4 {
+            chars = 7;
+        }
+        let total_bits = count * 8;
+        var group = "";
+        var c = 0;
+        while c < 8 {
+            if c < chars {
+                let shift = total_bits - 5 * (c + 1);
+                var value = 0;
+                if shift >= 0 {
+                    value = (acc / encoding_pow2(shift)) % 32;
+                } else {
+                    value = (acc * encoding_pow2(0 - shift)) % 32;
+                }
+                group += alphabet.slice(value, value + 1);
+            } else {
+                group += "=";
+            }
+            c = c + 1;
+        }
+        pieces.push(group);
+        i = i + count;
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+fn base32hex_encode(s: &String) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return match base32hex_encode_bytes(&bytes) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn encoding_b32hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 86 {
+        return b - 65 + 10;
+    }
+    return 0 - 1;
+}
+// Strict decode, same canonical padding/pad-bit rules as base32.
+fn base32hex_decode_bytes(s: &String) -> Option<List<Int> > {
+    if s.len() % 8 != 0 {
+        return Option::None;
+    }
+    var padding = 0;
+    var i = s.len() - 1;
+    var counting = true;
+    while counting && i >= 0 {
+        if s.byte_at(i) == 61 {
+            padding = padding + 1;
+            i = i - 1;
+        } else {
+            counting = false;
+        }
+    }
+    if padding != 0 && padding != 1 && padding != 3 && padding != 4
+        && padding != 6 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var pos = 0;
+    while pos < s.len() {
+        let is_last = pos + 8 == s.len();
+        var group_pad = 0;
+        if is_last {
+            group_pad = padding;
+        }
+        var acc = 0;
+        var c = 0;
+        while c < 8 {
+            let b = s.byte_at(pos + c);
+            if c >= 8 - group_pad {
+                if b != 61 {
+                    return Option::None;
+                }
+                acc = acc * 32;
+            } else {
+                let v = encoding_b32hex_value(b);
+                if v < 0 {
+                    return Option::None;
+                }
+                acc = acc * 32 + v;
+            }
+            c = c + 1;
+        }
+        var bytes_here = 5;
+        var pad_bits = 0;
+        if group_pad == 6 {
+            bytes_here = 1;
+            pad_bits = 2;
+        } else if group_pad == 4 {
+            bytes_here = 2;
+            pad_bits = 4;
+        } else if group_pad == 3 {
+            bytes_here = 3;
+            pad_bits = 1;
+        } else if group_pad == 1 {
+            bytes_here = 4;
+            pad_bits = 3;
+        }
+        if pad_bits > 0
+            && (acc / encoding_pow2(5 * group_pad))
+                % encoding_pow2(pad_bits) != 0 {
+            return Option::None;
+        }
+        var k = 0;
+        while k < bytes_here {
+            let shift = 40 - 8 * (k + 1);
+            out.push((acc / encoding_pow2(shift)) % 256);
+            k = k + 1;
+        }
+        pos = pos + 8;
+    }
+    return Option::Some(out);
+}
+fn base32hex_decode(s: &String) -> Option<String> {
+    return match base32hex_decode_bytes(s) {
+        Some(bytes) => encoding_bytes_to_string(&bytes),
+        None => Option::None
+    };
+}
+// --- Base64 MIME form (RFC 2045): 76-column lines, CRLF ---
+fn base64_encode_mime(s: &String) -> String {
+    let flat = base64_encode(s);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < flat.len() {
+        var end = i + 76;
+        if end > flat.len() {
+            end = flat.len();
+        }
+        pieces.push(flat.slice(i, end));
+        if end < flat.len() {
+            pieces.push("\r\n");
+        }
+        i = end;
+    }
+    if flat.len() > 0 {
+        pieces.push("\r\n");
+    }
+    return encoding_join_pieces(pieces);
+}
+// Decode ignoring ASCII whitespace (space/tab/CR/LF) anywhere;
+// all other strictness (alphabet, padding, pad bits) is the
+// canonical decoder's.
+fn base64_decode_mime(s: &String) -> Option<String> {
+    var pieces: List<String> = [];
+    var i = 0;
+    var run_start = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if i > run_start {
+                pieces.push(s.slice(run_start, i));
+            }
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if s.len() > run_start {
+        pieces.push(s.slice(run_start, s.len()));
+    }
+    let flat = encoding_join_pieces(pieces);
+    return base64_decode(&flat);
+}
+// --- UTF-8 lossy decode (Rust from_utf8_lossy / Python
+// errors="replace"): each maximal invalid subsequence becomes
+// one U+FFFD, following the Unicode substitution policy (the
+// WHATWG/Unicode "maximal subpart" rule). ---
+fn utf8_decode_lossy(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        if b0 < 128 {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        } else {
+            // Determine sequence length and the valid range for
+            // the second byte (rejecting overlong/surrogate/huge).
+            var need = 0;
+            var lo = 128;
+            var hi = 191;
+            if b0 >= 194 && b0 <= 223 {
+                need = 2;
+            } else if b0 >= 224 && b0 <= 239 {
+                need = 3;
+                if b0 == 224 {
+                    lo = 160;
+                }
+                if b0 == 237 {
+                    hi = 159;
+                }
+            } else if b0 >= 240 && b0 <= 244 {
+                need = 4;
+                if b0 == 240 {
+                    lo = 144;
+                }
+                if b0 == 244 {
+                    hi = 143;
+                }
+            }
+            if need == 0 {
+                pieces.push("\u{fffd}");
+                i = i + 1;
+            } else {
+                var valid = 1;
+                if i + 1 < s.len() && s.byte_at(i + 1) >= lo
+                    && s.byte_at(i + 1) <= hi {
+                    valid = 2;
+                    while valid < need && i + valid < s.len()
+                        && s.byte_at(i + valid) >= 128
+                        && s.byte_at(i + valid) <= 191 {
+                        valid = valid + 1;
+                    }
+                }
+                if valid == need {
+                    pieces.push(s.slice(i, i + need));
+                    i = i + need;
+                } else {
+                    pieces.push("\u{fffd}");
+                    i = i + valid;
+                }
+            }
+        }
+    }
+    return encoding_join_pieces(pieces);
+}
+// --- UTF-16 encode/decode ---
+// Encode a (valid UTF-8) string as UTF-16 code units; None when
+// the input is not valid UTF-8. Astral codepoints become
+// surrogate pairs.
+fn utf16_encode_units(s: &String) -> Option<List<Int> > {
+    var cps: List<Int> = [];
+    match utf8_codepoints(s) {
+        Some(v) => { cps = v; },
+        None => { return Option::None; }
+    };
+    var out: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp < 65536 {
+            out.push(cp);
+        } else {
+            let v = cp - 65536;
+            out.push(55296 + v / 1024);
+            out.push(56320 + v % 1024);
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+// Decode UTF-16 code units to a UTF-8 string; None for lone
+// surrogates or units outside 0..65535.
+fn utf16_decode_units(units: &List<Int>) -> Option<String> {
+    var cps: List<Int> = [];
+    var i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if u < 0 || u > 65535 {
+            return Option::None;
+        }
+        if u >= 55296 && u <= 56319 {
+            if i + 1 >= units.len() {
+                return Option::None;
+            }
+            let u2 = units[i + 1];
+            if u2 < 56320 || u2 > 57343 {
+                return Option::None;
+            }
+            cps.push(65536 + (u - 55296) * 1024 + (u2 - 56320));
+            i = i + 2;
+        } else if u >= 56320 && u <= 57343 {
+            return Option::None;
+        } else {
+            cps.push(u);
+            i = i + 1;
+        }
+    }
+    return utf8_from_codepoints(&cps);
+}
+// Byte forms with explicit endianness (no BOM is written or
+// expected; a BOM in the input decodes to U+FEFF, like Python's
+// utf-16-le/be codecs).
+fn utf16le_encode(s: &String) -> Option<String> {
+    var units: List<Int> = [];
+    match utf16_encode_units(s) {
+        Some(v) => { units = v; },
+        None => { return Option::None; }
+    };
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < units.len() {
+        bytes.push(units[i] % 256);
+        bytes.push(units[i] / 256);
+        i = i + 1;
+    }
+    return encoding_bytes_to_string(&bytes);
+}
+fn utf16be_encode(s: &String) -> Option<String> {
+    var units: List<Int> = [];
+    match utf16_encode_units(s) {
+        Some(v) => { units = v; },
+        None => { return Option::None; }
+    };
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < units.len() {
+        bytes.push(units[i] / 256);
+        bytes.push(units[i] % 256);
+        i = i + 1;
+    }
+    return encoding_bytes_to_string(&bytes);
+}
+fn utf16le_decode(s: &String) -> Option<String> {
+    if s.len() % 2 != 0 {
+        return Option::None;
+    }
+    var units: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        units.push(s.byte_at(i) + s.byte_at(i + 1) * 256);
+        i = i + 2;
+    }
+    return utf16_decode_units(&units);
+}
+fn utf16be_decode(s: &String) -> Option<String> {
+    if s.len() % 2 != 0 {
+        return Option::None;
+    }
+    var units: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        units.push(s.byte_at(i) * 256 + s.byte_at(i + 1));
+        i = i + 2;
+    }
+    return utf16_decode_units(&units);
+}

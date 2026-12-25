@@ -35,8 +35,8 @@
 //! are not implemented. Symbols come from the expanded AST, so
 //! a `class` appears as its struct with methods merged in, and
 //! `@derive` methods may appear under their impl. Formatting
-//! refuses metaprogramming files (see `crate::fmt::META_REFUSAL`)
-//! instead of printing the expansion.
+//! uses a source-preserving parse, so metaprogramming files
+//! format as written instead of printing the expansion.
 //! JSON handling is minimal and dependency-free.
 use std::io::{BufRead, Read, Write};
 
@@ -1343,16 +1343,13 @@ pub fn run() -> std::process::ExitCode {
                     .and_then(|o| o.get("insertSpaces"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                match parse_doc(&source) {
+                match parse_doc_fmt(&source) {
                     None => send_error(
                         &mut out,
                         &id,
                         -32602,
                         "cannot format: the document does not parse",
                     ),
-                    Some(prog) if prog.meta_expanded => {
-                        send_error(&mut out, &id, -32602, crate::fmt::META_REFUSAL)
-                    }
                     Some(prog) => {
                         let formatted = crate::fmt::format_program_with_source(&prog, &source);
                         let formatted = reindent(&formatted, tab_size, insert_spaces);
@@ -1651,6 +1648,16 @@ fn parse_doc(source: &str) -> Option<Program> {
     crate::parser::Parser::new(toks).parse_program().ok()
 }
 
+/// Source-preserving parse for formatting: metaprogramming
+/// forms stay as written.
+fn parse_doc_fmt(source: &str) -> Option<Program> {
+    let toks = crate::lexer::lex(source).ok()?;
+    crate::parser::Parser::new(toks)
+        .for_formatting()
+        .parse_program()
+        .ok()
+}
+
 fn tokens_of(source: &str) -> Vec<crate::lexer::Token> {
     crate::lexer::lex(source).unwrap_or_default()
 }
@@ -1935,6 +1942,42 @@ fn document_symbols(source: &str) -> Vec<Symbol> {
                 }
                 out.push(sym);
             }
+            Item::Macro(m) => {
+                out.push(leaf_symbol(
+                    source,
+                    &m.name,
+                    detail_line(source, m.span),
+                    12,
+                    m.span,
+                    false,
+                ));
+            }
+            Item::Actor(a) => {
+                let mut sym = leaf_symbol(
+                    source,
+                    &a.name,
+                    detail_line(source, a.span),
+                    5,
+                    a.span,
+                    true,
+                );
+                for (name, t, span) in &a.fields {
+                    sym.children.push(leaf_symbol(
+                        source,
+                        name,
+                        crate::fmt::ty(t),
+                        8,
+                        *span,
+                        false,
+                    ));
+                }
+                for method in &a.methods {
+                    if !method.name.starts_with('$') {
+                        sym.children.push(method_symbol(source, method));
+                    }
+                }
+                out.push(sym);
+            }
             Item::Class(c) => {
                 let mut sym = leaf_symbol(
                     source,
@@ -2026,6 +2069,8 @@ fn top_level_decls(source: &str) -> Vec<(String, u32, Span, String)> {
             Item::Trait(t) => (&t.name, 11, t.span),
             Item::TypeAlias(a) => (&a.name, 5, a.span),
             Item::Class(c) => (&c.name, 5, c.span),
+            Item::Macro(m) => (&m.name, 12, m.span),
+            Item::Actor(a) => (&a.name, 5, a.span),
             Item::Import(_, _) | Item::Impl(_) => continue,
         };
         if name.starts_with('$') {
@@ -2979,6 +3024,61 @@ fn all_decls(source: &str) -> Vec<DeclInfo> {
                     ));
                 }
             }
+            Item::Macro(m) => push(decl_info(
+                source,
+                &m.name,
+                12,
+                m.span,
+                format!("macro {}({})", m.name, m.params.join(", ")),
+                None,
+                m.params
+                    .iter()
+                    .map(|p| (p.clone(), String::new()))
+                    .collect(),
+                None,
+                true,
+            )),
+            Item::Actor(a) => {
+                push(decl_info(
+                    source,
+                    &a.name,
+                    5,
+                    a.span,
+                    format!("actor {}", a.name),
+                    None,
+                    Vec::new(),
+                    Some(a.name.clone()),
+                    true,
+                ));
+                for (name, t, span) in &a.fields {
+                    push(decl_info(
+                        source,
+                        name,
+                        8,
+                        *span,
+                        format!("{name}: {}", crate::fmt::ty(t)),
+                        Some(a.name.clone()),
+                        Vec::new(),
+                        type_base_name(t),
+                        false,
+                    ));
+                }
+                for method in &a.methods {
+                    if !method.name.starts_with('$') {
+                        push(decl_info(
+                            source,
+                            &method.name,
+                            6,
+                            method.span,
+                            fn_detail(method),
+                            Some(a.name.clone()),
+                            fn_params(method),
+                            type_base_name(&method.ret),
+                            false,
+                        ));
+                    }
+                }
+            }
             Item::Class(c) => {
                 let mut detail = format!("class {}", c.name);
                 if let Some((parent, _)) = &c.parent {
@@ -3494,7 +3594,14 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
             expr_locals(source, cond, out);
             block_locals(source, els, out);
         }
-        ExprKind::Yield(inner) => expr_locals(source, inner, out),
+        ExprKind::Yield(inner) | ExprKind::YieldFrom(inner) | ExprKind::NamedArg(_, inner) => {
+            expr_locals(source, inner, out)
+        }
+        ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                expr_locals(source, arg, out);
+            }
+        }
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Num(_)
@@ -4894,18 +5001,16 @@ fn code_actions(
     };
     let mut out: Vec<String> = Vec::new();
     if wants("source.formatAll") {
-        if let Some(prog) = parse_doc(source) {
-            if !prog.meta_expanded {
-                let formatted = crate::fmt::format_program_with_source(&prog, source);
-                if formatted != source {
-                    let end = doc_end_pos(source);
-                    out.push(format!(
-                        "{{\"title\":\"Format document\",\"kind\":\"source.formatAll\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{},\"newText\":\"{}\"}}]}}}}}}",
-                        json_escape(uri),
-                        range_json((0, 0), end),
-                        json_escape(&formatted)
-                    ));
-                }
+        if let Some(prog) = parse_doc_fmt(source) {
+            let formatted = crate::fmt::format_program_with_source(&prog, source);
+            if formatted != source {
+                let end = doc_end_pos(source);
+                out.push(format!(
+                    "{{\"title\":\"Format document\",\"kind\":\"source.formatAll\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{},\"newText\":\"{}\"}}]}}}}}}",
+                    json_escape(uri),
+                    range_json((0, 0), end),
+                    json_escape(&formatted)
+                ));
             }
         }
     }

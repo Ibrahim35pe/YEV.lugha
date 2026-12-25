@@ -11,20 +11,21 @@ developer / editor would use it:
     result re-checked by `yevc check`; keyword/builtin/existing/
     malformed new names and local renames refused), formatting
     (edit equals `yevc fmt`, idempotent through the LSP,
-    metaprogramming and unparseable documents refused with an
-    error instead of destructive output), semanticTokens
+    metaprogramming documents format as written, unparseable
+    documents refused with an error instead of destructive
+    output), semanticTokens
     full+range (delta-decoded and classified), workspace/symbol,
     hover/definition regression, unknown-method error,
     shutdown/exit.
   * Formatter sweep over EVERY `.yev` file in the repository:
     each file either formats idempotently (fmt(fmt(x)) == fmt(x)
-    byte for byte) with its comments preserved, is refused as a
-    metaprogramming file (annotation/@derive/macro/reflection/
-    named argument/default parameter -- printing the parser
-    expansion would emit synthetic `$...` names that do not
-    re-parse), or does not parse at all (the intentional invalid
-    fixtures). No fourth outcome is allowed. `fmt -w` on a
-    refused file must leave it byte-identical.
+    byte for byte) with its comments preserved -- including
+    metaprogramming files (annotation/@derive/macro/reflection/
+    named argument/default parameter/contract/actor), which a
+    source-preserving parse keeps as written -- or does not
+    parse at all (the intentional invalid fixtures). No refusal
+    outcome is allowed. `fmt -w` on a metaprogramming file
+    formats it in place and `--check` then passes.
   * Formatted-code semantics: runnable corpus programs are built
     and run before and after formatting; stdout and exit code
     must match exactly.
@@ -369,7 +370,8 @@ def lsp_tests(yevc, tmp):
         "options": {"tabSize": 4, "insertSpaces": True}})
     check(r["result"] == [], "formatting an already-formatted doc is []")
 
-    # Formatting refusals: metaprogramming + unparseable.
+    # Metaprogramming documents format as written; unparseable
+    # documents are refused.
     meta = ("@derive(Debug)\nstruct User { name: String }\n"
             "fn main() -> Int { return 0; }\n")
     meta_uri = "file:///tmp/tools_wave_meta.yev"
@@ -377,9 +379,10 @@ def lsp_tests(yevc, tmp):
     r = lsp.request("textDocument/formatting", {
         "textDocument": {"uri": meta_uri},
         "options": {"tabSize": 4, "insertSpaces": True}})
-    check(r.get("error", {}).get("code") == -32602
-          and "refused" in r["error"]["message"],
-          "LSP formatting refuses @derive doc", str(r))
+    meta_formatted = apply_edits(meta, r.get("result") or [])
+    check("@derive(Debug)" in meta_formatted
+          and "struct User {\n    name: String,\n}" in meta_formatted,
+          "LSP formatting formats @derive doc as written", str(r))
     bad_uri = "file:///tmp/tools_wave_bad.yev"
     lsp.open_doc(bad_uri, "fn main( -> Int { return 0; }\n")
     r = lsp.request("textDocument/formatting", {
@@ -511,23 +514,28 @@ def fmt_sweep(yevc, tmp):
           f"{meta_refused} meta-refused + {parse_invalid} parse-invalid")
     check(formatted + meta_refused + parse_invalid == len(files),
           "sweep accounts for every file")
-    check(formatted >= 170, f"most files format ({formatted})")
-    check(meta_refused >= 8, f"meta files refused ({meta_refused})")
+    check(formatted >= 178, f"most files format ({formatted})")
+    check(meta_refused == 0, f"no file is refused ({meta_refused})")
 
-    # `fmt -w` / `--check` on a refused file leave it untouched.
+    # `fmt -w` formats a metaprogramming file in place;
+    # `--check` then passes and a second `-w` is a no-op.
     meta_src = os.path.join(ROOT, "tests/meta/valid/01_derive_struct.yev")
+    copy = os.path.join(tmp, "meta_copy.yev")
     with open(meta_src, "rb") as fh:
         original = fh.read()
-    copy = os.path.join(tmp, "meta_copy.yev")
     with open(copy, "wb") as fh:
         fh.write(original)
     rc, _so, se = run([yevc, "fmt", "-w", copy])
     with open(copy, "rb") as fh:
         after = fh.read()
-    check(rc == 1 and after == original and "refused" in se,
-          "fmt -w refuses and leaves meta file byte-identical")
+    check(rc == 0 and b"@derive(Debug, Eq, Clone, Default)" in after,
+          "fmt -w formats meta file in place", se.strip()[:160])
     rc, _so, _se = run([yevc, "fmt", "--check", copy])
-    check(rc == 1, "fmt --check refuses meta file")
+    check(rc == 0, "fmt --check passes after fmt -w on meta file")
+    rc, _so, _se = run([yevc, "fmt", "-w", copy])
+    with open(copy, "rb") as fh:
+        check(rc == 0 and fh.read() == after,
+              "second fmt -w on meta file is a no-op")
 
 
 def formatted_semantics(yevc, tmp):

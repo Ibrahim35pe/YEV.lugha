@@ -200,22 +200,61 @@ fn factorial(n: Int) -> Int {
     }
     return result;
 }
+// Deterministic for the whole Int range: trial division by the
+// first primes, then Miller-Rabin with the base set known to be
+// exact below 2^64 (Jim Sinclair's set), using overflow-safe
+// modular multiplication. The previous trial division up to
+// sqrt(n) never finished for a prime near Int::MAX.
 fn is_prime(n: Int) -> Bool {
     if n < 2 {
         return false;
     }
-    if n == 2 {
-        return true;
-    }
-    if n % 2 == 0 {
-        return false;
-    }
-    var d = 3;
-    while d <= n / d {
-        if n % d == 0 {
+    let small: List<Int> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    var i = 0;
+    while i < small.len() {
+        if n == small[i] {
+            return true;
+        }
+        if n % small[i] == 0 {
             return false;
         }
-        d = d + 2;
+        i = i + 1;
+    }
+    var d = n - 1;
+    var s = 0;
+    while d % 2 == 0 {
+        d = d / 2;
+        s = s + 1;
+    }
+    let bases: List<Int> = [2, 325, 9375, 28178, 450775, 9780504,
+        1795265022];
+    i = 0;
+    while i < bases.len() {
+        let a = bases[i] % n;
+        if a != 0 {
+            var x = 1;
+            match math_mod_pow(a, d, n) {
+                Some(v) => { x = v; },
+                None => { return false; }
+            };
+            if x != 1 && x != n - 1 {
+                var composite = true;
+                var r = 1;
+                while r < s {
+                    x = math_mul_mod(x, x, n);
+                    if x == n - 1 {
+                        composite = false;
+                        r = s;
+                    } else {
+                        r = r + 1;
+                    }
+                }
+                if composite {
+                    return false;
+                }
+            }
+        }
+        i = i + 1;
     }
     return true;
 }
@@ -495,22 +534,43 @@ fn math_egcd(a: Int, b: Int) -> (Int, Int, Int) {
     }
     return (old_r, x, y);
 }
-// (a + b) mod m for 0 <= a, b < m, m >= 1, without overflow.
+// (a + b) mod m in 0..m-1 for any a, b (negatives are reduced
+// first, Python-style), without overflow. m <= 0 returns 0
+// instead of aborting (the return type cannot signal an error;
+// math_mod_pow/math_mod_inv return None there).
 fn math_add_mod(a: Int, b: Int, m: Int) -> Int {
-    if a >= m - b {
-        return a - (m - b);
+    if m <= 0 {
+        return 0;
     }
-    return a + b;
+    var x = a % m;
+    if x < 0 {
+        x = x + m;
+    }
+    var y = b % m;
+    if y < 0 {
+        y = y + m;
+    }
+    if x >= m - y {
+        return x - (m - y);
+    }
+    return x + y;
 }
 // (a * b) mod m by double-and-add: exact for every m in
-// 1..INT_MAX, at 63 additions worst case.
+// 1..INT_MAX and any sign of a/b, at 63 additions worst case.
+// m <= 0 returns 0 instead of aborting on a % 0.
 fn math_mul_mod(a: Int, b: Int, m: Int) -> Int {
+    if m <= 0 {
+        return 0;
+    }
     var result = 0;
     var x = a % m;
     if x < 0 {
         x = x + m;
     }
-    var y = b;
+    var y = b % m;
+    if y < 0 {
+        y = y + m;
+    }
     while y > 0 {
         if y % 2 == 1 {
             result = math_add_mod(result, x, m);
@@ -623,7 +683,11 @@ fn trunc_float(x: Float) -> Float {
     if abs_float(x) >= 9223372036854775808.0 {
         return x;
     }
-    return toFloat(toInt(x));
+    let t = toFloat(toInt(x));
+    if t == 0.0 && x < 0.0 {
+        return x * 0.0;
+    }
+    return t;
 }
 fn floor_float(x: Float) -> Float {
     let t = trunc_float(x);
@@ -638,6 +702,31 @@ fn ceil_float(x: Float) -> Float {
         return t + 1.0;
     }
     return t;
+}
+fn math_is_inf(x: Float) -> Bool {
+    return !math_is_nan(x) && x != 0.0 && x * 2.0 == x;
+}
+fn math_is_finite(x: Float) -> Bool {
+    return !math_is_nan(x) && !math_is_inf(x);
+}
+// Magnitude of x with the sign of y, like Python math.copysign
+// (signed zeros included: copysign(1, -0.0) == -1).
+fn copysign_float(x: Float, y: Float) -> Float {
+    let mag = abs_float(x);
+    var negative = y < 0.0;
+    if y == 0.0 && (1.0 / y) < 0.0 {
+        negative = true;
+    }
+    if math_is_nan(y) {
+        negative = false;
+    }
+    if negative {
+        if mag == 0.0 {
+            return (0.0 - 1.0) * 0.0;
+        }
+        return 0.0 - mag;
+    }
+    return mag;
 }
 // Round half to even, like Python round(): round(2.5)=2,
 // round(3.5)=4, round(-2.5)=-2. Returns Float.
@@ -759,9 +848,10 @@ fn exp_float(x: Float) -> Float {
 }
 
 // ---------- Trigonometry / hyperbolic (auto-std wave) ----------
-// sin/cos use Cody-Waite range reduction by pi/2 (two-part pi/2) and
-// Taylor kernels on [-pi/4, pi/4]; accurate to a few ulp for
-// |x| <= 1e6 and gracefully degrading beyond (no Payne-Hanek).
+// sin/cos use Cody-Waite range reduction by pi/2 (two-part pi/2
+// with an exact Dekker two-product) and Taylor kernels on
+// [-pi/4, pi/4]; accurate to a few ulp for |x| up to about 1e16
+// and gracefully degrading beyond (no Payne-Hanek).
 // NaN propagates; sin/cos/tan of infinity are NaN, like Python.
 const MATH_PI: Float = 3.141592653589793;
 const MATH_TAU: Float = 6.283185307179586;
@@ -799,7 +889,22 @@ fn math_reduce_pi2(x: Float) -> (Float, Int) {
     let pio2_hi = 1.5707963267948966;
     let pio2_lo = 6.123233995736766e-17;
     let k_float = round_half_even_float(x / pio2_hi);
-    let r = x - k_float * pio2_hi - k_float * pio2_lo;
+    // Dekker two-product: k*pio2_hi == prod + err exactly, so the
+    // subtraction keeps full precision even when |k| is ~1e15
+    // (the plain product rounds at ulp(|x|), which cost ~4e-11
+    // of accuracy already at x = 1e6). Exact while k_float is an
+    // exact integer, i.e. |x| below about 1.4e16.
+    let split = 134217729.0;
+    let k_big = split * k_float;
+    let k_hi = k_big - (k_big - k_float);
+    let k_lo = k_float - k_hi;
+    let p_big = split * pio2_hi;
+    let p_hi = p_big - (p_big - pio2_hi);
+    let p_lo = pio2_hi - p_hi;
+    let prod = k_float * pio2_hi;
+    let err = ((k_hi * p_hi - prod) + k_hi * p_lo
+        + k_lo * p_hi) + k_lo * p_lo;
+    let r = (x - prod) - err - k_float * pio2_lo;
     // k mod 4 without converting a huge k to Int.
     let k_mod = k_float - 4.0 * floor_float(k_float / 4.0);
     var k = 0;
@@ -863,6 +968,16 @@ fn atan_float(x: Float) -> Float {
         }
         return 0.0 - MATH_PI_2;
     }
+    // Reciprocal form for large |x|: atan(x) = pi/2 - atan(1/x).
+    // Without it t*t overflowed to Infinity and atan(1e200)
+    // returned 0.
+    if abs_float(x) > 1.0 {
+        let inner = atan_float(1.0 / x);
+        if x > 0.0 {
+            return MATH_PI_2 - inner;
+        }
+        return 0.0 - MATH_PI_2 - inner;
+    }
     var t = x;
     var halvings = 0;
     while halvings < 3 {
@@ -884,11 +999,37 @@ fn atan2_float(y: Float, x: Float) -> Float {
     if math_is_nan(y) || math_is_nan(x) {
         return 0.0 / 0.0;
     }
+    // IEEE 754 / Python quadrant rules, including infinities
+    // (atan2(inf, inf) == pi/4) and signed zeros
+    // (atan2(-0.0, -1) == -pi, atan2(-0.0, 1) == -0.0).
+    let y_neg = y < 0.0 || (y == 0.0 && (1.0 / y) < 0.0);
+    if math_is_inf(y) {
+        if math_is_inf(x) {
+            var base = MATH_PI_4;
+            if x < 0.0 {
+                base = 3.0 * MATH_PI_4;
+            }
+            if y_neg {
+                return 0.0 - base;
+            }
+            return base;
+        }
+        if y_neg {
+            return 0.0 - MATH_PI_2;
+        }
+        return MATH_PI_2;
+    }
+    if math_is_inf(x) {
+        if x > 0.0 {
+            return copysign_float(0.0, y);
+        }
+        return copysign_float(MATH_PI, y);
+    }
     if x > 0.0 {
         return atan_float(y / x);
     }
     if x < 0.0 {
-        if y >= 0.0 {
+        if !y_neg {
             return atan_float(y / x) + MATH_PI;
         }
         return atan_float(y / x) - MATH_PI;
@@ -899,23 +1040,28 @@ fn atan2_float(y: Float, x: Float) -> Float {
     if y < 0.0 {
         return 0.0 - MATH_PI_2;
     }
-    return 0.0;
+    return copysign_float(0.0, y);
 }
 fn asin_float(x: Float) -> Float {
     if math_is_nan(x) || x > 1.0 || x < 0.0 - 1.0 {
         return 0.0 / 0.0;
     }
-    return atan2_float(x, sqrt_float(1.0 - x * x));
+    return atan2_float(x, sqrt_float((1.0 - x) * (1.0 + x)));
 }
 fn acos_float(x: Float) -> Float {
     if math_is_nan(x) || x > 1.0 || x < 0.0 - 1.0 {
         return 0.0 / 0.0;
     }
-    return atan2_float(sqrt_float(1.0 - x * x), x);
+    return atan2_float(sqrt_float((1.0 - x) * (1.0 + x)), x);
 }
 fn sinh_float(x: Float) -> Float {
     if math_is_nan(x) {
         return x;
+    }
+    if x < 0.0 {
+        // Odd function; the expm1 form below cancels
+        // catastrophically for negative x (1 + e near 0).
+        return 0.0 - sinh_float(0.0 - x);
     }
     if x > 20.0 || x < 0.0 - 20.0 {
         let e = exp_float(x);
@@ -941,6 +1087,9 @@ fn tanh_float(x: Float) -> Float {
     }
     if x < 0.0 - 20.0 {
         return 0.0 - 1.0;
+    }
+    if x < 0.0 {
+        return 0.0 - tanh_float(0.0 - x);
     }
     let e = expm1_float(2.0 * x);
     return e / (e + 2.0);
@@ -972,7 +1121,7 @@ fn log1p_float(x: Float) -> Float {
     if x == 0.0 - 1.0 {
         return 0.0 - 1.0 / 0.0;
     }
-    if x > 0.5 || x < 0.0 - 0.5 {
+    if x > 0.25 || x < 0.0 - 0.25 {
         return ln_float(1.0 + x);
     }
     var term = x;
@@ -1014,4 +1163,329 @@ fn degrees_float(x: Float) -> Float {
 }
 fn radians_float(x: Float) -> Float {
     return x * MATH_PI / 180.0;
+}
+
+// ---------- Deepen wave 9 additions ----------
+// fmod/remainder with exact reduction: |x| is reduced by
+// subtracting |y| * 2^k (largest k that fits) repeatedly. Every
+// subtraction is exact, so the result is the exact IEEE remainder
+// magnitude, and the parity of the truncated quotient is tracked
+// for remainder_float's ties-to-even rule.
+fn math_fmod_reduce(ax: Float, ay: Float) -> (Float, Bool) {
+    var r = ax;
+    var q_odd = false;
+    while r >= ay {
+        var scaled = ay;
+        var k = 0;
+        while scaled * 2.0 <= r {
+            scaled = scaled * 2.0;
+            k = k + 1;
+        }
+        r = r - scaled;
+        if k == 0 {
+            q_odd = !q_odd;
+        }
+    }
+    return (r, q_odd);
+}
+// Truncating remainder, sign of x, like Python math.fmod.
+// fmod(x, 0) and fmod(inf, y) are NaN; fmod(x, inf) is x.
+fn fmod_float(x: Float, y: Float) -> Float {
+    if math_is_nan(x) || math_is_nan(y) || y == 0.0 || math_is_inf(x) {
+        return 0.0 / 0.0;
+    }
+    if math_is_inf(y) || x == 0.0 {
+        return x;
+    }
+    let (r, q_odd) = math_fmod_reduce(abs_float(x), abs_float(y));
+    if q_odd && r == 0.0 {
+        return copysign_float(0.0, x);
+    }
+    return copysign_float(r, x);
+}
+// IEEE 754 remainder: quotient rounded to nearest, ties to even,
+// like Python math.remainder. Result magnitude <= |y| / 2.
+fn remainder_float(x: Float, y: Float) -> Float {
+    if math_is_nan(x) || math_is_nan(y) || y == 0.0 || math_is_inf(x) {
+        return 0.0 / 0.0;
+    }
+    if math_is_inf(y) || x == 0.0 {
+        return x;
+    }
+    let ay = abs_float(y);
+    let (r, q_odd) = math_fmod_reduce(abs_float(x), ay);
+    var out = r;
+    // Compare r with ay / 2 without overflow: r > ay - r.
+    if r > ay - r || (r == ay - r && q_odd) {
+        out = r - ay;
+    }
+    if x < 0.0 {
+        return 0.0 - out;
+    }
+    if out == 0.0 {
+        return copysign_float(0.0, x);
+    }
+    return out;
+}
+// Logarithm in an arbitrary base, like Python math.log(x, base).
+// Invalid bases (<= 0, == 1, NaN) give NaN.
+fn log_float(x: Float, base: Float) -> Float {
+    if math_is_nan(base) || base <= 0.0 || base == 1.0 {
+        return 0.0 / 0.0;
+    }
+    if base == 2.0 {
+        return log2_float(x);
+    }
+    if base == 10.0 {
+        return log10_float(x);
+    }
+    return ln_float(x) / ln_float(base);
+}
+// General power x^y with IEEE 754 pow edge cases (Python
+// math.pow raises where this returns NaN/Infinity):
+// powf(1, NaN) == powf(NaN, 0) == 1, a negative base with a
+// non-integer exponent is NaN, 0 to a negative power is
+// +-Infinity by the sign rules. Integral exponents in Int range
+// use exact squaring (pow_float); others use exp(y * ln|x|),
+// accurate to a few ulp for moderate exponents.
+fn powf_float(x: Float, y: Float) -> Float {
+    if y == 0.0 {
+        return 1.0;
+    }
+    if x == 1.0 {
+        return 1.0;
+    }
+    if math_is_nan(x) || math_is_nan(y) {
+        return 0.0 / 0.0;
+    }
+    let y_int = y == trunc_float(y);
+    let y_odd = y_int && (y / 2.0 != trunc_float(y / 2.0));
+    if math_is_inf(y) {
+        let ax = abs_float(x);
+        if ax == 1.0 {
+            return 1.0;
+        }
+        if (ax > 1.0) == (y > 0.0) {
+            return 1.0 / 0.0;
+        }
+        return 0.0;
+    }
+    if x == 0.0 {
+        if y < 0.0 {
+            if y_odd {
+                return copysign_float(1.0 / 0.0, x);
+            }
+            return 1.0 / 0.0;
+        }
+        if y_odd {
+            return x;
+        }
+        return 0.0;
+    }
+    if math_is_inf(x) {
+        if y < 0.0 {
+            if y_odd {
+                return copysign_float(0.0, x);
+            }
+            return 0.0;
+        }
+        if y_odd {
+            return x;
+        }
+        return 1.0 / 0.0;
+    }
+    if x < 0.0 && !y_int {
+        return 0.0 / 0.0;
+    }
+    var result = 0.0;
+    if y_int && abs_float(y) <= 9007199254740992.0
+        && abs_float(y) <= 2147483647.0 {
+        result = pow_float(abs_float(x), toInt(y));
+    } else {
+        result = exp_float(y * ln_float(abs_float(x)));
+    }
+    if x < 0.0 && y_odd {
+        return 0.0 - result;
+    }
+    return result;
+}
+// Lanczos approximation (g = 7) shared by gamma/lgamma.
+fn math_lanczos_sum(z: Float) -> Float {
+    let p: List<Float> = [0.99999999999980993, 676.5203681218851,
+        0.0 - 1259.1392167224028, 771.32342877765313,
+        0.0 - 176.61502916214059, 12.507343278686905,
+        0.0 - 0.13857109526572012, 9.9843695780195716e-6,
+        1.5056327351493116e-7];
+    var sum = p[0];
+    var i = 1;
+    while i < 9 {
+        sum = sum + p[i] / (z + toFloat(i));
+        i = i + 1;
+    }
+    return sum;
+}
+// Gamma function, like Python math.gamma / C tgamma: poles at
+// non-positive integers give +-Infinity (sign by side parity is
+// not tracked: +Infinity at 0 from the right, NaN at negative
+// integers where both sides diverge with opposite signs),
+// overflow gives +Infinity, gamma(-inf) is NaN.
+fn gamma_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if math_is_inf(x) {
+        if x > 0.0 {
+            return x;
+        }
+        return 0.0 / 0.0;
+    }
+    if x == trunc_float(x) && x <= 0.0 {
+        if x == 0.0 {
+            return copysign_float(1.0 / 0.0, x);
+        }
+        return 0.0 / 0.0;
+    }
+    if x < 0.5 {
+        if x > 0.0 {
+            // gamma(x) = gamma(1 + x) / x; reflection through
+            // sin(pi x) loses all precision for tiny x.
+            return gamma_float(1.0 + x) / x;
+        }
+        // Reflection: gamma(x) = pi / (sin(pi x) gamma(1 - x)).
+        return MATH_PI / (sin_float(MATH_PI * x) * gamma_float(1.0 - x));
+    }
+    if x >= 20.0 {
+        // Stirling-series lgamma (below) is far more accurate
+        // than Lanczos here; exp of it overflows to Infinity
+        // past x ~ 171.6, as it should.
+        return exp_float(lgamma_float(x));
+    }
+    let z = x - 1.0;
+    let t = z + 7.5;
+    return 2.5066282746310005 * powf_float(t, z + 0.5)
+        * exp_float(0.0 - t) * math_lanczos_sum(z);
+}
+// Natural log of |gamma(x)|, like Python math.lgamma.
+fn lgamma_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if math_is_inf(x) {
+        return 1.0 / 0.0;
+    }
+    if x == trunc_float(x) && x <= 0.0 {
+        return 1.0 / 0.0;
+    }
+    if x < 0.5 {
+        if x > 0.0 {
+            return lgamma_float(1.0 + x) - ln_float(x);
+        }
+        let s = sin_float(MATH_PI * x);
+        return ln_float(MATH_PI) - ln_float(abs_float(s))
+            - lgamma_float(1.0 - x);
+    }
+    if x >= 20.0 {
+        // Stirling series with Bernoulli terms; at x >= 20 the
+        // first omitted term is below 1e-18.
+        let inv = 1.0 / x;
+        let inv2 = inv * inv;
+        var series = inv / 12.0;
+        series = series - inv * inv2 / 360.0;
+        series = series + inv * inv2 * inv2 / 1260.0;
+        series = series - inv * inv2 * inv2 * inv2 / 1680.0;
+        return (x - 0.5) * ln_float(x) - x + 0.9189385332046727
+            + series;
+    }
+    let z = x - 1.0;
+    let t = z + 7.5;
+    return 0.9189385332046727 + (z + 0.5) * ln_float(t) - t
+        + ln_float(math_lanczos_sum(z));
+}
+// Error function via the incomplete gamma P(1/2, x^2): series
+// for x^2 < 1.5, continued fraction for the complement above
+// (Numerical Recipes gammp/gammq), accurate to ~1e-15.
+fn math_erfc_positive(x: Float) -> Float {
+    let xx = x * x;
+    if xx < 1.5 {
+        // Series for P(1/2, xx); erf = P, erfc = 1 - P.
+        var ap = 0.5;
+        var sum = 2.0;
+        var del = sum;
+        var n = 0;
+        while n < 200 {
+            ap = ap + 1.0;
+            del = del * xx / ap;
+            sum = sum + del;
+            if abs_float(del) < abs_float(sum) * 1e-16 {
+                n = 200;
+            } else {
+                n = n + 1;
+            }
+        }
+        let p = sum * exp_float(0.0 - xx + 0.5 * ln_float(xx)
+            - 0.5723649429247001);
+        return 1.0 - p;
+    }
+    // Continued fraction for Q(1/2, xx) by modified Lentz.
+    let tiny = 1e-300;
+    var b = xx + 0.5;
+    var c = 1.0 / tiny;
+    var d = 1.0 / b;
+    var h = d;
+    var i = 1;
+    while i <= 200 {
+        let an = 0.0 - toFloat(i) * (toFloat(i) - 0.5);
+        b = b + 2.0;
+        d = an * d + b;
+        if abs_float(d) < tiny {
+            d = tiny;
+        }
+        c = b + an / c;
+        if abs_float(c) < tiny {
+            c = tiny;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h = h * del;
+        if abs_float(del - 1.0) < 1e-16 {
+            i = 201;
+        } else {
+            i = i + 1;
+        }
+    }
+    return exp_float(0.0 - xx + 0.5 * ln_float(xx)
+        - 0.5723649429247001) * h;
+}
+fn erf_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if math_is_inf(x) {
+        return copysign_float(1.0, x);
+    }
+    if x == 0.0 {
+        return x;
+    }
+    if x < 0.0 {
+        return 0.0 - erf_float(0.0 - x);
+    }
+    return 1.0 - math_erfc_positive(x);
+}
+fn erfc_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if math_is_inf(x) {
+        if x > 0.0 {
+            return 0.0;
+        }
+        return 2.0;
+    }
+    if x < 0.0 {
+        return 2.0 - math_erfc_positive(0.0 - x);
+    }
+    if x == 0.0 {
+        return 1.0;
+    }
+    return math_erfc_positive(x);
 }

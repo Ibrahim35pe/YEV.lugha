@@ -702,7 +702,9 @@ fn main() -> Int {
     return 0;
 }
 """, "lazy generator fn")
-    h.compile_subset_reject("actor", """
+    # Wave 9 made actors valid; this was the wave-3
+    # subset case, now asserted as a valid program.
+    h.compile_run_both("actor", """
 actor Counter {
     count: Int,
     fn get(self: &Self) -> Int { return self.count; }
@@ -714,7 +716,7 @@ fn main() -> Int {
     println(done.join().count);
     return 0;
 }
-""", "actor")
+""", "0\ntrue\n0\n")
     h.compile_subset_reject("cancellation builtin", """
 fn main() -> Int {
     let token = cancel_token();

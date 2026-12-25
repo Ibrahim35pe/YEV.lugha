@@ -192,6 +192,25 @@ fn offset_item(item: &mut ast::Item, delta: i64) {
             for method in &mut c.methods {
                 offset_fn(&mut method.decl, delta);
             }
+            for inv in &mut c.invariants {
+                offset_expr(inv, delta);
+            }
+        }
+        // Source-preserving-parse items never reach import
+        // loading, but offsetting stays total.
+        ast::Item::Macro(m) => {
+            offset_span(&mut m.span, delta);
+            offset_expr(&mut m.body, delta);
+        }
+        ast::Item::Actor(a) => {
+            offset_span(&mut a.span, delta);
+            for (_, t, span) in &mut a.fields {
+                offset_type(t, delta);
+                offset_span(span, delta);
+            }
+            for method in &mut a.methods {
+                offset_fn(method, delta);
+            }
         }
     }
 }
@@ -379,9 +398,21 @@ struct Loader {
     files: Vec<String>,
     file_ids: std::collections::HashMap<std::path::PathBuf, usize>,
     packages: Vec<tools::ResolvedPackage>,
-    /// yev.toml dependencies by manifest directory.
-    manifest_cache:
-        std::collections::HashMap<std::path::PathBuf, Result<Vec<(String, String)>, String>>,
+    /// Project context by manifest directory.
+    context_cache:
+        std::collections::HashMap<std::path::PathBuf, Result<tools::ProjectContext, String>>,
+    /// Registry/vendor search dirs and lock pins accumulated from
+    /// every project context seen so far, so a transitive import
+    /// inside a vendored/registry package still resolves against
+    /// the root project's vendor directory and lockfile.
+    seen_extra: Vec<std::path::PathBuf>,
+    seen_pins: Vec<tools::LockedDep>,
+    /// Versions chosen by dependency-graph resolution (unification
+    /// across direct + transitive requirements), when the caller
+    /// resolved the graph first: name -> (version, local dir).
+    /// The loader must load exactly these, not re-resolve each
+    /// import against only its importer's requirement.
+    preferred: std::collections::HashMap<String, (String, Option<std::path::PathBuf>)>,
 }
 
 impl Loader {
@@ -392,29 +423,110 @@ impl Loader {
             files: Vec::new(),
             file_ids: std::collections::HashMap::new(),
             packages: Vec::new(),
-            manifest_cache: std::collections::HashMap::new(),
+            context_cache: std::collections::HashMap::new(),
+            seen_extra: Vec::new(),
+            seen_pins: Vec::new(),
+            preferred: std::collections::HashMap::new(),
         }
     }
 
-    /// Dependencies declared by the nearest yev.toml at or above
-    /// `dir`, plus that manifest's directory (for registry lookup).
-    fn declared_deps(
+    /// Project context of the nearest yev.toml at or above `dir`
+    /// (dependencies, workspace locals, vendor dirs, lock pins).
+    fn declared_context(
         &mut self,
         dir: &std::path::Path,
-    ) -> Result<Option<(std::path::PathBuf, Vec<(String, String)>)>, String> {
+    ) -> Result<Option<tools::ProjectContext>, String> {
         let mut cur = Some(dir);
         while let Some(d) = cur {
             if d.join("yev.toml").is_file() {
-                let deps = self
-                    .manifest_cache
+                let ctx = self
+                    .context_cache
                     .entry(d.to_path_buf())
-                    .or_insert_with(|| tools::read_manifest(d).map(|m| m.dependencies))
+                    .or_insert_with(|| tools::project_context(d))
                     .clone()?;
-                return Ok(Some((d.to_path_buf(), deps)));
+                for extra in &ctx.extra {
+                    if !self.seen_extra.contains(extra) {
+                        self.seen_extra.push(extra.clone());
+                    }
+                }
+                for pin in ctx.pins() {
+                    if !self.seen_pins.iter().any(|p| p.name == pin.name) {
+                        self.seen_pins.push(pin);
+                    }
+                }
+                return Ok(Some(ctx));
             }
             cur = d.parent();
         }
         Ok(None)
+    }
+
+    /// Resolve `import "pkg:name"` from `importer_dir`: a path
+    /// dependency or workspace member resolves from the local tree,
+    /// a lock pin that satisfies the requirement wins over newer
+    /// published versions, otherwise the highest version satisfying
+    /// the declared requirement (latest stable when undeclared).
+    fn resolve_import(
+        &mut self,
+        pkg: &str,
+        importer_dir: &std::path::Path,
+    ) -> Result<tools::ResolvedPackage, String> {
+        let ctx = self.declared_context(importer_dir)?;
+        if let Some((version, local_dir)) = self.preferred.get(pkg).cloned() {
+            return match local_dir {
+                Some(dir) => tools::resolve_local_package(&dir, pkg),
+                None => tools::resolve_package(pkg, Some(&version), &self.seen_extra.clone()),
+            };
+        }
+        let Some(ctx) = ctx else {
+            return tools::resolve_package(pkg, None, &self.seen_extra.clone());
+        };
+        let manifest = &ctx.manifest;
+        let req = manifest
+            .dependencies
+            .iter()
+            .find(|(n, _)| n == pkg)
+            .map(|(_, v)| v.clone());
+        // A published package (yev-package.json present) never
+        // honours path dependencies or workspace shadowing: its
+        // dependencies resolve from the registry/vendor like the
+        // graph resolver does.
+        let published = ctx.dir.join("yev-package.json").is_file();
+        if !published {
+            let local_dir = manifest
+                .path_dependency(pkg)
+                .map(|path| ctx.dir.join(path))
+                .or_else(|| {
+                    ctx.locals()
+                        .into_iter()
+                        .find(|(n, _)| n == pkg)
+                        .map(|(_, d)| d)
+                });
+            if let Some(local_dir) = local_dir {
+                let resolved = tools::resolve_local_package(&local_dir, pkg)?;
+                if let Some(req) = &req {
+                    if !tools::requirement_matches(req, &resolved.version) {
+                        return Err(format!(
+                            "local package `{pkg}` {} at {} does not satisfy                              requirement `{req}`",
+                            resolved.version,
+                            local_dir.display()
+                        ));
+                    }
+                }
+                return Ok(resolved);
+            }
+        }
+        let extra = self.seen_extra.clone();
+        if let Some(pin) = self.seen_pins.iter().find(|p| p.name == pkg) {
+            let pin_ok = match &req {
+                Some(req) => tools::requirement_matches(req, &pin.version),
+                None => true,
+            };
+            if pin_ok {
+                return tools::resolve_package(pkg, Some(&pin.version), &extra);
+            }
+        }
+        tools::resolve_package(pkg, req.as_deref(), &extra)
     }
 
     /// Load one file and, recursively, its imports. `source` overrides
@@ -506,17 +618,7 @@ impl Loader {
             )]
         };
         let dep_path = if let Some(pkg) = rel.strip_prefix("pkg:") {
-            // Exact version from the importing project's yev.toml when
-            // declared there; otherwise the highest published version.
-            let declared = self.declared_deps(importer_dir).map_err(err)?;
-            let (version, extra) = match &declared {
-                Some((manifest_dir, deps)) => {
-                    let v = deps.iter().find(|(n, _)| n == pkg).map(|(_, v)| v.clone());
-                    (v, vec![manifest_dir.join("yev-registry")])
-                }
-                None => (None, Vec::new()),
-            };
-            match tools::resolve_package(pkg, version.as_deref(), &extra) {
+            match self.resolve_import(pkg, importer_dir) {
                 Ok(resolved) => {
                     let entry = resolved.entry.clone();
                     if !self
@@ -581,11 +683,35 @@ fn absolute_normalized(path: &std::path::Path) -> std::path::PathBuf {
 /// relative to `path`. With `require_main` false (doc/lint/publish),
 /// a library without `fn main` is accepted.
 fn frontend_opts(path: &str, src: &str, require_main: bool) -> Result<Frontend, Vec<FileDiag>> {
+    frontend_opts_preferred(path, src, require_main, &[])
+}
+
+/// As `frontend_opts`, with dependency-graph-chosen package
+/// versions the loader must use verbatim.
+fn frontend_opts_preferred(
+    path: &str,
+    src: &str,
+    require_main: bool,
+    preferred: &[tools::ResolvedPackage],
+) -> Result<Frontend, Vec<FileDiag>> {
     let root = std::path::Path::new(path);
     let canonical = root
         .canonicalize()
         .unwrap_or_else(|_| absolute_normalized(root));
     let mut loader = Loader::new();
+    for pkg in preferred {
+        loader.preferred.insert(
+            pkg.name.clone(),
+            (
+                pkg.version.clone(),
+                if pkg.local {
+                    Some(pkg.dir.clone())
+                } else {
+                    None
+                },
+            ),
+        );
+    }
     let items = loader.load(path, &canonical, Some(src))?;
     let prog = ast::Program {
         items,
@@ -655,12 +781,14 @@ fn usage_text() -> String {
          \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
          \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map] [--contracts=<level>]\n\
          \x20 yevc disasm <executable> [--check]\n\
-         \x20 yevc build <project-dir>\n\
+         \x20 yevc build <project-dir> [--locked] [--offline] [--frozen]\n\
          \x20 yevc new <name>\n\
          \x20 yevc init [dir] [--name <name>]\n\
          \x20 yevc run [<file.yev|project-dir>] [--contracts=<level>] [-- args...]\n\
          \x20 yevc remove [<project-dir>] <name>\n\
          \x20 yevc update [<project-dir>] [<name>]\n\
+         \x20 yevc outdated [<project-dir>] [--json]\n\
+         \x20 yevc vendor [<project-dir>] [--out <dir>]\n\
          \x20 yevc lock [<project-dir>] [--check]\n\
          \x20 yevc package [<project-dir>] [-o <archive.tar>] [--sign-key <file>]\n\
          \x20 yevc clean [<project-dir>] [--dry-run]\n\
@@ -681,7 +809,7 @@ fn usage_text() -> String {
          \x20 yevc registry token list <registry-dir>\n\
          \x20 yevc registry token revoke <registry-dir> --owner <name> [--id <prefix>]\n\
          \x20 yevc registry audit <registry-dir>\n\
-         \x20 yevc add <project-dir> <name> <version>\n\
+         \x20 yevc add <project-dir> <name> [<requirement>]\n\
          \x20 yevc keygen <key-file>\n\
          \x20 yevc verify <package-dir>\n\
          \x20 yevc sbom <project-dir> [--format cyclonedx|spdx] [-o <file>]\n\
@@ -843,6 +971,8 @@ fn main() -> ExitCode {
         "run" => return cmd_run(rest),
         "remove" => return cmd_remove(rest),
         "update" => return cmd_update(rest),
+        "outdated" => return cmd_outdated(rest),
+        "vendor" => return cmd_vendor(rest),
         "lock" => return cmd_lock(rest),
         "package" => return cmd_package(rest),
         "clean" => return cmd_clean(rest),
@@ -882,11 +1012,13 @@ fn main() -> ExitCode {
             }
         }
         "add" => {
-            if rest.len() != 3 {
-                return usage_error("`add` takes <project-dir> <name> <version>");
+            if rest.len() != 2 && rest.len() != 3 {
+                return usage_error("`add` takes <project-dir> <name> [<requirement>]");
             }
-            if let Some(code) = no_flags(rest) {
-                return code;
+            // A requirement may start with `^`, `~`, `>`, `<`, `=`
+            // or a digit; only the project/name may not be flags.
+            if rest[0].starts_with('-') || rest[1].starts_with('-') {
+                return usage_error("`add` takes <project-dir> <name> [<requirement>]");
             }
         }
         "fmt" => return cmd_fmt(rest),
@@ -898,7 +1030,7 @@ fn main() -> ExitCode {
         "lint" => cmd_lint(&rest[0]),
         "doc" => cmd_doc(&rest[0]),
         "test" => cmd_test(&rest[0]),
-        "add" => cmd_add(&rest[0], &rest[1], &rest[2]),
+        "add" => cmd_add(&rest[0], &rest[1], rest.get(2).map(|s| s.as_str())),
         _ => {
             // check / emit-*
             let emit_opt = rest.iter().any(|a| a == "--opt");
@@ -1007,10 +1139,24 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return usage_error(&format!("unknown flag `{first}` for `build`"));
     }
     if std::path::Path::new(first).is_dir() {
-        if args.len() != 1 {
-            return usage_error("building a project directory takes no extra arguments or flags");
+        let mut locked = false;
+        let mut offline = false;
+        for flag in &args[1..] {
+            match flag.as_str() {
+                "--locked" => locked = true,
+                "--offline" => offline = true,
+                "--frozen" => {
+                    locked = true;
+                    offline = true;
+                }
+                other => {
+                    return usage_error(&format!(
+                        "unknown flag `{other}` for `build <project-dir>`                          (supported: --locked, --offline, --frozen)"
+                    ));
+                }
+            }
         }
-        return cmd_build_project(first);
+        return cmd_build_project_opts(first, false, locked, offline);
     }
     // build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map] [--contracts=<level>]
     let mut output: Option<String> = None;
@@ -1297,20 +1443,16 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let prog = match parser::Parser::new(toks).parse_program() {
+    // Source-preserving parse: metaprogramming forms are kept
+    // as written so they format instead of being refused or
+    // printed as their expansion.
+    let prog = match parser::Parser::new(toks).for_formatting().parse_program() {
         Ok(p) => p,
         Err(d) => {
             eprintln!("{}", d.render(&path));
             return ExitCode::from(1);
         }
     };
-    if prog.meta_expanded {
-        // Never print the expansion: it contains synthetic `$…`
-        // names that do not re-parse and loses annotation
-        // enforcement / default-parameter signatures.
-        eprintln!("yevc: {path}: {}", fmt::META_REFUSAL);
-        return ExitCode::from(1);
-    }
     let formatted = fmt::format_program_with_source(&prog, &src);
     if check {
         if formatted == src {
@@ -1416,74 +1558,111 @@ fn build_entry(entry: &std::path::Path, output: &std::path::Path) -> ExitCode {
 
 /// Validate a manifest for build/publish; returns an error message.
 fn validate_manifest(m: &tools::Manifest, require_declared: bool) -> Result<(), String> {
-    if require_declared && (!m.has_name || !m.has_version || !m.has_entry) {
-        return Err("yev.toml must declare name, version and entry in [package]".to_string());
-    }
-    if !tools::valid_package_name(&m.name) {
-        return Err(format!(
-            "invalid package name `{}` in yev.toml (letters, digits, `-`, `_` only)",
-            m.name
-        ));
-    }
-    if !tools::valid_version(&m.version) {
-        return Err(format!(
-            "invalid version `{}` in yev.toml (no `/` or `..`)",
-            m.version
-        ));
-    }
-    let entry = std::path::Path::new(&m.entry);
-    if entry.is_absolute()
-        || entry
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "entry `{}` in yev.toml must be a relative path inside the project",
-            m.entry
-        ));
-    }
-    for (dep_name, dep_version) in &m.dependencies {
-        if !tools::valid_package_name(dep_name) || !tools::valid_version(dep_version) {
-            return Err(format!(
-                "invalid dependency `{dep_name} = \"{dep_version}\"` in yev.toml"
-            ));
-        }
-    }
-    Ok(())
+    tools::validate_manifest_basic(m, require_declared)
 }
 
 fn cmd_build_project(dir: &str) -> ExitCode {
-    cmd_build_project_quiet(dir, false)
+    cmd_build_project_opts(dir, false, false, false)
 }
 
 fn cmd_build_project_quiet(dir: &str, quiet: bool) -> ExitCode {
+    cmd_build_project_opts(dir, quiet, false, false)
+}
+
+/// Build a project directory, a workspace member, or a whole
+/// workspace (every member). The full dependency graph resolves
+/// first (lock pins honoured, vendor/workspace/path sources
+/// included) and an existing lockfile is integrity-checked before
+/// anything is built: a tampered lock fails instead of being
+/// silently rewritten. `--locked` also refuses a missing/stale
+/// lock and never rewrites it; `--offline` forbids network fetches.
+fn cmd_build_project_opts(dir: &str, quiet: bool, locked: bool, offline: bool) -> ExitCode {
+    if offline {
+        std::env::set_var("YEV_OFFLINE", "1");
+    }
     let dirp = std::path::Path::new(dir);
-    let manifest = match tools::read_manifest(dirp) {
-        Ok(m) => m,
+    let (ctx, resolved) = match tools::resolve_project_graph(dirp) {
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("yevc: {e}");
-            return ExitCode::from(2);
+            return ExitCode::from(1);
         }
     };
-    if let Err(e) = validate_manifest(&manifest, false) {
+    if let Err(e) = validate_manifest(&ctx.manifest, false) {
         eprintln!("yevc: {e}");
         return ExitCode::from(2);
     }
-    // Every declared dependency must resolve at its exact version
-    // (and pass its integrity check), even if nothing imports it yet:
-    // a missing dependency fails the build instead of being written
-    // into the lockfile as "missing".
-    let extra = vec![dirp.join("yev-registry")];
-    let mut resolved: Vec<tools::ResolvedPackage> = Vec::new();
-    for (dep_name, dep_version) in &manifest.dependencies {
-        match tools::resolve_package(dep_name, Some(dep_version), &extra) {
-            Ok(pkg) => resolved.push(pkg),
-            Err(e) => {
-                eprintln!("yevc: dependency `{dep_name}` {dep_version}: {e}");
+    if locked {
+        match &ctx.lock {
+            None => {
+                eprintln!(
+                    "yevc: --locked but there is no yev.lock in {}; run `yevc lock {dir}` first",
+                    ctx.lock_dir.display()
+                );
                 return ExitCode::from(1);
+            }
+            Some(lock) => {
+                if let Some(reason) = tools::lock_staleness(&ctx, lock, &resolved) {
+                    eprintln!(
+                        "yevc: --locked but yev.lock is stale: {reason}; run `yevc lock {dir}` to refresh it"
+                    );
+                    return ExitCode::from(1);
+                }
             }
         }
     }
+    // Which packages to build: every member for a workspace root,
+    // otherwise just this project/member.
+    let is_root = ctx
+        .workspace
+        .as_ref()
+        .is_some_and(|ws| ws.root.canonicalize().ok() == dirp.canonicalize().ok());
+    let targets: Vec<(std::path::PathBuf, tools::Manifest)> = match (&ctx.workspace, is_root) {
+        (Some(ws), true) => ws.members.clone(),
+        _ => vec![(dirp.to_path_buf(), ctx.manifest.clone())],
+    };
+    for (target_dir, manifest) in &targets {
+        // A workspace-root build checks library members (no `main`)
+        // instead of failing them; a direct project build still
+        // requires an executable entry.
+        let code = build_one_project(target_dir, manifest, &resolved, quiet, is_root);
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+    }
+    if !locked {
+        let lock_text = match &ctx.workspace {
+            Some(ws) => tools::workspace_lockfile_text(ws, &resolved),
+            None => {
+                let entry_src = match std::fs::read(dirp.join(&ctx.manifest.entry)) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("yevc: cannot read entry: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                tools::lockfile_text(&ctx.manifest, &entry_src, &resolved)
+            }
+        };
+        let lock_path = ctx.lock_dir.join("yev.lock");
+        if let Err(e) = std::fs::write(&lock_path, lock_text) {
+            eprintln!("yevc: cannot write {}: {e}", lock_path.display());
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Compile one project/member entry to `<dir>/build/<name>`.
+/// `resolved` is the already-verified dependency graph; packages
+/// the loader actually pulls in must agree with it.
+fn build_one_project(
+    dirp: &std::path::Path,
+    manifest: &tools::Manifest,
+    resolved: &[tools::ResolvedPackage],
+    quiet: bool,
+    library_ok: bool,
+) -> ExitCode {
     let entry = dirp.join(&manifest.entry);
     let entry_src = match std::fs::read(&entry) {
         Ok(s) => s,
@@ -1494,14 +1673,13 @@ fn cmd_build_project_quiet(dir: &str, quiet: bool) -> ExitCode {
     };
     let entry_text = String::from_utf8_lossy(&entry_src).to_string();
     let entry_display = entry.to_string_lossy().to_string();
-    let mut front = match frontend(&entry_display, &entry_text) {
+    let front = match frontend_opts_preferred(&entry_display, &entry_text, !library_ok, resolved) {
         Ok(f) => f,
         Err(errors) => {
             print_errors(&errors);
             return ExitCode::from(1);
         }
     };
-    // Transitive packages actually loaded join the lockfile too.
     for pkg in &front.packages {
         match resolved.iter().find(|p| p.name == pkg.name) {
             Some(existing) if existing.version != pkg.version => {
@@ -1512,9 +1690,37 @@ fn cmd_build_project_quiet(dir: &str, quiet: bool) -> ExitCode {
                 return ExitCode::from(1);
             }
             Some(_) => {}
-            None => resolved.push(pkg.clone()),
+            None => {
+                // Imported but not declared in any manifest of the
+                // graph: it resolved as "latest", which the lock
+                // cannot pin. Refuse so builds stay reproducible.
+                eprintln!(
+                    "yevc: `{}` is imported but not declared as a dependency in the \
+                     importing package's yev.toml; declare it (e.g. `yevc add <project> {}`) \
+                     so it is pinned in yev.lock",
+                    pkg.name, pkg.name
+                );
+                return ExitCode::from(1);
+            }
         }
     }
+    let has_main = front
+        .prog
+        .items
+        .iter()
+        .any(|item| matches!(item, ast::Item::Fn(f) if f.name == "main"));
+    if library_ok && !has_main {
+        if !quiet {
+            println!(
+                "checked: {} {} (library, no main) in {}",
+                manifest.name,
+                manifest.version,
+                dirp.display()
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    let mut front = front;
     let module = yir::lower(&front.prog, &mut front.checker);
     if let Err(e) = module.verify() {
         eprintln!("yevc: internal error: invalid YIR: {e}");
@@ -1526,37 +1732,7 @@ fn cmd_build_project_quiet(dir: &str, quiet: bool) -> ExitCode {
         return ExitCode::from(2);
     }
     let output = out_dir.join(&manifest.name);
-    let code = build(&module, &output.to_string_lossy(), false, quiet);
-    if code != ExitCode::SUCCESS {
-        return code;
-    }
-    resolved.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut lock = format!(
-        "# yev.lock - generated by yevc\nname = \"{}\"\nversion = \"{}\"\nentry-hash = \"{}\"\n",
-        manifest.name,
-        manifest.version,
-        tools::fnv_hash(&entry_src)
-    );
-    for pkg in &resolved {
-        lock.push_str(&format!(
-            "dependency = \"{} {} {}\"\n",
-            pkg.name, pkg.version, pkg.entry_hash
-        ));
-        if let Some(signer) = &pkg.signer {
-            lock.push_str(&format!(
-                "dependency-signer = \"{} {}\"\n",
-                pkg.name, signer
-            ));
-        }
-    }
-    if let Err(e) = std::fs::write(dirp.join("yev.lock"), lock) {
-        eprintln!(
-            "yevc: cannot write {}: {e}",
-            dirp.join("yev.lock").display()
-        );
-        return ExitCode::from(2);
-    }
-    ExitCode::SUCCESS
+    build(&module, &output.to_string_lossy(), false, quiet)
 }
 
 /// Copy a project tree for publishing. Skips secrets and build
@@ -1573,6 +1749,7 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
             || name == ".git"
             || name == "build"
             || name == "target"
+            || name == "vendor"
             || name == ".env"
             || name.starts_with(".env.")
             || name.ends_with(".keystore")
@@ -1673,7 +1850,9 @@ fn cmd_publish_https(project: &str, registry: &str, sign_key: Option<&str>) -> E
             return ExitCode::from(2);
         }
     };
-    if let Err(e) = validate_manifest(&manifest, true) {
+    if let Err(e) =
+        validate_manifest(&manifest, true).and_then(|()| tools::validate_publishable(&manifest))
+    {
         eprintln!("yevc: {e}");
         return ExitCode::from(2);
     }
@@ -1825,7 +2004,9 @@ fn cmd_publish(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCod
             return ExitCode::from(2);
         }
     };
-    if let Err(e) = validate_manifest(&manifest, true) {
+    if let Err(e) =
+        validate_manifest(&manifest, true).and_then(|()| tools::validate_publishable(&manifest))
+    {
         eprintln!("yevc: {e}");
         return ExitCode::from(2);
     }
@@ -2158,14 +2339,23 @@ fn cmd_registry(rest: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_add(project: &str, name: &str, version: &str) -> ExitCode {
+/// `yevc add <project> <name> [<requirement>]`: with no requirement
+/// the latest stable version is added as `^<version>` (a
+/// prerelease-only package is added exactly); a requirement is
+/// recorded as written. The whole graph must resolve with the new
+/// dependency before yev.toml or yev.lock are touched.
+fn cmd_add(project: &str, name: &str, requirement: Option<&str>) -> ExitCode {
     if !tools::valid_package_name(name) {
         eprintln!("yevc: invalid package name `{name}`");
         return ExitCode::from(2);
     }
-    if !tools::valid_version(version) {
-        eprintln!("yevc: invalid version `{version}` (no `/` or `..`)");
-        return ExitCode::from(2);
+    if let Some(req) = requirement {
+        if tools::requirement_exact(req).is_none() {
+            if let Err(e) = tools::parse_requirement(req) {
+                eprintln!("yevc: {e}");
+                return ExitCode::from(2);
+            }
+        }
     }
     let dirp = std::path::Path::new(project);
     let toml_path = dirp.join("yev.toml");
@@ -2176,71 +2366,101 @@ fn cmd_add(project: &str, name: &str, version: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // The package and exact version must exist in the registry
-    // (and pass its integrity check) before the manifest is touched.
-    let extra = vec![dirp.join("yev-registry")];
-    if let Err(e) = tools::resolve_package(name, Some(version), &extra) {
-        eprintln!("yevc: cannot add `{name}` {version}: {e}");
-        return ExitCode::from(1);
-    }
-    let manifest = match tools::parse_manifest(&text) {
-        Ok(m) => m,
+    let ctx = match tools::project_context(dirp) {
+        Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("yevc: {e}");
             return ExitCode::from(2);
         }
     };
-    if let Some((_, existing)) = manifest.dependencies.iter().find(|(n, _)| n == name) {
-        if existing == version {
-            println!("dependency {name} {version} already present");
-            return ExitCode::SUCCESS;
-        }
-    }
-    // Insert/replace inside the real [dependencies] section.
-    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-    let mut section = String::new();
-    let mut deps_header: Option<usize> = None;
-    let mut existing_line: Option<usize> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        let code = trimmed.split('#').next().unwrap_or("").trim();
-        if code.starts_with('[') && code.ends_with(']') {
-            section = code[1..code.len() - 1].trim().to_string();
-            if section == "dependencies" {
-                deps_header = Some(i);
-            }
-            continue;
-        }
-        if section == "dependencies" {
-            if let Some((k, _)) = code.split_once('=') {
-                if k.trim().trim_matches(['"', '\'']) == name {
-                    existing_line = Some(i);
+    // A workspace member is added by name against its local version.
+    let member_version = ctx
+        .locals()
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .and_then(|(_, dir)| tools::read_manifest(&dir).ok())
+        .map(|m| m.version);
+    let req = match requirement {
+        Some(req) => req.to_string(),
+        None => match &member_version {
+            Some(version) => format!("^{version}"),
+            None => {
+                let versions = match tools::available_versions(name, &ctx.extra) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("yevc: cannot add `{name}`: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match tools::latest_version(&versions) {
+                    Some(latest)
+                        if tools::parse_semver(latest).is_some_and(|v| !v.is_prerelease()) =>
+                    {
+                        format!("^{latest}")
+                    }
+                    Some(latest) => latest.clone(),
+                    None => {
+                        eprintln!("yevc: cannot add `{name}`: no published versions");
+                        return ExitCode::from(1);
+                    }
                 }
             }
-        }
-    }
-    let entry_line = format!("{name} = \"{version}\"");
-    match (existing_line, deps_header) {
-        (Some(i), _) => lines[i] = entry_line,
-        (None, Some(i)) => lines.insert(i + 1, entry_line),
-        (None, None) => {
-            if !lines.is_empty() && !lines.last().unwrap().is_empty() {
-                lines.push(String::new());
+        },
+    };
+    let already_present = ctx
+        .manifest
+        .dependencies
+        .iter()
+        .any(|(n, existing)| n == name && *existing == req);
+    // Resolve the graph with the new dependency first (even when it
+    // is already declared: `add` still verifies the registry and
+    // the package integrity); only then write the manifest and
+    // refresh the lock.
+    let mut roots = ctx.roots();
+    for (manifest, manifest_dir) in &mut roots {
+        if manifest_dir.canonicalize().ok() == dirp.canonicalize().ok() {
+            match manifest.dependencies.iter_mut().find(|(n, _)| n == name) {
+                Some(entry) => entry.1 = req.clone(),
+                None => manifest.dependencies.push((name.to_string(), req.clone())),
             }
-            lines.push("[dependencies]".to_string());
-            lines.push(entry_line);
         }
     }
-    let mut new_text = lines.join("\n");
-    new_text.push('\n');
-    match std::fs::write(&toml_path, new_text) {
-        Ok(()) => {
-            println!("added dependency {name} {version}");
+    let resolved = match tools::resolve_graph(&roots, &ctx.extra, &ctx.locals(), &ctx.pins()) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("yevc: cannot add `{name}` {req}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(lock) = &ctx.lock {
+        if let Err(e) = tools::verify_lock_integrity(lock, &resolved) {
+            eprintln!("yevc: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if already_present {
+        println!("dependency {name} {req} already present");
+        return ExitCode::SUCCESS;
+    }
+    let new_text = tools::set_dependency_text(&text, name, &req);
+    if let Err(e) = std::fs::write(&toml_path, new_text) {
+        eprintln!("yevc: cannot write {}: {e}", toml_path.display());
+        return ExitCode::from(2);
+    }
+    // Refresh the lock so the new dependency is pinned immediately.
+    match tools::write_lockfile(dirp) {
+        Ok(_) => {
+            let version = resolved
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.version.clone())
+                .unwrap_or_default();
+            println!("added dependency {name} {req} (resolved {version})");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("yevc: cannot write {}: {e}", toml_path.display());
-            ExitCode::from(2)
+            eprintln!("yevc: dependency added but lockfile refresh failed: {e}");
+            ExitCode::from(e.code)
         }
     }
 }
@@ -2693,15 +2913,21 @@ fn cmd_lock(args: &[String]) -> ExitCode {
     }
     let project = project.unwrap_or_else(|| ".".to_string());
     let dir = std::path::Path::new(&project);
+    let lock_path = tools::project_context(dir)
+        .map(|ctx| ctx.lock_dir.join("yev.lock"))
+        .unwrap_or_else(|_| dir.join("yev.lock"));
     if check {
+        // expected_lockfile integrity-checks the existing lock, so
+        // a tampered lock fails here with the integrity message
+        // rather than a plain "stale".
         return match tools::expected_lockfile(dir) {
-            Ok((manifest, deps, expected)) => match std::fs::read_to_string(dir.join("yev.lock")) {
+            Ok((manifest, deps, expected)) => match std::fs::read_to_string(&lock_path) {
                 Ok(actual) if actual == expected => {
                     println!(
                         "ok: yev.lock for {} {} is up to date ({} dependencies)",
                         manifest.name,
                         manifest.version,
-                        deps.len()
+                        deps.iter().filter(|d| !d.local).count()
                     );
                     ExitCode::SUCCESS
                 }
@@ -2723,8 +2949,134 @@ fn cmd_lock(args: &[String]) -> ExitCode {
                 "locked {} {} ({} dependencies) in {}",
                 manifest.name,
                 manifest.version,
-                deps.len(),
-                dir.join("yev.lock").display()
+                deps.iter().filter(|d| !d.local).count(),
+                lock_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => tool_exit(Err(e)),
+    }
+}
+
+fn cmd_outdated(args: &[String]) -> ExitCode {
+    let mut project: Option<String> = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{other}` for `outdated`"));
+            }
+            other => {
+                if project.is_some() {
+                    return usage_error("`outdated` takes at most one project directory");
+                }
+                project = Some(other.to_string());
+            }
+        }
+    }
+    let project = project.unwrap_or_else(|| ".".to_string());
+    let rows = match tools::outdated_dependencies(std::path::Path::new(&project)) {
+        Ok(rows) => rows,
+        Err(e) => return tool_exit(Err(e)),
+    };
+    if json {
+        let items: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let opt = |v: &Option<String>| match v {
+                    Some(v) => format!("\"{}\"", tools::json_escape(v)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"name\":\"{}\",\"requirement\":\"{}\",\"current\":{},\"wanted\":{},\"latest\":{},\"local\":{},\"outdated\":{}}}",
+                    tools::json_escape(&row.name),
+                    tools::json_escape(&row.requirement),
+                    opt(&row.current),
+                    opt(&row.wanted),
+                    opt(&row.latest),
+                    row.local,
+                    row.is_outdated()
+                )
+            })
+            .collect();
+        println!("[{}]", items.join(","));
+        return ExitCode::SUCCESS;
+    }
+    if rows.is_empty() {
+        println!("no dependencies");
+        return ExitCode::SUCCESS;
+    }
+    let width = |f: &dyn Fn(&tools::OutdatedRow) -> usize| rows.iter().map(f).max().unwrap_or(0);
+    let name_w = width(&|r| r.name.len()).max("package".len());
+    let req_w = width(&|r| r.requirement.len()).max("requirement".len());
+    let cur_w = width(&|r| r.current.as_deref().unwrap_or("-").len()).max("current".len());
+    let want_w = width(&|r| r.wanted.as_deref().unwrap_or("-").len()).max("wanted".len());
+    println!(
+        "{:<name_w$}  {:<req_w$}  {:<cur_w$}  {:<want_w$}  latest",
+        "package", "requirement", "current", "wanted"
+    );
+    let mut any_outdated = false;
+    for row in &rows {
+        any_outdated |= row.is_outdated();
+        println!(
+            "{:<name_w$}  {:<req_w$}  {:<cur_w$}  {:<want_w$}  {}{}",
+            row.name,
+            row.requirement,
+            row.current.as_deref().unwrap_or("-"),
+            row.wanted.as_deref().unwrap_or("-"),
+            row.latest.as_deref().unwrap_or("-"),
+            if row.local { " (local)" } else { "" }
+        );
+    }
+    if !any_outdated {
+        println!("all dependencies are up to date within their requirements");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_vendor(args: &[String]) -> ExitCode {
+    let mut project: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => match args.get(i + 1) {
+                Some(v) => {
+                    out = Some(v.clone());
+                    i += 2;
+                }
+                None => return usage_error("`vendor --out` needs a directory"),
+            },
+            other if other.starts_with("--out=") => {
+                out = Some(other["--out=".len()..].to_string());
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{other}` for `vendor`"));
+            }
+            other => {
+                if project.is_some() {
+                    return usage_error("`vendor` takes at most one project directory");
+                }
+                project = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let project = project.unwrap_or_else(|| ".".to_string());
+    match tools::vendor_project(
+        std::path::Path::new(&project),
+        out.as_deref().map(std::path::Path::new),
+    ) {
+        Ok(report) => {
+            for (name, version, _) in &report.packages {
+                println!("vendored {name} {version}");
+            }
+            println!(
+                "vendored {} package(s) into {} (offline builds will use it automatically)",
+                report.packages.len(),
+                report.dir.display()
             );
             ExitCode::SUCCESS
         }
@@ -2986,6 +3338,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             ast::Item::Trait(_) => traits += 1,
             ast::Item::TypeAlias(_) => aliases += 1,
             ast::Item::Import(..) => imports += 1,
+            ast::Item::Macro(_) | ast::Item::Actor(_) => {}
         }
     }
     let has_main = fn_names.iter().any(|n| n == "main");
@@ -3197,11 +3550,12 @@ fn project_manifest_and_deps(
         eprintln!("yevc: {e}");
         return Err(ExitCode::from(2));
     }
-    let extra = vec![dirp.join("yev-registry")];
-    let deps = tools::resolve_dependency_graph(&manifest, &extra).map_err(|e| {
-        eprintln!("yevc: {e}");
-        ExitCode::from(1)
-    })?;
+    let deps = tools::resolve_project_graph(dirp)
+        .map(|(_, deps)| deps)
+        .map_err(|e| {
+            eprintln!("yevc: {e}");
+            ExitCode::from(1)
+        })?;
     Ok((manifest, deps))
 }
 

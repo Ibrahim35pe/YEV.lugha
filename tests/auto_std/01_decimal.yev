@@ -111,7 +111,7 @@ fn main() -> Int {
     check_str(&mut c, &"sqrt 2", opt_dec(decimal_sqrt(&dec(&"2"), 15, DECIMAL_ROUND_HALF_EVEN)), &"1.41421356237310");
     check_str(&mut c, &"sqrt exact", opt_dec(decimal_sqrt(&dec(&"1.44"), 10, DECIMAL_ROUND_HALF_EVEN)), &"1.2");
     check_str(&mut c, &"sqrt neg", opt_dec(decimal_sqrt(&dec(&"-1"), 10, DECIMAL_ROUND_HALF_EVEN)), &"<none>");
-    check_str(&mut c, &"sqrt zero", opt_dec(decimal_sqrt(&dec(&"0.00"), 10, DECIMAL_ROUND_HALF_EVEN)), &"0");
+    check_str(&mut c, &"sqrt zero", opt_dec(decimal_sqrt(&dec(&"0.00"), 10, DECIMAL_ROUND_HALF_EVEN)), &"0.0");
 
     // Conversions.
     check(&mut c, &"to int trunc", match decimal_to_int_trunc(&dec(&"-12.99")) { Some(v) => v == 0 - 12, None => false });

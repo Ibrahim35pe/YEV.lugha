@@ -62,6 +62,11 @@ const BIO_MAX_ATTEMPTS: Int = 5;
 const BIO_LOCKOUT_BASE_SECONDS: Int = 30;
 const BIO_LOCKOUT_MAX_SECONDS: Int = 1800;
 const BIO_TOKEN_TTL_SECONDS: Int = 120;
+// A prompt verdict arriving later than this after the prompt
+// began is stale (the OS prompt is long gone); it issues no
+// token. Platform prompts time out on their own; this is the
+// model-side bound that keeps a late adapter callback honest.
+const BIO_PROMPT_TIMEOUT_SECONDS: Int = 120;
 
 fn bio_copy(s: &String) -> String {
     return s.slice(0, s.len());
@@ -97,6 +102,12 @@ struct BioEngine {
     prompting: Bool,
     prompt_operation: String,
     prompt_started_at: Int,
+    // Snapshot taken when the prompt began. A success verdict
+    // is honoured only if the device still matches it: an
+    // enrollment/strength/hardware change mid-prompt must not
+    // mint a token under the new state.
+    prompt_enrollment_version: Int,
+    prompt_required_strength: Int,
     failed_attempts: Int,
     lockout_until: Int,
     lockout_count: Int,
@@ -117,6 +128,8 @@ fn bio_engine_new() -> BioEngine {
         prompting: false,
         prompt_operation: "",
         prompt_started_at: 0,
+        prompt_enrollment_version: 0,
+        prompt_required_strength: BIO_STRENGTH_NONE,
         failed_attempts: 0,
         lockout_until: 0,
         lockout_count: 0,
@@ -139,6 +152,23 @@ fn bio_report_device(engine: &mut BioEngine, kind: Int,
         || strength < BIO_STRENGTH_NONE
         || strength > BIO_STRENGTH_STRONG
         || enrolled_count < 0 || enrollment_version < 0 {
+        return 0 - 1;
+    }
+    // Internally inconsistent reports are refused whole (the
+    // previous state is kept): a strength class or an
+    // enrollment cannot exist without hardware of some kind,
+    // and unavailable hardware cannot be reported available.
+    if kind == BIO_KIND_NONE
+        && (strength != BIO_STRENGTH_NONE || hardware_present
+            || enrolled_count != 0) {
+        return 0 - 1;
+    }
+    if !hardware_present
+        && (hardware_available || enrolled_count != 0
+            || strength != BIO_STRENGTH_NONE) {
+        return 0 - 1;
+    }
+    if enrolled_count > 0 && strength == BIO_STRENGTH_NONE {
         return 0 - 1;
     }
     let enrollment_changed
@@ -200,6 +230,9 @@ fn bio_lockout_remaining(engine: &BioEngine, now: Int) -> Int {
 }
 // Lockout duration for the n-th lockout: 30s doubling, capped.
 fn bio_lockout_duration(lockout_number: Int) -> Int {
+    if lockout_number <= 0 {
+        return 0;
+    }
     var duration = BIO_LOCKOUT_BASE_SECONDS;
     var i = 1;
     while i < lockout_number {
@@ -233,8 +266,22 @@ fn bio_begin_prompt(engine: &mut BioEngine, operation: &String,
     engine.prompting = true;
     engine.prompt_operation = bio_copy(operation);
     engine.prompt_started_at = now;
+    engine.prompt_enrollment_version = engine.enrollment_version;
+    engine.prompt_required_strength = required_strength;
     engine.total_prompts = engine.total_prompts + 1;
     return BIO_AVAILABLE;
+}
+// Abandon the running prompt without a verdict (the app
+// navigated away, the adapter was torn down). No failure is
+// counted and no token is issued. Returns false when no
+// prompt was running.
+fn bio_cancel_prompt(engine: &mut BioEngine) -> Bool {
+    if !engine.prompting {
+        return false;
+    }
+    engine.prompting = false;
+    engine.prompt_operation = "";
+    return true;
 }
 // The OS verdict for the running prompt. On success returns a
 // fresh token id (> 0); on any failure returns 0 and updates
@@ -249,9 +296,38 @@ fn bio_prompt_result(engine: &mut BioEngine, outcome: Int,
     }
     if outcome < BIO_OUTCOME_SUCCESS
         || outcome > BIO_OUTCOME_FALLBACK_CHOSEN {
+        // Unknown verdict: treat as a system cancel. Clearing
+        // the prompt matters -- leaving it set would wedge the
+        // engine in BAD_STATE forever on one adapter bug.
+        engine.prompting = false;
+        engine.prompt_operation = "";
         return 0;
     }
     engine.prompting = false;
+    if now < engine.prompt_started_at
+        || now - engine.prompt_started_at
+            > BIO_PROMPT_TIMEOUT_SECONDS {
+        // Regressed clock or a stale verdict long after the OS
+        // prompt ended: no token, and not counted as a failure
+        // (the user did nothing wrong).
+        engine.prompt_operation = "";
+        return 0;
+    }
+    if outcome == BIO_OUTCOME_SUCCESS
+        && (engine.enrollment_version
+                != engine.prompt_enrollment_version
+            || engine.strength
+                < engine.prompt_required_strength
+            || !engine.hardware_present
+            || !engine.hardware_available
+            || engine.enrolled_count == 0) {
+        // The device changed under the prompt (enrollment
+        // added/removed, strength downgraded, hardware gone).
+        // The match was proven against a state that no longer
+        // exists, so it authorizes nothing.
+        engine.prompt_operation = "";
+        return 0;
+    }
     if outcome == BIO_OUTCOME_SUCCESS {
         engine.failed_attempts = 0;
         engine.total_successes = engine.total_successes + 1;
@@ -288,6 +364,18 @@ fn bio_start_lockout(engine: &mut BioEngine, now: Int) -> Unit {
     // A lockout also kills outstanding tokens: whatever was
     // authorized before the failures must be re-proven.
     bio_revoke_all_tokens(engine);
+}
+// The platform credential (PIN/pattern/password) was entered
+// successfully, as reported by the adapter -- this engine
+// never sees the credential itself. On both platforms that
+// resets biometric lockout and its escalation; without this
+// path the only way back from repeated lockouts would be
+// waiting out the cap. Outstanding tokens stay revoked: a
+// credential unlock is not a biometric authorization.
+fn bio_credential_unlock(engine: &mut BioEngine) -> Unit {
+    engine.failed_attempts = 0;
+    engine.lockout_until = 0;
+    engine.lockout_count = 0;
 }
 fn bio_attempts_remaining(engine: &BioEngine) -> Int {
     let left = BIO_MAX_ATTEMPTS - engine.failed_attempts;
@@ -445,17 +533,27 @@ fn bio_backoff_ms(failures: Int) -> Int {
     if wait > 300000 { wait = 300000; }
     return wait;
 }
-// Milliseconds of validity left for a token at `now` (same
+// Seconds of validity left for a token at `now` (the same
 // clock units as issued_at/expires_at); -1 unknown token,
-// 0 when used/revoked/expired.
+// 0 when used/revoked/expired. The boundary matches
+// bio_token_valid/bio_consume_token exactly: a token is valid
+// through expires_at and dead after it, so at expires_at the
+// remaining time is 0 while the token is still spendable.
 fn bio_token_remaining(engine: &BioEngine, token_id: Int,
                        now: Int) -> Int {
     let at = bio_token_index(engine, token_id);
     if at < 0 { return 0 - 1; }
     let token = &engine.tokens[at];
     if token.used || token.revoked { return 0; }
-    if now >= token.expires_at { return 0; }
+    if now > token.expires_at { return 0; }
     return token.expires_at - now;
+}
+// Same, in milliseconds, for UI countdowns.
+fn bio_token_remaining_ms(engine: &BioEngine, token_id: Int,
+                          now: Int) -> Int {
+    let seconds = bio_token_remaining(engine, token_id, now);
+    if seconds < 0 { return 0 - 1; }
+    return seconds * 1000;
 }
 // Live (unused, unrevoked, unexpired, current enrollment)
 // token count -- how many operations are currently authorized.
@@ -467,7 +565,7 @@ fn bio_live_token_count(engine: &BioEngine, now: Int) -> Int {
         if !token.used && !token.revoked
             && token.enrollment_version
                 == engine.enrollment_version
-            && now < token.expires_at {
+            && now <= token.expires_at {
             n = n + 1;
         }
         i = i + 1;

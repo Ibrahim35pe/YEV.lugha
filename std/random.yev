@@ -65,13 +65,72 @@ fn rng_next_u64(rng: &mut Rng) -> Int {
 fn rng_next_u32(rng: &mut Rng) -> Int {
     return (rng_next_u64(rng) >> 32) & 0xFFFFFFFF;
 }
+// Wrapping 64-bit pattern arithmetic for wide ranges, where the
+// width hi - lo itself overflows Int (e.g. the full Int range).
+fn rng_wrap_add(a: Int, b: Int) -> Int {
+    var x = a;
+    var y = b;
+    while y != 0 {
+        let carry = (x & y) << 1;
+        x = x ^ y;
+        y = carry;
+    }
+    return x;
+}
+fn rng_wrap_sub(a: Int, b: Int) -> Int {
+    return rng_wrap_add(a, rng_wrap_add(0 - 1 ^ b, 1));
+}
+// Unsigned less-than on 64-bit patterns (flip the sign bit).
+fn rng_ult(a: Int, b: Int) -> Bool {
+    let sign = 0 - 9223372036854775807 - 1;
+    return (a ^ sign) < (b ^ sign);
+}
+fn rng_umod(a: Int, m: Int) -> Int {
+    var rem = 0;
+    var i = 63;
+    while i >= 0 {
+        rem = (rem << 1) | ((a >> i) & 1);
+        if !rng_ult(rem, m) {
+            rem = rng_wrap_sub(rem, m);
+        }
+        i = i - 1;
+    }
+    return rem;
+}
+// Uniform offset in [0, width) for a width held as an unsigned
+// 64-bit pattern (width != 0), by rejection sampling on 64-bit
+// draws: unbiased for every width, including > 2^32.
+fn rng_offset_wide(rng: &mut Rng, width: Int) -> Int {
+    let top_mod = rng_umod(0 - 1, width);
+    var mod64 = rng_wrap_add(top_mod, 1);
+    if mod64 == width {
+        mod64 = 0;
+    }
+    if mod64 == 0 {
+        return rng_umod(rng_next_u64(rng), width);
+    }
+    let limit = rng_wrap_sub(0, mod64);
+    var draw = rng_next_u64(rng);
+    while !rng_ult(draw, limit) {
+        draw = rng_next_u64(rng);
+    }
+    return rng_umod(draw, width);
+}
 // Uniform integer in [lo, hi) -- hi exclusive. An empty or
-// inverted range (hi <= lo) returns lo. Ranges wider than 2^32
-// fall back to combining two draws modulo the width (slight bias
-// is possible there; documented rather than hidden).
+// inverted range (hi <= lo) returns lo. Unbiased (rejection
+// sampling) for every width up to the full Int range; widths
+// above 2^32 use 64-bit draws instead of the previous biased
+// modulo fallback, and a width that overflows Int (lo near
+// Int::MIN, hi near Int::MAX) no longer aborts.
 fn rng_range(rng: &mut Rng, lo: Int, hi: Int) -> Int {
     if hi <= lo {
         return lo;
+    }
+    let overflow = lo < 0
+        && hi > 9223372036854775807 + lo;
+    if overflow {
+        let width = rng_wrap_sub(hi, lo);
+        return rng_wrap_add(lo, rng_offset_wide(rng, width));
     }
     let width = hi - lo;
     if width <= 4294967296 {
@@ -84,39 +143,51 @@ fn rng_range(rng: &mut Rng, lo: Int, hi: Int) -> Int {
         }
         return lo + draw % width;
     }
-    let combined = (rng_next_u32(rng) << 32) | rng_next_u32(rng);
-    var r = combined % width;
-    if r < 0 {
-        r = r + width;
-    }
-    return lo + r;
+    return rng_wrap_add(lo, rng_offset_wide(rng, width));
 }
-// Uniform integer in [lo, hi], both inclusive.
+// Uniform integer in [lo, hi], both inclusive, including
+// hi == Int::MAX (the endpoint is reachable with its fair
+// share) and the full Int range.
 fn rng_range_inclusive(rng: &mut Rng, lo: Int, hi: Int) -> Int {
     if hi < lo {
         return lo;
     }
     if hi == 9223372036854775807 {
-        // hi + 1 would overflow; draw from [lo, hi) and add the
-        // endpoint with its fair share via a coin weighted by
-        // range width is overkill -- return hi only when a full
-        // range draw lands in the top slot. Practically: callers
-        // never need this; keep it correct-ish and crash-free.
-        return rng_range(rng, lo, hi);
+        if lo == 0 - 9223372036854775807 - 1 {
+            return rng_next_u64(rng);
+        }
+        let width = rng_wrap_add(rng_wrap_sub(hi, lo), 1);
+        return rng_wrap_add(lo, rng_offset_wide(rng, width));
     }
     return rng_range(rng, lo, hi + 1);
 }
-// Uniform Float in [0.0, 1.0) with 32 bits of randomness.
+// Uniform Float in [0.0, 1.0) with 53 bits of randomness, like
+// Python random.random(): (a * 2^26 + b) / 2^53 from two draws.
 fn rng_float01(rng: &mut Rng) -> Float {
-    return toFloat(rng_next_u32(rng)) / 4294967296.0;
+    let a = rng_next_u32(rng) >> 5;
+    let b = rng_next_u32(rng) >> 6;
+    return (toFloat(a) * 67108864.0 + toFloat(b))
+        / 9007199254740992.0;
 }
 // Uniform Float in [lo, hi). Inverted bounds are swapped.
 fn rng_float_range(rng: &mut Rng, lo: Float, hi: Float) -> Float {
+    if lo != lo || hi != hi {
+        return 0.0 / 0.0;
+    }
+    if lo == hi {
+        return lo;
+    }
     var low = lo;
     var high = hi;
     if low > high {
         low = hi;
         high = lo;
+    }
+    if high - low == 1.0 / 0.0 {
+        // Overflowed span (e.g. -1e308..1e308): interpolate from
+        // both ends instead of producing Infinity/NaN.
+        let t = rng_float01(rng);
+        return low * (1.0 - t) + high * t;
     }
     return low + rng_float01(rng) * (high - low);
 }
@@ -494,6 +565,9 @@ fn rng_poisson(rng: &mut Rng, lambda: Float) -> Int {
     }
     if lambda > 30.0 {
         let approx = rng_normal(rng, lambda, rng_sqrt(lambda));
+        if approx >= 9223372036854775808.0 {
+            return 9223372036854775807;
+        }
         var value = 0;
         if approx > 0.0 {
             value = toInt(approx + 0.5);
@@ -549,6 +623,12 @@ fn rng_binomial(rng: &mut Rng, n: Int, p: Float) -> Int {
         let mean = toFloat(n) * prob;
         let sd = rng_sqrt(toFloat(n) * prob * (1.0 - prob));
         let approx = rng_normal(rng, mean, sd);
+        if approx >= toFloat(n) {
+            return n;
+        }
+        if approx <= 0.0 - 0.5 {
+            return 0;
+        }
         var value = toInt(approx + 0.5);
         if value < 0 {
             value = 0;
@@ -567,4 +647,170 @@ fn rng_binomial(rng: &mut Rng, n: Int, p: Float) -> Int {
         i = i + 1;
     }
     return successes;
+}
+
+// ---------- Deepen wave 9 additions ----------
+// Log-normal sample: exp(normal(mu, sigma)), like Python
+// random.lognormvariate. sigma <= 0 returns exp(mu) via the
+// normal path's exact-mean rule.
+fn rng_exp_local(z: Float) -> Float {
+    if z > 709.782712893384 {
+        return 1.0 / 0.0;
+    }
+    if z < 0.0 - 745.1332191019411 {
+        return 0.0;
+    }
+    var k = 0;
+    var scaled = z;
+    while scaled > 0.5 || scaled < 0.0 - 0.5 {
+        scaled = scaled / 2.0;
+        k = k + 1;
+    }
+    var term = 1.0;
+    var sum = 1.0;
+    var n = 1;
+    while n <= 20 {
+        term = term * scaled / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    var out = sum;
+    while k > 0 {
+        out = out * out;
+        k = k - 1;
+    }
+    return out;
+}
+fn rng_lognormal(rng: &mut Rng, mu: Float, sigma: Float) -> Float {
+    return rng_exp_local(rng_normal(rng, mu, sigma));
+}
+// Weibull sample with shape alpha and scale beta, like Python
+// random.weibullvariate. Non-positive parameters give 0.
+fn rng_weibull(rng: &mut Rng, alpha: Float, beta: Float) -> Float {
+    if alpha <= 0.0 || beta <= 0.0
+        || alpha != alpha || beta != beta {
+        return 0.0;
+    }
+    let u = 1.0 - rng_float01(rng);
+    let t = 0.0 - rng_ln(u);
+    // beta * t^(1/alpha)
+    return beta * rng_pow_positive(t, 1.0 / alpha);
+}
+fn rng_pow_positive(x: Float, y: Float) -> Float {
+    if x == 0.0 {
+        return 0.0;
+    }
+    return rng_exp_local(y * rng_ln(x));
+}
+// Pareto sample with shape alpha (scale 1), like Python
+// random.paretovariate: support [1, inf). alpha <= 0 gives 1.
+fn rng_pareto(rng: &mut Rng, alpha: Float) -> Float {
+    if alpha <= 0.0 || alpha != alpha {
+        return 1.0;
+    }
+    let u = 1.0 - rng_float01(rng);
+    return rng_pow_positive(u, 0.0 - 1.0 / alpha);
+}
+// Gamma sample with shape alpha and scale beta
+// (Marsaglia-Tsang), like Python random.gammavariate.
+// Non-positive parameters give 0.
+fn rng_gamma(rng: &mut Rng, alpha: Float, beta: Float) -> Float {
+    if alpha <= 0.0 || beta <= 0.0
+        || alpha != alpha || beta != beta {
+        return 0.0;
+    }
+    if alpha < 1.0 {
+        // Boost by gamma(alpha + 1) * u^(1/alpha).
+        let g = rng_gamma(rng, alpha + 1.0, beta);
+        let u = 1.0 - rng_float01(rng);
+        return g * rng_pow_positive(u, 1.0 / alpha);
+    }
+    let d = alpha - 1.0 / 3.0;
+    let c = 1.0 / rng_sqrt(9.0 * d);
+    var done = false;
+    var result = 0.0;
+    while !done {
+        let x = rng_normal(rng, 0.0, 1.0);
+        var v = 1.0 + c * x;
+        if v > 0.0 {
+            v = v * v * v;
+            let u = 1.0 - rng_float01(rng);
+            if u < 1.0 - 0.0331 * x * x * x * x
+                || rng_ln(u) < 0.5 * x * x
+                    + d * (1.0 - v + rng_ln(v)) {
+                result = d * v * beta;
+                done = true;
+            }
+        }
+    }
+    return result;
+}
+// k choices with replacement (Python random.choices without
+// weights). None when xs is empty and k > 0, or k < 0.
+fn rng_choices_ints(rng: &mut Rng, xs: &List<Int>,
+                    k: Int) -> Option<List<Int> > {
+    if k < 0 || (k > 0 && xs.len() == 0) {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var i = 0;
+    while i < k {
+        out.push(xs[rng_range(rng, 0, xs.len())]);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn rng_sample_strings(rng: &mut Rng, xs: &List<String>,
+                      k: Int) -> Option<List<String> > {
+    if k < 0 || k > xs.len() {
+        return Option::None;
+    }
+    var pool: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        pool.push(xs[i].slice(0, xs[i].len()));
+        i = i + 1;
+    }
+    var out: List<String> = [];
+    i = 0;
+    while i < k {
+        let j = i + rng_range(rng, 0, pool.len() - i);
+        let tmp = pool[i].slice(0, pool[i].len());
+        pool[i] = pool[j].slice(0, pool[j].len());
+        pool[j] = tmp;
+        out.push(pool[i].slice(0, pool[i].len()));
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+// Weighted choice with Float weights. None when lengths differ,
+// xs is empty, a weight is negative/NaN, or the total is not
+// positive and finite.
+fn rng_weighted_choice_float(rng: &mut Rng, xs: &List<Int>,
+        weights: &List<Float>) -> Option<Int> {
+    if xs.len() == 0 || xs.len() != weights.len() {
+        return Option::None;
+    }
+    var total = 0.0;
+    var i = 0;
+    while i < weights.len() {
+        if weights[i] < 0.0 || weights[i] != weights[i] {
+            return Option::None;
+        }
+        total = total + weights[i];
+        i = i + 1;
+    }
+    if total <= 0.0 || total * 2.0 == total {
+        return Option::None;
+    }
+    var draw = rng_float01(rng) * total;
+    i = 0;
+    while i < xs.len() {
+        if draw < weights[i] {
+            return Option::Some(xs[i]);
+        }
+        draw = draw - weights[i];
+        i = i + 1;
+    }
+    return Option::Some(xs[xs.len() - 1]);
 }

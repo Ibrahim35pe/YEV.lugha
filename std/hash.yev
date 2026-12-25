@@ -14,8 +14,8 @@ fn hash_pow2(n: Int) -> Int {
 fn hash_and32(a: Int, b: Int) -> Int {
     var result = 0;
     var place = 1;
-    var x = a;
-    var y = b;
+    var x = a & 4294967295;
+    var y = b & 4294967295;
     var i = 0;
     while i < 32 {
         if x % 2 == 1 && y % 2 == 1 {
@@ -31,8 +31,8 @@ fn hash_and32(a: Int, b: Int) -> Int {
 fn hash_xor32(a: Int, b: Int) -> Int {
     var result = 0;
     var place = 1;
-    var x = a;
-    var y = b;
+    var x = a & 4294967295;
+    var y = b & 4294967295;
     var i = 0;
     while i < 32 {
         if x % 2 != y % 2 {
@@ -49,28 +49,47 @@ fn hash_or32(a: Int, b: Int) -> Int {
     return hash_xor32(a, b) + hash_and32(a, b);
 }
 fn hash_not32(a: Int) -> Int {
-    return 4294967295 - a;
+    return 4294967295 - (a & 4294967295);
 }
+// Shift/rotate counts are taken modulo 32 (a count of 0 or 32 is
+// the identity for rotates); inputs are masked to 32 bits first,
+// so negative values behave as their two's-complement pattern.
 fn hash_shr32(a: Int, n: Int) -> Int {
-    return a / hash_pow2(n);
+    if n < 0 {
+        return a & 4294967295;
+    }
+    if n >= 32 {
+        return 0;
+    }
+    return (a & 4294967295) / hash_pow2(n);
 }
 fn hash_rotr32(a: Int, n: Int) -> Int {
-    let low = a % hash_pow2(n);
-    return a / hash_pow2(n) + low * hash_pow2(32 - n);
+    var count = n % 32;
+    if count < 0 {
+        count = count + 32;
+    }
+    let v = a & 4294967295;
+    if count == 0 {
+        return v;
+    }
+    let low = v % hash_pow2(count);
+    return v / hash_pow2(count) + low * hash_pow2(32 - count);
 }
 fn hash_add32(a: Int, b: Int) -> Int {
-    return (a + b) % 4294967296;
+    return ((a & 4294967295) + (b & 4294967295)) % 4294967296;
 }
 
-// SHA-256 digest as 32 bytes (FIPS 180-4).
-fn sha256_digest(s: &String) -> List<Int> {
+// SHA-256 family core (FIPS 180-4): message bytes, initial
+// state, output length (32 for SHA-256, 28 for SHA-224).
+fn hash_sha256_core(input: &List<Int>, iv: &List<Int>,
+        out_len: Int) -> List<Int> {
     var msg: List<Int> = [];
     var i = 0;
-    while i < s.len() {
-        msg.push(s.byte_at(i));
+    while i < input.len() {
+        msg.push(input[i]);
         i = i + 1;
     }
-    let bit_len = s.len() * 8;
+    let bit_len = input.len() * 8;
     msg.push(128);
     while msg.len() % 64 != 56 {
         msg.push(0);
@@ -82,10 +101,12 @@ fn sha256_digest(s: &String) -> List<Int> {
         msg.push((bit_len / hash_pow2(shift)) % 256);
         shift = shift - 8;
     }
-    var h: List<Int> = [
-        1779033703, 3144134277, 1013904242, 2773480762,
-        1359893119, 2600822924, 528734635, 1541459225
-    ];
+    var h: List<Int> = [];
+    i = 0;
+    while i < 8 {
+        h.push(iv[i]);
+        i = i + 1;
+    }
     let k: List<Int> = [
         1116352408, 1899447441, 3049323471, 3921009573,
         961987163, 1508970993, 2453635748, 2870763221,
@@ -163,14 +184,47 @@ fn sha256_digest(s: &String) -> List<Int> {
     }
     var out: List<Int> = [];
     var j = 0;
-    while j < 8 {
-        out.push(h[j] / 16777216);
-        out.push((h[j] / 65536) % 256);
-        out.push((h[j] / 256) % 256);
-        out.push(h[j] % 256);
+    while j < 8 && out.len() < out_len {
+        var shift = 24;
+        while shift >= 0 && out.len() < out_len {
+            out.push((h[j] >> shift) & 255);
+            shift = shift - 8;
+        }
         j = j + 1;
     }
     return out;
+}
+fn hash_sha256_iv() -> List<Int> {
+    return [1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225];
+}
+// SHA-256 digest as 32 bytes (FIPS 180-4).
+fn sha256_digest(s: &String) -> List<Int> {
+    var msg: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        msg.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return hash_sha256_core(&msg, &hash_sha256_iv(), 32);
+}
+// SHA-224 digest as 28 bytes (FIPS 180-4): SHA-256 core with
+// the SHA-224 initial values, truncated.
+fn sha224_digest(s: &String) -> List<Int> {
+    var msg: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        msg.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return hash_sha256_core(&msg,
+        &[3238371032, 914150663, 812702999, 4144912697, 4290775857, 1750603025, 1694076839, 3204075428], 28);
+}
+fn sha224_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha224_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
 }
 fn sha256_hex(s: &String) -> String {
     let digest = sha256_digest(s);
@@ -270,7 +324,15 @@ fn hash_digest_hex(digest: &List<Int>) -> Option<String> {
     return Option::Some(cur[0].slice(0, cur[0].len()));
 }
 fn hash_rotl32(a: Int, n: Int) -> Int {
-    return ((a << n) & 4294967295) | (a >> (32 - n));
+    var count = n % 32;
+    if count < 0 {
+        count = count + 32;
+    }
+    let v = a & 4294967295;
+    if count == 0 {
+        return v;
+    }
+    return ((v << count) & 4294967295) | (v >> (32 - count));
 }
 // SHA-1 digest as 20 bytes (FIPS 180-4). Provided for
 // interoperability with existing systems; SHA-1 is broken for
@@ -980,4 +1042,416 @@ fn hmac_sha384_digest(key: &String,
     let inner_hash = sha384_digest(&(inner + message));
     return sha384_digest(
         &(outer + hash_bytes_to_string(&inner_hash)));
+}
+
+// ---------- Deepen wave 9 additions ----------
+// Incremental SHA-256 (hashlib-style): feed data in pieces with
+// sha256_update / sha256_update_bytes, read the digest at any
+// point with sha256_final / sha256_final_hex (non-consuming, so
+// updating may continue afterwards), sha256_clone to fork.
+struct Sha256 {
+    state: List<Int>,
+    buffer: List<Int>,
+    total: Int
+}
+fn sha256_new() -> Sha256 {
+    return Sha256 { state: hash_sha256_iv(), buffer: [], total: 0 };
+}
+fn sha256_clone(h: &Sha256) -> Sha256 {
+    var state: List<Int> = [];
+    var i = 0;
+    while i < h.state.len() {
+        state.push(h.state[i]);
+        i = i + 1;
+    }
+    var buffer: List<Int> = [];
+    i = 0;
+    while i < h.buffer.len() {
+        buffer.push(h.buffer[i]);
+        i = i + 1;
+    }
+    return Sha256 { state: state, buffer: buffer, total: h.total };
+}
+fn hash_sha256_compress(state: &mut List<Int>,
+        block: &List<Int>) -> Unit {
+    let k: List<Int> = [
+        1116352408, 1899447441, 3049323471, 3921009573,
+        961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628,
+        770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877,
+        958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ];
+    var w: List<Int> = [];
+    var t = 0;
+    while t < 16 {
+        let at = t * 4;
+        w.push(block[at] * 16777216 + block[at + 1] * 65536
+            + block[at + 2] * 256 + block[at + 3]);
+        t = t + 1;
+    }
+    while t < 64 {
+        let s0 = hash_xor32(hash_xor32(hash_rotr32(w[t - 15], 7),
+            hash_rotr32(w[t - 15], 18)), hash_shr32(w[t - 15], 3));
+        let s1 = hash_xor32(hash_xor32(hash_rotr32(w[t - 2], 17),
+            hash_rotr32(w[t - 2], 19)), hash_shr32(w[t - 2], 10));
+        var sum = hash_add32(w[t - 16], s0);
+        sum = hash_add32(sum, w[t - 7]);
+        sum = hash_add32(sum, s1);
+        w.push(sum);
+        t = t + 1;
+    }
+    var a = state[0];
+    var b = state[1];
+    var c = state[2];
+    var d = state[3];
+    var e = state[4];
+    var f = state[5];
+    var g = state[6];
+    var hh = state[7];
+    t = 0;
+    while t < 64 {
+        let big_s1 = hash_xor32(hash_xor32(hash_rotr32(e, 6),
+            hash_rotr32(e, 11)), hash_rotr32(e, 25));
+        let ch = hash_xor32(hash_and32(e, f),
+            hash_and32(hash_not32(e), g));
+        var temp1 = hash_add32(hh, big_s1);
+        temp1 = hash_add32(temp1, ch);
+        temp1 = hash_add32(temp1, k[t]);
+        temp1 = hash_add32(temp1, w[t]);
+        let big_s0 = hash_xor32(hash_xor32(hash_rotr32(a, 2),
+            hash_rotr32(a, 13)), hash_rotr32(a, 22));
+        let maj = hash_xor32(hash_xor32(hash_and32(a, b),
+            hash_and32(a, c)), hash_and32(b, c));
+        let temp2 = hash_add32(big_s0, maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = hash_add32(d, temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = hash_add32(temp1, temp2);
+        t = t + 1;
+    }
+    state[0] = hash_add32(state[0], a);
+    state[1] = hash_add32(state[1], b);
+    state[2] = hash_add32(state[2], c);
+    state[3] = hash_add32(state[3], d);
+    state[4] = hash_add32(state[4], e);
+    state[5] = hash_add32(state[5], f);
+    state[6] = hash_add32(state[6], g);
+    state[7] = hash_add32(state[7], hh);
+}
+fn sha256_update_bytes(h: &mut Sha256,
+        bytes: &List<Int>) -> Bool {
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < bytes.len() {
+        h.buffer.push(bytes[i]);
+        h.total = h.total + 1;
+        if h.buffer.len() == 64 {
+            var block: List<Int> = [];
+            var j = 0;
+            while j < 64 {
+                block.push(h.buffer[j]);
+                j = j + 1;
+            }
+            hash_sha256_compress(&mut h.state, &block);
+            h.buffer = [];
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn sha256_update(h: &mut Sha256, s: &String) -> Unit {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    let ok = sha256_update_bytes(h, &bytes);
+    if !ok {
+        // String bytes are always in range; unreachable.
+        h.total = h.total;
+    }
+}
+fn sha256_final(h: &Sha256) -> List<Int> {
+    var state: List<Int> = [];
+    var i = 0;
+    while i < 8 {
+        state.push(h.state[i]);
+        i = i + 1;
+    }
+    var tail: List<Int> = [];
+    i = 0;
+    while i < h.buffer.len() {
+        tail.push(h.buffer[i]);
+        i = i + 1;
+    }
+    let bit_len = h.total * 8;
+    tail.push(128);
+    while tail.len() % 64 != 56 {
+        tail.push(0);
+    }
+    var shift = 56;
+    while shift >= 0 {
+        tail.push((bit_len >> shift) & 255);
+        shift = shift - 8;
+    }
+    var at = 0;
+    while at < tail.len() {
+        var block: List<Int> = [];
+        var j = 0;
+        while j < 64 {
+            block.push(tail[at + j]);
+            j = j + 1;
+        }
+        hash_sha256_compress(&mut state, &block);
+        at = at + 64;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 8 {
+        var sh = 24;
+        while sh >= 0 {
+            out.push((state[i] >> sh) & 255);
+            sh = sh - 8;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn sha256_final_hex(h: &Sha256) -> String {
+    return match hash_digest_hex(&sha256_final(h)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// HMAC-SHA512 (RFC 2104, block size 128) as 64 bytes, and hex.
+fn hmac_sha512_digest(key: &String,
+        message: &String) -> List<Int> {
+    var key_bytes = hash_bytes_of_string(key);
+    if key_bytes.len() > 128 {
+        key_bytes = sha512_digest(key);
+    }
+    while key_bytes.len() < 128 {
+        key_bytes.push(0);
+    }
+    var inner = "";
+    var outer = "";
+    var i = 0;
+    while i < 128 {
+        inner = inner + byte_string(key_bytes[i] ^ 54);
+        outer = outer + byte_string(key_bytes[i] ^ 92);
+        i = i + 1;
+    }
+    let inner_hash = sha512_digest(&(inner + message));
+    return sha512_digest(
+        &(outer + hash_bytes_to_string(&inner_hash)));
+}
+fn hmac_sha512_hex(key: &String, message: &String) -> String {
+    return match hash_digest_hex(
+        &hmac_sha512_digest(key, message)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn hmac_sha384_hex(key: &String, message: &String) -> String {
+    return match hash_digest_hex(
+        &hmac_sha384_digest(key, message)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// Byte-list forms of the remaining digests/checksums; None when
+// a byte is outside 0..255.
+fn hash_checked_string(bytes: &List<Int>) -> Option<String> {
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    return Option::Some(hash_bytes_to_string(bytes));
+}
+fn sha1_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha1_digest(&text)),
+        None => Option::None
+    };
+}
+fn sha512_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha512_digest(&text)),
+        None => Option::None
+    };
+}
+fn sha384_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha384_digest(&text)),
+        None => Option::None
+    };
+}
+fn adler32_bytes(bytes: &List<Int>) -> Option<Int> {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(adler32(&text)),
+        None => Option::None
+    };
+}
+fn fnv1a_32_bytes(bytes: &List<Int>) -> Option<Int> {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(fnv1a_32(&text)),
+        None => Option::None
+    };
+}
+
+// SHA3-256 (FIPS 202): Keccak-f[1600], rate 1088, capacity 512,
+// pad10*1 with the 0x06 domain separator. Lanes are signed Int
+// bit patterns; rotations mask the arithmetic right shift.
+fn hash_keccak_rotl(x: Int, n: Int) -> Int {
+    if n == 0 {
+        return x;
+    }
+    let mask = ((1 << (n - 1)) - 1) * 2 + 1;
+    return (x << n) | ((x >> (64 - n)) & mask);
+}
+fn hash_keccak_f1600(state: &mut List<Int>) -> Unit {
+    let rc: List<Int> = [1, 32898, -9223372036854742902, -9223372034707259392, 32907, 2147483649, -9223372034707259263, -9223372036854743031, 138, 136, 2147516425, 2147483658, 2147516555, -9223372036854775669, -9223372036854742903, -9223372036854743037, -9223372036854743038, -9223372036854775680, 32778, -9223372034707292150, -9223372034707259263, -9223372036854742912, 2147483649, -9223372034707259384];
+    let rho: List<Int> = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
+    var round = 0;
+    while round < 24 {
+        // Theta
+        var c: List<Int> = [];
+        var x = 0;
+        while x < 5 {
+            c.push(state[x] ^ state[x + 5] ^ state[x + 10]
+                ^ state[x + 15] ^ state[x + 20]);
+            x = x + 1;
+        }
+        x = 0;
+        while x < 5 {
+            let d = c[(x + 4) % 5]
+                ^ hash_keccak_rotl(c[(x + 1) % 5], 1);
+            var y = 0;
+            while y < 5 {
+                state[x + 5 * y] = state[x + 5 * y] ^ d;
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+        // Rho and Pi
+        var b: List<Int> = [];
+        var i = 0;
+        while i < 25 {
+            b.push(0);
+            i = i + 1;
+        }
+        x = 0;
+        while x < 5 {
+            var y = 0;
+            while y < 5 {
+                b[y + 5 * ((2 * x + 3 * y) % 5)] =
+                    hash_keccak_rotl(state[x + 5 * y], rho[x + 5 * y]);
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+        // Chi
+        x = 0;
+        while x < 5 {
+            var y = 0;
+            while y < 5 {
+                state[x + 5 * y] = b[x + 5 * y]
+                    ^ ((0 - 1 ^ b[(x + 1) % 5 + 5 * y])
+                        & b[(x + 2) % 5 + 5 * y]);
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+        // Iota
+        state[0] = state[0] ^ rc[round];
+        round = round + 1;
+    }
+}
+fn sha3_256_digest(s: &String) -> List<Int> {
+    let rate = 136;
+    var state: List<Int> = [];
+    var i = 0;
+    while i < 25 {
+        state.push(0);
+        i = i + 1;
+    }
+    var pos = 0;
+    var done = false;
+    while !done {
+        var block: List<Int> = [];
+        var j = 0;
+        while j < rate {
+            block.push(0);
+            j = j + 1;
+        }
+        var take = s.len() - pos;
+        if take >= rate {
+            take = rate;
+        } else {
+            // Final block: pad10*1 with domain bits 01.
+            block[take] = 6;
+            block[rate - 1] = block[rate - 1] | 128;
+            done = true;
+        }
+        j = 0;
+        while j < take {
+            block[j] = s.byte_at(pos + j);
+            j = j + 1;
+        }
+        if done && take == rate - 1 {
+            block[take] = 6 | 128;
+        }
+        // XOR block into lanes, little-endian.
+        var lane = 0;
+        while lane < rate / 8 {
+            var v = 0;
+            var k = 7;
+            while k >= 0 {
+                v = (v << 8) | block[lane * 8 + k];
+                k = k - 1;
+            }
+            state[lane] = state[lane] ^ v;
+            lane = lane + 1;
+        }
+        hash_keccak_f1600(&mut state);
+        pos = pos + take;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 32 {
+        out.push((state[i / 8] >> ((i % 8) * 8)) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+fn sha3_256_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha3_256_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
 }

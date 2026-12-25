@@ -4,7 +4,9 @@
 // A Url keeps the components separate and remembers whether an
 // authority ("//..."), query ("?...") and fragment ("#...") were
 // present, so url_to_string(url_parse(s)) == s for every accepted s
-// (no silent normalisation; call url_normalize for that).
+// except that a port's leading zeros are canonicalised
+// (":080" becomes ":80"); call url_normalize for full
+// normalisation.
 //
 // Validation is stricter than Python's urllib.parse (which accepts
 // almost anything): the scheme must match RFC 3986, a port must be
@@ -18,6 +20,7 @@
 struct Url {
     scheme: String,
     has_authority: Bool,
+    has_userinfo: Bool,
     userinfo: String,
     host: String,
     port: Int,
@@ -35,7 +38,8 @@ struct UrlQueryPair {
 
 fn url_empty() -> Url {
     return Url {
-        scheme: "", has_authority: false, userinfo: "", host: "",
+        scheme: "", has_authority: false, has_userinfo: false,
+        userinfo: "", host: "",
         port: 0 - 1, path: "", has_query: false, query: "",
         has_fragment: false, fragment: ""
     };
@@ -44,6 +48,7 @@ fn url_clone(u: &Url) -> Url {
     return Url {
         scheme: u.scheme.slice(0, u.scheme.len()),
         has_authority: u.has_authority,
+        has_userinfo: u.has_userinfo,
         userinfo: u.userinfo.slice(0, u.userinfo.len()),
         host: u.host.slice(0, u.host.len()),
         port: u.port,
@@ -96,6 +101,66 @@ fn url_component_ok(s: &String) -> Bool {
     }
     return true;
 }
+fn url_is_sub_delim(b: Int) -> Bool {
+    return b == 33 || b == 36 || b == 38 || b == 39 || b == 40
+        || b == 41 || b == 42 || b == 43 || b == 44 || b == 59
+        || b == 61;
+}
+// Per-component character validation (RFC 3986): pchar is
+// unreserved / sub-delims / ":" / "@"; path adds "/", query and
+// fragment add "/" and "?", userinfo is unreserved / sub-delims
+// / ":", host (reg-name) is unreserved / sub-delims. Bytes
+// >= 128 are accepted as IRI text (kept as written, like
+// urllib); "<", ">", '"', "{", "}", "|", "\\", "^", "`" and
+// controls are rejected everywhere, and every "%" must start a
+// well-formed escape.
+fn url_component_chars_ok(s: &String, kind: Int) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b <= 32 || b == 127 {
+            return false;
+        }
+        if b == 37 {
+            if i + 2 >= s.len()
+                || url_hex_value(s.byte_at(i + 1)) < 0
+                || url_hex_value(s.byte_at(i + 2)) < 0 {
+                return false;
+            }
+            i = i + 2;
+        } else if b < 128 && !url_is_unreserved(b)
+            && !url_is_sub_delim(b) {
+            var ok = false;
+            if kind == 0 && (b == 58 || b == 64 || b == 47) {
+                ok = true;
+            }
+            if kind == 1 && (b == 58 || b == 64 || b == 47
+                || b == 63) {
+                ok = true;
+            }
+            if kind == 2 && b == 58 {
+                ok = true;
+            }
+            if !ok {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn url_path_ok(s: &String) -> Bool {
+    return url_component_chars_ok(s, 0);
+}
+fn url_query_ok(s: &String) -> Bool {
+    return url_component_chars_ok(s, 1);
+}
+fn url_userinfo_ok(s: &String) -> Bool {
+    return url_component_chars_ok(s, 2);
+}
+fn url_host_ok(s: &String) -> Bool {
+    return url_component_chars_ok(s, 3);
+}
 fn url_index_of(s: &String, b: Int, from: Int) -> Int {
     var i = from;
     while i < s.len() {
@@ -143,7 +208,7 @@ fn url_parse(s: &String) -> Option<Url> {
         u.has_fragment = true;
         u.fragment = rest.slice(hash + 1, rest.len());
         rest = rest.slice(0, hash);
-        if !url_component_ok(&u.fragment) {
+        if !url_query_ok(&u.fragment) {
             return Option::None;
         }
     }
@@ -196,9 +261,10 @@ fn url_parse(s: &String) -> Option<Url> {
         rest = rest.slice(end, rest.len());
         let at = url_last_index_of(&authority, 64);
         if at >= 0 {
+            u.has_userinfo = true;
             u.userinfo = authority.slice(0, at);
             authority = authority.slice(at + 1, authority.len());
-            if !url_component_ok(&u.userinfo) {
+            if !url_userinfo_ok(&u.userinfo) {
                 return Option::None;
             }
         }
@@ -239,7 +305,7 @@ fn url_parse(s: &String) -> Option<Url> {
             if url_index_of(&u.host, 58, 0) >= 0 {
                 return Option::None;
             }
-            if !url_component_ok(&u.host) {
+            if !url_host_ok(&u.host) {
                 return Option::None;
             }
         }
@@ -253,7 +319,7 @@ fn url_parse(s: &String) -> Option<Url> {
     } else {
         u.path = rest;
     }
-    if !url_component_ok(&u.path) || !url_component_ok(&u.query) {
+    if !url_path_ok(&u.path) || !url_query_ok(&u.query) {
         return Option::None;
     }
     // A relative reference whose first path segment contains ':' is
@@ -289,44 +355,130 @@ fn url_parse_port(s: &String) -> Int {
     }
     return value;
 }
-// Loose IPv6 literal check inside brackets: hex digits, ':' and '.'
-// (for IPv4 tails), at least one ':', no ":::" and no leading/trailing
-// single ':'. Full group counting is validation.yev's job.
+// Full IPv6 literal validation inside brackets (RFC 3986 /
+// 4291): 1-4 hex digits per group, at most one "::" compression
+// (which must stand for at least one group), an optional IPv4
+// tail counting as two groups with octets 0..255 and no leading
+// zeros, and an optional RFC 6874 zone id ("%25" + unreserved /
+// pct-encoded). "[1:2:3:4:5:6:7:8:9]", "[12345::]" and
+// "[::ffff:999.1.1.1]" are all rejected.
+fn url_ipv4_tail_ok(s: &String) -> Bool {
+    var parts = 0;
+    var start = 0;
+    var i = 0;
+    while i <= s.len() {
+        if i == s.len() || s.byte_at(i) == 46 {
+            let part = s.slice(start, i);
+            if part.len() == 0 || part.len() > 3 {
+                return false;
+            }
+            if part.len() > 1 && part.byte_at(0) == 48 {
+                return false;
+            }
+            var value = 0;
+            var j = 0;
+            while j < part.len() {
+                if !url_is_digit(part.byte_at(j)) {
+                    return false;
+                }
+                value = value * 10 + (part.byte_at(j) - 48);
+                j = j + 1;
+            }
+            if value > 255 {
+                return false;
+            }
+            parts = parts + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return parts == 4;
+}
 fn url_ipv6_literal_ok(host: &String) -> Bool {
     if host.len() < 4 {
         return false;
     }
-    let inner = host.slice(1, host.len() - 1);
-    var colons = 0;
-    var i = 0;
-    while i < inner.len() {
-        let b = inner.byte_at(i);
-        if b == 58 {
-            colons = colons + 1;
-        } else if !(url_hex_value(b) >= 0 || b == 46) {
+    var inner = host.slice(1, host.len() - 1);
+    // Optional zone id.
+    var zone_at = 0 - 1;
+    var zi = 0;
+    while zi + 2 < inner.len() {
+        if inner.byte_at(zi) == 37 && inner.byte_at(zi + 1) == 50
+            && inner.byte_at(zi + 2) == 53 {
+            zone_at = zi;
+            zi = inner.len();
+        } else {
+            zi = zi + 1;
+        }
+    }
+    if zone_at >= 0 {
+        let zone = inner.slice(zone_at + 3, inner.len());
+        if zone.len() == 0 || !url_host_ok(&zone) {
             return false;
+        }
+        inner = inner.slice(0, zone_at);
+    }
+    // Tokenise on ':' keeping empty tokens (compression marks).
+    var tokens: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= inner.len() {
+        if i == inner.len() || inner.byte_at(i) == 58 {
+            tokens.push(inner.slice(start, i));
+            start = i + 1;
         }
         i = i + 1;
     }
-    if colons == 0 {
-        return false;
-    }
-    if inner.byte_at(0) == 58 && inner.byte_at(1) != 58 {
-        return false;
-    }
-    if inner.byte_at(inner.len() - 1) == 58
-        && inner.byte_at(inner.len() - 2) != 58 {
-        return false;
-    }
-    var j = 0;
-    while j + 2 < inner.len() {
-        if inner.byte_at(j) == 58 && inner.byte_at(j + 1) == 58
-            && inner.byte_at(j + 2) == 58 {
-            return false;
+    var empties = 0;
+    var groups = 0;
+    var t = 0;
+    while t < tokens.len() {
+        let token = &tokens[t];
+        if token.len() == 0 {
+            empties = empties + 1;
+        } else if url_index_of(token, 46, 0) >= 0 {
+            if t != tokens.len() - 1 || !url_ipv4_tail_ok(token) {
+                return false;
+            }
+            groups = groups + 2;
+        } else {
+            if token.len() > 4 {
+                return false;
+            }
+            var j = 0;
+            while j < token.len() {
+                if url_hex_value(token.byte_at(j)) < 0 {
+                    return false;
+                }
+                j = j + 1;
+            }
+            groups = groups + 1;
         }
-        j = j + 1;
+        t = t + 1;
     }
-    return true;
+    if empties == 0 {
+        return groups == 8;
+    }
+    // Compression shapes: "::" alone (3 empties), leading "::"
+    // (first two tokens empty), trailing "::" (last two empty),
+    // or one empty token between groups.
+    var shape_ok = false;
+    if tokens.len() == 3 && empties == 3 {
+        shape_ok = true;
+    } else if empties == 2 && tokens[0].len() == 0
+        && tokens[1].len() == 0 {
+        shape_ok = true;
+    } else if empties == 2 && tokens[tokens.len() - 1].len() == 0
+        && tokens[tokens.len() - 2].len() == 0 {
+        shape_ok = true;
+    } else if empties == 1 && tokens[0].len() > 0
+        && tokens[tokens.len() - 1].len() > 0 {
+        shape_ok = true;
+    }
+    if !shape_ok {
+        return false;
+    }
+    return groups <= 7;
 }
 fn url_is_absolute(u: &Url) -> Bool {
     return u.scheme.len() > 0;
@@ -338,7 +490,7 @@ fn url_to_string(u: &Url) -> String {
     }
     if u.has_authority {
         out = out + "//";
-        if u.userinfo.len() > 0 {
+        if u.has_userinfo {
             out = out + &u.userinfo + "@";
         }
         out = out + &u.host;
@@ -695,6 +847,7 @@ fn url_resolve(base: &String, ref: &String) -> Option<Url> {
     if r.scheme.len() > 0 {
         t.scheme = r.scheme.slice(0, r.scheme.len());
         t.has_authority = r.has_authority;
+        t.has_userinfo = r.has_userinfo;
         t.userinfo = r.userinfo.slice(0, r.userinfo.len());
         t.host = r.host.slice(0, r.host.len());
         t.port = r.port;
@@ -706,6 +859,7 @@ fn url_resolve(base: &String, ref: &String) -> Option<Url> {
     t.scheme = b.scheme.slice(0, b.scheme.len());
     if r.has_authority {
         t.has_authority = true;
+        t.has_userinfo = r.has_userinfo;
         t.userinfo = r.userinfo.slice(0, r.userinfo.len());
         t.host = r.host.slice(0, r.host.len());
         t.port = r.port;
@@ -715,6 +869,7 @@ fn url_resolve(base: &String, ref: &String) -> Option<Url> {
         return Option::Some(url_clone(&t));
     }
     t.has_authority = b.has_authority;
+    t.has_userinfo = b.has_userinfo;
     t.userinfo = b.userinfo.slice(0, b.userinfo.len());
     t.host = b.host.slice(0, b.host.len());
     t.port = b.port;
@@ -782,11 +937,15 @@ fn url_percent_normalize(s: &String) -> String {
 fn url_normalize(u: &Url) -> Url {
     var out = url_clone(u);
     out.scheme = url_lower(&u.scheme);
-    out.host = url_lower(&u.host);
+    out.host = url_lower(&url_percent_normalize(&u.host));
     if out.port >= 0 && out.port == url_default_port(&out.scheme) {
         out.port = 0 - 1;
     }
-    out.path = url_percent_normalize(&url_remove_dot_segments(&u.path));
+    // Percent-normalise first so "%2e%2e" segments decode to ".."
+    // and are then removed as dot segments (RFC 3986 6.2.2.2
+    // before 6.2.2.3); "%2F" stays encoded, never a separator.
+    out.path = url_remove_dot_segments(
+        &url_percent_normalize(&u.path));
     out.query = url_percent_normalize(&u.query);
     out.fragment = url_percent_normalize(&u.fragment);
     out.userinfo = url_percent_normalize(&u.userinfo);
@@ -816,4 +975,405 @@ fn url_equivalent(a: &String, b: &String) -> Bool {
         None => { ok = false; }
     };
     return ok && na == nb;
+}
+
+// ---------- Deepen wave 9 additions ----------
+// Username/password split of userinfo (percent-decoded, like
+// urllib's .username/.password). None when there is no userinfo
+// (password also None when no ':' is present).
+fn url_username(u: &Url) -> Option<String> {
+    if !u.has_userinfo {
+        return Option::None;
+    }
+    let colon = url_index_of(&u.userinfo, 58, 0);
+    var raw = u.userinfo.slice(0, u.userinfo.len());
+    if colon >= 0 {
+        raw = u.userinfo.slice(0, colon);
+    }
+    return url_percent_decode(&raw);
+}
+fn url_password(u: &Url) -> Option<String> {
+    if !u.has_userinfo {
+        return Option::None;
+    }
+    let colon = url_index_of(&u.userinfo, 58, 0);
+    if colon < 0 {
+        return Option::None;
+    }
+    return url_percent_decode(
+        &u.userinfo.slice(colon + 1, u.userinfo.len()));
+}
+// Set/replace/remove a query parameter on a Url (like Rust
+// Url::query_pairs_mut): existing pairs keep order and form,
+// set replaces the first occurrence and drops later duplicates,
+// remove drops all occurrences. Returns the new Url.
+fn url_query_set(u: &Url, key: &String, value: &String) -> Url {
+    var pairs: List<UrlQueryPair> = [];
+    match url_query_parse(&u.query) {
+        Some(v) => { pairs = v; },
+        None => { pairs = []; }
+    };
+    var out_pairs: List<UrlQueryPair> = [];
+    var replaced = false;
+    var i = 0;
+    while i < pairs.len() {
+        if pairs[i].key == key {
+            if !replaced {
+                out_pairs.push(UrlQueryPair {
+                    key: key.slice(0, key.len()),
+                    value: value.slice(0, value.len()),
+                    has_value: true
+                });
+                replaced = true;
+            }
+        } else {
+            out_pairs.push(UrlQueryPair {
+                key: pairs[i].key.slice(0, pairs[i].key.len()),
+                value: pairs[i].value.slice(0, pairs[i].value.len()),
+                has_value: pairs[i].has_value
+            });
+        }
+        i = i + 1;
+    }
+    if !replaced {
+        out_pairs.push(UrlQueryPair {
+            key: key.slice(0, key.len()),
+            value: value.slice(0, value.len()),
+            has_value: true
+        });
+    }
+    var out = url_clone(u);
+    out.has_query = true;
+    out.query = url_query_build(&out_pairs);
+    return out;
+}
+fn url_query_remove(u: &Url, key: &String) -> Url {
+    var pairs: List<UrlQueryPair> = [];
+    match url_query_parse(&u.query) {
+        Some(v) => { pairs = v; },
+        None => { pairs = []; }
+    };
+    var out_pairs: List<UrlQueryPair> = [];
+    var i = 0;
+    while i < pairs.len() {
+        if pairs[i].key != key {
+            out_pairs.push(UrlQueryPair {
+                key: pairs[i].key.slice(0, pairs[i].key.len()),
+                value: pairs[i].value.slice(0, pairs[i].value.len()),
+                has_value: pairs[i].has_value
+            });
+        }
+        i = i + 1;
+    }
+    var out = url_clone(u);
+    out.query = url_query_build(&out_pairs);
+    out.has_query = out_pairs.len() > 0;
+    return out;
+}
+// --- Punycode (RFC 3492) for host labels ---
+fn url_utf8_codepoints(s: &String) -> Option<List<Int> > {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        if b0 < 128 {
+            out.push(b0);
+            i = i + 1;
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191 {
+            out.push((b0 - 192) * 64 + (s.byte_at(i + 1) - 128));
+            i = i + 2;
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191 {
+            let cp = (b0 - 224) * 4096
+                + (s.byte_at(i + 1) - 128) * 64
+                + (s.byte_at(i + 2) - 128);
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return Option::None;
+            }
+            out.push(cp);
+            i = i + 3;
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191
+            && s.byte_at(i + 3) >= 128 && s.byte_at(i + 3) <= 191 {
+            let cp = (b0 - 240) * 262144
+                + (s.byte_at(i + 1) - 128) * 4096
+                + (s.byte_at(i + 2) - 128) * 64
+                + (s.byte_at(i + 3) - 128);
+            if cp < 65536 || cp > 1114111 {
+                return Option::None;
+            }
+            out.push(cp);
+            i = i + 4;
+        } else {
+            return Option::None;
+        }
+    }
+    return Option::Some(out);
+}
+fn url_codepoints_to_string(cps: &List<Int>) -> Option<String> {
+    var out = "";
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            return Option::None;
+        }
+        if cp < 128 {
+            out = out + byte_string(cp);
+        } else {
+            out = out + char_string(cp);
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn url_puny_adapt(delta_in: Int, num_points: Int,
+                   first: Bool) -> Int {
+    var delta = delta_in;
+    if first {
+        delta = delta / 700;
+    } else {
+        delta = delta / 2;
+    }
+    delta = delta + delta / num_points;
+    var k = 0;
+    while delta > 455 {
+        delta = delta / 35;
+        k = k + 36;
+    }
+    return k + 36 * delta / (delta + 38);
+}
+fn url_puny_digit(d: Int) -> Int {
+    if d < 26 {
+        return 97 + d;
+    }
+    return 48 + d - 26;
+}
+fn url_puny_value(b: Int) -> Int {
+    if b >= 97 && b <= 122 {
+        return b - 97;
+    }
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 48 && b <= 57 {
+        return b - 48 + 26;
+    }
+    return 0 - 1;
+}
+// Encode one host label: ASCII labels pass through unchanged,
+// others become "xn--" + punycode (the label is lower-cased
+// ASCII first, as IDNA requires; full UTS46 nameprep / bidi /
+// validity rules are out of scope and stated). None for invalid
+// UTF-8, an empty label, or a label over 63 bytes once encoded.
+fn url_punycode_encode(label: &String) -> Option<String> {
+    if label.len() == 0 {
+        return Option::None;
+    }
+    var cps: List<Int> = [];
+    match url_utf8_codepoints(&url_lower(label)) {
+        Some(v) => { cps = v; },
+        None => { return Option::None; }
+    };
+    var basic = "";
+    var i = 0;
+    var non_basic = 0;
+    while i < cps.len() {
+        if cps[i] < 128 {
+            basic = basic + byte_string(cps[i]);
+        } else {
+            non_basic = non_basic + 1;
+        }
+        i = i + 1;
+    }
+    if non_basic == 0 {
+        if basic.len() > 63 {
+            return Option::None;
+        }
+        return Option::Some(basic.slice(0, basic.len()));
+    }
+    let basic_len = basic.len();
+    var out = "xn--" + basic.slice(0, basic_len);
+    if basic_len > 0 {
+        out = out + "-";
+    }
+    var handled = basic_len;
+    var n = 128;
+    var delta = 0;
+    var bias = 72;
+    while handled < cps.len() {
+        var m = 1114112;
+        i = 0;
+        while i < cps.len() {
+            if cps[i] >= n && cps[i] < m {
+                m = cps[i];
+            }
+            i = i + 1;
+        }
+        delta = delta + (m - n) * (handled + 1);
+        n = m;
+        i = 0;
+        while i < cps.len() {
+            if cps[i] < n {
+                delta = delta + 1;
+            } else if cps[i] == n {
+                var q = delta;
+                var k = 36;
+                var encoding = true;
+                while encoding {
+                    var t = 1;
+                    if k > bias {
+                        t = k - bias;
+                        if t > 26 {
+                            t = 26;
+                        }
+                    }
+                    if q < t {
+                        encoding = false;
+                    } else {
+                        out = out + byte_string(url_puny_digit(
+                            t + (q - t) % (36 - t)));
+                        q = (q - t) / (36 - t);
+                        k = k + 36;
+                    }
+                }
+                out = out + byte_string(url_puny_digit(q));
+                bias = url_puny_adapt(delta, handled + 1,
+                    handled == basic_len);
+                delta = 0;
+                handled = handled + 1;
+            }
+            i = i + 1;
+        }
+        delta = delta + 1;
+        n = n + 1;
+    }
+    if out.len() > 63 {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+// Decode an "xn--" label back to Unicode; a label without the
+// prefix passes through. None on malformed punycode.
+fn url_punycode_decode(label: &String) -> Option<String> {
+    if label.len() < 4 || label.slice(0, 4) != "xn--" {
+        return Option::Some(label.slice(0, label.len()));
+    }
+    let body = label.slice(4, label.len());
+    var cps: List<Int> = [];
+    var rest_start = 0;
+    let last_dash = url_last_index_of(&body, 45);
+    if last_dash > 0 {
+        var i = 0;
+        while i < last_dash {
+            if body.byte_at(i) >= 128 {
+                return Option::None;
+            }
+            cps.push(body.byte_at(i));
+            i = i + 1;
+        }
+        rest_start = last_dash + 1;
+    }
+    var n = 128;
+    var idx = 0;
+    var bias = 72;
+    var pos = rest_start;
+    while pos < body.len() {
+        let old_idx = idx;
+        var w = 1;
+        var k = 36;
+        var reading = true;
+        while reading {
+            if pos >= body.len() {
+                return Option::None;
+            }
+            let digit = url_puny_value(body.byte_at(pos));
+            pos = pos + 1;
+            if digit < 0 {
+                return Option::None;
+            }
+            idx = idx + digit * w;
+            if idx > 100000000 {
+                return Option::None;
+            }
+            var t = 1;
+            if k > bias {
+                t = k - bias;
+                if t > 26 {
+                    t = 26;
+                }
+            }
+            if digit < t {
+                reading = false;
+            } else {
+                w = w * (36 - t);
+                if w > 100000000 {
+                    return Option::None;
+                }
+                k = k + 36;
+            }
+        }
+        let out_len = cps.len() + 1;
+        bias = url_puny_adapt(idx - old_idx, out_len, old_idx == 0);
+        n = n + idx / out_len;
+        idx = idx % out_len;
+        if n > 1114111 || (n >= 55296 && n <= 57343) {
+            return Option::None;
+        }
+        // Insert n at position idx.
+        var next: List<Int> = [];
+        var i = 0;
+        while i < cps.len() {
+            if i == idx {
+                next.push(n);
+            }
+            next.push(cps[i]);
+            i = i + 1;
+        }
+        if idx == cps.len() {
+            next.push(n);
+        }
+        cps = next;
+        idx = idx + 1;
+    }
+    return url_codepoints_to_string(&cps);
+}
+// Convert a whole host name to ASCII form label by label
+// (IDNA ToASCII without UTS46 processing). None when any label
+// fails or the result exceeds 253 bytes.
+fn url_host_to_ascii(host: &String) -> Option<String> {
+    var out = "";
+    var start = 0;
+    var i = 0;
+    while i <= host.len() {
+        if i == host.len() || host.byte_at(i) == 46 {
+            let label = host.slice(start, i);
+            if label.len() == 0 {
+                if i != host.len() {
+                    return Option::None;
+                }
+                out = out + ".";
+            } else {
+                match url_punycode_encode(&label) {
+                    Some(enc) => {
+                        if out.len() > 0
+                            && out.byte_at(out.len() - 1) != 46 {
+                            out = out + ".";
+                        }
+                        out = out + enc;
+                    },
+                    None => { return Option::None; }
+                };
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if out.len() > 253 || out.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(out);
 }

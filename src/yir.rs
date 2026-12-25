@@ -2762,9 +2762,13 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::ConstInt(t, 0));
                 (t, Type::Unit)
             }
-            ExprKind::Yield(_) => {
-                // The checker rejects a surviving `yield`; lowering
-                // stays total for error recovery.
+            ExprKind::Yield(_)
+            | ExprKind::YieldFrom(_)
+            | ExprKind::MacroCall(..)
+            | ExprKind::NamedArg(..) => {
+                // The checker rejects a surviving `yield` (and a
+                // normal parse expands macro/named forms away);
+                // lowering stays total for error recovery.
                 let t = self.temp(Type::Unit);
                 self.emit(Inst::ConstInt(t, 0));
                 (t, Type::Unit)
@@ -3811,6 +3815,14 @@ impl<'a> Lower<'a> {
             });
         }
         let decl = FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name: wrapper.clone(),
             is_async: false,
             span: Span::default(),
@@ -3922,6 +3934,14 @@ impl<'a> Lower<'a> {
             },
         };
         let decl = FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name: lifted_name.clone(),
             is_async: false,
             span,
@@ -4010,6 +4030,14 @@ impl<'a> Lower<'a> {
         let body = make_body(&names);
         let wrapper = format!("$async${}${}", self.fn_key, counter);
         let decl = FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             name: wrapper.clone(),
             is_async: false,
             span: Span::default(),

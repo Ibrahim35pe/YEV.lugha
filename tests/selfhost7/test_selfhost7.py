@@ -221,6 +221,10 @@ class Harness:
 
 
 VALID = [
+    ("actor", """
+actor Counter { n: Int, fn inc(self: &mut Self) -> Int { self.n += 1; return self.n; } }
+fn main() -> Int { let (c, d) = Counter::spawn(2, 0); println(c.inc()); c.stop(); println(d.join().n); return 0; }
+""", "1\n1\n"),
     ("basic-box-wrap", """
 struct Box<T> { value: T }
 enum Wrap<T> { Empty, Full(T) }
@@ -734,10 +738,8 @@ fn main() -> Int { return 0; }
 ]
 
 SUBSET = [
-    ("actor", """
-actor Counter { n: Int, fn inc(self: &mut Self) -> Int { self.n += 1; return self.n; } }
-fn main() -> Int { return 0; }
-""", "actor"),
+    # Wave 9 made actors valid; the wave-7 actor subset
+    # case moved to VALID below.
     ("lazy-generator", """
 lazy generator fn nums() -> Int { yield 1; }
 fn main() -> Int { return 0; }

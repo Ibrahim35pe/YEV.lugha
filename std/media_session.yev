@@ -114,6 +114,10 @@ struct MsessSession {
     current: Int,
     position_ms: Int,
     speed_milli: Int,
+    // Sub-millisecond playback time carried between ticks, in
+    // milli-ms: without it, many small ticks at low speed
+    // truncate to zero advance and playback time is lost.
+    tick_remainder_milli: Int,
     volume_percent: Int,
     muted: Bool,
     repeat_mode: Int,
@@ -134,7 +138,8 @@ struct MsessSession {
 fn msess_new() -> MsessSession {
     return MsessSession {
         state: MSESS_IDLE, queue: [], current: 0 - 1,
-        position_ms: 0, speed_milli: 1000, volume_percent: 80,
+        position_ms: 0, speed_milli: 1000,
+        tick_remainder_milli: 0, volume_percent: 80,
         muted: false, repeat_mode: MSESS_REPEAT_OFF,
         shuffle: false, shuffle_order: [], rng_state: 123456789,
         output: MSESS_OUTPUT_SPEAKER, interruption_depth: 0,
@@ -209,7 +214,28 @@ fn msess_add_item(s: &mut MsessSession, id: Int, title: &String,
         s.current = 0;
     }
     if s.shuffle {
-        s.shuffle_order.push(s.queue.len() - 1);
+        // Join the shuffle at a shuffled position after the
+        // current item (never before it, so what already
+        // played is not replayed, and not always last).
+        let at = msess_order_position(s);
+        let tail = s.shuffle_order.len() - at - 1;
+        var insert_at = s.shuffle_order.len();
+        if tail > 0 {
+            insert_at = at + 1 + msess_rng_next(s) % (tail + 1);
+        }
+        var order: List<Int> = [];
+        var i = 0;
+        while i < s.shuffle_order.len() {
+            if i == insert_at {
+                order.push(s.queue.len() - 1);
+            }
+            order.push(s.shuffle_order[i]);
+            i = i + 1;
+        }
+        if insert_at >= s.shuffle_order.len() {
+            order.push(s.queue.len() - 1);
+        }
+        s.shuffle_order = order;
     }
     return true;
 }
@@ -247,8 +273,14 @@ fn msess_remove_item(s: &mut MsessSession, id: Int) -> Bool {
             s.current = at;
         }
         s.position_ms = 0;
+        s.tick_remainder_milli = 0;
         if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
             s.state = MSESS_PAUSED;
+        } else if s.state == MSESS_ENDED {
+            // The ended item is gone; its replacement has not
+            // played, so ENDED (position 0 of a fresh item)
+            // would be a lie.
+            s.state = MSESS_PREPARED;
         }
     } else if at < s.current {
         s.current = s.current - 1;
@@ -258,14 +290,106 @@ fn msess_remove_item(s: &mut MsessSession, id: Int) -> Bool {
     }
     return true;
 }
+// Clearing the queue is a full reset of playback state
+// (queue, error, interruption bookkeeping), like
+// clearMediaItems + stop: no stale error code or
+// auto-resume flag survives into the next queue.
 fn msess_clear_queue(s: &mut MsessSession) -> Bool {
     s.queue = [];
     s.shuffle_order = [];
     s.current = 0 - 1;
     s.position_ms = 0;
+    s.tick_remainder_milli = 0;
     s.state = MSESS_IDLE;
+    s.error_code = 0;
     s.interruption_depth = 0;
     s.interruption_kind = 0;
+    s.was_playing_before_interruption = false;
+    s.user_paused_during_interruption = false;
+    return true;
+}
+// Move an item to a new queue index (Media3 moveMediaItem).
+// The current item keeps its identity (its index follows it),
+// position/state are untouched, and the shuffle order is
+// remapped, not reshuffled.
+fn msess_move_item(s: &mut MsessSession, id: Int,
+                   to_index: Int) -> Bool {
+    let from = msess_item_index(s, id);
+    if from < 0 || to_index < 0 || to_index >= s.queue.len() {
+        return msess_reject(s);
+    }
+    if from == to_index {
+        return true;
+    }
+    var current_id = 0 - 1;
+    if msess_has_current(s) {
+        current_id = s.queue[s.current].id;
+    }
+    var kept: List<MsessItem> = [];
+    var i = 0;
+    while i < s.queue.len() {
+        if i != from {
+            kept.push(MsessItem {
+                id: s.queue[i].id,
+                title: msess_copy(&s.queue[i].title),
+                artist: msess_copy(&s.queue[i].artist),
+                duration_ms: s.queue[i].duration_ms
+            });
+        }
+        i = i + 1;
+    }
+    var moved: List<MsessItem> = [];
+    var j = 0;
+    while j < kept.len() {
+        if j == to_index {
+            moved.push(MsessItem {
+                id: s.queue[from].id,
+                title: msess_copy(&s.queue[from].title),
+                artist: msess_copy(&s.queue[from].artist),
+                duration_ms: s.queue[from].duration_ms
+            });
+        }
+        moved.push(MsessItem {
+            id: kept[j].id,
+            title: msess_copy(&kept[j].title),
+            artist: msess_copy(&kept[j].artist),
+            duration_ms: kept[j].duration_ms
+        });
+        j = j + 1;
+    }
+    if to_index >= kept.len() {
+        moved.push(MsessItem {
+            id: s.queue[from].id,
+            title: msess_copy(&s.queue[from].title),
+            artist: msess_copy(&s.queue[from].artist),
+            duration_ms: s.queue[from].duration_ms
+        });
+    }
+    // Old index -> new index, for the shuffle remap.
+    var remap: List<Int> = [];
+    var a = 0;
+    while a < s.queue.len() {
+        remap.push(0 - 1);
+        a = a + 1;
+    }
+    var b = 0;
+    while b < moved.len() {
+        remap[msess_item_index(s, moved[b].id)] = b;
+        b = b + 1;
+    }
+    s.queue = moved;
+    if current_id > 0 {
+        s.current = msess_item_index(s, current_id);
+    }
+    if s.shuffle {
+        var order: List<Int> = [];
+        var k = 0;
+        while k < s.shuffle_order.len() {
+            order.push(remap[s.shuffle_order[k]]);
+            k = k + 1;
+        }
+        s.shuffle_order = order;
+    }
     return true;
 }
 // Select an item by id without playing it.
@@ -276,6 +400,7 @@ fn msess_select(s: &mut MsessSession, id: Int) -> Bool {
     }
     s.current = at;
     s.position_ms = 0;
+    s.tick_remainder_milli = 0;
     if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
         s.state = MSESS_PAUSED;
     } else if s.state == MSESS_ENDED || s.state == MSESS_STOPPED {
@@ -351,6 +476,7 @@ fn msess_prepare(s: &mut MsessSession) -> Bool {
         return msess_reject(s);
     }
     s.position_ms = 0;
+    s.tick_remainder_milli = 0;
     s.state = MSESS_PREPARED;
     return true;
 }
@@ -404,6 +530,7 @@ fn msess_stop(s: &mut MsessSession) -> Bool {
     }
     s.state = MSESS_STOPPED;
     s.position_ms = 0;
+    s.tick_remainder_milli = 0;
     return true;
 }
 // Seek within the current item, clamped to [0, duration].
@@ -424,6 +551,7 @@ fn msess_seek(s: &mut MsessSession, position_ms: Int) -> Bool {
         target = duration;
     }
     s.position_ms = target;
+    s.tick_remainder_milli = 0;
     if target == duration {
         if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
             msess_complete_current(s);
@@ -464,7 +592,9 @@ fn msess_effective_volume(s: &MsessSession) -> Int {
     }
     if s.interruption_depth > 0
         && s.interruption_kind == MSESS_INTERRUPT_DUCK {
-        return s.volume_percent / 5;
+        // 20%, rounded to nearest: ducking must not silently
+        // mute a low but audible volume (4% -> 1%, not 0%).
+        return (s.volume_percent + 2) / 5;
     }
     return s.volume_percent;
 }
@@ -599,9 +729,16 @@ fn msess_tick(s: &mut MsessSession, elapsed_ms: Int) -> Bool {
     if elapsed > 1000000000 {
         elapsed = 1000000000;
     }
-    var advance = elapsed * s.speed_milli / 1000;
+    // Carry the sub-millisecond fraction between ticks: at
+    // 0.25x a 1ms tick is 0.25ms of playback, and truncating
+    // it away would freeze position under small ticks.
+    let total_milli = elapsed * s.speed_milli
+        + s.tick_remainder_milli;
+    var advance = total_milli / 1000;
+    s.tick_remainder_milli = total_milli % 1000;
     var loop_guard = 0;
-    while advance > 0 && s.state == MSESS_PLAYING && loop_guard < 10000 {
+    while advance > 0 && s.state == MSESS_PLAYING
+        && loop_guard < 10000 + s.queue.len() {
         let remaining = msess_remaining_ms(s);
         if advance < remaining {
             s.position_ms = s.position_ms + advance;
@@ -617,6 +754,27 @@ fn msess_tick(s: &mut MsessSession, elapsed_ms: Int) -> Bool {
                 let loops = advance / msess_duration_ms(s);
                 s.completed_items = s.completed_items + loops;
                 advance = advance % msess_duration_ms(s);
+            } else if s.repeat_mode == MSESS_REPEAT_ALL
+                && s.state == MSESS_PLAYING
+                && s.queue.len() > 0 {
+                // Whole queue cycles (shuffle order visits the
+                // same set): count arithmetically so a huge
+                // tick over tiny items completes the exact
+                // number of items instead of stopping at the
+                // loop guard. After whole cycles the current
+                // item is unchanged.
+                var cycle_ms = 0;
+                var i = 0;
+                while i < s.queue.len() {
+                    cycle_ms = cycle_ms + s.queue[i].duration_ms;
+                    i = i + 1;
+                }
+                if cycle_ms > 0 && advance >= cycle_ms {
+                    let cycles = advance / cycle_ms;
+                    s.completed_items = s.completed_items
+                        + cycles * s.queue.len();
+                    advance = advance % cycle_ms;
+                }
             }
         }
         loop_guard = loop_guard + 1;
@@ -627,7 +785,10 @@ fn msess_tick(s: &mut MsessSession, elapsed_ms: Int) -> Bool {
 // ---- interruptions ----
 // Begin: transient/permanent pause playback (remembering whether
 // to resume); duck keeps playing at reduced volume. Nested
-// interruptions stack by depth; the first kind wins.
+// interruptions stack by depth and upgrade to the strongest
+// kind (permanent > transient > duck): a phone call arriving
+// during a duck must pause, and a permanent interruption
+// arriving during a transient one must cancel auto-resume.
 fn msess_interrupt_begin(s: &mut MsessSession, kind: Int) -> Bool {
     if kind < MSESS_INTERRUPT_TRANSIENT
         || kind > MSESS_INTERRUPT_DUCK {
@@ -643,6 +804,28 @@ fn msess_interrupt_begin(s: &mut MsessSession, kind: Int) -> Bool {
             s.state = MSESS_PAUSED;
             s.auto_pauses = s.auto_pauses + 1;
         }
+    } else if kind == MSESS_INTERRUPT_PERMANENT
+        && s.interruption_kind != MSESS_INTERRUPT_PERMANENT {
+        // Upgrade to permanent: pause now if the weaker kind
+        // (duck) had kept playing; auto-resume is cancelled
+        // because the final kind is permanent.
+        if s.interruption_kind == MSESS_INTERRUPT_DUCK
+            && (s.state == MSESS_PLAYING
+                || s.state == MSESS_BUFFERING) {
+            s.was_playing_before_interruption = true;
+            s.state = MSESS_PAUSED;
+            s.auto_pauses = s.auto_pauses + 1;
+        }
+        s.interruption_kind = MSESS_INTERRUPT_PERMANENT;
+    } else if kind == MSESS_INTERRUPT_TRANSIENT
+        && s.interruption_kind == MSESS_INTERRUPT_DUCK {
+        if s.state == MSESS_PLAYING
+            || s.state == MSESS_BUFFERING {
+            s.was_playing_before_interruption = true;
+            s.state = MSESS_PAUSED;
+            s.auto_pauses = s.auto_pauses + 1;
+        }
+        s.interruption_kind = MSESS_INTERRUPT_TRANSIENT;
     }
     s.interruption_depth = s.interruption_depth + 1;
     return true;
@@ -701,6 +884,11 @@ fn msess_output_disconnected(s: &mut MsessSession,
 
 // ---- error / reset ----
 fn msess_fail(s: &mut MsessSession, error_code: Int) -> Bool {
+    // An error without a code is not diagnosable; refuse it
+    // rather than entering ERROR with error_code 0.
+    if error_code == 0 {
+        return msess_reject(s);
+    }
     s.state = MSESS_ERROR;
     s.error_code = error_code;
     return true;
@@ -782,15 +970,26 @@ fn msess_lock_view(s: &MsessSession) -> MsessLockView {
             artist = msess_copy(&s.queue[s.current].artist);
         }
     }
-    let has_next = msess_has_current(s)
-        && (s.repeat_mode == MSESS_REPEAT_ALL
-            || s.current + 1 < s.queue.len()
-            || (s.shuffle && msess_order_position(s) + 1
-                < s.shuffle_order.len()));
-    let has_previous = msess_has_current(s)
-        && (s.repeat_mode == MSESS_REPEAT_ALL || s.current > 0
-            || s.position_ms > 3000
-            || (s.shuffle && msess_order_position(s) > 0));
+    // can_next/can_previous must agree with what next/previous
+    // will actually do: under shuffle only the shuffle order
+    // counts (the linear index would promise a next item at
+    // the end of the shuffle order, which next() then refuses).
+    var has_next = false;
+    var has_previous = false;
+    if msess_has_current(s) {
+        if s.shuffle && s.shuffle_order.len() == s.queue.len() {
+            let at = msess_order_position(s);
+            has_next = s.repeat_mode == MSESS_REPEAT_ALL
+                || at + 1 < s.shuffle_order.len();
+            has_previous = s.repeat_mode == MSESS_REPEAT_ALL
+                || s.position_ms > 3000 || at > 0;
+        } else {
+            has_next = s.repeat_mode == MSESS_REPEAT_ALL
+                || s.current + 1 < s.queue.len();
+            has_previous = s.repeat_mode == MSESS_REPEAT_ALL
+                || s.current > 0 || s.position_ms > 3000;
+        }
+    }
     return MsessLockView {
         visible: visible, title: title, artist: artist,
         state: s.state, position_ms: s.position_ms,
@@ -872,7 +1071,12 @@ fn msess_cos(x: Float) -> Float {
 // honouring "stop at end of current item" when minutes <= 0.
 // -1 when nothing is selected and minutes <= 0.
 fn msess_sleep_timer_ms(s: &MsessSession, minutes: Int) -> Int {
-    if minutes > 0 { return minutes * 60000; }
+    if minutes > 0 {
+        // Clamp to a week so minutes*60000 cannot overflow.
+        var m = minutes;
+        if m > 10080 { m = 10080; }
+        return m * 60000;
+    }
     if !msess_has_current(s) { return 0 - 1; }
     return msess_remaining_ms(s);
 }
