@@ -28,13 +28,23 @@
 //   - if/else (statement and expression), while, loop,
 //     for i in a..b / a..=b, for x in list, for b in string
 //     (byte values, as in full YEV), return, break, continue,
-//     block expressions with a tail value.
+//     loop labels (`scan: while ...`, `break scan;`), block
+//     expressions with a tail value.
 //   - match as expression or statement: variant patterns with
 //     bindings, wildcard, binding, Int/Bool/String literal
-//     patterns, or-patterns, guards. Exhaustiveness is not
+//     patterns, range patterns (`1..=9`, `5..`, `..0`), `@`
+//     bindings, struct patterns (`Point { x, y: py, .. }`,
+//     nested), or-patterns, guards. Exhaustiveness is not
 //     checked here; no arm matching is a runtime panic (101).
 //     Qualified patterns (Enum::Variant) are rejected, as in
-//     Stage 0; construction may be qualified.
+//     Stage 0; construction may be qualified. Variant payload
+//     patterns are bindings/`_` only, as in Stage 0.
+//   - `if let PAT = expr && cond { } else { }` (statement and
+//     expression, let-chains up to 32 segments),
+//     `while let PAT = expr { }`, pattern `let` destructuring
+//     (`let Point { x, .. } = p;`, `var` for mutable bindings)
+//     and `let PAT = expr else { diverge };` with the same
+//     refutability/divergence validation as Stage 0.
 //   - Expressions: checked Int arithmetic (+ - * / %, overflow
 //     and division by zero exit 101), bitwise & | ^ ~ << >>
 //     (shift amount checked), comparisons, String concatenation
@@ -119,7 +129,13 @@ struct Ctx {
     cache_kind: Int,
     cache_text: String,
     cache_start: Int,
-    cache_end: Int
+    cache_end: Int,
+    loop_names: List<String>,
+    loop_brks: List<Int>,
+    loop_conts: List<Int>,
+    last_block_diverges: Int,
+    last_stmt_diverges: Int,
+    expr_diverges: Int
 }
 
 const K_EOF: Int = 0;
@@ -388,7 +404,8 @@ fn lex_at(src: &String, pos: Int) -> Tok {
         || str_eq(&one, &">") || str_eq(&one, &"+") || str_eq(&one, &"-")
         || str_eq(&one, &"*") || str_eq(&one, &"/") || str_eq(&one, &"%")
         || str_eq(&one, &"!") || str_eq(&one, &"&") || str_eq(&one, &"|")
-        || str_eq(&one, &"^") || str_eq(&one, &"~") || str_eq(&one, &"?") {
+        || str_eq(&one, &"^") || str_eq(&one, &"~") || str_eq(&one, &"?")
+        || str_eq(&one, &"@") {
         return Tok { kind: K_SYMBOL, text: dup(&one), start: start, end: start + 1 };
     }
     var msg: String = "invalid character `";
@@ -1939,6 +1956,622 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
 // -1 when the block has no tail value. mode 1 keeps the tail
 // value in rax; mode 0 discards it.
 
+
+// ---------- let-chains, pattern let, loop labels ----------
+
+fn push_loop_label(ctx: &mut Ctx, src: &String, pos: Int,
+                   name: &String, brk: Int, cont: Int) -> Unit {
+    if name.len() > 0 {
+        var i: Int = 0;
+        while i < ctx.loop_names.len() {
+            if str_eq(&ctx.loop_names[i], name) {
+                var msg: String = "duplicate loop label `";
+                msg = msg + name;
+                msg = msg + "`; an enclosing loop already uses it (rename one of them)";
+                die_int(src, pos, &msg);
+            }
+            i = i + 1;
+        }
+    }
+    ctx.loop_names.push(dup(name));
+    ctx.loop_brks.push(brk);
+    ctx.loop_conts.push(cont);
+}
+
+fn pop_loop_label(ctx: &mut Ctx) -> Unit {
+    match ctx.loop_names.pop() {
+        Some(_) => { },
+        None => { }
+    };
+    match ctx.loop_brks.pop() {
+        Some(_) => { },
+        None => { }
+    };
+    match ctx.loop_conts.pop() {
+        Some(_) => { },
+        None => { }
+    };
+}
+
+fn find_loop_label(ctx: &mut Ctx, name: &String) -> Int {
+    var i: Int = ctx.loop_names.len() - 1;
+    while i >= 0 {
+        if str_eq(&ctx.loop_names[i], name) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+// Skip a pattern in the source (token scan), stopping at the
+// `=` that introduces its scrutinee, so the scrutinee can be
+// compiled first and the pattern checked against its type.
+fn skip_pattern_src(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
+    var p: Int = pos;
+    var depth: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(ctx, src, p);
+        if tok.kind == K_EOF {
+            return expected_die(ctx, src, p, &"pattern");
+        }
+        if depth == 0 && tok.kind == K_SYMBOL
+            && str_eq(&tok.text, &"=") {
+            scanning = false;
+        } else {
+            if tok.kind == K_SYMBOL
+                && (str_eq(&tok.text, &"(")
+                    || str_eq(&tok.text, &"{")
+                    || str_eq(&tok.text, &"[")) {
+                depth = depth + 1;
+            } else if tok.kind == K_SYMBOL
+                && (str_eq(&tok.text, &")")
+                    || str_eq(&tok.text, &"}")
+                    || str_eq(&tok.text, &"]")) {
+                depth = depth - 1;
+            }
+            p = tok.end;
+        }
+    }
+    return p;
+}
+
+fn plain_tuple_let_ahead(ctx: &mut Ctx, src: &String,
+                         pos: Int) -> Bool {
+    var p: Int = expect(ctx, src, pos, &"(");
+    var names: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(ctx, src, p);
+        if tok.kind == K_IDENT {
+            names = names + 1;
+            p = tok.end;
+        } else if at_text(ctx, src, p, &",") {
+            p = expect(ctx, src, p, &",");
+        } else if at_text(ctx, src, p, &")") {
+            p = expect(ctx, src, p, &")");
+            return names > 0 && at_text(ctx, src, p, &"=");
+        } else {
+            scanning = false;
+        }
+    }
+    return false;
+}
+
+// Does the `let`/`var` at `pos` bind a pattern rather than a
+// plain name? Mirrors Stage 0's let_starts_pattern.
+fn let_starts_pattern(ctx: &mut Ctx, src: &String,
+                      pos: Int) -> Bool {
+    let kw: Tok = peek(ctx, src, pos);
+    let p: Int = kw.end;
+    let tok: Tok = peek(ctx, src, p);
+    if at_text(ctx, src, p, &"(") {
+        return !plain_tuple_let_ahead(ctx, src, p);
+    }
+    if tok.kind == K_INT || tok.kind == K_STRING
+        || (tok.kind == K_IDENT && str_eq(&tok.text, &"_"))
+        || at_text(ctx, src, p, &"-")
+        || at_text(ctx, src, p, &"true")
+        || at_text(ctx, src, p, &"false")
+        || at_text(ctx, src, p, &"..")
+        || at_text(ctx, src, p, &"..=") {
+        return true;
+    }
+    if tok.kind == K_IDENT {
+        let upper: Bool = tok.text.len() > 0
+            && tok.text.byte_at(0) >= 65
+            && tok.text.byte_at(0) <= 90;
+        let next: Tok = peek(ctx, src, tok.end);
+        if str_eq(&next.text, &"@") {
+            return !upper;
+        }
+        if str_eq(&next.text, &"(") || str_eq(&next.text, &"{") {
+            return upper;
+        }
+    }
+    return false;
+}
+
+// Syntactic refutability of the pattern at `pos` (Res.ty 1/0),
+// mirroring Stage 0's pattern_is_refutable. Used to validate
+// `let PAT = expr else { ... }` before compiling the pattern.
+fn pat_atom_refutable(ctx: &mut Ctx, src: &String,
+                      pos: Int) -> Res {
+    let tok: Tok = peek(ctx, src, pos);
+    if at_text(ctx, src, pos, &"(") {
+        var p: Int = expect(ctx, src, pos, &"(");
+        var any: Bool = false;
+        if !at_text(ctx, src, p, &")") {
+            var more: Bool = true;
+            while more {
+                var sub_r: Res = pat_or_refutable(ctx, src, p);
+                p = sub_r.pos;
+                if sub_r.ty == 1 {
+                    any = true;
+                }
+                let comma_end: Int = eat(ctx, src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                    if at_text(ctx, src, p, &")") {
+                        more = false;
+                    }
+                }
+            }
+        }
+        p = expect(ctx, src, p, &")");
+        return Res { text: "", pos: p,
+                     ty: if any { 1 } else { 0 } };
+    }
+    if tok.kind == K_IDENT && str_eq(&tok.text, &"_") {
+        return Res { text: "", pos: tok.end, ty: 0 };
+    }
+    if at_text(ctx, src, pos, &"..")
+        || at_text(ctx, src, pos, &"..=") {
+        var p: Int = peek(ctx, src, pos).end;
+        if peek(ctx, src, p).kind == K_INT
+            || at_text(ctx, src, p, &"-") {
+            var bound_r: Res = compile_pattern_int(ctx, src, p);
+            p = bound_r.pos;
+        }
+        return Res { text: "", pos: p, ty: 1 };
+    }
+    if tok.kind == K_INT || at_text(ctx, src, pos, &"-") {
+        var bound_r: Res = compile_pattern_int(ctx, src, pos);
+        var p: Int = bound_r.pos;
+        if at_text(ctx, src, p, &"..")
+            || at_text(ctx, src, p, &"..=") {
+            p = peek(ctx, src, p).end;
+            if peek(ctx, src, p).kind == K_INT
+                || at_text(ctx, src, p, &"-") {
+                var hi_r: Res = compile_pattern_int(ctx, src, p);
+                p = hi_r.pos;
+            }
+        }
+        return Res { text: "", pos: p, ty: 1 };
+    }
+    if tok.kind == K_STRING || at_text(ctx, src, pos, &"true")
+        || at_text(ctx, src, pos, &"false") {
+        return Res { text: "", pos: tok.end, ty: 1 };
+    }
+    if tok.kind == K_IDENT {
+        let upper: Bool = tok.text.len() > 0
+            && tok.text.byte_at(0) >= 65
+            && tok.text.byte_at(0) <= 90;
+        var p: Int = tok.end;
+        if !upper && at_text(ctx, src, p, &"@") {
+            return pat_atom_refutable(ctx, src,
+                                      expect(ctx, src, p, &"@"));
+        }
+        if at_text(ctx, src, p, &"(") {
+            // Variant pattern: skip the balanced bindings.
+            var depth: Int = 0;
+            var scanning: Bool = true;
+            while scanning {
+                let inner: Tok = peek(ctx, src, p);
+                if inner.kind == K_EOF {
+                    return Res { text: "", ty: 1,
+                                 pos: expected_die(ctx, src, p,
+                                                   &"`)`") };
+                }
+                if str_eq(&inner.text, &"(") {
+                    depth = depth + 1;
+                } else if str_eq(&inner.text, &")") {
+                    depth = depth - 1;
+                }
+                p = inner.end;
+                if depth == 0 {
+                    scanning = false;
+                }
+            }
+            return Res { text: "", pos: p, ty: 1 };
+        }
+        if upper && at_text(ctx, src, p, &"{") {
+            p = expect(ctx, src, p, &"{");
+            var any: Bool = false;
+            var done: Bool = false;
+            while !done && !at_text(ctx, src, p, &"}") {
+                let dotdot_end: Int = eat(ctx, src, p, &"..");
+                if dotdot_end != p {
+                    p = eat(ctx, src, dotdot_end, &",");
+                    done = true;
+                } else {
+                    var field_r: Res = expect_ident(ctx, src, p);
+                    p = field_r.pos;
+                    let colon_end: Int = eat(ctx, src, p, &":");
+                    if colon_end != p {
+                        var sub_r: Res = pat_or_refutable(
+                            ctx, src, colon_end);
+                        p = sub_r.pos;
+                        if sub_r.ty == 1 {
+                            any = true;
+                        }
+                    }
+                    let comma_end: Int = eat(ctx, src, p, &",");
+                    if comma_end == p {
+                        done = true;
+                    } else {
+                        p = comma_end;
+                    }
+                }
+            }
+            p = expect(ctx, src, p, &"}");
+            return Res { text: "", pos: p,
+                         ty: if any { 1 } else { 0 } };
+        }
+        return Res { text: "", pos: p, ty: if upper { 1 } else { 0 } };
+    }
+    return Res { text: "", ty: 1,
+                 pos: expected_die(ctx, src, pos, &"pattern") };
+}
+
+fn pat_or_refutable(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var first_r: Res = pat_atom_refutable(ctx, src, pos);
+    var p: Int = first_r.pos;
+    if !at_text(ctx, src, p, &"|") {
+        return Res { text: "", pos: p, ty: first_r.ty };
+    }
+    while at_text(ctx, src, p, &"|") {
+        p = expect(ctx, src, p, &"|");
+        var alt_r: Res = pat_atom_refutable(ctx, src, p);
+        p = alt_r.pos;
+    }
+    return Res { text: "", pos: p, ty: 1 };
+}
+
+// Compile let-chain segments and the then/body block; failure
+// of any segment jumps to fail_label. Mode 1 keeps the block
+// tail value (if-let expression), modes 0/2 discard it.
+fn compile_chain_then(ctx: &mut Ctx, src: &String, pos: Int,
+                      brk: Int, cont: Int, ret_label: Int,
+                      fail_label: Int, mode: Int, want: Int,
+                      seg_count: Int) -> Res {
+    if seg_count > 32 {
+        let kw: String = if mode == 2 { "while" } else { "if" };
+        var msg: String = "`";
+        msg = msg + &kw;
+        msg = msg + " let` chain is too long (at most 32 segments)";
+        return die_res(src, pos, &msg);
+    }
+    let saved_count: Int = ctx.count;
+    let saved_next: Int = ctx.next_slot;
+    var p: Int = pos;
+    var pre: String = "";
+    if at_text(ctx, src, p, &"let") {
+        p = expect(ctx, src, p, &"let");
+        let pat_pos: Int = p;
+        let eq_pos: Int = skip_pattern_src(ctx, src, p);
+        let scrut_pos: Int = expect(ctx, src, eq_pos, &"=");
+        ctx.want = 0 - 1;
+        var scrut_r: Res = compile_binary_level(ctx, src,
+                                                scrut_pos, 0);
+        p = scrut_r.pos;
+        let scrut_ty: Int = scrut_r.ty;
+        let scrut_slot: Int = add_var(ctx, &"", 0, scrut_ty);
+        pre = scrut_r.text;
+        pre = pre + "    mov ";
+        pre = pre + slot_ref(scrut_slot);
+        pre = pre + ", rax\n";
+        var bind_names: List<String> = [];
+        var bind_tys: List<Int> = [];
+        var bind_paths: List<String> = [];
+        var pat_r: Res = compile_pattern_or(
+            ctx, src, pat_pos, scrut_slot, scrut_ty, fail_label,
+            &mut bind_names, &mut bind_tys, &mut bind_paths);
+        // A plain binding/wildcard pattern can never fail.
+        let pat_tok: Tok = peek(ctx, src, pat_pos);
+        let after_tok: Tok = peek(ctx, src, pat_tok.end);
+        let plain: Bool = str_eq(&after_tok.text, &"=")
+            && pat_tok.kind == K_IDENT
+            && (str_eq(&pat_tok.text, &"_")
+                || pat_tok.text.byte_at(0) < 65
+                || pat_tok.text.byte_at(0) > 90);
+        if plain {
+            let kw: String = if mode == 2 { "while" } else { "if" };
+            var msg: String = "`";
+            msg = msg + &kw;
+            msg = msg + " let` needs a pattern that can fail to match, such as `Some(x)`, `Ok(v)`, `1..=9` or `Point { x: 0, .. }`";
+            return die_res(src, pat_pos, &msg);
+        }
+        pre = pre + pat_r.text;
+        pre = pre + add_pattern_bindings(ctx, scrut_slot,
+                                         &bind_names, &bind_tys,
+                                         &bind_paths, 0);
+    } else {
+        ctx.want = 0 - 1;
+        var cond_r: Res = compile_binary_level(ctx, src, p, 0);
+        p = cond_r.pos;
+        check_ty(ctx, src, pos, cond_r.ty, TY_BOOL,
+                 if mode == 2 { &"while condition" }
+                 else { &"if condition" });
+        pre = cond_r.text;
+        pre = pre + "    test rax, rax\n    je ";
+        pre = pre + label_text(fail_label);
+        pre = pre + "\n";
+    }
+    var result: Res = Res { text: "", pos: p, ty: TY_UNIT };
+    let and_end: Int = eat(ctx, src, p, &"&&");
+    if and_end != p {
+        result = compile_chain_then(ctx, src, and_end, brk, cont,
+                                    ret_label, fail_label, mode,
+                                    want, seg_count + 1);
+    } else {
+        ctx.want = if mode == 1 { want } else { 0 - 1 };
+        result = compile_block(ctx, src, p, brk, cont, ret_label,
+                               if mode == 1 { 1 } else { 0 });
+        ctx.want = 0 - 1;
+    }
+    let result_ty: Int = result.ty;
+    let result_pos: Int = result.pos;
+    var out: String = pre;
+    out = out + result.text;
+    ctx.count = saved_count;
+    ctx.next_slot = saved_next;
+    return Res { text: out, pos: result_pos, ty: result_ty };
+}
+
+// Compile a whole let-chain. Mode 0: if-let statement (else
+// optional). Mode 1: if-let expression (else required). Mode 2:
+// while-let body (failure jumps to fail_label, the loop end;
+// the caller emits the loop labels and back-edge).
+fn compile_let_chain(ctx: &mut Ctx, src: &String, pos: Int,
+                     brk: Int, cont: Int, ret_label: Int,
+                     fail_label: Int, mode: Int,
+                     want: Int) -> Res {
+    let else_label: Int = if mode == 2 { fail_label }
+                          else { new_label(ctx) };
+    let end_label: Int = new_label(ctx);
+    var then_r: Res = compile_chain_then(
+        ctx, src, pos, brk, cont, ret_label, else_label, mode,
+        want, 1);
+    var p: Int = then_r.pos;
+    let then_ty: Int = then_r.ty;
+    let then_diverges: Int = ctx.last_block_diverges;
+    if mode == 2 {
+        ctx.last_stmt_diverges = 0;
+        ctx.expr_diverges = 0;
+        return Res { text: dup(&then_r.text), pos: p,
+                     ty: TY_UNIT };
+    }
+    var out: String = then_r.text;
+    var result_ty: Int = want;
+    var else_diverges: Int = 0;
+    var has_else: Bool = false;
+    let else_end: Int = eat(ctx, src, p, &"else");
+    if else_end != p {
+        has_else = true;
+        p = else_end;
+        out = out + "    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        out = out + label_text(else_label);
+        out = out + ":\n";
+        var else_ty: Int = TY_UNIT;
+        if at_text(ctx, src, p, &"if") {
+            if mode == 0 {
+                var else_r: Res = compile_if_stmt(
+                    ctx, src, p, brk, cont, ret_label);
+                p = else_r.pos;
+                else_diverges = ctx.last_stmt_diverges;
+                out = out + else_r.text;
+            } else {
+                ctx.want = want;
+                var else_r: Res = compile_if_expr(
+                    ctx, src, p, brk, cont, ret_label);
+                ctx.want = 0 - 1;
+                p = else_r.pos;
+                else_ty = else_r.ty;
+                else_diverges = ctx.expr_diverges;
+                out = out + else_r.text;
+            }
+        } else {
+            ctx.want = if mode == 1 { want } else { 0 - 1 };
+            var else_r: Res = compile_block(
+                ctx, src, p, brk, cont, ret_label,
+                if mode == 1 { 1 } else { 0 });
+            ctx.want = 0 - 1;
+            p = else_r.pos;
+            else_ty = else_r.ty;
+            else_diverges = ctx.last_block_diverges;
+            out = out + else_r.text;
+        }
+        if mode == 1 {
+            if result_ty < 0 {
+                if then_ty >= 0 && then_ty != TY_UNIT {
+                    result_ty = then_ty;
+                } else if else_ty >= 0 {
+                    result_ty = else_ty;
+                } else {
+                    result_ty = TY_UNIT;
+                }
+            }
+            if then_ty >= 0 && then_ty != TY_UNIT {
+                check_ty(ctx, src, pos, then_ty, result_ty,
+                         &"if branch");
+            }
+            if else_ty >= 0 && else_ty != TY_UNIT {
+                check_ty(ctx, src, pos, else_ty, result_ty,
+                         &"if branch");
+            }
+            if result_ty != TY_UNIT
+                && (else_ty < 0 || else_ty == TY_UNIT) {
+                out = out + "    call yev_no_value\n";
+            }
+        }
+        out = out + label_text(end_label);
+        out = out + ":\n";
+    } else if mode == 1 {
+        return Res { text: "", ty: 0,
+                     pos: expected_die(
+                         ctx, src, p,
+                         &"`else` after `if let` expression") };
+    } else {
+        out = out + label_text(else_label);
+        out = out + ":\n";
+    }
+    if mode == 1 && result_ty != TY_UNIT && then_diverges == 0
+        && (then_ty < 0 || then_ty == TY_UNIT) {
+        // The then path produced no value; panic if taken. The
+        // check is emitted at the end label, which both paths
+        // reach, so instead reject at compile time when the
+        // else branch determined a non-Unit result.
+        return die_res(src, pos,
+            &"if-let expression branch has no value");
+    }
+    let diverges: Int = if then_diverges == 1 && has_else
+        && else_diverges == 1 { 1 } else { 0 };
+    ctx.expr_diverges = diverges;
+    ctx.last_stmt_diverges = diverges;
+    if mode == 0 {
+        result_ty = TY_UNIT;
+    }
+    return Res { text: out, pos: p, ty: result_ty };
+}
+
+// `let PAT = expr;` / `let PAT = expr else { diverge };`.
+// Bindings stay in scope for the rest of the enclosing block
+// (compile_block truncates at block end); `var` makes them
+// mutable. The else block is compiled before the bindings are
+// added, so it cannot see them.
+fn compile_pattern_let_stmt(ctx: &mut Ctx, src: &String, pos: Int,
+                            brk: Int, cont: Int,
+                            ret_label: Int) -> Res {
+    let mutable: Int = if at_text(ctx, src, pos, &"var") { 1 }
+                       else { 0 };
+    var p: Int = expect(ctx, src, pos,
+                        if mutable == 1 { &"var" } else { &"let" });
+    let pat_pos: Int = p;
+    let refutable_r: Res = pat_or_refutable(ctx, src, pat_pos);
+    let refutable: Bool = refutable_r.ty == 1;
+    let eq_pos: Int = skip_pattern_src(ctx, src, p);
+    let scrut_pos: Int = expect(ctx, src, eq_pos, &"=");
+    ctx.want = 0 - 1;
+    var scrut_r: Res = compile_expr(ctx, src, scrut_pos);
+    p = scrut_r.pos;
+    let scrut_ty: Int = scrut_r.ty;
+    let scrut_slot: Int = add_var(ctx, &"", 0, scrut_ty);
+    let else_label: Int = new_label(ctx);
+    let end_label: Int = new_label(ctx);
+    var bind_names: List<String> = [];
+    var bind_tys: List<Int> = [];
+    var bind_paths: List<String> = [];
+    var pat_r: Res = compile_pattern_or(
+        ctx, src, pat_pos, scrut_slot, scrut_ty, else_label,
+        &mut bind_names, &mut bind_tys, &mut bind_paths);
+    var out: String = scrut_r.text;
+    out = out + "    mov ";
+    out = out + slot_ref(scrut_slot);
+    out = out + ", rax\n";
+    out = out + pat_r.text;
+    let else_end: Int = eat(ctx, src, p, &"else");
+    if else_end != p {
+        p = else_end;
+        var else_r: Res = compile_block(ctx, src, p, brk, cont,
+                                        ret_label, 0);
+        let else_diverges: Int = ctx.last_block_diverges;
+        p = eat(ctx, src, else_r.pos, &";");
+        if !refutable {
+            return die_res(src, pos,
+                &"this pattern always matches, so the `else` block can never run; remove the `else` block");
+        }
+        if else_diverges == 0 {
+            return die_res(src, pos,
+                &"`let ... else` block must exit the scope (`return`, `break`, `continue`, or `panic(...)`), because the pattern bindings are not available after it");
+        }
+        out = out + add_pattern_bindings(ctx, scrut_slot,
+                                         &bind_names, &bind_tys,
+                                         &bind_paths, mutable);
+        out = out + "    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        out = out + label_text(else_label);
+        out = out + ":\n";
+        out = out + else_r.text;
+        out = out + label_text(end_label);
+        out = out + ":\n";
+    } else {
+        p = expect(ctx, src, p, &";");
+        if refutable {
+            return die_res(src, pos,
+                &"this pattern can fail to match, so it needs an `else` block that exits the scope: `let Some(x) = value else { return 0; }`");
+        }
+        out = out + add_pattern_bindings(ctx, scrut_slot,
+                                         &bind_names, &bind_tys,
+                                         &bind_paths, mutable);
+        out = out + "    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        out = out + label_text(else_label);
+        out = out + ":\n    call yev_match_panic\n";
+        out = out + label_text(end_label);
+        out = out + ":\n";
+    }
+    ctx.last_stmt_diverges = 0;
+    return Res { text: out, pos: p, ty: 0 - 2 };
+}
+
+fn compile_while_stmt(ctx: &mut Ctx, src: &String, pos: Int,
+                      brk: Int, cont: Int, ret_label: Int,
+                      label: &String) -> Res {
+    var p: Int = expect(ctx, src, pos, &"while");
+    let cond_label: Int = new_label(ctx);
+    let end_label: Int = new_label(ctx);
+    var out: String = label_text(cond_label);
+    out = out + ":\n";
+    push_loop_label(ctx, src, pos, label, end_label, cond_label);
+    if at_text(ctx, src, p, &"let") {
+        var chain_r: Res = compile_let_chain(
+            ctx, src, p, end_label, cond_label, ret_label,
+            end_label, 2, 0 - 1);
+        p = chain_r.pos;
+        out = out + chain_r.text;
+    } else {
+        ctx.want = 0 - 1;
+        var cond_r: Res = compile_expr(ctx, src, p);
+        p = cond_r.pos;
+        check_ty(ctx, src, pos, cond_r.ty, TY_BOOL,
+                 &"while condition");
+        out = out + cond_r.text;
+        out = out + "    test rax, rax\n    je ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        var body_r: Res = compile_block(ctx, src, p, end_label,
+                                        cond_label, ret_label, 0);
+        p = body_r.pos;
+        out = out + body_r.text;
+    }
+    pop_loop_label(ctx);
+    out = out + "    jmp ";
+    out = out + label_text(cond_label);
+    out = out + "\n";
+    out = out + label_text(end_label);
+    out = out + ":\n";
+    ctx.last_stmt_diverges = 0;
+    return Res { text: out, pos: p, ty: 0 - 2 };
+}
+
 fn compile_block(ctx: &mut Ctx, src: &String, pos: Int,
                  brk: Int, cont: Int, ret_label: Int, mode: Int) -> Res {
     var p: Int = expect(ctx, src, pos, &"{");
@@ -1952,13 +2585,27 @@ fn compile_block(ctx: &mut Ctx, src: &String, pos: Int,
     ctx.cur_cont = cont;
     var parts: List<String> = [];
     var tail_ty: Int = 0 - 1;
+    var diverges: Bool = false;
+    var pat_lets: Int = 0;
     while !at_text(ctx, src, p, &"}") {
         if at_kind(ctx, src, p, K_EOF) {
             return Res { text: "", ty: 0,
                          pos: expected_die(ctx, src, p, &"`}`") };
         }
+        if (at_text(ctx, src, p, &"let")
+            || at_text(ctx, src, p, &"var"))
+            && let_starts_pattern(ctx, src, p) {
+            pat_lets = pat_lets + 1;
+            if pat_lets > 64 {
+                return die_res(src, p,
+                    &"too many nested pattern `let` bindings in one block (at most 64); split the rest into a helper function");
+            }
+        }
         var stmt_r: Res = compile_stmt(ctx, src, p, brk, cont, ret_label);
         p = stmt_r.pos;
+        if ctx.last_stmt_diverges == 1 {
+            diverges = true;
+        }
         let stmt_ty: Int = stmt_r.ty;
         parts.push(stmt_r.text);
         if stmt_ty >= 0 {
@@ -1974,6 +2621,7 @@ fn compile_block(ctx: &mut Ctx, src: &String, pos: Int,
     ctx.next_slot = saved_next;
     ctx.cur_brk = saved_brk;
     ctx.cur_cont = saved_cont;
+    ctx.last_block_diverges = if diverges { 1 } else { 0 };
     let out: String = join_texts(&parts);
     if mode == 0 {
         return Res { text: dup(&out), pos: p, ty: 0 - 1 };
@@ -1984,6 +2632,10 @@ fn compile_block(ctx: &mut Ctx, src: &String, pos: Int,
 fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
                 brk: Int, cont: Int, ret_label: Int) -> Res {
     if at_text(ctx, src, pos, &"let") || at_text(ctx, src, pos, &"var") {
+        if let_starts_pattern(ctx, src, pos) {
+            return compile_pattern_let_stmt(ctx, src, pos, brk,
+                                            cont, ret_label);
+        }
         var mutable: Int = 0;
         var p: Int = pos;
         if at_text(ctx, src, p, &"var") {
@@ -2017,6 +2669,7 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + "    mov ";
         out = out + slot_ref(slot);
         out = out + ", rax\n";
+        ctx.last_stmt_diverges = 0;
         return Res { text: out, pos: p, ty: 0 - 2 };
     }
     if at_text(ctx, src, pos, &"return") {
@@ -2039,28 +2692,41 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + "    jmp ";
         out = out + label_text(ret_label);
         out = out + "\n";
+        ctx.last_stmt_diverges = 1;
         return Res { text: out, pos: p, ty: 0 - 2 };
     }
-    if at_text(ctx, src, pos, &"break") {
-        var p: Int = expect(ctx, src, pos, &"break");
+    if at_text(ctx, src, pos, &"break")
+        || at_text(ctx, src, pos, &"continue") {
+        let is_break: Bool = at_text(ctx, src, pos, &"break");
+        let kw: String = if is_break { "break" } else { "continue" };
+        var p: Int = expect(ctx, src, pos, &kw);
+        var target: Int = if is_break { brk } else { cont };
+        let tok: Tok = peek(ctx, src, p);
+        if tok.kind == K_IDENT && !str_eq(&tok.text, &"_") {
+            let idx: Int = find_loop_label(ctx, &tok.text);
+            if idx < 0 {
+                var msg: String = "unknown loop label `";
+                msg = msg + &tok.text;
+                msg = msg + "`; label the loop first, e.g. `";
+                msg = msg + &tok.text;
+                msg = msg + ": while ... { ... }`";
+                return die_res(src, p, &msg);
+            }
+            target = if is_break { ctx.loop_brks[idx] }
+                     else { ctx.loop_conts[idx] };
+            p = tok.end;
+        }
         p = expect(ctx, src, p, &";");
-        if brk == 0 {
-            return die_res(src, pos, &"`break` outside a loop");
+        if target == 0 {
+            var msg: String = "`";
+            msg = msg + &kw;
+            msg = msg + "` outside a loop";
+            return die_res(src, pos, &msg);
         }
         var out: String = "    jmp ";
-        out = out + label_text(brk);
+        out = out + label_text(target);
         out = out + "\n";
-        return Res { text: out, pos: p, ty: 0 - 2 };
-    }
-    if at_text(ctx, src, pos, &"continue") {
-        var p: Int = expect(ctx, src, pos, &"continue");
-        p = expect(ctx, src, p, &";");
-        if cont == 0 {
-            return die_res(src, pos, &"`continue` outside a loop");
-        }
-        var out: String = "    jmp ";
-        out = out + label_text(cont);
-        out = out + "\n";
+        ctx.last_stmt_diverges = 1;
         return Res { text: out, pos: p, ty: 0 - 2 };
     }
     if at_text(ctx, src, pos, &"if") {
@@ -2069,29 +2735,8 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
         return Res { text: if_r.text, pos: if_end, ty: 0 - 2 };
     }
     if at_text(ctx, src, pos, &"while") {
-        var p: Int = expect(ctx, src, pos, &"while");
-        let cond_label: Int = new_label(ctx);
-        let end_label: Int = new_label(ctx);
-        var out: String = label_text(cond_label);
-        out = out + ":\n";
-        ctx.want = 0 - 1;
-        var cond_r: Res = compile_expr(ctx, src, p);
-        p = cond_r.pos;
-        check_ty(ctx, src, pos, cond_r.ty, TY_BOOL, &"while condition");
-        out = out + cond_r.text;
-        out = out + "    test rax, rax\n    je ";
-        out = out + label_text(end_label);
-        out = out + "\n";
-        var body_r: Res = compile_block(ctx, src, p, end_label,
-                                        cond_label, ret_label, 0);
-        p = body_r.pos;
-        out = out + body_r.text;
-        out = out + "    jmp ";
-        out = out + label_text(cond_label);
-        out = out + "\n";
-        out = out + label_text(end_label);
-        out = out + ":\n";
-        return Res { text: out, pos: p, ty: 0 - 2 };
+        return compile_while_stmt(ctx, src, pos, brk, cont,
+                                  ret_label, &"");
     }
     if at_text(ctx, src, pos, &"loop") {
         var p: Int = expect(ctx, src, pos, &"loop");
@@ -2099,8 +2744,10 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
         let end_label: Int = new_label(ctx);
         var out: String = label_text(start_label);
         out = out + ":\n";
+        push_loop_label(ctx, src, pos, &"", end_label, start_label);
         var body_r: Res = compile_block(ctx, src, p, end_label,
                                         start_label, ret_label, 0);
+        pop_loop_label(ctx);
         p = body_r.pos;
         out = out + body_r.text;
         out = out + "    jmp ";
@@ -2108,18 +2755,63 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + "\n";
         out = out + label_text(end_label);
         out = out + ":\n";
+        ctx.last_stmt_diverges = 0;
         return Res { text: out, pos: p, ty: 0 - 2 };
     }
     if at_text(ctx, src, pos, &"for") {
-        return compile_for(ctx, src, pos, ret_label);
+        return compile_for(ctx, src, pos, ret_label, &"");
+    }
+    if peek(ctx, src, pos).kind == K_IDENT {
+        let name_tok: Tok = peek(ctx, src, pos);
+        let colon_tok: Tok = peek(ctx, src, name_tok.end);
+        if str_eq(&colon_tok.text, &":") {
+            let after: Int = colon_tok.end;
+            if at_text(ctx, src, after, &"while") {
+                return compile_while_stmt(ctx, src, after, brk,
+                                          cont, ret_label,
+                                          &name_tok.text);
+            }
+            if at_text(ctx, src, after, &"for") {
+                return compile_for(ctx, src, after, ret_label,
+                                   &name_tok.text);
+            }
+            if at_text(ctx, src, after, &"loop") {
+                var p: Int = expect(ctx, src, after, &"loop");
+                let start_label: Int = new_label(ctx);
+                let end_label: Int = new_label(ctx);
+                var out: String = label_text(start_label);
+                out = out + ":\n";
+                push_loop_label(ctx, src, pos, &name_tok.text,
+                                end_label, start_label);
+                var body_r: Res = compile_block(
+                    ctx, src, p, end_label, start_label,
+                    ret_label, 0);
+                pop_loop_label(ctx);
+                p = body_r.pos;
+                out = out + body_r.text;
+                out = out + "    jmp ";
+                out = out + label_text(start_label);
+                out = out + "\n";
+                out = out + label_text(end_label);
+                out = out + ":\n";
+                ctx.last_stmt_diverges = 0;
+                return Res { text: out, pos: p, ty: 0 - 2 };
+            }
+            var msg: String = "loop label `";
+            msg = msg + &name_tok.text;
+            msg = msg + "` can only name a `while`, `for` or `loop`";
+            return die_res(src, pos, &msg);
+        }
     }
     if scan_place_assign(ctx, src, pos) >= 0 {
         var assign_r: Res = compile_place_assign(ctx, src, pos);
         let assign_end: Int = assign_r.pos;
+        ctx.last_stmt_diverges = 0;
         return Res { text: assign_r.text, pos: assign_end, ty: 0 - 2 };
     }
     ctx.want = 0 - 1;
     var expr_r: Res = compile_expr(ctx, src, pos);
+    ctx.last_stmt_diverges = ctx.expr_diverges;
     var p: Int = expr_r.pos;
     let semi_end: Int = eat(ctx, src, p, &";");
     if semi_end != p {
@@ -2132,6 +2824,10 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
 fn compile_if_stmt(ctx: &mut Ctx, src: &String, pos: Int,
                    brk: Int, cont: Int, ret_label: Int) -> Res {
     var p: Int = expect(ctx, src, pos, &"if");
+    if at_text(ctx, src, p, &"let") {
+        return compile_let_chain(ctx, src, p, brk, cont,
+                                 ret_label, 0, 0, 0 - 1);
+    }
     ctx.want = 0 - 1;
     var cond_r: Res = compile_expr(ctx, src, p);
     p = cond_r.pos;
@@ -2144,33 +2840,45 @@ fn compile_if_stmt(ctx: &mut Ctx, src: &String, pos: Int,
     out = out + "\n";
     var then_r: Res = compile_block(ctx, src, p, brk, cont, ret_label, 0);
     p = then_r.pos;
+    let then_diverges: Int = ctx.last_block_diverges;
     out = out + then_r.text;
+    var else_diverges: Int = 0;
+    var has_else: Bool = false;
     let else_end: Int = eat(ctx, src, p, &"else");
     if else_end != p {
+        has_else = true;
         p = else_end;
         out = out + "    jmp ";
         out = out + label_text(end_label);
         out = out + "\n";
         out = out + label_text(else_label);
         out = out + ":\n";
-        var else_r: Res = if at_text(ctx, src, p, &"if") {
-            compile_if_stmt(ctx, src, p, brk, cont, ret_label)
+        if at_text(ctx, src, p, &"if") {
+            var else_r: Res = compile_if_stmt(ctx, src, p, brk,
+                                              cont, ret_label);
+            p = else_r.pos;
+            else_diverges = ctx.last_stmt_diverges;
+            out = out + else_r.text;
         } else {
-            compile_block(ctx, src, p, brk, cont, ret_label, 0)
-        };
-        p = else_r.pos;
-        out = out + else_r.text;
+            var else_r: Res = compile_block(ctx, src, p, brk,
+                                            cont, ret_label, 0);
+            p = else_r.pos;
+            else_diverges = ctx.last_block_diverges;
+            out = out + else_r.text;
+        }
         out = out + label_text(end_label);
         out = out + ":\n";
     } else {
         out = out + label_text(else_label);
         out = out + ":\n";
     }
+    ctx.last_stmt_diverges = if then_diverges == 1 && has_else
+        && else_diverges == 1 { 1 } else { 0 };
     return Res { text: out, pos: p, ty: TY_UNIT };
 }
 
 fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
-               ret_label: Int) -> Res {
+               ret_label: Int, label: &String) -> Res {
     var p: Int = expect(ctx, src, pos, &"for");
     var name_r: Res = expect_ident(ctx, src, p);
     p = expect(ctx, src, name_r.pos, &"in");
@@ -2209,8 +2917,10 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + if inclusive { "\n    jg " } else { "\n    jge " };
         out = out + label_text(end_label);
         out = out + "\n";
+        push_loop_label(ctx, src, pos, label, end_label, inc_label);
         var body_r: Res = compile_block(ctx, src, p, end_label,
                                         inc_label, ret_label, 0);
+        pop_loop_label(ctx);
         p = body_r.pos;
         out = out + body_r.text;
         out = out + label_text(inc_label);
@@ -2229,6 +2939,7 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + ":\n";
         ctx.count = saved_count;
         ctx.next_slot = saved_next;
+        ctx.last_stmt_diverges = 0;
         return Res { text: out, pos: p, ty: 0 - 2 };
     }
     // for x in list / string (string yields byte values)
@@ -2272,8 +2983,10 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
     out = out + "    mov ";
     out = out + slot_ref(var_slot);
     out = out + ", rax\n";
+    push_loop_label(ctx, src, pos, label, end_label, inc_label);
     var body_r: Res = compile_block(ctx, src, p, end_label,
                                     inc_label, ret_label, 0);
+    pop_loop_label(ctx);
     p = body_r.pos;
     out = out + body_r.text;
     out = out + label_text(inc_label);
@@ -2286,6 +2999,7 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
     out = out + ":\n";
     ctx.count = saved_count;
     ctx.next_slot = saved_next;
+    ctx.last_stmt_diverges = 0;
     return Res { text: out, pos: p, ty: 0 - 2 };
 }
 
@@ -2487,10 +3201,12 @@ fn compile_expr(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
 
 fn compile_or(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var lhs: Res = compile_and(ctx, src, pos);
+    var applied: Bool = false;
     var p: Int = lhs.pos;
     var lhs_ty: Int = lhs.ty;
     var out: String = lhs.text;
     while at_text(ctx, src, p, &"||") {
+        applied = true;
         check_ty(ctx, src, pos, lhs_ty, TY_BOOL, &"|| operand");
         p = expect(ctx, src, p, &"||");
         let true_label: Int = new_label(ctx);
@@ -2514,15 +3230,20 @@ fn compile_or(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         out = out + ":\n";
         lhs_ty = TY_BOOL;
     }
+    if applied {
+        ctx.expr_diverges = 0;
+    }
     return Res { text: out, pos: p, ty: lhs_ty };
 }
 
 fn compile_and(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var lhs: Res = compile_binary_level(ctx, src, pos, 0);
+    var applied: Bool = false;
     var p: Int = lhs.pos;
     var lhs_ty: Int = lhs.ty;
     var out: String = lhs.text;
     while at_text(ctx, src, p, &"&&") {
+        applied = true;
         check_ty(ctx, src, pos, lhs_ty, TY_BOOL, &"&& operand");
         p = expect(ctx, src, p, &"&&");
         let false_label: Int = new_label(ctx);
@@ -2545,6 +3266,9 @@ fn compile_and(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         out = out + label_text(end_label);
         out = out + ":\n";
         lhs_ty = TY_BOOL;
+    }
+    if applied {
+        ctx.expr_diverges = 0;
     }
     return Res { text: out, pos: p, ty: lhs_ty };
 }
@@ -2760,11 +3484,13 @@ fn compile_binary_level(ctx: &mut Ctx, src: &String, pos: Int,
     var lhs_ty: Int = lhs.ty;
     var out: String = lhs.text;
     var more: Bool = true;
+    var applied: Bool = false;
     while more {
         let op: String = level_op(ctx, src, p, level);
         if op.len() == 0 {
             more = false;
         } else {
+            applied = true;
             p = expect(ctx, src, p, &op);
             out = out + "    push rax\n";
             ctx.want = 0 - 1;
@@ -2778,6 +3504,9 @@ fn compile_binary_level(ctx: &mut Ctx, src: &String, pos: Int,
             lhs_ty = result_ty;
         }
     }
+    if applied {
+        ctx.expr_diverges = 0;
+    }
     return Res { text: out, pos: p, ty: lhs_ty };
 }
 
@@ -2790,6 +3519,7 @@ fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         let inner_end: Int = inner.pos;
         var out: String = inner.text;
         out = out + "    neg rax\n    jo yev_overflow\n";
+        ctx.expr_diverges = 0;
         return Res { text: out, pos: inner_end, ty: TY_INT };
     }
     if at_text(ctx, src, pos, &"!") {
@@ -2800,6 +3530,7 @@ fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         let inner_end: Int = inner.pos;
         var out: String = inner.text;
         out = out + "    test rax, rax\n    sete al\n    movzx eax, al\n";
+        ctx.expr_diverges = 0;
         return Res { text: out, pos: inner_end, ty: TY_BOOL };
     }
     if at_text(ctx, src, pos, &"~") {
@@ -2810,6 +3541,7 @@ fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         let inner_end: Int = inner.pos;
         var out: String = inner.text;
         out = out + "    not rax\n";
+        ctx.expr_diverges = 0;
         return Res { text: out, pos: inner_end, ty: TY_INT };
     }
     if at_text(ctx, src, pos, &"&") {
@@ -2864,6 +3596,7 @@ fn compile_args(ctx: &mut Ctx, src: &String, pos: Int,
         msg = msg + int_to_string(argc);
         return die_res(src, pos, &msg);
     }
+    ctx.expr_diverges = 0;
     return Res { text: out, pos: p, ty: argc };
 }
 
@@ -2884,9 +3617,11 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
     ctx.recv_var = 0 - 1;
     var first: Bool = true;
     var more: Bool = true;
+    var applied: Bool = false;
     while more {
         let p: Int = result.pos;
         if at_text(ctx, src, p, &".") {
+            applied = true;
             let name_tok: Tok = peek2(ctx, src, p);
             if name_tok.kind != K_IDENT {
                 return subset_die(src, p, &"tuple field access");
@@ -2907,6 +3642,7 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
                 result = Res { text: out, pos: after_name, ty: field_ty };
             }
         } else if at_text(ctx, src, p, &"[") {
+            applied = true;
             recv_var = 0 - 1;
             if ctx.tys_kind[result.ty] != 1 {
                 if result.ty == TY_STRING {
@@ -2930,12 +3666,16 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
             out = out + "    mov rax, [rcx + rax * 8 + 16]\n";
             result = Res { text: out, pos: end, ty: elem_ty };
         } else if at_text(ctx, src, p, &"?") {
+            applied = true;
             recv_var = 0 - 1;
             result = compile_try(ctx, src, result);
         } else {
             more = false;
         }
         first = false;
+    }
+    if applied {
+        ctx.expr_diverges = 0;
     }
     return result;
 }
@@ -3459,6 +4199,10 @@ fn compile_if_expr(ctx: &mut Ctx, src: &String, pos: Int,
     let want: Int = ctx.want;
     ctx.want = 0 - 1;
     var p: Int = expect(ctx, src, pos, &"if");
+    if at_text(ctx, src, p, &"let") {
+        return compile_let_chain(ctx, src, p, brk, cont,
+                                 ret_label, 0, 1, want);
+    }
     var cond_r: Res = compile_expr(ctx, src, p);
     p = cond_r.pos;
     check_ty(ctx, src, pos, cond_r.ty, TY_BOOL, &"if condition");
@@ -3466,17 +4210,22 @@ fn compile_if_expr(ctx: &mut Ctx, src: &String, pos: Int,
     let end_label: Int = new_label(ctx);
     var then_r: Res = compile_block(ctx, src, p, brk, cont, ret_label, 1);
     p = then_r.pos;
+    let then_diverges: Int = ctx.last_block_diverges;
     let else_end: Int = eat(ctx, src, p, &"else");
     if else_end == p {
         return die_res(src, pos, &"if expression needs an else branch");
     }
     p = else_end;
     ctx.want = want;
-    var else_r: Res = if at_text(ctx, src, p, &"if") {
-        compile_if_expr(ctx, src, p, brk, cont, ret_label)
+    var else_r: Res = Res { text: "", pos: p, ty: TY_UNIT };
+    var else_diverges: Int = 0;
+    if at_text(ctx, src, p, &"if") {
+        else_r = compile_if_expr(ctx, src, p, brk, cont, ret_label);
+        else_diverges = ctx.expr_diverges;
     } else {
-        compile_block(ctx, src, p, brk, cont, ret_label, 1)
-    };
+        else_r = compile_block(ctx, src, p, brk, cont, ret_label, 1);
+        else_diverges = ctx.last_block_diverges;
+    }
     ctx.want = 0 - 1;
     p = else_r.pos;
     var result_ty: Int = want;
@@ -3514,6 +4263,8 @@ fn compile_if_expr(ctx: &mut Ctx, src: &String, pos: Int,
     }
     out = out + label_text(end_label);
     out = out + ":\n";
+    ctx.expr_diverges = if then_diverges == 1
+        && else_diverges == 1 { 1 } else { 0 };
     return Res { text: out, pos: p, ty: result_ty };
 }
 
@@ -3606,6 +4357,7 @@ fn compile_fstring(ctx: &mut Ctx, src: &String, pos: Int,
 
 fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     ctx.recv_var = 0 - 1;
+    ctx.expr_diverges = 0;
     let tok: Tok = peek(ctx, src, pos);
     if tok.kind == K_INT {
         var out: String = "    mov rax, ";
@@ -3641,12 +4393,15 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         return Res { text: inner.text, pos: p, ty: inner_ty };
     }
     if at_text(ctx, src, pos, &"[") {
-        return compile_list_literal(ctx, src, pos);
+        var list_r: Res = compile_list_literal(ctx, src, pos);
+        ctx.expr_diverges = 0;
+        return list_r;
     }
     if at_text(ctx, src, pos, &"{") {
         var block_r: Res = compile_block(ctx, src, pos, ctx.cur_brk,
                                          ctx.cur_cont,
                                          ctx.cur_ret_label, 1);
+        ctx.expr_diverges = ctx.last_block_diverges;
         if block_r.ty < 0 {
             var out: String = dup(&block_r.text);
             out = out + "    mov rax, 0\n";
@@ -3668,19 +4423,31 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         let name: String = dup(&tok.text);
         let p: Int = tok.end;
         if str_eq(&name, &"f") && p < src.len() && src.byte_at(p) == 34 {
-            return compile_fstring(ctx, src, pos, p);
+            var fstring_r: Res = compile_fstring(ctx, src, pos, p);
+            ctx.expr_diverges = 0;
+            return fstring_r;
         }
         if at_text(ctx, src, p, &"::") {
             let colons_end: Int = expect(ctx, src, p, &"::");
-            return compile_qualified(ctx, src, pos, &name, colons_end);
+            var qualified_r: Res = compile_qualified(
+                ctx, src, pos, &name, colons_end);
+            ctx.expr_diverges = 0;
+            return qualified_r;
         }
         if at_text(ctx, src, p, &"(") {
-            return compile_call(ctx, src, pos, &name, p);
+            var call_r: Res = compile_call(ctx, src, pos, &name, p);
+            if !str_eq(&name, &"panic") && !str_eq(&name, &"exit") {
+                ctx.expr_diverges = 0;
+            }
+            return call_r;
         }
         let named_ty: Int = find_named_type(ctx, &name);
         if named_ty >= 0 && ctx.tys_kind[named_ty] == 4
             && at_text(ctx, src, p, &"{") {
-            return compile_struct_literal(ctx, src, pos, named_ty, p);
+            var struct_r: Res = compile_struct_literal(
+                ctx, src, pos, named_ty, p);
+            ctx.expr_diverges = 0;
+            return struct_r;
         }
         if str_eq(&name, &"None") && find_var(ctx, &name) < 0 {
             let want: Int = ctx.want;
@@ -3726,20 +4493,191 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
 
 // ---------- match ----------
 
-// Compiles one pattern: test code jumping to fail_label on
-// mismatch, appending bindings (name, type, payload byte offset;
-// offset -1 binds the whole scrutinee).
+// Pattern bindings are described by parallel lists: name, type,
+// and a byte-offset path from the scrutinee slot ("" binds the
+// whole scrutinee value, "8" binds [scrut + 8], "8,0" binds
+// [[scrut + 8] + 0], and so on through struct fields and enum
+// payloads). Binding copies are emitted once the whole pattern
+// is known to match, so a failed alternative never leaves a
+// half-bound value visible.
+
+fn check_dup_binding(ctx: &mut Ctx, src: &String, pos: Int,
+                     names: &List<String>, name: &String) -> Unit {
+    var i: Int = 0;
+    while i < names.len() {
+        if str_eq(&names[i], name) {
+            var msg: String = "duplicate binding `";
+            msg = msg + name;
+            msg = msg + "` in pattern";
+            die_int(src, pos, &msg);
+        }
+        i = i + 1;
+    }
+}
+
+fn add_pattern_bindings(ctx: &mut Ctx, scrut_slot: Int,
+                        names: &List<String>,
+                        tys: &List<Int>,
+                        paths: &List<String>,
+                        mutable: Int) -> String {
+    var out: String = "";
+    var i: Int = 0;
+    while i < names.len() {
+        let slot: Int = add_var(ctx, &names[i], mutable, tys[i]);
+        out = out + "    mov rax, ";
+        out = out + slot_ref(scrut_slot);
+        out = out + "\n";
+        let path: String = dup(&paths[i]);
+        var j: Int = 0;
+        while j < path.len() {
+            var offset: Int = 0;
+            while j < path.len() && path.byte_at(j) != 44 {
+                offset = offset * 10 + (path.byte_at(j) - 48);
+                j = j + 1;
+            }
+            out = out + "    mov rax, [rax + ";
+            out = out + int_to_string(offset);
+            out = out + "]\n";
+            j = j + 1;
+        }
+        out = out + "    mov ";
+        out = out + slot_ref(slot);
+        out = out + ", rax\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+// One integer bound of a range pattern (or a negative integer
+// literal pattern). Res.ty is the value, Res.text its text.
+fn compile_pattern_int(ctx: &mut Ctx, src: &String,
+                       pos: Int) -> Res {
+    var p: Int = pos;
+    var negative: Bool = false;
+    let minus_end: Int = eat(ctx, src, p, &"-");
+    if minus_end != p {
+        negative = true;
+        p = minus_end;
+    }
+    let tok: Tok = peek(ctx, src, p);
+    if tok.kind != K_INT {
+        return Res { text: "", ty: 0,
+                     pos: expected_die(ctx, src, p,
+                                       &"integer pattern bound") };
+    }
+    let magnitude: Int = int_value(src, &tok);
+    let value: Int = if negative { 0 - magnitude } else { magnitude };
+    return Res { text: int_to_string(value), pos: tok.end,
+                 ty: value };
+}
+
+// Compiles one pattern atom: test code jumping to fail_label on
+// mismatch, appending bindings to the parallel lists.
 fn compile_pattern(ctx: &mut Ctx, src: &String, pos: Int,
                    scrut_slot: Int, scrut_ty: Int, fail_label: Int,
                    bind_names: &mut List<String>,
                    bind_tys: &mut List<Int>,
-                   bind_offs: &mut List<Int>) -> Res {
+                   bind_paths: &mut List<String>) -> Res {
     let tok: Tok = peek(ctx, src, pos);
     if tok.kind == K_IDENT && str_eq(&tok.text, &"_") {
         return Res { text: "", pos: tok.end, ty: scrut_ty };
     }
-    if tok.kind == K_INT || at_text(ctx, src, pos, &"-")
-        || tok.kind == K_STRING || at_text(ctx, src, pos, &"true")
+    if at_text(ctx, src, pos, &"..")
+        || at_text(ctx, src, pos, &"..=")
+        || tok.kind == K_INT || at_text(ctx, src, pos, &"-") {
+        var lo_text: String = "";
+        var hi_text: String = "";
+        var has_lo: Bool = false;
+        var has_hi: Bool = false;
+        var lo_value: Int = 0;
+        var hi_value: Int = 0;
+        var inclusive: Bool = false;
+        var is_range: Bool = false;
+        var p: Int = pos;
+        if at_text(ctx, src, p, &"..") || at_text(ctx, src, p, &"..=") {
+            is_range = true;
+            inclusive = at_text(ctx, src, p, &"..=");
+            p = expect(ctx, src, p,
+                       if inclusive { &"..=" } else { &".." });
+            if peek(ctx, src, p).kind != K_INT
+                && !at_text(ctx, src, p, &"-") {
+                return die_res(src, p,
+                    &"range pattern needs at least one bound: `..=9`, `..10`, `5..` or `1..=9` (a bare `..` matches everything; use `_`)");
+            }
+            var hi_r: Res = compile_pattern_int(ctx, src, p);
+            p = hi_r.pos;
+            hi_text = dup(&hi_r.text);
+            hi_value = hi_r.ty;
+            has_hi = true;
+        } else {
+            var lo_r: Res = compile_pattern_int(ctx, src, p);
+            p = lo_r.pos;
+            lo_text = dup(&lo_r.text);
+            lo_value = lo_r.ty;
+            has_lo = true;
+            if at_text(ctx, src, p, &"..") || at_text(ctx, src, p, &"..=") {
+                is_range = true;
+                inclusive = at_text(ctx, src, p, &"..=");
+                p = expect(ctx, src, p,
+                           if inclusive { &"..=" } else { &".." });
+                if peek(ctx, src, p).kind == K_INT
+                    || at_text(ctx, src, p, &"-") {
+                    var hi_r: Res = compile_pattern_int(ctx, src, p);
+                    p = hi_r.pos;
+                    hi_text = dup(&hi_r.text);
+                    hi_value = hi_r.ty;
+                    has_hi = true;
+                } else if inclusive {
+                    return Res { text: "", ty: 0,
+                                 pos: expected_die(
+                                     ctx, src, p,
+                                     &"integer bound after `..=`") };
+                }
+            }
+        }
+        check_ty(ctx, src, pos, scrut_ty, TY_INT, &"match pattern");
+        if is_range && has_lo && has_hi {
+            let empty: Bool = if inclusive { lo_value > hi_value }
+                              else { lo_value >= hi_value };
+            if empty {
+                var msg: String = "range pattern `";
+                msg = msg + &lo_text;
+                msg = msg + if inclusive { "..=" } else { ".." };
+                msg = msg + &hi_text;
+                msg = msg + "` is empty and can never match";
+                return die_res(src, pos, &msg);
+            }
+        }
+        var out: String = "    mov rax, ";
+        out = out + slot_ref(scrut_slot);
+        out = out + "\n";
+        if is_range {
+            if has_lo {
+                out = out + "    mov rcx, ";
+                out = out + &lo_text;
+                out = out + "\n    cmp rax, rcx\n    jl ";
+                out = out + label_text(fail_label);
+                out = out + "\n";
+            }
+            if has_hi {
+                out = out + "    mov rcx, ";
+                out = out + &hi_text;
+                out = out + "\n    cmp rax, rcx\n";
+                out = out + if inclusive { "    jg " }
+                            else { "    jge " };
+                out = out + label_text(fail_label);
+                out = out + "\n";
+            }
+        } else {
+            out = out + "    mov rcx, ";
+            out = out + &lo_text;
+            out = out + "\n    cmp rax, rcx\n    jne ";
+            out = out + label_text(fail_label);
+            out = out + "\n";
+        }
+        return Res { text: out, pos: p, ty: scrut_ty };
+    }
+    if tok.kind == K_STRING || at_text(ctx, src, pos, &"true")
         || at_text(ctx, src, pos, &"false") {
         var p: Int = pos;
         var out: String = "    mov rax, ";
@@ -3756,35 +4694,12 @@ fn compile_pattern(ctx: &mut Ctx, src: &String, pos: Int,
             out = out + "\n";
             p = tok.end;
         } else {
-            var value: Int = 0;
-            if at_text(ctx, src, p, &"true") {
-                check_ty(ctx, src, pos, scrut_ty, TY_BOOL,
-                         &"match pattern");
-                value = 1;
-                p = expect(ctx, src, p, &"true");
-            } else if at_text(ctx, src, p, &"false") {
-                check_ty(ctx, src, pos, scrut_ty, TY_BOOL,
-                         &"match pattern");
-                value = 0;
-                p = expect(ctx, src, p, &"false");
-            } else {
-                check_ty(ctx, src, pos, scrut_ty, TY_INT,
-                         &"match pattern");
-                var negative: Bool = false;
-                let minus_end: Int = eat(ctx, src, p, &"-");
-                if minus_end != p {
-                    negative = true;
-                    p = minus_end;
-                }
-                let num: Tok = peek(ctx, src, p);
-                if num.kind != K_INT {
-                    return Res { text: "", ty: 0,
-                                 pos: expected_die(ctx, src, p, &"pattern") };
-                }
-                let magnitude: Int = int_value(src, &num);
-                value = if negative { 0 - magnitude } else { magnitude };
-                p = num.end;
-            }
+            check_ty(ctx, src, pos, scrut_ty, TY_BOOL,
+                     &"match pattern");
+            let value: Int = if at_text(ctx, src, p, &"true") { 1 }
+                             else { 0 };
+            p = expect(ctx, src, p,
+                       if value == 1 { &"true" } else { &"false" });
             out = out + "    cmp rax, ";
             out = out + int_to_string(value);
             out = out + "\n    jne ";
@@ -3795,26 +4710,51 @@ fn compile_pattern(ctx: &mut Ctx, src: &String, pos: Int,
     }
     if tok.kind == K_IDENT {
         let name: String = dup(&tok.text);
+        let upper: Bool = name.len() > 0
+            && name.byte_at(0) >= 65 && name.byte_at(0) <= 90;
         var p: Int = tok.end;
         // Stage 0 rejects qualified variant patterns; match it
         // instead of silently accepting a wider language.
         if at_text(ctx, src, p, &"::") {
             return die_res(src, pos,
-                           &"qualified variant pattern; write the bare variant name");
+                &"qualified variant pattern; write the bare variant name");
         }
-        // Variant pattern of the scrutinee enum/Option/Result.
-        if is_variant_name(ctx, scrut_ty, &name)
-            && (at_text(ctx, src, p, &"(") || variant_is_bare(ctx, scrut_ty,
-                                                         &name)) {
-            return compile_variant_pattern(ctx, src, pos, scrut_slot,
-                                           scrut_ty, &name, p,
-                                           fail_label, bind_names,
-                                           bind_tys, bind_offs);
+        if !upper {
+            let at_end: Int = eat(ctx, src, p, &"@");
+            if at_end != p {
+                check_dup_binding(ctx, src, pos, bind_names, &name);
+                bind_names.push(dup(&name));
+                bind_tys.push(scrut_ty);
+                bind_paths.push("");
+                return compile_pattern(ctx, src, at_end, scrut_slot,
+                                       scrut_ty, fail_label,
+                                       bind_names, bind_tys,
+                                       bind_paths);
+            }
+        }
+        if upper && at_text(ctx, src, p, &"{") {
+            return compile_struct_pattern(
+                ctx, src, pos, scrut_slot, scrut_ty, &name, p,
+                fail_label, bind_names, bind_tys, bind_paths);
+        }
+        if at_text(ctx, src, p, &"(") || upper {
+            // Variant pattern of the scrutinee enum/Option/Result.
+            if !is_variant_name(ctx, scrut_ty, &name) {
+                var msg: String = "unknown variant `";
+                msg = msg + &name;
+                msg = msg + "` for ";
+                msg = msg + type_name(ctx, scrut_ty);
+                return die_res(src, pos, &msg);
+            }
+            return compile_variant_pattern(
+                ctx, src, pos, scrut_slot, scrut_ty, &name, p,
+                fail_label, bind_names, bind_tys, bind_paths);
         }
         // Binding pattern.
+        check_dup_binding(ctx, src, pos, bind_names, &name);
         bind_names.push(dup(&name));
         bind_tys.push(scrut_ty);
-        bind_offs.push(0 - 1);
+        bind_paths.push("");
         return Res { text: "", pos: p, ty: scrut_ty };
     }
     if at_text(ctx, src, pos, &"(") {
@@ -3822,6 +4762,118 @@ fn compile_pattern(ctx: &mut Ctx, src: &String, pos: Int,
     }
     return Res { text: "", ty: 0,
                  pos: expected_die(ctx, src, pos, &"pattern") };
+}
+
+// Compiles a pattern with or-alternatives: each alternative's
+// test jumps to the next alternative on mismatch, the last to
+// fail_label. Alternatives must bind the same names with the
+// same types and the same scrutinee paths (binding different
+// payloads per alternative is outside the subset).
+fn compile_pattern_or(ctx: &mut Ctx, src: &String, pos: Int,
+                      scrut_slot: Int, scrut_ty: Int,
+                      fail_label: Int,
+                      bind_names: &mut List<String>,
+                      bind_tys: &mut List<Int>,
+                      bind_paths: &mut List<String>) -> Res {
+    var alt_pres: List<String> = [];
+    var alt_fails: List<Int> = [];
+    var first_names: List<String> = [];
+    var first_tys: List<Int> = [];
+    var first_paths: List<String> = [];
+    var p: Int = pos;
+    var alt_index: Int = 0;
+    var more_alts: Bool = true;
+    while more_alts {
+        var alt_names: List<String> = [];
+        var alt_tys: List<Int> = [];
+        var alt_paths: List<String> = [];
+        let alt_fail: Int = new_label(ctx);
+        var pat_r: Res = compile_pattern(ctx, src, p, scrut_slot,
+                                         scrut_ty, alt_fail,
+                                         &mut alt_names,
+                                         &mut alt_tys,
+                                         &mut alt_paths);
+        p = pat_r.pos;
+        alt_pres.push(pat_r.text);
+        alt_fails.push(alt_fail);
+        if alt_index == 0 {
+            var j: Int = 0;
+            while j < alt_names.len() {
+                first_names.push(dup(&alt_names[j]));
+                first_tys.push(alt_tys[j]);
+                first_paths.push(dup(&alt_paths[j]));
+                j = j + 1;
+            }
+        } else {
+            if alt_names.len() != first_names.len() {
+                return die_res(src, pos,
+                    &"or-pattern alternatives must bind the same names with the same types");
+            }
+            var j: Int = 0;
+            while j < alt_names.len() {
+                if !str_eq(&alt_names[j], &first_names[j])
+                    || alt_tys[j] != first_tys[j] {
+                    return die_res(src, pos,
+                        &"or-pattern alternatives must bind the same names with the same types");
+                }
+                if !str_eq(&alt_paths[j], &first_paths[j]) {
+                    return subset_die(
+                        src, pos,
+                        &"or-patterns binding different payloads");
+                }
+                j = j + 1;
+            }
+        }
+        alt_index = alt_index + 1;
+        if at_text(ctx, src, p, &"|") {
+            p = expect(ctx, src, p, &"|");
+        } else {
+            more_alts = false;
+        }
+    }
+    var j: Int = 0;
+    while j < first_names.len() {
+        check_dup_binding(ctx, src, pos, bind_names,
+                          &first_names[j]);
+        bind_names.push(dup(&first_names[j]));
+        bind_tys.push(first_tys[j]);
+        bind_paths.push(dup(&first_paths[j]));
+        j = j + 1;
+    }
+    if alt_pres.len() == 1 {
+        // Single alternative: route its fail label to the
+        // caller's fail label through a trampoline.
+        let ok_label: Int = new_label(ctx);
+        var out: String = dup(&alt_pres[0]);
+        out = out + "    jmp ";
+        out = out + label_text(ok_label);
+        out = out + "\n";
+        out = out + label_text(alt_fails[0]);
+        out = out + ":\n    jmp ";
+        out = out + label_text(fail_label);
+        out = out + "\n";
+        out = out + label_text(ok_label);
+        out = out + ":\n";
+        return Res { text: out, pos: p, ty: scrut_ty };
+    }
+    let ok_label: Int = new_label(ctx);
+    var out: String = "";
+    var a: Int = 0;
+    while a < alt_pres.len() {
+        out = out + &alt_pres[a];
+        out = out + "    jmp ";
+        out = out + label_text(ok_label);
+        out = out + "\n";
+        out = out + label_text(alt_fails[a]);
+        out = out + ":\n";
+        a = a + 1;
+    }
+    out = out + "    jmp ";
+    out = out + label_text(fail_label);
+    out = out + "\n";
+    out = out + label_text(ok_label);
+    out = out + ":\n";
+    return Res { text: out, pos: p, ty: scrut_ty };
 }
 
 fn is_variant_name(ctx: &mut Ctx, ty: Int, name: &String) -> Bool {
@@ -3838,28 +4890,13 @@ fn is_variant_name(ctx: &mut Ctx, ty: Int, name: &String) -> Bool {
     return false;
 }
 
-fn variant_is_bare(ctx: &mut Ctx, ty: Int, name: &String) -> Bool {
-    let kind: Int = ctx.tys_kind[ty];
-    if kind == 2 {
-        return str_eq(name, &"None");
-    }
-    if kind == 5 {
-        let variant: Int = variant_index(ctx, ty, name);
-        if variant < 0 {
-            return false;
-        }
-        return ctx.varnt_cnt[ctx.tys_off[ty] + variant] == 0;
-    }
-    return false;
-}
-
 fn compile_variant_pattern(ctx: &mut Ctx, src: &String, pos: Int,
                            scrut_slot: Int, scrut_ty: Int,
                            name: &String, after_name: Int,
                            fail_label: Int,
                            bind_names: &mut List<String>,
                            bind_tys: &mut List<Int>,
-                           bind_offs: &mut List<Int>) -> Res {
+                           bind_paths: &mut List<String>) -> Res {
     let kind: Int = ctx.tys_kind[scrut_ty];
     var tag: Int = 0;
     var payload_tys: List<Int> = [];
@@ -3908,64 +4945,171 @@ fn compile_variant_pattern(ctx: &mut Ctx, src: &String, pos: Int,
     if at_text(ctx, src, p, &"(") {
         p = expect(ctx, src, p, &"(");
         var i: Int = 0;
-        if !at_text(ctx, src, p, &")") {
-            var more: Bool = true;
-            while more {
-                if i >= payload_tys.len() {
-                    return die_res(src, pos,
-                                   &"too many pattern bindings");
-                }
-                var sub_names: List<String> = [];
-                var sub_tys: List<Int> = [];
-                var sub_offs: List<Int> = [];
-                // Payload patterns are bindings, `_`, or literals;
-                // compile them against a temp slot holding the
-                // payload value.
-                let temp_slot: Int = add_var(ctx, &"", 0,
-                                             payload_tys[i]);
-                out = out + "    mov rax, ";
-                out = out + slot_ref(scrut_slot);
-                out = out + "\n    mov rax, [rax + ";
-                out = out + int_to_string((1 + i) * 8);
-                out = out + "]\n    mov ";
-                out = out + slot_ref(temp_slot);
-                out = out + ", rax\n";
-                var sub_r: Res = compile_pattern(ctx, src, p, temp_slot,
-                                                 payload_tys[i],
-                                                 fail_label, &mut sub_names,
-                                                 &mut sub_tys,
-                                                 &mut sub_offs);
-                p = sub_r.pos;
-                out = out + sub_r.text;
-                var j: Int = 0;
-                while j < sub_names.len() {
-                    if sub_offs[j] != 0 - 1 {
-                        return subset_die(src, pos,
-                                          &"nested variant patterns");
-                    }
-                    bind_names.push(dup(&sub_names[j]));
-                    bind_tys.push(sub_tys[j]);
-                    bind_offs.push((1 + i) * 8);
-                    j = j + 1;
-                }
-                i = i + 1;
-                let comma_end: Int = eat(ctx, src, p, &",");
-                if comma_end == p {
-                    more = false;
-                } else {
-                    p = comma_end;
-                    if at_text(ctx, src, p, &")") {
-                        more = false;
-                    }
-                }
+        var more: Bool = true;
+        while more {
+            if i >= payload_tys.len() {
+                return die_res(src, pos,
+                               &"too many pattern bindings");
+            }
+            if at_text(ctx, src, p, &"_") {
+                p = expect(ctx, src, p, &"_");
+            } else {
+                var bind_r: Res = expect_ident(ctx, src, p);
+                p = bind_r.pos;
+                check_dup_binding(ctx, src, pos, bind_names,
+                                  &bind_r.text);
+                bind_names.push(dup(&bind_r.text));
+                bind_tys.push(payload_tys[i]);
+                bind_paths.push(int_to_string((1 + i) * 8));
+            }
+            i = i + 1;
+            let comma_end: Int = eat(ctx, src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
             }
         }
         p = expect(ctx, src, p, &")");
         if i != payload_tys.len() {
-            return die_res(src, pos, &"wrong number of pattern bindings");
+            return die_res(src, pos,
+                           &"wrong number of pattern bindings");
         }
     } else if payload_tys.len() > 0 {
         return die_res(src, pos, &"variant pattern needs bindings");
+    }
+    return Res { text: out, pos: p, ty: scrut_ty };
+}
+
+// Struct pattern: `Point { x, y: py, .. }`. Field sub-patterns
+// are full patterns (or-alternatives included), tested against
+// a temp slot holding the field value; their binding paths are
+// prefixed with the field offset.
+fn compile_struct_pattern(ctx: &mut Ctx, src: &String, pos: Int,
+                          scrut_slot: Int, scrut_ty: Int,
+                          name: &String, brace_pos: Int,
+                          fail_label: Int,
+                          bind_names: &mut List<String>,
+                          bind_tys: &mut List<Int>,
+                          bind_paths: &mut List<String>) -> Res {
+    if ctx.tys_kind[scrut_ty] != 4
+        || !str_eq(&ctx.tys_name[scrut_ty], name) {
+        var msg: String = "struct pattern `";
+        msg = msg + name;
+        msg = msg + "` cannot match ";
+        msg = msg + type_name(ctx, scrut_ty);
+        return die_res(src, pos, &msg);
+    }
+    var p: Int = expect(ctx, src, brace_pos, &"{");
+    var seen: List<Int> = [];
+    var i: Int = 0;
+    while i < ctx.tys_cnt[scrut_ty] {
+        seen.push(0);
+        i = i + 1;
+    }
+    var rest: Bool = false;
+    var out: String = "";
+    var done: Bool = false;
+    while !done && !at_text(ctx, src, p, &"}") {
+        let dotdot_end: Int = eat(ctx, src, p, &"..");
+        if dotdot_end != p {
+            rest = true;
+            p = eat(ctx, src, dotdot_end, &",");
+            if !at_text(ctx, src, p, &"}") {
+                return die_res(src, p,
+                    &"`..` in a struct pattern must come last: `Point { x, .. }`");
+            }
+            done = true;
+        } else {
+            var field_r: Res = expect_ident(ctx, src, p);
+            p = field_r.pos;
+            let field_idx: Int = struct_field(ctx, src, pos,
+                                              scrut_ty,
+                                              &field_r.text);
+            if seen[field_idx] != 0 {
+                var msg: String = "duplicate field `";
+                msg = msg + &field_r.text;
+                msg = msg + "` in struct pattern";
+                return die_res(src, pos, &msg);
+            }
+            seen[field_idx] = 1;
+            let field_ty: Int = ctx.fld_ty[ctx.tys_off[scrut_ty]
+                                           + field_idx];
+            let field_off: Int = field_idx * 8;
+            let colon_end: Int = eat(ctx, src, p, &":");
+            if colon_end != p {
+                p = colon_end;
+                let temp_slot: Int = add_var(ctx, &"", 0, field_ty);
+                out = out + "    mov rax, ";
+                out = out + slot_ref(scrut_slot);
+                out = out + "\n    mov rax, [rax + ";
+                out = out + int_to_string(field_off);
+                out = out + "]\n    mov ";
+                out = out + slot_ref(temp_slot);
+                out = out + ", rax\n";
+                var sub_names: List<String> = [];
+                var sub_tys: List<Int> = [];
+                var sub_paths: List<String> = [];
+                var sub_r: Res = compile_pattern_or(
+                    ctx, src, p, temp_slot, field_ty, fail_label,
+                    &mut sub_names, &mut sub_tys, &mut sub_paths);
+                p = sub_r.pos;
+                out = out + sub_r.text;
+                var j: Int = 0;
+                while j < sub_names.len() {
+                    check_dup_binding(ctx, src, pos, bind_names,
+                                      &sub_names[j]);
+                    bind_names.push(dup(&sub_names[j]));
+                    bind_tys.push(sub_tys[j]);
+                    if sub_paths[j].len() == 0 {
+                        bind_paths.push(int_to_string(field_off));
+                    } else {
+                        var path: String = int_to_string(field_off);
+                        path = path + ",";
+                        path = path + &sub_paths[j];
+                        bind_paths.push(path);
+                    }
+                    j = j + 1;
+                }
+            } else {
+                check_dup_binding(ctx, src, pos, bind_names,
+                                  &field_r.text);
+                bind_names.push(dup(&field_r.text));
+                bind_tys.push(field_ty);
+                bind_paths.push(int_to_string(field_off));
+            }
+            let comma_end: Int = eat(ctx, src, p, &",");
+            if comma_end == p {
+                done = true;
+            } else {
+                p = comma_end;
+            }
+        }
+    }
+    p = expect(ctx, src, p, &"}");
+    if !rest {
+        var missing: String = "";
+        i = 0;
+        while i < ctx.tys_cnt[scrut_ty] {
+            if seen[i] == 0 {
+                if missing.len() > 0 {
+                    missing = missing + ", ";
+                }
+                missing = missing + "`";
+                missing = missing
+                    + &ctx.fld_name[ctx.tys_off[scrut_ty] + i];
+                missing = missing + "`";
+            }
+            i = i + 1;
+        }
+        if missing.len() > 0 {
+            var msg: String = "struct pattern `";
+            msg = msg + name;
+            msg = msg + "` is missing field(s) ";
+            msg = msg + &missing;
+            msg = msg + "; list them or add `..` to ignore the rest";
+            return die_res(src, pos, &msg);
+        }
     }
     return Res { text: out, pos: p, ty: scrut_ty };
 }
@@ -3987,6 +5131,7 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var arm_bodies: List<String> = [];
     var arm_tys: List<Int> = [];
     var arm_next_labels: List<Int> = [];
+    var all_diverge: Bool = true;
     let end_label: Int = new_label(ctx);
     while !at_text(ctx, src, p, &"}") {
         if at_kind(ctx, src, p, K_EOF) {
@@ -3994,102 +5139,26 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                          pos: expected_die(ctx, src, p, &"`}`") };
         }
         let next_label: Int = new_label(ctx);
-        let body_label: Int = new_label(ctx);
-        var alt_pres: List<String> = [];
-        var alt_fails: List<Int> = [];
-        var bind_names: List<String> = [];
-        var bind_tys: List<Int> = [];
-        var bind_offs: List<Int> = [];
-        var alt_index: Int = 0;
-        var more_alts: Bool = true;
-        while more_alts {
-            var alt_names: List<String> = [];
-            var alt_tys: List<Int> = [];
-            var alt_offs: List<Int> = [];
-            let alt_fail: Int = new_label(ctx);
-            var pat_r: Res = compile_pattern(ctx, src, p, scrut_slot,
-                                             scrut_ty, alt_fail,
-                                             &mut alt_names, &mut alt_tys,
-                                             &mut alt_offs);
-            p = pat_r.pos;
-            alt_pres.push(pat_r.text);
-            alt_fails.push(alt_fail);
-            if alt_index == 0 {
-                var j: Int = 0;
-                while j < alt_names.len() {
-                    bind_names.push(dup(&alt_names[j]));
-                    bind_tys.push(alt_tys[j]);
-                    bind_offs.push(alt_offs[j]);
-                    j = j + 1;
-                }
-            } else {
-                if alt_names.len() != bind_names.len() {
-                    return die_res(src, pos,
-                                   &"or-pattern bindings differ");
-                }
-                var j: Int = 0;
-                while j < alt_names.len() {
-                    if !str_eq(&alt_names[j], &bind_names[j])
-                        || alt_offs[j] != bind_offs[j] {
-                        return subset_die(
-                            src, pos,
-                            &"or-patterns binding different payloads");
-                    }
-                    j = j + 1;
-                }
-            }
-            alt_index = alt_index + 1;
-            if at_text(ctx, src, p, &"|") {
-                p = expect(ctx, src, p, &"|");
-            } else {
-                more_alts = false;
-            }
-        }
-        var pre: String = "";
-        var a: Int = 0;
-        while a < alt_pres.len() {
-            pre = pre + &alt_pres[a];
-            pre = pre + "    jmp ";
-            pre = pre + label_text(body_label);
-            pre = pre + "\n";
-            pre = pre + label_text(alt_fails[a]);
-            pre = pre + ":\n";
-            a = a + 1;
-        }
-        pre = pre + "    jmp ";
-        pre = pre + label_text(next_label);
-        pre = pre + "\n";
-        pre = pre + label_text(body_label);
-        pre = pre + ":\n";
-        // Bindings into scope for guard and body.
         let saved_count: Int = ctx.count;
         let saved_next: Int = ctx.next_slot;
-        var j: Int = 0;
-        while j < bind_names.len() {
-            let slot: Int = add_var(ctx, &bind_names[j], 0, bind_tys[j]);
-            if bind_offs[j] < 0 {
-                pre = pre + "    mov rax, ";
-                pre = pre + slot_ref(scrut_slot);
-                pre = pre + "\n    mov ";
-                pre = pre + slot_ref(slot);
-                pre = pre + ", rax\n";
-            } else {
-                pre = pre + "    mov rax, ";
-                pre = pre + slot_ref(scrut_slot);
-                pre = pre + "\n    mov rax, [rax + ";
-                pre = pre + int_to_string(bind_offs[j]);
-                pre = pre + "]\n    mov ";
-                pre = pre + slot_ref(slot);
-                pre = pre + ", rax\n";
-            }
-            j = j + 1;
-        }
+        var bind_names: List<String> = [];
+        var bind_tys: List<Int> = [];
+        var bind_paths: List<String> = [];
+        var pat_r: Res = compile_pattern_or(
+            ctx, src, p, scrut_slot, scrut_ty, next_label,
+            &mut bind_names, &mut bind_tys, &mut bind_paths);
+        p = pat_r.pos;
+        var pre: String = pat_r.text;
+        pre = pre + add_pattern_bindings(ctx, scrut_slot,
+                                         &bind_names, &bind_tys,
+                                         &bind_paths, 0);
         if at_text(ctx, src, p, &"if") {
             p = expect(ctx, src, p, &"if");
             ctx.want = 0 - 1;
             var guard_r: Res = compile_expr(ctx, src, p);
             p = guard_r.pos;
-            check_ty(ctx, src, pos, guard_r.ty, TY_BOOL, &"match guard");
+            check_ty(ctx, src, pos, guard_r.ty, TY_BOOL,
+                     &"match guard");
             pre = pre + guard_r.text;
             pre = pre + "    test rax, rax\n    je ";
             pre = pre + label_text(next_label);
@@ -4097,12 +5166,21 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         }
         p = expect(ctx, src, p, &"=>");
         ctx.want = want;
-        var body_r: Res = if at_text(ctx, src, p, &"{") {
+        let body_is_block: Bool = at_text(ctx, src, p, &"{");
+        var body_r: Res = if body_is_block {
             compile_block(ctx, src, p, ctx.cur_brk, ctx.cur_cont,
                           ctx.cur_ret_label, 1)
         } else {
             compile_expr(ctx, src, p)
         };
+        let body_diverges: Bool = if body_is_block {
+            ctx.last_block_diverges == 1
+        } else {
+            ctx.expr_diverges == 1
+        };
+        if !body_diverges {
+            all_diverge = false;
+        }
         ctx.want = 0 - 1;
         p = body_r.pos;
         p = eat(ctx, src, p, &",");
@@ -4134,26 +5212,27 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var out: String = head;
     var i: Int = 0;
     while i < arm_tys.len() {
-            if arm_tys[i] >= 0 && arm_tys[i] != TY_UNIT {
-                check_ty(ctx, src, pos, arm_tys[i], result_ty,
-                         &"match arm");
-            }
-            out = out + &arm_pres[i];
-            out = out + &arm_bodies[i];
-            if result_ty != TY_UNIT
-                && (arm_tys[i] < 0 || arm_tys[i] == TY_UNIT) {
-                out = out + "    call yev_no_value\n";
-            }
-            out = out + "    jmp ";
-            out = out + label_text(end_label);
-            out = out + "\n";
-            out = out + label_text(arm_next_labels[i]);
-            out = out + ":\n";
+        if arm_tys[i] >= 0 && arm_tys[i] != TY_UNIT {
+            check_ty(ctx, src, pos, arm_tys[i], result_ty,
+                     &"match arm");
+        }
+        out = out + &arm_pres[i];
+        out = out + &arm_bodies[i];
+        if result_ty != TY_UNIT
+            && (arm_tys[i] < 0 || arm_tys[i] == TY_UNIT) {
+            out = out + "    call yev_no_value\n";
+        }
+        out = out + "    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        out = out + label_text(arm_next_labels[i]);
+        out = out + ":\n";
         i = i + 1;
     }
     out = out + "    call yev_match_panic\n";
     out = out + label_text(end_label);
     out = out + ":\n";
+    ctx.expr_diverges = if all_diverge { 1 } else { 0 };
     return Res { text: out, pos: p, ty: result_ty };
 }
 
@@ -4305,6 +5384,7 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
         var out: String = args.text;
         out = out + "    pop rdi\n    call yev_panic_msg\n";
         out = out + "    mov rax, 0\n";
+        ctx.expr_diverges = 1;
         return Res { text: out, pos: args_end, ty: TY_UNIT };
     }
     if str_eq(name, &"exit") {
@@ -4314,6 +5394,7 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
         var out: String = args.text;
         out = out + "    pop rdi\n    mov rax, 60\n    syscall\n";
         out = out + "    mov rax, 0\n";
+        ctx.expr_diverges = 1;
         return Res { text: out, pos: args_end, ty: TY_UNIT };
     }
     if str_eq(name, &"arg_count") {
@@ -4480,7 +5561,13 @@ fn main() -> Int {
         cache_kind: 0,
         cache_text: "",
         cache_start: 0,
-        cache_end: 0
+        cache_end: 0,
+        loop_names: [],
+        loop_brks: [],
+        loop_conts: [],
+        last_block_diverges: 0,
+        last_stmt_diverges: 0,
+        expr_diverges: 0
     };
     let result: Res = compile_program(&mut ctx, &source, 0);
     if arg_count() >= 3 {

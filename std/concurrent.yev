@@ -728,3 +728,23 @@ fn stream_sum_ints(s: Stream<Int>) -> Int {
     return acc + v;
 });
 }
+
+// ---------- Stream skip (auto-std wave) ----------
+// Discard up to n values from the stream; returns how many were
+// actually discarded (less when the stream closes first). The
+// stream stays usable afterwards.
+fn stream_skip<T>(s: Stream<T>, n: Int) -> Int {
+    var skipped: Int = 0;
+    var done: Bool = false;
+    while !done && skipped < n {
+        match s.inner.recv() {
+            Some(v) => {
+                skipped = skipped + 1;
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return skipped;
+}

@@ -1,0 +1,491 @@
+// auto_pkg unit checks: websocket / dns / zip / http chunked /
+// sqlite reader / server range, all imported into one program.
+// Real-socket and cross-tool checks live in run_all.py.
+// Run: python3 tests/auto_pkg/run_all.py
+import "../../std/websocket.yev";
+import "../../std/dns.yev";
+import "../../std/zip.yev";
+import "../../std/http.yev";
+import "../../std/server.yev";
+import "../../std/db.yev";
+
+struct ApChecks {
+    passed: Int,
+    failed: Int
+}
+fn ap_check(c: &mut ApChecks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn ap_int(c: &mut ApChecks, name: &String, got: Int,
+          want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn ap_str(c: &mut ApChecks, name: &String, got: &String,
+          want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+            + want + "]");
+    }
+}
+fn ap_bytes(values: &List<Int>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < values.len() {
+        pieces.push(byte_string(values[i]));
+        i = i + 1;
+    }
+    return http_join_chunks(&pieces);
+}
+fn ap_repeat(byte: Int, count: Int) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < count {
+        pieces.push(byte_string(byte));
+        i = i + 1;
+    }
+    return http_join_chunks(&pieces);
+}
+
+fn main() -> Int {
+    var c = ApChecks { passed: 0, failed: 0 };
+
+    // ---- websocket handshake ----
+    ap_str(&mut c, &"ws accept rfc6455 vector",
+        &ws_accept_key(&"dGhlIHNhbXBsZSBub25jZQ=="),
+        &"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    ap_str(&mut c, &"ws accept rejects short key",
+        &ws_accept_key(&"aGVsbG8="), &"");
+    ap_check(&mut c, &"ws valid key",
+        ws_is_valid_client_key(&"dGhlIHNhbXBsZSBub25jZQ=="));
+    ap_check(&mut c, &"ws generated key valid",
+        ws_is_valid_client_key(&ws_make_client_key(7)));
+    let request = ws_client_handshake_request(&"127.0.0.1",
+        &"/chat?room=1", &"dGhlIHNhbXBsZSBub25jZQ==");
+    ap_str(&mut c, &"ws parse client key",
+        &ws_parse_client_key(&request),
+        &"dGhlIHNhbXBsZSBub25jZQ==");
+    ap_str(&mut c, &"ws parse rejects version 12",
+        &ws_parse_client_key(
+            &"GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n"),
+        &"");
+    ap_str(&mut c, &"ws parse rejects POST",
+        &ws_parse_client_key(
+            &"POST / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"),
+        &"");
+    let response = ws_handshake_response(
+        &"dGhlIHNhbXBsZSBub25jZQ==");
+    ap_check(&mut c, &"ws verify 101",
+        ws_verify_server_handshake(&response,
+            &"dGhlIHNhbXBsZSBub25jZQ=="));
+    ap_check(&mut c, &"ws verify rejects wrong key",
+        !ws_verify_server_handshake(&response,
+            &"AAAAAAAAAAAAAAAAAAAAAA=="));
+    ap_str(&mut c, &"ws request rejects crlf host",
+        &ws_client_handshake_request(&"a\r\nInjected: x", &"/",
+            &"dGhlIHNhbXBsZSBub25jZQ=="), &"");
+
+    // ---- websocket framing ----
+    let plain = ws_encode_frame(true, WS_OP_TEXT, &"Hello", 0 - 1);
+    ap_str(&mut c, &"ws encode unmasked rfc bytes", &plain,
+        &ap_bytes(&[129, 5, 72, 101, 108, 108, 111]));
+    // RFC 6455 5.7 masked example, mask 0x37fa213d.
+    let masked = ws_encode_frame(true, WS_OP_TEXT, &"Hello",
+        939139389);
+    ap_str(&mut c, &"ws encode masked rfc bytes", &masked,
+        &ap_bytes(&[129, 133, 55, 250, 33, 61, 127, 159, 77,
+            81, 88]));
+    let decoded_masked = ws_decode_frame(&masked);
+    ap_check(&mut c, &"ws decode masked ok",
+        decoded_masked.ok && decoded_masked.masked
+            && decoded_masked.fin);
+    ap_str(&mut c, &"ws decode masked payload",
+        &decoded_masked.payload, &"Hello");
+    ap_int(&mut c, &"ws decode consumed", decoded_masked.consumed,
+        11);
+    let frag = ws_encode_frame(false, WS_OP_TEXT, &"Hel", 0 - 1)
+        + ws_encode_frame(true, WS_OP_CONTINUATION, &"lo", 0 - 1);
+    let frag1 = ws_decode_frame(&frag);
+    ap_check(&mut c, &"ws fragment first",
+        frag1.ok && !frag1.fin && frag1.opcode == WS_OP_TEXT);
+    let frag2 = ws_decode_frame(
+        &frag.slice(frag1.consumed, frag.len()));
+    ap_str(&mut c, &"ws fragment second payload",
+        &frag2.payload, &"lo");
+    // 16-bit and 64-bit length forms.
+    let medium = ap_repeat(97, 200);
+    let medium_frame = ws_encode_frame(true, WS_OP_BINARY,
+        &medium, 0 - 1);
+    ap_int(&mut c, &"ws 126 length marker",
+        medium_frame.byte_at(1), 126);
+    let medium_decoded = ws_decode_frame(&medium_frame);
+    ap_int(&mut c, &"ws 126 payload length",
+        medium_decoded.payload.len(), 200);
+    let large = ap_repeat(98, 70000);
+    let large_frame = ws_encode_frame(true, WS_OP_BINARY,
+        &large, 12345);
+    ap_int(&mut c, &"ws 127 length marker",
+        large_frame.byte_at(1), 255);
+    let large_decoded = ws_decode_frame(&large_frame);
+    ap_check(&mut c, &"ws 127 roundtrip",
+        large_decoded.ok
+            && large_decoded.payload.len() == 70000
+            && large_decoded.payload.byte_at(69999) == 98);
+    ap_check(&mut c, &"ws incomplete frame",
+        !ws_decode_frame(&plain.slice(0, 4)).complete);
+    ap_check(&mut c, &"ws rsv rejected",
+        !ws_decode_frame(&ap_bytes(&[193, 0])).ok);
+    ap_check(&mut c, &"ws unknown opcode rejected",
+        !ws_decode_frame(&ap_bytes(&[131, 0])).ok);
+    ap_check(&mut c, &"ws fragmented ping rejected",
+        !ws_decode_frame(&ap_bytes(&[9, 0])).ok);
+    ap_check(&mut c, &"ws non-minimal length rejected",
+        !ws_decode_frame(&ap_bytes(&[129, 126, 0, 5, 72, 101,
+            108, 108, 111])).ok);
+    ap_check(&mut c, &"ws close len 1 rejected",
+        !ws_decode_frame(&ap_bytes(&[136, 1, 3])).ok);
+    ap_str(&mut c, &"ws encode control too large",
+        &ws_encode_frame(true, WS_OP_PING, &ap_repeat(120, 126),
+            0 - 1), &"");
+    let close_payload = ws_close_payload(1000, &"bye");
+    ap_int(&mut c, &"ws close code", ws_close_code(&close_payload),
+        1000);
+    ap_str(&mut c, &"ws close reason",
+        &ws_close_reason(&close_payload), &"bye");
+    ap_str(&mut c, &"ws close code 1005 never on wire",
+        &ws_close_payload(1005, &""), &"");
+    ap_check(&mut c, &"ws header token list",
+        ws_header_has_token(&"keep-alive, Upgrade", &"upgrade")
+            && !ws_header_has_token(&"keep-alive", &"upgrade"));
+
+    // ---- dns ----
+    ap_check(&mut c, &"dns validate name",
+        dns_validate_name(&"www.example.com")
+            && dns_validate_name(&"_dmarc.example.com.")
+            && dns_validate_name(&"."));
+    ap_check(&mut c, &"dns reject names",
+        !dns_validate_name(&"-bad.example.com")
+            && !dns_validate_name(&"a..b")
+            && !dns_validate_name(&"exa mple.com")
+            && !dns_validate_name(&""));
+    ap_str(&mut c, &"dns encode name",
+        &dns_encode_name(&"a.bc"),
+        &ap_bytes(&[1, 97, 2, 98, 99, 0]));
+    let query = dns_build_query(4660, &"example.com", DNS_TYPE_A);
+    let query_parsed = dns_parse_message(&query);
+    ap_check(&mut c, &"dns query parses",
+        query_parsed.ok && !query_parsed.is_response
+            && query_parsed.recursion_desired);
+    ap_int(&mut c, &"dns query id", query_parsed.id, 4660);
+    ap_str(&mut c, &"dns query question",
+        &query_parsed.question_name, &"example.com");
+    // Hand-built response: A answer via compression pointer,
+    // then AAAA, MX and TXT answers with literal names.
+    var wire: List<Int> = [
+        4660 / 256, 4660 % 256, 129, 128, 0, 1, 0, 4, 0, 0, 0, 0,
+        7, 101, 120, 97, 109, 112, 108, 101,
+        3, 99, 111, 109, 0, 0, 1, 0, 1,
+        // answer 1: pointer to question, A 93.184.216.34 ttl 300
+        192, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 93, 184, 216, 34,
+        // answer 2: pointer, AAAA 2001:db8::1 ttl 60
+        192, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16,
+        32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        // answer 3: pointer, MX 10 mail.example.com
+        192, 12, 0, 15, 0, 1, 0, 0, 0, 60, 0, 9,
+        0, 10, 4, 109, 97, 105, 108, 192, 12,
+        // answer 4: pointer, TXT "v=spf1" "-all"
+        192, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 12,
+        6, 118, 61, 115, 112, 102, 49, 4, 45, 97, 108, 108
+    ];
+    let dns_response = dns_parse_message(&ap_bytes(&wire));
+    ap_check(&mut c, &"dns response parses",
+        dns_response.ok && dns_response.is_response
+            && dns_response.recursion_available
+            && dns_response.rcode == 0);
+    ap_int(&mut c, &"dns answer count",
+        dns_response.answers.len(), 4);
+    ap_str(&mut c, &"dns a record",
+        &dns_response.answers[0].rdata, &"93.184.216.34");
+    ap_int(&mut c, &"dns a ttl", dns_response.answers[0].ttl, 300);
+    ap_str(&mut c, &"dns aaaa record",
+        &dns_response.answers[1].rdata, &"2001:db8::1");
+    ap_str(&mut c, &"dns mx record",
+        &dns_response.answers[2].rdata, &"mail.example.com");
+    ap_int(&mut c, &"dns mx preference",
+        dns_response.answers[2].preference, 10);
+    ap_str(&mut c, &"dns txt record",
+        &dns_response.answers[3].rdata, &"v=spf1-all");
+    ap_str(&mut c, &"dns first a", &dns_first_a(&dns_response),
+        &"93.184.216.34");
+    ap_str(&mut c, &"dns aaaa loopback format",
+        &dns_format_aaaa(&ap_bytes(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 1])), &"::1");
+    ap_str(&mut c, &"dns aaaa all zero",
+        &dns_format_aaaa(&ap_repeat(0, 16)), &"::");
+    ap_str(&mut c, &"dns aaaa single zero not folded",
+        &dns_format_aaaa(&ap_bytes(&[32, 1, 13, 184, 0, 1, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1])), &"2001:db8:1::1");
+    // Pointer loop: answer name points at itself.
+    let loop_wire = ap_bytes(&[0, 1, 129, 128, 0, 0, 0, 1, 0, 0,
+        0, 0, 192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+    ap_check(&mut c, &"dns pointer loop rejected",
+        !dns_parse_message(&loop_wire).ok);
+    ap_check(&mut c, &"dns truncated rejected",
+        !dns_parse_message(&query.slice(0, 10)).ok);
+    ap_str(&mut c, &"dns rcode name", &dns_rcode_name(3),
+        &"NXDOMAIN");
+    ap_str(&mut c, &"dns type name", &dns_type_name(28), &"AAAA");
+
+    // ---- zip ----
+    var entries: List<ZipEntry> = [
+        ZipEntry { name: "dir/", data: "" },
+        ZipEntry { name: "dir/hello.txt", data: "hello zip" },
+        ZipEntry { name: "bin.dat", data: ap_bytes(&[0, 1, 2, 255, 0]) }
+    ];
+    let archive_bytes = zip_build_epoch(&entries);
+    ap_check(&mut c, &"zip build nonempty", archive_bytes.len() > 22);
+    ap_int(&mut c, &"zip local signature",
+        archive_bytes.byte_at(0), 80);
+    let archive = zip_parse(&archive_bytes);
+    ap_check(&mut c, &"zip parse ok", archive.ok);
+    ap_int(&mut c, &"zip entry count", archive.entries.len(), 3);
+    ap_check(&mut c, &"zip directory flag",
+        archive.entries[0].is_directory);
+    match zip_extract(&archive, &"dir/hello.txt") {
+        Some(text) => ap_str(&mut c, &"zip extract text",
+            &text, &"hello zip"),
+        None => ap_check(&mut c, &"zip extract text", false)
+    };
+    match zip_extract(&archive, &"bin.dat") {
+        Some(data) => ap_check(&mut c, &"zip extract binary",
+            data.len() == 5 && data.byte_at(3) == 255),
+        None => ap_check(&mut c, &"zip extract binary", false)
+    };
+    match zip_extract(&archive, &"missing.txt") {
+        Some(text) => ap_check(&mut c, &"zip extract missing",
+            false),
+        None => ap_check(&mut c, &"zip extract missing", true)
+    };
+    var no_entries: List<ZipEntry> = [];
+    let empty_archive = zip_parse(&zip_build_epoch(&no_entries));
+    ap_check(&mut c, &"zip empty archive",
+        empty_archive.ok && empty_archive.entries.len() == 0);
+    ap_check(&mut c, &"zip name validation",
+        zip_validate_entry_name(&"a/b.txt")
+            && !zip_validate_entry_name(&"../evil")
+            && !zip_validate_entry_name(&"/abs")
+            && !zip_validate_entry_name(&"a//b")
+            && !zip_validate_entry_name(&"a\\b")
+            && !zip_validate_entry_name(&"a/./b"));
+    var dup: List<ZipEntry> = [
+        ZipEntry { name: "x.txt", data: "1" },
+        ZipEntry { name: "x.txt", data: "2" }
+    ];
+    ap_str(&mut c, &"zip duplicate rejected",
+        &zip_build_epoch(&dup), &"");
+    // Flip one stored data byte: CRC must catch it. "hello zip"
+    // starts after dir/ local header (30+4) + hello local header
+    // (30+13) = offset 77.
+    var corrupted = archive_bytes.slice(0, 77) + "H"
+        + archive_bytes.slice(78, archive_bytes.len());
+    let corrupted_parsed = zip_parse(&corrupted);
+    ap_check(&mut c, &"zip crc corruption caught",
+        !corrupted_parsed.ok);
+    ap_int(&mut c, &"zip dos date epoch",
+        zip_dos_date(1980, 1, 1), 33);
+    ap_int(&mut c, &"zip dos time",
+        zip_dos_time(23, 59, 58), (23 << 11) + (59 << 5) + 29);
+    ap_int(&mut c, &"zip dos date out of range",
+        zip_dos_date(1979, 1, 1), 0 - 1);
+
+    // ---- http chunked ----
+    ap_str(&mut c, &"http chunked encode",
+        &http_encode_chunked(&"hello world", 5),
+        &"5\r\nhello\r\n5\r\n worl\r\n1\r\nd\r\n0\r\n\r\n");
+    ap_str(&mut c, &"http chunked encode empty",
+        &http_encode_chunked(&"", 5), &"0\r\n\r\n");
+    let chunked = http_decode_chunked(
+        &"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\nNEXT");
+    ap_check(&mut c, &"http chunked decode ok",
+        chunked.complete && chunked.valid);
+    ap_str(&mut c, &"http chunked body", &chunked.body,
+        &"hello world");
+    ap_str(&mut c, &"http chunked trailers", &chunked.trailers,
+        &"X-Trailer: yes\r\n");
+    ap_int(&mut c, &"http chunked consumed", chunked.consumed, 48);
+    ap_check(&mut c, &"http chunked incomplete",
+        !http_decode_chunked(&"5\r\nhel").complete);
+    ap_check(&mut c, &"http chunked bad size",
+        !http_decode_chunked(&"zz\r\nhello\r\n0\r\n\r\n").valid);
+    ap_check(&mut c, &"http chunked missing crlf",
+        !http_decode_chunked(&"5\r\nhelloXX0\r\n\r\n").valid);
+    ap_check(&mut c, &"http is chunked",
+        http_is_chunked(&"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
+            && !http_is_chunked(&"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+            && !http_is_chunked(&"GET / HTTP/1.1\r\n\r\n"));
+    let normalized = http_normalize_headers(
+        &"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nX-Keep: 1\r\n\r\n",
+        11);
+    ap_str(&mut c, &"http normalize headers", &normalized,
+        &"POST /x HTTP/1.1\r\nHost: a\r\nX-Keep: 1\r\nContent-Length: 11\r\n\r\n");
+    let resp_chunked = http_parse_response(
+        &"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+    ap_check(&mut c, &"http parse chunked response",
+        resp_chunked.ok && resp_chunked.complete
+            && resp_chunked.status == 200);
+    ap_str(&mut c, &"http parse chunked body",
+        &resp_chunked.body, &"abc");
+    let resp_cl = http_parse_response(
+        &"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnopeEXTRA");
+    ap_check(&mut c, &"http parse cl response",
+        resp_cl.ok && resp_cl.status == 404);
+    ap_str(&mut c, &"http parse cl body", &resp_cl.body, &"nope");
+    let resp_partial = http_parse_response(
+        &"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort");
+    ap_check(&mut c, &"http parse partial cl",
+        !resp_partial.complete && !resp_partial.ok);
+    let resp_204 = http_parse_response(
+        &"HTTP/1.1 204 No Content\r\n\r\n");
+    ap_check(&mut c, &"http parse 204",
+        resp_204.ok && resp_204.complete
+            && resp_204.body.len() == 0);
+    ap_check(&mut c, &"http parse malformed",
+        !http_parse_response(&"WAT\r\n\r\n").ok);
+    let chunked_resp = http_chunked_response(200, &"text/plain",
+        &"streamed", 4);
+    ap_check(&mut c, &"http chunked response shape",
+        chunked_resp.contains(&"Transfer-Encoding: chunked")
+            && chunked_resp.contains(&"4\r\nstre\r\n"));
+
+    // ---- sqlite primitives ----
+    ap_check(&mut c, &"sqlite varint small",
+        sqlite_varint(&ap_bytes(&[127]), 0).value == 127);
+    let v300 = sqlite_varint(&ap_bytes(&[130, 44]), 0);
+    ap_check(&mut c, &"sqlite varint 300",
+        v300.ok && v300.value == 300 && v300.length == 2);
+    let v9 = sqlite_varint(&ap_bytes(&[255, 255, 255, 255, 255,
+        255, 255, 255, 255]), 0);
+    ap_check(&mut c, &"sqlite varint 9 byte is -1",
+        v9.ok && v9.length == 9 && v9.value == 0 - 1);
+    let vmax = sqlite_varint(&ap_bytes(&[191, 255, 255, 255, 255,
+        255, 255, 255, 255]), 0);
+    ap_check(&mut c, &"sqlite varint 9 byte max",
+        vmax.ok && vmax.value == 9223372036854775807);
+    ap_check(&mut c, &"sqlite varint truncated",
+        !sqlite_varint(&ap_bytes(&[128]), 0).ok);
+    // Record: header len 8, serials 0,1,9,13+2*2=17(text2),7,8
+    // values: null, int8 -5, int 1, "hi", float 1.5, int 0.
+    var record_bytes: List<Int> = [8, 0, 1, 9, 17, 7, 8, 25,
+        251, 104, 105,
+        63, 248, 0, 0, 0, 0, 0, 0];
+    // serial 25 = blob of (25-12)/2 = 6 (odd? 25 odd = text 6)
+    // -- drop it: rebuild without the last serial.
+    record_bytes = [7, 0, 1, 9, 17, 7, 8,
+        251, 104, 105, 63, 248, 0, 0, 0, 0, 0, 0];
+    let record = sqlite_parse_record(&ap_bytes(&record_bytes), 0,
+        record_bytes.len());
+    ap_check(&mut c, &"sqlite record parses", record.ok);
+    ap_int(&mut c, &"sqlite record columns",
+        record.values.len(), 6);
+    ap_str(&mut c, &"sqlite record null",
+        &record.values[0].kind, &"null");
+    ap_int(&mut c, &"sqlite record int8", record.values[1].i, 0 - 5);
+    ap_int(&mut c, &"sqlite record int one", record.values[2].i, 1);
+    ap_str(&mut c, &"sqlite record text",
+        &record.values[3].s, &"hi");
+    ap_check(&mut c, &"sqlite record float",
+        record.values[4].f > 1.499999
+            && record.values[4].f < 1.500001);
+    ap_int(&mut c, &"sqlite record int zero", record.values[5].i, 0);
+    ap_check(&mut c, &"sqlite record reserved serial",
+        !sqlite_parse_record(&ap_bytes(&[2, 10]), 0, 2).ok);
+    ap_check(&mut c, &"sqlite magic check",
+        !sqlite_is_sqlite(&"not a database at all....."));
+    ap_str(&mut c, &"sqlite encoding name",
+        &sqlite_encoding_name(1), &"utf-8");
+
+    // ---- server range ----
+    let range_req = ServerRequest {
+        method: "GET", path: "/file", query: "", body: "",
+        headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=2-5\r\n\r\n",
+        param_names: [], param_values: []
+    };
+    let range = server_range_parse(&range_req, 10);
+    ap_check(&mut c, &"range parse",
+        range.present && range.valid && range.satisfiable
+            && range.start == 2 && range.end == 5);
+    let range_resp = server_range_response(&range_req,
+        &"text/plain", &"0123456789");
+    ap_int(&mut c, &"range 206 status", range_resp.status, 206);
+    ap_str(&mut c, &"range 206 body", &range_resp.body, &"2345");
+    let suffix_req = ServerRequest {
+        method: "GET", path: "/file", query: "", body: "",
+        headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=-3\r\n\r\n",
+        param_names: [], param_values: []
+    };
+    ap_str(&mut c, &"range suffix body",
+        &server_range_response(&suffix_req, &"text/plain",
+            &"0123456789").body, &"789");
+    let open_req = ServerRequest {
+        method: "GET", path: "/file", query: "", body: "",
+        headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=8-\r\n\r\n",
+        param_names: [], param_values: []
+    };
+    ap_str(&mut c, &"range open-ended body",
+        &server_range_response(&open_req, &"text/plain",
+            &"0123456789").body, &"89");
+    let past_req = ServerRequest {
+        method: "GET", path: "/file", query: "", body: "",
+        headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=50-60\r\n\r\n",
+        param_names: [], param_values: []
+    };
+    ap_int(&mut c, &"range 416 status",
+        server_range_response(&past_req, &"text/plain",
+            &"0123456789").status, 416);
+    let multi_req = ServerRequest {
+        method: "GET", path: "/file", query: "", body: "",
+        headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=0-1,4-5\r\n\r\n",
+        param_names: [], param_values: []
+    };
+    ap_int(&mut c, &"range multi ignored as 200",
+        server_range_response(&multi_req, &"text/plain",
+            &"0123456789").status, 200);
+    let stale_req = ServerRequest {
+        method: "GET", path: "/file", query: "", body: "",
+        headers_raw: "GET /file HTTP/1.1\r\nRange: bytes=0-1\r\nIf-Range: \"stale\"\r\n\r\n",
+        param_names: [], param_values: []
+    };
+    ap_int(&mut c, &"range if-range stale gives 200",
+        server_range_response(&stale_req, &"text/plain",
+            &"0123456789").status, 200);
+    let wire206 = server_format_response_full(&range_resp);
+    ap_check(&mut c, &"range wire has reason and content-range",
+        wire206.contains(&"206 Partial Content")
+            && wire206.contains(&"Content-Range: bytes 2-5/10")
+            && wire206.contains(&"Accept-Ranges: bytes"));
+
+    print("passed: ");
+    print(c.passed);
+    print(" failed: ");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

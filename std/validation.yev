@@ -1491,3 +1491,83 @@ fn valid_password_strength(s: &String) -> Int {
     }
     return score;
 }
+
+// ---------- ISBN / EAN (auto-std wave) ----------
+// ISBN-10: 9 digits + check digit (0-9 or X), hyphens/spaces are
+// ignored. Check: sum((10-i) * d_i) mod 11 == 0.
+fn valid_isbn10_is_valid(s: &String) -> Bool {
+    var digits: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 45 || b == 32 {
+            i = i + 1;
+        } else if b >= 48 && b <= 57 {
+            digits.push(b - 48);
+            i = i + 1;
+        } else if (b == 88 || b == 120) && digits.len() == 9 {
+            digits.push(10);
+            i = i + 1;
+        } else {
+            return false;
+        }
+    }
+    if digits.len() != 10 {
+        return false;
+    }
+    var sum = 0;
+    var k = 0;
+    while k < 10 {
+        sum = sum + (10 - k) * digits[k];
+        k = k + 1;
+    }
+    return sum % 11 == 0;
+}
+// ISBN-13 / EAN-13: 13 digits, weights alternating 1,3 starting
+// with 1; the weighted sum must be a multiple of 10. Hyphens and
+// spaces are ignored. (ISBN-13 additionally starts 978/979; use
+// valid_isbn13_is_valid for that check.)
+fn valid_ean13_is_valid(s: &String) -> Bool {
+    var digits: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 45 || b == 32 {
+            i = i + 1;
+        } else if b >= 48 && b <= 57 {
+            digits.push(b - 48);
+            i = i + 1;
+        } else {
+            return false;
+        }
+    }
+    if digits.len() != 13 {
+        return false;
+    }
+    var sum = 0;
+    var k = 0;
+    while k < 13 {
+        if k % 2 == 0 {
+            sum = sum + digits[k];
+        } else {
+            sum = sum + 3 * digits[k];
+        }
+        k = k + 1;
+    }
+    return sum % 10 == 0;
+}
+fn valid_isbn13_is_valid(s: &String) -> Bool {
+    if !valid_ean13_is_valid(s) {
+        return false;
+    }
+    var prefix = "";
+    var i = 0;
+    while i < s.len() && prefix.len() < 3 {
+        let b = s.byte_at(i);
+        if b >= 48 && b <= 57 {
+            prefix = prefix + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return prefix == "978" || prefix == "979";
+}

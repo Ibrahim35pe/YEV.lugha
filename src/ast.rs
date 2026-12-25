@@ -295,6 +295,30 @@ pub enum Pattern {
     Literal(LitPat),
     Tuple(Vec<Pattern>),
     Or(Vec<Pattern>),
+    /// Integer range pattern: `1..=9`, `1..10`, `5..`, `..=0`,
+    /// `..10`. At least one bound is present (the parser rejects
+    /// a bare `..`); `inclusive` distinguishes `..=` from `..`
+    /// for the upper bound. Only matches `Int` scrutinees; the
+    /// checker rejects empty ranges and non-`Int` scrutinees.
+    /// A range never makes a match exhaustive by itself.
+    Range {
+        lo: Option<i64>,
+        hi: Option<i64>,
+        inclusive: bool,
+    },
+    /// `name @ pattern`: binds the whole scrutinee value to
+    /// `name` in addition to the inner pattern's bindings.
+    At(String, Box<Pattern>),
+    /// Struct pattern: `Point { x, y: py, .. }`. `fields` lists
+    /// `(field name, sub-pattern)` pairs (a bare `x` is stored
+    /// as `("x", Binding("x"))`); `rest` is the trailing `..`
+    /// that ignores the remaining fields. Without `rest` the
+    /// checker requires every field to be listed.
+    Struct {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+        rest: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -3890,6 +3890,66 @@ impl<'a> Lower<'a> {
                 }
                 acc
             }
+            // Range bounds are comparisons only (no arithmetic),
+            // so `..=9223372036854775807` cannot overflow.
+            Pattern::Range { lo, hi, inclusive } => {
+                let mut acc: Option<Temp> = None;
+                let mut add_cmp = |this: &mut Self, op: BinOp, bound: i64| {
+                    let want = this.temp(Type::Int);
+                    this.emit(Inst::ConstInt(want, bound));
+                    let c = this.temp(Type::Bool);
+                    this.emit(Inst::Bin(c, op, scrut_t, want, Type::Int));
+                    acc = Some(match acc {
+                        None => c,
+                        Some(prev) => {
+                            let t = this.temp(Type::Bool);
+                            this.emit(Inst::Bin(t, BinOp::And, prev, c, Type::Bool));
+                            t
+                        }
+                    });
+                };
+                if let Some(lo) = lo {
+                    add_cmp(self, BinOp::Ge, *lo);
+                }
+                if let Some(hi) = hi {
+                    add_cmp(self, if *inclusive { BinOp::Le } else { BinOp::Lt }, *hi);
+                }
+                acc
+            }
+            Pattern::At(_, inner) => self.pattern_cond(inner, scrut_t, scrut_ty, variants),
+            Pattern::Struct { fields, .. } => {
+                let info = match scrut_ty.deref_ty() {
+                    Type::Named(encoded) => self.checker.structs.get(&encoded).cloned(),
+                    _ => None,
+                };
+                let mut acc: Option<Temp> = None;
+                if let Some(info) = info {
+                    for (field, sub) in fields {
+                        if let Some((idx, (_, fty))) = info
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == field)
+                        {
+                            let fty = fty.clone();
+                            let ft = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(ft, scrut_t, idx, fty.clone()));
+                            let sub_variants = self.variants_of_ty(&fty);
+                            if let Some(c) = self.pattern_cond(sub, ft, &fty, &sub_variants) {
+                                acc = Some(match acc {
+                                    None => c,
+                                    Some(prev) => {
+                                        let t = self.temp(Type::Bool);
+                                        self.emit(Inst::Bin(t, BinOp::And, prev, c, Type::Bool));
+                                        t
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                acc
+            }
         }
     }
 
@@ -3925,6 +3985,25 @@ impl<'a> Lower<'a> {
             Pattern::Or(alts) => {
                 if let Some(first) = alts.first() {
                     self.pattern_binding_types(first, scrut_ty, variants, out);
+                }
+            }
+            Pattern::At(name, inner) => {
+                out.push((name.clone(), scrut_ty.deref_ty()));
+                self.pattern_binding_types(inner, scrut_ty, variants, out);
+            }
+            Pattern::Struct { fields, .. } => {
+                let info = match scrut_ty.deref_ty() {
+                    Type::Named(encoded) => self.checker.structs.get(&encoded).cloned(),
+                    _ => None,
+                };
+                if let Some(info) = info {
+                    for (field, sub) in fields {
+                        if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == field) {
+                            let fty = fty.clone();
+                            let sub_variants = self.variants_of_ty(&fty);
+                            self.pattern_binding_types(sub, &fty, &sub_variants, out);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -4001,6 +4080,34 @@ impl<'a> Lower<'a> {
                     }
                 }
                 self.emit(Inst::Label(done_l));
+            }
+            Pattern::At(name, inner) => {
+                if let Some(id) = locals.get(name) {
+                    self.emit(Inst::StoreLocal(*id, scrut_t));
+                }
+                self.extract_pattern(inner, scrut_t, scrut_ty, variants, locals);
+            }
+            Pattern::Struct { fields, .. } => {
+                let info = match scrut_ty.deref_ty() {
+                    Type::Named(encoded) => self.checker.structs.get(&encoded).cloned(),
+                    _ => None,
+                };
+                if let Some(info) = info {
+                    for (field, sub) in fields {
+                        if let Some((idx, (_, fty))) = info
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == field)
+                        {
+                            let fty = fty.clone();
+                            let ft = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(ft, scrut_t, idx, fty.clone()));
+                            let sub_variants = self.variants_of_ty(&fty);
+                            self.extract_pattern(sub, ft, &fty, &sub_variants, locals);
+                        }
+                    }
+                }
             }
             _ => {}
         }

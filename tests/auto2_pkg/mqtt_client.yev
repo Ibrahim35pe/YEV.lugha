@@ -1,0 +1,79 @@
+// MQTT client against a fake broker on 19301 (run_all.py):
+// CONNECT with will+auth, SUBSCRIBE, QoS 0/1/2 publish,
+// inbound QoS 1 and QoS 2 delivery, PING, UNSUBSCRIBE,
+// DISCONNECT.
+import "../../std/mqtt.yev";
+fn main() -> Int {
+    var options = mqtt_connect_options(&"yev-test-client");
+    options.username = "yev";
+    options.password = "s3cret";
+    options.will_topic = "clients/yev-test-client/status";
+    options.will_payload = "offline";
+    options.will_qos = 1;
+    options.will_retain = true;
+    options.keep_alive = 30;
+    var result = mqtt_connect(&"127.0.0.1", 19301, &options);
+    if !result.ok {
+        println("connect failed: " + result.error);
+        return 1;
+    }
+    var conn = result.conn;
+    println("connected session_present="
+        + to_string(if conn.session_present { 1 } else { 0 }));
+    let granted = mqtt_subscribe(&mut conn, &"sensors/#", 1);
+    if granted != 1 {
+        println("subscribe failed: " + conn.last_error);
+        return 1;
+    }
+    println("subscribed granted=1");
+    if !mqtt_publish(&mut conn, &"sensors/temp", &"21.5",
+        0, false) {
+        println("qos0 publish failed: " + conn.last_error);
+        return 1;
+    }
+    println("published qos0");
+    if !mqtt_publish(&mut conn, &"sensors/temp", &"22.0",
+        1, true) {
+        println("qos1 publish failed: " + conn.last_error);
+        return 1;
+    }
+    println("published qos1");
+    if !mqtt_publish(&mut conn, &"sensors/humidity", &"40",
+        2, false) {
+        println("qos2 publish failed: " + conn.last_error);
+        return 1;
+    }
+    println("published qos2");
+    // The broker now pushes one QoS 1 and one QoS 2 message.
+    let first = mqtt_recv_message(&mut conn);
+    if !first.ok || &first.message.topic != &"sensors/alert"
+        || &first.message.payload != &"hot"
+        || first.message.qos != 1 {
+        println("bad inbound qos1: " + first.error + " "
+            + first.message.topic + " " + first.message.payload);
+        return 1;
+    }
+    println("received qos1 sensors/alert=hot");
+    let second = mqtt_recv_message(&mut conn);
+    if !second.ok || &second.message.topic != &"sensors/alert"
+        || &second.message.payload != &"very hot"
+        || second.message.qos != 2 {
+        println("bad inbound qos2: " + second.error + " "
+            + second.message.topic + " " + second.message.payload);
+        return 1;
+    }
+    println("received qos2 sensors/alert=very hot");
+    if !mqtt_ping(&mut conn) {
+        println("ping failed: " + conn.last_error);
+        return 1;
+    }
+    println("ping ok");
+    if !mqtt_unsubscribe(&mut conn, &"sensors/#") {
+        println("unsubscribe failed: " + conn.last_error);
+        return 1;
+    }
+    println("unsubscribed");
+    mqtt_disconnect(&mut conn);
+    println("MQTT CLIENT OK");
+    return 0;
+}

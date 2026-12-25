@@ -1,0 +1,34 @@
+// DNS resolver client against a fake DNS-over-TCP server on
+// 19103 (run_all.py), then an NXDOMAIN lookup.
+import "../../std/dns.yev";
+fn main() -> Int {
+    let message = dns_resolve(&"127.0.0.1", 19103,
+        &"www.example.com", DNS_TYPE_A, 4660);
+    if !message.ok {
+        println("resolve failed: " + message.error);
+        return 1;
+    }
+    println("rcode " + dns_rcode_name(message.rcode));
+    var i = 0;
+    while i < message.answers.len() {
+        println(dns_type_name(message.answers[i].rtype) + " "
+            + message.answers[i].name + " "
+            + message.answers[i].rdata + " ttl="
+            + to_string(message.answers[i].ttl));
+        i = i + 1;
+    }
+    let missing = dns_resolve(&"127.0.0.1", 19103,
+        &"nope.example.com", DNS_TYPE_A, 4661);
+    if !missing.ok {
+        println("nxdomain lookup failed: " + missing.error);
+        return 1;
+    }
+    println("missing rcode " + dns_rcode_name(missing.rcode));
+    if missing.authorities.len() > 0 {
+        println("authority "
+            + dns_type_name(missing.authorities[0].rtype) + " "
+            + missing.authorities[0].rdata);
+    }
+    println("DNS CLIENT OK");
+    return 0;
+}

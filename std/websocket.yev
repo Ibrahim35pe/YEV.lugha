@@ -1,0 +1,1610 @@
+// YEV WebSocket engine (written in YEV): RFC 6455 over the TCP
+// syscalls. Real opening handshake (Sec-WebSocket-Accept is
+// base64(SHA-1(key + GUID))), real framing with masking, the
+// 7/16/64-bit length forms, fragmentation reassembly, ping/pong
+// and the close handshake -- on both the server and client side.
+//
+// Direction rules from RFC 6455 section 5.1 are enforced at the
+// connection layer: a server rejects unmasked client frames, a
+// client rejects masked server frames. Text messages are checked
+// for UTF-8 validity once reassembled (close code 1007).
+// Limits are explicit: one frame payload and one reassembled
+// message are each capped at 16 MiB, the handshake header block
+// at 64 KiB. No TLS (wss://) and no extensions: a peer offering
+// Sec-WebSocket-Extensions gets none negotiated back, which the
+// RFC allows -- it must then speak plain RFC 6455.
+//
+// tcp_connect only reaches "localhost" or a dotted IPv4 literal
+// (see std/dns.yev to resolve a name first).
+
+import "hash.yev";
+import "encoding.yev";
+import "http.yev";
+
+const WS_OP_CONTINUATION: Int = 0;
+const WS_OP_TEXT: Int = 1;
+const WS_OP_BINARY: Int = 2;
+const WS_OP_CLOSE: Int = 8;
+const WS_OP_PING: Int = 9;
+const WS_OP_PONG: Int = 10;
+
+const WS_CLOSE_NORMAL: Int = 1000;
+const WS_CLOSE_GOING_AWAY: Int = 1001;
+const WS_CLOSE_PROTOCOL: Int = 1002;
+const WS_CLOSE_UNSUPPORTED: Int = 1003;
+const WS_CLOSE_INVALID_DATA: Int = 1007;
+const WS_CLOSE_TOO_BIG: Int = 1009;
+
+const WS_MAX_PAYLOAD: Int = 16777216;
+const WS_MAX_HEADER: Int = 65536;
+
+// ---- handshake ----
+
+// A client key is base64 for exactly 16 bytes (RFC 6455 4.1).
+fn ws_is_valid_client_key(key: &String) -> Bool {
+    if key.len() == 0 || key.len() > 64 {
+        return false;
+    }
+    return match base64_decode_bytes(key) {
+        Some(bytes) => bytes.len() == 16,
+        None => false
+    };
+}
+// Sec-WebSocket-Accept value for a client key, "" when the key is
+// not a valid 16-byte base64 nonce.
+fn ws_accept_key(key: &String) -> String {
+    if !ws_is_valid_client_key(key) {
+        return "";
+    }
+    let material = key.slice(0, key.len())
+        + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    return match base64_encode_bytes(&sha1_digest(&material)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// A fresh client key derived from the clock and a caller seed.
+// Not a CSPRNG: the nonce only has to be unpredictable enough to
+// stop a confused intermediary caching the handshake; callers
+// that need a stronger nonce pass their own key instead.
+fn ws_make_client_key(seed: Int) -> String {
+    var bytes: List<Int> = [];
+    var state = (time_ms() ^ ((seed & 65535) * 2654435761))
+        & 4294967295;
+    var i = 0;
+    while i < 16 {
+        state = (state * 1664525 + 1013904223) & 4294967295;
+        bytes.push((state >> 24) & 255);
+        i = i + 1;
+    }
+    return match base64_encode_bytes(&bytes) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn ws_no_crlf(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 33 || b > 126 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return s.len() > 0;
+}
+// The client's opening handshake request. "" when host/path/key
+// could break out of their header lines or the key is invalid.
+fn ws_client_handshake_request(host: &String, path: &String,
+                               key: &String) -> String {
+    if !ws_no_crlf(host) || !ws_no_crlf(path)
+        || path.byte_at(0) != 47
+        || !ws_is_valid_client_key(key) {
+        return "";
+    }
+    return "GET " + path.slice(0, path.len()) + " HTTP/1.1\r\n"
+        + "Host: " + host.slice(0, host.len()) + "\r\n"
+        + "Upgrade: websocket\r\n"
+        + "Connection: Upgrade\r\n"
+        + "Sec-WebSocket-Key: " + key.slice(0, key.len()) + "\r\n"
+        + "Sec-WebSocket-Version: 13\r\n\r\n";
+}
+// The server's 101 response for a client key, "" when invalid.
+fn ws_handshake_response(key: &String) -> String {
+    let accept = ws_accept_key(key);
+    if accept.len() == 0 {
+        return "";
+    }
+    return "HTTP/1.1 101 Switching Protocols\r\n"
+        + "Upgrade: websocket\r\n"
+        + "Connection: Upgrade\r\n"
+        + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+}
+// Case-insensitive comma-token membership ("keep-alive, Upgrade").
+fn ws_header_has_token(value: &String, token: &String) -> Bool {
+    let lower = value.lower();
+    let want = token.lower();
+    var start = 0;
+    while start <= lower.len() {
+        var end = start;
+        while end < lower.len() && lower.byte_at(end) != 44 {
+            end = end + 1;
+        }
+        var a = start;
+        var b = end;
+        while a < b && (lower.byte_at(a) == 32
+            || lower.byte_at(a) == 9) {
+            a = a + 1;
+        }
+        while b > a && (lower.byte_at(b - 1) == 32
+            || lower.byte_at(b - 1) == 9) {
+            b = b - 1;
+        }
+        if &lower.slice(a, b) == &want {
+            return true;
+        }
+        if end >= lower.len() {
+            return false;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+// Validate a client's opening handshake and return its key, or ""
+// when anything required is missing: GET method, Upgrade:
+// websocket, Connection containing Upgrade, version 13, and a
+// valid key. The request path is the caller's to route on (use
+// http_request_path).
+fn ws_parse_client_key(request: &String) -> String {
+    if &http_request_method(request) != &"GET" {
+        return "";
+    }
+    if !ws_header_has_token(
+        &http_header_value(request, &"Upgrade"), &"websocket") {
+        return "";
+    }
+    if !ws_header_has_token(
+        &http_header_value(request, &"Connection"), &"upgrade") {
+        return "";
+    }
+    if &http_header_value(request, &"Sec-WebSocket-Version")
+        != &"13" {
+        return "";
+    }
+    let key = http_header_value(request, &"Sec-WebSocket-Key");
+    if !ws_is_valid_client_key(&key) {
+        return "";
+    }
+    return key;
+}
+// Validate a server's 101 response against the key we sent.
+fn ws_verify_server_handshake(response: &String,
+                              key: &String) -> Bool {
+    // Status line must be "HTTP/1.1 101 ..." (1.0 is not enough:
+    // the upgrade mechanism is HTTP/1.1).
+    if response.len() < 12
+        || &response.slice(0, 12) != &"HTTP/1.1 101" {
+        return false;
+    }
+    if response.len() > 12 {
+        let b = response.byte_at(12);
+        if b != 32 && b != 13 && b != 10 {
+            return false;
+        }
+    }
+    if !ws_header_has_token(
+        &http_header_value(response, &"Upgrade"), &"websocket") {
+        return false;
+    }
+    if !ws_header_has_token(
+        &http_header_value(response, &"Connection"), &"upgrade") {
+        return false;
+    }
+    let accept = http_header_value(response,
+        &"Sec-WebSocket-Accept");
+    return accept.len() > 0 && &accept == &ws_accept_key(key);
+}
+
+// ---- framing ----
+
+fn ws_opcode_valid(opcode: Int) -> Bool {
+    return opcode == 0 || opcode == 1 || opcode == 2
+        || opcode == 8 || opcode == 9 || opcode == 10;
+}
+fn ws_is_control(opcode: Int) -> Bool {
+    return opcode >= 8;
+}
+// Encode one frame. mask_key is -1 for an unmasked frame (the
+// server side) or 0..2^32-1 for a masked frame (the client side,
+// RFC 6455 5.3). "" when the frame would be invalid: unknown
+// opcode, a fragmented or oversized control frame, an oversized
+// payload, or a mask key out of range. A valid frame is never
+// empty, so "" is unambiguous.
+fn ws_encode_frame(fin: Bool, opcode: Int, payload: &String,
+                   mask_key: Int) -> String {
+    if !ws_opcode_valid(opcode) {
+        return "";
+    }
+    if payload.len() > WS_MAX_PAYLOAD {
+        return "";
+    }
+    if ws_is_control(opcode) && (!fin || payload.len() > 125) {
+        return "";
+    }
+    if mask_key < 0 - 1 || mask_key > 4294967295 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var b0 = opcode;
+    if fin {
+        b0 = b0 + 128;
+    }
+    pieces.push(byte_string(b0));
+    let mask_bit = if mask_key >= 0 { 128 } else { 0 };
+    let len = payload.len();
+    if len < 126 {
+        pieces.push(byte_string(mask_bit + len));
+    } else if len <= 65535 {
+        pieces.push(byte_string(mask_bit + 126));
+        pieces.push(byte_string((len >> 8) & 255));
+        pieces.push(byte_string(len & 255));
+    } else {
+        pieces.push(byte_string(mask_bit + 127));
+        var shift = 56;
+        while shift >= 0 {
+            pieces.push(byte_string((len >> shift) & 255));
+            shift = shift - 8;
+        }
+    }
+    if mask_key >= 0 {
+        var key_bytes: List<Int> = [];
+        var shift = 24;
+        while shift >= 0 {
+            let kb = (mask_key >> shift) & 255;
+            key_bytes.push(kb);
+            pieces.push(byte_string(kb));
+            shift = shift - 8;
+        }
+        var masked: List<String> = [];
+        var i = 0;
+        while i < len {
+            masked.push(byte_string(
+                payload.byte_at(i) ^ key_bytes[i % 4]));
+            i = i + 1;
+        }
+        pieces.push(http_join_chunks(&masked));
+    } else {
+        pieces.push(payload.slice(0, len));
+    }
+    return http_join_chunks(&pieces);
+}
+
+// One decoded frame. `complete` false with `error` "" means the
+// buffer holds a prefix of a frame: read more and retry.
+// `complete` true with `ok` false is a protocol error, described
+// by `error`. On success `consumed` is the frame's byte count,
+// so pipelined frames in one buffer decode one after another.
+struct WsFrame {
+    ok: Bool,
+    complete: Bool,
+    fin: Bool,
+    opcode: Int,
+    masked: Bool,
+    payload: String,
+    consumed: Int,
+    error: String
+}
+fn ws_frame_incomplete() -> WsFrame {
+    return WsFrame {
+        ok: false, complete: false, fin: false, opcode: 0,
+        masked: false, payload: "", consumed: 0, error: ""
+    };
+}
+fn ws_frame_error(message: &String) -> WsFrame {
+    return WsFrame {
+        ok: false, complete: true, fin: false, opcode: 0,
+        masked: false, payload: "", consumed: 0,
+        error: message.slice(0, message.len())
+    };
+}
+fn ws_decode_frame(data: &String) -> WsFrame {
+    if data.len() < 2 {
+        return ws_frame_incomplete();
+    }
+    let b0 = data.byte_at(0);
+    let b1 = data.byte_at(1);
+    if (b0 & 112) != 0 {
+        return ws_frame_error(&"reserved bits set");
+    }
+    let fin = (b0 & 128) != 0;
+    let opcode = b0 & 15;
+    if !ws_opcode_valid(opcode) {
+        return ws_frame_error(&"unknown opcode");
+    }
+    let masked = (b1 & 128) != 0;
+    let len_code = b1 & 127;
+    var offset = 2;
+    var length = len_code;
+    if len_code == 126 {
+        if data.len() < offset + 2 {
+            return ws_frame_incomplete();
+        }
+        length = (data.byte_at(offset) << 8)
+            + data.byte_at(offset + 1);
+        offset = offset + 2;
+        if length < 126 {
+            return ws_frame_error(&"non-minimal length encoding");
+        }
+    } else if len_code == 127 {
+        if data.len() < offset + 8 {
+            return ws_frame_incomplete();
+        }
+        if (data.byte_at(offset) & 128) != 0 {
+            return ws_frame_error(&"64-bit length high bit set");
+        }
+        length = 0;
+        var i = 0;
+        while i < 8 {
+            length = (length << 8) + data.byte_at(offset + i);
+            if length > WS_MAX_PAYLOAD {
+                return ws_frame_error(&"frame payload too large");
+            }
+            i = i + 1;
+        }
+        offset = offset + 8;
+        if length <= 65535 {
+            return ws_frame_error(&"non-minimal length encoding");
+        }
+    }
+    if length > WS_MAX_PAYLOAD {
+        return ws_frame_error(&"frame payload too large");
+    }
+    if ws_is_control(opcode) {
+        if !fin {
+            return ws_frame_error(&"fragmented control frame");
+        }
+        if length > 125 {
+            return ws_frame_error(&"control frame too large");
+        }
+    }
+    if opcode == WS_OP_CLOSE && length == 1 {
+        return ws_frame_error(&"close payload of length 1");
+    }
+    var key_bytes: List<Int> = [0, 0, 0, 0];
+    if masked {
+        if data.len() < offset + 4 {
+            return ws_frame_incomplete();
+        }
+        var i = 0;
+        while i < 4 {
+            key_bytes[i] = data.byte_at(offset + i);
+            i = i + 1;
+        }
+        offset = offset + 4;
+    }
+    if data.len() < offset + length {
+        return ws_frame_incomplete();
+    }
+    var payload = data.slice(offset, offset + length);
+    if masked {
+        var pieces: List<String> = [];
+        var i = 0;
+        while i < length {
+            pieces.push(byte_string(
+                payload.byte_at(i) ^ key_bytes[i % 4]));
+            i = i + 1;
+        }
+        payload = http_join_chunks(&pieces);
+    }
+    return WsFrame {
+        ok: true, complete: true, fin: fin, opcode: opcode,
+        masked: masked, payload: payload,
+        consumed: offset + length, error: ""
+    };
+}
+// Close frame payload: 2-byte code + UTF-8 reason (truncated to
+// fit the 125-byte control limit). "" for a code that must never
+// appear on the wire (1005/1006/1015, below 1000, 1016..2999).
+fn ws_close_payload(code: Int, reason: &String) -> String {
+    let valid = (code >= 1000 && code <= 1014 && code != 1005
+        && code != 1006) || (code >= 3000 && code <= 4999);
+    if !valid {
+        return "";
+    }
+    var text = reason.slice(0, reason.len());
+    if text.len() > 123 {
+        text = text.slice(0, 123);
+    }
+    return byte_string((code >> 8) & 255)
+        + byte_string(code & 255) + text;
+}
+// Status code inside a close payload, -1 when there is none.
+fn ws_close_code(payload: &String) -> Int {
+    if payload.len() < 2 {
+        return 0 - 1;
+    }
+    return (payload.byte_at(0) << 8) + payload.byte_at(1);
+}
+fn ws_close_reason(payload: &String) -> String {
+    if payload.len() <= 2 {
+        return "";
+    }
+    return payload.slice(2, payload.len());
+}
+
+// ---- connection layer ----
+
+// A live connection: socket fd, bytes already read past the
+// handshake or past the last frame, and which side we are (the
+// client masks, the server must not).
+struct WsConn {
+    fd: Int,
+    buffer: String,
+    is_client: Bool,
+    closed: Bool,
+    mask_counter: Int
+}
+struct WsHandshakeResult {
+    ok: Bool,
+    conn: WsConn,
+    error: String
+}
+fn ws_dead_conn() -> WsConn {
+    return WsConn {
+        fd: 0 - 1, buffer: "", is_client: false,
+        closed: true, mask_counter: 0
+    };
+}
+// One reassembled message. opcode is WS_OP_TEXT / WS_OP_BINARY
+// for data, WS_OP_CLOSE when the peer closed (close_code and
+// payload carry its code/reason). ok false means the connection
+// is finished; error says why.
+struct WsMessage {
+    ok: Bool,
+    opcode: Int,
+    payload: String,
+    close_code: Int,
+    error: String
+}
+fn ws_message_error(message: &String) -> WsMessage {
+    return WsMessage {
+        ok: false, opcode: 0, payload: "", close_code: 0 - 1,
+        error: message.slice(0, message.len())
+    };
+}
+fn ws_conn_send_frame(conn: &mut WsConn, fin: Bool, opcode: Int,
+                      payload: &String) -> Bool {
+    if conn.closed || conn.fd < 0 {
+        return false;
+    }
+    var mask_key = 0 - 1;
+    if conn.is_client {
+        conn.mask_counter = conn.mask_counter + 1;
+        mask_key = (time_ms()
+            ^ ((conn.mask_counter & 65535) * 2246822519))
+            & 4294967295;
+    }
+    let frame = ws_encode_frame(fin, opcode, payload, mask_key);
+    if frame.len() == 0 {
+        return false;
+    }
+    if !tcp_send(conn.fd, &frame) {
+        conn.closed = true;
+        return false;
+    }
+    return true;
+}
+fn ws_conn_send_text(conn: &mut WsConn,
+                     payload: &String) -> Bool {
+    return ws_conn_send_frame(conn, true, WS_OP_TEXT, payload);
+}
+fn ws_conn_send_binary(conn: &mut WsConn,
+                       payload: &String) -> Bool {
+    return ws_conn_send_frame(conn, true, WS_OP_BINARY, payload);
+}
+fn ws_conn_send_ping(conn: &mut WsConn,
+                     payload: &String) -> Bool {
+    return ws_conn_send_frame(conn, true, WS_OP_PING, payload);
+}
+// Send a close frame and shut the socket. The peer's answering
+// close frame, if it sends one, is not waited for.
+fn ws_conn_close(conn: &mut WsConn, code: Int,
+                 reason: &String) -> Unit {
+    if !conn.closed && conn.fd >= 0 {
+        let payload = ws_close_payload(code, reason);
+        if payload.len() > 0 {
+            ws_conn_send_frame(conn, true, WS_OP_CLOSE, &payload);
+        }
+        tcp_close(conn.fd);
+    }
+    conn.closed = true;
+    conn.fd = 0 - 1;
+}
+// Fail the connection the RFC way: close frame with `code`,
+// then report the error to the caller.
+fn ws_conn_fail(conn: &mut WsConn, code: Int,
+                message: &String) -> WsMessage {
+    if !conn.closed && conn.fd >= 0 {
+        let payload = ws_close_payload(code, message);
+        if payload.len() > 0 {
+            ws_conn_send_frame(conn, true, WS_OP_CLOSE, &payload);
+        }
+        tcp_close(conn.fd);
+    }
+    conn.closed = true;
+    conn.fd = 0 - 1;
+    return ws_message_error(message);
+}
+// Receive one complete message, reassembling fragments and
+// answering pings with pongs (same payload) along the way.
+fn ws_conn_recv_message(conn: &mut WsConn) -> WsMessage {
+    if conn.closed || conn.fd < 0 {
+        return ws_message_error(&"connection closed");
+    }
+    var frag_opcode = 0 - 1;
+    var frag_parts: List<String> = [];
+    var frag_total = 0;
+    loop {
+        let frame = ws_decode_frame(&conn.buffer);
+        if !frame.complete {
+            let chunk: String = tcp_recv(conn.fd);
+            if chunk.len() == 0 {
+                conn.closed = true;
+                tcp_close(conn.fd);
+                conn.fd = 0 - 1;
+                return ws_message_error(
+                    &"peer closed the connection");
+            }
+            conn.buffer += chunk;
+            if conn.buffer.len() > WS_MAX_PAYLOAD + 16384 {
+                return ws_conn_fail(conn, WS_CLOSE_TOO_BIG,
+                    &"frame payload too large");
+            }
+        } else if !frame.ok {
+            return ws_conn_fail(conn, WS_CLOSE_PROTOCOL,
+                &frame.error);
+        } else {
+            conn.buffer = conn.buffer.slice(frame.consumed,
+                conn.buffer.len());
+            // Masking direction (RFC 6455 5.1).
+            if conn.is_client && frame.masked {
+                return ws_conn_fail(conn, WS_CLOSE_PROTOCOL,
+                    &"masked frame from server");
+            }
+            if !conn.is_client && !frame.masked {
+                return ws_conn_fail(conn, WS_CLOSE_PROTOCOL,
+                    &"unmasked frame from client");
+            }
+            if frame.opcode == WS_OP_PING {
+                if !ws_conn_send_frame(conn, true, WS_OP_PONG,
+                    &frame.payload) {
+                    return ws_message_error(&"send failed");
+                }
+            } else if frame.opcode == WS_OP_PONG {
+                // Liveness only; nothing to deliver.
+            } else if frame.opcode == WS_OP_CLOSE {
+                let code = ws_close_code(&frame.payload);
+                // Echo the close to finish the handshake, then
+                // hand the peer's code/reason to the caller.
+                if !conn.closed {
+                    ws_conn_send_frame(conn, true, WS_OP_CLOSE,
+                        &frame.payload);
+                    tcp_close(conn.fd);
+                }
+                conn.closed = true;
+                conn.fd = 0 - 1;
+                return WsMessage {
+                    ok: true, opcode: WS_OP_CLOSE,
+                    payload: ws_close_reason(&frame.payload),
+                    close_code: code, error: ""
+                };
+            } else if frame.opcode == WS_OP_CONTINUATION {
+                if frag_opcode < 0 {
+                    return ws_conn_fail(conn, WS_CLOSE_PROTOCOL,
+                        &"continuation without a start frame");
+                }
+                frag_parts.push(frame.payload.slice(0,
+                    frame.payload.len()));
+                frag_total = frag_total + frame.payload.len();
+                if frag_total > WS_MAX_PAYLOAD {
+                    return ws_conn_fail(conn, WS_CLOSE_TOO_BIG,
+                        &"message too large");
+                }
+                if frame.fin {
+                    let payload = http_join_chunks(&frag_parts);
+                    if frag_opcode == WS_OP_TEXT
+                        && !utf8_is_valid(&payload) {
+                        return ws_conn_fail(conn,
+                            WS_CLOSE_INVALID_DATA,
+                            &"text message is not valid UTF-8");
+                    }
+                    return WsMessage {
+                        ok: true, opcode: frag_opcode,
+                        payload: payload, close_code: 0 - 1,
+                        error: ""
+                    };
+                }
+            } else {
+                // Text or binary start frame.
+                if frag_opcode >= 0 {
+                    return ws_conn_fail(conn, WS_CLOSE_PROTOCOL,
+                        &"new message inside a fragmented one");
+                }
+                if frame.fin {
+                    if frame.opcode == WS_OP_TEXT
+                        && !utf8_is_valid(&frame.payload) {
+                        return ws_conn_fail(conn,
+                            WS_CLOSE_INVALID_DATA,
+                            &"text message is not valid UTF-8");
+                    }
+                    return WsMessage {
+                        ok: true, opcode: frame.opcode,
+                        payload: frame.payload.slice(0,
+                            frame.payload.len()),
+                        close_code: 0 - 1, error: ""
+                    };
+                }
+                frag_opcode = frame.opcode;
+                frag_parts.push(frame.payload.slice(0,
+                    frame.payload.len()));
+                frag_total = frame.payload.len();
+            }
+        }
+    }
+    return ws_message_error(&"connection closed");
+}
+
+// ---- handshake over a socket ----
+
+// Read an HTTP header block from fd, returning it plus any bytes
+// that arrived after it (the peer may pipeline its first frame
+// with the handshake). ok false on EOF / oversized headers.
+struct WsHeaderRead {
+    ok: Bool,
+    header: String,
+    rest: String
+}
+fn ws_read_headers(fd: Int) -> WsHeaderRead {
+    var buffer = "";
+    loop {
+        let header_end = http_header_end(&buffer);
+        if header_end >= 0 {
+            return WsHeaderRead {
+                ok: true,
+                header: buffer.slice(0, header_end),
+                rest: buffer.slice(header_end, buffer.len())
+            };
+        }
+        if buffer.len() > WS_MAX_HEADER {
+            return WsHeaderRead { ok: false, header: "", rest: "" };
+        }
+        let chunk: String = tcp_recv(fd);
+        if chunk.len() == 0 {
+            return WsHeaderRead { ok: false, header: "", rest: "" };
+        }
+        buffer += chunk;
+    }
+    return WsHeaderRead { ok: false, header: "", rest: "" };
+}
+// Server side: run the opening handshake on an accepted socket.
+// On failure a plain HTTP error is sent where possible and the
+// socket is closed.
+fn ws_server_accept(client: Int) -> WsHandshakeResult {
+    let read = ws_read_headers(client);
+    if !read.ok {
+        tcp_close(client);
+        return WsHandshakeResult {
+            ok: false, conn: ws_dead_conn(),
+            error: "incomplete handshake"
+        };
+    }
+    let key = ws_parse_client_key(&read.header);
+    if key.len() == 0 {
+        tcp_send(client, &http_response(400, &"text/plain",
+            &"bad websocket handshake"));
+        tcp_close(client);
+        return WsHandshakeResult {
+            ok: false, conn: ws_dead_conn(),
+            error: "bad websocket handshake"
+        };
+    }
+    if !tcp_send(client, &ws_handshake_response(&key)) {
+        tcp_close(client);
+        return WsHandshakeResult {
+            ok: false, conn: ws_dead_conn(), error: "send failed"
+        };
+    }
+    return WsHandshakeResult {
+        ok: true,
+        conn: WsConn {
+            fd: client, buffer: read.rest, is_client: false,
+            closed: false, mask_counter: 0
+        },
+        error: ""
+    };
+}
+// Client side: connect and run the opening handshake. An empty
+// key generates a fresh one. host must be "localhost" or a
+// dotted IPv4 literal (tcp_connect's limit).
+fn ws_client_connect(host: &String, port: Int, path: &String,
+                     key: &String) -> WsHandshakeResult {
+    var use_key = key.slice(0, key.len());
+    if use_key.len() == 0 {
+        use_key = ws_make_client_key(port);
+    }
+    let request = ws_client_handshake_request(host, path,
+        &use_key);
+    if request.len() == 0 {
+        return WsHandshakeResult {
+            ok: false, conn: ws_dead_conn(),
+            error: "invalid host, path, or key"
+        };
+    }
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return WsHandshakeResult {
+            ok: false, conn: ws_dead_conn(),
+            error: "connect failed"
+        };
+    }
+    if !tcp_send(fd, &request) {
+        tcp_close(fd);
+        return WsHandshakeResult {
+            ok: false, conn: ws_dead_conn(), error: "send failed"
+        };
+    }
+    let read = ws_read_headers(fd);
+    if !read.ok || !ws_verify_server_handshake(&read.header,
+        &use_key) {
+        tcp_close(fd);
+        return WsHandshakeResult {
+            ok: false, conn: ws_dead_conn(),
+            error: "server refused the handshake"
+        };
+    }
+    return WsHandshakeResult {
+        ok: true,
+        conn: WsConn {
+            fd: fd, buffer: read.rest, is_client: true,
+            closed: false, mask_counter: 0
+        },
+        error: ""
+    };
+}
+// Serve one WebSocket client on `port`: each text message goes
+// to handler and its return value is sent back as a text
+// message; binary messages are echoed as binary. Stops after
+// max_messages data messages (0 = until the client closes) and
+// then closes cleanly. False when listen/accept/handshake fails.
+fn ws_serve_once_n(port: Int, handler: fn(String) -> String,
+                   max_messages: Int) -> Bool {
+    let server: Int = tcp_listen(port);
+    if server < 0 {
+        return false;
+    }
+    let client: Int = tcp_accept(server);
+    tcp_close(server);
+    if client < 0 {
+        return false;
+    }
+    var accepted = ws_server_accept(client);
+    if !accepted.ok {
+        return false;
+    }
+    var conn = accepted.conn;
+    var served = 0;
+    var done = false;
+    while !done {
+        let message = ws_conn_recv_message(&mut conn);
+        if !message.ok || message.opcode == WS_OP_CLOSE {
+            done = true;
+        } else {
+            served = served + 1;
+            var sent = true;
+            if message.opcode == WS_OP_TEXT {
+                let reply: String = handler(message.payload.slice(
+                    0, message.payload.len()));
+                sent = ws_conn_send_text(&mut conn, &reply);
+            } else {
+                sent = ws_conn_send_binary(&mut conn,
+                    &message.payload);
+            }
+            if !sent {
+                done = true;
+            }
+            if max_messages > 0 && served >= max_messages {
+                ws_conn_close(&mut conn, WS_CLOSE_NORMAL, &"done");
+                done = true;
+            }
+        }
+    }
+    if !conn.closed {
+        ws_conn_close(&mut conn, WS_CLOSE_NORMAL, &"");
+    }
+    return true;
+}
+fn ws_serve_once(port: Int,
+                 handler: fn(String) -> String) -> Bool {
+    return ws_serve_once_n(port, handler, 0);
+}
+
+// ---- subprotocols and permessage-deflate (appended) ----
+//
+// The API above negotiates no subprotocol and no extension.
+// This section adds both: Sec-WebSocket-Protocol selection
+// (RFC 6455 section 1.9) and the permessage-deflate extension
+// (RFC 7692) using std/media.yev's DEFLATE/INFLATE, with
+// RSV1 frame coding. Context takeover is not used: every
+// message is compressed with a fresh DEFLATE stream, which
+// the RFC allows with or without *_no_context_takeover
+// parameters. A message whose compressed form would not be
+// smaller, or does not round-trip, is sent uncompressed
+// without RSV1, as RFC 7692 permits per message.
+
+import "media.yev";
+
+// Close codes that may appear on the wire (RFC 6455 7.4):
+// 1005, 1006 and 1015 are reserved and must never be sent.
+fn ws_close_code_valid(code: Int) -> Bool {
+    return (code >= 1000 && code <= 1014 && code != 1005
+        && code != 1006) || (code >= 3000 && code <= 4999);
+}
+// A subprotocol name is an HTTP token (RFC 7230 tchar).
+fn ws_validate_subprotocol(name: &String) -> Bool {
+    if name.len() < 1 || name.len() > 128 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 33 || b == 35
+            || b == 36 || b == 37 || b == 38 || b == 39
+            || b == 42 || b == 43 || b == 45 || b == 46
+            || b == 94 || b == 95 || b == 96 || b == 124
+            || b == 126;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn ws_split_header_list(value: &String) -> List<String> {
+    var items: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= value.len() {
+        if i == value.len() || value.byte_at(i) == 44 {
+            var a = start;
+            var b = i;
+            while a < b && (value.byte_at(a) == 32
+                || value.byte_at(a) == 9) {
+                a = a + 1;
+            }
+            while b > a && (value.byte_at(b - 1) == 32
+                || value.byte_at(b - 1) == 9) {
+                b = b - 1;
+            }
+            if b > a {
+                items.push(value.slice(a, b));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return items;
+}
+// Valid subprotocols named in a Sec-WebSocket-Protocol header
+// value, in order, duplicates removed.
+fn ws_parse_subprotocols(value: &String) -> List<String> {
+    let items = ws_split_header_list(value);
+    var out: List<String> = [];
+    var i = 0;
+    while i < items.len() {
+        if ws_validate_subprotocol(&items[i]) {
+            var seen = false;
+            var j = 0;
+            while j < out.len() {
+                if &out[j] == &items[i] {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                out.push(items[i].slice(0, items[i].len()));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Server-side selection: the first supported protocol the
+// client offered, "" when there is no overlap. Matching is
+// exact (subprotocol names are case-sensitive).
+fn ws_select_subprotocol(offered: &List<String>,
+                         supported: &List<String>) -> String {
+    var i = 0;
+    while i < supported.len() {
+        var j = 0;
+        while j < offered.len() {
+            if &offered[j] == &supported[i] {
+                return supported[i].slice(0, supported[i].len());
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+// Extension names in a Sec-WebSocket-Extensions header value
+// (parameters after ";" stripped, lowercased).
+fn ws_parse_extensions(value: &String) -> List<String> {
+    let items = ws_split_header_list(value);
+    var out: List<String> = [];
+    var i = 0;
+    while i < items.len() {
+        var end = 0;
+        while end < items[i].len()
+            && items[i].byte_at(end) != 59 {
+            end = end + 1;
+        }
+        var name = items[i].slice(0, end);
+        var b = name.len();
+        while b > 0 && (name.byte_at(b - 1) == 32
+            || name.byte_at(b - 1) == 9) {
+            b = b - 1;
+        }
+        name = name.slice(0, b).lower();
+        if name.len() > 0 {
+            out.push(name);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn ws_extensions_include(value: &String,
+                         extension: &String) -> Bool {
+    let names = ws_parse_extensions(value);
+    let want = extension.lower();
+    var i = 0;
+    while i < names.len() {
+        if &names[i] == &want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// True when a handshake header block offers (client) or
+// negotiates (server) permessage-deflate.
+fn ws_permessage_deflate_in(headers: &String) -> Bool {
+    return ws_extensions_include(
+        &http_header_value(headers, &"Sec-WebSocket-Extensions"),
+        &"permessage-deflate");
+}
+// Client handshake request with subprotocols and an optional
+// permessage-deflate offer. "" on invalid input.
+fn ws_client_handshake_request_ex(
+        host: &String, path: &String, key: &String,
+        subprotocols: &List<String>,
+        offer_permessage_deflate: Bool) -> String {
+    let base = ws_client_handshake_request(host, path, key);
+    if base.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(base.slice(0, base.len() - 2));
+    if subprotocols.len() > 0 {
+        var names: List<String> = [];
+        var i = 0;
+        while i < subprotocols.len() {
+            if !ws_validate_subprotocol(&subprotocols[i]) {
+                return "";
+            }
+            names.push(subprotocols[i].slice(
+                0, subprotocols[i].len()));
+            i = i + 1;
+        }
+        var joined = "";
+        i = 0;
+        while i < names.len() {
+            if i > 0 {
+                joined += ", ";
+            }
+            joined += names[i].slice(0, names[i].len());
+            i = i + 1;
+        }
+        pieces.push("Sec-WebSocket-Protocol: " + joined
+            + "\r\n");
+    }
+    if offer_permessage_deflate {
+        pieces.push("Sec-WebSocket-Extensions: "
+            + "permessage-deflate; "
+            + "client_no_context_takeover; "
+            + "server_no_context_takeover\r\n");
+    }
+    pieces.push("\r\n");
+    return http_join_chunks(&pieces);
+}
+// Server 101 response naming the selected subprotocol (""
+// for none) and permessage-deflate when negotiated.
+fn ws_handshake_response_ex(key: &String,
+                            subprotocol: &String,
+                            permessage_deflate: Bool) -> String {
+    let accept = ws_accept_key(key);
+    if accept.len() == 0 {
+        return "";
+    }
+    if subprotocol.len() > 0
+        && !ws_validate_subprotocol(subprotocol) {
+        return "";
+    }
+    var response = "HTTP/1.1 101 Switching Protocols\r\n"
+        + "Upgrade: websocket\r\n"
+        + "Connection: Upgrade\r\n"
+        + "Sec-WebSocket-Accept: " + accept + "\r\n";
+    if subprotocol.len() > 0 {
+        response += "Sec-WebSocket-Protocol: "
+            + subprotocol.slice(0, subprotocol.len()) + "\r\n";
+    }
+    if permessage_deflate {
+        response += "Sec-WebSocket-Extensions: "
+            + "permessage-deflate; "
+            + "server_no_context_takeover; "
+            + "client_no_context_takeover\r\n";
+    }
+    return response + "\r\n";
+}
+
+// Frame codec with RSV1 (permessage-deflate). RSV1 is only
+// legal on the first frame of a text/binary message; RSV2 and
+// RSV3 are still protocol errors.
+struct WsFrameEx {
+    ok: Bool,
+    complete: Bool,
+    fin: Bool,
+    rsv1: Bool,
+    opcode: Int,
+    masked: Bool,
+    payload: String,
+    consumed: Int,
+    error: String
+}
+fn ws_frame_ex_incomplete() -> WsFrameEx {
+    return WsFrameEx {
+        ok: false, complete: false, fin: false, rsv1: false,
+        opcode: 0, masked: false, payload: "", consumed: 0,
+        error: ""
+    };
+}
+fn ws_frame_ex_error(message: &String) -> WsFrameEx {
+    return WsFrameEx {
+        ok: false, complete: true, fin: false, rsv1: false,
+        opcode: 0, masked: false, payload: "", consumed: 0,
+        error: message.slice(0, message.len())
+    };
+}
+fn ws_encode_frame_ex(fin: Bool, rsv1: Bool, opcode: Int,
+                      payload: &String, mask_key: Int) -> String {
+    if rsv1 && opcode != WS_OP_TEXT && opcode != WS_OP_BINARY {
+        return "";
+    }
+    let frame = ws_encode_frame(fin, opcode, payload, mask_key);
+    if frame.len() == 0 || !rsv1 {
+        return frame.slice(0, frame.len());
+    }
+    return byte_string(frame.byte_at(0) + 64)
+        + frame.slice(1, frame.len());
+}
+fn ws_decode_frame_ex(data: &String) -> WsFrameEx {
+    if data.len() < 2 {
+        return ws_frame_ex_incomplete();
+    }
+    let b0 = data.byte_at(0);
+    if (b0 & 48) != 0 {
+        return ws_frame_ex_error(&"reserved bits RSV2/RSV3 set");
+    }
+    // Reuse the plain decoder with RSV1 cleared, then report it.
+    let stripped = byte_string(b0 & 191)
+        + data.slice(1, data.len());
+    let frame = ws_decode_frame(&stripped);
+    if !frame.complete {
+        return ws_frame_ex_incomplete();
+    }
+    if !frame.ok {
+        return ws_frame_ex_error(&frame.error);
+    }
+    let rsv1 = (b0 & 64) != 0;
+    if rsv1 && frame.opcode != WS_OP_TEXT
+        && frame.opcode != WS_OP_BINARY {
+        return ws_frame_ex_error(
+            &"RSV1 on a non-data frame");
+    }
+    return WsFrameEx {
+        ok: true, complete: true, fin: frame.fin, rsv1: rsv1,
+        opcode: frame.opcode, masked: frame.masked,
+        payload: frame.payload.slice(0, frame.payload.len()),
+        consumed: frame.consumed, error: ""
+    };
+}
+// permessage-deflate transform (RFC 7692 section 7.2): the
+// payload is one DEFLATE stream with the final-block bit
+// cleared; the receiver appends 00 00 FF FF. "" when the
+// result does not round-trip (the caller then sends the
+// message uncompressed, which the RFC allows).
+fn ws_pmd_compress(payload: &String) -> String {
+    if payload.len() == 0 {
+        return "";
+    }
+    let compressed = media_deflate_compress(payload);
+    if compressed.len() == 0 {
+        return "";
+    }
+    let transformed = byte_string(compressed.byte_at(0) & 254)
+        + compressed.slice(1, compressed.len());
+    match ws_pmd_decompress(&transformed) {
+        Some(round_trip) => {
+            if &round_trip == payload {
+                return transformed.slice(0, transformed.len());
+            }
+        },
+        None => {
+        },
+    };
+    // When the DEFLATE stream ends exactly on a byte
+    // boundary, the receiver's appended 00 00 FF FF needs one
+    // leading header byte to form the empty stored block;
+    // that is this second candidate. Exactly one of the two
+    // round-trips, and only a verified one is returned.
+    let aligned = transformed.slice(0, transformed.len())
+        + byte_string(0);
+    match ws_pmd_decompress(&aligned) {
+        Some(round_trip) => {
+            if &round_trip == payload {
+                return aligned.slice(0, aligned.len());
+            }
+            return "";
+        },
+        None => {
+            return "";
+        },
+    };
+}
+// Inverse transform. The appended empty stored block is
+// non-final, so a final empty stored block is added to give
+// the inflater a complete stream; a payload that is already
+// a complete DEFLATE stream is accepted as a fallback.
+fn ws_pmd_decompress(payload: &String) -> Option<String> {
+    let tail = byte_string(0) + byte_string(0)
+        + byte_string(255) + byte_string(255)
+        + byte_string(1) + byte_string(0) + byte_string(0)
+        + byte_string(255) + byte_string(255);
+    match media_inflate_limited(
+        &(payload.slice(0, payload.len()) + tail),
+        WS_MAX_PAYLOAD) {
+        Some(data) => {
+            return Option::Some(data);
+        },
+        None => {
+            return media_inflate_limited(payload,
+                WS_MAX_PAYLOAD);
+        },
+    };
+}
+
+// A connection with negotiated extension state. The plain
+// WsConn inside still owns the socket and read buffer.
+struct WsConnEx {
+    conn: WsConn,
+    subprotocol: String,
+    permessage_deflate: Bool
+}
+struct WsHandshakeResultEx {
+    ok: Bool,
+    error: String,
+    conn: WsConnEx
+}
+fn ws_dead_conn_ex() -> WsConnEx {
+    return WsConnEx {
+        conn: ws_dead_conn(), subprotocol: "",
+        permessage_deflate: false
+    };
+}
+// Server side: handshake with subprotocol selection from
+// `supported` and permessage-deflate when the client offers
+// it and `allow_permessage_deflate` is set.
+fn ws_server_accept_ex(client: Int,
+                       supported: &List<String>,
+                       allow_permessage_deflate: Bool)
+        -> WsHandshakeResultEx {
+    let read = ws_read_headers(client);
+    if !read.ok {
+        tcp_close(client);
+        return WsHandshakeResultEx {
+            ok: false, error: "incomplete handshake",
+            conn: ws_dead_conn_ex()
+        };
+    }
+    let key = ws_parse_client_key(&read.header);
+    if key.len() == 0 {
+        tcp_send(client, &http_response(400, &"text/plain",
+            &"bad websocket handshake"));
+        tcp_close(client);
+        return WsHandshakeResultEx {
+            ok: false, error: "bad websocket handshake",
+            conn: ws_dead_conn_ex()
+        };
+    }
+    let offered = ws_parse_subprotocols(&http_header_value(
+        &read.header, &"Sec-WebSocket-Protocol"));
+    let selected = ws_select_subprotocol(&offered, supported);
+    let use_deflate = allow_permessage_deflate
+        && ws_permessage_deflate_in(&read.header);
+    if !tcp_send(client, &ws_handshake_response_ex(
+        &key, &selected, use_deflate)) {
+        tcp_close(client);
+        return WsHandshakeResultEx {
+            ok: false, error: "send failed",
+            conn: ws_dead_conn_ex()
+        };
+    }
+    return WsHandshakeResultEx {
+        ok: true, error: "",
+        conn: WsConnEx {
+            conn: WsConn {
+                fd: client, buffer: read.rest, is_client: false,
+                closed: false, mask_counter: 0
+            },
+            subprotocol: selected,
+            permessage_deflate: use_deflate
+        }
+    };
+}
+// Client side: handshake offering `subprotocols` and
+// permessage-deflate. A subprotocol the server returns that
+// was not offered fails the handshake (RFC 6455 section 4.1).
+fn ws_client_connect_ex(host: &String, port: Int,
+                        path: &String, key: &String,
+                        subprotocols: &List<String>,
+                        offer_permessage_deflate: Bool)
+        -> WsHandshakeResultEx {
+    var use_key = key.slice(0, key.len());
+    if use_key.len() == 0 {
+        use_key = ws_make_client_key(port);
+    }
+    let request = ws_client_handshake_request_ex(
+        host, path, &use_key, subprotocols,
+        offer_permessage_deflate);
+    if request.len() == 0 {
+        return WsHandshakeResultEx {
+            ok: false, error: "invalid host, path, key, or "
+                + "subprotocol",
+            conn: ws_dead_conn_ex()
+        };
+    }
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return WsHandshakeResultEx {
+            ok: false, error: "connect failed",
+            conn: ws_dead_conn_ex()
+        };
+    }
+    if !tcp_send(fd, &request) {
+        tcp_close(fd);
+        return WsHandshakeResultEx {
+            ok: false, error: "send failed",
+            conn: ws_dead_conn_ex()
+        };
+    }
+    let read = ws_read_headers(fd);
+    if !read.ok || !ws_verify_server_handshake(&read.header,
+        &use_key) {
+        tcp_close(fd);
+        return WsHandshakeResultEx {
+            ok: false, error: "server refused the handshake",
+            conn: ws_dead_conn_ex()
+        };
+    }
+    let returned = ws_trim(&http_header_value(
+        &read.header, &"Sec-WebSocket-Protocol"));
+    if returned.len() > 0 {
+        var offered = false;
+        var i = 0;
+        while i < subprotocols.len() {
+            if &subprotocols[i] == &returned {
+                offered = true;
+            }
+            i = i + 1;
+        }
+        if !offered {
+            tcp_close(fd);
+            return WsHandshakeResultEx {
+                ok: false,
+                error: "server returned an unoffered "
+                    + "subprotocol",
+                conn: ws_dead_conn_ex()
+            };
+        }
+    }
+    let use_deflate = offer_permessage_deflate
+        && ws_permessage_deflate_in(&read.header);
+    return WsHandshakeResultEx {
+        ok: true, error: "",
+        conn: WsConnEx {
+            conn: WsConn {
+                fd: fd, buffer: read.rest, is_client: true,
+                closed: false, mask_counter: 0
+            },
+            subprotocol: returned,
+            permessage_deflate: use_deflate
+        }
+    };
+}
+fn ws_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && (s.byte_at(start) == 32
+        || s.byte_at(start) == 9) {
+        start = start + 1;
+    }
+    while end > start && (s.byte_at(end - 1) == 32
+        || s.byte_at(end - 1) == 9) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+fn ws_conn_ex_send_frame(conn: &mut WsConnEx, fin: Bool,
+                         rsv1: Bool, opcode: Int,
+                         payload: &String) -> Bool {
+    if conn.conn.closed || conn.conn.fd < 0 {
+        return false;
+    }
+    var mask_key = 0 - 1;
+    if conn.conn.is_client {
+        conn.conn.mask_counter = conn.conn.mask_counter + 1;
+        mask_key = (time_ms()
+            ^ ((conn.conn.mask_counter & 65535) * 2246822519))
+            & 4294967295;
+    }
+    let frame = ws_encode_frame_ex(fin, rsv1, opcode, payload,
+        mask_key);
+    if frame.len() == 0 {
+        return false;
+    }
+    if !tcp_send(conn.conn.fd, &frame) {
+        conn.conn.closed = true;
+        return false;
+    }
+    return true;
+}
+// Send a text/binary message, compressed with RSV1 when
+// permessage-deflate was negotiated and compression wins.
+fn ws_conn_ex_send_message(conn: &mut WsConnEx, opcode: Int,
+                           payload: &String) -> Bool {
+    if opcode != WS_OP_TEXT && opcode != WS_OP_BINARY {
+        return false;
+    }
+    if conn.permessage_deflate && payload.len() > 0 {
+        let compressed = ws_pmd_compress(payload);
+        if compressed.len() > 0
+            && compressed.len() < payload.len() {
+            return ws_conn_ex_send_frame(conn, true, true,
+                opcode, &compressed);
+        }
+    }
+    return ws_conn_ex_send_frame(conn, true, false, opcode,
+        payload);
+}
+fn ws_conn_ex_send_text(conn: &mut WsConnEx,
+                        payload: &String) -> Bool {
+    return ws_conn_ex_send_message(conn, WS_OP_TEXT, payload);
+}
+fn ws_conn_ex_send_binary(conn: &mut WsConnEx,
+                          payload: &String) -> Bool {
+    return ws_conn_ex_send_message(conn, WS_OP_BINARY, payload);
+}
+fn ws_conn_ex_send_ping(conn: &mut WsConnEx,
+                        payload: &String) -> Bool {
+    return ws_conn_ex_send_frame(conn, true, false, WS_OP_PING,
+        payload);
+}
+fn ws_conn_ex_close(conn: &mut WsConnEx, code: Int,
+                    reason: &String) -> Unit {
+    ws_conn_close(&mut conn.conn, code, reason);
+}
+fn ws_conn_ex_fail(conn: &mut WsConnEx, code: Int,
+                   message: &String) -> WsMessage {
+    return ws_conn_fail(&mut conn.conn, code, message);
+}
+// Receive one message on an extended connection: fragment
+// reassembly and ping/pong as ws_conn_recv_message, plus
+// RSV1 decompression when permessage-deflate was negotiated.
+// RSV1 without negotiation is a protocol error (1002).
+fn ws_conn_ex_recv_message(conn: &mut WsConnEx) -> WsMessage {
+    if conn.conn.closed || conn.conn.fd < 0 {
+        return ws_message_error(&"connection closed");
+    }
+    var frag_opcode = 0 - 1;
+    var frag_compressed = false;
+    var frag_parts: List<String> = [];
+    var frag_total = 0;
+    loop {
+        let frame = ws_decode_frame_ex(&conn.conn.buffer);
+        if !frame.complete {
+            let chunk: String = tcp_recv(conn.conn.fd);
+            if chunk.len() == 0 {
+                conn.conn.closed = true;
+                tcp_close(conn.conn.fd);
+                conn.conn.fd = 0 - 1;
+                return ws_message_error(
+                    &"peer closed the connection");
+            }
+            conn.conn.buffer += chunk;
+            if conn.conn.buffer.len() > WS_MAX_PAYLOAD + 16384 {
+                return ws_conn_ex_fail(conn, WS_CLOSE_TOO_BIG,
+                    &"frame payload too large");
+            }
+        } else if !frame.ok {
+            return ws_conn_ex_fail(conn, WS_CLOSE_PROTOCOL,
+                &frame.error);
+        } else {
+            conn.conn.buffer = conn.conn.buffer.slice(
+                frame.consumed, conn.conn.buffer.len());
+            if conn.conn.is_client && frame.masked {
+                return ws_conn_ex_fail(conn, WS_CLOSE_PROTOCOL,
+                    &"masked frame from server");
+            }
+            if !conn.conn.is_client && !frame.masked {
+                return ws_conn_ex_fail(conn, WS_CLOSE_PROTOCOL,
+                    &"unmasked frame from client");
+            }
+            if frame.rsv1 && !conn.permessage_deflate {
+                return ws_conn_ex_fail(conn, WS_CLOSE_PROTOCOL,
+                    &"RSV1 without permessage-deflate");
+            }
+            if frame.opcode == WS_OP_PING {
+                if !ws_conn_ex_send_frame(conn, true, false,
+                    WS_OP_PONG, &frame.payload) {
+                    return ws_message_error(&"send failed");
+                }
+            } else if frame.opcode == WS_OP_PONG {
+                // Liveness only.
+            } else if frame.opcode == WS_OP_CLOSE {
+                let code = ws_close_code(&frame.payload);
+                if !conn.conn.closed {
+                    ws_conn_ex_send_frame(conn, true, false,
+                        WS_OP_CLOSE, &frame.payload);
+                    tcp_close(conn.conn.fd);
+                }
+                conn.conn.closed = true;
+                conn.conn.fd = 0 - 1;
+                return WsMessage {
+                    ok: true, opcode: WS_OP_CLOSE,
+                    payload: ws_close_reason(&frame.payload),
+                    close_code: code, error: ""
+                };
+            } else if frame.opcode == WS_OP_CONTINUATION {
+                if frag_opcode < 0 {
+                    return ws_conn_ex_fail(conn,
+                        WS_CLOSE_PROTOCOL,
+                        &"continuation without a start frame");
+                }
+                frag_parts.push(frame.payload.slice(0,
+                    frame.payload.len()));
+                frag_total = frag_total + frame.payload.len();
+                if frag_total > WS_MAX_PAYLOAD {
+                    return ws_conn_ex_fail(conn,
+                        WS_CLOSE_TOO_BIG, &"message too large");
+                }
+                if frame.fin {
+                    var payload = http_join_chunks(&frag_parts);
+                    if frag_compressed {
+                        match ws_pmd_decompress(&payload) {
+                            Some(data) => {
+                                payload = data.slice(0,
+                                    data.len());
+                            },
+                            None => {
+                                return ws_conn_ex_fail(conn,
+                                    WS_CLOSE_INVALID_DATA,
+                                    &("permessage-deflate "
+                                        + "decompression failed"));
+                            },
+                        };
+                    }
+                    if frag_opcode == WS_OP_TEXT
+                        && !utf8_is_valid(&payload) {
+                        return ws_conn_ex_fail(conn,
+                            WS_CLOSE_INVALID_DATA,
+                            &"text message is not valid UTF-8");
+                    }
+                    return WsMessage {
+                        ok: true, opcode: frag_opcode,
+                        payload: payload, close_code: 0 - 1,
+                        error: ""
+                    };
+                }
+            } else {
+                if frag_opcode >= 0 {
+                    return ws_conn_ex_fail(conn,
+                        WS_CLOSE_PROTOCOL,
+                        &"new message inside a fragmented one");
+                }
+                if frame.fin {
+                    var payload = frame.payload.slice(0,
+                        frame.payload.len());
+                    if frame.rsv1 {
+                        match ws_pmd_decompress(&payload) {
+                            Some(data) => {
+                                payload = data.slice(0,
+                                    data.len());
+                            },
+                            None => {
+                                return ws_conn_ex_fail(conn,
+                                    WS_CLOSE_INVALID_DATA,
+                                    &("permessage-deflate "
+                                        + "decompression failed"));
+                            },
+                        };
+                    }
+                    if frame.opcode == WS_OP_TEXT
+                        && !utf8_is_valid(&payload) {
+                        return ws_conn_ex_fail(conn,
+                            WS_CLOSE_INVALID_DATA,
+                            &"text message is not valid UTF-8");
+                    }
+                    return WsMessage {
+                        ok: true, opcode: frame.opcode,
+                        payload: payload, close_code: 0 - 1,
+                        error: ""
+                    };
+                }
+                frag_opcode = frame.opcode;
+                frag_compressed = frame.rsv1;
+                frag_parts.push(frame.payload.slice(0,
+                    frame.payload.len()));
+                frag_total = frame.payload.len();
+            }
+        }
+    }
+    return ws_message_error(&"connection closed");
+}
+// Send a message split into fragments of at most
+// fragment_size bytes (plain connection, no compression).
+fn ws_conn_send_fragmented(conn: &mut WsConn, opcode: Int,
+                           payload: &String,
+                           fragment_size: Int) -> Bool {
+    if (opcode != WS_OP_TEXT && opcode != WS_OP_BINARY)
+        || fragment_size < 1 {
+        return false;
+    }
+    if payload.len() == 0 {
+        return ws_conn_send_frame(conn, true, opcode, payload);
+    }
+    var offset = 0;
+    var first = true;
+    while offset < payload.len() {
+        var end = offset + fragment_size;
+        if end > payload.len() {
+            end = payload.len();
+        }
+        let fin = end == payload.len();
+        let frame_opcode = if first {
+            opcode
+        } else {
+            WS_OP_CONTINUATION
+        };
+        if !ws_conn_send_frame(conn, fin, frame_opcode,
+            &payload.slice(offset, end)) {
+            return false;
+        }
+        first = false;
+        offset = end;
+    }
+    return true;
+}
+fn ws_conn_send_pong(conn: &mut WsConn,
+                     payload: &String) -> Bool {
+    return ws_conn_send_frame(conn, true, WS_OP_PONG, payload);
+}

@@ -1,0 +1,87 @@
+// zip_tool2 write <path> -- deflated archive written by YEV
+// zip_tool2 read <path>  -- zip_parse_full, print entries
+import "../../std/zip.yev";
+fn main() -> Int {
+    if arg_count() < 3 {
+        println("usage: zip_tool2 write|read <path>");
+        return 2;
+    }
+    let mode = arg(1);
+    let path = arg(2);
+    if &mode == &"write" {
+        var pieces: List<String> = [];
+        var i = 0;
+        while i < 60 {
+            pieces.push("the quick brown fox jumps over "
+                + "the lazy dog. ");
+            i = i + 1;
+        }
+        var binary: List<String> = [];
+        i = 0;
+        while i < 256 {
+            binary.push(byte_string(i));
+            i = i + 1;
+        }
+        var entries: List<ZipEntry> = [
+            ZipEntry { name: "fox.txt",
+                data: zip_join_pieces(&pieces) },
+            ZipEntry { name: "dir/", data: "" },
+            ZipEntry { name: "dir/all-bytes.bin",
+                data: zip_join_pieces(&binary) },
+            ZipEntry { name: "empty.txt", data: "" }
+        ];
+        let bytes = zip_build_deflated(&entries,
+            zip_dos_time(12, 30, 0), zip_dos_date(2026, 12, 25));
+        if bytes.len() == 0 || !write_file(&path, &bytes) {
+            println("write failed");
+            return 1;
+        }
+        print("wrote ");
+        println(bytes.len());
+        return 0;
+    }
+    match read_file(&path) {
+        Ok(content) => {
+            let archive = zip_parse_full(&content);
+            if !archive.ok {
+                println("parse error: " + archive.error);
+                return 1;
+            }
+            print("entries ");
+            println(archive.entries.len());
+            println("comment " + archive.comment);
+            var i = 0;
+            while i < archive.entries.len() {
+                println("entry " + archive.entries[i].name
+                    + " method="
+                    + to_string(archive.entries[i].method)
+                    + " size="
+                    + to_string(archive.entries[i].size)
+                    + " compressed="
+                    + to_string(
+                        archive.entries[i].compressed_size));
+                i = i + 1;
+            }
+            match zip_extract(&archive, &"fox.txt") {
+                Some(text) => {
+                    print("fox_len ");
+                    println(text.len());
+                    println("fox_prefix "
+                        + text.slice(0, 19));
+                },
+                None => println("fox.txt missing")
+            };
+            match zip_extract(&archive, &"hello.txt") {
+                Some(text) => println("hello.txt=" + text),
+                None => println("hello.txt missing")
+            };
+            println("ZIP FULL READ OK");
+            return 0;
+        },
+        Err(e) => {
+            println("read failed: " + e);
+            return 1;
+        }
+    };
+    return 1;
+}

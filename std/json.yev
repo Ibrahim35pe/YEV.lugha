@@ -1369,3 +1369,364 @@ fn json_to_int_list(j: &Json) -> Option<List<Int> > {
     }
     return Option::Some(out);
 }
+
+// ---------- JSON Patch (RFC 6902) (auto-std wave) ----------
+// json_patch_apply(doc, patch) applies an array of operations
+// (add/remove/replace/move/copy/test) addressed by JSON Pointers
+// (RFC 6901). The whole patch is atomic: any invalid operation
+// (missing path, failed test, moving a value into its own child,
+// malformed op) returns None and the input document is untouched
+// (it is never mutated; the result is a new value).
+fn json_pointer_tokens(pointer: &String) -> Option<List<String>> {
+    var tokens: List<String> = [];
+    if pointer.len() == 0 {
+        var empty_tokens: List<String> = [];
+        return Option::Some(empty_tokens);
+    }
+    if pointer.byte_at(0) != 47 {
+        return Option::None;
+    }
+    var pos = 1;
+    var done = false;
+    while !done {
+        var end = pos;
+        while end < pointer.len() && pointer.byte_at(end) != 47 {
+            end = end + 1;
+        }
+        var token = "";
+        var i = pos;
+        var valid = true;
+        while i < end {
+            if pointer.byte_at(i) == 126 {
+                if i + 1 < end && pointer.byte_at(i + 1) == 49 {
+                    token = token + "/";
+                    i = i + 2;
+                } else if i + 1 < end && pointer.byte_at(i + 1) == 48 {
+                    token = token + "~";
+                    i = i + 2;
+                } else {
+                    valid = false;
+                    i = end;
+                }
+            } else {
+                token = token + pointer.slice(i, i + 1);
+                i = i + 1;
+            }
+        }
+        if !valid {
+            return Option::None;
+        }
+        tokens.push(token);
+        if end >= pointer.len() {
+            done = true;
+        } else {
+            pos = end + 1;
+        }
+    }
+    var out_tokens: List<String> = [];
+    var t = 0;
+    while t < tokens.len() {
+        out_tokens.push(tokens[t].slice(0, tokens[t].len()));
+        t = t + 1;
+    }
+    return Option::Some(out_tokens);
+}
+fn json_patch_array_index(token: &String, allow_dash: Bool,
+        len: Int) -> Int {
+    if allow_dash && token == "-" {
+        return len;
+    }
+    if token.len() == 0 {
+        return 0 - 1;
+    }
+    if token.len() > 1 && token.byte_at(0) == 48 {
+        return 0 - 1;
+    }
+    var index = 0;
+    var i = 0;
+    while i < token.len() {
+        let b = token.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        if index < 1000000000 {
+            index = index * 10 + (b - 48);
+        }
+        i = i + 1;
+    }
+    return index;
+}
+// Set tokens[idx..] under node. mode 0 = add (insert/replace),
+// mode 1 = replace (must exist). Returns (new node, ok).
+fn json_patch_set(node: Json, tokens: &List<String>, idx: Int,
+        value: Json, mode: Int) -> (Json, Bool) {
+    var out = node;
+    if idx >= tokens.len() {
+        return (json_clone(&value), true);
+    }
+    let token = tokens[idx].slice(0, tokens[idx].len());
+    let last = idx == tokens.len() - 1;
+    if out.kind == JSON_OBJECT {
+        let at = json_object_index(&out, &token);
+        if last {
+            if mode == 1 && at < 0 {
+                return (json_clone(&out), false);
+            }
+            json_object_put(&mut out, &token, json_clone(&value));
+            return (json_clone(&out), true);
+        }
+        if at < 0 {
+            return (json_clone(&out), false);
+        }
+        let child = json_clone(&out.items[at]);
+        let (filled, ok) = json_patch_set(
+            child, tokens, idx + 1, json_clone(&value), mode);
+        if !ok {
+            return (json_clone(&out), false);
+        }
+        out.items[at] = filled;
+        return (json_clone(&out), true);
+    }
+    if out.kind == JSON_ARRAY {
+        let at = json_patch_array_index(&token, last && mode == 0,
+            out.items.len());
+        if at < 0 || at > out.items.len() {
+            return (json_clone(&out), false);
+        }
+        if last {
+            if mode == 0 {
+                // Insert at `at` (at == len appends).
+                var items: List<Json> = [];
+                var i = 0;
+                while i < out.items.len() {
+                    if i == at {
+                        items.push(json_clone(&value));
+                    }
+                    items.push(json_clone(&out.items[i]));
+                    i = i + 1;
+                }
+                if at == out.items.len() {
+                    items.push(json_clone(&value));
+                }
+                out.items = items;
+                return (json_clone(&out), true);
+            }
+            if at >= out.items.len() {
+                return (json_clone(&out), false);
+            }
+            out.items[at] = json_clone(&value);
+            return (json_clone(&out), true);
+        }
+        if at >= out.items.len() {
+            return (json_clone(&out), false);
+        }
+        let child = json_clone(&out.items[at]);
+        let (filled, ok) = json_patch_set(
+            child, tokens, idx + 1, json_clone(&value), mode);
+        if !ok {
+            return (json_clone(&out), false);
+        }
+        out.items[at] = filled;
+        return (json_clone(&out), true);
+    }
+    return (json_clone(&out), false);
+}
+// Remove tokens[idx..] under node. Returns (new node, removed, ok);
+// removing the root (empty pointer) is an error here, matching
+// RFC 6902 usage where the target must exist within the document.
+fn json_patch_remove(node: Json, tokens: &List<String>, idx: Int)
+        -> (Json, Json, Bool) {
+    var out = node;
+    if idx >= tokens.len() {
+        return (json_clone(&out), json_null(), false);
+    }
+    let token = tokens[idx].slice(0, tokens[idx].len());
+    let last = idx == tokens.len() - 1;
+    if out.kind == JSON_OBJECT {
+        let at = json_object_index(&out, &token);
+        if at < 0 {
+            return (json_clone(&out), json_null(), false);
+        }
+        if last {
+            let removed = json_clone(&out.items[at]);
+            json_object_remove(&mut out, &token);
+            return (json_clone(&out), removed, true);
+        }
+        let child = json_clone(&out.items[at]);
+        let (filled, removed, ok) = json_patch_remove(
+            child, tokens, idx + 1);
+        if !ok {
+            return (json_clone(&out), json_null(), false);
+        }
+        out.items[at] = filled;
+        return (json_clone(&out), removed, true);
+    }
+    if out.kind == JSON_ARRAY {
+        let at = json_patch_array_index(&token, false, out.items.len());
+        if at < 0 || at >= out.items.len() {
+            return (json_clone(&out), json_null(), false);
+        }
+        if last {
+            let removed = json_clone(&out.items[at]);
+            json_array_remove(&mut out, at);
+            return (json_clone(&out), removed, true);
+        }
+        let child = json_clone(&out.items[at]);
+        let (filled, removed, ok) = json_patch_remove(
+            child, tokens, idx + 1);
+        if !ok {
+            return (json_clone(&out), json_null(), false);
+        }
+        out.items[at] = filled;
+        return (json_clone(&out), removed, true);
+    }
+    return (json_clone(&out), json_null(), false);
+}
+fn json_patch_tokens_prefix(prefix: &List<String>,
+        tokens: &List<String>) -> Bool {
+    if prefix.len() >= tokens.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if prefix[i] != tokens[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn json_patch_apply(doc: &Json, patch: &Json) -> Option<Json> {
+    if patch.kind != JSON_ARRAY {
+        return Option::None;
+    }
+    var current = json_clone(doc);
+    var i = 0;
+    while i < patch.items.len() {
+        let op = json_clone(&patch.items[i]);
+        if op.kind != JSON_OBJECT {
+            return Option::None;
+        }
+        var op_name = "";
+        var path = "";
+        var from = "";
+        var have_value = false;
+        var value = json_null();
+        match json_object_get_string(&op, &"op") {
+            Some(v) => { op_name = v; },
+            None => { return Option::None; }
+        };
+        match json_object_get_string(&op, &"path") {
+            Some(v) => { path = v; },
+            None => { return Option::None; }
+        };
+        match json_object_get(&op, &"value") {
+            Some(v) => { value = v; have_value = true; },
+            None => { have_value = false; }
+        };
+        match json_object_get_string(&op, &"from") {
+            Some(v) => { from = v; },
+            None => { from = ""; }
+        };
+        var tokens: List<String> = [];
+        var tokens_ok = false;
+        match json_pointer_tokens(&path) {
+            Some(v) => { tokens = v; tokens_ok = true; },
+            None => { tokens_ok = false; }
+        };
+        if !tokens_ok {
+            return Option::None;
+        }
+        if op_name == "add" || op_name == "replace" {
+            if !have_value {
+                return Option::None;
+            }
+            var mode = 0;
+            if op_name == "replace" {
+                mode = 1;
+                if tokens.len() == 0 {
+                    current = value;
+                    i = i + 1;
+                } else {
+                    let (next, ok) = json_patch_set(
+                        json_clone(&current), &tokens, 0, value, mode);
+                    if !ok {
+                        return Option::None;
+                    }
+                    current = next;
+                    i = i + 1;
+                }
+            } else {
+                let (next, ok) = json_patch_set(
+                    json_clone(&current), &tokens, 0, value, mode);
+                if !ok {
+                    return Option::None;
+                }
+                current = next;
+                i = i + 1;
+            }
+        } else if op_name == "remove" {
+            let (next, removed, ok) = json_patch_remove(
+                json_clone(&current), &tokens, 0);
+            if !ok {
+                return Option::None;
+            }
+            current = next;
+            i = i + 1;
+        } else if op_name == "test" {
+            if !have_value {
+                return Option::None;
+            }
+            var actual = json_null();
+            var found = false;
+            match json_pointer_get(&current, &path) {
+                Some(v) => { actual = v; found = true; },
+                None => { found = false; }
+            };
+            if !found || !json_deep_equal(&actual, &value) {
+                return Option::None;
+            }
+            i = i + 1;
+        } else if op_name == "copy" || op_name == "move" {
+            var from_tokens: List<String> = [];
+            var from_ok = false;
+            match json_pointer_tokens(&from) {
+                Some(v) => { from_tokens = v; from_ok = true; },
+                None => { from_ok = false; }
+            };
+            if !from_ok {
+                return Option::None;
+            }
+            var moved_value = json_null();
+            var found = false;
+            match json_pointer_get(&current, &from) {
+                Some(v) => { moved_value = v; found = true; },
+                None => { found = false; }
+            };
+            if !found {
+                return Option::None;
+            }
+            if op_name == "move" {
+                if json_patch_tokens_prefix(&from_tokens, &tokens) {
+                    return Option::None;
+                }
+                let (next, removed, ok) = json_patch_remove(
+                    json_clone(&current), &from_tokens, 0);
+                if !ok {
+                    return Option::None;
+                }
+                current = next;
+            }
+            let (next2, ok2) = json_patch_set(
+                json_clone(&current), &tokens, 0, moved_value, 0);
+            if !ok2 {
+                return Option::None;
+            }
+            current = next2;
+            i = i + 1;
+        } else {
+            return Option::None;
+        }
+    }
+    return Option::Some(current);
+}

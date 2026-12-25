@@ -1107,3 +1107,103 @@ fn regex_escape(s: &String) -> String {
     }
     return cur[0].slice(0, cur[0].len());
 }
+
+// ---------- Word-boundary search (auto-std wave) ----------
+// The engine has no \b (see header); these helpers provide the
+// common case: a match of the pattern flanked by word boundaries
+// on both sides, like \b(?:pattern)\b when the pattern starts and
+// ends with a word character. Word characters are [A-Za-z0-9_]
+// (byte-based). Candidates that fail the boundary check are
+// skipped by advancing one byte and searching again, so a shorter
+// alternative match at the same start is not reconsidered.
+fn regex_is_word_byte(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) || b == 95;
+}
+fn regex_search_word(pattern: &String, text: &String)
+        -> Option<(Int, Int)> {
+    var re = Regex {
+        kinds: [], chars: [], out1: [], out2: [], classes: [],
+        start: 0
+    };
+    var re_ok = false;
+    match regex_compile(pattern) {
+        Some(v) => { re = v; re_ok = true; },
+        None => { re_ok = false; }
+    };
+    if !re_ok {
+        return Option::None;
+    }
+    var pos = 0;
+    var done = false;
+    var result_start = 0 - 1;
+    var result_end = 0 - 1;
+    while !done && pos <= text.len() {
+        var found = false;
+        var span_start = 0;
+        var span_end = 0;
+        match regex_search_from(&re, text, pos) {
+            Some(span) => {
+                let (s, e) = span;
+                span_start = s;
+                span_end = e;
+                found = true;
+            },
+            None => { found = false; }
+        };
+        if !found {
+            done = true;
+        } else {
+            let before_ok = span_start == 0
+                || !regex_is_word_byte(text.byte_at(span_start - 1));
+            let after_ok = span_end >= text.len()
+                || !regex_is_word_byte(text.byte_at(span_end));
+            if before_ok && after_ok && span_end > span_start {
+                result_start = span_start;
+                result_end = span_end;
+                done = true;
+            } else {
+                pos = span_start + 1;
+            }
+        }
+    }
+    if result_start < 0 {
+        return Option::None;
+    }
+    return Option::Some((result_start, result_end));
+}
+fn regex_find_all_words(pattern: &String, text: &String)
+        -> Option<List<String>> {
+    var out: List<String> = [];
+    var pos = 0;
+    var done = false;
+    while !done && pos <= text.len() {
+        let rest = text.slice(pos, text.len());
+        var found = false;
+        var span_start = 0;
+        var span_end = 0;
+        match regex_search_word(pattern, &rest) {
+            Some(span) => {
+                let (s, e) = span;
+                span_start = s;
+                span_end = e;
+                found = true;
+            },
+            None => { found = false; }
+        };
+        if !found {
+            // Distinguish invalid pattern from no match.
+            match regex_compile(pattern) {
+                Some(v) => { done = true; },
+                None => { return Option::None; }
+            };
+        } else {
+            out.push(rest.slice(span_start, span_end));
+            pos = pos + span_end;
+            if span_end == span_start {
+                pos = pos + 1;
+            }
+        }
+    }
+    return Option::Some(out);
+}

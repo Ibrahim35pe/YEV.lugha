@@ -1,0 +1,968 @@
+// YEV standard library: exact decimal arithmetic (written in YEV).
+//
+// A Decimal is sign * coefficient * 10^exp, where the coefficient is a
+// string of decimal digits with no leading zeros ("0" for zero). This
+// is the same model as Python's decimal.Decimal, and the semantics
+// below follow it (including trailing-zero preservation in add/sub
+// and the ROUND_* modes), with these documented differences:
+//
+//   * Finite values only: "Infinity"/"NaN" are rejected by the parser
+//     instead of being representable values.
+//   * No context precision: add/sub/mul/pow are EXACT at any size
+//     (Python rounds to the context precision, default 28 digits).
+//     Division and negative powers take an explicit precision.
+//   * There is no negative zero: -0 parses to 0 and results that are
+//     zero always have sign 0.
+//   * decimal_to_string always uses plain notation (Python switches
+//     to scientific notation for large positive exponents); use
+//     decimal_to_scientific_string for the Python-style form.
+//   * Underscores in numeric literals are rejected.
+//
+// Coefficient length is bounded only by memory for add/sub/mul;
+// division precision is capped at 10000 significant digits and the
+// exponent magnitude at parse time at 1000000, so a hostile literal
+// cannot force an unbounded allocation in to_string.
+
+const DECIMAL_ROUND_HALF_EVEN: Int = 0;
+const DECIMAL_ROUND_HALF_UP: Int = 1;
+const DECIMAL_ROUND_DOWN: Int = 2;
+const DECIMAL_ROUND_UP: Int = 3;
+const DECIMAL_ROUND_FLOOR: Int = 4;
+const DECIMAL_ROUND_CEILING: Int = 5;
+
+struct Decimal {
+    sign: Int,
+    digits: String,
+    exp: Int
+}
+
+fn decimal_zero() -> Decimal {
+    return Decimal { sign: 0, digits: "0", exp: 0 };
+}
+fn decimal_clone(d: &Decimal) -> Decimal {
+    return Decimal {
+        sign: d.sign,
+        digits: d.digits.slice(0, d.digits.len()),
+        exp: d.exp
+    };
+}
+// Canonical constructor: strips leading zeros; an all-zero coefficient
+// becomes sign 0, digits "0", keeping the given exponent (so a parsed
+// "0.00" keeps exp -2 like Python, while arithmetic results pass
+// their own exponent). Trailing zeros are preserved.
+fn decimal_make(sign: Int, digits: &String, exp: Int) -> Decimal {
+    var i = 0;
+    while i < digits.len() && digits.byte_at(i) == 48 {
+        i = i + 1;
+    }
+    if i >= digits.len() {
+        return Decimal { sign: 0, digits: "0", exp: exp };
+    }
+    var s = sign;
+    if s > 0 {
+        s = 1;
+    } else if s < 0 {
+        s = 0 - 1;
+    } else {
+        s = 1;
+    }
+    return Decimal {
+        sign: s,
+        digits: digits.slice(i, digits.len()),
+        exp: exp
+    };
+}
+fn decimal_is_zero(d: &Decimal) -> Bool {
+    return d.sign == 0;
+}
+fn decimal_sign(d: &Decimal) -> Int {
+    return d.sign;
+}
+fn decimal_neg(d: &Decimal) -> Decimal {
+    var out = decimal_clone(d);
+    out.sign = 0 - out.sign;
+    return out;
+}
+fn decimal_abs(d: &Decimal) -> Decimal {
+    var out = decimal_clone(d);
+    if out.sign < 0 {
+        out.sign = 1;
+    }
+    return out;
+}
+fn decimal_from_int(n: Int) -> Decimal {
+    if n == 0 {
+        return decimal_zero();
+    }
+    var sign = 1;
+    var v = n;
+    if v < 0 {
+        sign = 0 - 1;
+    }
+    // Build digits from the non-positive side so Int::MIN works.
+    var mag = v;
+    if mag > 0 {
+        mag = 0 - mag;
+    }
+    var rev = "";
+    while mag != 0 {
+        let digit = 0 - (mag % 10);
+        rev = rev + byte_string(48 + digit);
+        mag = mag / 10;
+    }
+    var out = "";
+    var i = rev.len() - 1;
+    while i >= 0 {
+        out = out + rev.slice(i, i + 1);
+        i = i - 1;
+    }
+    return Decimal { sign: sign, digits: out, exp: 0 };
+}
+
+// ---------- digit-string primitives (unsigned magnitudes) ----------
+// Compare two digit strings with no leading zeros: -1, 0 or 1.
+fn decimal_digits_cmp(a: &String, b: &String) -> Int {
+    if a.len() != b.len() {
+        if a.len() < b.len() {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    var i = 0;
+    while i < a.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            if a.byte_at(i) < b.byte_at(i) {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn decimal_digits_add(a: &String, b: &String) -> String {
+    var rev: List<String> = [];
+    var i = a.len() - 1;
+    var j = b.len() - 1;
+    var carry = 0;
+    while i >= 0 || j >= 0 || carry > 0 {
+        var sum = carry;
+        if i >= 0 {
+            sum = sum + a.byte_at(i) - 48;
+            i = i - 1;
+        }
+        if j >= 0 {
+            sum = sum + b.byte_at(j) - 48;
+            j = j - 1;
+        }
+        rev.push(byte_string(48 + sum % 10));
+        carry = sum / 10;
+    }
+    var out = "";
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + &rev[k];
+        k = k - 1;
+    }
+    return out;
+}
+// a - b, requires a >= b as magnitudes.
+fn decimal_digits_sub(a: &String, b: &String) -> String {
+    var rev: List<String> = [];
+    var i = a.len() - 1;
+    var j = b.len() - 1;
+    var borrow = 0;
+    while i >= 0 {
+        var diff = a.byte_at(i) - 48 - borrow;
+        if j >= 0 {
+            diff = diff - (b.byte_at(j) - 48);
+            j = j - 1;
+        }
+        if diff < 0 {
+            diff = diff + 10;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        rev.push(byte_string(48 + diff));
+        i = i - 1;
+    }
+    var out = "";
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + &rev[k];
+        k = k - 1;
+    }
+    // Strip leading zeros, keep at least one digit.
+    var s = 0;
+    while s + 1 < out.len() && out.byte_at(s) == 48 {
+        s = s + 1;
+    }
+    return out.slice(s, out.len());
+}
+fn decimal_digits_mul_small(a: &String, m: Int) -> String {
+    if m == 0 {
+        return "0";
+    }
+    var rev: List<String> = [];
+    var i = a.len() - 1;
+    var carry = 0;
+    while i >= 0 || carry > 0 {
+        var cur = carry;
+        if i >= 0 {
+            cur = cur + (a.byte_at(i) - 48) * m;
+            i = i - 1;
+        }
+        rev.push(byte_string(48 + cur % 10));
+        carry = cur / 10;
+    }
+    var out = "";
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + &rev[k];
+        k = k - 1;
+    }
+    return out;
+}
+fn decimal_digits_mul(a: &String, b: &String) -> String {
+    if a == "0" || b == "0" {
+        return "0";
+    }
+    // Accumulate into an Int array, least significant first. Each cell
+    // sums at most min(len) products of <= 81, far inside Int range
+    // for any coefficient that fits in memory.
+    var cells: List<Int> = [];
+    var n = a.len() + b.len();
+    var t = 0;
+    while t < n {
+        cells.push(0);
+        t = t + 1;
+    }
+    var i = a.len() - 1;
+    while i >= 0 {
+        let da = a.byte_at(i) - 48;
+        var j = b.len() - 1;
+        while j >= 0 {
+            let pos = (a.len() - 1 - i) + (b.len() - 1 - j);
+            cells[pos] = cells[pos] + da * (b.byte_at(j) - 48);
+            j = j - 1;
+        }
+        i = i - 1;
+    }
+    var rev: List<String> = [];
+    var carry = 0;
+    var k = 0;
+    while k < n {
+        let cur = cells[k] + carry;
+        rev.push(byte_string(48 + cur % 10));
+        carry = cur / 10;
+        k = k + 1;
+    }
+    var out = "";
+    var m = rev.len() - 1;
+    while m >= 0 {
+        out = out + &rev[m];
+        m = m - 1;
+    }
+    var s = 0;
+    while s + 1 < out.len() && out.byte_at(s) == 48 {
+        s = s + 1;
+    }
+    return out.slice(s, out.len());
+}
+// Quotient and remainder of digit strings, b != "0".
+fn decimal_digits_divmod(a: &String, b: &String) -> (String, String) {
+    var quotient = "";
+    var rem = "0";
+    var i = 0;
+    while i < a.len() {
+        // rem = rem * 10 + next digit
+        if rem == "0" {
+            rem = a.slice(i, i + 1);
+        } else {
+            rem = rem + a.slice(i, i + 1);
+        }
+        var s = 0;
+        while s + 1 < rem.len() && rem.byte_at(s) == 48 {
+            s = s + 1;
+        }
+        if s > 0 {
+            rem = rem.slice(s, rem.len());
+        }
+        var q = 0;
+        var trial = 9;
+        var found = false;
+        while trial >= 0 && !found {
+            let prod = decimal_digits_mul_small(b, trial);
+            if decimal_digits_cmp(&prod, &rem) <= 0 {
+                q = trial;
+                found = true;
+                rem = decimal_digits_sub(&rem, &prod);
+            }
+            trial = trial - 1;
+        }
+        quotient = quotient + byte_string(48 + q);
+        i = i + 1;
+    }
+    var s2 = 0;
+    while s2 + 1 < quotient.len() && quotient.byte_at(s2) == 48 {
+        s2 = s2 + 1;
+    }
+    return (quotient.slice(s2, quotient.len()), rem);
+}
+fn decimal_zeros(n: Int) -> String {
+    var out = "";
+    var chunk = "0000000000000000";
+    var remaining = n;
+    while remaining >= 16 {
+        out = out + &chunk;
+        remaining = remaining - 16;
+    }
+    while remaining > 0 {
+        out = out + "0";
+        remaining = remaining - 1;
+    }
+    return out;
+}
+
+// ---------- parsing ----------
+// Grammar: [+-]? ( digits [. digits?] | . digits ) ([eE] [+-]? digits)?
+// Surrounding ASCII whitespace is ignored (like Python). Anything
+// else, including "inf"/"nan"/underscores/empty, is None.
+fn decimal_parse(s: &String) -> Option<Decimal> {
+    var lo = 0;
+    var hi = s.len();
+    while lo < hi && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9
+        || s.byte_at(lo) == 10 || s.byte_at(lo) == 13) {
+        lo = lo + 1;
+    }
+    while hi > lo && (s.byte_at(hi - 1) == 32 || s.byte_at(hi - 1) == 9
+        || s.byte_at(hi - 1) == 10 || s.byte_at(hi - 1) == 13) {
+        hi = hi - 1;
+    }
+    if lo >= hi {
+        return Option::None;
+    }
+    var i = lo;
+    var sign = 1;
+    if s.byte_at(i) == 43 {
+        i = i + 1;
+    } else if s.byte_at(i) == 45 {
+        sign = 0 - 1;
+        i = i + 1;
+    }
+    var int_digits = "";
+    while i < hi && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        int_digits = int_digits + s.slice(i, i + 1);
+        i = i + 1;
+    }
+    var frac_digits = "";
+    if i < hi && s.byte_at(i) == 46 {
+        i = i + 1;
+        while i < hi && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+            frac_digits = frac_digits + s.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    if int_digits.len() == 0 && frac_digits.len() == 0 {
+        return Option::None;
+    }
+    var exp = 0 - frac_digits.len();
+    if i < hi && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_sign = 1;
+        if i < hi && s.byte_at(i) == 43 {
+            i = i + 1;
+        } else if i < hi && s.byte_at(i) == 45 {
+            exp_sign = 0 - 1;
+            i = i + 1;
+        }
+        if i >= hi || s.byte_at(i) < 48 || s.byte_at(i) > 57 {
+            return Option::None;
+        }
+        var exp_val = 0;
+        while i < hi && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+            exp_val = exp_val * 10 + (s.byte_at(i) - 48);
+            if exp_val > 1000000 {
+                return Option::None;
+            }
+            i = i + 1;
+        }
+        exp = exp + exp_sign * exp_val;
+    }
+    if i != hi {
+        return Option::None;
+    }
+    let digits = int_digits + &frac_digits;
+    return Option::Some(decimal_make(sign, &digits, exp));
+}
+fn decimal_is_valid(s: &String) -> Bool {
+    return match decimal_parse(s) {
+        Some(v) => true,
+        None => false
+    };
+}
+
+// ---------- formatting ----------
+// Plain notation, preserving the exponent's trailing zeros:
+// Decimal("1.20") -> "1.20", Decimal("1E+3") -> "1000".
+fn decimal_to_string(d: &Decimal) -> String {
+    var out = "";
+    if d.sign < 0 {
+        out = "-";
+    }
+    if d.exp >= 0 {
+        return out + &d.digits + decimal_zeros(d.exp);
+    }
+    let point = d.digits.len() + d.exp;
+    if point > 0 {
+        return out + d.digits.slice(0, point) + "."
+            + d.digits.slice(point, d.digits.len());
+    }
+    return out + "0." + decimal_zeros(0 - point) + &d.digits;
+}
+// Scientific notation in Python's style: one digit, optional fraction,
+// then E with an always-signed exponent: "1.20E+3", "5E-7".
+fn decimal_to_scientific_string(d: &Decimal) -> String {
+    var out = "";
+    if d.sign < 0 {
+        out = "-";
+    }
+    out = out + d.digits.slice(0, 1);
+    if d.digits.len() > 1 {
+        out = out + "." + d.digits.slice(1, d.digits.len());
+    }
+    let adjusted = d.exp + d.digits.len() - 1;
+    if adjusted >= 0 {
+        out = out + "E+" + to_string(adjusted);
+    } else {
+        out = out + "E" + to_string(adjusted);
+    }
+    return out;
+}
+// Strip trailing zeros (Python normalize, except zero becomes plain 0
+// with exp 0). 1.20 -> 1.2, 1000 (digits "1000" exp 0) -> 1E+3 form
+// internally (digits "1", exp 3); plain string stays "1000".
+fn decimal_normalize(d: &Decimal) -> Decimal {
+    if d.sign == 0 {
+        return decimal_zero();
+    }
+    var digits = d.digits.slice(0, d.digits.len());
+    var exp = d.exp;
+    while digits.len() > 1 && digits.byte_at(digits.len() - 1) == 48 {
+        digits = digits.slice(0, digits.len() - 1);
+        exp = exp + 1;
+    }
+    return Decimal { sign: d.sign, digits: digits, exp: exp };
+}
+
+// ---------- comparison ----------
+// Adjusted exponent: position of the most significant digit.
+fn decimal_adjusted_exp(d: &Decimal) -> Int {
+    return d.exp + d.digits.len() - 1;
+}
+fn decimal_compare(a: &Decimal, b: &Decimal) -> Int {
+    if a.sign != b.sign {
+        if a.sign < b.sign {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.sign == 0 {
+        return 0;
+    }
+    var mag = 0;
+    let ea = decimal_adjusted_exp(a);
+    let eb = decimal_adjusted_exp(b);
+    if ea != eb {
+        if ea < eb {
+            mag = 0 - 1;
+        } else {
+            mag = 1;
+        }
+    } else {
+        // Same magnitude scale: compare digit by digit, padding the
+        // shorter coefficient with trailing zeros.
+        var i = 0;
+        var done = false;
+        while !done {
+            var da = 48;
+            var db = 48;
+            if i < a.digits.len() {
+                da = a.digits.byte_at(i);
+            }
+            if i < b.digits.len() {
+                db = b.digits.byte_at(i);
+            }
+            if da != db {
+                if da < db {
+                    mag = 0 - 1;
+                } else {
+                    mag = 1;
+                }
+                done = true;
+            } else if i >= a.digits.len() && i >= b.digits.len() {
+                done = true;
+            }
+            i = i + 1;
+        }
+    }
+    if a.sign < 0 {
+        return 0 - mag;
+    }
+    return mag;
+}
+fn decimal_eq(a: &Decimal, b: &Decimal) -> Bool {
+    return decimal_compare(a, b) == 0;
+}
+fn decimal_min(a: &Decimal, b: &Decimal) -> Decimal {
+    if decimal_compare(a, b) <= 0 {
+        return decimal_clone(a);
+    }
+    return decimal_clone(b);
+}
+fn decimal_max(a: &Decimal, b: &Decimal) -> Decimal {
+    if decimal_compare(a, b) >= 0 {
+        return decimal_clone(a);
+    }
+    return decimal_clone(b);
+}
+
+// ---------- add / sub / mul (exact) ----------
+// Align both coefficients to the smaller exponent, like Python:
+// 1.20 + 1.3 == 2.50 (result exponent is min of the two).
+fn decimal_add(a: &Decimal, b: &Decimal) -> Decimal {
+    let exp = if a.exp < b.exp { a.exp } else { b.exp };
+    var da = a.digits.slice(0, a.digits.len());
+    var db = b.digits.slice(0, b.digits.len());
+    if a.sign == 0 {
+        da = "0";
+    }
+    if b.sign == 0 {
+        db = "0";
+    }
+    if a.exp > exp {
+        da = da + decimal_zeros(a.exp - exp);
+    }
+    if b.exp > exp {
+        db = db + decimal_zeros(b.exp - exp);
+    }
+    if a.sign == b.sign {
+        let sum = decimal_digits_add(&da, &db);
+        return decimal_make(a.sign, &sum, exp);
+    }
+    let cmp = decimal_digits_cmp(&da, &db);
+    if cmp == 0 {
+        // x + (-x): Python gives 0 with the aligned exponent.
+        return Decimal { sign: 0, digits: "0", exp: exp };
+    }
+    if cmp > 0 {
+        let diff = decimal_digits_sub(&da, &db);
+        return decimal_make(a.sign, &diff, exp);
+    }
+    let diff2 = decimal_digits_sub(&db, &da);
+    return decimal_make(b.sign, &diff2, exp);
+}
+fn decimal_sub(a: &Decimal, b: &Decimal) -> Decimal {
+    let neg_b = decimal_neg(b);
+    return decimal_add(a, &neg_b);
+}
+fn decimal_mul(a: &Decimal, b: &Decimal) -> Decimal {
+    let exp = a.exp + b.exp;
+    if a.sign == 0 || b.sign == 0 {
+        return Decimal { sign: 0, digits: "0", exp: exp };
+    }
+    let prod = decimal_digits_mul(&a.digits, &b.digits);
+    return decimal_make(a.sign * b.sign, &prod, exp);
+}
+fn decimal_mul_int(a: &Decimal, n: Int) -> Decimal {
+    let other = decimal_from_int(n);
+    return decimal_mul(a, &other);
+}
+fn decimal_add_int(a: &Decimal, n: Int) -> Decimal {
+    let other = decimal_from_int(n);
+    return decimal_add(a, &other);
+}
+
+// ---------- rounding ----------
+// Decide whether the kept magnitude increments when the dropped part
+// starts with first_dropped (0..9) and rest_nonzero says whether any
+// further dropped digit (or a division remainder) is nonzero.
+// kept_last is the last kept digit, or 0 when nothing is kept.
+fn decimal_should_round_up(mode: Int, sign: Int, kept_last: Int,
+        first_dropped: Int, rest_nonzero: Bool) -> Bool {
+    let any_dropped = first_dropped != 0 || rest_nonzero;
+    if !any_dropped {
+        return false;
+    }
+    if mode == DECIMAL_ROUND_DOWN {
+        return false;
+    }
+    if mode == DECIMAL_ROUND_UP {
+        return true;
+    }
+    if mode == DECIMAL_ROUND_FLOOR {
+        return sign < 0;
+    }
+    if mode == DECIMAL_ROUND_CEILING {
+        return sign > 0;
+    }
+    if mode == DECIMAL_ROUND_HALF_UP {
+        return first_dropped >= 5;
+    }
+    // HALF_EVEN (and any unknown mode): > half up, < half down,
+    // exactly half to the even neighbour.
+    if first_dropped > 5 {
+        return true;
+    }
+    if first_dropped < 5 {
+        return false;
+    }
+    if rest_nonzero {
+        return true;
+    }
+    return kept_last % 2 == 1;
+}
+fn decimal_mode_valid(mode: Int) -> Bool {
+    return mode >= 0 && mode <= 5;
+}
+// Round d to the given exponent (Python quantize): quantize to exp -2
+// keeps cents. None for an invalid mode or an exponent shift so large
+// the result would need more than 1000000 digits.
+fn decimal_quantize(d: &Decimal, target_exp: Int, mode: Int) -> Option<Decimal> {
+    if !decimal_mode_valid(mode) {
+        return Option::None;
+    }
+    let shift = d.exp - target_exp;
+    if shift > 1000000 || shift < 0 - 1000000 {
+        return Option::None;
+    }
+    if d.sign == 0 {
+        return Option::Some(Decimal { sign: 0, digits: "0", exp: target_exp });
+    }
+    if shift >= 0 {
+        let digits = d.digits + decimal_zeros(shift);
+        return Option::Some(Decimal {
+            sign: d.sign, digits: digits, exp: target_exp
+        });
+    }
+    let drop = 0 - shift;
+    var kept = "";
+    var dropped = "";
+    if drop >= d.digits.len() {
+        kept = "";
+        dropped = decimal_zeros(drop - d.digits.len()) + &d.digits;
+    } else {
+        kept = d.digits.slice(0, d.digits.len() - drop);
+        dropped = d.digits.slice(d.digits.len() - drop, d.digits.len());
+    }
+    var kept_last = 0;
+    if kept.len() > 0 {
+        kept_last = kept.byte_at(kept.len() - 1) - 48;
+    }
+    var rest_nonzero = false;
+    var i = 1;
+    while i < dropped.len() {
+        if dropped.byte_at(i) != 48 {
+            rest_nonzero = true;
+        }
+        i = i + 1;
+    }
+    let up = decimal_should_round_up(mode, d.sign, kept_last,
+        dropped.byte_at(0) - 48, rest_nonzero);
+    if up {
+        if kept.len() == 0 {
+            kept = "1";
+        } else {
+            let one_digit = "1";
+            kept = decimal_digits_add(&kept, &one_digit);
+        }
+    }
+    if kept.len() == 0 {
+        return Option::Some(Decimal { sign: 0, digits: "0", exp: target_exp });
+    }
+    return Option::Some(Decimal {
+        sign: d.sign, digits: kept, exp: target_exp
+    });
+}
+// Round to `places` digits after the decimal point (places may be
+// negative to round to tens/hundreds, like Python round(x, -2)).
+fn decimal_round_places(d: &Decimal, places: Int, mode: Int) -> Option<Decimal> {
+    return decimal_quantize(d, 0 - places, mode);
+}
+
+// ---------- division ----------
+// Quotient to `precision` significant digits (1..10000) with the
+// given rounding mode. Exact quotients are not padded: 1/2 at any
+// precision is 0.5, like Python. None on division by zero or bad
+// precision/mode.
+fn decimal_div(a: &Decimal, b: &Decimal, precision: Int, mode: Int) -> Option<Decimal> {
+    if b.sign == 0 || precision < 1 || precision > 10000
+        || !decimal_mode_valid(mode) {
+        return Option::None;
+    }
+    if a.sign == 0 {
+        return Option::Some(decimal_zero());
+    }
+    let sign = a.sign * b.sign;
+    // Scale the dividend so the integer quotient has more than
+    // `precision` digits (or is exact), then round it back.
+    let k = precision + b.digits.len() + 1;
+    let scaled = a.digits + decimal_zeros(k);
+    let (q0, rem) = decimal_digits_divmod(&scaled, &b.digits);
+    var q = q0;
+    var exp = a.exp - b.exp - k;
+    let exact = rem == "0";
+    if exact {
+        // Strip trailing zeros of an exact quotient (no padding).
+        while q.len() > 1 && q.byte_at(q.len() - 1) == 48 {
+            q = q.slice(0, q.len() - 1);
+            exp = exp + 1;
+        }
+    }
+    if q.len() <= precision {
+        return Option::Some(decimal_make(sign, &q, exp));
+    }
+    let drop = q.len() - precision;
+    var kept = q.slice(0, precision);
+    let dropped = q.slice(precision, q.len());
+    var rest_nonzero = !exact;
+    var i = 1;
+    while i < dropped.len() {
+        if dropped.byte_at(i) != 48 {
+            rest_nonzero = true;
+        }
+        i = i + 1;
+    }
+    let kept_last = kept.byte_at(kept.len() - 1) - 48;
+    let up = decimal_should_round_up(mode, sign, kept_last,
+        dropped.byte_at(0) - 48, rest_nonzero);
+    exp = exp + drop;
+    if up {
+        let one_digit = "1";
+            kept = decimal_digits_add(&kept, &one_digit);
+        if kept.len() > precision {
+            // 999.. rounded up to 1000..: keep precision digits.
+            kept = kept.slice(0, precision);
+            exp = exp + 1;
+        }
+    }
+    return Option::Some(decimal_make(sign, &kept, exp));
+}
+// Remainder with Python semantics: sign of the dividend, exact,
+// a == trunc(a/b)*b + rem and |rem| < |b|. None when b is zero.
+fn decimal_rem(a: &Decimal, b: &Decimal) -> Option<Decimal> {
+    if b.sign == 0 {
+        return Option::None;
+    }
+    if a.sign == 0 {
+        return Option::Some(Decimal {
+            sign: 0, digits: "0",
+            exp: if a.exp < b.exp { a.exp } else { b.exp }
+        });
+    }
+    // trunc(a/b) as an integer digit string, then rem = a - q*b.
+    let shift = a.exp - b.exp;
+    var num = a.digits.slice(0, a.digits.len());
+    var den = b.digits.slice(0, b.digits.len());
+    if shift >= 0 {
+        num = num + decimal_zeros(shift);
+    } else {
+        den = den + decimal_zeros(0 - shift);
+    }
+    let (q_digits, rem_digits) = decimal_digits_divmod(&num, &den);
+    let q = decimal_make(a.sign * b.sign, &q_digits, 0);
+    let product = decimal_mul(&q, b);
+    let rem = decimal_sub(a, &product);
+    // rem_digits is unused beyond the divmod contract; keep the
+    // compiler honest about the value being intentional.
+    if rem_digits.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(rem);
+}
+// Integer power. Non-negative exponents are exact. Negative exponents
+// divide 1 by the positive power at the given precision/mode; None
+// for 0 to a negative power or bad precision/mode. 0^0 == 1.
+fn decimal_pow_int(d: &Decimal, n: Int, precision: Int, mode: Int) -> Option<Decimal> {
+    if n == 0 {
+        return Option::Some(decimal_from_int(1));
+    }
+    var e = n;
+    if e < 0 {
+        e = 0 - e;
+    }
+    if e > 100000 {
+        return Option::None;
+    }
+    var result = decimal_from_int(1);
+    var base = decimal_clone(d);
+    var exp = e;
+    while exp > 0 {
+        if exp % 2 == 1 {
+            result = decimal_mul(&result, &base);
+        }
+        exp = exp / 2;
+        if exp > 0 {
+            base = decimal_mul(&base, &base);
+        }
+    }
+    if n > 0 {
+        return Option::Some(decimal_clone(&result));
+    }
+    let one = decimal_from_int(1);
+    return decimal_div(&one, &result, precision, mode);
+}
+// Square root to `precision` significant digits (Newton iteration on
+// Decimals, seeded from the adjusted exponent). None for negatives.
+fn decimal_sqrt(d: &Decimal, precision: Int, mode: Int) -> Option<Decimal> {
+    if d.sign < 0 || precision < 1 || precision > 10000
+        || !decimal_mode_valid(mode) {
+        return Option::None;
+    }
+    if d.sign == 0 {
+        return Option::Some(decimal_zero());
+    }
+    // Work at guard precision, then round once at the end.
+    let work = precision + 10;
+    let adj = decimal_adjusted_exp(d);
+    var seed_exp = adj / 2;
+    if adj < 0 && adj % 2 != 0 {
+        seed_exp = seed_exp - 1;
+    }
+    var x = Decimal { sign: 1, digits: "1", exp: seed_exp };
+    let two = decimal_from_int(2);
+    var iter = 0;
+    var converged = false;
+    while iter < 200 && !converged {
+        var q = decimal_zero();
+        var q_ok = false;
+        match decimal_div(d, &x, work, DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => { q = v; q_ok = true; },
+            None => { q_ok = false; }
+        };
+        if !q_ok {
+            return Option::None;
+        }
+        let sum = decimal_add(&x, &q);
+        var next = decimal_zero();
+        var next_ok = false;
+        match decimal_div(&sum, &two, work, DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => { next = v; next_ok = true; },
+            None => { next_ok = false; }
+        };
+        if !next_ok {
+            return Option::None;
+        }
+        if decimal_eq(&next, &x) {
+            converged = true;
+        }
+        x = next;
+        iter = iter + 1;
+    }
+    // An exact root is returned short, like Python (sqrt(1.44) is
+    // 1.2, not 1.200000000); inexact roots keep `precision` digits.
+    if decimal_eq(&decimal_mul(&x, &x), d) {
+        return Option::Some(decimal_normalize(&x));
+    }
+    // Round x to `precision` significant digits via quantize.
+    let target_exp = decimal_adjusted_exp(&x) - precision + 1;
+    return decimal_quantize(&x, target_exp, mode);
+}
+
+// ---------- conversions ----------
+// Truncating conversion to Int; None when out of Int range.
+fn decimal_to_int_trunc(d: &Decimal) -> Option<Int> {
+    if d.sign == 0 {
+        return Option::Some(0);
+    }
+    var digits = d.digits.slice(0, d.digits.len());
+    if d.exp >= 0 {
+        if d.digits.len() + d.exp > 19 {
+            return Option::None;
+        }
+        digits = digits + decimal_zeros(d.exp);
+    } else {
+        let keep = d.digits.len() + d.exp;
+        if keep <= 0 {
+            return Option::Some(0);
+        }
+        digits = digits.slice(0, keep);
+    }
+    if digits.len() > 19 {
+        return Option::None;
+    }
+    if digits.len() == 19 {
+        var limit = "9223372036854775807";
+        if d.sign < 0 {
+            limit = "9223372036854775808";
+        }
+        if decimal_digits_cmp(&digits, &limit) > 0 {
+            return Option::None;
+        }
+    }
+    var value = 0;
+    var i = 0;
+    while i < digits.len() {
+        // Accumulate negatively so Int::MIN is reachable.
+        value = value * 10 - (digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    if d.sign > 0 {
+        value = 0 - value;
+    }
+    return Option::Some(value);
+}
+fn decimal_is_integer(d: &Decimal) -> Bool {
+    if d.sign == 0 {
+        return true;
+    }
+    if d.exp >= 0 {
+        return true;
+    }
+    let frac = 0 - d.exp;
+    if frac >= d.digits.len() {
+        return false;
+    }
+    var i = d.digits.len() - frac;
+    while i < d.digits.len() {
+        if d.digits.byte_at(i) != 48 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Approximate Float value (may overflow to infinity / underflow to 0
+// for extreme exponents, like float(Decimal) in Python).
+fn decimal_to_float(d: &Decimal) -> Float {
+    if d.sign == 0 {
+        return 0.0;
+    }
+    var value = 0.0;
+    var i = 0;
+    let take = if d.digits.len() < 19 { d.digits.len() } else { 19 };
+    while i < take {
+        value = value * 10.0 + toFloat(d.digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    var exp = d.exp + (d.digits.len() - take);
+    while exp > 0 {
+        value = value * 10.0;
+        exp = exp - 1;
+        if value * 2.0 == value {
+            exp = 0;
+        }
+    }
+    while exp < 0 {
+        value = value / 10.0;
+        exp = exp + 1;
+        if value == 0.0 {
+            exp = 0;
+        }
+    }
+    if d.sign < 0 {
+        return 0.0 - value;
+    }
+    return value;
+}

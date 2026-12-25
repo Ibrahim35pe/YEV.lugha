@@ -1,0 +1,835 @@
+// YEV standard library: INI configuration files (written in YEV).
+//
+// Semantics follow Python's configparser with its defaults
+// (strict=True, allow_no_value=False), verified against it in
+// tests/auto2_std:
+//   * [section] headers; text after the closing ] is ignored, and
+//     the section name is taken verbatim between the brackets
+//     (so [ a] and [a ] are different sections). Section names are
+//     case-sensitive; option keys are lower-cased (ASCII).
+//   * key = value and key: value; the first delimiter splits, the
+//     value is trimmed, empty values are allowed, a bare key with
+//     no delimiter is an error, and options before any section
+//     header are an error.
+//   * Full-line comments start with ; or # (after indentation).
+//     Inline comments are NOT stripped: "k = v ; x" keeps "; x".
+//   * A line indented more than the previous option line continues
+//     that option's value (joined with \n), even if it looks like
+//     "other = x" or "[section]". Blank lines inside a continued
+//     value become empty lines; comments do not break continuation.
+//   * Duplicate sections and duplicate options are errors, except
+//     [DEFAULT], which may repeat and merge. DEFAULT values are
+//     visible in every section unless overridden there.
+//   * ini_get returns the raw value (configparser with
+//     interpolation=None); ini_get_interpolated applies
+//     configparser's BasicInterpolation: %(name)s references
+//     (looked up in the section, then DEFAULT, recursively) and
+//     %% for a literal percent sign.
+//
+// Documented limits/differences:
+//   * Keys are lower-cased ASCII-only (configparser lower-cases
+//     Unicode); section names and values are byte-preserved UTF-8.
+//   * Interpolation recursion is capped at depth 10 (configparser
+//     caps at MAX_INTERPOLATION_DEPTH = 10 as well) and a missing
+//     or malformed reference yields None instead of an exception.
+//   * ini_format emits a canonical layout; comments and original
+//     spacing are not preserved. Multi-line values are written as
+//     indented continuation lines, so format/parse round-trips.
+//   * Values containing \r are rejected by ini_set (the parser
+//     treats \r\n and \n as line endings).
+struct Ini {
+    sections: List<String>,
+    entry_section: List<Int>,
+    entry_key: List<String>,
+    entry_value: List<String>,
+}
+
+fn ini_join_pieces(parts: &List<String>) -> String {
+    var cur: List<String> = [];
+    var ci = 0;
+    while ci < parts.len() {
+        cur.push(parts[ci].slice(0, parts[ci].len()));
+        ci = ci + 1;
+    }
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+fn ini_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn ini_trim(s: &String) -> String {
+    var start = 0;
+    while start < s.len() && ini_is_space(s.byte_at(start)) {
+        start = start + 1;
+    }
+    var end = s.len();
+    while end > start && ini_is_space(s.byte_at(end - 1)) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+fn ini_lower(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    var run_start = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            if i > run_start {
+                pieces.push(s.slice(run_start, i));
+            }
+            pieces.push(byte_string(b + 32));
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if s.len() > run_start {
+        pieces.push(s.slice(run_start, s.len()));
+    }
+    return ini_join_pieces(&pieces);
+}
+
+fn ini_int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var out = "";
+    var x = n;
+    while x != 0 {
+        var d = x % 10;
+        if d < 0 {
+            d = 0 - d;
+        }
+        out = digits.slice(d, d + 1) + out;
+        x = x / 10;
+    }
+    if n < 0 {
+        out = "-" + out;
+    }
+    return out;
+}
+
+fn ini_clone(ini: &Ini) -> Ini {
+    var out = Ini { sections: [], entry_section: [], entry_key: [], entry_value: [] };
+    var i = 0;
+    while i < ini.sections.len() {
+        out.sections.push(ini.sections[i].slice(0, ini.sections[i].len()));
+        i = i + 1;
+    }
+    var j = 0;
+    while j < ini.entry_key.len() {
+        out.entry_section.push(ini.entry_section[j]);
+        out.entry_key.push(ini.entry_key[j].slice(0, ini.entry_key[j].len()));
+        out.entry_value.push(ini.entry_value[j].slice(0, ini.entry_value[j].len()));
+        j = j + 1;
+    }
+    return out;
+}
+
+fn ini_new() -> Ini {
+    var ini = Ini { sections: [], entry_section: [], entry_key: [], entry_value: [] };
+    ini.sections.push("DEFAULT");
+    return ini;
+}
+
+// Index of a section by exact name, or -1. "DEFAULT" is index 0.
+fn ini_section_index(ini: &Ini, section: &String) -> Int {
+    var i = 0;
+    while i < ini.sections.len() {
+        if ini.sections[i] == section {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Entry index for (section index, already-lower-cased key), or -1.
+fn ini_entry_index(ini: &Ini, section_at: Int, key: &String) -> Int {
+    var i = 0;
+    while i < ini.entry_key.len() {
+        if ini.entry_section[i] == section_at && ini.entry_key[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ini_name_ok(name: &String, is_section: Bool) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b == 10 || b == 13 {
+            return false;
+        }
+        if is_section && (b == 91 || b == 93) {
+            return false;
+        }
+        if !is_section && (b == 61 || b == 58) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Builder API: creates the section if needed, replaces an existing
+// option. Returns false (changing nothing) for an invalid section
+// name, key, or a value containing \r. The key is trimmed and
+// lower-cased, as the parser does.
+fn ini_set(ini: &mut Ini, section: &String, key: &String, value: &String) -> Bool {
+    if !ini_name_ok(section, true) {
+        return false;
+    }
+    let clean_key = ini_lower(&ini_trim(key));
+    if !ini_name_ok(&clean_key, false) {
+        return false;
+    }
+    var i = 0;
+    while i < value.len() {
+        if value.byte_at(i) == 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    var section_at = ini_section_index(ini, section);
+    if section_at < 0 {
+        ini.sections.push(section.slice(0, section.len()));
+        section_at = ini.sections.len() - 1;
+    }
+    let at = ini_entry_index(ini, section_at, &clean_key);
+    if at >= 0 {
+        ini.entry_value[at] = value.slice(0, value.len());
+    } else {
+        ini.entry_section.push(section_at);
+        ini.entry_key.push(clean_key);
+        ini.entry_value.push(value.slice(0, value.len()));
+    }
+    return true;
+}
+
+fn ini_indent_of(line: &String) -> Int {
+    // Column of the first non-blank byte, tabs advancing to the
+    // next multiple of 8 (as Python's expandtabs does).
+    var col = 0;
+    var i = 0;
+    while i < line.len() {
+        let b = line.byte_at(i);
+        if b == 32 {
+            col = col + 1;
+        } else if b == 9 {
+            col = col + (8 - col % 8);
+        } else {
+            return col;
+        }
+        i = i + 1;
+    }
+    return col;
+}
+
+fn ini_parse(s: &String) -> Result<Ini, String> {
+    var ini = ini_new();
+    var current = 0 - 1;
+    var last_entry = 0 - 1;
+    var last_indent = 0;
+    var pending_blanks = 0;
+    var start = 0;
+    var line_no = 0;
+    var done = false;
+    while !done {
+        var end = start;
+        while end < s.len() && s.byte_at(end) != 10 {
+            end = end + 1;
+        }
+        var line = s.slice(start, end);
+        if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
+            line = line.slice(0, line.len() - 1);
+        }
+        line_no = line_no + 1;
+        let trimmed = ini_trim(&line);
+        if trimmed.len() == 0 {
+            if last_entry >= 0 {
+                pending_blanks = pending_blanks + 1;
+            }
+        } else if trimmed.byte_at(0) == 59 || trimmed.byte_at(0) == 35 {} else if last_entry >= 0 && ini_indent_of(&line) > last_indent {
+            // Full-line comment; does not break continuation.
+            var pieces: List<String> = [];
+            pieces.push(ini.entry_value[last_entry].slice(0, ini.entry_value[last_entry].len()));
+            var b = 0;
+            while b < pending_blanks {
+                pieces.push("\n");
+                b = b + 1;
+            }
+            pieces.push("\n");
+            pieces.push(trimmed);
+            ini.entry_value[last_entry] = ini_join_pieces(&pieces);
+            pending_blanks = 0;
+        } else {
+            pending_blanks = 0;
+            if trimmed.byte_at(0) == 91 {
+                // Section header: [name] with name verbatim.
+                var close = 0 - 1;
+                var i = 1;
+                while i < trimmed.len() {
+                    if trimmed.byte_at(i) == 93 {
+                        close = i;
+                        i = trimmed.len();
+                    } else {
+                        i = i + 1;
+                    }
+                }
+                if close <= 1 {
+                    return Result::Err("ini: line " + ini_int_to_string(line_no) + ": malformed section header");
+                }
+                let name = trimmed.slice(1, close);
+                if name == "DEFAULT" {
+                    current = 0;
+                } else {
+                    if ini_section_index(&ini, &name) >= 0 {
+                        return Result::Err("ini: line " + ini_int_to_string(line_no) + ": duplicate section '" + name + "'");
+                    }
+                    ini.sections.push(name);
+                    current = ini.sections.len() - 1;
+                }
+                last_entry = 0 - 1;
+            } else {
+                if current < 0 {
+                    return Result::Err("ini: line " + ini_int_to_string(line_no) + ": option outside any section");
+                }
+                var delim = 0 - 1;
+                var i = 0;
+                while i < trimmed.len() && delim < 0 {
+                    let b = trimmed.byte_at(i);
+                    if b == 61 || b == 58 {
+                        delim = i;
+                    }
+                    i = i + 1;
+                }
+                if delim < 0 {
+                    return Result::Err("ini: line " + ini_int_to_string(line_no) + ": option without a value delimiter");
+                }
+                let key = ini_lower(&ini_trim(&trimmed.slice(0, delim)));
+                if key.len() == 0 {
+                    return Result::Err("ini: line " + ini_int_to_string(line_no) + ": empty option name");
+                }
+                if ini_entry_index(&ini, current, &key) >= 0 {
+                    return Result::Err("ini: line " + ini_int_to_string(line_no) + ": duplicate option '" + key + "'");
+                }
+                let value = ini_trim(&trimmed.slice(delim + 1, trimmed.len()));
+                ini.entry_section.push(current);
+                ini.entry_key.push(key);
+                ini.entry_value.push(value);
+                last_entry = ini.entry_key.len() - 1;
+                last_indent = ini_indent_of(&line);
+            }
+        }
+        if end >= s.len() {
+            done = true;
+        } else {
+            start = end + 1;
+            if start > s.len() {
+                done = true;
+            }
+        }
+    }
+    return Result::Ok(ini);
+}
+
+fn ini_is_valid(s: &String) -> Bool {
+    return match ini_parse(s) {
+        Ok(v) => true,
+        Err(e) => false,
+    };
+}
+
+// Section names in order, excluding DEFAULT (configparser's
+// sections()).
+fn ini_sections(ini: &Ini) -> List<String> {
+    var out: List<String> = [];
+    var i = 1;
+    while i < ini.sections.len() {
+        out.push(ini.sections[i].slice(0, ini.sections[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+// configparser's has_section: DEFAULT itself reports false.
+fn ini_has_section(ini: &Ini, section: &String) -> Bool {
+    if section == "DEFAULT" {
+        return false;
+    }
+    return ini_section_index(ini, section) >= 0;
+}
+
+fn ini_raw_get(ini: &Ini, section_at: Int, key: &String) -> Option<String> {
+    let at = ini_entry_index(ini, section_at, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(ini.entry_value[at].slice(0, ini.entry_value[at].len()));
+}
+
+// Raw value (no interpolation), falling back to DEFAULT. The key
+// is matched case-insensitively (lower-cased), as configparser.
+fn ini_get(ini: &Ini, section: &String, key: &String) -> Option<String> {
+    let clean_key = ini_lower(&ini_trim(key));
+    let section_at = ini_section_index(ini, section);
+    if section_at < 0 {
+        return Option::None;
+    }
+    match ini_raw_get(ini, section_at, &clean_key) {
+        Some(v) => {
+            return Option::Some(v);
+        },
+        None => {},
+    };
+    if section_at != 0 {
+        return ini_raw_get(ini, 0, &clean_key);
+    }
+    return Option::None;
+}
+
+fn ini_get_or(ini: &Ini, section: &String, key: &String, fallback: &String) -> String {
+    return match ini_get(ini, section, key) {
+        Some(v) => v,
+        None => fallback.slice(0, fallback.len()),
+    };
+}
+
+fn ini_has_option(ini: &Ini, section: &String, key: &String) -> Bool {
+    return match ini_get(ini, section, key) {
+        Some(v) => true,
+        None => false,
+    };
+}
+
+// Option keys visible in a section: its own in order, then DEFAULT
+// keys it does not override. Empty for a missing section.
+fn ini_options(ini: &Ini, section: &String) -> List<String> {
+    var out: List<String> = [];
+    let section_at = ini_section_index(ini, section);
+    if section_at < 0 {
+        return [];
+    }
+    var i = 0;
+    while i < ini.entry_key.len() {
+        if ini.entry_section[i] == section_at {
+            out.push(ini.entry_key[i].slice(0, ini.entry_key[i].len()));
+        }
+        i = i + 1;
+    }
+    if section_at != 0 {
+        var j = 0;
+        while j < ini.entry_key.len() {
+            if ini.entry_section[j] == 0 && ini_entry_index(ini, section_at, &ini.entry_key[j]) < 0 {
+                out.push(ini.entry_key[j].slice(0, ini.entry_key[j].len()));
+            }
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+fn ini_defaults(ini: &Ini) -> List<String> {
+    return ini_options(ini, &"DEFAULT");
+}
+
+fn ini_entry_count(ini: &Ini) -> Int {
+    return ini.entry_key.len();
+}
+
+// Removes an option from that section only (a DEFAULT value of the
+// same name becomes visible again). False if absent.
+fn ini_remove_option(ini: &mut Ini, section: &String, key: &String) -> Bool {
+    let section_at = ini_section_index(ini, section);
+    if section_at < 0 {
+        return false;
+    }
+    let clean_key = ini_lower(&ini_trim(key));
+    let at = ini_entry_index(ini, section_at, &clean_key);
+    if at < 0 {
+        return false;
+    }
+    ini.entry_section.remove(at);
+    ini.entry_key.remove(at);
+    ini.entry_value.remove(at);
+    return true;
+}
+
+// Removes a section and its options. DEFAULT cannot be removed
+// (configparser returns false there too).
+fn ini_remove_section(ini: &mut Ini, section: &String) -> Bool {
+    let section_at = ini_section_index(ini, section);
+    if section_at <= 0 {
+        return false;
+    }
+    var i = ini.entry_key.len() - 1;
+    while i >= 0 {
+        if ini.entry_section[i] == section_at {
+            ini.entry_section.remove(i);
+            ini.entry_key.remove(i);
+            ini.entry_value.remove(i);
+        } else if ini.entry_section[i] > section_at {
+            ini.entry_section[i] = ini.entry_section[i] - 1;
+        }
+        i = i - 1;
+    }
+    ini.sections.remove(section_at);
+    return true;
+}
+
+fn ini_parse_int_text(s: &String) -> Option<Int> {
+    let t = ini_trim(s);
+    if t.len() == 0 {
+        return Option::None;
+    }
+    var i = 0;
+    var negative = false;
+    if t.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    } else if t.byte_at(0) == 43 {
+        i = 1;
+    }
+    if i >= t.len() {
+        return Option::None;
+    }
+    var acc = 0;
+    while i < t.len() {
+        let b = t.byte_at(i);
+        if b < 48 || b > 57 {
+            return Option::None;
+        }
+        let digit = b - 48;
+        if acc < 0 - 922337203685477580 {
+            return Option::None;
+        }
+        if acc == 0 - 922337203685477580 && digit > 8 {
+            return Option::None;
+        }
+        acc = acc * 10 - digit;
+        i = i + 1;
+    }
+    if negative {
+        return Option::Some(acc);
+    }
+    if acc == 0 - 9223372036854775807 - 1 {
+        return Option::None;
+    }
+    return Option::Some(0 - acc);
+}
+
+fn ini_get_int(ini: &Ini, section: &String, key: &String) -> Option<Int> {
+    return match ini_get(ini, section, key) {
+        Some(v) => ini_parse_int_text(&v),
+        None => Option::None,
+    };
+}
+
+fn ini_parse_float_text(s: &String) -> Option<Float> {
+    let t = ini_trim(s);
+    if t.len() == 0 {
+        return Option::None;
+    }
+    let low = ini_lower(&t);
+    if low == "inf" || low == "+inf" || low == "infinity" || low == "+infinity" {
+        return Option::Some(1.0 / 0.0);
+    }
+    if low == "-inf" || low == "-infinity" {
+        return Option::Some(0.0 - 1.0 / 0.0);
+    }
+    if low == "nan" {
+        return Option::Some(0.0 / 0.0);
+    }
+    var i = 0;
+    var negative = false;
+    if t.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    } else if t.byte_at(0) == 43 {
+        i = 1;
+    }
+    var value: Float = 0.0;
+    var digits = 0;
+    var any_nonzero = false;
+    while i < t.len() && t.byte_at(i) >= 48 && t.byte_at(i) <= 57 {
+        if t.byte_at(i) != 48 {
+            any_nonzero = true;
+        }
+        value = value * 10.0 + toFloat(t.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if i < t.len() && t.byte_at(i) == 46 {
+        i = i + 1;
+        var place: Float = 0.1;
+        while i < t.len() && t.byte_at(i) >= 48 && t.byte_at(i) <= 57 {
+            if t.byte_at(i) != 48 {
+                any_nonzero = true;
+            }
+            value = value + toFloat(t.byte_at(i) - 48) * place;
+            place = place / 10.0;
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    if digits == 0 {
+        return Option::None;
+    }
+    if i < t.len() && (t.byte_at(i) == 101 || t.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_negative = false;
+        if i < t.len() && t.byte_at(i) == 45 {
+            exp_negative = true;
+            i = i + 1;
+        } else if i < t.len() && t.byte_at(i) == 43 {
+            i = i + 1;
+        }
+        if i >= t.len() {
+            return Option::None;
+        }
+        var exp = 0;
+        var exp_digits = 0;
+        while i < t.len() && t.byte_at(i) >= 48 && t.byte_at(i) <= 57 {
+            if exp < 100000 {
+                exp = exp * 10 + (t.byte_at(i) - 48);
+            }
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 {
+            return Option::None;
+        }
+        if any_nonzero {
+            var k = 0;
+            while k < exp {
+                if exp_negative {
+                    value = value / 10.0;
+                    if value == 0.0 {
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                } else {
+                    value = value * 10.0;
+                    if value * 2.0 == value {
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+    }
+    if i != t.len() {
+        return Option::None;
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return Option::Some(value);
+}
+
+fn ini_get_float(ini: &Ini, section: &String, key: &String) -> Option<Float> {
+    return match ini_get(ini, section, key) {
+        Some(v) => ini_parse_float_text(&v),
+        None => Option::None,
+    };
+}
+
+// configparser's getboolean spellings, case-insensitive.
+fn ini_get_bool(ini: &Ini, section: &String, key: &String) -> Option<Bool> {
+    var raw = "";
+    match ini_get(ini, section, key) {
+        Some(v) => {
+            raw = v;
+        },
+        None => {
+            return Option::None;
+        },
+    };
+    let t = ini_lower(&ini_trim(&raw));
+    if t == "1" || t == "yes" || t == "true" || t == "on" {
+        return Option::Some(true);
+    }
+    if t == "0" || t == "no" || t == "false" || t == "off" {
+        return Option::Some(false);
+    }
+    return Option::None;
+}
+
+fn ini_interpolate(ini: &Ini, section: &String, value: &String, depth: Int) -> Option<String> {
+    if depth > 10 {
+        return Option::None;
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    var run_start = 0;
+    while i < value.len() {
+        if value.byte_at(i) == 37 {
+            if i + 1 < value.len() && value.byte_at(i + 1) == 37 {
+                if i > run_start {
+                    pieces.push(value.slice(run_start, i));
+                }
+                pieces.push("%");
+                i = i + 2;
+                run_start = i;
+            } else if i + 1 < value.len() && value.byte_at(i + 1) == 40 {
+                var close = 0 - 1;
+                var j = i + 2;
+                while j + 1 < value.len() {
+                    if value.byte_at(j) == 41 && value.byte_at(j + 1) == 115 {
+                        close = j;
+                        j = value.len();
+                    } else {
+                        j = j + 1;
+                    }
+                }
+                if close < 0 {
+                    return Option::None;
+                }
+                let ref_name = value.slice(i + 2, close);
+                if ref_name.len() == 0 {
+                    return Option::None;
+                }
+                var ref_raw = "";
+                match ini_get(ini, section, &ref_name) {
+                    Some(v) => {
+                        ref_raw = v;
+                    },
+                    None => {
+                        return Option::None;
+                    },
+                };
+                var ref_done = "";
+                match ini_interpolate(ini, section, &ref_raw, depth + 1) {
+                    Some(v) => {
+                        ref_done = v;
+                    },
+                    None => {
+                        return Option::None;
+                    },
+                };
+                if i > run_start {
+                    pieces.push(value.slice(run_start, i));
+                }
+                pieces.push(ref_done);
+                i = close + 2;
+                run_start = i;
+            } else {
+                return Option::None;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    if value.len() > run_start {
+        pieces.push(value.slice(run_start, value.len()));
+    }
+    return Option::Some(ini_join_pieces(&pieces));
+}
+
+// Value with BasicInterpolation applied (%(name)s, %%). None when
+// the option is missing, a reference is missing/malformed, or
+// references nest deeper than 10.
+fn ini_get_interpolated(ini: &Ini, section: &String, key: &String) -> Option<String> {
+    var raw = "";
+    match ini_get(ini, section, key) {
+        Some(v) => {
+            raw = v;
+        },
+        None => {
+            return Option::None;
+        },
+    };
+    return ini_interpolate(ini, section, &raw, 0);
+}
+
+fn ini_format_section(ini: &Ini, section_at: Int, pieces: &mut List<String>) -> Unit {
+    pieces.push("[");
+    pieces.push(ini.sections[section_at].slice(0, ini.sections[section_at].len()));
+    pieces.push("]\n");
+    var i = 0;
+    while i < ini.entry_key.len() {
+        if ini.entry_section[i] == section_at {
+            pieces.push(ini.entry_key[i].slice(0, ini.entry_key[i].len()));
+            pieces.push(" = ");
+            // Multi-line values become indented continuation lines.
+            let value = ini.entry_value[i].slice(0, ini.entry_value[i].len());
+            var start = 0;
+            var first = true;
+            var done = false;
+            while !done {
+                var end = start;
+                while end < value.len() && value.byte_at(end) != 10 {
+                    end = end + 1;
+                }
+                if !first {
+                    pieces.push("\n    ");
+                }
+                if end > start {
+                    pieces.push(value.slice(start, end));
+                }
+                first = false;
+                if end >= value.len() {
+                    done = true;
+                } else {
+                    start = end + 1;
+                }
+            }
+            pieces.push("\n");
+        }
+        i = i + 1;
+    }
+}
+
+// Canonical text form: [DEFAULT] first when it has entries, then
+// each section in order, blank line between sections.
+fn ini_format(ini: &Ini) -> String {
+    var pieces: List<String> = [];
+    var wrote = false;
+    var s = 0;
+    while s < ini.sections.len() {
+        var has_entries = false;
+        var i = 0;
+        while i < ini.entry_key.len() {
+            if ini.entry_section[i] == s {
+                has_entries = true;
+            }
+            i = i + 1;
+        }
+        if s > 0 || has_entries {
+            if wrote {
+                pieces.push("\n");
+            }
+            ini_format_section(ini, s, &mut pieces);
+            wrote = true;
+        }
+        s = s + 1;
+    }
+    return ini_join_pieces(&pieces);
+}

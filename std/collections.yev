@@ -1030,3 +1030,73 @@ fn int_ring_clear(r: &mut IntRingBuffer) -> Unit {
     r.head = 0;
     r.size = 0;
 }
+
+// ---------- Functional list helpers (auto-std wave) ----------
+// map/filter/fold/any/all over List<Int> with function values.
+// (Generic versions need the same spelling per element type in
+// Stage 0; Int is the common case, strings are covered by the
+// set/map helpers above.)
+fn list_map_ints(xs: &List<Int>, f: fn(Int) -> Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(f(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn list_filter_ints(xs: &List<Int>, keep: fn(Int) -> Bool) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        if keep(xs[i]) {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn list_fold_ints(xs: &List<Int>, init: Int,
+        f: fn(Int, Int) -> Int) -> Int {
+    var acc = init;
+    var i = 0;
+    while i < xs.len() {
+        acc = f(acc, xs[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+fn list_any_ints(xs: &List<Int>, pred: fn(Int) -> Bool) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if pred(xs[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn list_all_ints(xs: &List<Int>, pred: fn(Int) -> Bool) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if !pred(xs[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Running maximum: out[i] = max(xs[0..=i]); [] for [].
+fn list_running_max_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        if i == 0 || xs[i] > out[i - 1] {
+            out.push(xs[i]);
+        } else {
+            out.push(out[i - 1]);
+        }
+        i = i + 1;
+    }
+    return out;
+}

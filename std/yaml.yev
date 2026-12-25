@@ -1,0 +1,2448 @@
+// YEV standard library: YAML parser and emitter (written in YEV).
+//
+// A documented subset of YAML 1.2 (core schema), verified against
+// PyYAML where the two agree (tests/auto2_std). Supported:
+//   * Block mappings and sequences by indentation (spaces only),
+//     including sequences at the same indent as their mapping key,
+//     sequences of mappings ("- name: x"), nested sequences
+//     ("- - item"), and explicit keys ("? key" / ": value").
+//   * Flow sequences/mappings ([a, b], {k: v}), nested, spanning
+//     multiple lines; flow mapping values may be omitted ({k}).
+//   * Plain, single-quoted ('' escape) and double-quoted scalars
+//     (escapes \" \\ \n \t \r \0 \a \b \v \f \e \/ \xXX \uXXXX
+//     \UXXXXXXXX), multi-line plain folding and multi-line quoted
+//     folding, and literal/folded block scalars (|, >) with
+//     chomping (+/-) and explicit indentation indicators.
+//   * Core-schema typing of plain scalars: null (~, null, empty),
+//     true/false, decimal/0x/0o integers with underscores, floats
+//     (including 1e6, .5, 5., .inf, -.inf, .nan). Quoted scalars
+//     are always strings.
+//   * Anchors (&a), aliases (*a), merge keys (<<: *a and
+//     <<: [*a, *b]; explicit keys win), core tags
+//     (!!str/!!int/!!float/!!bool/!!null), comments, and
+//     multi-document streams (--- / ...) via yaml_parse_all.
+//   * Non-string mapping keys (integers, booleans, flow
+//     collections) are preserved as YamlValue keys.
+//   * yaml_dump emits canonical block style; strings that would
+//     re-parse as another type are quoted, so dump/parse
+//     round-trips. Anchors are expanded, not preserved.
+//
+// Documented limits/differences:
+//   * YAML 1.2 core schema, not YAML 1.1: yes/no/on/off are plain
+//     strings, 0777 is decimal 777 (not octal), 0o17 is 17,
+//     sexagesimal numbers (12:34:56) and timestamps (2026-12-25)
+//     are strings. PyYAML (1.1) resolves those differently.
+//   * Duplicate mapping keys are an error (PyYAML keeps the last).
+//   * Directives (%YAML, %TAG), non-core tags, complex keys
+//     spanning multiple lines, single-pair flow mappings inside
+//     flow sequences ([a: b]), and recursive anchor structures
+//     are not supported and are errors, never silent misreads.
+//   * Integers must fit in Int; nesting depth is capped at 128.
+//   * Tab characters may not be used for indentation.
+const YAML_NULL: Int = 0;
+
+const YAML_BOOL: Int = 1;
+
+const YAML_INT: Int = 2;
+
+const YAML_FLOAT: Int = 3;
+
+const YAML_STRING: Int = 4;
+
+const YAML_SEQ: Int = 5;
+
+const YAML_MAP: Int = 6;
+
+struct YamlValue {
+    kind: Int,
+    b: Bool,
+    i: Int,
+    f: Float,
+    s: String,
+    items: List<YamlValue>,
+    keys: List<YamlValue>,
+}
+
+fn yaml_make(kind: Int) -> YamlValue {
+    return YamlValue { kind: kind, b: false, i: 0, f: 0.0, s: "", items: [], keys: [] };
+}
+
+fn yaml_null() -> YamlValue {
+    return yaml_make(YAML_NULL);
+}
+
+fn yaml_bool(value: Bool) -> YamlValue {
+    var v = yaml_make(YAML_BOOL);
+    v.b = value;
+    return v;
+}
+
+fn yaml_int(value: Int) -> YamlValue {
+    var v = yaml_make(YAML_INT);
+    v.i = value;
+    return v;
+}
+
+fn yaml_float(value: Float) -> YamlValue {
+    var v = yaml_make(YAML_FLOAT);
+    v.f = value;
+    return v;
+}
+
+fn yaml_string(value: &String) -> YamlValue {
+    var v = yaml_make(YAML_STRING);
+    v.s = value.slice(0, value.len());
+    return v;
+}
+
+fn yaml_seq() -> YamlValue {
+    return yaml_make(YAML_SEQ);
+}
+
+fn yaml_map() -> YamlValue {
+    return yaml_make(YAML_MAP);
+}
+
+fn yaml_clone(v: &YamlValue) -> YamlValue {
+    var out = YamlValue { kind: v.kind, b: v.b, i: v.i, f: v.f, s: v.s.slice(0, v.s.len()), items: [], keys: [] };
+    var i = 0;
+    while i < v.items.len() {
+        out.items.push(yaml_clone(&v.items[i]));
+        i = i + 1;
+    }
+    var k = 0;
+    while k < v.keys.len() {
+        out.keys.push(yaml_clone(&v.keys[k]));
+        k = k + 1;
+    }
+    return out;
+}
+
+fn yaml_kind_name(kind: Int) -> String {
+    if kind == YAML_NULL {
+        return "null";
+    }
+    if kind == YAML_BOOL {
+        return "bool";
+    }
+    if kind == YAML_INT {
+        return "int";
+    }
+    if kind == YAML_FLOAT {
+        return "float";
+    }
+    if kind == YAML_STRING {
+        return "string";
+    }
+    if kind == YAML_SEQ {
+        return "sequence";
+    }
+    if kind == YAML_MAP {
+        return "mapping";
+    }
+    return "unknown";
+}
+
+fn yaml_is_null(v: &YamlValue) -> Bool {
+    return v.kind == YAML_NULL;
+}
+
+fn yaml_join_pieces(parts: &List<String>) -> String {
+    var cur: List<String> = [];
+    var ci = 0;
+    while ci < parts.len() {
+        cur.push(parts[ci].slice(0, parts[ci].len()));
+        ci = ci + 1;
+    }
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+fn yaml_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9;
+}
+
+fn yaml_trim(s: &String) -> String {
+    var start = 0;
+    while start < s.len() && (s.byte_at(start) == 32 || s.byte_at(start) == 9 || s.byte_at(start) == 13) {
+        start = start + 1;
+    }
+    var end = s.len();
+    while end > start && (s.byte_at(end - 1) == 32 || s.byte_at(end - 1) == 9 || s.byte_at(end - 1) == 13) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+fn yaml_int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var out = "";
+    var x = n;
+    while x != 0 {
+        var d = x % 10;
+        if d < 0 {
+            d = 0 - d;
+        }
+        out = digits.slice(d, d + 1) + out;
+        x = x / 10;
+    }
+    if n < 0 {
+        out = "-" + out;
+    }
+    return out;
+}
+
+fn yaml_is_nan(x: Float) -> Bool {
+    return x != x || x < 0.0 && x * 2.0 == x && 1.0 / x < 0.0;
+}
+
+// Decimal text for a float; not a shortest round-trip form (up to
+// 10 fractional digits), but always re-parses as a YAML float.
+fn yaml_float_to_string(x: Float) -> String {
+    if yaml_is_nan(x) {
+        return ".nan";
+    }
+    if x > 0.0 && x * 2.0 == x {
+        return ".inf";
+    }
+    if x < 0.0 && x * 2.0 == x {
+        return "-.inf";
+    }
+    if x == 0.0 {
+        if 1.0 / x < 0.0 {
+            return "-0.0";
+        }
+        return "0.0";
+    }
+    var negative = false;
+    var ax = x;
+    if x < 0.0 {
+        negative = true;
+        ax = 0.0 - x;
+    }
+    if ax >= 10000000000000000.0 || ax < 0.0001 {
+        var exp = 0;
+        var mantissa = ax;
+        while mantissa >= 10.0 {
+            mantissa = mantissa / 10.0;
+            exp = exp + 1;
+        }
+        while mantissa < 1.0 {
+            mantissa = mantissa * 10.0;
+            exp = exp - 1;
+        }
+        var mantissa_text = yaml_float_to_string(mantissa);
+        if mantissa_text == "10.0" {
+            mantissa_text = "1.0";
+            exp = exp + 1;
+        }
+        var sci = "";
+        if negative {
+            sci = "-";
+        }
+        return sci + mantissa_text + "e" + yaml_int_to_string(exp);
+    }
+    var int_part = toInt(ax);
+    var frac = ax - toFloat(int_part);
+    var frac_digits: List<Int> = [];
+    var i = 0;
+    while i < 11 {
+        frac = frac * 10.0;
+        var d = toInt(frac);
+        if d < 0 {
+            d = 0;
+        }
+        if d > 9 {
+            d = 9;
+        }
+        frac_digits.push(d);
+        frac = frac - toFloat(d);
+        i = i + 1;
+    }
+    if frac_digits[10] >= 5 {
+        var pos = 9;
+        var carry = 1;
+        while pos >= 0 && carry == 1 {
+            if frac_digits[pos] == 9 {
+                frac_digits[pos] = 0;
+                pos = pos - 1;
+            } else {
+                frac_digits[pos] = frac_digits[pos] + 1;
+                carry = 0;
+            }
+        }
+        if carry == 1 {
+            int_part = int_part + 1;
+        }
+    }
+    var last = 9;
+    while last >= 0 && frac_digits[last] == 0 {
+        last = last - 1;
+    }
+    var out = "";
+    if negative {
+        out = "-";
+    }
+    out = out + yaml_int_to_string(int_part) + ".";
+    if last < 0 {
+        out = out + "0";
+    } else {
+        let digits = "0123456789";
+        var j = 0;
+        while j <= last {
+            out = out + digits.slice(frac_digits[j], frac_digits[j] + 1);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+fn yaml_codepoint_string(cp: Int) -> String {
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    if cp < 2048 {
+        return byte_string(192 + cp / 64) + byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return byte_string(224 + cp / 4096) + byte_string(128 + cp / 64 % 64) + byte_string(128 + cp % 64);
+    }
+    return byte_string(240 + cp / 262144) + byte_string(128 + cp / 4096 % 64) + byte_string(128 + cp / 64 % 64) + byte_string(128 + cp % 64);
+}
+
+// Deep equality. Mappings compare order-insensitively; NaN equals
+// NaN here (so parsed documents can be compared in tests).
+fn yaml_equals(a: &YamlValue, b: &YamlValue) -> Bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == YAML_NULL {
+        return true;
+    }
+    if a.kind == YAML_BOOL {
+        return a.b == b.b;
+    }
+    if a.kind == YAML_INT {
+        return a.i == b.i;
+    }
+    if a.kind == YAML_FLOAT {
+        if yaml_is_nan(a.f) && yaml_is_nan(b.f) {
+            return true;
+        }
+        return a.f == b.f;
+    }
+    if a.kind == YAML_STRING {
+        return a.s == b.s;
+    }
+    if a.kind == YAML_SEQ {
+        if a.items.len() != b.items.len() {
+            return false;
+        }
+        var i = 0;
+        while i < a.items.len() {
+            if !yaml_equals(&a.items[i], &b.items[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if a.keys.len() != b.keys.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.keys.len() {
+        var found = false;
+        var j = 0;
+        while j < b.keys.len() {
+            if yaml_equals(&a.keys[i], &b.keys[j]) {
+                if !yaml_equals(&a.items[i], &b.items[j]) {
+                    return false;
+                }
+                found = true;
+            }
+            j = j + 1;
+        }
+        if !found {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Index of a mapping key equal to `key`, or -1.
+fn yaml_map_index(v: &YamlValue, key: &YamlValue) -> Int {
+    if v.kind != YAML_MAP {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < v.keys.len() {
+        if yaml_equals(&v.keys[i], key) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Builder API: put replaces an existing key.
+fn yaml_map_put(v: &mut YamlValue, key: &String, value: YamlValue) -> Bool {
+    if v.kind != YAML_MAP {
+        return false;
+    }
+    let key_value = yaml_string(key);
+    let at = yaml_map_index(v, &key_value);
+    if at >= 0 {
+        v.items[at] = value;
+    } else {
+        v.keys.push(key_value);
+        v.items.push(value);
+    }
+    return true;
+}
+
+fn yaml_seq_push(v: &mut YamlValue, value: YamlValue) -> Bool {
+    if v.kind != YAML_SEQ {
+        return false;
+    }
+    v.items.push(value);
+    return true;
+}
+
+fn yaml_get(v: &YamlValue, key: &String) -> Option<YamlValue> {
+    let key_value = yaml_string(key);
+    let at = yaml_map_index(v, &key_value);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(yaml_clone(&v.items[at]));
+}
+
+fn yaml_parse_index_text(s: &String) -> Int {
+    if s.len() == 0 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        if value > 1000000000 {
+            return 0 - 1;
+        }
+        i = i + 1;
+    }
+    return value;
+}
+
+// Dotted path lookup "a.b.0.c": mapping segments match string keys
+// first, then integer keys; sequence segments are decimal indices.
+fn yaml_get_path(v: &YamlValue, path: &String) -> Option<YamlValue> {
+    var cur = yaml_clone(v);
+    if path.len() == 0 {
+        return Option::Some(yaml_clone(&cur));
+    }
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 46 {
+            let segment = path.slice(start, i);
+            var next = yaml_null();
+            var found = false;
+            if cur.kind == YAML_SEQ {
+                let at = yaml_parse_index_text(&segment);
+                if at >= 0 && at < cur.items.len() {
+                    next = yaml_clone(&cur.items[at]);
+                    found = true;
+                }
+            } else if cur.kind == YAML_MAP {
+                match yaml_get(&cur, &segment) {
+                    Some(got) => {
+                        next = got;
+                        found = true;
+                    },
+                    None => {
+                        let as_int = yaml_parse_index_text(&segment);
+                        if as_int >= 0 {
+                            let key_value = yaml_int(as_int);
+                            let at = yaml_map_index(&cur, &key_value);
+                            if at >= 0 {
+                                next = yaml_clone(&cur.items[at]);
+                                found = true;
+                            }
+                        }
+                    },
+                };
+            }
+            if !found {
+                return Option::None;
+            }
+            cur = next;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(yaml_clone(&cur));
+}
+
+// String keys of a mapping, in order (non-string keys skipped).
+fn yaml_keys(v: &YamlValue) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < v.keys.len() {
+        if v.keys[i].kind == YAML_STRING {
+            out.push(v.keys[i].s.slice(0, v.keys[i].s.len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn yaml_as_string(v: &YamlValue) -> Option<String> {
+    if v.kind != YAML_STRING {
+        return Option::None;
+    }
+    return Option::Some(v.s.slice(0, v.s.len()));
+}
+
+fn yaml_as_int(v: &YamlValue) -> Option<Int> {
+    if v.kind != YAML_INT {
+        return Option::None;
+    }
+    return Option::Some(v.i);
+}
+
+fn yaml_as_float(v: &YamlValue) -> Option<Float> {
+    if v.kind == YAML_FLOAT {
+        return Option::Some(v.f);
+    }
+    if v.kind == YAML_INT {
+        return Option::Some(toFloat(v.i));
+    }
+    return Option::None;
+}
+
+fn yaml_as_bool(v: &YamlValue) -> Option<Bool> {
+    if v.kind != YAML_BOOL {
+        return Option::None;
+    }
+    return Option::Some(v.b);
+}
+
+// --- Plain scalar resolution (YAML 1.2 core schema) ---
+fn yaml_lower_ascii(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    var run_start = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            if i > run_start {
+                pieces.push(s.slice(run_start, i));
+            }
+            pieces.push(byte_string(b + 32));
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if s.len() > run_start {
+        pieces.push(s.slice(run_start, s.len()));
+    }
+    return yaml_join_pieces(&pieces);
+}
+
+fn yaml_digit_value(b: Int, radix: Int) -> Int {
+    var d = 0 - 1;
+    if b >= 48 && b <= 57 {
+        d = b - 48;
+    } else if b >= 97 && b <= 102 {
+        d = b - 87;
+    } else if b >= 65 && b <= 70 {
+        d = b - 55;
+    }
+    if d >= radix {
+        return 0 - 1;
+    }
+    return d;
+}
+
+// Parses an integer body in radix 8/10/16 (underscores allowed
+// between digits). Accumulates negatively so Int::MIN is reachable;
+// None on bad digits or overflow.
+fn yaml_parse_int_radix(body: &String, radix: Int, negative: Bool) -> Option<Int> {
+    if body.len() == 0 {
+        return Option::None;
+    }
+    var acc = 0;
+    var digits = 0;
+    var prev_underscore = true;
+    var i = 0;
+    while i < body.len() {
+        let b = body.byte_at(i);
+        if b == 95 {
+            if prev_underscore {
+                return Option::None;
+            }
+            prev_underscore = true;
+        } else {
+            let d = yaml_digit_value(b, radix);
+            if d < 0 {
+                return Option::None;
+            }
+            // acc = acc * radix - d must stay >= Int::MIN.
+            if acc < (0 - 9223372036854775807 - 1 + d) / radix {
+                return Option::None;
+            }
+            acc = acc * radix - d;
+            digits = digits + 1;
+            prev_underscore = false;
+        }
+        i = i + 1;
+    }
+    if digits == 0 || prev_underscore {
+        return Option::None;
+    }
+    if negative {
+        return Option::Some(acc);
+    }
+    if acc == 0 - 9223372036854775807 - 1 {
+        return Option::None;
+    }
+    return Option::Some(0 - acc);
+}
+
+fn yaml_resolve_int(text: &String) -> Option<Int> {
+    var body = text.slice(0, text.len());
+    var negative = false;
+    if body.len() > 0 && (body.byte_at(0) == 45 || body.byte_at(0) == 43) {
+        negative = body.byte_at(0) == 45;
+        body = body.slice(1, body.len());
+    }
+    if body.len() > 2 && body.byte_at(0) == 48 && (body.byte_at(1) == 120 || body.byte_at(1) == 88) {
+        return yaml_parse_int_radix(&body.slice(2, body.len()), 16, negative);
+    }
+    if body.len() > 2 && body.byte_at(0) == 48 && (body.byte_at(1) == 111 || body.byte_at(1) == 79) {
+        return yaml_parse_int_radix(&body.slice(2, body.len()), 8, negative);
+    }
+    return yaml_parse_int_radix(&body, 10, negative);
+}
+
+fn yaml_resolve_float(text: &String) -> Option<Float> {
+    let low = yaml_lower_ascii(text);
+    if low == ".inf" || low == "+.inf" {
+        return Option::Some(1.0 / 0.0);
+    }
+    if low == "-.inf" {
+        return Option::Some(0.0 - 1.0 / 0.0);
+    }
+    if low == ".nan" {
+        return Option::Some(0.0 / 0.0);
+    }
+    // Core schema: [-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?
+    // with at least a dot or an exponent (else it is an integer),
+    // underscores allowed between digits.
+    var i = 0;
+    var negative = false;
+    if i < text.len() && (text.byte_at(i) == 45 || text.byte_at(i) == 43) {
+        negative = text.byte_at(i) == 45;
+        i = i + 1;
+    }
+    var value: Float = 0.0;
+    var int_digits = 0;
+    var any_nonzero = false;
+    var prev_underscore = true;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b >= 48 && b <= 57 {
+            if b != 48 {
+                any_nonzero = true;
+            }
+            value = value * 10.0 + toFloat(b - 48);
+            int_digits = int_digits + 1;
+            prev_underscore = false;
+            i = i + 1;
+        } else if b == 95 && !prev_underscore && int_digits > 0 {
+            prev_underscore = true;
+            i = i + 1;
+        } else {
+            i = text.len() + 1;
+        }
+    }
+    if prev_underscore && int_digits > 0 {
+        return Option::None;
+    }
+    i = 0;
+    if i < text.len() && (text.byte_at(i) == 45 || text.byte_at(i) == 43) {
+        i = i + 1;
+    }
+    while i < text.len() && (text.byte_at(i) >= 48 && text.byte_at(i) <= 57 || text.byte_at(i) == 95) {
+        i = i + 1;
+    }
+    var has_dot = false;
+    var frac_digits = 0;
+    if i < text.len() && text.byte_at(i) == 46 {
+        has_dot = true;
+        i = i + 1;
+        var place: Float = 0.1;
+        var prev_us = true;
+        while i < text.len() {
+            let b = text.byte_at(i);
+            if b >= 48 && b <= 57 {
+                if b != 48 {
+                    any_nonzero = true;
+                }
+                value = value + toFloat(b - 48) * place;
+                place = place / 10.0;
+                frac_digits = frac_digits + 1;
+                prev_us = false;
+                i = i + 1;
+            } else if b == 95 && !prev_us {
+                prev_us = true;
+                i = i + 1;
+            } else {
+                i = text.len() + 1;
+            }
+        }
+        if prev_us && frac_digits > 0 {
+            return Option::None;
+        }
+        i = 0;
+        if i < text.len() && (text.byte_at(i) == 45 || text.byte_at(i) == 43) {
+            i = i + 1;
+        }
+        while i < text.len() && (text.byte_at(i) >= 48 && text.byte_at(i) <= 57 || text.byte_at(i) == 95) {
+            i = i + 1;
+        }
+        i = i + 1;
+        while i < text.len() && (text.byte_at(i) >= 48 && text.byte_at(i) <= 57 || text.byte_at(i) == 95) {
+            i = i + 1;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return Option::None;
+    }
+    var has_exp = false;
+    if i < text.len() && (text.byte_at(i) == 101 || text.byte_at(i) == 69) {
+        has_exp = true;
+        i = i + 1;
+        var exp_negative = false;
+        if i < text.len() && (text.byte_at(i) == 45 || text.byte_at(i) == 43) {
+            exp_negative = text.byte_at(i) == 45;
+            i = i + 1;
+        }
+        var exp = 0;
+        var exp_digits = 0;
+        while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
+            if exp < 100000 {
+                exp = exp * 10 + (text.byte_at(i) - 48);
+            }
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 {
+            return Option::None;
+        }
+        if any_nonzero {
+            var k = 0;
+            while k < exp {
+                if exp_negative {
+                    value = value / 10.0;
+                    if value == 0.0 {
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                } else {
+                    value = value * 10.0;
+                    if value * 2.0 == value {
+                        k = exp;
+                    } else {
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+    }
+    if i != text.len() {
+        return Option::None;
+    }
+    if !has_dot && !has_exp {
+        return Option::None;
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return Option::Some(value);
+}
+
+fn yaml_resolve_plain(text: &String) -> YamlValue {
+    if text.len() == 0 || text == "~" || text == "null" || text == "Null" || text == "NULL" {
+        return yaml_null();
+    }
+    if text == "true" || text == "True" || text == "TRUE" {
+        return yaml_bool(true);
+    }
+    if text == "false" || text == "False" || text == "FALSE" {
+        return yaml_bool(false);
+    }
+    match yaml_resolve_int(text) {
+        Some(n) => {
+            return yaml_int(n);
+        },
+        None => {},
+    };
+    match yaml_resolve_float(text) {
+        Some(x) => {
+            return yaml_float(x);
+        },
+        None => {},
+    };
+    return yaml_string(text);
+}
+
+// Would this plain text resolve to a non-string? Used by the
+// emitter to decide quoting.
+fn yaml_plain_resolves_non_string(text: &String) -> Bool {
+    return yaml_resolve_plain(text).kind != YAML_STRING;
+}
+
+// --- Parser ---
+struct YamlParser {
+    raw: List<String>,
+    pos: Int,
+    anchor_names: List<String>,
+    anchor_values: List<YamlValue>,
+    error: String,
+}
+
+struct YamlFlow {
+    text: String,
+    pos: Int,
+}
+
+fn yaml_split_lines(s: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 10 {
+            var line = s.slice(start, i);
+            if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
+                line = line.slice(0, line.len() - 1);
+            }
+            out.push(line);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < s.len() {
+        var line = s.slice(start, s.len());
+        if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
+            line = line.slice(0, line.len() - 1);
+        }
+        out.push(line);
+    } else if s.len() == 0 {
+        out.push("");
+    }
+    return out;
+}
+
+// Indent in spaces, or -1 when a tab is used for indentation.
+fn yaml_line_indent(line: &String) -> Int {
+    var i = 0;
+    while i < line.len() {
+        let b = line.byte_at(i);
+        if b == 32 {
+            i = i + 1;
+        } else if b == 9 {
+            return 0 - 1;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+
+fn yaml_quote_opens(text: &String, at: Int) -> Bool {
+    if at == 0 {
+        return true;
+    }
+    let prev = text.byte_at(at - 1);
+    return prev == 32 || prev == 9 || prev == 91 || prev == 123 || prev == 44 || prev == 58 || prev == 45 || prev == 63;
+}
+
+// Strips a trailing comment: # at the start or after whitespace,
+// outside quoted scalars. Apostrophes inside plain words (it's)
+// do not open a quoted scalar.
+fn yaml_strip_comment(text: &String) -> String {
+    var in_single = false;
+    var in_double = false;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if in_single {
+            if b == 39 {
+                if i + 1 < text.len() && text.byte_at(i + 1) == 39 {
+                    i = i + 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == 92 {
+                i = i + 1;
+            } else if b == 34 {
+                in_double = false;
+            }
+        } else if b == 39 && yaml_quote_opens(text, i) {
+            in_single = true;
+        } else if b == 34 && yaml_quote_opens(text, i) {
+            in_double = true;
+        } else if b == 35 && (i == 0 || text.byte_at(i - 1) == 32 || text.byte_at(i - 1) == 9) {
+            return yaml_trim(&text.slice(0, i));
+        }
+        i = i + 1;
+    }
+    return yaml_trim(text);
+}
+
+fn yaml_line_content(line: &String) -> String {
+    return yaml_strip_comment(line);
+}
+
+fn yaml_is_doc_marker(content: &String) -> Bool {
+    return content == "---" || content == "..." || content.len() > 4 && content.slice(0, 4) == "--- " || content.len() > 4 && content.slice(0, 4) == "... ";
+}
+
+// Index of the next significant (non-blank, non-comment) line at
+// or after p.pos, or -1. Sets p.error on tab indentation.
+fn yaml_peek(p: &mut YamlParser) -> Int {
+    var i = p.pos;
+    while i < p.raw.len() {
+        let content = yaml_line_content(&p.raw[i]);
+        if content.len() > 0 {
+            if yaml_line_indent(&p.raw[i]) < 0 {
+                p.error = "yaml: line " + yaml_int_to_string(i + 1) + ": tab used for indentation";
+                return 0 - 1;
+            }
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn yaml_anchor_set(p: &mut YamlParser, name: &String, value: &YamlValue) -> Unit {
+    var i = 0;
+    while i < p.anchor_names.len() {
+        if p.anchor_names[i] == name {
+            p.anchor_values[i] = yaml_clone(value);
+            return;
+        }
+        i = i + 1;
+    }
+    p.anchor_names.push(name.slice(0, name.len()));
+    p.anchor_values.push(yaml_clone(value));
+}
+
+fn yaml_anchor_get(p: &YamlParser, name: &String) -> Option<YamlValue> {
+    var i = 0;
+    while i < p.anchor_names.len() {
+        if p.anchor_names[i] == name {
+            return Option::Some(yaml_clone(&p.anchor_values[i]));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn yaml_name_char(b: Int) -> Bool {
+    return b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b == 45;
+}
+
+fn yaml_flow_skip(f: &mut YamlFlow) -> Unit {
+    while f.pos < f.text.len() && yaml_is_space(f.text.byte_at(f.pos)) {
+        f.pos = f.pos + 1;
+    }
+}
+
+fn yaml_parse_single_quoted(p: &mut YamlParser, f: &mut YamlFlow) -> YamlValue {
+    // f.pos is at the opening quote.
+    f.pos = f.pos + 1;
+    var pieces: List<String> = [];
+    var run_start = f.pos;
+    while f.pos < f.text.len() {
+        if f.text.byte_at(f.pos) == 39 {
+            if f.pos + 1 < f.text.len() && f.text.byte_at(f.pos + 1) == 39 {
+                if f.pos > run_start {
+                    pieces.push(f.text.slice(run_start, f.pos));
+                }
+                pieces.push("'");
+                f.pos = f.pos + 2;
+                run_start = f.pos;
+            } else {
+                if f.pos > run_start {
+                    pieces.push(f.text.slice(run_start, f.pos));
+                }
+                f.pos = f.pos + 1;
+                return yaml_string(&yaml_join_pieces(&pieces));
+            }
+        } else {
+            f.pos = f.pos + 1;
+        }
+    }
+    p.error = "yaml: unterminated single-quoted scalar";
+    return yaml_null();
+}
+
+fn yaml_hex_digit(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+fn yaml_parse_double_quoted(p: &mut YamlParser, f: &mut YamlFlow) -> YamlValue {
+    f.pos = f.pos + 1;
+    var pieces: List<String> = [];
+    var run_start = f.pos;
+    while f.pos < f.text.len() {
+        let b = f.text.byte_at(f.pos);
+        if b == 34 {
+            if f.pos > run_start {
+                pieces.push(f.text.slice(run_start, f.pos));
+            }
+            f.pos = f.pos + 1;
+            return yaml_string(&yaml_join_pieces(&pieces));
+        }
+        if b == 92 {
+            if f.pos > run_start {
+                pieces.push(f.text.slice(run_start, f.pos));
+            }
+            if f.pos + 1 >= f.text.len() {
+                p.error = "yaml: unterminated escape in double-quoted scalar";
+                return yaml_null();
+            }
+            let esc = f.text.byte_at(f.pos + 1);
+            var simple = 0 - 1;
+            if esc == 48 {
+                simple = 0;
+            }
+            if esc == 97 {
+                simple = 7;
+            }
+            if esc == 98 {
+                simple = 8;
+            }
+            if esc == 116 {
+                simple = 9;
+            }
+            if esc == 110 {
+                simple = 10;
+            }
+            if esc == 118 {
+                simple = 11;
+            }
+            if esc == 102 {
+                simple = 12;
+            }
+            if esc == 114 {
+                simple = 13;
+            }
+            if esc == 101 {
+                simple = 27;
+            }
+            if esc == 32 {
+                simple = 32;
+            }
+            if esc == 34 {
+                simple = 34;
+            }
+            if esc == 47 {
+                simple = 47;
+            }
+            if esc == 92 {
+                simple = 92;
+            }
+            if esc == 95 {
+                simple = 160;
+            }
+            if simple >= 0 {
+                pieces.push(yaml_codepoint_string(simple));
+                f.pos = f.pos + 2;
+            } else if esc == 120 || esc == 117 || esc == 85 {
+                var count = 2;
+                if esc == 117 {
+                    count = 4;
+                }
+                if esc == 85 {
+                    count = 8;
+                }
+                var cp = 0;
+                var ok = true;
+                var k = 0;
+                while k < count {
+                    let at = f.pos + 2 + k;
+                    if at >= f.text.len() {
+                        ok = false;
+                    } else {
+                        let d = yaml_hex_digit(f.text.byte_at(at));
+                        if d < 0 {
+                            ok = false;
+                        } else {
+                            cp = cp * 16 + d;
+                        }
+                    }
+                    k = k + 1;
+                }
+                if !ok || cp > 1114111 || cp >= 55296 && cp <= 57343 {
+                    p.error = "yaml: invalid unicode escape";
+                    return yaml_null();
+                }
+                pieces.push(yaml_codepoint_string(cp));
+                f.pos = f.pos + 2 + count;
+            } else {
+                p.error = "yaml: unknown escape in double-quoted scalar";
+                return yaml_null();
+            }
+            run_start = f.pos;
+        } else {
+            f.pos = f.pos + 1;
+        }
+    }
+    p.error = "yaml: unterminated double-quoted scalar";
+    return yaml_null();
+}
+
+fn yaml_plain_first_ok(text: &String) -> Bool {
+    if text.len() == 0 {
+        return false;
+    }
+    let b = text.byte_at(0);
+    // Indicator characters that may not start a plain scalar.
+    if b == 33 || b == 38 || b == 42 || b == 91 || b == 93 || b == 123 || b == 125 || b == 44 || b == 35 || b == 124 || b == 62 || b == 64 || b == 96 || b == 34 || b == 39 || b == 37 {
+        return false;
+    }
+    if (b == 45 || b == 63 || b == 58) && (text.len() == 1 || text.byte_at(1) == 32 || text.byte_at(1) == 9) {
+        return false;
+    }
+    return true;
+}
+
+fn yaml_validate_plain(p: &mut YamlParser, text: &String) -> Bool {
+    if !yaml_plain_first_ok(text) {
+        p.error = "yaml: plain scalar may not start with '" + text.slice(0, 1) + "'";
+        return false;
+    }
+    var i = 0;
+    while i + 1 < text.len() {
+        if text.byte_at(i) == 58 && (text.byte_at(i + 1) == 32 || text.byte_at(i + 1) == 9) {
+            p.error = "yaml: plain scalar contains ': '";
+            return false;
+        }
+        i = i + 1;
+    }
+    if text.len() > 0 && text.byte_at(text.len() - 1) == 58 {
+        p.error = "yaml: plain scalar may not end with ':'";
+        return false;
+    }
+    if text == "---" || text == "..." {
+        p.error = "yaml: plain scalar may not be a document marker";
+        return false;
+    }
+    return true;
+}
+
+// Merges `source` (a mapping) into `target`: keys already present
+// in target win. Returns false when source is not a mapping.
+fn yaml_merge_into(target: &mut YamlValue, source: &YamlValue) -> Bool {
+    if source.kind != YAML_MAP {
+        return false;
+    }
+    var i = 0;
+    while i < source.keys.len() {
+        if yaml_map_index(target, &source.keys[i]) < 0 {
+            target.keys.push(yaml_clone(&source.keys[i]));
+            target.items.push(yaml_clone(&source.items[i]));
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn yaml_apply_merge(p: &mut YamlParser, target: &mut YamlValue, value: &YamlValue) -> Unit {
+    if value.kind == YAML_MAP {
+        yaml_merge_into(target, value);
+    } else if value.kind == YAML_SEQ {
+        var i = 0;
+        while i < value.items.len() {
+            if !yaml_merge_into(target, &value.items[i]) {
+                p.error = "yaml: merge key sequence must hold mappings";
+                return;
+            }
+            i = i + 1;
+        }
+    } else {
+        p.error = "yaml: merge key value must be a mapping or sequence";
+    }
+}
+
+fn yaml_is_merge_key(key: &YamlValue) -> Bool {
+    return key.kind == YAML_STRING && key.s == "<<";
+}
+
+// Inserts into a mapping under construction, enforcing unique keys
+// and collecting merge sources for later application.
+fn yaml_map_insert(p: &mut YamlParser, map: &mut YamlValue, merges: &mut List<YamlValue>, key: YamlValue, value: YamlValue) -> Unit {
+    if yaml_is_merge_key(&key) {
+        merges.push(yaml_clone(&value));
+        return;
+    }
+    if yaml_map_index(map, &key) >= 0 {
+        p.error = "yaml: duplicate mapping key";
+        return;
+    }
+    map.keys.push(key);
+    map.items.push(value);
+}
+
+fn yaml_finish_map(p: &mut YamlParser, map: &mut YamlValue, merges: &List<YamlValue>) -> Unit {
+    var i = 0;
+    while i < merges.len() {
+        yaml_apply_merge(p, map, &merges[i]);
+        if p.error.len() > 0 {
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+// Parses one inline/flow value from f. When in_flow is false the
+// value runs to the end of the text (a block-context scalar, which
+// may contain commas and brackets); when true it stops at flow
+// delimiters. Trailing junk is the caller's to reject.
+fn yaml_parse_flow_value(p: &mut YamlParser, f: &mut YamlFlow, in_flow: Bool, depth: Int) -> YamlValue {
+    if depth > 128 {
+        p.error = "yaml: nesting deeper than 128";
+        return yaml_null();
+    }
+    yaml_flow_skip(f);
+    if f.pos >= f.text.len() {
+        p.error = "yaml: expected a value";
+        return yaml_null();
+    }
+    let b = f.text.byte_at(f.pos);
+    if b == 38 {
+        // Anchor: &name value
+        f.pos = f.pos + 1;
+        let name_start = f.pos;
+        while f.pos < f.text.len() && yaml_name_char(f.text.byte_at(f.pos)) {
+            f.pos = f.pos + 1;
+        }
+        if f.pos == name_start {
+            p.error = "yaml: anchor without a name";
+            return yaml_null();
+        }
+        let name = f.text.slice(name_start, f.pos);
+        let value = yaml_parse_flow_value(p, f, in_flow, depth + 1);
+        if p.error.len() == 0 {
+            yaml_anchor_set(p, &name, &value);
+        }
+        return value;
+    }
+    if b == 33 {
+        // Tag: !!str etc. Only core tags are supported.
+        let tag_start = f.pos;
+        while f.pos < f.text.len() && !yaml_is_space(f.text.byte_at(f.pos)) {
+            f.pos = f.pos + 1;
+        }
+        let tag = f.text.slice(tag_start, f.pos);
+        if tag != "!!str" && tag != "!!int" && tag != "!!float" && tag != "!!bool" && tag != "!!null" {
+            p.error = "yaml: unsupported tag '" + tag + "'";
+            return yaml_null();
+        }
+        yaml_flow_skip(f);
+        if tag == "!!str" && f.pos < f.text.len() && f.text.byte_at(f.pos) != 39 && f.text.byte_at(f.pos) != 34 && f.text.byte_at(f.pos) != 91 && f.text.byte_at(f.pos) != 123 {
+            let raw_start = f.pos;
+            if in_flow {
+                while f.pos < f.text.len() && f.text.byte_at(f.pos) != 44 && f.text.byte_at(f.pos) != 93 && f.text.byte_at(f.pos) != 125 {
+                    f.pos = f.pos + 1;
+                }
+            } else {
+                f.pos = f.text.len();
+            }
+            return yaml_string(&yaml_trim(&f.text.slice(raw_start, f.pos)));
+        }
+        let value = yaml_parse_flow_value(p, f, in_flow, depth + 1);
+        if p.error.len() > 0 {
+            return yaml_clone(&value);
+        }
+        if tag == "!!str" {
+            if value.kind == YAML_STRING {
+                return yaml_clone(&value);
+            }
+            p.error = "yaml: !!str applied to a non-scalar";
+            return yaml_null();
+        }
+        if tag == "!!int" && value.kind == YAML_INT {
+            return yaml_clone(&value);
+        }
+        if tag == "!!float" && value.kind == YAML_FLOAT {
+            return yaml_clone(&value);
+        }
+        if tag == "!!float" && value.kind == YAML_INT {
+            return yaml_float(toFloat(value.i));
+        }
+        if tag == "!!bool" && value.kind == YAML_BOOL {
+            return yaml_clone(&value);
+        }
+        if tag == "!!null" && value.kind == YAML_NULL {
+            return yaml_clone(&value);
+        }
+        p.error = "yaml: tag '" + tag + "' does not match the value";
+        return yaml_null();
+    }
+    if b == 42 {
+        // Alias: *name
+        f.pos = f.pos + 1;
+        let name_start = f.pos;
+        while f.pos < f.text.len() && yaml_name_char(f.text.byte_at(f.pos)) {
+            f.pos = f.pos + 1;
+        }
+        if f.pos == name_start {
+            p.error = "yaml: alias without a name";
+            return yaml_null();
+        }
+        let name = f.text.slice(name_start, f.pos);
+        match yaml_anchor_get(p, &name) {
+            Some(v) => {
+                return v;
+            },
+            None => {
+                p.error = "yaml: unknown alias '*" + name + "'";
+                return yaml_null();
+            },
+        };
+    }
+    if b == 91 {
+        f.pos = f.pos + 1;
+        var seq = yaml_seq();
+        yaml_flow_skip(f);
+        if f.pos < f.text.len() && f.text.byte_at(f.pos) == 93 {
+            f.pos = f.pos + 1;
+            return yaml_clone(&seq);
+        }
+        var done = false;
+        while !done {
+            yaml_flow_skip(f);
+            if f.pos < f.text.len() && (f.text.byte_at(f.pos) == 44 || f.text.byte_at(f.pos) == 93) {
+                p.error = "yaml: empty entry in flow sequence";
+                return yaml_null();
+            } else {
+                let item = yaml_parse_flow_value(p, f, true, depth + 1);
+                if p.error.len() > 0 {
+                    return yaml_null();
+                }
+                seq.items.push(item);
+            }
+            yaml_flow_skip(f);
+            if f.pos >= f.text.len() {
+                p.error = "yaml: unterminated flow sequence";
+                return yaml_null();
+            }
+            if f.text.byte_at(f.pos) == 44 {
+                f.pos = f.pos + 1;
+                yaml_flow_skip(f);
+                if f.pos < f.text.len() && f.text.byte_at(f.pos) == 93 {
+                    f.pos = f.pos + 1;
+                    done = true;
+                }
+            } else if f.text.byte_at(f.pos) == 93 {
+                f.pos = f.pos + 1;
+                done = true;
+            } else {
+                p.error = "yaml: expected ',' or ']' in flow sequence";
+                return yaml_null();
+            }
+        }
+        return seq;
+    }
+    if b == 123 {
+        f.pos = f.pos + 1;
+        var map = yaml_map();
+        var merges: List<YamlValue> = [];
+        yaml_flow_skip(f);
+        if f.pos < f.text.len() && f.text.byte_at(f.pos) == 125 {
+            f.pos = f.pos + 1;
+            return yaml_clone(&map);
+        }
+        var done = false;
+        while !done {
+            yaml_flow_skip(f);
+            var key = yaml_null();
+            if f.pos < f.text.len() && f.text.byte_at(f.pos) == 63 && f.pos + 1 < f.text.len() && yaml_is_space(f.text.byte_at(f.pos + 1)) {
+                f.pos = f.pos + 2;
+                key = yaml_parse_flow_value(p, f, true, depth + 1);
+            } else {
+                key = yaml_parse_flow_key(p, f, depth + 1);
+            }
+            if p.error.len() > 0 {
+                return yaml_null();
+            }
+            yaml_flow_skip(f);
+            var value = yaml_null();
+            if f.pos < f.text.len() && f.text.byte_at(f.pos) == 58 && (f.pos + 1 >= f.text.len() || yaml_is_space(f.text.byte_at(f.pos + 1)) || f.text.byte_at(f.pos + 1) == 44 || f.text.byte_at(f.pos + 1) == 125 || f.text.byte_at(f.pos + 1) == 123 || f.text.byte_at(f.pos + 1) == 91) {
+                f.pos = f.pos + 1;
+                yaml_flow_skip(f);
+                if f.pos < f.text.len() && f.text.byte_at(f.pos) != 44 && f.text.byte_at(f.pos) != 125 {
+                    value = yaml_parse_flow_value(p, f, true, depth + 1);
+                    if p.error.len() > 0 {
+                        return yaml_null();
+                    }
+                }
+            }
+            yaml_map_insert(p, &mut map, &mut merges, key, value);
+            if p.error.len() > 0 {
+                return yaml_null();
+            }
+            yaml_flow_skip(f);
+            if f.pos >= f.text.len() {
+                p.error = "yaml: unterminated flow mapping";
+                return yaml_null();
+            }
+            if f.text.byte_at(f.pos) == 44 {
+                f.pos = f.pos + 1;
+                yaml_flow_skip(f);
+                if f.pos < f.text.len() && f.text.byte_at(f.pos) == 125 {
+                    f.pos = f.pos + 1;
+                    done = true;
+                }
+            } else if f.text.byte_at(f.pos) == 125 {
+                f.pos = f.pos + 1;
+                done = true;
+            } else {
+                p.error = "yaml: expected ',' or '}' in flow mapping";
+                return yaml_null();
+            }
+        }
+        yaml_finish_map(p, &mut map, &merges);
+        return map;
+    }
+    if b == 39 {
+        return yaml_parse_single_quoted(p, f);
+    }
+    if b == 34 {
+        return yaml_parse_double_quoted(p, f);
+    }
+    // Plain scalar.
+    let start = f.pos;
+    if in_flow {
+        while f.pos < f.text.len() {
+            let c = f.text.byte_at(f.pos);
+            if c == 44 || c == 93 || c == 125 {
+                break;
+            }
+            if c == 58 && f.pos + 1 < f.text.len() && (yaml_is_space(f.text.byte_at(f.pos + 1)) || f.text.byte_at(f.pos + 1) == 44 || f.text.byte_at(f.pos + 1) == 93 || f.text.byte_at(f.pos + 1) == 125) {
+                break;
+            }
+            if c == 91 || c == 123 {
+                p.error = "yaml: flow indicator inside plain scalar";
+                return yaml_null();
+            }
+            f.pos = f.pos + 1;
+        }
+    } else {
+        f.pos = f.text.len();
+    }
+    let text = yaml_trim(&f.text.slice(start, f.pos));
+    if text.len() == 0 {
+        p.error = "yaml: expected a value";
+        return yaml_null();
+    }
+    if !yaml_validate_plain(p, &text) {
+        return yaml_null();
+    }
+    // An integer-shaped scalar that does not fit in Int is an
+    // error, not a silent string.
+    var body = text.slice(0, text.len());
+    if body.len() > 0 && (body.byte_at(0) == 45 || body.byte_at(0) == 43) {
+        body = body.slice(1, body.len());
+    }
+    var int_shaped = body.len() > 0;
+    var bi = 0;
+    while bi < body.len() {
+        let bb = body.byte_at(bi);
+        if !(bb >= 48 && bb <= 57 || bb == 95 || (bb == 120 || bb == 88 || bb == 111 || bb == 79) && bi == 1 || bi > 1 && (bb >= 97 && bb <= 102 || bb >= 65 && bb <= 70)) {
+            int_shaped = false;
+        }
+        bi = bi + 1;
+    }
+    if int_shaped {
+        match yaml_resolve_int(&text) {
+            Some(n) => {
+                return yaml_int(n);
+            },
+            None => {
+                // Distinguish overflow from a malformed integer
+                // (which stays a plain string, e.g. 1__2).
+                var digits_only = true;
+                var di = 0;
+                while di < body.len() {
+                    let db = body.byte_at(di);
+                    if db == 95 && (di == 0 || di == body.len() - 1 || body.byte_at(di - 1) == 95) {
+                        digits_only = false;
+                    }
+                    di = di + 1;
+                }
+                if digits_only {
+                    p.error = "yaml: integer out of range: " + text;
+                    return yaml_null();
+                }
+            },
+        };
+    }
+    return yaml_resolve_plain(&text);
+}
+
+// A flow mapping key: like a flow value, but a plain key stops at
+// the ':' that introduces its value.
+fn yaml_parse_flow_key(p: &mut YamlParser, f: &mut YamlFlow, depth: Int) -> YamlValue {
+    yaml_flow_skip(f);
+    if f.pos < f.text.len() && (f.text.byte_at(f.pos) == 39 || f.text.byte_at(f.pos) == 34 || f.text.byte_at(f.pos) == 91 || f.text.byte_at(f.pos) == 123 || f.text.byte_at(f.pos) == 38 || f.text.byte_at(f.pos) == 42 || f.text.byte_at(f.pos) == 33) {
+        return yaml_parse_flow_value(p, f, true, depth);
+    }
+    return yaml_parse_flow_value(p, f, true, depth);
+}
+
+// Parses a complete inline value text; trailing junk is an error.
+fn yaml_parse_inline(p: &mut YamlParser, text: &String, depth: Int) -> YamlValue {
+    var f = YamlFlow { text: text.slice(0, text.len()), pos: 0 };
+    let value = yaml_parse_flow_value(p, &mut f, false, depth);
+    if p.error.len() > 0 {
+        return yaml_null();
+    }
+    yaml_flow_skip(&mut f);
+    if f.pos < f.text.len() {
+        p.error = "yaml: unexpected trailing characters after value";
+        return yaml_null();
+    }
+    return value;
+}
+
+// Index of the ':' that makes this line a mapping entry (colon at
+// flow depth 0 followed by space or end of line), or -1.
+fn yaml_find_key_colon(content: &String) -> Int {
+    var in_single = false;
+    var in_double = false;
+    var depth = 0;
+    var i = 0;
+    while i < content.len() {
+        let b = content.byte_at(i);
+        if in_single {
+            if b == 39 {
+                if i + 1 < content.len() && content.byte_at(i + 1) == 39 {
+                    i = i + 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == 92 {
+                i = i + 1;
+            } else if b == 34 {
+                in_double = false;
+            }
+        } else if b == 39 && yaml_quote_opens(content, i) {
+            in_single = true;
+        } else if b == 34 && yaml_quote_opens(content, i) {
+            in_double = true;
+        } else if b == 91 || b == 123 {
+            depth = depth + 1;
+        } else if b == 93 || b == 125 {
+            depth = depth - 1;
+        } else if b == 58 && depth == 0 && (i + 1 >= content.len() || content.byte_at(i + 1) == 32 || content.byte_at(i + 1) == 9) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn yaml_is_seq_entry(content: &String) -> Bool {
+    if content == "-" {
+        return true;
+    }
+    return content.len() > 2 && content.byte_at(0) == 45 && content.byte_at(1) == 32;
+}
+
+// Packs a block scalar header: style*100 + chomp*10 + indent digit
+// (style 1 literal, 2 folded; chomp 0 clip, 1 strip, 2 keep), or
+// 0 when `rest` is not a block scalar header.
+fn yaml_block_header(rest: &String) -> Int {
+    if rest.len() == 0 || rest.len() > 3 {
+        return 0;
+    }
+    var style = 0;
+    if rest.byte_at(0) == 124 {
+        style = 1;
+    } else if rest.byte_at(0) == 62 {
+        style = 2;
+    } else {
+        return 0;
+    }
+    var chomp = 0;
+    var digit = 0;
+    var i = 1;
+    while i < rest.len() {
+        let b = rest.byte_at(i);
+        if b == 45 && chomp == 0 {
+            chomp = 1;
+        } else if b == 43 && chomp == 0 {
+            chomp = 2;
+        } else if b >= 49 && b <= 57 && digit == 0 {
+            digit = b - 48;
+        } else {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return style * 100 + chomp * 10 + digit;
+}
+
+fn yaml_parse_block_scalar(p: &mut YamlParser, parent_indent: Int, header: Int) -> YamlValue {
+    let style = header / 100;
+    let chomp = header / 10 % 10;
+    let digit = header % 10;
+    var block_indent = 0 - 1;
+    if digit > 0 {
+        block_indent = parent_indent + digit;
+        if block_indent < 1 {
+            block_indent = 1;
+        }
+    } else {
+        // Auto-detect from the first non-blank line.
+        var j = p.pos;
+        while j < p.raw.len() && block_indent < 0 {
+            if yaml_trim(&p.raw[j]).len() > 0 {
+                let ind = yaml_line_indent(&p.raw[j]);
+                if ind > parent_indent {
+                    block_indent = ind;
+                } else {
+                    j = p.raw.len();
+                }
+            } else {
+                j = j + 1;
+            }
+        }
+        if block_indent < 0 {
+            // Empty block scalar; consume nothing but blank lines
+            // that precede a dedented line stay unconsumed.
+            return yaml_string(&"");
+        }
+    }
+    var lines: List<String> = [];
+    var j = p.pos;
+    var last_content = 0 - 1;
+    while j < p.raw.len() {
+        let raw = p.raw[j].slice(0, p.raw[j].len());
+        if yaml_trim(&raw).len() == 0 {
+            lines.push("");
+            j = j + 1;
+        } else {
+            let ind = yaml_line_indent(&raw);
+            if ind < block_indent {
+                break;
+            }
+            lines.push(raw.slice(block_indent, raw.len()));
+            last_content = lines.len() - 1;
+            j = j + 1;
+        }
+    }
+    // Trailing blank lines beyond the last content line are only
+    // part of the scalar under keep chomping; otherwise leave the
+    // parser positioned after the last content line so following
+    // structure is seen normally.
+    var trailing_blanks = 0;
+    if last_content >= 0 {
+        trailing_blanks = lines.len() - 1 - last_content;
+        p.pos = p.pos + last_content + 1;
+        if chomp == 2 {
+            p.pos = p.pos + trailing_blanks;
+        }
+    } else {
+        trailing_blanks = lines.len();
+        if chomp == 2 {
+            p.pos = j;
+        }
+        return yaml_string(&"");
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i <= last_content {
+        if i > 0 {
+            let prev = lines[i - 1].slice(0, lines[i - 1].len());
+            let cur = lines[i].slice(0, lines[i].len());
+            if style == 2 && prev.len() > 0 && cur.len() == 0 {} else if style == 2 && prev.len() > 0 && cur.len() > 0 && prev.byte_at(0) != 32 && cur.byte_at(0) != 32 {
+                // The break before a blank line folds away; the
+                // blank line itself contributes the newline.
+                pieces.push(" ");
+            } else {
+                pieces.push("\n");
+            }
+        }
+        if lines[i].len() > 0 {
+            pieces.push(lines[i].slice(0, lines[i].len()));
+        }
+        i = i + 1;
+    }
+    if chomp == 0 {
+        pieces.push("\n");
+    } else if chomp == 2 {
+        var k = 0;
+        while k <= trailing_blanks {
+            pieces.push("\n");
+            k = k + 1;
+        }
+    }
+    return yaml_string(&yaml_join_pieces(&pieces));
+}
+
+// True while flow brackets are unbalanced or a quoted scalar is
+// still open, so more lines belong to this value.
+fn yaml_text_incomplete(text: &String) -> Bool {
+    var in_single = false;
+    var in_double = false;
+    var depth = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if in_single {
+            if b == 39 {
+                if i + 1 < text.len() && text.byte_at(i + 1) == 39 {
+                    i = i + 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == 92 {
+                i = i + 1;
+            } else if b == 34 {
+                in_double = false;
+            }
+        } else if b == 39 && yaml_quote_opens(text, i) {
+            in_single = true;
+        } else if b == 34 && yaml_quote_opens(text, i) {
+            in_double = true;
+        } else if b == 91 || b == 123 {
+            depth = depth + 1;
+        } else if b == 93 || b == 125 {
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+    return depth > 0 || in_single || in_double;
+}
+
+// Splits leading anchor/tag tokens off a value text. Returns the
+// remaining text; anchor/tag are written through the lists (empty
+// string when absent). More than one anchor or tag is an error.
+fn yaml_split_prefixes(p: &mut YamlParser, rest: &String, anchor: &mut List<String>, tag: &mut List<String>) -> String {
+    var text = yaml_trim(rest);
+    var scanning = true;
+    while scanning {
+        scanning = false;
+        if text.len() > 1 && text.byte_at(0) == 38 {
+            var end = 1;
+            while end < text.len() && yaml_name_char(text.byte_at(end)) {
+                end = end + 1;
+            }
+            if end > 1 && (end == text.len() || text.byte_at(end) == 32) {
+                if anchor[0].len() > 0 {
+                    p.error = "yaml: multiple anchors on one value";
+                    return "";
+                }
+                anchor[0] = text.slice(1, end);
+                text = yaml_trim(&text.slice(end, text.len()));
+                scanning = true;
+            }
+        } else if text.len() > 1 && text.byte_at(0) == 33 {
+            var end = 0;
+            while end < text.len() && text.byte_at(end) != 32 {
+                end = end + 1;
+            }
+            if tag[0].len() > 0 {
+                p.error = "yaml: multiple tags on one value";
+                return "";
+            }
+            tag[0] = text.slice(0, end);
+            text = yaml_trim(&text.slice(end, text.len()));
+            scanning = true;
+        }
+    }
+    return text;
+}
+
+// Parses a value whose first text is `rest` on an already-consumed
+// line. parent_indent is the owning mapping/sequence indent (for
+// block scalars and nested blocks); cont_indent bounds plain
+// scalar continuation lines.
+fn yaml_parse_value_rest(p: &mut YamlParser, rest: &String, parent_indent: Int, cont_indent: Int, allow_same_seq: Bool, depth: Int) -> YamlValue {
+    if depth > 128 {
+        p.error = "yaml: nesting deeper than 128";
+        return yaml_null();
+    }
+    var anchor: List<String> = [""];
+    var tag: List<String> = [""];
+    let body = yaml_split_prefixes(p, rest, &mut anchor, &mut tag);
+    if p.error.len() > 0 {
+        return yaml_null();
+    }
+    if body.len() == 0 {
+        // Anchor/tag alone: the value is the nested block, or null.
+        var value = yaml_null();
+        let at = yaml_peek(p);
+        if p.error.len() > 0 {
+            return yaml_null();
+        }
+        if at >= 0 {
+            let ind = yaml_line_indent(&p.raw[at]);
+            let content = yaml_line_content(&p.raw[at]);
+            if !yaml_is_doc_marker(&content) && ind > parent_indent {
+                value = yaml_parse_node(p, ind, depth + 1);
+            } else if allow_same_seq && ind == parent_indent && yaml_is_seq_entry(&content) {
+                value = yaml_parse_sequence(p, ind, depth + 1);
+            } else if parent_indent < 0 && ind >= 0 && !yaml_is_doc_marker(&content) {
+                value = yaml_parse_node(p, ind, depth + 1);
+            }
+        }
+        if p.error.len() > 0 {
+            return yaml_null();
+        }
+        if tag[0].len() > 0 && tag[0] != "!!null" {
+            p.error = "yaml: tag '" + tag[0] + "' without a scalar value";
+            return yaml_null();
+        }
+        if anchor[0].len() > 0 {
+            yaml_anchor_set(p, &anchor[0], &value);
+        }
+        return value;
+    }
+    let header = yaml_block_header(&body);
+    if header > 0 {
+        if tag[0].len() > 0 && tag[0] != "!!str" {
+            p.error = "yaml: block scalar with a non-string tag";
+            return yaml_null();
+        }
+        let value = yaml_parse_block_scalar(p, parent_indent, header);
+        if anchor[0].len() > 0 {
+            yaml_anchor_set(p, &anchor[0], &value);
+        }
+        return value;
+    }
+    // Inline value, possibly spanning lines (flow / quoted) or
+    // folding plain continuation lines.
+    var text = rest.slice(0, rest.len());
+    let first = body.byte_at(0);
+    if first == 91 || first == 123 || first == 39 || first == 34 {
+        while yaml_text_incomplete(&text) {
+            let at = yaml_peek(p);
+            if at < 0 {
+                p.error = "yaml: unterminated flow or quoted value";
+                return yaml_null();
+            }
+            // Consume blank lines between, folding to one space.
+            text = text + " " + yaml_line_content(&p.raw[at]);
+            p.pos = at + 1;
+        }
+    } else if first != 42 {
+        // Plain scalar: fold deeper-indented continuation lines.
+        var pending_blanks = 0;
+        var j = p.pos;
+        var scanning = true;
+        while scanning && j < p.raw.len() {
+            let content = yaml_line_content(&p.raw[j]);
+            if content.len() == 0 {
+                pending_blanks = pending_blanks + 1;
+                j = j + 1;
+            } else if yaml_line_indent(&p.raw[j]) > cont_indent && !yaml_is_doc_marker(&content) {
+                var separator = " ";
+                if pending_blanks > 0 {
+                    separator = "";
+                    var k = 0;
+                    while k < pending_blanks {
+                        separator = separator + "\n";
+                        k = k + 1;
+                    }
+                }
+                text = text + separator + content;
+                pending_blanks = 0;
+                j = j + 1;
+                p.pos = j;
+            } else {
+                scanning = false;
+            }
+        }
+    }
+    return yaml_parse_inline(p, &text, depth);
+}
+
+fn yaml_nested_or_null(p: &mut YamlParser, parent_indent: Int, allow_same_seq: Bool, depth: Int) -> YamlValue {
+    let at = yaml_peek(p);
+    if p.error.len() > 0 || at < 0 {
+        return yaml_null();
+    }
+    let ind = yaml_line_indent(&p.raw[at]);
+    let content = yaml_line_content(&p.raw[at]);
+    if yaml_is_doc_marker(&content) {
+        return yaml_null();
+    }
+    if ind > parent_indent {
+        return yaml_parse_node(p, ind, depth + 1);
+    }
+    if allow_same_seq && ind == parent_indent && yaml_is_seq_entry(&content) {
+        return yaml_parse_sequence(p, ind, depth + 1);
+    }
+    return yaml_null();
+}
+
+fn yaml_parse_mapping(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue {
+    var map = yaml_map();
+    var merges: List<YamlValue> = [];
+    var done = false;
+    while !done {
+        let at = yaml_peek(p);
+        if p.error.len() > 0 || at < 0 {
+            done = true;
+        } else {
+            let ind = yaml_line_indent(&p.raw[at]);
+            let content = yaml_line_content(&p.raw[at]);
+            if ind != indent || yaml_is_doc_marker(&content) || yaml_is_seq_entry(&content) {
+                done = true;
+            } else if content == "?" || content.len() > 2 && content.byte_at(0) == 63 && content.byte_at(1) == 32 {
+                // Explicit key.
+                let key_text = yaml_trim(&content.slice(1, content.len()));
+                if key_text.len() == 0 {
+                    p.error = "yaml: explicit key without a key value";
+                    return yaml_null();
+                }
+                let key = yaml_parse_inline(p, &key_text, depth + 1);
+                if p.error.len() > 0 {
+                    return yaml_null();
+                }
+                p.pos = at + 1;
+                let value_at = yaml_peek(p);
+                var value = yaml_null();
+                if value_at >= 0 && yaml_line_indent(&p.raw[value_at]) == indent {
+                    let vcontent = yaml_line_content(&p.raw[value_at]);
+                    if vcontent == ":" || vcontent.len() > 2 && vcontent.byte_at(0) == 58 && vcontent.byte_at(1) == 32 {
+                        let rest = yaml_trim(&vcontent.slice(1, vcontent.len()));
+                        p.pos = value_at + 1;
+                        if rest.len() == 0 {
+                            value = yaml_nested_or_null(p, indent, true, depth);
+                        } else {
+                            value = yaml_parse_value_rest(p, &rest, indent, indent, true, depth + 1);
+                        }
+                    }
+                }
+                if p.error.len() > 0 {
+                    return yaml_null();
+                }
+                yaml_map_insert(p, &mut map, &mut merges, key, value);
+                if p.error.len() > 0 {
+                    return yaml_null();
+                }
+            } else {
+                let colon = yaml_find_key_colon(&content);
+                if colon < 0 {
+                    done = true;
+                } else {
+                    let key_text = yaml_trim(&content.slice(0, colon));
+                    if key_text.len() == 0 {
+                        p.error = "yaml: mapping key is empty";
+                        return yaml_null();
+                    }
+                    let key = yaml_parse_inline(p, &key_text, depth + 1);
+                    if p.error.len() > 0 {
+                        return yaml_null();
+                    }
+                    let rest = yaml_trim(&content.slice(colon + 1, content.len()));
+                    p.pos = at + 1;
+                    var value = yaml_null();
+                    if rest.len() == 0 {
+                        value = yaml_nested_or_null(p, indent, true, depth);
+                    } else {
+                        value = yaml_parse_value_rest(p, &rest, indent, indent, true, depth + 1);
+                    }
+                    if p.error.len() > 0 {
+                        return yaml_null();
+                    }
+                    yaml_map_insert(p, &mut map, &mut merges, key, value);
+                    if p.error.len() > 0 {
+                        return yaml_null();
+                    }
+                }
+            }
+        }
+    }
+    yaml_finish_map(p, &mut map, &merges);
+    return map;
+}
+
+fn yaml_parse_sequence(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue {
+    var seq = yaml_seq();
+    var done = false;
+    while !done {
+        let at = yaml_peek(p);
+        if p.error.len() > 0 || at < 0 {
+            done = true;
+        } else {
+            let ind = yaml_line_indent(&p.raw[at]);
+            let content = yaml_line_content(&p.raw[at]);
+            if ind != indent || !yaml_is_seq_entry(&content) {
+                done = true;
+            } else {
+                var rest = "";
+                var rest_col = indent + 2;
+                if content.len() > 1 {
+                    var start = 1;
+                    while start < content.len() && content.byte_at(start) == 32 {
+                        start = start + 1;
+                    }
+                    rest = content.slice(start, content.len());
+                    rest_col = indent + start;
+                }
+                var item = yaml_null();
+                if rest.len() == 0 {
+                    p.pos = at + 1;
+                    item = yaml_nested_or_null(p, indent, false, depth);
+                } else if yaml_is_seq_entry(&rest) || yaml_find_key_colon(&rest) >= 0 || rest == "?" || rest.len() > 2 && rest.byte_at(0) == 63 && rest.byte_at(1) == 32 {
+                    // "- key: value" / "- - item": rewrite the line
+                    // at the column where the nested node starts
+                    // and parse it as a block node there.
+                    var synthetic = "";
+                    var k = 0;
+                    while k < rest_col {
+                        synthetic = synthetic + " ";
+                        k = k + 1;
+                    }
+                    p.raw[at] = synthetic + rest;
+                    p.pos = at;
+                    item = yaml_parse_node(p, rest_col, depth + 1);
+                } else {
+                    p.pos = at + 1;
+                    item = yaml_parse_value_rest(p, &rest, indent, indent, false, depth + 1);
+                }
+                if p.error.len() > 0 {
+                    return yaml_null();
+                }
+                seq.items.push(item);
+            }
+        }
+    }
+    return seq;
+}
+
+fn yaml_parse_node(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue {
+    if depth > 128 {
+        p.error = "yaml: nesting deeper than 128";
+        return yaml_null();
+    }
+    let at = yaml_peek(p);
+    if p.error.len() > 0 || at < 0 {
+        return yaml_null();
+    }
+    let content = yaml_line_content(&p.raw[at]);
+    if yaml_is_seq_entry(&content) {
+        return yaml_parse_sequence(p, indent, depth);
+    }
+    if yaml_find_key_colon(&content) >= 0 || content == "?" || content.len() > 2 && content.byte_at(0) == 63 && content.byte_at(1) == 32 {
+        return yaml_parse_mapping(p, indent, depth);
+    }
+    // Standalone scalar / flow value on its own line.
+    p.pos = at + 1;
+    return yaml_parse_value_rest(p, &content, indent - 1, indent, false, depth);
+}
+
+// Parses a whole stream into its documents. An empty or
+// comment-only stream is one null document, as in PyYAML.
+fn yaml_parse_all(s: &String) -> Result<List<YamlValue>, String> {
+    var p = YamlParser { raw: yaml_split_lines(s), pos: 0, anchor_names: [], anchor_values: [], error: "" };
+    var docs: List<YamlValue> = [];
+    var done = false;
+    while !done {
+        let at = yaml_peek(&mut p);
+        if p.error.len() > 0 {
+            return Result::Err(p.error.slice(0, p.error.len()));
+        }
+        if at < 0 {
+            if docs.len() == 0 {
+                docs.push(yaml_null());
+            }
+            done = true;
+        } else {
+            let content = yaml_line_content(&p.raw[at]);
+            if content.len() > 0 && content.byte_at(0) == 37 {
+                return Result::Err("yaml: directives (%YAML/%TAG) are not supported");
+            }
+            if content == "..." {
+                p.pos = at + 1;
+            } else {
+                if content == "---" {
+                    p.pos = at + 1;
+                    let next_at = yaml_peek(&mut p);
+                    if p.error.len() > 0 {
+                        return Result::Err(p.error.slice(0, p.error.len()));
+                    }
+                    if next_at < 0 || yaml_is_doc_marker(&yaml_line_content(&p.raw[next_at])) {
+                        docs.push(yaml_null());
+                        if next_at >= 0 && yaml_line_content(&p.raw[next_at]) == "..." {
+                            p.pos = next_at + 1;
+                        }
+                        if next_at < 0 {
+                            done = true;
+                        }
+                    } else {
+                        let ind = yaml_line_indent(&p.raw[next_at]);
+                        let doc = yaml_parse_node(&mut p, ind, 0);
+                        if p.error.len() > 0 {
+                            return Result::Err(p.error.slice(0, p.error.len()));
+                        }
+                        docs.push(doc);
+                    }
+                } else if content.len() > 4 && content.slice(0, 4) == "--- " {
+                    // "--- value" on one line: rewrite and parse.
+                    p.raw[at] = content.slice(4, content.len());
+                    p.pos = at;
+                    let doc = yaml_parse_node(&mut p, 0, 0);
+                    if p.error.len() > 0 {
+                        return Result::Err(p.error.slice(0, p.error.len()));
+                    }
+                    docs.push(doc);
+                } else {
+                    let ind = yaml_line_indent(&p.raw[at]);
+                    let doc = yaml_parse_node(&mut p, ind, 0);
+                    if p.error.len() > 0 {
+                        return Result::Err(p.error.slice(0, p.error.len()));
+                    }
+                    docs.push(doc);
+                }
+                // After a document only a marker or the end may
+                // follow; anything else is a structural error.
+                let after = yaml_peek(&mut p);
+                if p.error.len() > 0 {
+                    return Result::Err(p.error.slice(0, p.error.len()));
+                }
+                if after >= 0 {
+                    let after_content = yaml_line_content(&p.raw[after]);
+                    if after_content == "..." {
+                        p.pos = after + 1;
+                    } else if after_content != "---" && !(after_content.len() > 4 && after_content.slice(0, 4) == "--- ") {
+                        return Result::Err("yaml: line " + yaml_int_to_string(after + 1) + ": unexpected content after document");
+                    }
+                }
+            }
+        }
+    }
+    return Result::Ok(docs);
+}
+
+// Parses a single document; a stream with more than one document
+// is an error (use yaml_parse_all for those).
+fn yaml_parse(s: &String) -> Result<YamlValue, String> {
+    match yaml_parse_all(s) {
+        Ok(docs) => {
+            if docs.len() != 1 {
+                return Result::Err("yaml: expected one document, found " + yaml_int_to_string(docs.len()));
+            }
+            return Result::Ok(yaml_clone(&docs[0]));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+}
+
+fn yaml_is_valid(s: &String) -> Bool {
+    return match yaml_parse(s) {
+        Ok(v) => true,
+        Err(e) => false,
+    };
+}
+
+// --- Emitter ---
+fn yaml_double_quote(s: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push("\"");
+    var i = 0;
+    var run_start = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var esc = "";
+        if b == 34 {
+            esc = "\\\"";
+        }
+        if b == 92 {
+            esc = "\\\\";
+        }
+        if b == 10 {
+            esc = "\\n";
+        }
+        if b == 9 {
+            esc = "\\t";
+        }
+        if b == 13 {
+            esc = "\\r";
+        }
+        if b == 0 {
+            esc = "\\0";
+        }
+        if b == 7 {
+            esc = "\\a";
+        }
+        if b == 8 {
+            esc = "\\b";
+        }
+        if b == 11 {
+            esc = "\\v";
+        }
+        if b == 12 {
+            esc = "\\f";
+        }
+        if b == 27 {
+            esc = "\\e";
+        }
+        if esc.len() == 0 && b < 32 {
+            let hex = "0123456789abcdef";
+            esc = "\\x" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1);
+        }
+        if esc.len() > 0 {
+            if i > run_start {
+                pieces.push(s.slice(run_start, i));
+            }
+            pieces.push(esc);
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if s.len() > run_start {
+        pieces.push(s.slice(run_start, s.len()));
+    }
+    pieces.push("\"");
+    return yaml_join_pieces(&pieces);
+}
+
+fn yaml_plain_safe(s: &String, in_flow: Bool) -> Bool {
+    if s.len() == 0 {
+        return false;
+    }
+    if yaml_plain_resolves_non_string(s) {
+        return false;
+    }
+    if !yaml_plain_first_ok(s) {
+        return false;
+    }
+    if s.byte_at(0) == 32 || s.byte_at(s.len() - 1) == 32 || s.byte_at(s.len() - 1) == 58 {
+        return false;
+    }
+    if s == "<<" {
+        return false;
+    }
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 32 || b == 127 {
+            return false;
+        }
+        if in_flow && (b == 44 || b == 91 || b == 93 || b == 123 || b == 125) {
+            return false;
+        }
+        if b == 58 && i + 1 < s.len() && s.byte_at(i + 1) == 32 {
+            return false;
+        }
+        if b == 35 && i > 0 && s.byte_at(i - 1) == 32 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn yaml_scalar_text(v: &YamlValue, in_flow: Bool) -> String {
+    if v.kind == YAML_NULL {
+        return "null";
+    }
+    if v.kind == YAML_BOOL {
+        if v.b {
+            return "true";
+        }
+        return "false";
+    }
+    if v.kind == YAML_INT {
+        return yaml_int_to_string(v.i);
+    }
+    if v.kind == YAML_FLOAT {
+        return yaml_float_to_string(v.f);
+    }
+    if yaml_plain_safe(&v.s, in_flow) {
+        return v.s.slice(0, v.s.len());
+    }
+    return yaml_double_quote(&v.s);
+}
+
+fn yaml_flow_text(v: &YamlValue) -> String {
+    if v.kind == YAML_SEQ {
+        var pieces: List<String> = [];
+        pieces.push("[");
+        var i = 0;
+        while i < v.items.len() {
+            if i > 0 {
+                pieces.push(", ");
+            }
+            pieces.push(yaml_flow_text(&v.items[i]));
+            i = i + 1;
+        }
+        pieces.push("]");
+        return yaml_join_pieces(&pieces);
+    }
+    if v.kind == YAML_MAP {
+        var pieces: List<String> = [];
+        pieces.push("{");
+        var i = 0;
+        while i < v.keys.len() {
+            if i > 0 {
+                pieces.push(", ");
+            }
+            pieces.push(yaml_flow_text(&v.keys[i]));
+            pieces.push(": ");
+            pieces.push(yaml_flow_text(&v.items[i]));
+            i = i + 1;
+        }
+        pieces.push("}");
+        return yaml_join_pieces(&pieces);
+    }
+    return yaml_scalar_text(v, true);
+}
+
+fn yaml_is_block_collection(v: &YamlValue) -> Bool {
+    return v.kind == YAML_SEQ && v.items.len() > 0 || v.kind == YAML_MAP && v.keys.len() > 0;
+}
+
+fn yaml_spaces(n: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < n {
+        out = out + " ";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn yaml_clone_lines(lines: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < lines.len() {
+        out.push(lines[i].slice(0, lines[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn yaml_dump_lines(v: &YamlValue, indent: Int) -> List<String> {
+    var lines: List<String> = [];
+    let pad = yaml_spaces(indent);
+    if v.kind == YAML_MAP && v.keys.len() > 0 {
+        var i = 0;
+        while i < v.keys.len() {
+            let key_text = yaml_flow_text(&v.keys[i]);
+            if yaml_is_block_collection(&v.items[i]) {
+                lines.push(pad + key_text + ":");
+                let sub = yaml_dump_lines(&v.items[i], indent + 2);
+                var j = 0;
+                while j < sub.len() {
+                    lines.push(sub[j].slice(0, sub[j].len()));
+                    j = j + 1;
+                }
+            } else {
+                lines.push(pad + key_text + ": " + yaml_flow_text(&v.items[i]));
+            }
+            i = i + 1;
+        }
+        return yaml_clone_lines(&lines);
+    }
+    if v.kind == YAML_SEQ && v.items.len() > 0 {
+        var i = 0;
+        while i < v.items.len() {
+            if yaml_is_block_collection(&v.items[i]) {
+                let sub = yaml_dump_lines(&v.items[i], indent + 2);
+                var j = 0;
+                while j < sub.len() {
+                    if j == 0 {
+                        lines.push(pad + "- " + sub[j].slice(indent + 2, sub[j].len()));
+                    } else {
+                        lines.push(sub[j].slice(0, sub[j].len()));
+                    }
+                    j = j + 1;
+                }
+            } else {
+                lines.push(pad + "- " + yaml_flow_text(&v.items[i]));
+            }
+            i = i + 1;
+        }
+        return yaml_clone_lines(&lines);
+    }
+    lines.push(pad + yaml_flow_text(v));
+    return lines;
+}
+
+// Canonical block-style YAML text, ending with a newline.
+fn yaml_dump(v: &YamlValue) -> String {
+    let lines = yaml_dump_lines(v, 0);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < lines.len() {
+        pieces.push(lines[i].slice(0, lines[i].len()));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return yaml_join_pieces(&pieces);
+}
+
+fn yaml_dump_all(docs: &List<YamlValue>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < docs.len() {
+        pieces.push("---\n");
+        pieces.push(yaml_dump(&docs[i]));
+        i = i + 1;
+    }
+    return yaml_join_pieces(&pieces);
+}

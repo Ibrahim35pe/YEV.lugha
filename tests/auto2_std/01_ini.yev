@@ -1,0 +1,171 @@
+// Auto2-std tests: std/ini.yev vs Python configparser
+// (reference values verified in run_auto2_std.py).
+import "../../std/ini.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+
+fn ini_doc(s: &String) -> Ini {
+    return match ini_parse(s) {
+        Ok(v) => v,
+        Err(e) => ini_new(),
+    };
+}
+
+fn ini_val(ini: &Ini, section: &String, key: &String) -> String {
+    return ini_get_or(ini, section, key, &"<missing>");
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let doc_text = "[DEFAULT]\n" + "host = localhost\n" + "port = 8080\n" + "debug = yes\n" + "\n" + "[server]\n" + "Host = example.com\n" + "workers: 4\n" + "empty =\n" + "; a comment\n" + "# another\n" + "path = /srv/%(host)s/data\n" + "greeting = hello\n" + "    continued line\n" + "\n" + "[client]\n" + "timeout = 2.5\n" + "retries = 3\n";
+    check(&mut c, &"ini doc valid", ini_is_valid(&doc_text));
+    let doc = ini_doc(&doc_text);
+    check_str(&mut c, &"ini override", ini_val(&doc, &"server", &"host"), &"example.com");
+    check_str(&mut c, &"ini key case-insensitive", ini_val(&doc, &"server", &"HOST"), &"example.com");
+    check_str(&mut c, &"ini default fallback", ini_val(&doc, &"server", &"port"), &"8080");
+    check_str(&mut c, &"ini colon delimiter", ini_val(&doc, &"server", &"workers"), &"4");
+    check_str(&mut c, &"ini empty value", ini_val(&doc, &"server", &"empty"), &"");
+    check_str(&mut c, &"ini continuation", ini_val(&doc, &"server", &"greeting"), &"hello\ncontinued line");
+    check_str(&mut c, &"ini raw interpolation kept", ini_val(&doc, &"server", &"path"), &"/srv/%(host)s/data");
+    check_str(&mut c, &"ini interpolated", match ini_get_interpolated(&doc, &"server", &"path") {
+    Some(v) => v,
+    None => "<none>",
+}, &"/srv/example.com/data");
+    check(&mut c, &"ini has section", ini_has_section(&doc, &"server"));
+    check(&mut c, &"ini has DEFAULT is false", !ini_has_section(&doc, &"DEFAULT"));
+    check(&mut c, &"ini sections count", ini_sections(&doc).len() == 2);
+    let section_names = ini_sections(&doc);
+    check_str(&mut c, &"ini sections order", section_names[0].slice(0, section_names[0].len()), &"server");
+    check(&mut c, &"ini options include defaults", ini_options(&doc, &"client").len() == 5);
+    let client_options = ini_options(&doc, &"client");
+    check_str(&mut c, &"ini options own first", client_options[0].slice(0, client_options[0].len()), &"timeout");
+    check(&mut c, &"ini get_int", match ini_get_int(&doc, &"client", &"retries") {
+    Some(v) => v == 3,
+    None => false,
+});
+    check(&mut c, &"ini get_int from default", match ini_get_int(&doc, &"client", &"port") {
+    Some(v) => v == 8080,
+    None => false,
+});
+    check(&mut c, &"ini get_float", match ini_get_float(&doc, &"client", &"timeout") {
+    Some(v) => v > 2.49 && v < 2.51,
+    None => false,
+});
+    check(&mut c, &"ini get_bool yes", match ini_get_bool(&doc, &"server", &"debug") {
+    Some(v) => v,
+    None => false,
+});
+    check(&mut c, &"ini missing option", !ini_has_option(&doc, &"server", &"nope"));
+    check(&mut c, &"ini missing section get", match ini_get(&doc, &"nope", &"host") {
+    Some(v) => false,
+    None => true,
+});
+    // configparser edge semantics.
+    let edge = ini_doc(&"[a] trailing junk\nk = v ; not a comment\n");
+    check_str(&mut c, &"ini header trailing junk ignored", ini_val(&edge, &"a", &"k"), &"v ; not a comment");
+    let spaced = ini_doc(&"[ a]\nk = 1\n[a ]\nk = 2\n");
+    check_str(&mut c, &"ini section name verbatim left", ini_val(&spaced, &" a", &"k"), &"1");
+    check_str(&mut c, &"ini section name verbatim right", ini_val(&spaced, &"a ", &"k"), &"2");
+    let cont = ini_doc(&"[a]\nk = line1\n    other = x\n");
+    check_str(&mut c, &"ini indented delimiter is continuation", ini_val(&cont, &"a", &"k"), &"line1\nother = x");
+    let blank_cont = ini_doc(&"[a]\nk = 1\n\n  cont\n");
+    check_str(&mut c, &"ini blank inside continuation", ini_val(&blank_cont, &"a", &"k"), &"1\n\ncont");
+    let defaults_merge = ini_doc(&"[DEFAULT]\na = 1\n[DEFAULT]\nb = 2\n[s]\nc = 3\n");
+    check_str(&mut c, &"ini DEFAULT repeats merge", ini_val(&defaults_merge, &"s", &"b"), &"2");
+    let quoted = ini_doc(&"[a]\nk = ' quoted '\n");
+    check_str(&mut c, &"ini quotes kept", ini_val(&quoted, &"a", &"k"), &"' quoted '");
+    let crlf = ini_doc(&"[a]\r\nk = v\r\n");
+    check_str(&mut c, &"ini crlf", ini_val(&crlf, &"a", &"k"), &"v");
+    let interp = ini_doc(&"[a]\nbase = /srv\nfull = %(base)s/app %% done\n");
+    check_str(&mut c, &"ini interpolation percent escape", match ini_get_interpolated(&interp, &"a", &"full") {
+    Some(v) => v,
+    None => "<none>",
+}, &"/srv/app % done");
+    check(&mut c, &"ini interpolation missing ref", match ini_get_interpolated(&ini_doc(&"[a]\nk = %(missing)s\n"), &"a", &"k") {
+    Some(v) => false,
+    None => true,
+});
+    check(&mut c, &"ini interpolation cycle capped", match ini_get_interpolated(&ini_doc(&"[a]\nk = %(k)s\n"), &"a", &"k") {
+    Some(v) => false,
+    None => true,
+});
+    // Invalid documents (configparser strict mode rejects these).
+    let bad_docs: List<String> = ["k = 1\n[a]\nx = 2\n", "[a]\nk = 1\nk = 2\n", "[a]\nK = 1\nk = 2\n", "[a]\nk = 1\n[a]\nj = 2\n", "[a]\nbare\n", "[]\nk = 1\n", "[a]\n= v\n", "[a\nk = 1\n"];
+    var bi = 0;
+    while bi < bad_docs.len() {
+        check(&mut c, &"ini invalid doc", !ini_is_valid(&bad_docs[bi]));
+        bi = bi + 1;
+    }
+    check(&mut c, &"ini empty doc valid", ini_is_valid(&""));
+    check(&mut c, &"ini comment-only valid", ini_is_valid(&"; hi\n# there\n"));
+    // Builder API and format round-trip.
+    var built = ini_new();
+    check(&mut c, &"ini set default", ini_set(&mut built, &"DEFAULT", &"Host", &"localhost"));
+    check(&mut c, &"ini set section", ini_set(&mut built, &"server", &"port", &"9000"));
+    check(&mut c, &"ini set multiline", ini_set(&mut built, &"server", &"banner", &"line1\nline2"));
+    check(&mut c, &"ini set replaces", ini_set(&mut built, &"server", &"port", &"9001"));
+    check(&mut c, &"ini set bad key rejected", !ini_set(&mut built, &"server", &"a=b", &"x"));
+    check(&mut c, &"ini set bad section rejected", !ini_set(&mut built, &"[x]", &"k", &"v"));
+    let formatted = ini_format(&built);
+    let reparsed = ini_doc(&formatted);
+    check_str(&mut c, &"ini round-trip port", ini_val(&reparsed, &"server", &"port"), &"9001");
+    check_str(&mut c, &"ini round-trip multiline", ini_val(&reparsed, &"server", &"banner"), &"line1\nline2");
+    check_str(&mut c, &"ini round-trip default", ini_val(&reparsed, &"server", &"host"), &"localhost");
+    check_str(&mut c, &"ini format canonical", formatted, &"[DEFAULT]\nhost = localhost\n\n[server]\nport = 9001\nbanner = line1\n    line2\n");
+    check(&mut c, &"ini remove option", ini_remove_option(&mut built, &"server", &"port"));
+    check(&mut c, &"ini remove option gone", !ini_has_option(&built, &"server", &"port"));
+    check(&mut c, &"ini remove section", ini_remove_section(&mut built, &"server"));
+    check(&mut c, &"ini remove DEFAULT refused", !ini_remove_section(&mut built, &"DEFAULT"));
+    // Typed getters on odd values.
+    let typed = ini_doc(&"[a]\ni = -42\nf = 1e3\nb1 = OFF\nb2 = maybe\ns = text\n");
+    check(&mut c, &"ini get_int negative", match ini_get_int(&typed, &"a", &"i") {
+    Some(v) => v == 0 - 42,
+    None => false,
+});
+    check(&mut c, &"ini get_float exp", match ini_get_float(&typed, &"a", &"f") {
+    Some(v) => v > 999.9 && v < 1000.1,
+    None => false,
+});
+    check(&mut c, &"ini get_bool off", match ini_get_bool(&typed, &"a", &"b1") {
+    Some(v) => !v,
+    None => false,
+});
+    check(&mut c, &"ini get_bool invalid", match ini_get_bool(&typed, &"a", &"b2") {
+    Some(v) => false,
+    None => true,
+});
+    check(&mut c, &"ini get_int invalid", match ini_get_int(&typed, &"a", &"s") {
+    Some(v) => false,
+    None => true,
+});
+    print("passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

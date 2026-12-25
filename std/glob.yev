@@ -1,0 +1,439 @@
+// YEV standard library: glob / fnmatch pattern matching (written in
+// YEV).
+//
+// glob_match follows Python's fnmatch.fnmatchcase: '*' matches any
+// run (including empty), '?' any single character, '[seq]' a
+// character class with ranges, '[!seq]' its negation, and a '[' that
+// does not form a valid class is a literal '['. Matching is over
+// Unicode codepoints (invalid UTF-8 bytes match as their byte value),
+// case-sensitive, and '/' has no special meaning in glob_match.
+//
+// glob_match_path is the pathname variant (pathlib/wcmatch style):
+// '*', '?' and classes do not cross '/', and a whole '**' segment
+// matches zero or more path segments. A '**' inside a segment behaves
+// like '*'.
+//
+// Extension over fnmatch: POSIX classes inside brackets, e.g.
+// '[[:alpha:]]', '[[:digit:]]', '[[:alnum:]]', '[[:space:]]',
+// '[[:upper:]]', '[[:lower:]]', '[[:punct:]]', '[[:xdigit:]]'
+// (ASCII definitions). Python's fnmatch treats those literally.
+//
+// Matching is a dynamic program over tokens x codepoints, so
+// adversarial patterns like "*a*a*a*b" stay polynomial instead of
+// exponential.
+
+const GLOB_TOKEN_LITERAL: Int = 0;
+const GLOB_TOKEN_STAR: Int = 1;
+const GLOB_TOKEN_QMARK: Int = 2;
+const GLOB_TOKEN_CLASS: Int = 3;
+
+struct GlobToken {
+    kind: Int,
+    codepoint: Int,
+    negated: Bool,
+    lows: List<Int>,
+    highs: List<Int>
+}
+fn glob_token_literal(cp: Int) -> GlobToken {
+    return GlobToken {
+        kind: GLOB_TOKEN_LITERAL, codepoint: cp, negated: false,
+        lows: [], highs: []
+    };
+}
+fn glob_token_clone(t: &GlobToken) -> GlobToken {
+    var lows: List<Int> = [];
+    var highs: List<Int> = [];
+    var i = 0;
+    while i < t.lows.len() {
+        lows.push(t.lows[i]);
+        highs.push(t.highs[i]);
+        i = i + 1;
+    }
+    return GlobToken {
+        kind: t.kind, codepoint: t.codepoint, negated: t.negated,
+        lows: lows, highs: highs
+    };
+}
+// Decode UTF-8 to codepoints; an invalid byte becomes its own value
+// (0..255) and consumes one byte, so matching never fails on input.
+fn glob_codepoints(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        var cp = b0;
+        var width = 1;
+        if b0 >= 194 && b0 <= 223 && i + 1 < s.len()
+            && glob_is_continuation(s.byte_at(i + 1)) {
+            cp = (b0 - 192) * 64 + (s.byte_at(i + 1) - 128);
+            width = 2;
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < s.len()
+            && glob_is_continuation(s.byte_at(i + 1))
+            && glob_is_continuation(s.byte_at(i + 2)) {
+            cp = (b0 - 224) * 4096 + (s.byte_at(i + 1) - 128) * 64
+                + (s.byte_at(i + 2) - 128);
+            width = 3;
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                cp = b0;
+                width = 1;
+            }
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < s.len()
+            && glob_is_continuation(s.byte_at(i + 1))
+            && glob_is_continuation(s.byte_at(i + 2))
+            && glob_is_continuation(s.byte_at(i + 3)) {
+            cp = (b0 - 240) * 262144 + (s.byte_at(i + 1) - 128) * 4096
+                + (s.byte_at(i + 2) - 128) * 64
+                + (s.byte_at(i + 3) - 128);
+            width = 4;
+            if cp < 65536 || cp > 1114111 {
+                cp = b0;
+                width = 1;
+            }
+        }
+        out.push(cp);
+        i = i + width;
+    }
+    return out;
+}
+fn glob_is_continuation(b: Int) -> Bool {
+    return b >= 128 && b <= 191;
+}
+// POSIX class name at cps[start..] (after "[:"); returns its ranges
+// packed as alternating low/high, or empty when unknown. The caller
+// checks for the closing ":]" itself.
+fn glob_posix_ranges(name: &String) -> List<Int> {
+    var out: List<Int> = [];
+    if name == "alpha" {
+        out.push(65); out.push(90); out.push(97); out.push(122);
+    } else if name == "digit" {
+        out.push(48); out.push(57);
+    } else if name == "alnum" {
+        out.push(48); out.push(57); out.push(65); out.push(90);
+        out.push(97); out.push(122);
+    } else if name == "space" {
+        out.push(9); out.push(13); out.push(32); out.push(32);
+    } else if name == "upper" {
+        out.push(65); out.push(90);
+    } else if name == "lower" {
+        out.push(97); out.push(122);
+    } else if name == "xdigit" {
+        out.push(48); out.push(57); out.push(65); out.push(70);
+        out.push(97); out.push(102);
+    } else if name == "punct" {
+        out.push(33); out.push(47); out.push(58); out.push(64);
+        out.push(91); out.push(96); out.push(123); out.push(126);
+    } else if name == "cntrl" {
+        out.push(0); out.push(31); out.push(127); out.push(127);
+    } else if name == "print" {
+        out.push(32); out.push(126);
+    } else if name == "graph" {
+        out.push(33); out.push(126);
+    } else if name == "blank" {
+        out.push(9); out.push(9); out.push(32); out.push(32);
+    }
+    return out;
+}
+fn glob_codepoint_string(cp: Int) -> String {
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    return char_string(cp);
+}
+// Try to parse a character class starting at cps[at] == '['. On
+// success returns (token, index just past ']'); on failure returns a
+// literal '[' token and at + 1 (fnmatch behaviour).
+fn glob_parse_class(cps: &List<Int>, at: Int) -> (GlobToken, Int) {
+    var i = at + 1;
+    var negated = false;
+    if i < cps.len() && cps[i] == 33 {
+        negated = true;
+        i = i + 1;
+    }
+    var lows: List<Int> = [];
+    var highs: List<Int> = [];
+    var first = true;
+    var closed = false;
+    while i < cps.len() && !closed {
+        let cp = cps[i];
+        if cp == 93 && !first {
+            closed = true;
+            i = i + 1;
+        } else if cp == 91 && i + 1 < cps.len() && cps[i + 1] == 58 {
+            // Possible POSIX class [:name:]
+            var j = i + 2;
+            var name = "";
+            while j < cps.len() && cps[j] != 58 && cps[j] != 93 {
+                name = name + glob_codepoint_string(cps[j]);
+                j = j + 1;
+            }
+            var ranges: List<Int> = [];
+            if j + 1 < cps.len() && cps[j] == 58 && cps[j + 1] == 93 {
+                ranges = glob_posix_ranges(&name);
+            }
+            if ranges.len() > 0 {
+                var k = 0;
+                while k < ranges.len() {
+                    lows.push(ranges[k]);
+                    highs.push(ranges[k + 1]);
+                    k = k + 2;
+                }
+                i = j + 2;
+                first = false;
+            } else {
+                // Not a POSIX class: '[' is a literal member.
+                lows.push(cp);
+                highs.push(cp);
+                i = i + 1;
+                first = false;
+            }
+        } else if i + 2 < cps.len() && cps[i + 1] == 45
+            && cps[i + 2] != 93 {
+            // Range cp-cps[i+2]. A reversed range matches nothing,
+            // like Python re ("[z-a]" is an error there; fnmatch
+            // passes it to re and raises). We keep it empty.
+            if cp <= cps[i + 2] {
+                lows.push(cp);
+                highs.push(cps[i + 2]);
+            }
+            i = i + 3;
+            first = false;
+        } else {
+            lows.push(cp);
+            highs.push(cp);
+            i = i + 1;
+            first = false;
+        }
+    }
+    if !closed {
+        return (glob_token_literal(91), at + 1);
+    }
+    let token = GlobToken {
+        kind: GLOB_TOKEN_CLASS, codepoint: 0, negated: negated,
+        lows: lows, highs: highs
+    };
+    return (token, i);
+}
+fn glob_tokenize(pattern: &String) -> List<GlobToken> {
+    let cps = glob_codepoints(pattern);
+    var tokens: List<GlobToken> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp == 42 {
+            // Collapse a run of '*' into one star token.
+            if tokens.len() == 0
+                || tokens[tokens.len() - 1].kind != GLOB_TOKEN_STAR {
+                tokens.push(GlobToken {
+                    kind: GLOB_TOKEN_STAR, codepoint: 0,
+                    negated: false, lows: [], highs: []
+                });
+            }
+            i = i + 1;
+        } else if cp == 63 {
+            tokens.push(GlobToken {
+                kind: GLOB_TOKEN_QMARK, codepoint: 0,
+                negated: false, lows: [], highs: []
+            });
+            i = i + 1;
+        } else if cp == 91 {
+            let (token, next) = glob_parse_class(&cps, i);
+            tokens.push(token);
+            i = next;
+        } else {
+            tokens.push(glob_token_literal(cp));
+            i = i + 1;
+        }
+    }
+    return tokens;
+}
+fn glob_token_matches(token: &GlobToken, cp: Int, slash_barrier: Bool) -> Bool {
+    if slash_barrier && cp == 47 {
+        return false;
+    }
+    if token.kind == GLOB_TOKEN_LITERAL {
+        return token.codepoint == cp;
+    }
+    if token.kind == GLOB_TOKEN_QMARK {
+        return true;
+    }
+    if token.kind == GLOB_TOKEN_CLASS {
+        var inside = false;
+        var i = 0;
+        while i < token.lows.len() {
+            if cp >= token.lows[i] && cp <= token.highs[i] {
+                inside = true;
+            }
+            i = i + 1;
+        }
+        if token.negated {
+            return !inside;
+        }
+        return inside;
+    }
+    return false;
+}
+// DP match of tokens against codepoints. When slash_barrier is set,
+// '*'/'?'/classes cannot consume '/'.
+fn glob_tokens_match(tokens: &List<GlobToken>, text: &List<Int>,
+        slash_barrier: Bool) -> Bool {
+    // prev[j] == tokens[..i] matches text[..j]
+    var prev: List<Bool> = [];
+    var j = 0;
+    while j <= text.len() {
+        prev.push(j == 0);
+        j = j + 1;
+    }
+    var i = 0;
+    while i < tokens.len() {
+        var cur: List<Bool> = [];
+        var k = 0;
+        while k <= text.len() {
+            cur.push(false);
+            k = k + 1;
+        }
+        let token = glob_token_clone(&tokens[i]);
+        if token.kind == GLOB_TOKEN_STAR {
+            cur[0] = prev[0];
+            var m = 1;
+            while m <= text.len() {
+                var star_eats = false;
+                if !(slash_barrier && text[m - 1] == 47) {
+                    star_eats = cur[m - 1];
+                }
+                cur[m] = prev[m] || star_eats;
+                m = m + 1;
+            }
+        } else {
+            var m2 = 1;
+            while m2 <= text.len() {
+                cur[m2] = prev[m2 - 1]
+                    && glob_token_matches(&token, text[m2 - 1],
+                        slash_barrier);
+                m2 = m2 + 1;
+            }
+        }
+        prev = cur;
+        i = i + 1;
+    }
+    return prev[text.len()];
+}
+fn glob_match(pattern: &String, name: &String) -> Bool {
+    let tokens = glob_tokenize(pattern);
+    let text = glob_codepoints(name);
+    return glob_tokens_match(&tokens, &text, false);
+}
+// Names from the list that match, in input order (fnmatch.filter).
+fn glob_filter(pattern: &String, names: &List<String>) -> List<String> {
+    let tokens = glob_tokenize(pattern);
+    var out: List<String> = [];
+    var i = 0;
+    while i < names.len() {
+        let text = glob_codepoints(&names[i]);
+        if glob_tokens_match(&tokens, &text, false) {
+            out.push(names[i].slice(0, names[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Escape a literal string so glob_match treats it literally, the
+// way Python's glob.escape does: wrap each special in brackets.
+fn glob_escape(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 42 || b == 63 || b == 91 || b == 93 {
+            out = out + "[" + byte_string(b) + "]";
+        } else {
+            out = out + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn glob_has_magic(pattern: &String) -> Bool {
+    var i = 0;
+    while i < pattern.len() {
+        let b = pattern.byte_at(i);
+        if b == 42 || b == 63 || b == 91 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- pathname matching with ** ----------
+fn glob_split_path(path: &String) -> List<String> {
+    var out: List<String> = [];
+    if path.len() == 0 {
+        var empty: List<String> = [];
+        return empty;
+    }
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 47 {
+            out.push(path.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Segment DP: pattern segments vs path segments; "**" consumes zero
+// or more whole segments, other segments match with the slash
+// barrier (a segment never contains '/', so this only matters for
+// classes that would match it, which cannot occur here).
+fn glob_match_path(pattern: &String, path: &String) -> Bool {
+    let pat_segs = glob_split_path(pattern);
+    let path_segs = glob_split_path(path);
+    var prev: List<Bool> = [];
+    var j = 0;
+    while j <= path_segs.len() {
+        prev.push(j == 0);
+        j = j + 1;
+    }
+    var i = 0;
+    while i < pat_segs.len() {
+        var cur: List<Bool> = [];
+        var k = 0;
+        while k <= path_segs.len() {
+            cur.push(false);
+            k = k + 1;
+        }
+        if pat_segs[i] == "**" {
+            cur[0] = prev[0];
+            var m = 1;
+            while m <= path_segs.len() {
+                cur[m] = prev[m] || cur[m - 1];
+                m = m + 1;
+            }
+        } else {
+            let tokens = glob_tokenize(&pat_segs[i]);
+            var m2 = 1;
+            while m2 <= path_segs.len() {
+                if prev[m2 - 1] {
+                    let text = glob_codepoints(&path_segs[m2 - 1]);
+                    cur[m2] = glob_tokens_match(&tokens, &text, true);
+                }
+                m2 = m2 + 1;
+            }
+        }
+        prev = cur;
+        i = i + 1;
+    }
+    return prev[path_segs.len()];
+}
+fn glob_filter_path(pattern: &String, paths: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < paths.len() {
+        if glob_match_path(pattern, &paths[i]) {
+            out.push(paths[i].slice(0, paths[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}

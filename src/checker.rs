@@ -6712,6 +6712,142 @@ impl Checker {
                     format!("tuple pattern cannot match {}", other.display()),
                 ),
             },
+            Pattern::Range { lo, hi, inclusive } => {
+                if *st != Type::Int && *st != Type::Error {
+                    self.err(
+                        span,
+                        "E102",
+                        format!("range pattern can only match `Int`, found {}", st.display()),
+                    );
+                }
+                let empty = match (lo, hi) {
+                    (Some(lo), Some(hi)) => {
+                        if *inclusive {
+                            lo > hi
+                        } else {
+                            lo >= hi
+                        }
+                    }
+                    _ => false,
+                };
+                if empty {
+                    let text = format!(
+                        "{}..{}{}",
+                        lo.map(|n| n.to_string()).unwrap_or_default(),
+                        if *inclusive { "=" } else { "" },
+                        hi.map(|n| n.to_string()).unwrap_or_default()
+                    );
+                    self.err(
+                        span,
+                        "E102",
+                        format!("range pattern `{text}` is empty and can never match"),
+                    );
+                }
+            }
+            Pattern::At(name, inner) => {
+                bindings = self.pattern_bindings(span, inner, st, covered, has_wildcard);
+                if bindings.iter().any(|(n, _)| n == name) {
+                    self.err(
+                        span,
+                        "E101",
+                        format!("duplicate binding `{name}` in pattern"),
+                    );
+                } else {
+                    bindings.push((name.clone(), st.clone()));
+                }
+            }
+            Pattern::Struct { name, fields, rest } => match st {
+                Type::Named(encoded) => {
+                    let base = generic_instance(encoded)
+                        .map(|(base, _)| base)
+                        .unwrap_or_else(|| encoded.clone());
+                    if base != *name {
+                        self.err(
+                            span,
+                            "E102",
+                            format!("struct pattern `{name}` cannot match {}", st.display()),
+                        );
+                    } else if let Some(info) = self.structs.get(encoded).cloned() {
+                        let mut all_cover = true;
+                        let mut seen: HashSet<&str> = HashSet::new();
+                        for (field, sub) in fields {
+                            if !seen.insert(field.as_str()) {
+                                self.err(
+                                    span,
+                                    "E101",
+                                    format!("duplicate field `{field}` in struct pattern"),
+                                );
+                                continue;
+                            }
+                            match info.fields.iter().find(|(n, _)| n == field) {
+                                Some((_, fty)) => {
+                                    let mut sub_covered = HashSet::new();
+                                    let mut sub_wild = false;
+                                    bindings.extend(self.pattern_bindings(
+                                        span,
+                                        sub,
+                                        fty,
+                                        &mut sub_covered,
+                                        &mut sub_wild,
+                                    ));
+                                    if !sub_wild {
+                                        all_cover = false;
+                                    }
+                                }
+                                None => {
+                                    // The field error is the diagnostic;
+                                    // do not also report the match as
+                                    // non-exhaustive for it.
+                                    self.err(
+                                        span,
+                                        "E101",
+                                        format!("`{name}` has no field `{field}`"),
+                                    );
+                                }
+                            }
+                        }
+                        if !rest {
+                            let missing: Vec<&str> = info
+                                .fields
+                                .iter()
+                                .map(|(n, _)| n.as_str())
+                                .filter(|n| !seen.contains(n))
+                                .collect();
+                            if !missing.is_empty() {
+                                self.err(
+                                    span,
+                                    "E102",
+                                    format!(
+                                        "struct pattern `{name}` is missing field(s) {}; list them or add `..` to ignore the rest",
+                                        missing
+                                            .iter()
+                                            .map(|n| format!("`{n}`"))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                        if all_cover {
+                            *has_wildcard = true;
+                        }
+                    } else {
+                        self.err(
+                            span,
+                            "E102",
+                            format!("struct pattern `{name}` cannot match {}", st.display()),
+                        );
+                    }
+                }
+                Type::Error => {}
+                other => {
+                    self.err(
+                        span,
+                        "E102",
+                        format!("struct pattern `{name}` cannot match {}", other.display()),
+                    );
+                }
+            },
             Pattern::Or(alts) => {
                 let mut first_bindings: Option<Vec<(String, Type)>> = None;
                 for alt in alts {
@@ -6780,6 +6916,9 @@ impl Checker {
         let mut guard_state = before.clone();
         let mut covered: HashSet<String> = HashSet::new();
         let mut has_wildcard = false;
+        // Unguarded integer intervals, for range/literal
+        // exhaustiveness on `Int` (see `int_intervals_cover_all`).
+        let mut int_intervals: Vec<(i128, i128)> = Vec::new();
         let mut result_ty: Option<Type> = None;
         let mut arm_states = Vec::new();
 
@@ -6816,6 +6955,8 @@ impl Checker {
                 self.expect_type(guard.span, &Type::Bool, &gt, "match guard");
                 covered = covered_before;
                 has_wildcard = wild_before;
+            } else if st == Type::Int {
+                collect_int_intervals(&arm.pattern, &mut int_intervals);
             }
             guard_state = self.snapshot_moved();
             let arm_ty = match &arm.body {
@@ -6851,6 +6992,8 @@ impl Checker {
                         if !(covered.contains("Bool(true)") && covered.contains("Bool(false)")) {
                             self.err(span, "E103", "non-exhaustive match on Bool");
                         }
+                    } else if st == Type::Int && int_intervals_cover_all(&int_intervals) {
+                        // Range/literal arms jointly cover every Int.
                     } else if st != Type::Error {
                         self.err(
                             span,
@@ -6880,6 +7023,52 @@ pub fn root_name(e: &Expr) -> Option<String> {
     }
 }
 
+/// Closed integer intervals a pattern matches, for `Int`
+/// exhaustiveness: literals, ranges, or-patterns and `@`
+/// contribute; anything else contributes nothing (it is
+/// either a binding/wildcard, already tracked, or ill-typed).
+/// `i128` bounds keep `..=i64::MAX` arithmetic overflow-free.
+fn collect_int_intervals(p: &Pattern, out: &mut Vec<(i128, i128)>) {
+    match p {
+        Pattern::Literal(LitPat::Int(n)) => out.push((*n as i128, *n as i128)),
+        Pattern::Range { lo, hi, inclusive } => {
+            let start = lo.map(|n| n as i128).unwrap_or(i64::MIN as i128);
+            let end = match hi {
+                Some(n) if *inclusive => *n as i128,
+                Some(n) => *n as i128 - 1,
+                None => i64::MAX as i128,
+            };
+            if start <= end {
+                out.push((start, end));
+            }
+        }
+        Pattern::Or(alts) => {
+            for alt in alts {
+                collect_int_intervals(alt, out);
+            }
+        }
+        Pattern::At(_, inner) => collect_int_intervals(inner, out),
+        _ => {}
+    }
+}
+
+/// Do these closed intervals jointly cover every `Int`?
+fn int_intervals_cover_all(intervals: &[(i128, i128)]) -> bool {
+    let mut sorted: Vec<(i128, i128)> = intervals.to_vec();
+    sorted.sort();
+    let mut next = i64::MIN as i128;
+    for (start, end) in sorted {
+        if start > next {
+            return false;
+        }
+        next = next.max(end + 1);
+        if next > i64::MAX as i128 {
+            return true;
+        }
+    }
+    next > i64::MAX as i128
+}
+
 fn pattern_bound_names(p: &Pattern, out: &mut HashSet<String>) {
     match p {
         Pattern::Binding(n) => {
@@ -6898,6 +7087,15 @@ fn pattern_bound_names(p: &Pattern, out: &mut HashSet<String>) {
         Pattern::Or(alts) => {
             for a in alts {
                 pattern_bound_names(a, out);
+            }
+        }
+        Pattern::At(n, inner) => {
+            out.insert(n.clone());
+            pattern_bound_names(inner, out);
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                pattern_bound_names(sub, out);
             }
         }
         _ => {}
@@ -7106,6 +7304,15 @@ pub fn collect_pattern_binding_names(pat: &Pattern, out: &mut Vec<String>) {
                 if n != "_" {
                     out.push(n.clone());
                 }
+            }
+        }
+        Pattern::At(n, inner) => {
+            out.push(n.clone());
+            collect_pattern_binding_names(inner, out);
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                collect_pattern_binding_names(sub, out);
             }
         }
         _ => {}

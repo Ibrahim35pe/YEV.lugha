@@ -9,7 +9,9 @@
 //   * syntax, by a recursive-descent parser covering the same
 //     deep-wave grammar as parser.yev (impl/trait/interface/class,
 //     generics + turbofish, closures, tuples, f-strings, `?`,
-//     match guards/or-patterns, compound assignment, loop,
+//     match guards/or-patterns, range / `@` / struct patterns,
+//     `if let` / `while let` let-chains, pattern `let` /
+//     `let ... else`, loop labels, compound assignment, loop,
 //     for-each, bitwise/shift operators);
 //   * names: unknown variable/function/type/method/field/variant,
 //     duplicates (functions, types, consts, methods, parameters);
@@ -20,8 +22,15 @@
 //   * mutability: assignment/compound assignment to let/parameter/
 //     const, &mut of an immutable place, mutating List methods on
 //     an immutable base;
-//   * match exhaustiveness for Option/Result/enum/Bool/tuple and
-//     literal scrutinees (guarded arms do not count as coverage);
+//   * match exhaustiveness for Option/Result/enum/Bool/tuple/struct
+//     and literal scrutinees, including Int range/literal interval
+//     coverage (guarded arms do not count as coverage);
+//   * pattern rules: range patterns only on Int and non-empty,
+//     struct-pattern fields exist and are complete (or `..`),
+//     duplicate bindings, or-pattern alternatives bind the same
+//     names/types, `let ... else` refutability and else-block
+//     divergence, bindings not visible in else branches, and
+//     non-Copy bindings out of a borrowed scrutinee (E201);
 //   * simple ownership: use after move (owned non-copy value passed
 //     to an owned parameter, bound by let/var, assigned or
 //     returned), &mut+& borrow conflict within one call, returning
@@ -480,7 +489,7 @@ fn lex_at(src: &String, pos: Int) -> Tok {
         || str_eq(&one, &">") || str_eq(&one, &"+") || str_eq(&one, &"-") || str_eq(&one, &"*")
         || str_eq(&one, &"/") || str_eq(&one, &"%") || str_eq(&one, &"!") || str_eq(&one, &"&")
         || str_eq(&one, &"|") || str_eq(&one, &"^") || str_eq(&one, &"~")
-        || str_eq(&one, &"?") {
+        || str_eq(&one, &"?") || str_eq(&one, &"@") {
         return Tok { kind: K_SYMBOL, text: dup(&one), start: start, end: start + 1 };
     }
     var msg: String = "invalid character `";
@@ -1003,7 +1012,15 @@ struct Checker {
     last_place: Int,
     last_borrow_mut: Int,
     suppress_moved: Int,
-    last_was_moved: Int
+    last_was_moved: Int,
+    loop_labels: List<String>,
+    pat_borrowed: Int,
+    chain_bares: List<String>,
+    chain_bare_tys: List<String>,
+    last_block_diverges: Int,
+    last_stmt_diverges: Int,
+    expr_diverges: Int,
+    pat_let_counts: List<Int>
 }
 
 fn new_checker() -> Checker {
@@ -1023,7 +1040,12 @@ fn new_checker() -> Checker {
         loop_depth: 0, return_count: 0, unknown_import: 0,
         checking: 1, allow_self: 0, expr_kind: 0, expr_recv_place: 0,
         last_place: 0, last_borrow_mut: 0,
-        suppress_moved: 0, last_was_moved: 0
+        suppress_moved: 0, last_was_moved: 0,
+        loop_labels: [], pat_borrowed: 0,
+        chain_bares: [], chain_bare_tys: [],
+        last_block_diverges: 0, last_stmt_diverges: 0,
+        expr_diverges: 0,
+        pat_let_counts: []
     };
 }
 
@@ -1069,7 +1091,14 @@ fn starts_with(s: &String, prefix: &String) -> Bool {
     if s.len() < prefix.len() {
         return false;
     }
-    return str_eq(&s.slice(0, prefix.len()), prefix);
+    var i: Int = 0;
+    while i < prefix.len() {
+        if s.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
 }
 
 fn contains_str(list: &List<String>, value: &String) -> Bool {
@@ -1228,7 +1257,8 @@ fn contains_name(t: &String, name: &String) -> Bool {
             while i < t.len() && is_alnum(t.byte_at(i)) {
                 i = i + 1;
             }
-            if str_eq(&t.slice(start, i), name) {
+            if i - start == name.len()
+                && bytes_match(t, start, name) {
                 return true;
             }
         } else {
@@ -1358,6 +1388,9 @@ fn type_has_tparam(c: &Checker, t: &String) -> Bool {
 }
 
 fn compatible(c: &Checker, a_in: &String, b_in: &String) -> Bool {
+    if str_eq(a_in, b_in) {
+        return true;
+    }
     let a: String = expand_alias(c, a_in, 0);
     let b: String = expand_alias(c, b_in, 0);
     if str_eq(&a, &"?") || str_eq(&b, &"?")
@@ -1378,10 +1411,12 @@ fn compatible(c: &Checker, a_in: &String, b_in: &String) -> Bool {
     if starts_with(&b, &"(&mut ") && starts_with(&a, &"(& ") {
         return compatible(c, &strip_ref(&a), &strip_ref(&b));
     }
-    if str_eq(&strip_ref(&a), &"String") && str_eq(&b, &"String") {
+    if str_eq(&b, &"String")
+        && str_eq(&strip_ref(&a), &"String") {
         return true;
     }
-    if str_eq(&strip_ref(&b), &"String") && str_eq(&a, &"String") {
+    if str_eq(&a, &"String")
+        && str_eq(&strip_ref(&b), &"String") {
         return true;
     }
     // Bare generic name vs instantiated: Box vs Box<Int>.
@@ -2249,6 +2284,7 @@ fn register_program(c: &mut Checker, src: &String,
 // expr_kind (0 other, 1 bare name, 2 qualified, 3 field/method).
 
 fn reset_shape(c: &mut Checker) -> Unit {
+    c.expr_diverges = 0;
     c.last_place = 0;
     c.last_was_moved = 0;
     c.last_bare = "";
@@ -3544,6 +3580,10 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 ty = "?";
             }
             reset_shape(c);
+            if kind == 1 && (str_eq(&name, &"panic")
+                || str_eq(&name, &"exit")) {
+                c.expr_diverges = 1;
+            }
         } else if at_text(src, p, &"[") {
             let index_pos: Int = skip_space(src, p);
             let base_place: Int = c.last_place;
@@ -3798,10 +3838,15 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         return Res { text: "(List " + elem_type + ")", pos: p };
     }
     if at_text(src, pos, &"{") {
-        return parse_block(c, src, pos, depth + 1);
+        var block_r: Res = parse_block(c, src, pos, depth + 1);
+        c.expr_diverges = c.last_block_diverges;
+        return Res { text: dup(&block_r.text), pos: block_r.pos };
     }
     if at_text(src, pos, &"if") {
         var p: Int = expect(src, pos, &"if");
+        if at_text(src, p, &"let") {
+            return check_let_chain(c, src, p, depth, &"if", 1);
+        }
         var cond_r: Res = parse_expr(c, src, p, true, depth + 1);
         p = cond_r.pos;
         if c.checking == 1 {
@@ -3810,11 +3855,13 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         }
         let moved_before: List<Int> = snapshot_moved(c);
         var then_r: Res = parse_block(c, src, p, depth + 1);
+        let then_diverges: Int = c.last_block_diverges;
         p = then_r.pos;
         let moved_then: List<Int> = snapshot_moved(c);
         restore_moved(c, &moved_before);
         p = expect(src, p, &"else");
         var else_r: Res = parse_block(c, src, p, depth + 1);
+        let else_diverges: Int = c.last_block_diverges;
         p = else_r.pos;
         let moved_else: List<Int> = snapshot_moved(c);
         merge_moved(c, &moved_then, &moved_else);
@@ -3827,6 +3874,8 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             die_sem_int(src, pos, &"E102", &msg);
         }
         reset_shape(c);
+        c.expr_diverges = if then_diverges == 1
+            && else_diverges == 1 { 1 } else { 0 };
         let result: String = if str_eq(&then_r.text, &"Unit")
             || str_eq(&then_r.text, &"!") {
             dup(&else_r.text)
@@ -4187,6 +4236,12 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     let saved_locals: Int = c.loc_names.len();
     let saved_ret: String = dup(&c.cur_ret);
     let saved_returns: Int = c.return_count;
+    let saved_loop_depth: Int = c.loop_depth;
+    let saved_loop_labels: List<String> = copy_strs(&c.loop_labels);
+    let saved_pat_borrowed: Int = c.pat_borrowed;
+    c.loop_depth = 0;
+    c.loop_labels = [];
+    c.pat_borrowed = 0;
     var saved_moved: List<Int> = [];
     var i: Int = 0;
     while i < c.loc_moved.len() {
@@ -4219,6 +4274,9 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     c.loc_moved = saved_moved;
     c.cur_ret = saved_ret;
     c.return_count = saved_returns;
+    c.loop_depth = saved_loop_depth;
+    c.loop_labels = saved_loop_labels;
+    c.pat_borrowed = saved_pat_borrowed;
     reset_shape(c);
     var out: String = "(fn-type (params";
     i = 0;
@@ -4268,35 +4326,440 @@ fn parse_fstring_check(c: &mut Checker, src: &String, pos: Int,
     return Res { text: "String", pos: i };
 }
 
+
+// ---------- pattern helpers ----------
+
 // Pattern summary text: "wildcard", "binding", "variant:Name",
-// "lit-bool:true", "lit-int", "lit-str", "tuplecatch", "tuple",
-// "or:summary,summary". Bindings are pushed as locals; the caller
-// truncates them after the arm.
+// "lit-bool:true", "lit-int:N", "lit-str", "tuplecatch", "tuple",
+// "structcatch", "struct", "range:LO:HI:INCL" (LO/HI empty when
+// open, INCL 0/1), "at:INNER", "or:summary,summary". Bindings are
+// pushed as locals; the caller truncates them after the arm/body.
+fn summary_effective(s: &String) -> String {
+    var out: String = dup(s);
+    while starts_with(&out, &"at:") {
+        out = out.slice(3, out.len());
+    }
+    return out;
+}
+
+fn summary_catchall(s: &String) -> Bool {
+    let e: String = summary_effective(s);
+    return str_eq(&e, &"wildcard") || str_eq(&e, &"binding")
+        || str_eq(&e, &"tuplecatch") || str_eq(&e, &"structcatch");
+}
+
+fn summary_refutable(s: &String) -> Bool {
+    if starts_with(s, &"or:") {
+        return true;
+    }
+    return !summary_catchall(s);
+}
+
+fn push_pattern_local(c: &mut Checker, src: &String, pos: Int,
+                      name: String, ty: String) -> Unit {
+    if c.checking == 1 && c.pat_borrowed == 1
+        && !is_copy_type(c, &ty) {
+        var msg: String = "cannot move `";
+        msg = msg + &name;
+        msg = msg + "` out of a borrowed scrutinee";
+        die_sem_int(src, pos, &"E201", &msg);
+    }
+    push_local(c, name, ty, 2);
+}
+
+// Parse a pattern with the scrutinee type known: strips a borrow
+// off the scrutinee type (Stage 0 matches through `&T`) and
+// records borrowed-ness for the non-Copy binding check.
+fn parse_pattern_entry(c: &mut Checker, src: &String, pos: Int,
+                       scrut_type: &String, depth: Int) -> Res {
+    let expanded: String = expand_alias(c, scrut_type, 0);
+    let saved_borrowed: Int = c.pat_borrowed;
+    c.pat_borrowed = if is_ref_type(&expanded) { 1 } else { 0 };
+    let scrut: String = expand_alias(c, &strip_ref(&expanded), 0);
+    var r: Res = parse_pattern_check(c, src, pos, &scrut, depth);
+    c.pat_borrowed = saved_borrowed;
+    return Res { text: dup(&r.text), pos: r.pos };
+}
+
+// One integer bound of a range pattern (or a negative integer
+// literal pattern), as a value. Res.text is the normalized text.
+fn parse_pattern_int_check(src: &String, pos: Int) -> Res {
+    var p: Int = pos;
+    var negative: Bool = false;
+    let minus_end: Int = eat(src, p, &"-");
+    if minus_end != p {
+        negative = true;
+        p = minus_end;
+    }
+    let tok: Tok = peek(src, p);
+    if tok.kind != K_INT {
+        return Res { text: "?",
+                     pos: expected_die(src, p,
+                                       &"integer pattern bound") };
+    }
+    let magnitude: Int = int_value(src, &tok);
+    let value: Int = if negative { 0 - magnitude } else { magnitude };
+    return Res { text: int_to_string(value), pos: tok.end };
+}
+
+fn parse_int_text(s: &String) -> Int {
+    var i: Int = 0;
+    var negative: Bool = false;
+    if s.len() > 0 && s.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    }
+    var value: Int = 0;
+    while i < s.len() {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return if negative { 0 - value } else { value };
+}
+
+// Closed Int intervals a pattern summary matches, for match
+// exhaustiveness on Int. Parallel lists; *_inf flags mark the
+// open ends (lo/hi values are then ignored).
+fn collect_summary_intervals(summary: &String,
+                             los: &mut List<Int>,
+                             his: &mut List<Int>,
+                             lo_infs: &mut List<Int>,
+                             hi_infs: &mut List<Int>) -> Unit {
+    let e: String = summary_effective(summary);
+    if starts_with(&e, &"or:") {
+        let alts: List<String> =
+            split_char(&e.slice(3, e.len()), 44);
+        var i: Int = 0;
+        while i < alts.len() {
+            collect_summary_intervals(&alts[i], los, his,
+                                      lo_infs, hi_infs);
+            i = i + 1;
+        }
+        return;
+    }
+    if starts_with(&e, &"lit-int:") {
+        let value: Int = parse_int_text(&e.slice(8, e.len()));
+        los.push(value);
+        his.push(value);
+        lo_infs.push(0);
+        hi_infs.push(0);
+        return;
+    }
+    if starts_with(&e, &"range:") {
+        let parts: List<String> =
+            split_char(&e.slice(6, e.len()), 58);
+        if parts.len() != 3 {
+            return;
+        }
+        var lo: Int = 0;
+        var lo_inf: Int = 1;
+        if parts[0].len() > 0 {
+            lo = parse_int_text(&parts[0]);
+            lo_inf = 0;
+        }
+        var hi: Int = 0;
+        var hi_inf: Int = 1;
+        if parts[1].len() > 0 {
+            hi = parse_int_text(&parts[1]);
+            hi_inf = 0;
+            if str_eq(&parts[2], &"0") {
+                // Exclusive upper bound; `..-9223372036854775807`
+                // style bounds stay in range, and an exclusive
+                // bound at Int's minimum matches nothing.
+                if hi == 0 - 9223372036854775807 - 1 {
+                    return;
+                }
+                hi = hi - 1;
+            }
+        }
+        if lo_inf == 0 && hi_inf == 0 && lo > hi {
+            return;
+        }
+        los.push(lo);
+        his.push(hi);
+        lo_infs.push(lo_inf);
+        hi_infs.push(hi_inf);
+    }
+}
+
+fn int_intervals_cover_all(los: &List<Int>, his: &List<Int>,
+                           lo_infs: &List<Int>,
+                           hi_infs: &List<Int>) -> Bool {
+    // Bubble-sort interval indices by lower bound (open first).
+    var order: List<Int> = [];
+    var i: Int = 0;
+    while i < los.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    var a: Int = 0;
+    while a < order.len() {
+        var b: Int = a + 1;
+        while b < order.len() {
+            let x: Int = order[a];
+            let y: Int = order[b];
+            let y_first: Bool = lo_infs[y] == 1 && lo_infs[x] == 0
+                || lo_infs[y] == lo_infs[x] && los[y] < los[x];
+            if y_first {
+                order[a] = y;
+                order[b] = x;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let int_min: Int = 0 - 9223372036854775807 - 1;
+    var need_inf: Bool = true;
+    var need: Int = int_min;
+    var k: Int = 0;
+    while k < order.len() {
+        let idx: Int = order[k];
+        if need_inf {
+            if lo_infs[idx] == 0 && los[idx] > int_min {
+                return false;
+            }
+        } else if lo_infs[idx] == 0 && los[idx] > need {
+            return false;
+        }
+        if hi_infs[idx] == 1
+            || his[idx] == 9223372036854775807 {
+            return true;
+        }
+        if need_inf || his[idx] + 1 > need {
+            need = his[idx] + 1;
+            need_inf = false;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// Skip a pattern in the source (token scan), stopping at the
+// `=` that introduces its scrutinee. Lets the checker parse the
+// scrutinee expression first so the pattern can be checked
+// against its type, even though the pattern comes first.
+fn skip_pattern_src(src: &String, pos: Int) -> Int {
+    var p: Int = pos;
+    var depth: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(src, p);
+        if tok.kind == K_EOF {
+            return expected_die(src, p, &"pattern");
+        }
+        if depth == 0 && tok.kind == K_SYMBOL
+            && str_eq(&tok.text, &"=") {
+            scanning = false;
+        } else {
+            if tok.kind == K_SYMBOL
+                && (str_eq(&tok.text, &"(")
+                    || str_eq(&tok.text, &"{")
+                    || str_eq(&tok.text, &"[")) {
+                depth = depth + 1;
+            } else if tok.kind == K_SYMBOL
+                && (str_eq(&tok.text, &")")
+                    || str_eq(&tok.text, &"}")
+                    || str_eq(&tok.text, &"]")) {
+                depth = depth - 1;
+            }
+            p = tok.end;
+        }
+    }
+    return p;
+}
+
+fn plain_tuple_let_ahead(src: &String, pos: Int) -> Bool {
+    var p: Int = expect(src, pos, &"(");
+    var names: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(src, p);
+        if tok.kind == K_IDENT || at_text(src, p, &"_") {
+            names = names + 1;
+            p = tok.end;
+        } else if at_text(src, p, &",") {
+            p = expect(src, p, &",");
+        } else if at_text(src, p, &")") {
+            p = expect(src, p, &")");
+            return names > 0 && at_text(src, p, &"=");
+        } else {
+            scanning = false;
+        }
+    }
+    return false;
+}
+
+// Does the `let`/`var` at `pos` bind a pattern rather than a
+// plain name? Mirrors Stage 0's let_starts_pattern.
+fn let_starts_pattern(src: &String, pos: Int) -> Bool {
+    // Byte scan only: this runs for every let/var statement, and
+    // lexing tokens here measurably grows checker memory on
+    // large files.
+    var p: Int = skip_space(src, pos);
+    while p < src.len() && is_alnum(src.byte_at(p)) {
+        p = p + 1;
+    }
+    p = skip_space(src, p);
+    if p >= src.len() {
+        return false;
+    }
+    let b: Int = src.byte_at(p);
+    if b == 40 {
+        return !plain_tuple_let_ahead(src, p);
+    }
+    if is_digit(b) || b == 34 || b == 45 {
+        return true;
+    }
+    if b == 46 && p + 1 < src.len() && src.byte_at(p + 1) == 46 {
+        return true;
+    }
+    if is_alpha(b) {
+        let start: Int = p;
+        while p < src.len() && is_alnum(src.byte_at(p)) {
+            p = p + 1;
+        }
+        if p - start == 1 && b == 95 {
+            return true;
+        }
+        if bytes_match(src, start, &"true") && p - start == 4 {
+            return true;
+        }
+        if bytes_match(src, start, &"false") && p - start == 5 {
+            return true;
+        }
+        let upper: Bool = is_upper(b);
+        p = skip_space(src, p);
+        if p < src.len() && src.byte_at(p) == 64 {
+            return !upper;
+        }
+        if p < src.len()
+            && (src.byte_at(p) == 40 || src.byte_at(p) == 123) {
+            return upper;
+        }
+    }
+    return false;
+}
+
+// Is there a `label:` ahead (byte scan, no token allocation)?
+fn label_ahead(src: &String, pos: Int) -> Bool {
+    var p: Int = skip_space(src, pos);
+    if p >= src.len() || !is_alpha(src.byte_at(p)) {
+        return false;
+    }
+    let start: Int = p;
+    while p < src.len() && is_alnum(src.byte_at(p)) {
+        p = p + 1;
+    }
+    if p - start == 1 && src.byte_at(start) == 95 {
+        return false;
+    }
+    p = skip_space(src, p);
+    return p < src.len() && src.byte_at(p) == 58
+        && !(p + 1 < src.len() && src.byte_at(p + 1) == 58);
+}
+
 fn parse_pattern_check(c: &mut Checker, src: &String, pos: Int,
                        scrut: &String, depth: Int) -> Res {
     check_depth(src, pos, depth);
+    let start: Int = c.loc_names.len();
+    var r: Res = parse_pattern_or_check(c, src, pos, scrut, depth);
+    if c.checking == 1 {
+        var i: Int = start;
+        while i < c.loc_names.len() {
+            var j: Int = i + 1;
+            while j < c.loc_names.len() {
+                if str_eq(&c.loc_names[i], &c.loc_names[j]) {
+                    var msg: String = "duplicate binding `";
+                    msg = msg + &c.loc_names[i];
+                    msg = msg + "` in pattern";
+                    die_sem_int(src, pos, &"E101", &msg);
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return Res { text: dup(&r.text), pos: r.pos };
+}
+
+fn parse_pattern_or_check(c: &mut Checker, src: &String, pos: Int,
+                          scrut: &String, depth: Int) -> Res {
+    let first_start: Int = c.loc_names.len();
     var first_r: Res = parse_pattern_atom_check(c, src, pos, scrut,
                                                 depth);
     var p: Int = first_r.pos;
     if !at_text(src, p, &"|") {
         return Res { text: dup(&first_r.text), pos: p };
     }
+    var first_names: List<String> = [];
+    var first_types: List<String> = [];
+    var i: Int = first_start;
+    while i < c.loc_names.len() {
+        first_names.push(dup(&c.loc_names[i]));
+        first_types.push(dup(&c.loc_types[i]));
+        i = i + 1;
+    }
     var out: String = "or:";
     out = out + first_r.text;
     while at_text(src, p, &"|") {
         p = expect(src, p, &"|");
+        let alt_start: Int = c.loc_names.len();
         var alt_r: Res = parse_pattern_atom_check(c, src, p, scrut,
                                                   depth);
         p = alt_r.pos;
         out = out + ",";
         out = out + alt_r.text;
+        if c.checking == 1 {
+            var same: Bool = c.loc_names.len() - alt_start
+                == first_names.len();
+            var a: Int = 0;
+            while same && a < first_names.len() {
+                var found: Bool = false;
+                var b: Int = alt_start;
+                while b < c.loc_names.len() {
+                    let alt_name: String = dup(&c.loc_names[b]);
+                    let alt_type: String = dup(&c.loc_types[b]);
+                    if str_eq(&alt_name, &first_names[a])
+                        && compatible(c, &alt_type,
+                                      &first_types[a]) {
+                        found = true;
+                    }
+                    b = b + 1;
+                }
+                if !found {
+                    same = false;
+                }
+                a = a + 1;
+            }
+            // Duplicate names inside one alternative.
+            var d: Int = alt_start;
+            while d < c.loc_names.len() {
+                var e: Int = d + 1;
+                while e < c.loc_names.len() {
+                    if str_eq(&c.loc_names[d], &c.loc_names[e]) {
+                        var msg: String = "duplicate binding `";
+                        msg = msg + &c.loc_names[d];
+                        msg = msg + "` in pattern";
+                        die_sem_int(src, pos, &"E101", &msg);
+                    }
+                    e = e + 1;
+                }
+                d = d + 1;
+            }
+            if !same {
+                die_sem_int(src, pos, &"E102",
+                    &"or-pattern alternatives must bind the same names with the same types");
+            }
+        }
+        truncate_locals(c, alt_start);
     }
     return Res { text: out, pos: p };
 }
 
 fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                             scrut_in: &String, depth: Int) -> Res {
-    let scrut: String = expand_alias(c, scrut_in, 0);
+    let scrut: String = expand_alias(
+        c, &strip_ref(&expand_alias(c, scrut_in, 0)), 0);
     let tok: Tok = peek(src, pos);
     if at_text(src, pos, &"(") {
         var p: Int = expect(src, pos, &"(");
@@ -4320,9 +4783,7 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                 var elem_r: Res = parse_pattern_check(
                     c, src, p, &elem_type, depth + 1);
                 p = elem_r.pos;
-                if !str_eq(&elem_r.text, &"wildcard")
-                    && !str_eq(&elem_r.text, &"binding")
-                    && !str_eq(&elem_r.text, &"tuplecatch") {
+                if !summary_catchall(&elem_r.text) {
                     all_catch = false;
                 }
                 count = count + 1;
@@ -4338,6 +4799,14 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
             }
         }
         p = expect(src, p, &")");
+        if c.checking == 1
+            && !str_eq(&type_head(&scrut), &"tuple-type")
+            && !str_eq(&scrut, &"?")
+            && !type_has_tparam(c, &scrut) {
+            var msg: String = "tuple pattern cannot match ";
+            msg = msg + display_type(&scrut);
+            die_sem_int(src, pos, &"E102", &msg);
+        }
         if c.checking == 1
             && str_eq(&type_head(&scrut), &"tuple-type")
             && count != elems.len() {
@@ -4356,25 +4825,87 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
         return Res { text: "wildcard",
                      pos: expect(src, pos, &"_") };
     }
-    if tok.kind == K_INT || at_text(src, pos, &"-") {
+    if at_text(src, pos, &"..") || at_text(src, pos, &"..=")
+        || tok.kind == K_INT || at_text(src, pos, &"-") {
+        var lo_text: String = "";
+        var hi_text: String = "";
+        var has_lo: Bool = false;
+        var has_hi: Bool = false;
+        var inclusive: Bool = false;
+        var is_range: Bool = false;
         var p: Int = pos;
-        if at_text(src, p, &"-") {
-            p = expect(src, p, &"-");
-            let num_tok: Tok = peek(src, p);
-            if num_tok.kind != K_INT {
-                return Res { text: "?",
-                             pos: expected_die(src, p,
-                                               &"integer pattern") };
+        if at_text(src, p, &"..") || at_text(src, p, &"..=") {
+            is_range = true;
+            inclusive = at_text(src, p, &"..=");
+            p = expect(src, p, if inclusive { &"..=" } else { &".." });
+            if peek(src, p).kind != K_INT && !at_text(src, p, &"-") {
+                return Res { text: "?", pos: die_int(src, p,
+                    &"range pattern needs at least one bound: `..=9`, `..10`, `5..` or `1..=9` (a bare `..` matches everything; use `_`)") };
             }
-            p = num_tok.end;
+            var hi_r: Res = parse_pattern_int_check(src, p);
+            p = hi_r.pos;
+            hi_text = hi_r.text;
+            has_hi = true;
         } else {
-            p = tok.end;
+            var lo_r: Res = parse_pattern_int_check(src, p);
+            p = lo_r.pos;
+            lo_text = lo_r.text;
+            has_lo = true;
+            if at_text(src, p, &"..") || at_text(src, p, &"..=") {
+                is_range = true;
+                inclusive = at_text(src, p, &"..=");
+                p = expect(src, p,
+                           if inclusive { &"..=" } else { &".." });
+                if peek(src, p).kind == K_INT
+                    || at_text(src, p, &"-") {
+                    var hi_r: Res = parse_pattern_int_check(src, p);
+                    p = hi_r.pos;
+                    hi_text = hi_r.text;
+                    has_hi = true;
+                } else if inclusive {
+                    return Res { text: "?", pos: expected_die(
+                        src, p, &"integer bound after `..=`") };
+                }
+            }
         }
         if c.checking == 1 {
-            expect_compat(c, src, pos, &"Int", &scrut,
-                          &"pattern");
+            if is_range {
+                if !str_eq(&scrut, &"Int") && !str_eq(&scrut, &"?")
+                    && !type_has_tparam(c, &scrut) {
+                    var msg: String =
+                        "range pattern can only match `Int`, found ";
+                    msg = msg + display_type(&scrut);
+                    die_sem_int(src, pos, &"E102", &msg);
+                }
+                if has_lo && has_hi {
+                    let lo: Int = parse_int_text(&lo_text);
+                    let hi: Int = parse_int_text(&hi_text);
+                    let empty: Bool = if inclusive { lo > hi }
+                                      else { lo >= hi };
+                    if empty {
+                        var msg: String = "range pattern `";
+                        msg = msg + &lo_text;
+                        msg = msg + if inclusive { "..=" }
+                                    else { ".." };
+                        msg = msg + &hi_text;
+                        msg = msg + "` is empty and can never match";
+                        die_sem_int(src, pos, &"E102", &msg);
+                    }
+                }
+            } else {
+                expect_compat(c, src, pos, &"Int", &scrut,
+                              &"pattern");
+            }
         }
-        return Res { text: "lit-int", pos: p };
+        if is_range {
+            var summary: String = "range:";
+            summary = summary + &lo_text;
+            summary = summary + ":";
+            summary = summary + &hi_text;
+            summary = summary + if inclusive { ":1" } else { ":0" };
+            return Res { text: summary, pos: p };
+        }
+        return Res { text: "lit-int:" + lo_text, pos: p };
     }
     if tok.kind == K_STRING {
         if c.checking == 1 {
@@ -4400,6 +4931,134 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
         var name_r: Res = expect_ident(src, pos);
         var p: Int = name_r.pos;
         let name: String = dup(&name_r.text);
+        if !upper {
+            let at_end: Int = eat(src, p, &"@");
+            if at_end != p {
+                var inner_r: Res = parse_pattern_atom_check(
+                    c, src, at_end, &scrut, depth + 1);
+                push_pattern_local(c, src, pos, dup(&name),
+                                   dup(&scrut));
+                return Res { text: "at:" + inner_r.text,
+                             pos: inner_r.pos };
+            }
+        }
+        if upper && at_text(src, p, &"{") {
+            // Struct pattern: `Point { x, y: py, .. }`.
+            if c.checking == 1 && !str_eq(&scrut, &"?")
+                && !type_has_tparam(c, &scrut)
+                && c.unknown_import == 0 {
+                let owner: String = owner_of(&scrut);
+                let oidx: Int = find_in(&c.type_names, &owner);
+                let kind_ok: Bool = oidx >= 0
+                    && (str_eq(&c.type_kinds[oidx], &"struct")
+                        || str_eq(&c.type_kinds[oidx], &"class"));
+                if !str_eq(&owner, &name) || !kind_ok {
+                    var msg: String = "struct pattern `";
+                    msg = msg + &name;
+                    msg = msg + "` cannot match ";
+                    msg = msg + display_type(&scrut);
+                    die_sem_int(src, pos, &"E102", &msg);
+                }
+            }
+            p = expect(src, p, &"{");
+            var seen: List<String> = [];
+            var rest: Bool = false;
+            var all_catch: Bool = true;
+            var done: Bool = false;
+            while !done && !at_text(src, p, &"}") {
+                let dotdot_end: Int = eat(src, p, &"..");
+                if dotdot_end != p {
+                    rest = true;
+                    p = eat(src, dotdot_end, &",");
+                    if !at_text(src, p, &"}") {
+                        return Res { text: "?", pos: die_int(src, p,
+                            &"`..` in a struct pattern must come last: `Point { x, .. }`") };
+                    }
+                    done = true;
+                } else {
+                    let field_pos: Int = p;
+                    var field_r: Res = expect_ident(src, p);
+                    p = field_r.pos;
+                    if contains_str(&seen, &field_r.text) {
+                        var msg: String = "duplicate field `";
+                        msg = msg + &field_r.text;
+                        msg = msg + "` in struct pattern";
+                        return Res { text: "?",
+                                     pos: die_int(src, field_pos,
+                                                  &msg) };
+                    }
+                    seen.push(dup(&field_r.text));
+                    let known_type: Bool =
+                        find_in(&c.type_names, &name) >= 0;
+                    if c.checking == 1 && known_type
+                        && find_field(c, &name, &field_r.text) < 0
+                        && c.unknown_import == 0 {
+                        var msg: String = "`";
+                        msg = msg + &name;
+                        msg = msg + "` has no field `";
+                        msg = msg + &field_r.text;
+                        msg = msg + "`";
+                        die_sem_int(src, field_pos, &"E101", &msg);
+                    }
+                    let fty: String = field_type(c, &scrut,
+                                                 &field_r.text);
+                    let colon_end: Int = eat(src, p, &":");
+                    if colon_end != p {
+                        var sub_r: Res = parse_pattern_check(
+                            c, src, colon_end, &fty, depth + 1);
+                        p = sub_r.pos;
+                        if !summary_catchall(&sub_r.text) {
+                            all_catch = false;
+                        }
+                    } else {
+                        push_pattern_local(c, src, field_pos,
+                                           dup(&field_r.text),
+                                           dup(&fty));
+                    }
+                    let comma_end: Int = eat(src, p, &",");
+                    if comma_end == p {
+                        done = true;
+                    } else {
+                        p = comma_end;
+                    }
+                }
+            }
+            p = expect(src, p, &"}");
+            if !rest && c.checking == 1
+                && find_in(&c.type_names, &name) >= 0
+                && c.unknown_import == 0 {
+                var missing: List<String> = [];
+                var fi: Int = 0;
+                while fi < c.field_names.len() {
+                    if str_eq(&c.field_owners[fi], &name)
+                        && !contains_str(&seen, &c.field_names[fi]) {
+                        missing.push(dup(&c.field_names[fi]));
+                    }
+                    fi = fi + 1;
+                }
+                if missing.len() > 0 {
+                    var msg: String = "struct pattern `";
+                    msg = msg + &name;
+                    msg = msg + "` is missing field(s) ";
+                    var mi: Int = 0;
+                    while mi < missing.len() {
+                        if mi > 0 {
+                            msg = msg + ", ";
+                        }
+                        msg = msg + "`";
+                        msg = msg + &missing[mi];
+                        msg = msg + "`";
+                        mi = mi + 1;
+                    }
+                    msg = msg + "; list them or add `..` to ignore the rest";
+                    die_sem_int(src, pos, &"E102", &msg);
+                }
+            }
+            return Res {
+                text: if all_catch { "structcatch" } else { "struct" },
+                pos: p
+            };
+        }
         let paren_end: Int = eat(src, p, &"(");
         if paren_end != p {
             p = paren_end;
@@ -4484,7 +5143,8 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                 } else {
                     var bind_r: Res = expect_ident(src, p);
                     p = bind_r.pos;
-                    push_local(c, dup(&bind_r.text), bind_type, 2);
+                    push_pattern_local(c, src, pos,
+                                       dup(&bind_r.text), bind_type);
                 }
                 count = count + 1;
                 let comma_end: Int = eat(src, p, &",");
@@ -4538,7 +5198,7 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
             }
             return Res { text: "variant:" + name, pos: p };
         }
-        push_local(c, dup(&name), dup(&scrut), 2);
+        push_pattern_local(c, src, pos, dup(&name), dup(&scrut));
         return Res { text: "binding", pos: p };
     }
     return Res { text: "?",
@@ -4551,17 +5211,23 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
     var scrut_r: Res = parse_expr(c, src, p, true, depth + 1);
     p = scrut_r.pos;
     let scrut: String = expand_alias(c, &scrut_r.text, 0);
+    let scrut_deref: String = expand_alias(c, &strip_ref(&scrut), 0);
     let scrut_bare: String = dup(&c.last_bare);
     p = expect(src, p, &"{");
     var result_type: String = "?";
     let moved_before: List<Int> = snapshot_moved(c);
     var covered: List<String> = [];
     var catchall: Bool = false;
+    var int_los: List<Int> = [];
+    var int_his: List<Int> = [];
+    var int_lo_infs: List<Int> = [];
+    var int_hi_infs: List<Int> = [];
+    var all_diverge: Bool = true;
     var arms: Int = 0;
     var done: Bool = false;
     while !done && !at_text(src, p, &"}") {
         let saved_locals: Int = c.loc_names.len();
-        var pattern_r: Res = parse_pattern_check(c, src, p, &scrut,
+        var pattern_r: Res = parse_pattern_entry(c, src, p, &scrut,
                                                  depth + 1);
         p = pattern_r.pos;
         var guarded: Bool = false;
@@ -4578,11 +5244,20 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
             }
         }
         p = expect(src, p, &"=>");
-        var body_r: Res = if at_text(src, p, &"{") {
+        let body_is_block: Bool = at_text(src, p, &"{");
+        var body_r: Res = if body_is_block {
             parse_block(c, src, p, depth + 1)
         } else {
             parse_expr(c, src, p, ns, depth + 1)
         };
+        let body_diverges: Bool = if body_is_block {
+            c.last_block_diverges == 1
+        } else {
+            c.expr_diverges == 1
+        };
+        if !body_diverges {
+            all_diverge = false;
+        }
         p = body_r.pos;
         truncate_locals(c, saved_locals);
         restore_moved(c, &moved_before);
@@ -4603,26 +5278,27 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
         arms = arms + 1;
         if !guarded {
             let summary: String = dup(&pattern_r.text);
-            if str_eq(&summary, &"wildcard")
-                || str_eq(&summary, &"binding")
-                || str_eq(&summary, &"tuplecatch") {
+            if str_eq(&scrut_deref, &"Int") {
+                collect_summary_intervals(
+                    &summary, &mut int_los, &mut int_his,
+                    &mut int_lo_infs, &mut int_hi_infs);
+            }
+            if summary_catchall(&summary) {
                 catchall = true;
             } else if starts_with(&summary, &"or:") {
                 let alts: List<String> =
                     split_char(&summary.slice(3, summary.len()), 44);
                 var i: Int = 0;
                 while i < alts.len() {
-                    if str_eq(&alts[i], &"wildcard")
-                        || str_eq(&alts[i], &"binding")
-                        || str_eq(&alts[i], &"tuplecatch") {
+                    if summary_catchall(&alts[i]) {
                         catchall = true;
                     } else {
-                        covered.push(dup(&alts[i]));
+                        covered.push(summary_effective(&alts[i]));
                     }
                     i = i + 1;
                 }
             } else {
-                covered.push(summary);
+                covered.push(summary_effective(&summary));
             }
         }
         let comma_end: Int = eat(src, p, &",");
@@ -4634,9 +5310,10 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
     }
     p = expect(src, p, &"}");
     if c.checking == 1 && !catchall
-        && !str_eq(&scrut, &"?") && !type_has_tparam(c, &scrut) {
+        && !str_eq(&scrut_deref, &"?")
+        && !type_has_tparam(c, &scrut_deref) {
         var missing: String = "";
-        let head: String = type_head(&scrut);
+        let head: String = type_head(&scrut_deref);
         if str_eq(&head, &"Option") {
             if !contains_str(&covered, &"variant:Some") {
                 missing = "Some";
@@ -4649,15 +5326,21 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
             } else if !contains_str(&covered, &"variant:Err") {
                 missing = "Err";
             }
-        } else if str_eq(&scrut, &"Bool") {
+        } else if str_eq(&scrut_deref, &"Int") {
+            if !int_intervals_cover_all(&int_los, &int_his,
+                                        &int_lo_infs,
+                                        &int_hi_infs) {
+                missing = "_";
+            }
+        } else if str_eq(&scrut_deref, &"Bool") {
             if !contains_str(&covered, &"lit-bool:true") {
                 missing = "true";
             } else if !contains_str(&covered, &"lit-bool:false") {
                 missing = "false";
             }
-        } else if is_bare_type(&scrut)
+        } else if is_bare_type(&scrut_deref)
             || str_eq(&head, &"generic") {
-            let owner: String = owner_of(&scrut);
+            let owner: String = owner_of(&scrut_deref);
             let oidx: Int = find_in(&c.type_names, &owner);
             if oidx >= 0 && str_eq(&c.type_kinds[oidx], &"enum") {
                 var i: Int = 0;
@@ -4671,9 +5354,9 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
                     }
                     i = i + 1;
                 }
-            } else if oidx >= 0 || str_eq(&scrut, &"Int")
-                || str_eq(&scrut, &"String")
-                || str_eq(&scrut, &"Float") {
+            } else if oidx >= 0
+                || str_eq(&scrut_deref, &"String")
+                || str_eq(&scrut_deref, &"Float") {
                 missing = "_";
             }
         } else {
@@ -4690,10 +5373,295 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
         maybe_move(c, &scrut_bare, &scrut);
     }
     reset_shape(c);
+    c.expr_diverges = if all_diverge && arms > 0 { 1 } else { 0 };
     return Res { text: result_type, pos: p };
 }
 
 // ---------- blocks and statements ----------
+
+// ---------- let-chains, labels, pattern let ----------
+
+fn push_loop_label(c: &mut Checker, src: &String, pos: Int,
+                   label: &String) -> Unit {
+    if label.len() > 0 && c.checking == 1
+        && contains_str(&c.loop_labels, label) {
+        var msg: String = "duplicate loop label `";
+        msg = msg + label;
+        msg = msg + "`; an enclosing loop already uses it (rename one of them)";
+        die_sem_int(src, pos, &"E101", &msg);
+    }
+    c.loop_labels.push(dup(label));
+}
+
+fn pop_loop_label(c: &mut Checker) -> Unit {
+    match c.loop_labels.pop() {
+        Some(_) => { },
+        None => { }
+    };
+}
+
+// Parse let-chain segments and the then/body block. Pattern
+// bindings are in scope for later segments and the block, and
+// are truncated before returning. Returns the block tail type.
+fn check_chain_then(c: &mut Checker, src: &String, pos: Int,
+                    depth: Int, kw: &String,
+                    seg_count: Int) -> Res {
+    if seg_count > 32 {
+        var msg: String = "`";
+        msg = msg + kw;
+        msg = msg + " let` chain is too long (at most 32 segments)";
+        return Res { text: "?", pos: die_int(src, pos, &msg) };
+    }
+    let saved_locals: Int = c.loc_names.len();
+    var p: Int = pos;
+    if at_text(src, p, &"let") {
+        p = expect(src, p, &"let");
+        let pat_pos: Int = p;
+        let eq_pos: Int = skip_pattern_src(src, p);
+        let scrut_pos: Int = expect(src, eq_pos, &"=");
+        var scrut_r: Res = parse_bitor(c, src, scrut_pos, true,
+                                       depth + 1);
+        p = scrut_r.pos;
+        let bare: String = dup(&c.last_bare);
+        var pat_r: Res = parse_pattern_entry(c, src, pat_pos,
+                                             &scrut_r.text,
+                                             depth + 1);
+        if str_eq(&pat_r.text, &"binding")
+            || str_eq(&pat_r.text, &"wildcard") {
+            var msg: String = "`";
+            msg = msg + kw;
+            msg = msg + " let` needs a pattern that can fail to match, such as `Some(x)`, `Ok(v)`, `1..=9` or `Point { x: 0, .. }`";
+            return Res { text: "?",
+                         pos: die_int(src, pat_pos, &msg) };
+        }
+        if str_eq(kw, &"while") && c.checking == 1
+            && bare.len() > 0 && !is_copy_type(c, &scrut_r.text) {
+            // The scrutinee is re-evaluated every iteration, so
+            // moving a non-Copy variable into the pattern is a
+            // use-after-move on the second iteration.
+            var msg: String = "use of moved value `";
+            msg = msg + &bare;
+            msg = msg + "`";
+            die_sem_int(src, scrut_pos, &"E201", &msg);
+        }
+        c.chain_bares.push(bare);
+        c.chain_bare_tys.push(dup(&scrut_r.text));
+        let bare_copy: String = dup(&c.chain_bares[
+            c.chain_bares.len() - 1]);
+        maybe_move(c, &bare_copy, &scrut_r.text);
+    } else {
+        var cond_r: Res = parse_bitor(c, src, p, true, depth + 1);
+        p = cond_r.pos;
+        if c.checking == 1 {
+            var what: String = dup(kw);
+            what = what + " condition";
+            expect_compat(c, src, pos, &"Bool", &cond_r.text,
+                          &what);
+        }
+    }
+    var result: Res = Res { text: "Unit", pos: p };
+    let and_end: Int = eat(src, p, &"&&");
+    if and_end != p {
+        result = check_chain_then(c, src, and_end, depth, kw,
+                                  seg_count + 1);
+    } else {
+        result = parse_block(c, src, p, depth + 1);
+    }
+    let result_text: String = dup(&result.text);
+    let result_pos: Int = result.pos;
+    truncate_locals(c, saved_locals);
+    return Res { text: result_text, pos: result_pos };
+}
+
+// Check a whole let-chain. Mode 0: `if let` statement (else
+// optional). Mode 1: `if let` expression (else required, result
+// is the branch type). Mode 2: `while let` (no else; the caller
+// owns loop depth/label and moved-state restore).
+fn check_let_chain(c: &mut Checker, src: &String, pos: Int,
+                   depth: Int, kw: &String, mode: Int) -> Res {
+    let saved_bares: List<String> = copy_strs(&c.chain_bares);
+    let saved_bare_tys: List<String> = copy_strs(&c.chain_bare_tys);
+    c.chain_bares = [];
+    c.chain_bare_tys = [];
+    let moved_before: List<Int> = snapshot_moved(c);
+    var then_r: Res = check_chain_then(c, src, pos, depth, kw, 1);
+    var p: Int = then_r.pos;
+    let then_diverges: Int = c.last_block_diverges;
+    let moved_then: List<Int> = snapshot_moved(c);
+    restore_moved(c, &moved_before);
+    // The scrutinee is consumed on both paths.
+    var i: Int = 0;
+    while i < c.chain_bares.len() {
+        let bare: String = dup(&c.chain_bares[i]);
+        let bare_ty: String = dup(&c.chain_bare_tys[i]);
+        maybe_move(c, &bare, &bare_ty);
+        i = i + 1;
+    }
+    var result_type: String = dup(&then_r.text);
+    var else_diverges: Int = 0;
+    var has_else: Bool = false;
+    if mode == 0 || mode == 1 {
+        let else_end: Int = eat(src, p, &"else");
+        if else_end != p {
+            has_else = true;
+            p = else_end;
+            var else_type: String = "Unit";
+            if at_text(src, p, &"if") {
+                if mode == 0 {
+                    p = parse_if_stmt_check(c, src, p, depth + 1);
+                    else_diverges = c.last_stmt_diverges;
+                } else {
+                    var else_r: Res = parse_primary(c, src, p,
+                                                    false,
+                                                    depth + 1);
+                    p = else_r.pos;
+                    else_type = dup(&else_r.text);
+                    else_diverges = c.expr_diverges;
+                }
+            } else {
+                var else_r: Res = parse_block(c, src, p, depth + 1);
+                p = else_r.pos;
+                else_type = dup(&else_r.text);
+                else_diverges = c.last_block_diverges;
+            }
+            let moved_else: List<Int> = snapshot_moved(c);
+            merge_moved(c, &moved_then, &moved_else);
+            if mode == 1 {
+                if c.checking == 1
+                    && !compatible(c, &then_r.text, &else_type) {
+                    var msg: String =
+                        "if branches have different types: ";
+                    msg = msg + display_type(&then_r.text);
+                    msg = msg + " and ";
+                    msg = msg + display_type(&else_type);
+                    die_sem_int(src, pos, &"E102", &msg);
+                }
+                if str_eq(&then_r.text, &"Unit")
+                    || str_eq(&then_r.text, &"!") {
+                    result_type = else_type;
+                }
+            }
+        } else if mode == 1 {
+            return Res { text: "?", pos: expected_die(
+                src, p, &"`else` after `if let` expression") };
+        } else {
+            let moved_else: List<Int> = snapshot_moved(c);
+            merge_moved(c, &moved_then, &moved_else);
+        }
+    }
+    c.chain_bares = saved_bares;
+    c.chain_bare_tys = saved_bare_tys;
+    reset_shape(c);
+    let diverges: Int = if then_diverges == 1 && has_else
+        && else_diverges == 1 { 1 } else { 0 };
+    c.expr_diverges = diverges;
+    c.last_stmt_diverges = diverges;
+    if mode == 0 {
+        result_type = "Unit";
+    }
+    return Res { text: result_type, pos: p };
+}
+
+fn parse_while_check(c: &mut Checker, src: &String, pos: Int,
+                     depth: Int, label: &String) -> Int {
+    var p: Int = expect(src, pos, &"while");
+    let moved_before: List<Int> = snapshot_moved(c);
+    if at_text(src, p, &"let") {
+        push_loop_label(c, src, pos, label);
+        c.loop_depth = c.loop_depth + 1;
+        var chain_r: Res = check_let_chain(c, src, p, depth,
+                                           &"while", 2);
+        p = chain_r.pos;
+        c.loop_depth = c.loop_depth - 1;
+        pop_loop_label(c);
+        restore_moved(c, &moved_before);
+        return p;
+    }
+    var cond_r: Res = parse_expr(c, src, p, true, depth + 1);
+    p = cond_r.pos;
+    if c.checking == 1 {
+        expect_compat(c, src, pos, &"Bool", &cond_r.text,
+                      &"while condition");
+    }
+    push_loop_label(c, src, pos, label);
+    c.loop_depth = c.loop_depth + 1;
+    var body_r: Res = parse_block(c, src, p, depth + 1);
+    p = body_r.pos;
+    c.loop_depth = c.loop_depth - 1;
+    pop_loop_label(c);
+    restore_moved(c, &moved_before);
+    return p;
+}
+
+// `let PAT = expr;` / `let PAT = expr else { diverge };`.
+// Bindings escape into the rest of the enclosing block (the
+// caller truncates at block end); they are not visible in the
+// else block. `var` makes every binding mutable.
+fn parse_let_pattern_check(c: &mut Checker, src: &String,
+                           pos: Int, depth: Int) -> Int {
+    let mutable: Bool = at_text(src, pos, &"var");
+    var p: Int = expect(src, pos, if mutable { &"var" }
+                                  else { &"let" });
+    let pat_pos: Int = p;
+    let eq_pos: Int = skip_pattern_src(src, p);
+    let scrut_pos: Int = expect(src, eq_pos, &"=");
+    var value_r: Res = parse_expr(c, src, scrut_pos, false,
+                                  depth + 1);
+    p = value_r.pos;
+    let bare: String = dup(&c.last_bare);
+    let saved_locals: Int = c.loc_names.len();
+    var pat_r: Res = parse_pattern_entry(c, src, pat_pos,
+                                         &value_r.text, depth + 1);
+    let refutable: Bool = summary_refutable(&pat_r.text);
+    if mutable {
+        var i: Int = saved_locals;
+        while i < c.loc_mut.len() {
+            c.loc_mut[i] = 1;
+            i = i + 1;
+        }
+    }
+    maybe_move(c, &bare, &value_r.text);
+    let else_end: Int = eat(src, p, &"else");
+    if else_end != p {
+        p = else_end;
+        // Hide the bindings while checking the else block.
+        var bind_names: List<String> = [];
+        var bind_types: List<String> = [];
+        var bind_muts: List<Int> = [];
+        var i: Int = saved_locals;
+        while i < c.loc_names.len() {
+            bind_names.push(dup(&c.loc_names[i]));
+            bind_types.push(dup(&c.loc_types[i]));
+            bind_muts.push(c.loc_mut[i]);
+            i = i + 1;
+        }
+        truncate_locals(c, saved_locals);
+        var else_r: Res = parse_block(c, src, p, depth + 1);
+        let else_diverges: Int = c.last_block_diverges;
+        p = eat(src, else_r.pos, &";");
+        if !refutable {
+            return die_int(src, pos,
+                &"this pattern always matches, so the `else` block can never run; remove the `else` block");
+        }
+        if else_diverges == 0 {
+            return die_int(src, pos,
+                &"`let ... else` block must exit the scope (`return`, `break`, `continue`, or `panic(...)`), because the pattern bindings are not available after it");
+        }
+        i = 0;
+        while i < bind_names.len() {
+            push_local(c, dup(&bind_names[i]),
+                       dup(&bind_types[i]), bind_muts[i]);
+            i = i + 1;
+        }
+        return p;
+    }
+    p = expect(src, p, &";");
+    if refutable {
+        return die_int(src, pos,
+            &"this pattern can fail to match, so it needs an `else` block that exits the scope: `let Some(x) = value else { return 0; }`");
+    }
+    return p;
+}
 
 fn parse_block(c: &mut Checker, src: &String, pos: Int,
                depth: Int) -> Res {
@@ -4702,6 +5670,8 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
     let saved_locals: Int = c.loc_names.len();
     var tail_type: String = "Unit";
     var done: Bool = false;
+    var diverges: Bool = false;
+    c.pat_let_counts.push(0);
     while !done {
         if at_text(src, p, &"}") {
             done = true;
@@ -4711,6 +5681,7 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
         } else if at_text(src, p, &"let") || at_text(src, p, &"var") {
             p = parse_let_check(c, src, p, depth);
         } else if at_text(src, p, &"return") {
+            diverges = true;
             let return_pos: Int = skip_space(src, p);
             p = expect(src, p, &"return");
             c.return_count = c.return_count + 1;
@@ -4743,44 +5714,87 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
             }
         } else if at_text(src, p, &"break")
             || at_text(src, p, &"continue") {
+            diverges = true;
             let kw_pos: Int = skip_space(src, p);
             if at_text(src, p, &"break") {
                 p = expect(src, p, &"break");
             } else {
                 p = expect(src, p, &"continue");
             }
+            var label: String = "";
+            let label_tok: Tok = peek(src, p);
+            if label_tok.kind == K_IDENT {
+                label = dup(&label_tok.text);
+                p = label_tok.end;
+            }
             p = expect(src, p, &";");
-            if c.checking == 1 && c.loop_depth == 0 {
-                die_sem_int(src, kw_pos, &"E102",
-                            &"`break`/`continue` outside a loop");
+            if c.checking == 1 {
+                if label.len() > 0 {
+                    if !contains_str(&c.loop_labels, &label) {
+                        var msg: String = "unknown loop label `";
+                        msg = msg + &label;
+                        msg = msg + "`; label the loop as `";
+                        msg = msg + &label;
+                        msg = msg + ": while ...` (labels do not cross closure boundaries)";
+                        die_sem_int(src, kw_pos, &"E101", &msg);
+                    }
+                } else if c.loop_depth == 0 {
+                    die_sem_int(src, kw_pos, &"E002",
+                                &"`break`/`continue` outside a loop");
+                }
             }
         } else if at_text(src, p, &"if") {
             p = parse_if_stmt_check(c, src, p, depth);
+            if c.last_stmt_diverges == 1 {
+                diverges = true;
+            }
         } else if at_text(src, p, &"loop") {
             p = expect(src, p, &"loop");
             let moved_before: List<Int> = snapshot_moved(c);
+            push_loop_label(c, src, p, &"");
             c.loop_depth = c.loop_depth + 1;
             var body_r: Res = parse_block(c, src, p, depth + 1);
             p = body_r.pos;
             c.loop_depth = c.loop_depth - 1;
+            pop_loop_label(c);
             restore_moved(c, &moved_before);
         } else if at_text(src, p, &"while") {
-            let while_pos: Int = skip_space(src, p);
-            p = expect(src, p, &"while");
-            var cond_r: Res = parse_expr(c, src, p, true, depth + 1);
-            p = cond_r.pos;
-            if c.checking == 1 {
-                expect_compat(c, src, while_pos, &"Bool",
-                              &cond_r.text, &"while condition");
-            }
-            let moved_before: List<Int> = snapshot_moved(c);
-            c.loop_depth = c.loop_depth + 1;
-            var body_r: Res = parse_block(c, src, p, depth + 1);
-            p = body_r.pos;
-            c.loop_depth = c.loop_depth - 1;
-            restore_moved(c, &moved_before);
+            p = parse_while_check(c, src, p, depth, &"");
         } else if at_text(src, p, &"for") {
-            p = parse_for_check(c, src, p, depth);
+            p = parse_for_check(c, src, p, depth, &"");
+        } else if label_ahead(src, p) {
+            // `label: while/for/loop ...` names a loop.
+            let label_pos: Int = p;
+            var label_r: Res = expect_ident(src, p);
+            p = expect(src, label_r.pos, &":");
+            if at_text(src, p, &"while") {
+                p = parse_while_check(c, src, p, depth,
+                                      &label_r.text);
+            } else if at_text(src, p, &"for") {
+                p = parse_for_check(c, src, p, depth, &label_r.text);
+            } else if at_text(src, p, &"loop") {
+                p = expect(src, p, &"loop");
+                let moved_before: List<Int> = snapshot_moved(c);
+                push_loop_label(c, src, label_pos, &label_r.text);
+                c.loop_depth = c.loop_depth + 1;
+                var body_r: Res = parse_block(c, src, p, depth + 1);
+                p = body_r.pos;
+                c.loop_depth = c.loop_depth - 1;
+                pop_loop_label(c);
+                restore_moved(c, &moved_before);
+            } else {
+                var msg: String = "label `";
+                msg = msg + &label_r.text;
+                msg = msg + ":` can only name a loop (`";
+                msg = msg + &label_r.text;
+                msg = msg + ": while ...`, `";
+                msg = msg + &label_r.text;
+                msg = msg + ": for ...` or `";
+                msg = msg + &label_r.text;
+                msg = msg + ": loop ...`)";
+                return Res { text: "?",
+                             pos: die_int(src, label_pos, &msg) };
+            }
         } else {
             let stmt_pos: Int = skip_space(src, p);
             // Plain `name = ...` reinitialises a moved variable:
@@ -4795,6 +5809,7 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
             var expr_r: Res = parse_expr(c, src, p, false, depth + 1);
             c.suppress_moved = 0;
             p = expr_r.pos;
+            let expr_diverged: Bool = c.expr_diverges == 1;
             let lhs_type: String = dup(&expr_r.text);
             let lhs_place: Int = c.last_place;
             let lhs_bare: String = dup(&c.last_bare);
@@ -4886,8 +5901,14 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
                 let semi_end: Int = eat(src, p, &";");
                 if semi_end != p {
                     p = semi_end;
+                    if expr_diverged {
+                        diverges = true;
+                    }
                 } else if at_text(src, p, &"}") {
                     tail_type = lhs_type;
+                    if expr_diverged {
+                        diverges = true;
+                    }
                     done = true;
                 } else {
                     return Res { text: "?",
@@ -4899,12 +5920,28 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
     }
     p = expect(src, p, &"}");
     truncate_locals(c, saved_locals);
+    match c.pat_let_counts.pop() {
+        Some(_) => { },
+        None => { }
+    };
     reset_shape(c);
+    c.last_block_diverges = if diverges { 1 } else { 0 };
     return Res { text: tail_type, pos: p };
 }
 
 fn parse_let_check(c: &mut Checker, src: &String, pos: Int,
                    depth: Int) -> Int {
+    if let_starts_pattern(src, pos) {
+        if c.pat_let_counts.len() > 0 {
+            let top: Int = c.pat_let_counts.len() - 1;
+            c.pat_let_counts[top] = c.pat_let_counts[top] + 1;
+            if c.pat_let_counts[top] > 64 {
+                return die_int(src, pos,
+                    &"too many nested pattern `let` bindings in one block (at most 64); split the rest into a helper function");
+            }
+        }
+        return parse_let_pattern_check(c, src, pos, depth);
+    }
     var mutable: Bool = false;
     var p: Int = pos;
     if at_text(src, p, &"var") {
@@ -5014,6 +6051,11 @@ fn parse_if_stmt_check(c: &mut Checker, src: &String, pos: Int,
                        depth: Int) -> Int {
     check_depth(src, pos, depth);
     var p: Int = expect(src, pos, &"if");
+    if at_text(src, p, &"let") {
+        var chain_r: Res = check_let_chain(c, src, p, depth,
+                                           &"if", 0);
+        return chain_r.pos;
+    }
     var cond_r: Res = parse_expr(c, src, p, true, depth + 1);
     p = cond_r.pos;
     if c.checking == 1 {
@@ -5022,26 +6064,34 @@ fn parse_if_stmt_check(c: &mut Checker, src: &String, pos: Int,
     }
     let moved_before: List<Int> = snapshot_moved(c);
     var then_r: Res = parse_block(c, src, p, depth + 1);
+    let then_diverges: Int = c.last_block_diverges;
     p = then_r.pos;
     let moved_then: List<Int> = snapshot_moved(c);
     restore_moved(c, &moved_before);
+    var else_diverges: Int = 0;
+    var has_else: Bool = false;
     let else_end: Int = eat(src, p, &"else");
     if else_end != p {
+        has_else = true;
         p = else_end;
         if at_text(src, p, &"if") {
             p = parse_if_stmt_check(c, src, p, depth + 1);
+            else_diverges = c.last_stmt_diverges;
         } else {
             var else_r: Res = parse_block(c, src, p, depth + 1);
+            else_diverges = c.last_block_diverges;
             p = else_r.pos;
         }
         let moved_else: List<Int> = snapshot_moved(c);
         merge_moved(c, &moved_then, &moved_else);
     }
+    c.last_stmt_diverges = if then_diverges == 1 && has_else
+        && else_diverges == 1 { 1 } else { 0 };
     return p;
 }
 
 fn parse_for_check(c: &mut Checker, src: &String, pos: Int,
-                   depth: Int) -> Int {
+                   depth: Int, label: &String) -> Int {
     var p: Int = expect(src, pos, &"for");
     var name_r: Res = expect_ident(src, p);
     p = name_r.pos;
@@ -5088,10 +6138,12 @@ fn parse_for_check(c: &mut Checker, src: &String, pos: Int,
     let saved_locals: Int = c.loc_names.len();
     push_local(c, name, elem_type, 0);
     let moved_before: List<Int> = snapshot_moved(c);
+    push_loop_label(c, src, pos, label);
     c.loop_depth = c.loop_depth + 1;
     var body_r: Res = parse_block(c, src, p, depth + 1);
     p = body_r.pos;
     c.loop_depth = c.loop_depth - 1;
+    pop_loop_label(c);
     restore_moved(c, &moved_before);
     truncate_locals(c, saved_locals);
     return p;
@@ -5191,6 +6243,8 @@ fn check_fn(c: &mut Checker, src: &String, pos: Int,
         i = i + 1;
     }
     c.loop_depth = 0;
+    let saved_labels: List<String> = copy_strs(&c.loop_labels);
+    c.loop_labels = [];
     c.return_count = 0;
     var body_r: Res = parse_block(c, src, p, 1);
     p = body_r.pos;
@@ -5210,6 +6264,7 @@ fn check_fn(c: &mut Checker, src: &String, pos: Int,
         }
     }
     truncate_locals(c, saved_locals);
+    c.loop_labels = saved_labels;
     c.tparams = saved_tparams;
     c.cur_ret = saved_ret;
     c.cur_self = saved_self;

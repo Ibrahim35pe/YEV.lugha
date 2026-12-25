@@ -7,8 +7,10 @@
 // turbofish calls, closures, tuples (types, literals, destructuring,
 // patterns, .0 fields), f-strings, compound assignment, loop,
 // for-each, inclusive ranges, bitwise/shift operators, `?`, and
-// match guards / or-patterns. It does not type-check (that is
-// checker.yev); see README.md.
+// match guards / or-patterns, range / `@` / struct patterns,
+// `if let` / `while let` let-chains, pattern `let` / `let ... else`,
+// and loop labels. It does not type-check (that is checker.yev);
+// see README.md.
 //
 // S-expression format (stable; atoms are bare unless quoted):
 //   (program ITEM...)
@@ -32,12 +34,19 @@
 //   STMT  = (let NAME TYPE|_ EXPR) | (var NAME TYPE|_ EXPR)
 //         | (let-tuple (names NAME...) EXPR)
 //         | (var-tuple (names NAME...) EXPR)
+//         | (let-pat PATTERN EXPR) | (var-pat PATTERN EXPR)
+//         | (let-pat-else PATTERN EXPR BLOCK)
+//         | (var-pat-else PATTERN EXPR BLOCK)
 //         | (assign EXPR EXPR) | (assign-op OP EXPR EXPR)
-//         | (return [EXPR]) | (break) | (continue)
-//         | (if EXPR BLOCK [BLOCK|(if ...)]) | (while EXPR BLOCK)
+//         | (return [EXPR]) | (break [NAME]) | (continue [NAME])
+//         | (label NAME STMT)
+//         | (if EXPR BLOCK [BLOCK|(if ...)|(if-let ...)])
+//         | (if-let (chain SEG...) BLOCK [BLOCK|(if ...)|(if-let ...)])
+//         | (while EXPR BLOCK) | (while-let (chain SEG...) BLOCK)
 //         | (loop BLOCK) | (for NAME EXPR EXPR BLOCK)
 //         | (for-inclusive NAME EXPR EXPR BLOCK)
 //         | (for-each NAME EXPR BLOCK) | (expr-stmt EXPR)
+//   SEG   = (let-pat PATTERN EXPR) | (cond EXPR)   ; let-chain segment
 //   EXPR  = (int N) | (float TEXT) | (str "TEXT") | (bool true|false)
 //         | (fstr (str "TEXT")|(interp EXPR)...)
 //         | (name NAME) | (qualified NAME NAME...)
@@ -49,11 +58,16 @@
 //         | (field EXPR NAME|INDEX) | (index EXPR EXPR)
 //         | (struct-lit NAME (NAME EXPR)...)
 //         | (list EXPR...) | (if-expr EXPR BLOCK BLOCK)
+//         | (if-let-expr (chain SEG...) BLOCK
+//                        BLOCK|(if-expr ...)|(if-let-expr ...))
 //         | (match EXPR (arm PATTERN [(guard EXPR)] EXPR|BLOCK)...)
 //         | BLOCK
 //   PATTERN = (wildcard) | (binding NAME) | (variant NAME NAME...)
 //         | (tuple-pat PATTERN...) | (or PATTERN...)
 //         | (lit-int N) | (lit-str "TEXT") | (lit-bool true|false)
+//         | (range LO|_ HI|_ inclusive|exclusive)
+//         | (at NAME PATTERN)
+//         | (struct-pat NAME (field NAME PATTERN)... [(rest)])
 // Integer literals are normalized to decimal (0xFF -> (int 255)).
 // String literals are decoded, then re-escaped canonically.
 //
@@ -480,7 +494,7 @@ fn lex_at(src: &String, pos: Int) -> Tok {
         || str_eq(&one, &">") || str_eq(&one, &"+") || str_eq(&one, &"-") || str_eq(&one, &"*")
         || str_eq(&one, &"/") || str_eq(&one, &"%") || str_eq(&one, &"!") || str_eq(&one, &"&")
         || str_eq(&one, &"|") || str_eq(&one, &"^") || str_eq(&one, &"~")
-        || str_eq(&one, &"?") {
+        || str_eq(&one, &"?") || str_eq(&one, &"@") {
         return Tok { kind: K_SYMBOL, text: dup(&one), start: start, end: start + 1 };
     }
     var msg: String = "invalid character `";
@@ -1321,17 +1335,397 @@ fn parse_type_alias(src: &String, pos: Int) -> Res {
 
 // ---------- blocks and statements ----------
 
+
+// ---------- pattern-let / let-chain helpers ----------
+
+fn text_starts_with(s: &String, prefix: &String) -> Bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    return str_eq(&s.slice(0, prefix.len()), prefix);
+}
+
+// Head word of an S-expression node at `pos` ("" for an atom).
+fn sx_head(s: &String, pos: Int) -> String {
+    if pos >= s.len() || s.byte_at(pos) != 40 {
+        return "";
+    }
+    var i: Int = pos + 1;
+    while i < s.len() && s.byte_at(i) != 32 && s.byte_at(i) != 40
+        && s.byte_at(i) != 41 {
+        i = i + 1;
+    }
+    return s.slice(pos + 1, i);
+}
+
+fn sx_atom_end(s: &String, pos: Int) -> Int {
+    var i: Int = pos;
+    if i < s.len() && s.byte_at(i) == 34 {
+        i = i + 1;
+        while i < s.len() {
+            if s.byte_at(i) == 92 {
+                i = i + 2;
+            } else if s.byte_at(i) == 34 {
+                return i + 1;
+            } else {
+                i = i + 1;
+            }
+        }
+        return i;
+    }
+    while i < s.len() && s.byte_at(i) != 32 && s.byte_at(i) != 40
+        && s.byte_at(i) != 41 {
+        i = i + 1;
+    }
+    return i;
+}
+
+// Start positions of the children of the S-expression node at
+// `pos` (atoms and sub-nodes, after the head word).
+fn sx_children(s: &String, pos: Int) -> List<Int> {
+    var out: List<Int> = [];
+    let end: Int = node_end(s, pos);
+    var i: Int = pos + 1;
+    while i < end && s.byte_at(i) != 32 && s.byte_at(i) != 40
+        && s.byte_at(i) != 41 {
+        i = i + 1;
+    }
+    while i < end {
+        while i < end && s.byte_at(i) == 32 {
+            i = i + 1;
+        }
+        if i >= end {
+            break;
+        }
+        out.push(i);
+        if s.byte_at(i) == 40 {
+            i = node_end(s, i) + 1;
+        } else {
+            i = sx_atom_end(s, i);
+        }
+    }
+    return out;
+}
+
+// Can this pattern (S-expression text) fail to match? Mirrors
+// Stage 0's syntactic pattern_is_refutable.
+fn pat_refutable_at(s: &String, pos: Int) -> Bool {
+    let head: String = sx_head(s, pos);
+    if str_eq(&head, &"wildcard") || str_eq(&head, &"binding") {
+        return false;
+    }
+    if str_eq(&head, &"variant") || str_eq(&head, &"lit-int")
+        || str_eq(&head, &"lit-str") || str_eq(&head, &"lit-bool")
+        || str_eq(&head, &"range") || str_eq(&head, &"or") {
+        return true;
+    }
+    let kids: List<Int> = sx_children(s, pos);
+    if str_eq(&head, &"at") {
+        return kids.len() >= 2 && pat_refutable_at(s, kids[1]);
+    }
+    if str_eq(&head, &"tuple-pat") {
+        var i: Int = 0;
+        while i < kids.len() {
+            if pat_refutable_at(s, kids[i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if str_eq(&head, &"struct-pat") {
+        var i: Int = 1;
+        while i < kids.len() {
+            if str_eq(&sx_head(s, kids[i]), &"field") {
+                let sub: List<Int> = sx_children(s, kids[i]);
+                if sub.len() >= 2 && pat_refutable_at(s, sub[1]) {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn pattern_text_refutable(s: &String) -> Bool {
+    return pat_refutable_at(s, 0);
+}
+
+// Syntactic divergence of a block / statement / expression in
+// S-expression text, mirroring Stage 0's block_diverges_syntactic
+// (return/break/continue, panic/exit calls, if/match/block forms
+// whose every branch diverges). Used for `let ... else`.
+fn block_text_diverges(s: &String, pos: Int) -> Bool {
+    if !str_eq(&sx_head(s, pos), &"block") {
+        return expr_text_diverges(s, pos);
+    }
+    let kids: List<Int> = sx_children(s, pos);
+    var i: Int = 0;
+    while i < kids.len() {
+        if str_eq(&sx_head(s, kids[i]), &"tail") {
+            let sub: List<Int> = sx_children(s, kids[i]);
+            if sub.len() >= 1 && expr_text_diverges(s, sub[0]) {
+                return true;
+            }
+        } else if stmt_text_diverges(s, kids[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn stmt_text_diverges(s: &String, pos: Int) -> Bool {
+    let head: String = sx_head(s, pos);
+    if str_eq(&head, &"return") || str_eq(&head, &"break")
+        || str_eq(&head, &"continue") {
+        return true;
+    }
+    let kids: List<Int> = sx_children(s, pos);
+    if str_eq(&head, &"label") {
+        return kids.len() >= 2 && stmt_text_diverges(s, kids[1]);
+    }
+    if str_eq(&head, &"if") || str_eq(&head, &"if-let") {
+        if kids.len() < 3 || !block_text_diverges(s, kids[1]) {
+            return false;
+        }
+        let els_head: String = sx_head(s, kids[2]);
+        if str_eq(&els_head, &"block") {
+            return block_text_diverges(s, kids[2]);
+        }
+        return stmt_text_diverges(s, kids[2]);
+    }
+    if str_eq(&head, &"expr-stmt") {
+        return kids.len() >= 1 && expr_text_diverges(s, kids[0]);
+    }
+    return false;
+}
+
+fn expr_text_diverges(s: &String, pos: Int) -> Bool {
+    let head: String = sx_head(s, pos);
+    let kids: List<Int> = sx_children(s, pos);
+    if str_eq(&head, &"call") {
+        if kids.len() < 1 || !str_eq(&sx_head(s, kids[0]), &"name") {
+            return false;
+        }
+        let name_kids: List<Int> = sx_children(s, kids[0]);
+        if name_kids.len() < 1 {
+            return false;
+        }
+        let name: String = s.slice(name_kids[0],
+                                    sx_atom_end(s, name_kids[0]));
+        return str_eq(&name, &"panic") || str_eq(&name, &"exit");
+    }
+    if str_eq(&head, &"match") {
+        if kids.len() < 2 {
+            return false;
+        }
+        var i: Int = 1;
+        while i < kids.len() {
+            let arm_kids: List<Int> = sx_children(s, kids[i]);
+            if arm_kids.len() < 2 {
+                return false;
+            }
+            let body: Int = arm_kids[arm_kids.len() - 1];
+            let body_div: Bool = if str_eq(&sx_head(s, body), &"block") {
+                block_text_diverges(s, body)
+            } else {
+                expr_text_diverges(s, body)
+            };
+            if !body_div {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if str_eq(&head, &"if-expr") || str_eq(&head, &"if-let-expr") {
+        if kids.len() < 3 || !block_text_diverges(s, kids[1]) {
+            return false;
+        }
+        if str_eq(&sx_head(s, kids[2]), &"block") {
+            return block_text_diverges(s, kids[2]);
+        }
+        return expr_text_diverges(s, kids[2]);
+    }
+    if str_eq(&head, &"block") {
+        return block_text_diverges(s, pos);
+    }
+    return false;
+}
+
+// Is this `let (name, _, ...) =` with only names/`_` inside?
+// Such a plain tuple keeps the historical (let-tuple ...) form.
+fn plain_tuple_let_ahead(src: &String, pos: Int) -> Bool {
+    var p: Int = expect(src, pos, &"(");
+    var names: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(src, p);
+        if tok.kind == K_IDENT || at_text(src, p, &"_") {
+            names = names + 1;
+            p = tok.end;
+        } else if at_text(src, p, &",") {
+            p = expect(src, p, &",");
+        } else if at_text(src, p, &")") {
+            p = expect(src, p, &")");
+            return names > 0 && at_text(src, p, &"=");
+        } else {
+            scanning = false;
+        }
+    }
+    return false;
+}
+
+// Does the `let`/`var` at `pos` bind a pattern rather than a
+// plain name? Mirrors Stage 0's let_starts_pattern.
+fn let_starts_pattern(src: &String, pos: Int) -> Bool {
+    // Byte scan only: this runs for every let/var statement, and
+    // lexing tokens here measurably grows checker memory on
+    // large files.
+    var p: Int = skip_space(src, pos);
+    while p < src.len() && is_alnum(src.byte_at(p)) {
+        p = p + 1;
+    }
+    p = skip_space(src, p);
+    if p >= src.len() {
+        return false;
+    }
+    let b: Int = src.byte_at(p);
+    if b == 40 {
+        return !plain_tuple_let_ahead(src, p);
+    }
+    if is_digit(b) || b == 34 || b == 45 {
+        return true;
+    }
+    if b == 46 && p + 1 < src.len() && src.byte_at(p + 1) == 46 {
+        return true;
+    }
+    if is_alpha(b) {
+        let start: Int = p;
+        while p < src.len() && is_alnum(src.byte_at(p)) {
+            p = p + 1;
+        }
+        if p - start == 1 && b == 95 {
+            return true;
+        }
+        if bytes_match(src, start, &"true") && p - start == 4 {
+            return true;
+        }
+        if bytes_match(src, start, &"false") && p - start == 5 {
+            return true;
+        }
+        let upper: Bool = is_upper(b);
+        p = skip_space(src, p);
+        if p < src.len() && src.byte_at(p) == 64 {
+            return !upper;
+        }
+        if p < src.len()
+            && (src.byte_at(p) == 40 || src.byte_at(p) == 123) {
+            return upper;
+        }
+    }
+    return false;
+}
+
+// Is there a `label:` ahead (byte scan, no token allocation)?
+fn label_ahead(src: &String, pos: Int) -> Bool {
+    var p: Int = skip_space(src, pos);
+    if p >= src.len() || !is_alpha(src.byte_at(p)) {
+        return false;
+    }
+    let start: Int = p;
+    while p < src.len() && is_alnum(src.byte_at(p)) {
+        p = p + 1;
+    }
+    if p - start == 1 && src.byte_at(start) == 95 {
+        return false;
+    }
+    p = skip_space(src, p);
+    return p < src.len() && src.byte_at(p) == 58
+        && !(p + 1 < src.len() && src.byte_at(p + 1) == 58);
+}
+
+// Parse `let PAT = expr (&& (let PAT = expr | cond))*` after a
+// leading `if`/`while`; the cursor is on the first `let`.
+// Returns the (chain ...) text, positioned at the body block.
+// Segment expressions are parsed below `&&` with struct literals
+// disabled, as in Stage 0.
+fn parse_let_chain_text(src: &String, pos: Int, depth: Int,
+                        kw: &String) -> Res {
+    var pieces: List<String> = ["(chain"];
+    var p: Int = pos;
+    var segs: Int = 0;
+    var more: Bool = true;
+    while more {
+        segs = segs + 1;
+        if segs > 32 {
+            var msg: String = "`";
+            msg = msg + kw;
+            msg = msg + " let` chain is too long (at most 32 segments)";
+            return Res { text: "", pos: die_int(src, p, &msg) };
+        }
+        if at_text(src, p, &"let") {
+            p = expect(src, p, &"let");
+            let pat_pos: Int = p;
+            var pat_r: Res = parse_pattern(src, p, depth + 1);
+            p = pat_r.pos;
+            let pat_head: String = sx_head(&pat_r.text, 0);
+            if str_eq(&pat_head, &"binding")
+                || str_eq(&pat_head, &"wildcard") {
+                var msg: String = "`";
+                msg = msg + kw;
+                msg = msg + " let` needs a pattern that can fail to match, such as `Some(x)`, `Ok(v)`, `1..=9` or `Point { x: 0, .. }`";
+                return Res { text: "",
+                             pos: die_int(src, pat_pos, &msg) };
+            }
+            p = expect(src, p, &"=");
+            var scrut_r: Res = parse_bitor(src, p, true, depth + 1);
+            p = scrut_r.pos;
+            pieces.push(" (let-pat ");
+            pieces.push(pat_r.text);
+            pieces.push(" ");
+            pieces.push(scrut_r.text);
+            pieces.push(")");
+        } else {
+            var cond_r: Res = parse_bitor(src, p, true, depth + 1);
+            p = cond_r.pos;
+            pieces.push(" (cond ");
+            pieces.push(cond_r.text);
+            pieces.push(")");
+        }
+        let and_end: Int = eat(src, p, &"&&");
+        if and_end != p {
+            p = and_end;
+        } else {
+            more = false;
+        }
+    }
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
+}
+
 fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
     check_depth(src, pos, depth);
     var p: Int = expect(src, pos, &"{");
     var pieces: List<String> = ["(block"];
     var done: Bool = false;
+    var pat_lets: Int = 0;
     while !done {
         if at_text(src, p, &"}") {
             done = true;
         } else if at_kind(src, p, K_EOF) {
             return Res { text: "", pos: expected_die(src, p, &"`}`") };
         } else if at_text(src, p, &"let") || at_text(src, p, &"var") {
+            if let_starts_pattern(src, p) {
+                pat_lets = pat_lets + 1;
+                if pat_lets > 64 {
+                    return Res { text: "", pos: die_int(src, p,
+                        &"too many nested pattern `let` bindings in one block (at most 64); split the rest into a helper function") };
+                }
+            }
             var stmt_r: Res = parse_let(src, p, depth);
             p = stmt_r.pos;
             pieces.push(" ");
@@ -1352,12 +1746,28 @@ fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
             }
         } else if at_text(src, p, &"break") {
             p = expect(src, p, &"break");
+            let label_tok: Tok = peek(src, p);
+            if label_tok.kind == K_IDENT {
+                p = label_tok.end;
+                pieces.push(" (break ");
+                pieces.push(label_tok.text);
+                pieces.push(")");
+            } else {
+                pieces.push(" (break)");
+            }
             p = expect(src, p, &";");
-            pieces.push(" (break)");
         } else if at_text(src, p, &"continue") {
             p = expect(src, p, &"continue");
+            let label_tok: Tok = peek(src, p);
+            if label_tok.kind == K_IDENT {
+                p = label_tok.end;
+                pieces.push(" (continue ");
+                pieces.push(label_tok.text);
+                pieces.push(")");
+            } else {
+                pieces.push(" (continue)");
+            }
             p = expect(src, p, &";");
-            pieces.push(" (continue)");
         } else if at_text(src, p, &"if") {
             var stmt_r: Res = parse_if_stmt(src, p, depth);
             p = stmt_r.pos;
@@ -1380,6 +1790,43 @@ fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
             p = stmt_r.pos;
             pieces.push(" ");
             pieces.push(stmt_r.text);
+        } else if label_ahead(src, p) {
+            // `label: while/for/loop ...` names a loop.
+            var label_r: Res = expect_ident(src, p);
+            let label_pos: Int = p;
+            p = expect(src, label_r.pos, &":");
+            var stmt_text: String = "";
+            if at_text(src, p, &"while") {
+                var stmt_r: Res = parse_while(src, p, depth);
+                p = stmt_r.pos;
+                stmt_text = stmt_r.text;
+            } else if at_text(src, p, &"for") {
+                var stmt_r: Res = parse_for(src, p, depth);
+                p = stmt_r.pos;
+                stmt_text = stmt_r.text;
+            } else if at_text(src, p, &"loop") {
+                p = expect(src, p, &"loop");
+                var body_r: Res = parse_block(src, p, depth + 1);
+                p = body_r.pos;
+                stmt_text = "(loop " + body_r.text + ")";
+            } else {
+                var msg: String = "label `";
+                msg = msg + &label_r.text;
+                msg = msg + ":` can only name a loop (`";
+                msg = msg + &label_r.text;
+                msg = msg + ": while ...`, `";
+                msg = msg + &label_r.text;
+                msg = msg + ": for ...` or `";
+                msg = msg + &label_r.text;
+                msg = msg + ": loop ...`)";
+                return Res { text: "",
+                             pos: die_int(src, label_pos, &msg) };
+            }
+            pieces.push(" (label ");
+            pieces.push(label_r.text);
+            pieces.push(" ");
+            pieces.push(stmt_text);
+            pieces.push(")");
         } else {
             var expr_r: Res = parse_expr(src, p, false, depth + 1);
             p = expr_r.pos;
@@ -1451,7 +1898,58 @@ fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
     return Res { text: join_pieces(pieces), pos: p };
 }
 
+// `let PAT = expr;` (PAT irrefutable) and
+// `let PAT = expr else { diverge };` (PAT refutable), with the
+// same validation as Stage 0. `var` makes the bindings mutable.
+fn parse_let_pattern(src: &String, pos: Int, depth: Int,
+                     mutable: Bool) -> Res {
+    var p: Int = expect(src, pos, if mutable { &"var" } else { &"let" });
+    var pat_r: Res = parse_pattern(src, p, depth + 1);
+    p = expect(src, pat_r.pos, &"=");
+    var value_r: Res = parse_expr(src, p, false, depth + 1);
+    p = value_r.pos;
+    let refutable: Bool = pattern_text_refutable(&pat_r.text);
+    let else_end: Int = eat(src, p, &"else");
+    if else_end != p {
+        p = else_end;
+        var else_r: Res = parse_block(src, p, depth + 1);
+        p = eat(src, else_r.pos, &";");
+        if !refutable {
+            return Res { text: "", pos: die_int(src, pos,
+                &"this pattern always matches, so the `else` block can never run; remove the `else` block") };
+        }
+        if !block_text_diverges(&else_r.text, 0) {
+            return Res { text: "", pos: die_int(src, pos,
+                &"`let ... else` block must exit the scope (`return`, `break`, `continue`, or `panic(...)`), because the pattern bindings are not available after it") };
+        }
+        var out: String = if mutable { "(var-pat-else " }
+                          else { "(let-pat-else " };
+        out = out + pat_r.text;
+        out = out + " ";
+        out = out + value_r.text;
+        out = out + " ";
+        out = out + else_r.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
+    p = expect(src, p, &";");
+    if refutable {
+        return Res { text: "", pos: die_int(src, pos,
+            &"this pattern can fail to match, so it needs an `else` block that exits the scope: `let Some(x) = value else { return 0; }`") };
+    }
+    var out: String = if mutable { "(var-pat " } else { "(let-pat " };
+    out = out + pat_r.text;
+    out = out + " ";
+    out = out + value_r.text;
+    out = out + ")";
+    return Res { text: out, pos: p };
+}
+
 fn parse_let(src: &String, pos: Int, depth: Int) -> Res {
+    if let_starts_pattern(src, pos) {
+        return parse_let_pattern(src, pos, depth,
+                                 at_text(src, pos, &"var"));
+    }
     var head: String = "(let ";
     var p: Int = pos;
     if at_text(src, p, &"var") {
@@ -1527,6 +2025,30 @@ fn parse_let(src: &String, pos: Int, depth: Int) -> Res {
 fn parse_if_stmt(src: &String, pos: Int, depth: Int) -> Res {
     check_depth(src, pos, depth);
     var p: Int = expect(src, pos, &"if");
+    if at_text(src, p, &"let") {
+        var chain_r: Res = parse_let_chain_text(src, p, depth, &"if");
+        p = chain_r.pos;
+        var then_r: Res = parse_block(src, p, depth + 1);
+        p = then_r.pos;
+        var out: String = "(if-let ";
+        out = out + chain_r.text;
+        out = out + " ";
+        out = out + then_r.text;
+        let else_end: Int = eat(src, p, &"else");
+        if else_end != p {
+            p = else_end;
+            var else_r: Res = if at_text(src, p, &"if") {
+                parse_if_stmt(src, p, depth + 1)
+            } else {
+                parse_block(src, p, depth + 1)
+            };
+            p = else_r.pos;
+            out = out + " ";
+            out = out + else_r.text;
+        }
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
     var cond_r: Res = parse_expr(src, p, true, depth + 1);
     p = cond_r.pos;
     var then_r: Res = parse_block(src, p, depth + 1);
@@ -1553,6 +2075,19 @@ fn parse_if_stmt(src: &String, pos: Int, depth: Int) -> Res {
 
 fn parse_while(src: &String, pos: Int, depth: Int) -> Res {
     var p: Int = expect(src, pos, &"while");
+    if at_text(src, p, &"let") {
+        var chain_r: Res = parse_let_chain_text(src, p, depth,
+                                                &"while");
+        p = chain_r.pos;
+        var body_r: Res = parse_block(src, p, depth + 1);
+        p = body_r.pos;
+        var out: String = "(while-let ";
+        out = out + chain_r.text;
+        out = out + " ";
+        out = out + body_r.text;
+        out = out + ")";
+        return Res { text: out, pos: p };
+    }
     var cond_r: Res = parse_expr(src, p, true, depth + 1);
     p = cond_r.pos;
     var body_r: Res = parse_block(src, p, depth + 1);
@@ -2123,6 +2658,28 @@ fn parse_primary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
     }
     if at_text(src, pos, &"if") {
         var p: Int = expect(src, pos, &"if");
+        if at_text(src, p, &"let") {
+            var chain_r: Res = parse_let_chain_text(src, p, depth,
+                                                    &"if");
+            p = chain_r.pos;
+            var then_r: Res = parse_block(src, p, depth + 1);
+            p = then_r.pos;
+            p = expect(src, p, &"else");
+            var else_r: Res = if at_text(src, p, &"if") {
+                parse_primary(src, p, ns, depth + 1)
+            } else {
+                parse_block(src, p, depth + 1)
+            };
+            p = else_r.pos;
+            var out: String = "(if-let-expr ";
+            out = out + chain_r.text;
+            out = out + " ";
+            out = out + then_r.text;
+            out = out + " ";
+            out = out + else_r.text;
+            out = out + ")";
+            return Res { text: out, pos: p };
+        }
         var cond_r: Res = parse_expr(src, p, true, depth + 1);
         p = cond_r.pos;
         var then_r: Res = parse_block(src, p, depth + 1);
@@ -2426,6 +2983,30 @@ fn parse_match(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
     return Res { text: join_pieces(pieces), pos: p };
 }
 
+// One integer bound of a range pattern (or a negative integer
+// literal pattern): `-`? integer literal, as normalized text.
+fn parse_pattern_int_text(src: &String, pos: Int) -> Res {
+    var p: Int = pos;
+    var negative: Bool = false;
+    let minus_end: Int = eat(src, p, &"-");
+    if minus_end != p {
+        negative = true;
+        p = minus_end;
+    }
+    let tok: Tok = peek(src, p);
+    if tok.kind != K_INT {
+        return Res { text: "",
+                     pos: expected_die(src, p,
+                                       &"integer pattern bound") };
+    }
+    let value: Int = int_value(src, &tok);
+    var text: String = int_to_string(value);
+    if negative && value != 0 {
+        text = "-" + text;
+    }
+    return Res { text: text, pos: tok.end };
+}
+
 fn parse_pattern(src: &String, pos: Int, depth: Int) -> Res {
     check_depth(src, pos, depth);
     var first_r: Res = parse_pattern_atom(src, pos, depth);
@@ -2476,23 +3057,49 @@ fn parse_pattern_atom(src: &String, pos: Int, depth: Int) -> Res {
     if at_text(src, pos, &"_") {
         return Res { text: "(wildcard)", pos: expect(src, pos, &"_") };
     }
-    if tok.kind == K_INT {
-        var out: String = "(lit-int ";
-        out = out + int_to_string(int_value(src, &tok));
-        out = out + ")";
-        return Res { text: out, pos: tok.end };
-    }
-    if at_text(src, pos, &"-") {
-        var p: Int = expect(src, pos, &"-");
-        let num_tok: Tok = peek(src, p);
-        if num_tok.kind != K_INT {
-            return Res { text: "",
-                         pos: expected_die(src, p, &"integer pattern") };
+    if at_text(src, pos, &"..") || at_text(src, pos, &"..=") {
+        // Open-start range pattern: `..=9` / `..10`.
+        let inclusive: Bool = at_text(src, pos, &"..=");
+        var p: Int = expect(src, pos, if inclusive { &"..=" }
+                                     else { &".." });
+        if peek(src, p).kind != K_INT && !at_text(src, p, &"-") {
+            return Res { text: "", pos: die_int(src, p,
+                &"range pattern needs at least one bound: `..=9`, `..10`, `5..` or `1..=9` (a bare `..` matches everything; use `_`)") };
         }
-        var out: String = "(lit-int -";
-        out = out + int_to_string(int_value(src, &num_tok));
+        var hi_r: Res = parse_pattern_int_text(src, p);
+        var out: String = "(range _ ";
+        out = out + hi_r.text;
+        out = out + if inclusive { " inclusive)" }
+                    else { " exclusive)" };
+        return Res { text: out, pos: hi_r.pos };
+    }
+    if tok.kind == K_INT || at_text(src, pos, &"-") {
+        var lo_r: Res = parse_pattern_int_text(src, pos);
+        var p: Int = lo_r.pos;
+        if at_text(src, p, &"..") || at_text(src, p, &"..=") {
+            let inclusive: Bool = at_text(src, p, &"..=");
+            p = expect(src, p, if inclusive { &"..=" } else { &".." });
+            var hi_text: String = "_";
+            if peek(src, p).kind == K_INT || at_text(src, p, &"-") {
+                var hi_r: Res = parse_pattern_int_text(src, p);
+                p = hi_r.pos;
+                hi_text = hi_r.text;
+            } else if inclusive {
+                return Res { text: "", pos: expected_die(
+                    src, p, &"integer bound after `..=`") };
+            }
+            var out: String = "(range ";
+            out = out + lo_r.text;
+            out = out + " ";
+            out = out + hi_text;
+            out = out + if inclusive { " inclusive)" }
+                        else { " exclusive)" };
+            return Res { text: out, pos: p };
+        }
+        var out: String = "(lit-int ";
+        out = out + lo_r.text;
         out = out + ")";
-        return Res { text: out, pos: num_tok.end };
+        return Res { text: out, pos: p };
     }
     if tok.kind == K_STRING {
         var out: String = "(lit-str ";
@@ -2510,6 +3117,88 @@ fn parse_pattern_atom(src: &String, pos: Int, depth: Int) -> Res {
         let upper: Bool = tok.text.len() > 0 && is_upper(tok.text.byte_at(0));
         var name_r: Res = expect_ident(src, pos);
         var p: Int = name_r.pos;
+        if !upper {
+            let at_end: Int = eat(src, p, &"@");
+            if at_end != p {
+                var inner_r: Res = parse_pattern_atom(src, at_end,
+                                                      depth + 1);
+                var out: String = "(at ";
+                out = out + name_r.text;
+                out = out + " ";
+                out = out + inner_r.text;
+                out = out + ")";
+                return Res { text: out, pos: inner_r.pos };
+            }
+        }
+        if upper && at_text(src, p, &"{") {
+            // Struct pattern: `Point { x, y: py, .. }`.
+            p = expect(src, p, &"{");
+            var pieces: List<String> = ["(struct-pat ",
+                                        dup(&name_r.text)];
+            var seen: List<String> = [];
+            var rest: Bool = false;
+            var done: Bool = false;
+            while !done && !at_text(src, p, &"}") {
+                let dotdot_end: Int = eat(src, p, &"..");
+                if dotdot_end != p {
+                    rest = true;
+                    p = eat(src, dotdot_end, &",");
+                    if !at_text(src, p, &"}") {
+                        return Res { text: "", pos: die_int(src, p,
+                            &"`..` in a struct pattern must come last: `Point { x, .. }`") };
+                    }
+                    done = true;
+                } else {
+                    let field_pos: Int = p;
+                    var field_r: Res = expect_ident(src, p);
+                    p = field_r.pos;
+                    var dup_field: Bool = false;
+                    var si: Int = 0;
+                    while si < seen.len() {
+                        if str_eq(&seen[si], &field_r.text) {
+                            dup_field = true;
+                        }
+                        si = si + 1;
+                    }
+                    if dup_field {
+                        var msg: String = "duplicate field `";
+                        msg = msg + &field_r.text;
+                        msg = msg + "` in struct pattern";
+                        return Res { text: "",
+                                     pos: die_int(src, field_pos,
+                                                  &msg) };
+                    }
+                    seen.push(dup(&field_r.text));
+                    var sub_text: String = "";
+                    let colon_end: Int = eat(src, p, &":");
+                    if colon_end != p {
+                        var sub_r: Res = parse_pattern(
+                            src, colon_end, depth + 1);
+                        p = sub_r.pos;
+                        sub_text = sub_r.text;
+                    } else {
+                        sub_text = "(binding " + field_r.text + ")";
+                    }
+                    pieces.push(" (field ");
+                    pieces.push(field_r.text);
+                    pieces.push(" ");
+                    pieces.push(sub_text);
+                    pieces.push(")");
+                    let comma_end: Int = eat(src, p, &",");
+                    if comma_end == p {
+                        done = true;
+                    } else {
+                        p = comma_end;
+                    }
+                }
+            }
+            p = expect(src, p, &"}");
+            if rest {
+                pieces.push(" (rest)");
+            }
+            pieces.push(")");
+            return Res { text: join_pieces(pieces), pos: p };
+        }
         let paren_end: Int = eat(src, p, &"(");
         var out: String = "";
         if paren_end != p {

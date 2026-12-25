@@ -1,0 +1,146 @@
+// Auto-std tests: std/decimal.yev vs Python decimal.Decimal
+// (reference constants verified in run_auto_std.py).
+import "../../std/decimal.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn dec(s: &String) -> Decimal {
+    return match decimal_parse(s) {
+        Some(v) => v,
+        None => decimal_zero()
+    };
+}
+fn opt_dec(o: Option<Decimal>) -> String {
+    return match o {
+        Some(v) => decimal_to_string(&v),
+        None => "<none>"
+    };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    // Parsing and plain formatting (trailing zeros preserved).
+    check_str(&mut c, &"parse plain", decimal_to_string(&dec(&"1.20")), &"1.20");
+    check_str(&mut c, &"parse exp", decimal_to_string(&dec(&"1E+3")), &"1000");
+    check_str(&mut c, &"parse small exp", decimal_to_string(&dec(&"1.5e-3")), &"0.0015");
+    check_str(&mut c, &"parse .5", decimal_to_string(&dec(&".5")), &"0.5");
+    check_str(&mut c, &"parse 5.", decimal_to_string(&dec(&"5.")), &"5");
+    check_str(&mut c, &"parse -0", decimal_to_string(&dec(&"-0.00")), &"0.00");
+    check_str(&mut c, &"parse spaces", decimal_to_string(&dec(&"  +42  ")), &"42");
+    check_str(&mut c, &"scientific", decimal_to_scientific_string(&dec(&"1200")), &"1.200E+3");
+    check_str(&mut c, &"scientific small", decimal_to_scientific_string(&dec(&"0.0000005")), &"5E-7");
+    check(&mut c, &"reject empty", !decimal_is_valid(&""));
+    check(&mut c, &"reject dot", !decimal_is_valid(&"."));
+    check(&mut c, &"reject inf", !decimal_is_valid(&"Infinity"));
+    check(&mut c, &"reject nan", !decimal_is_valid(&"nan"));
+    check(&mut c, &"reject underscore", !decimal_is_valid(&"1_000"));
+    check(&mut c, &"reject 1e", !decimal_is_valid(&"1e"));
+    check(&mut c, &"reject 1.2.3", !decimal_is_valid(&"1.2.3"));
+    check(&mut c, &"reject huge exp", !decimal_is_valid(&"1e1000001"));
+
+    // Add/sub/mul exactness and exponent rules.
+    check_str(&mut c, &"add trailing", decimal_to_string(&decimal_add(&dec(&"1.20"), &dec(&"1.3"))), &"2.50");
+    check_str(&mut c, &"sub borrow", decimal_to_string(&decimal_sub(&dec(&"1"), &dec(&"0.001"))), &"0.999");
+    check_str(&mut c, &"add cancel", decimal_to_string(&decimal_add(&dec(&"1.20"), &dec(&"-1.2"))), &"0.00");
+    check_str(&mut c, &"mul trailing", decimal_to_string(&decimal_mul(&dec(&"1.20"), &dec(&"3"))), &"3.60");
+    check_str(&mut c, &"mul big exact", decimal_to_string(&decimal_mul(&dec(&"123456789123456789"), &dec(&"987654321"))), &"121932631234567900112635269");
+    check_str(&mut c, &"mul zero exp", decimal_to_string(&decimal_mul(&dec(&"0.00"), &dec(&"5.0"))), &"0.000");
+    check_str(&mut c, &"add int", decimal_to_string(&decimal_add_int(&dec(&"0.1"), 2)), &"2.1");
+    check_str(&mut c, &"from int min", decimal_to_string(&decimal_from_int(0 - 9223372036854775807 - 1)), &"-9223372036854775808");
+    // The classic float trap is exact here.
+    check_str(&mut c, &"0.1+0.2", decimal_to_string(&decimal_add(&dec(&"0.1"), &dec(&"0.2"))), &"0.3");
+
+    // Comparison across exponents/signs.
+    check(&mut c, &"cmp eq exp", decimal_eq(&dec(&"1.0"), &dec(&"1.00")));
+    check(&mut c, &"cmp lt", decimal_compare(&dec(&"0.099"), &dec(&"0.1")) == 0 - 1);
+    check(&mut c, &"cmp neg", decimal_compare(&dec(&"-5"), &dec(&"-4")) == 0 - 1);
+    check(&mut c, &"cmp zero", decimal_compare(&dec(&"0.00"), &dec(&"-0")) == 0);
+    check_str(&mut c, &"normalize", decimal_to_string(&decimal_normalize(&dec(&"1.200"))), &"1.2");
+    check_str(&mut c, &"normalize int", decimal_to_scientific_string(&decimal_normalize(&dec(&"1000"))), &"1E+3");
+
+    // Quantize and every rounding mode (Python ROUND_*).
+    check_str(&mut c, &"quant half even 2.5", opt_dec(decimal_quantize(&dec(&"2.5"), 0, DECIMAL_ROUND_HALF_EVEN)), &"2");
+    check_str(&mut c, &"quant half even 3.5", opt_dec(decimal_quantize(&dec(&"3.5"), 0, DECIMAL_ROUND_HALF_EVEN)), &"4");
+    check_str(&mut c, &"quant half up 2.5", opt_dec(decimal_quantize(&dec(&"2.5"), 0, DECIMAL_ROUND_HALF_UP)), &"3");
+    check_str(&mut c, &"quant floor -2.5", opt_dec(decimal_quantize(&dec(&"-2.5"), 0, DECIMAL_ROUND_FLOOR)), &"-3");
+    check_str(&mut c, &"quant ceil -2.5", opt_dec(decimal_quantize(&dec(&"-2.5"), 0, DECIMAL_ROUND_CEILING)), &"-2");
+    check_str(&mut c, &"quant down -2.5", opt_dec(decimal_quantize(&dec(&"-2.5"), 0, DECIMAL_ROUND_DOWN)), &"-2");
+    check_str(&mut c, &"quant up -2.5", opt_dec(decimal_quantize(&dec(&"-2.5"), 0, DECIMAL_ROUND_UP)), &"-3");
+    check_str(&mut c, &"quant cents", opt_dec(decimal_quantize(&dec(&"1.005"), 0 - 2, DECIMAL_ROUND_HALF_EVEN)), &"1.00");
+    check_str(&mut c, &"quant cents up", opt_dec(decimal_quantize(&dec(&"1.005"), 0 - 2, DECIMAL_ROUND_HALF_UP)), &"1.01");
+    check_str(&mut c, &"quant 0.05 even", opt_dec(decimal_quantize(&dec(&"0.05"), 0 - 1, DECIMAL_ROUND_HALF_EVEN)), &"0.0");
+    check_str(&mut c, &"quant 0.05 up", opt_dec(decimal_quantize(&dec(&"0.05"), 0 - 1, DECIMAL_ROUND_HALF_UP)), &"0.1");
+    check_str(&mut c, &"quant pad", opt_dec(decimal_quantize(&dec(&"1.5"), 0 - 3, DECIMAL_ROUND_HALF_EVEN)), &"1.500");
+    check_str(&mut c, &"round places neg", opt_dec(decimal_round_places(&dec(&"1234.5"), 0 - 2, DECIMAL_ROUND_HALF_EVEN)), &"1200");
+    check_str(&mut c, &"quant bad mode", opt_dec(decimal_quantize(&dec(&"1.5"), 0, 99)), &"<none>");
+
+    // Division at explicit precision.
+    check_str(&mut c, &"div 1/3", opt_dec(decimal_div(&dec(&"1"), &dec(&"3"), 10, DECIMAL_ROUND_HALF_EVEN)), &"0.3333333333");
+    check_str(&mut c, &"div 2/3", opt_dec(decimal_div(&dec(&"2"), &dec(&"3"), 10, DECIMAL_ROUND_HALF_EVEN)), &"0.6666666667");
+    check_str(&mut c, &"div exact no pad", opt_dec(decimal_div(&dec(&"1"), &dec(&"2"), 28, DECIMAL_ROUND_HALF_EVEN)), &"0.5");
+    check_str(&mut c, &"div pi approx", opt_dec(decimal_div(&dec(&"355"), &dec(&"113"), 10, DECIMAL_ROUND_HALF_EVEN)), &"3.141592920");
+    check_str(&mut c, &"div by zero", opt_dec(decimal_div(&dec(&"1"), &dec(&"0"), 10, DECIMAL_ROUND_HALF_EVEN)), &"<none>");
+    check_str(&mut c, &"div zero num", opt_dec(decimal_div(&dec(&"0.00"), &dec(&"5"), 10, DECIMAL_ROUND_HALF_EVEN)), &"0");
+    check_str(&mut c, &"div round up carry", opt_dec(decimal_div(&dec(&"999"), &dec(&"1000"), 2, DECIMAL_ROUND_HALF_UP)), &"1.0");
+    check_str(&mut c, &"div negative floor", opt_dec(decimal_div(&dec(&"-1"), &dec(&"3"), 4, DECIMAL_ROUND_FLOOR)), &"-0.3334");
+    check_str(&mut c, &"div bad precision", opt_dec(decimal_div(&dec(&"1"), &dec(&"3"), 0, DECIMAL_ROUND_HALF_EVEN)), &"<none>");
+
+    // Remainder sign follows the dividend (Python %).
+    check_str(&mut c, &"rem 10%3", opt_dec(decimal_rem(&dec(&"10"), &dec(&"3"))), &"1");
+    check_str(&mut c, &"rem -10%3", opt_dec(decimal_rem(&dec(&"-10"), &dec(&"3"))), &"-1");
+    check_str(&mut c, &"rem 10.5%3", opt_dec(decimal_rem(&dec(&"10.5"), &dec(&"3"))), &"1.5");
+    check_str(&mut c, &"rem by zero", opt_dec(decimal_rem(&dec(&"1"), &dec(&"0"))), &"<none>");
+
+    // Powers and sqrt.
+    check_str(&mut c, &"pow 2^10", opt_dec(decimal_pow_int(&dec(&"2"), 10, 28, DECIMAL_ROUND_HALF_EVEN)), &"1024");
+    check_str(&mut c, &"pow 2^-3", opt_dec(decimal_pow_int(&dec(&"2"), 0 - 3, 28, DECIMAL_ROUND_HALF_EVEN)), &"0.125");
+    check_str(&mut c, &"pow 0^0", opt_dec(decimal_pow_int(&dec(&"0"), 0, 28, DECIMAL_ROUND_HALF_EVEN)), &"1");
+    check_str(&mut c, &"pow 0^-1", opt_dec(decimal_pow_int(&dec(&"0"), 0 - 1, 28, DECIMAL_ROUND_HALF_EVEN)), &"<none>");
+    check_str(&mut c, &"pow 1.1^3", opt_dec(decimal_pow_int(&dec(&"1.1"), 3, 28, DECIMAL_ROUND_HALF_EVEN)), &"1.331");
+    check_str(&mut c, &"sqrt 2", opt_dec(decimal_sqrt(&dec(&"2"), 15, DECIMAL_ROUND_HALF_EVEN)), &"1.41421356237310");
+    check_str(&mut c, &"sqrt exact", opt_dec(decimal_sqrt(&dec(&"1.44"), 10, DECIMAL_ROUND_HALF_EVEN)), &"1.2");
+    check_str(&mut c, &"sqrt neg", opt_dec(decimal_sqrt(&dec(&"-1"), 10, DECIMAL_ROUND_HALF_EVEN)), &"<none>");
+    check_str(&mut c, &"sqrt zero", opt_dec(decimal_sqrt(&dec(&"0.00"), 10, DECIMAL_ROUND_HALF_EVEN)), &"0");
+
+    // Conversions.
+    check(&mut c, &"to int trunc", match decimal_to_int_trunc(&dec(&"-12.99")) { Some(v) => v == 0 - 12, None => false });
+    check(&mut c, &"to int overflow", match decimal_to_int_trunc(&dec(&"9223372036854775808")) { Some(v) => false, None => true });
+    check(&mut c, &"to int min", match decimal_to_int_trunc(&dec(&"-9223372036854775808")) { Some(v) => v == 0 - 9223372036854775807 - 1, None => false });
+    check(&mut c, &"is integer", decimal_is_integer(&dec(&"12.00")) && !decimal_is_integer(&dec(&"12.01")) && decimal_is_integer(&dec(&"1E+5")));
+    let f = decimal_to_float(&dec(&"0.1"));
+    check(&mut c, &"to float", f > 0.0999999 && f < 0.1000001);
+
+    // Identity sweep: (a + b) - b == a exactly for varied scales.
+    var sweep_ok = true;
+    var i = 0 - 20;
+    while i <= 20 {
+        let a = decimal_mul_int(&dec(&"0.07"), i);
+        let b = dec(&"123.456");
+        if !decimal_eq(&decimal_sub(&decimal_add(&a, &b), &b), &a) {
+            sweep_ok = false;
+        }
+        i = i + 1;
+    }
+    check(&mut c, &"add/sub identity sweep", sweep_ok);
+
+    print("decimal: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

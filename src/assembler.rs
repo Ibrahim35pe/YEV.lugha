@@ -2,7 +2,7 @@
 //! yevc codegen and the YEV runtime emit, and links a static ELF64
 //! executable. No system assembler/linker/libc in the build path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -1307,4 +1307,1556 @@ mod tests {
         let elf = link_elf(&asm, "_start").unwrap();
         assert_eq!(&elf[0..4], b"\x7fELF");
     }
+
+    /// Assemble a snippet, link it, disassemble, and require the
+    /// round-trip to reproduce the section bytes with no fallback
+    /// bytes (every instruction form here is one `encode` emits).
+    fn assert_disasm_roundtrip(src: &str) {
+        let asm = assemble(src).unwrap();
+        let elf = link_elf(&asm, "_start").unwrap();
+        let dis = verify_disasm_roundtrip(&elf).unwrap_or_else(|e| {
+            panic!(
+                "round-trip failed: {e}\n{}",
+                disassemble_elf(&elf).unwrap().text
+            )
+        });
+        assert_eq!(
+            dis.fallback_bytes, 0,
+            "unexpected fallback bytes in:\n{}",
+            dis.text
+        );
+        assert!(dis.instructions > 0);
+    }
+
+    #[test]
+    fn disasm_roundtrip_core_forms() {
+        assert_disasm_roundtrip(
+            "
+            .text
+            .globl _start
+        _start:
+            push rbp
+            push r8
+            mov rbp, rsp
+            mov rax, -9223372036854775808
+            mov eax, 42
+            mov r8d, -7
+            mov rcx, rax
+            mov [rbp - 8], rax
+            mov rdx, [rbp - 8]
+            lea rsi, [rip + msg]
+            lea rdi, [rax + rcx*4 + 16]
+            lea rdi, [rcx*8 - 32]
+            add rax, rcx
+            sub rax, 5
+            add rax, 5000
+            cmp rax, rcx
+            test rax, rax
+            test eax, 255
+            and rax, 15
+            or byte ptr [rbp - 16], 3
+            xor ecx, ecx
+            imul rax, rcx
+            cqo
+            idiv rcx
+            div rcx
+            neg rax
+            inc rax
+            dec qword ptr [rbp - 8]
+            lock inc qword ptr [rip + counter]
+            shl rax, 3
+            shr rax, cl
+            sar rax, 1
+            movzx eax, byte ptr [rsi]
+            movzx eax, al
+            cmp rax, 0
+            sete al
+            setne cl
+            setl dl
+            setge bl
+            call helper
+            call rax
+            jmp done
+        helper:
+            pause
+            ret
+        done:
+            mov rax, 60
+            xor edi, edi
+            syscall
+            .section .rodata
+        msg: .asciz \"hi\"
+            .section .bss
+        counter: .zero 8
+        ",
+        );
+    }
+
+    #[test]
+    fn disasm_roundtrip_sse_and_atomics() {
+        assert_disasm_roundtrip(
+            "
+            .text
+            .globl _start
+        _start:
+            movsd xmm0, [rip + dbl]
+            movsd xmm1, xmm0
+            movsd [rbp - 8], xmm1
+            addsd xmm0, xmm1
+            subsd xmm0, xmm1
+            mulsd xmm0, xmm1
+            divsd xmm0, xmm1
+            comisd xmm0, xmm1
+            xorpd xmm2, xmm2
+            andpd xmm0, xmm2
+            roundsd xmm0, xmm0, 1
+            cvtsi2sd xmm3, rax
+            cvttsd2si rdx, xmm3
+            movq xmm4, rax
+            movq rcx, xmm4
+            xchg rax, [rbp - 16]
+            lock cmpxchg [rbp - 16], rcx
+            cmpxchg byte ptr [rbp - 24], al
+            mov byte ptr [rbp - 32], 7
+            mov qword ptr [rbp - 40], -123456
+            add qword ptr [rip + counter], 1
+            cmp dword ptr [rbp - 48], 9
+            je _start
+            jne _start
+            jb _start
+            jae _start
+            jl _start
+            jge _start
+            jle _start
+            jg _start
+            js _start
+            jns _start
+            jo _start
+            jno _start
+            ret
+            .section .rodata
+        dbl: .byte 0, 0, 0, 0, 0, 0, 248, 63
+            .section .bss
+        counter: .zero 16
+        ",
+        );
+    }
+
+    #[test]
+    fn disasm_rejects_non_elf() {
+        assert!(disassemble_elf(b"not an elf at all").is_err());
+        assert!(disassemble_elf(&[]).is_err());
+    }
+}
+
+// ---------------------------------------------------------------------
+// Disassembler (`yevc disasm`): decodes exactly the instruction subset
+// `encode` above can emit, back into assembler source. The output is
+// re-assemblable: branch and rip-relative targets become labels
+// (symbol names when the ELF symbol table has them, `.Ldis_<addr>`
+// otherwise), `.rodata` is emitted as `.byte` runs and `.bss` as
+// `.zero` runs, so assembling + linking the output reproduces the
+// original `.text`/`.rodata` bytes and `.bss` size exactly
+// (`verify_disasm_roundtrip`). Any byte sequence the assembler would
+// not have produced in that exact form (unknown opcode, redundant
+// REX, non-canonical immediate/displacement choice, ...) is emitted
+// as `.byte` data instead of a guessed instruction, which keeps the
+// round-trip byte-exact even on foreign binaries; the count of such
+// fallback bytes is reported so callers can see coverage.
+// ---------------------------------------------------------------------
+
+pub struct Disasm {
+    pub text: String,
+    pub instructions: usize,
+    pub fallback_bytes: usize,
+    pub labels: usize,
+}
+
+struct ElfInfo {
+    entry: u64,
+    text_addr: u64,
+    text: Vec<u8>,
+    rodata_addr: u64,
+    rodata: Vec<u8>,
+    bss_addr: u64,
+    bss_size: usize,
+    symbols: Vec<(u64, String)>,
+}
+
+fn elf_slice<'a>(bytes: &'a [u8], off: u64, len: u64, what: &str) -> Result<&'a [u8], String> {
+    let off = usize::try_from(off).map_err(|_| format!("{what}: offset overflow"))?;
+    let len = usize::try_from(len).map_err(|_| format!("{what}: size overflow"))?;
+    bytes
+        .get(off..off + len)
+        .ok_or_else(|| format!("{what}: out of bounds (truncated ELF?)"))
+}
+
+fn rd_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+fn rd_u64(b: &[u8], off: usize) -> u64 {
+    let mut v = [0u8; 8];
+    v.copy_from_slice(&b[off..off + 8]);
+    u64::from_le_bytes(v)
+}
+
+fn parse_elf(bytes: &[u8]) -> Result<ElfInfo, String> {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+        return Err("not an ELF file".into());
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return Err("not a 64-bit little-endian ELF".into());
+    }
+    if rd_u16(bytes, 18) != 0x3E {
+        return Err("not an x86-64 ELF".into());
+    }
+    let entry = rd_u64(bytes, 24);
+    let shoff = rd_u64(bytes, 40);
+    let shentsize = rd_u16(bytes, 58) as usize;
+    let shnum = rd_u16(bytes, 60) as usize;
+    let shstrndx = rd_u16(bytes, 62) as usize;
+    if shoff == 0 || shnum == 0 {
+        return Err("ELF has no section headers (cannot locate .text)".into());
+    }
+    if shentsize < 64 {
+        return Err("bad ELF section header size".into());
+    }
+    // (name_off, type, addr, offset, size, link, entsize)
+    let mut sections: Vec<(u32, u32, u64, u64, u64, u32, u64)> = Vec::new();
+    for i in 0..shnum {
+        let sh = elf_slice(bytes, shoff + (i * shentsize) as u64, 64, "section header")?;
+        sections.push((
+            rd_u32(sh, 0),
+            rd_u32(sh, 4),
+            rd_u64(sh, 16),
+            rd_u64(sh, 24),
+            rd_u64(sh, 32),
+            rd_u32(sh, 40),
+            rd_u64(sh, 56),
+        ));
+    }
+    let shstr = match sections.get(shstrndx) {
+        Some(s) => elf_slice(bytes, s.3, s.4, "shstrtab")?,
+        None => return Err("bad ELF section-name string table index".into()),
+    };
+    let name_of = |off: u32| -> String {
+        let start = off as usize;
+        if start >= shstr.len() {
+            return String::new();
+        }
+        let end = shstr[start..]
+            .iter()
+            .position(|b| *b == 0)
+            .map(|p| start + p)
+            .unwrap_or(shstr.len());
+        String::from_utf8_lossy(&shstr[start..end]).into_owned()
+    };
+    let mut info = ElfInfo {
+        entry,
+        text_addr: 0,
+        text: Vec::new(),
+        rodata_addr: 0,
+        rodata: Vec::new(),
+        bss_addr: 0,
+        bss_size: 0,
+        symbols: Vec::new(),
+    };
+    let mut have_text = false;
+    for (name_off, ty, addr, off, size, link, entsize) in &sections {
+        match name_of(*name_off).as_str() {
+            ".text" => {
+                info.text_addr = *addr;
+                info.text = elf_slice(bytes, *off, *size, ".text")?.to_vec();
+                have_text = true;
+            }
+            ".rodata" => {
+                info.rodata_addr = *addr;
+                info.rodata = elf_slice(bytes, *off, *size, ".rodata")?.to_vec();
+            }
+            ".bss" => {
+                info.bss_addr = *addr;
+                info.bss_size = usize::try_from(*size).map_err(|_| ".bss too large")?;
+            }
+            ".symtab" => {
+                let strtab = match sections.get(*link as usize) {
+                    Some(s) => elf_slice(bytes, s.3, s.4, "strtab")?,
+                    None => continue,
+                };
+                let entsize = if *entsize == 0 { 24 } else { *entsize };
+                let count = size / entsize;
+                for i in 0..count {
+                    let sym = elf_slice(bytes, off + i * entsize, 24, "symbol")?;
+                    let name_off = rd_u32(sym, 0) as usize;
+                    let value = rd_u64(sym, 8);
+                    if name_off == 0 || name_off >= strtab.len() || value == 0 {
+                        continue;
+                    }
+                    let end = strtab[name_off..]
+                        .iter()
+                        .position(|b| *b == 0)
+                        .map(|p| name_off + p)
+                        .unwrap_or(strtab.len());
+                    let name = String::from_utf8_lossy(&strtab[name_off..end]).into_owned();
+                    if !name.is_empty() {
+                        info.symbols.push((value, name));
+                    }
+                }
+            }
+            _ => {
+                let _ = ty;
+            }
+        }
+    }
+    if !have_text {
+        return Err("ELF has no .text section".into());
+    }
+    info.symbols.sort();
+    info.symbols.dedup();
+    Ok(info)
+}
+
+const REG64: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+const REG32: [&str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d",
+    "r13d", "r14d", "r15d",
+];
+
+fn reg_name(code: u8, size: u8) -> Option<String> {
+    match size {
+        8 => Some(REG64[code as usize].to_string()),
+        4 => Some(REG32[code as usize].to_string()),
+        // The assembler only knows al/cl/dl/bl byte registers.
+        1 => ["al", "cl", "dl", "bl"]
+            .get(code as usize)
+            .map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+/// The REX byte `Asm::rex` would emit, or None if it emits nothing.
+fn expected_rex(w: bool, r: u8, x: u8, b: u8) -> Option<u8> {
+    let rex =
+        0x40 | ((w as u8) << 3) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+    if rex == 0x40 {
+        None
+    } else {
+        Some(rex)
+    }
+}
+
+struct Decoded {
+    len: usize,
+    /// None => emit `.byte` fallback for these bytes.
+    text: Option<String>,
+    /// Label targets referenced by `text` (embedded as \x01addr\x02).
+    refs: Vec<u64>,
+}
+
+fn label_token(addr: u64) -> String {
+    format!("\u{1}{addr}\u{2}")
+}
+
+/// ModRM/SIB/displacement decoding.
+struct ModRm {
+    reg: u8,            // reg field with REX.R applied
+    rm_reg: Option<u8>, // Some(code) when mod == 3
+    mem: Option<MemText>,
+    x: u8,      // index reg code (for expected-REX computation)
+    b: u8,      // base/rm reg code
+    len: usize, // bytes consumed after the opcode
+    canonical: bool,
+}
+
+enum MemText {
+    Plain(String),
+    RipRelative(i64), // disp32; target needs the full instruction length
+}
+
+fn decode_modrm(bytes: &[u8], rex: u8) -> Option<ModRm> {
+    let m = *bytes.first()?;
+    let mod_bits = m >> 6;
+    let reg = ((m >> 3) & 7) | (((rex >> 2) & 1) << 3);
+    let rm = m & 7;
+    let b_ext = (rex & 1) << 3;
+    let x_ext = ((rex >> 1) & 1) << 3;
+    if mod_bits == 3 {
+        let code = rm | b_ext;
+        return Some(ModRm {
+            reg,
+            rm_reg: Some(code),
+            mem: None,
+            x: 0,
+            b: code,
+            len: 1,
+            canonical: true,
+        });
+    }
+    let mut pos = 1usize;
+    let mut base: Option<u8> = None;
+    let mut index: Option<(u8, u8)> = None; // reg, scale
+    let mut rip = false;
+    let mut disp_size = 0usize;
+    let mut canonical = true;
+    if rm == 4 {
+        // SIB
+        let sib = *bytes.get(pos)?;
+        pos += 1;
+        let scale = 1u8 << (sib >> 6);
+        let idx = ((sib >> 3) & 7) | x_ext;
+        let bas = (sib & 7) | b_ext;
+        if (sib >> 3) & 7 == 4 && x_ext == 0 {
+            // No index; a nonzero scale is still reproducible via
+            // `[base + rsp*scale]` in the assembler.
+            if scale != 1 {
+                index = Some((4, scale));
+            }
+        } else {
+            index = Some((idx, scale));
+        }
+        if mod_bits == 0 && (sib & 7) == 5 {
+            disp_size = 4; // no base, disp32
+        } else {
+            base = Some(bas);
+        }
+    } else if mod_bits == 0 && rm == 5 {
+        rip = true;
+        disp_size = 4;
+    } else {
+        base = Some(rm | b_ext);
+    }
+    if mod_bits == 1 {
+        disp_size = 1;
+    } else if mod_bits == 2 {
+        disp_size = 4;
+    }
+    let disp_bytes = bytes.get(pos..pos + disp_size)?;
+    let disp: i64 = match disp_size {
+        0 => 0,
+        1 => disp_bytes[0] as i8 as i64,
+        4 => i32::from_le_bytes(disp_bytes.try_into().ok()?) as i64,
+        _ => unreachable!(),
+    };
+    pos += disp_size;
+    // Canonical displacement choice, mirroring `modrm_mem_trailing`.
+    if mod_bits == 1 && disp == 0 {
+        if let Some(bas) = base {
+            if bas & 7 != 5 {
+                canonical = false; // assembler would omit the disp8
+            }
+        }
+    }
+    if mod_bits == 2 && (-128..=127).contains(&disp) {
+        canonical = false; // assembler would use disp8
+    }
+    let x = index.map(|(c, _)| c).unwrap_or(0);
+    let b = base.unwrap_or(0);
+    let mem = if rip {
+        MemText::RipRelative(disp)
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(bas) = base {
+            parts.push(REG64[bas as usize].to_string());
+        }
+        if let Some((idx, scale)) = index {
+            if scale == 1 && base.is_some() {
+                parts.push(REG64[idx as usize].to_string());
+            } else {
+                parts.push(format!("{}*{scale}", REG64[idx as usize]));
+            }
+        }
+        let mut inner = parts.join(" + ");
+        if base.is_none() && index.is_none() {
+            inner = format!("{disp}");
+        } else if base.is_none() {
+            // disp32 is always present in the no-base form.
+            if disp >= 0 {
+                inner.push_str(&format!(" + {disp}"));
+            } else {
+                inner.push_str(&format!(" - {}", -disp));
+            }
+        } else if disp > 0 {
+            inner.push_str(&format!(" + {disp}"));
+        } else if disp < 0 {
+            inner.push_str(&format!(" - {}", -disp));
+        }
+        MemText::Plain(format!("[{inner}]"))
+    };
+    Some(ModRm {
+        reg,
+        rm_reg: None,
+        mem: Some(mem),
+        x,
+        b,
+        len: pos,
+        canonical,
+    })
+}
+
+/// Render a ModRM r/m operand at `size`, resolving rip-relative
+/// targets against the full instruction end address `next_addr`.
+/// Returns (text, referenced target).
+fn rm_text(m: &ModRm, size: u8, next_addr: u64, mem_prefix: &str) -> Option<(String, Option<u64>)> {
+    if let Some(code) = m.rm_reg {
+        return reg_name(code, size).map(|r| (r, None));
+    }
+    match m.mem.as_ref()? {
+        MemText::Plain(s) => Some((format!("{mem_prefix}{s}"), None)),
+        MemText::RipRelative(disp) => {
+            let target = (next_addr as i64).wrapping_add(*disp) as u64;
+            Some((
+                format!("{mem_prefix}[rip + {}]", label_token(target)),
+                Some(target),
+            ))
+        }
+    }
+}
+
+struct Decoder<'a> {
+    bytes: &'a [u8],
+    addr: u64,
+    prefixes: Vec<u8>,
+    lock: bool,
+    rex: u8,
+    pos: usize, // offset of opcode within bytes
+}
+
+impl<'a> Decoder<'a> {
+    fn fallback(&self, len: usize) -> Decoded {
+        Decoded {
+            len: len.max(1).min(self.bytes.len()),
+            text: None,
+            refs: Vec::new(),
+        }
+    }
+
+    /// Check the actual prefix bytes equal the canonical sequence the
+    /// assembler would emit (`lock` first when present).
+    fn prefixes_ok(&self, legacy: &[u8], rex: Option<u8>) -> bool {
+        let mut expected: Vec<u8> = Vec::new();
+        if self.lock {
+            expected.push(0xF0);
+        }
+        expected.extend_from_slice(legacy);
+        if let Some(r) = rex {
+            expected.push(r);
+        }
+        expected == self.prefixes
+    }
+
+    fn imm(&self, at: usize, size: usize) -> Option<i64> {
+        let b = self.bytes.get(at..at + size)?;
+        Some(match size {
+            1 => b[0] as i8 as i64,
+            4 => i32::from_le_bytes(b.try_into().ok()?) as i64,
+            8 => i64::from_le_bytes(b.try_into().ok()?),
+            _ => return None,
+        })
+    }
+
+    fn done(&self, len: usize, text: String, refs: Vec<u64>) -> Decoded {
+        Decoded {
+            len,
+            text: Some(if self.lock {
+                format!("lock {text}")
+            } else {
+                text
+            }),
+            refs,
+        }
+    }
+}
+
+/// Decode one instruction at the start of `bytes` (virtual `addr`).
+fn decode_one(bytes: &[u8], addr: u64) -> Decoded {
+    let mut pos = 0usize;
+    let mut prefixes: Vec<u8> = Vec::new();
+    let mut lock = false;
+    // Legacy prefixes, then an optional REX immediately before opcode.
+    loop {
+        match bytes.get(pos) {
+            Some(0xF0) => {
+                lock = true;
+                prefixes.push(0xF0);
+                pos += 1;
+            }
+            Some(p @ (0x66 | 0xF2 | 0xF3)) => {
+                prefixes.push(*p);
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+    let mut rex = 0u8;
+    if let Some(p @ 0x40..=0x4F) = bytes.get(pos) {
+        rex = *p;
+        prefixes.push(*p);
+        pos += 1;
+    }
+    let d = Decoder {
+        bytes,
+        addr,
+        prefixes,
+        lock,
+        rex,
+        pos,
+    };
+    let Some(&op) = bytes.get(pos) else {
+        return d.fallback(bytes.len());
+    };
+    let w = rex & 8 != 0;
+    let after_op = pos + 1;
+
+    // Helper for ModRM forms: decode, check canonical prefixes via
+    // the caller's expected-REX, and build the instruction.
+    macro_rules! modrm {
+        () => {
+            match decode_modrm(&bytes[after_op..], rex) {
+                Some(m) if m.canonical => m,
+                Some(m) => return d.fallback(after_op + m.len),
+                None => return d.fallback(bytes.len()),
+            }
+        };
+    }
+
+    match op {
+        0xC3 if d.prefixes_ok(&[], None) => d.done(after_op, "ret".into(), vec![]),
+        0xC9 if d.prefixes_ok(&[], None) => d.done(after_op, "leave".into(), vec![]),
+        0x99 if d.prefixes_ok(&[], Some(0x48)) => d.done(after_op, "cqo".into(), vec![]),
+        0x90 if d.prefixes_ok(&[0xF3], None) => d.done(after_op, "pause".into(), vec![]),
+        0x50..=0x5F => {
+            let code = (op & 7) | ((rex & 1) << 3);
+            let expected = if code >= 8 { Some(0x41) } else { None };
+            if !d.prefixes_ok(&[], expected) {
+                return d.fallback(after_op);
+            }
+            let mnemonic = if op < 0x58 { "push" } else { "pop" };
+            d.done(
+                after_op,
+                format!("{mnemonic} {}", REG64[code as usize]),
+                vec![],
+            )
+        }
+        0xE8 | 0xE9 => {
+            if !d.prefixes_ok(&[], None) {
+                return d.fallback(after_op + 4);
+            }
+            let Some(disp) = d.imm(after_op, 4) else {
+                return d.fallback(bytes.len());
+            };
+            let target = (addr as i64 + (after_op + 4) as i64 + disp) as u64;
+            let mnemonic = if op == 0xE8 { "call" } else { "jmp" };
+            d.done(
+                after_op + 4,
+                format!("{mnemonic} {}", label_token(target)),
+                vec![target],
+            )
+        }
+        0xB8..=0xBF => {
+            let code = (op & 7) | ((rex & 1) << 3);
+            if w {
+                if !d.prefixes_ok(&[], expected_rex(true, 0, 0, code)) {
+                    return d.fallback(after_op + 8);
+                }
+                let Some(v) = d.imm(after_op, 8) else {
+                    return d.fallback(bytes.len());
+                };
+                d.done(
+                    after_op + 8,
+                    format!("mov {}, {v}", REG64[code as usize]),
+                    vec![],
+                )
+            } else {
+                let expected = if code >= 8 { Some(0x41) } else { None };
+                if !d.prefixes_ok(&[], expected) {
+                    return d.fallback(after_op + 4);
+                }
+                let Some(v) = d.imm(after_op, 4) else {
+                    return d.fallback(bytes.len());
+                };
+                d.done(
+                    after_op + 4,
+                    format!("mov {}, {v}", REG32[code as usize]),
+                    vec![],
+                )
+            }
+        }
+        // ALU reg/mem forms: add/or/and/sub/xor/cmp (+ test 0x85).
+        0x00..=0x3B if op & 0xC7 <= 3 && !matches!(op >> 3, 2 | 3) => {
+            let mnemonic = ["add", "or", "", "", "and", "sub", "xor", "cmp"][(op >> 3) as usize];
+            let form = op & 7;
+            let size = if form % 2 == 0 {
+                1
+            } else if w {
+                8
+            } else {
+                4
+            };
+            let m = modrm!();
+            if !d.prefixes_ok(&[], expected_rex(size == 8, m.reg, m.x, m.b)) {
+                return d.fallback(after_op + m.len);
+            }
+            let len = after_op + m.len;
+            let next = addr + len as u64;
+            let mem_prefix = if size == 1 { "byte ptr " } else { "" };
+            let Some((rm, target)) = rm_text(&m, size, next, mem_prefix) else {
+                return d.fallback(len);
+            };
+            let Some(reg) = reg_name(m.reg, size) else {
+                return d.fallback(len);
+            };
+            let text = if form <= 1 {
+                format!("{mnemonic} {rm}, {reg}")
+            } else {
+                format!("{mnemonic} {reg}, {rm}")
+            };
+            d.done(len, text, target.into_iter().collect())
+        }
+        0x85 => {
+            let size = if w { 8 } else { 4 };
+            let m = modrm!();
+            if !d.prefixes_ok(&[], expected_rex(size == 8, m.reg, m.x, m.b)) {
+                return d.fallback(after_op + m.len);
+            }
+            let len = after_op + m.len;
+            let Some((rm, target)) = rm_text(&m, size, addr + len as u64, "") else {
+                return d.fallback(len);
+            };
+            let Some(reg) = reg_name(m.reg, size) else {
+                return d.fallback(len);
+            };
+            d.done(
+                len,
+                format!("test {rm}, {reg}"),
+                target.into_iter().collect(),
+            )
+        }
+        // mov reg<->r/m
+        0x88..=0x8B => {
+            let size = if op % 2 == 0 {
+                1
+            } else if w {
+                8
+            } else {
+                4
+            };
+            let m = modrm!();
+            if !d.prefixes_ok(&[], expected_rex(size == 8, m.reg, m.x, m.b)) {
+                return d.fallback(after_op + m.len);
+            }
+            let len = after_op + m.len;
+            let mem_prefix = if size == 1 { "byte ptr " } else { "" };
+            let Some((rm, target)) = rm_text(&m, size, addr + len as u64, mem_prefix) else {
+                return d.fallback(len);
+            };
+            let Some(reg) = reg_name(m.reg, size) else {
+                return d.fallback(len);
+            };
+            let text = if op <= 0x89 {
+                format!("mov {rm}, {reg}")
+            } else {
+                format!("mov {reg}, {rm}")
+            };
+            d.done(len, text, target.into_iter().collect())
+        }
+        0x8D => {
+            let m = modrm!();
+            if m.rm_reg.is_some() || !d.prefixes_ok(&[], expected_rex(true, m.reg, m.x, m.b)) {
+                return d.fallback(after_op + m.len);
+            }
+            let len = after_op + m.len;
+            let Some((rm, target)) = rm_text(&m, 8, addr + len as u64, "") else {
+                return d.fallback(len);
+            };
+            d.done(
+                len,
+                format!("lea {}, {rm}", REG64[m.reg as usize]),
+                target.into_iter().collect(),
+            )
+        }
+        0x86 | 0x87 => {
+            // xchg reg, mem
+            let size = if op == 0x86 {
+                1
+            } else if w {
+                8
+            } else {
+                4
+            };
+            let m = modrm!();
+            if m.rm_reg.is_some() || !d.prefixes_ok(&[], expected_rex(size == 8, m.reg, m.x, m.b)) {
+                return d.fallback(after_op + m.len);
+            }
+            let len = after_op + m.len;
+            let mem_prefix = if size == 1 { "byte ptr " } else { "" };
+            let Some((rm, target)) = rm_text(&m, size, addr + len as u64, mem_prefix) else {
+                return d.fallback(len);
+            };
+            let Some(reg) = reg_name(m.reg, size) else {
+                return d.fallback(len);
+            };
+            d.done(
+                len,
+                format!("xchg {reg}, {rm}"),
+                target.into_iter().collect(),
+            )
+        }
+        // Group 1: ALU r/m, imm
+        0x80 | 0x81 | 0x83 => {
+            let m = modrm!();
+            let ext = (bytes[after_op] >> 3) & 7;
+            let mnemonic = match ext {
+                0 => "add",
+                1 => "or",
+                4 => "and",
+                5 => "sub",
+                6 => "xor",
+                7 => "cmp",
+                _ => return d.fallback(after_op + m.len + if op == 0x81 { 4 } else { 1 }),
+            };
+            let (size, imm_size) = match op {
+                0x80 => (1, 1),
+                0x83 => (8, 1),
+                _ => (if w { 8 } else { 4 }, 4),
+            };
+            if op == 0x83 && !w {
+                return d.fallback(after_op + m.len + 1);
+            }
+            if !d.prefixes_ok(&[], expected_rex(size == 8, 0, m.x, m.b)) {
+                return d.fallback(after_op + m.len + imm_size);
+            }
+            let len = after_op + m.len + imm_size;
+            let Some(v) = d.imm(after_op + m.len, imm_size) else {
+                return d.fallback(bytes.len());
+            };
+            // 0x81 with REX.W and an imm8-sized value is not canonical:
+            // the assembler would have chosen 0x83.
+            if op == 0x81 && w && (-128..=127).contains(&v) {
+                return d.fallback(len);
+            }
+            let v = if op == 0x80 { v & 0xFF } else { v };
+            let mem_prefix = match size {
+                1 => "byte ptr ",
+                4 => "dword ptr ",
+                _ => "qword ptr ",
+            };
+            let Some((rm, target)) = rm_text(&m, size, addr + len as u64, mem_prefix) else {
+                return d.fallback(len);
+            };
+            d.done(
+                len,
+                format!("{mnemonic} {rm}, {v}"),
+                target.into_iter().collect(),
+            )
+        }
+        // mov r/m, imm
+        0xC6 | 0xC7 => {
+            let m = modrm!();
+            let ext = (bytes[after_op] >> 3) & 7;
+            let imm_size = if op == 0xC6 { 1 } else { 4 };
+            let len = after_op + m.len + imm_size;
+            if ext != 0 || m.rm_reg.is_some() {
+                return d.fallback(len);
+            }
+            let size = if op == 0xC6 { 1 } else { 8 };
+            if !d.prefixes_ok(&[], expected_rex(size == 8, 0, m.x, m.b)) {
+                return d.fallback(len);
+            }
+            let Some(v) = d.imm(after_op + m.len, imm_size) else {
+                return d.fallback(bytes.len());
+            };
+            let v = if op == 0xC6 { v & 0xFF } else { v };
+            let mem_prefix = if size == 1 { "byte ptr " } else { "qword ptr " };
+            let Some((rm, target)) = rm_text(&m, size, addr + len as u64, mem_prefix) else {
+                return d.fallback(len);
+            };
+            d.done(len, format!("mov {rm}, {v}"), target.into_iter().collect())
+        }
+        // Shifts by 1 / cl / imm8 (register only in this assembler)
+        0xD1 | 0xD3 | 0xC1 => {
+            let m = modrm!();
+            let ext = (bytes[after_op] >> 3) & 7;
+            let mnemonic = match ext {
+                4 => "shl",
+                5 => "shr",
+                7 => "sar",
+                _ => return d.fallback(after_op + m.len + usize::from(op == 0xC1)),
+            };
+            let Some(code) = m.rm_reg else {
+                return d.fallback(after_op + m.len + usize::from(op == 0xC1));
+            };
+            if !w || !d.prefixes_ok(&[], expected_rex(true, 0, 0, code)) {
+                return d.fallback(after_op + m.len + usize::from(op == 0xC1));
+            }
+            let reg = REG64[code as usize];
+            match op {
+                0xD1 => d.done(after_op + m.len, format!("{mnemonic} {reg}, 1"), vec![]),
+                0xD3 => d.done(after_op + m.len, format!("{mnemonic} {reg}, cl"), vec![]),
+                _ => {
+                    let len = after_op + m.len + 1;
+                    let Some(v) = d.imm(after_op + m.len, 1) else {
+                        return d.fallback(bytes.len());
+                    };
+                    let v = v & 0xFF;
+                    if v == 1 {
+                        return d.fallback(len); // assembler emits D1 form
+                    }
+                    d.done(len, format!("{mnemonic} {reg}, {v}"), vec![])
+                }
+            }
+        }
+        // Group 3: test / neg / div / idiv
+        0xF7 => {
+            let m = modrm!();
+            let ext = (bytes[after_op] >> 3) & 7;
+            match ext {
+                0 => {
+                    // test reg, imm32
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(after_op + m.len + 4);
+                    };
+                    let size = if w { 8 } else { 4 };
+                    if !d.prefixes_ok(&[], expected_rex(size == 8, 0, 0, code)) {
+                        return d.fallback(after_op + m.len + 4);
+                    }
+                    let len = after_op + m.len + 4;
+                    let Some(v) = d.imm(after_op + m.len, 4) else {
+                        return d.fallback(bytes.len());
+                    };
+                    let Some(reg) = reg_name(code, size) else {
+                        return d.fallback(len);
+                    };
+                    d.done(len, format!("test {reg}, {v}"), vec![])
+                }
+                3 | 6 | 7 => {
+                    let mnemonic = match ext {
+                        3 => "neg",
+                        6 => "div",
+                        _ => "idiv",
+                    };
+                    if !w || !d.prefixes_ok(&[], expected_rex(true, 0, m.x, m.b)) {
+                        return d.fallback(after_op + m.len);
+                    }
+                    let len = after_op + m.len;
+                    let Some((rm, target)) = rm_text(&m, 8, addr + len as u64, "qword ptr ") else {
+                        return d.fallback(len);
+                    };
+                    // Register form must not carry the mem size prefix.
+                    let rm = if m.rm_reg.is_some() {
+                        rm.trim_start_matches("qword ptr ").to_string()
+                    } else {
+                        rm
+                    };
+                    d.done(
+                        len,
+                        format!("{mnemonic} {rm}"),
+                        target.into_iter().collect(),
+                    )
+                }
+                _ => d.fallback(after_op + m.len),
+            }
+        }
+        // Group 5: inc / dec / call reg
+        0xFF => {
+            let m = modrm!();
+            let ext = (bytes[after_op] >> 3) & 7;
+            match ext {
+                0 | 1 => {
+                    if !w || !d.prefixes_ok(&[], expected_rex(true, 0, m.x, m.b)) {
+                        return d.fallback(after_op + m.len);
+                    }
+                    let len = after_op + m.len;
+                    let Some((rm, target)) = rm_text(&m, 8, addr + len as u64, "qword ptr ") else {
+                        return d.fallback(len);
+                    };
+                    let rm = if m.rm_reg.is_some() {
+                        rm.trim_start_matches("qword ptr ").to_string()
+                    } else {
+                        rm
+                    };
+                    let mnemonic = if ext == 0 { "inc" } else { "dec" };
+                    d.done(
+                        len,
+                        format!("{mnemonic} {rm}"),
+                        target.into_iter().collect(),
+                    )
+                }
+                2 => {
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(after_op + m.len);
+                    };
+                    let expected = if code >= 8 { Some(0x41) } else { None };
+                    if !d.prefixes_ok(&[], expected) {
+                        return d.fallback(after_op + m.len);
+                    }
+                    d.done(
+                        after_op + m.len,
+                        format!("call {}", REG64[code as usize]),
+                        vec![],
+                    )
+                }
+                _ => d.fallback(after_op + m.len),
+            }
+        }
+        0x0F => decode_0f(&d),
+        _ => d.fallback(after_op),
+    }
+}
+
+fn decode_0f(d: &Decoder) -> Decoded {
+    let bytes = d.bytes;
+    let addr = d.addr;
+    let rex = d.rex;
+    let w = rex & 8 != 0;
+    let Some(&op) = bytes.get(d.pos + 1) else {
+        return d.fallback(bytes.len());
+    };
+    let after_op = d.pos + 2;
+    macro_rules! modrm {
+        () => {
+            match decode_modrm(&bytes[after_op..], rex) {
+                Some(m) if m.canonical => m,
+                Some(m) => return d.fallback(after_op + m.len),
+                None => return d.fallback(bytes.len()),
+            }
+        };
+    }
+    match op {
+        0x05 if d.prefixes_ok(&[], None) => d.done(after_op, "syscall".into(), vec![]),
+        0x80..=0x8F => {
+            let mnemonic = match op & 0xF {
+                0x0 => "jo",
+                0x1 => "jno",
+                0x2 => "jb",
+                0x3 => "jae",
+                0x4 => "je",
+                0x5 => "jne",
+                0x6 => "jbe",
+                0x7 => "ja",
+                0x8 => "js",
+                0x9 => "jns",
+                0xC => "jl",
+                0xD => "jge",
+                0xE => "jle",
+                0xF => "jg",
+                _ => return d.fallback(after_op + 4),
+            };
+            if !d.prefixes_ok(&[], None) {
+                return d.fallback(after_op + 4);
+            }
+            let Some(disp) = d.imm(after_op, 4) else {
+                return d.fallback(bytes.len());
+            };
+            let target = (addr as i64 + (after_op + 4) as i64 + disp) as u64;
+            d.done(
+                after_op + 4,
+                format!("{mnemonic} {}", label_token(target)),
+                vec![target],
+            )
+        }
+        0x90..=0x9F => {
+            let mnemonic = match op & 0xF {
+                0x2 => "setb",
+                0x3 => "setae",
+                0x4 => "sete",
+                0x5 => "setne",
+                0x6 => "setbe",
+                0x7 => "seta",
+                0xA => "setp",
+                0xB => "setnp",
+                0xC => "setl",
+                0xD => "setge",
+                0xE => "setle",
+                0xF => "setg",
+                _ => return d.fallback(after_op + 1),
+            };
+            let m = modrm!();
+            let ext = (bytes[after_op] >> 3) & 7;
+            let Some(code) = m.rm_reg else {
+                return d.fallback(after_op + m.len);
+            };
+            if ext != 0 || !d.prefixes_ok(&[], None) {
+                return d.fallback(after_op + m.len);
+            }
+            let Some(reg) = reg_name(code, 1) else {
+                return d.fallback(after_op + m.len);
+            };
+            d.done(after_op + m.len, format!("{mnemonic} {reg}"), vec![])
+        }
+        0xAF => {
+            // imul reg64, reg64
+            let m = modrm!();
+            let Some(code) = m.rm_reg else {
+                return d.fallback(after_op + m.len);
+            };
+            if !w || !d.prefixes_ok(&[], expected_rex(true, m.reg, 0, code)) {
+                return d.fallback(after_op + m.len);
+            }
+            d.done(
+                after_op + m.len,
+                format!("imul {}, {}", REG64[m.reg as usize], REG64[code as usize]),
+                vec![],
+            )
+        }
+        0xB6 => {
+            // movzx reg32, byte r/m
+            let m = modrm!();
+            if !d.prefixes_ok(&[], expected_rex(false, m.reg, m.x, m.b)) {
+                return d.fallback(after_op + m.len);
+            }
+            let len = after_op + m.len;
+            let Some((rm, target)) = rm_text(&m, 1, addr + len as u64, "byte ptr ") else {
+                return d.fallback(len);
+            };
+            d.done(
+                len,
+                format!("movzx {}, {rm}", REG32[m.reg as usize]),
+                target.into_iter().collect(),
+            )
+        }
+        0xB0 | 0xB1 => {
+            // cmpxchg mem, reg
+            let size = if op == 0xB0 {
+                1
+            } else if w {
+                8
+            } else {
+                4
+            };
+            let m = modrm!();
+            if m.rm_reg.is_some() || !d.prefixes_ok(&[], expected_rex(size == 8, m.reg, m.x, m.b)) {
+                return d.fallback(after_op + m.len);
+            }
+            let len = after_op + m.len;
+            let mem_prefix = if size == 1 { "byte ptr " } else { "" };
+            let Some((rm, target)) = rm_text(&m, size, addr + len as u64, mem_prefix) else {
+                return d.fallback(len);
+            };
+            let Some(reg) = reg_name(m.reg, size) else {
+                return d.fallback(len);
+            };
+            d.done(
+                len,
+                format!("cmpxchg {rm}, {reg}"),
+                target.into_iter().collect(),
+            )
+        }
+        // SSE scalar double forms the assembler emits.
+        0x10 | 0x11 | 0x58 | 0x5C | 0x59 | 0x5E | 0x2F | 0x57 | 0x54 | 0x6E | 0x7E | 0x2A
+        | 0x2C => {
+            let m = modrm!();
+            let len = after_op + m.len;
+            let xmm_reg = format!("xmm{}", m.reg & 7);
+            match op {
+                0x10 => {
+                    // movsd xmm, mem/xmm (F2, no REX)
+                    if !d.prefixes_ok(&[0xF2], None) || m.reg >= 8 {
+                        return d.fallback(len);
+                    }
+                    if let Some(code) = m.rm_reg {
+                        if code >= 8 {
+                            return d.fallback(len);
+                        }
+                        return d.done(len, format!("movsd {xmm_reg}, xmm{code}"), vec![]);
+                    }
+                    let Some((rm, target)) = rm_text(&m, 8, addr + len as u64, "") else {
+                        return d.fallback(len);
+                    };
+                    d.done(
+                        len,
+                        format!("movsd {xmm_reg}, {rm}"),
+                        target.into_iter().collect(),
+                    )
+                }
+                0x11 => {
+                    if !d.prefixes_ok(&[0xF2], None) || m.reg >= 8 || m.rm_reg.is_some() {
+                        return d.fallback(len);
+                    }
+                    let Some((rm, target)) = rm_text(&m, 8, addr + len as u64, "") else {
+                        return d.fallback(len);
+                    };
+                    d.done(
+                        len,
+                        format!("movsd {rm}, {xmm_reg}"),
+                        target.into_iter().collect(),
+                    )
+                }
+                0x58 | 0x5C | 0x59 | 0x5E => {
+                    let mnemonic = match op {
+                        0x58 => "addsd",
+                        0x5C => "subsd",
+                        0x59 => "mulsd",
+                        _ => "divsd",
+                    };
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(len);
+                    };
+                    if !d.prefixes_ok(&[0xF2], None) || m.reg >= 8 || code >= 8 {
+                        return d.fallback(len);
+                    }
+                    d.done(len, format!("{mnemonic} {xmm_reg}, xmm{code}"), vec![])
+                }
+                0x2F | 0x57 | 0x54 => {
+                    let mnemonic = match op {
+                        0x2F => "comisd",
+                        0x57 => "xorpd",
+                        _ => "andpd",
+                    };
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(len);
+                    };
+                    if !d.prefixes_ok(&[0x66], None) || m.reg >= 8 || code >= 8 {
+                        return d.fallback(len);
+                    }
+                    d.done(len, format!("{mnemonic} {xmm_reg}, xmm{code}"), vec![])
+                }
+                0x6E | 0x7E => {
+                    // movq xmm, reg64 / reg64, xmm (66 REX.W)
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(len);
+                    };
+                    if !w
+                        || m.reg >= 8
+                        || !d.prefixes_ok(&[0x66], expected_rex(true, m.reg, 0, code))
+                    {
+                        return d.fallback(len);
+                    }
+                    if op == 0x6E {
+                        d.done(
+                            len,
+                            format!("movq {xmm_reg}, {}", REG64[code as usize]),
+                            vec![],
+                        )
+                    } else {
+                        d.done(
+                            len,
+                            format!("movq {}, {xmm_reg}", REG64[code as usize]),
+                            vec![],
+                        )
+                    }
+                }
+                0x2A => {
+                    // cvtsi2sd xmm, reg64 (F2 REX.W)
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(len);
+                    };
+                    if !w
+                        || m.reg >= 8
+                        || !d.prefixes_ok(&[0xF2], expected_rex(true, m.reg, 0, code))
+                    {
+                        return d.fallback(len);
+                    }
+                    d.done(
+                        len,
+                        format!("cvtsi2sd {xmm_reg}, {}", REG64[code as usize]),
+                        vec![],
+                    )
+                }
+                _ => {
+                    // 0x2C cvttsd2si reg64, xmm (F2 REX.W)
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(len);
+                    };
+                    if !w
+                        || code >= 8
+                        || !d.prefixes_ok(&[0xF2], expected_rex(true, m.reg, 0, code))
+                    {
+                        return d.fallback(len);
+                    }
+                    d.done(
+                        len,
+                        format!("cvttsd2si {}, xmm{code}", REG64[m.reg as usize]),
+                        vec![],
+                    )
+                }
+            }
+        }
+        0x3A => {
+            // roundsd xmm, xmm, imm8 (66 0F 3A 0B)
+            if bytes.get(after_op) != Some(&0x0B) {
+                return d.fallback(after_op + 1);
+            }
+            let m = match decode_modrm(&bytes[after_op + 1..], rex) {
+                Some(m) if m.canonical => m,
+                Some(m) => return d.fallback(after_op + 1 + m.len + 1),
+                None => return d.fallback(bytes.len()),
+            };
+            let len = after_op + 1 + m.len + 1;
+            let Some(code) = m.rm_reg else {
+                return d.fallback(len);
+            };
+            if !d.prefixes_ok(&[0x66], None) || m.reg >= 8 || code >= 8 {
+                return d.fallback(len);
+            }
+            let Some(v) = d.imm(after_op + 1 + m.len, 1) else {
+                return d.fallback(bytes.len());
+            };
+            d.done(
+                len,
+                format!("roundsd xmm{}, xmm{code}, {}", m.reg, v & 0xFF),
+                vec![],
+            )
+        }
+        _ => d.fallback(after_op),
+    }
+}
+
+fn is_label_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        && !s.chars().next().unwrap().is_ascii_digit()
+}
+
+/// Disassemble a YEV-produced (or any x86-64) ELF into assembler
+/// source that re-assembles to the same section bytes.
+pub fn disassemble_elf(bytes: &[u8]) -> Result<Disasm, String> {
+    let info = parse_elf(bytes)?;
+    // First pass: linear decode of .text.
+    struct Raw {
+        offset: usize,
+        len: usize,
+        text: Option<String>,
+        refs: Vec<u64>,
+    }
+    let mut raws: Vec<Raw> = Vec::new();
+    let mut boundaries: HashSet<usize> = HashSet::new();
+    let mut pos = 0usize;
+    while pos < info.text.len() {
+        boundaries.insert(pos);
+        let dec = decode_one(&info.text[pos..], info.text_addr + pos as u64);
+        let len = dec.len.max(1).min(info.text.len() - pos);
+        raws.push(Raw {
+            offset: pos,
+            len,
+            text: dec.text,
+            refs: dec.refs,
+        });
+        pos += len;
+    }
+    boundaries.insert(info.text.len());
+
+    // Which addresses can carry a label?
+    let section_of = |addr: u64| -> Option<(&'static str, usize)> {
+        let in_range =
+            |base: u64, size: usize| base != 0 && addr >= base && addr <= base + size as u64;
+        if in_range(info.text_addr, info.text.len()) {
+            Some(("text", (addr - info.text_addr) as usize))
+        } else if in_range(info.rodata_addr, info.rodata.len()) {
+            Some(("rodata", (addr - info.rodata_addr) as usize))
+        } else if in_range(info.bss_addr, info.bss_size) {
+            Some(("bss", (addr - info.bss_addr) as usize))
+        } else {
+            None
+        }
+    };
+    let labelable = |addr: u64| -> bool {
+        match section_of(addr) {
+            Some(("text", off)) => boundaries.contains(&off),
+            Some(_) => true,
+            None => false,
+        }
+    };
+    // Symbol names win over generated labels.
+    let mut symbol_at: HashMap<u64, String> = HashMap::new();
+    for (addr, name) in &info.symbols {
+        if is_label_name(name) && labelable(*addr) {
+            symbol_at.entry(*addr).or_insert_with(|| name.clone());
+        }
+    }
+    let label_name = |addr: u64| -> String {
+        symbol_at
+            .get(&addr)
+            .cloned()
+            .unwrap_or_else(|| format!(".Ldis_{addr:x}"))
+    };
+
+    // Collect labels: every referenced target plus every symbol.
+    let mut labels_at: HashMap<u64, String> = HashMap::new();
+    for raw in &raws {
+        if raw.text.is_some() && raw.refs.iter().all(|r| labelable(*r)) {
+            for r in &raw.refs {
+                labels_at.insert(*r, label_name(*r));
+            }
+        }
+    }
+    for addr in symbol_at.keys() {
+        labels_at.insert(*addr, label_name(*addr));
+    }
+
+    let mut out = String::new();
+    out.push_str("# disassembly by yevc disasm (YEV assembler syntax)\n");
+    out.push_str(&format!(
+        "# entry {:#x}, .text {:#x}+{} bytes, .rodata {} bytes, .bss {} bytes\n",
+        info.entry,
+        info.text_addr,
+        info.text.len(),
+        info.rodata.len(),
+        info.bss_size
+    ));
+    out.push_str("    .intel_syntax noprefix\n    .text\n");
+
+    let mut instructions = 0usize;
+    let mut fallback_bytes = 0usize;
+    // A label at a section boundary (end of .text == start of
+    // .rodata) must be emitted once; either section computes the
+    // same address for it.
+    let mut emitted_labels: HashSet<u64> = HashSet::new();
+    let mut emit_labels = |out: &mut String, addr: u64| {
+        if emitted_labels.insert(addr) {
+            if let Some(name) = labels_at.get(&addr) {
+                out.push_str(&format!("{name}:\n"));
+            }
+        }
+    };
+    for raw in &raws {
+        let addr = info.text_addr + raw.offset as u64;
+        emit_labels(&mut out, addr);
+        let hex: Vec<String> = info.text[raw.offset..raw.offset + raw.len]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        match &raw.text {
+            Some(text) if raw.refs.iter().all(|r| labelable(*r)) => {
+                let mut rendered = text.clone();
+                for r in &raw.refs {
+                    rendered = rendered.replace(&label_token(*r), &label_name(*r));
+                }
+                out.push_str(&format!(
+                    "    {rendered}    # {addr:x}: {}\n",
+                    hex.join(" ")
+                ));
+                instructions += 1;
+            }
+            _ => {
+                let bytes_list: Vec<String> = info.text[raw.offset..raw.offset + raw.len]
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect();
+                out.push_str(&format!(
+                    "    .byte {}    # {addr:x}: {}\n",
+                    bytes_list.join(", "),
+                    hex.join(" ")
+                ));
+                fallback_bytes += raw.len;
+            }
+        }
+    }
+    emit_labels(&mut out, info.text_addr + info.text.len() as u64);
+
+    // .rodata as .byte runs between labels.
+    if !info.rodata.is_empty()
+        || labels_at
+            .keys()
+            .any(|a| matches!(section_of(*a), Some(("rodata", _))))
+    {
+        out.push_str("    .section .rodata\n");
+        let mut off = 0usize;
+        while off < info.rodata.len() {
+            emit_labels(&mut out, info.rodata_addr + off as u64);
+            // Chunk up to the next label or 16 bytes.
+            let mut end = (off + 16).min(info.rodata.len());
+            for a in labels_at.keys() {
+                if let Some(("rodata", loff)) = section_of(*a) {
+                    if loff > off && loff < end {
+                        end = loff;
+                    }
+                }
+            }
+            let chunk: Vec<String> = info.rodata[off..end]
+                .iter()
+                .map(|b| b.to_string())
+                .collect();
+            out.push_str(&format!("    .byte {}\n", chunk.join(", ")));
+            off = end;
+        }
+        emit_labels(&mut out, info.rodata_addr + info.rodata.len() as u64);
+    }
+    // .bss as .zero runs between labels.
+    if info.bss_size > 0
+        || labels_at
+            .keys()
+            .any(|a| matches!(section_of(*a), Some(("bss", _))))
+    {
+        out.push_str("    .section .bss\n");
+        let mut off = 0usize;
+        while off < info.bss_size {
+            emit_labels(&mut out, info.bss_addr + off as u64);
+            let mut end = info.bss_size;
+            for a in labels_at.keys() {
+                if let Some(("bss", loff)) = section_of(*a) {
+                    if loff > off && loff < end {
+                        end = loff;
+                    }
+                }
+            }
+            out.push_str(&format!("    .zero {}\n", end - off));
+            off = end;
+        }
+        emit_labels(&mut out, info.bss_addr + info.bss_size as u64);
+    }
+
+    Ok(Disasm {
+        text: out,
+        instructions,
+        fallback_bytes,
+        labels: labels_at.len(),
+    })
+}
+
+/// Disassemble, re-assemble, re-link, and check the section bytes and
+/// entry point match the original ELF exactly.
+pub fn verify_disasm_roundtrip(bytes: &[u8]) -> Result<Disasm, String> {
+    let info = parse_elf(bytes)?;
+    let dis = disassemble_elf(bytes)?;
+    // Entry label: the symbol (or generated label) at the entry point.
+    let entry_name = info
+        .symbols
+        .iter()
+        .find(|(addr, name)| *addr == info.entry && is_label_name(name))
+        .map(|(_, name)| name.clone())
+        .ok_or("no symbol at the entry point; cannot verify round-trip")?;
+    let assembled =
+        assemble(&dis.text).map_err(|e| format!("re-assembling disassembly failed: {e}"))?;
+    let elf = link_elf(&assembled, &entry_name)
+        .map_err(|e| format!("re-linking disassembly failed: {e}"))?;
+    let again = parse_elf(&elf)?;
+    if again.text != info.text {
+        let at = again
+            .text
+            .iter()
+            .zip(info.text.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| again.text.len().min(info.text.len()));
+        return Err(format!(
+            "round-trip .text mismatch at offset {at} ({} vs {} bytes)",
+            again.text.len(),
+            info.text.len()
+        ));
+    }
+    if again.rodata != info.rodata {
+        return Err(format!(
+            "round-trip .rodata mismatch ({} vs {} bytes)",
+            again.rodata.len(),
+            info.rodata.len()
+        ));
+    }
+    if again.bss_size != info.bss_size {
+        return Err(format!(
+            "round-trip .bss size mismatch ({} vs {})",
+            again.bss_size, info.bss_size
+        ));
+    }
+    if again.entry != info.entry {
+        return Err(format!(
+            "round-trip entry mismatch ({:#x} vs {:#x})",
+            again.entry, info.entry
+        ));
+    }
+    Ok(dis)
 }

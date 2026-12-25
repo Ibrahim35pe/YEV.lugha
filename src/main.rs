@@ -625,10 +625,11 @@ fn usage_text() -> String {
         "yevc {VERSION} (YEV Stage 0 compiler)\n\
          usage:\n\
          \x20 yevc check <file.yev>\n\
-         \x20 yevc emit-yir <file.yev>\n\
-         \x20 yevc emit-asm <file.yev>\n\
-         \x20 yevc emit-asm-aarch64 <file.yev>\n\
-         \x20 yevc build <file.yev> -o <output> [--opt] [--linker=cc] [--debug-map]\n\
+         \x20 yevc emit-yir <file.yev> [--opt]\n\
+         \x20 yevc emit-asm <file.yev> [--opt]\n\
+         \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
+         \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map]\n\
+         \x20 yevc disasm <executable> [--check]\n\
          \x20 yevc build <project-dir>\n\
          \x20 yevc new <name>\n\
          \x20 yevc init [dir] [--name <name>]\n\
@@ -740,6 +741,7 @@ fn main() -> ExitCode {
             }
             return cmd_verify(&rest[0]);
         }
+        "disasm" => return cmd_disasm(rest),
         "sbom" => return cmd_sbom(rest),
         "audit" => return cmd_audit(rest),
         "bench" => return cmd_bench(rest),
@@ -769,13 +771,24 @@ fn main() -> ExitCode {
             .map(|a| usage_error(&format!("unknown flag `{a}` for `{cmd}`")))
     };
     match cmd {
-        "new" | "lint" | "doc" | "test" | "check" | "emit-yir" | "emit-asm"
-        | "emit-asm-aarch64" => {
+        "new" | "lint" | "doc" | "test" | "check" => {
             if rest.len() != 1 {
                 return usage_error(&format!("`{cmd}` takes exactly one argument"));
             }
             if let Some(code) = no_flags(rest) {
                 return code;
+            }
+        }
+        "emit-yir" | "emit-asm" | "emit-asm-aarch64" => {
+            let positional: Vec<&String> = rest.iter().filter(|a| a.as_str() != "--opt").collect();
+            if positional.len() != 1
+                || rest
+                    .iter()
+                    .any(|a| a.starts_with('-') && a.as_str() != "--opt")
+            {
+                return usage_error(&format!(
+                    "`{cmd}` takes one file argument and optional --opt"
+                ));
             }
         }
         "add" => {
@@ -798,7 +811,11 @@ fn main() -> ExitCode {
         "add" => cmd_add(&rest[0], &rest[1], &rest[2]),
         _ => {
             // check / emit-*
-            let path = &rest[0];
+            let emit_opt = rest.iter().any(|a| a == "--opt");
+            let path = rest
+                .iter()
+                .find(|a| a.as_str() != "--opt")
+                .unwrap_or(&rest[0]);
             let src = match read_source(path) {
                 Ok(s) => s,
                 Err(code) => return code,
@@ -814,7 +831,10 @@ fn main() -> ExitCode {
                 println!("ok: {path}");
                 return ExitCode::SUCCESS;
             }
-            let module = yir::lower(&front.prog, &mut front.checker);
+            let mut module = yir::lower(&front.prog, &mut front.checker);
+            if emit_opt {
+                opt::optimize(&mut module);
+            }
             if let Err(e) = module.verify() {
                 eprintln!("yevc: internal error: invalid YIR: {e}");
                 return ExitCode::from(2);
@@ -827,6 +847,64 @@ fn main() -> ExitCode {
                 _ => print!("{}", codegen_aarch64::emit_asm_aarch64(&module)),
             }
             ExitCode::SUCCESS
+        }
+    }
+}
+
+/// `yevc disasm <executable> [--check]`: disassemble a YEV-built
+/// ELF into YEV assembler syntax. With `--check`, additionally
+/// re-assemble + re-link the output and verify the section bytes
+/// and entry point match the original exactly (round-trip proof).
+fn cmd_disasm(args: &[String]) -> ExitCode {
+    let mut check = false;
+    let mut path: Option<&String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check = true,
+            other if other.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{other}` for `disasm`"));
+            }
+            _ => {
+                if path.is_some() {
+                    return usage_error("`disasm` takes exactly one executable");
+                }
+                path = Some(arg);
+            }
+        }
+    }
+    let Some(path) = path else {
+        return usage_error("`disasm` takes an executable path");
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("yevc: cannot read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = if check {
+        assembler::verify_disasm_roundtrip(&bytes)
+    } else {
+        assembler::disassemble_elf(&bytes)
+    };
+    match result {
+        Ok(dis) => {
+            print!("{}", dis.text);
+            if check {
+                eprintln!(
+                    "disasm: round-trip ok ({} instructions, {} labels, {} fallback bytes)",
+                    dis.instructions, dis.labels, dis.fallback_bytes
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("yevc: disasm: {e}");
+            if check {
+                ExitCode::from(1)
+            } else {
+                ExitCode::from(2)
+            }
         }
     }
 }
@@ -844,9 +922,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
         return cmd_build_project(first);
     }
-    // build <file.yev> -o <output> [--opt] [--linker=cc] [--debug-map]
+    // build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map]
     let mut output: Option<String> = None;
     let mut opt = false;
+    let mut opt_stats = false;
     let mut use_cc = false;
     let mut debug_map = false;
     let mut i = 1;
@@ -866,6 +945,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
             "--opt" => {
                 opt = true;
+                i += 1;
+            }
+            "--opt-stats" => {
+                opt = true;
+                opt_stats = true;
                 i += 1;
             }
             "--linker=cc" => {
@@ -901,7 +985,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
     };
     let mut module = yir::lower(&front.prog, &mut front.checker);
     if opt {
-        opt::optimize(&mut module);
+        let stats = opt::optimize(&mut module);
+        if opt_stats {
+            eprintln!("opt: {stats}");
+        }
     }
     if let Err(e) = module.verify() {
         eprintln!("yevc: internal error: invalid YIR: {e}");

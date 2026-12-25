@@ -762,3 +762,686 @@ fn http_client_roundtrip(host: &String, port: Int,
     tcp_close(fd);
     return http_join_chunks(&chunks);
 }
+
+// ---- auto_pkg: chunked transfer coding (RFC 9112 section 7.1) ----
+// The original reader above rejects Transfer-Encoding with 501;
+// the *_full entry points below decode chunked request bodies
+// for real and hand the handler a normalized request (the
+// Transfer-Encoding header replaced by a Content-Length for the
+// decoded body), so http_request_body and friends keep working
+// unchanged. A request carrying both Transfer-Encoding and
+// Content-Length is refused with 400 -- that combination is the
+// classic request-smuggling shape, never something to guess at.
+
+// Encode a body as chunked transfer coding. chunk_size <= 0
+// sends the body as one chunk. An empty body is just the
+// terminating zero chunk.
+fn http_encode_chunked(body: &String, chunk_size: Int) -> String {
+    let digits = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var step = chunk_size;
+    if step <= 0 || step > body.len() {
+        step = body.len();
+    }
+    var pos = 0;
+    while pos < body.len() {
+        var take = step;
+        if pos + take > body.len() {
+            take = body.len() - pos;
+        }
+        // Chunk size in hex, most significant digit first.
+        var size_text = "";
+        var v = take;
+        if v == 0 {
+            size_text = "0";
+        }
+        while v > 0 {
+            size_text = digits.slice(v & 15, (v & 15) + 1)
+                + size_text;
+            v = v >> 4;
+        }
+        pieces.push(size_text + "\r\n");
+        pieces.push(body.slice(pos, pos + take));
+        pieces.push("\r\n");
+        pos = pos + take;
+    }
+    pieces.push("0\r\n\r\n");
+    return http_join_chunks(&pieces);
+}
+
+// Result of decoding a chunked body. `complete` false with
+// `valid` true means more bytes could finish it; `valid` false
+// is a protocol error described by `error`. `consumed` counts
+// the encoded bytes used, trailers included, so pipelined data
+// after the body stays identifiable.
+struct HttpChunked {
+    complete: Bool,
+    valid: Bool,
+    body: String,
+    trailers: String,
+    consumed: Int,
+    error: String
+}
+fn http_chunked_incomplete() -> HttpChunked {
+    return HttpChunked {
+        complete: false, valid: true, body: "", trailers: "",
+        consumed: 0, error: ""
+    };
+}
+fn http_chunked_invalid(message: &String) -> HttpChunked {
+    return HttpChunked {
+        complete: true, valid: false, body: "", trailers: "",
+        consumed: 0, error: message.slice(0, message.len())
+    };
+}
+// Decode chunked transfer coding starting at byte 0 of `raw`.
+// Chunk extensions ("a;foo=bar") are skipped, trailer lines are
+// captured raw. Bare-LF line endings are accepted alongside
+// CRLF, as the rest of this unit does.
+fn http_decode_chunked(raw: &String) -> HttpChunked {
+    var parts: List<String> = [];
+    var total = 0;
+    var pos = 0;
+    loop {
+        // Chunk-size line.
+        var line_end = pos;
+        while line_end < raw.len()
+            && raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        if line_end >= raw.len() {
+            if line_end - pos > 8192 {
+                return http_chunked_invalid(
+                    &"chunk-size line too long");
+            }
+            return http_chunked_incomplete();
+        }
+        var content_end = line_end;
+        if content_end > pos
+            && raw.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        var i = pos;
+        while i < content_end && (raw.byte_at(i) == 32
+            || raw.byte_at(i) == 9) {
+            i = i + 1;
+        }
+        var size = 0;
+        var digits = 0;
+        while i < content_end
+            && http_hex_digit(raw.byte_at(i)) >= 0 {
+            size = size * 16 + http_hex_digit(raw.byte_at(i));
+            digits = digits + 1;
+            if size > HTTP_MAX_BODY {
+                return http_chunked_invalid(
+                    &"chunked body too large");
+            }
+            i = i + 1;
+        }
+        if digits == 0 {
+            return http_chunked_invalid(&"bad chunk size");
+        }
+        // Optional BWS, then an optional ";extension" to EOL.
+        while i < content_end && (raw.byte_at(i) == 32
+            || raw.byte_at(i) == 9) {
+            i = i + 1;
+        }
+        if i < content_end && raw.byte_at(i) != 59 {
+            return http_chunked_invalid(&"bad chunk-size line");
+        }
+        pos = line_end + 1;
+        if size == 0 {
+            // Trailer section: header lines up to a blank line.
+            let trailer_start = pos;
+            loop {
+                var t_end = pos;
+                while t_end < raw.len()
+                    && raw.byte_at(t_end) != 10 {
+                    t_end = t_end + 1;
+                }
+                if t_end >= raw.len() {
+                    if raw.len() - trailer_start > HTTP_MAX_HEADER {
+                        return http_chunked_invalid(
+                            &"chunk trailers too large");
+                    }
+                    return http_chunked_incomplete();
+                }
+                var t_content = t_end;
+                if t_content > pos
+                    && raw.byte_at(t_content - 1) == 13 {
+                    t_content = t_content - 1;
+                }
+                if t_content == pos {
+                    return HttpChunked {
+                        complete: true, valid: true,
+                        body: http_join_chunks(&parts),
+                        trailers: raw.slice(trailer_start, pos),
+                        consumed: t_end + 1, error: ""
+                    };
+                }
+                pos = t_end + 1;
+                if pos - trailer_start > HTTP_MAX_HEADER {
+                    return http_chunked_invalid(
+                        &"chunk trailers too large");
+                }
+            }
+            return http_chunked_incomplete();
+        }
+        total = total + size;
+        if total > HTTP_MAX_BODY {
+            return http_chunked_invalid(&"chunked body too large");
+        }
+        if pos + size > raw.len() {
+            return http_chunked_incomplete();
+        }
+        parts.push(raw.slice(pos, pos + size));
+        pos = pos + size;
+        // CRLF (or bare LF) after the chunk data.
+        if pos >= raw.len() {
+            return http_chunked_incomplete();
+        }
+        if raw.byte_at(pos) == 13 {
+            if pos + 1 >= raw.len() {
+                return http_chunked_incomplete();
+            }
+            if raw.byte_at(pos + 1) != 10 {
+                return http_chunked_invalid(
+                    &"missing CRLF after chunk");
+            }
+            pos = pos + 2;
+        } else if raw.byte_at(pos) == 10 {
+            pos = pos + 1;
+        } else {
+            return http_chunked_invalid(
+                &"missing CRLF after chunk");
+        }
+    }
+    return http_chunked_incomplete();
+}
+// True when the header block's Transfer-Encoding ends in the
+// chunked coding (the only form this unit decodes).
+fn http_is_chunked(message: &String) -> Bool {
+    let value = http_header_value(message,
+        &"Transfer-Encoding");
+    if value.len() == 0 {
+        return false;
+    }
+    let lower = value.lower();
+    var start = 0;
+    var last = "";
+    while start <= lower.len() {
+        var end = start;
+        while end < lower.len() && lower.byte_at(end) != 44 {
+            end = end + 1;
+        }
+        var a = start;
+        var b = end;
+        while a < b && (lower.byte_at(a) == 32
+            || lower.byte_at(a) == 9) {
+            a = a + 1;
+        }
+        while b > a && (lower.byte_at(b - 1) == 32
+            || lower.byte_at(b - 1) == 9) {
+            b = b - 1;
+        }
+        last = lower.slice(a, b);
+        if end >= lower.len() {
+            start = end + 1;
+        } else {
+            start = end + 1;
+        }
+    }
+    return &last == &"chunked";
+}
+// Rebuild a header block without Transfer-Encoding or
+// Content-Length, with a fresh Content-Length for the decoded
+// body. The request/status line and all other headers are
+// preserved byte for byte.
+fn http_normalize_headers(header_block: &String,
+                          body_len: Int) -> String {
+    var pieces: List<String> = [];
+    var line_start = 0;
+    var first = true;
+    while line_start < header_block.len() {
+        var line_end = line_start;
+        while line_end < header_block.len()
+            && header_block.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && header_block.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        if content_end == line_start {
+            // Blank line: end of headers.
+            line_start = header_block.len();
+        } else {
+            var keep = true;
+            if !first {
+                var colon = line_start;
+                while colon < content_end
+                    && header_block.byte_at(colon) != 58 {
+                    colon = colon + 1;
+                }
+                if colon < content_end {
+                    let name = header_block.slice(line_start,
+                        colon);
+                    if http_ascii_ieq(&name,
+                        &"Transfer-Encoding")
+                        || http_ascii_ieq(&name,
+                            &"Content-Length") {
+                        keep = false;
+                    }
+                }
+            }
+            if keep {
+                pieces.push(header_block.slice(line_start,
+                    content_end));
+                pieces.push("\r\n");
+            }
+            first = false;
+            line_start = line_end + 1;
+        }
+    }
+    pieces.push("Content-Length: " + to_string(body_len)
+        + "\r\n\r\n");
+    return http_join_chunks(&pieces);
+}
+// Read one complete request, decoding a chunked body when the
+// client sends one. Same contract as http_read_request, plus
+// the normalized form described at the top of this section.
+fn http_read_request_full(client: Int) -> HttpRead {
+    var buffer = "";
+    var header_end = 0 - 1;
+    var chunked = false;
+    var content_length = 0;
+    var sent_continue = false;
+    loop {
+        if header_end >= 0 {
+            if chunked {
+                let decoded = http_decode_chunked(
+                    &buffer.slice(header_end, buffer.len()));
+                if decoded.complete {
+                    if !decoded.valid {
+                        return HttpRead {
+                            text: http_response(400,
+                                &"text/plain", &decoded.error),
+                            is_error: true
+                        };
+                    }
+                    let normalized = http_normalize_headers(
+                        &buffer.slice(0, header_end),
+                        decoded.body.len()) + decoded.body;
+                    return HttpRead {
+                        text: normalized, is_error: false
+                    };
+                }
+            } else if buffer.len()
+                >= header_end + content_length {
+                return HttpRead {
+                    text: buffer.slice(0,
+                        header_end + content_length),
+                    is_error: false
+                };
+            }
+        }
+        let chunk: String = tcp_recv(client);
+        if chunk.len() == 0 {
+            if buffer.len() == 0 {
+                return HttpRead { text: "", is_error: true };
+            }
+            return HttpRead {
+                text: http_response(400, &"text/plain",
+                    &"incomplete request"),
+                is_error: true
+            };
+        }
+        buffer += chunk;
+        if header_end < 0 {
+            header_end = http_header_end(&buffer);
+            if header_end < 0 && buffer.len() > HTTP_MAX_HEADER {
+                return HttpRead {
+                    text: http_response(431, &"text/plain",
+                        &"request headers too large"),
+                    is_error: true
+                };
+            }
+            if header_end >= 0 {
+                if header_end > HTTP_MAX_HEADER {
+                    return HttpRead {
+                        text: http_response(431, &"text/plain",
+                            &"request headers too large"),
+                        is_error: true
+                    };
+                }
+                let header_block = buffer.slice(0, header_end);
+                if http_request_method(&header_block).len() == 0 {
+                    return HttpRead {
+                        text: http_response(400, &"text/plain",
+                            &"malformed request line"),
+                        is_error: true
+                    };
+                }
+                let has_te = http_has_header(&header_block,
+                    &"Transfer-Encoding");
+                let declared = http_content_length(&header_block);
+                if has_te && declared != 0 - 1 {
+                    return HttpRead {
+                        text: http_response(400, &"text/plain",
+                            &"both transfer-encoding and content-length"),
+                        is_error: true
+                    };
+                }
+                if has_te {
+                    if !http_is_chunked(&header_block) {
+                        return HttpRead {
+                            text: http_response(501,
+                                &"text/plain",
+                                &"transfer-encoding not supported"),
+                            is_error: true
+                        };
+                    }
+                    chunked = true;
+                } else {
+                    if declared == 0 - 2 {
+                        return HttpRead {
+                            text: http_response(400,
+                                &"text/plain",
+                                &"invalid content-length"),
+                            is_error: true
+                        };
+                    }
+                    if declared > HTTP_MAX_BODY {
+                        return HttpRead {
+                            text: http_response(413,
+                                &"text/plain",
+                                &"request body too large"),
+                            is_error: true
+                        };
+                    }
+                    if declared > 0 {
+                        content_length = declared;
+                    }
+                }
+                if !sent_continue {
+                    let expect = http_header_value(&header_block,
+                        &"Expect");
+                    let body_pending = chunked
+                        || buffer.len()
+                            < header_end + content_length;
+                    if body_pending
+                        && http_ascii_ieq(&expect,
+                            &"100-continue") {
+                        tcp_send(client,
+                            &"HTTP/1.1 100 Continue\r\n\r\n");
+                        sent_continue = true;
+                    }
+                }
+            }
+        }
+        if buffer.len()
+            > HTTP_MAX_HEADER + HTTP_MAX_BODY + 1048576 {
+            return HttpRead {
+                text: http_response(413, &"text/plain",
+                    &"request too large"),
+                is_error: true
+            };
+        }
+    }
+    return HttpRead { text: "", is_error: true };
+}
+// Serve exactly one request (chunked bodies decoded) on `port`.
+fn http_serve_once_full(port: Int,
+                        handler: fn(String) -> String) -> Bool {
+    let server: Int = tcp_listen(port);
+    if server < 0 { return false; }
+    let client: Int = tcp_accept(server);
+    if client < 0 {
+        tcp_close(server);
+        return false;
+    }
+    let read = http_read_request_full(client);
+    if read.text.len() > 0 {
+        let response: String = if read.is_error {
+            read.text.slice(0, read.text.len())
+        } else {
+            handler(read.text.slice(0, read.text.len()))
+        };
+        tcp_send(client, &response);
+    }
+    tcp_close(client);
+    tcp_close(server);
+    return true;
+}
+// A chunked response: no Content-Length, body framed by
+// http_encode_chunked. For handlers behind http_serve_once_full
+// that want to stream a body they already hold.
+fn http_chunked_response(status: Int, content_type: &String,
+                         body: &String,
+                         chunk_size: Int) -> String {
+    var code = status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    return "HTTP/1.1 " + to_string(code) + " "
+        + http_status_text(code)
+        + "\r\nContent-Type: "
+        + http_safe_content_type(content_type)
+        + "\r\nTransfer-Encoding: chunked"
+        + "\r\nConnection: close\r\n\r\n"
+        + http_encode_chunked(body, chunk_size);
+}
+
+// A parsed client-side response. `complete` false means the
+// bytes so far are a prefix (headers, Content-Length body or
+// chunked body still arriving); `ok` false with `complete`
+// true is a malformed response. A response with neither
+// Content-Length nor chunked coding is complete only at EOF,
+// which the caller signals by passing what it has -- see
+// http_client_roundtrip_full.
+struct HttpResponseParts {
+    ok: Bool,
+    complete: Bool,
+    status: Int,
+    headers: String,
+    body: String,
+    trailers: String,
+    error: String
+}
+fn http_parse_response(raw: &String) -> HttpResponseParts {
+    let header_end = http_header_end(raw);
+    if header_end < 0 {
+        if raw.len() > HTTP_MAX_HEADER {
+            return HttpResponseParts {
+                ok: false, complete: true, status: 0,
+                headers: "", body: "", trailers: "",
+                error: "response headers too large"
+            };
+        }
+        return HttpResponseParts {
+            ok: false, complete: false, status: 0,
+            headers: "", body: "", trailers: "", error: ""
+        };
+    }
+    // Status line: HTTP/x.y SP code ...
+    var status = 0;
+    var digits = 0;
+    var i = 0;
+    while i < raw.len() && raw.byte_at(i) != 32
+        && raw.byte_at(i) != 10 {
+        i = i + 1;
+    }
+    if i == 0 || i >= raw.len() || raw.byte_at(i) != 32
+        || &raw.slice(0, 5) != &"HTTP/" {
+        return HttpResponseParts {
+            ok: false, complete: true, status: 0,
+            headers: "", body: "", trailers: "",
+            error: "malformed status line"
+        };
+    }
+    i = i + 1;
+    while i < raw.len() && raw.byte_at(i) >= 48
+        && raw.byte_at(i) <= 57 {
+        status = status * 10 + (raw.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits != 3 || status < 100 || status > 599 {
+        return HttpResponseParts {
+            ok: false, complete: true, status: 0,
+            headers: "", body: "", trailers: "",
+            error: "malformed status code"
+        };
+    }
+    let headers = raw.slice(0, header_end);
+    let rest = raw.slice(header_end, raw.len());
+    // 1xx, 204 and 304 carry no body (RFC 9110 15).
+    if status < 200 || status == 204 || status == 304 {
+        return HttpResponseParts {
+            ok: true, complete: true, status: status,
+            headers: headers.slice(0, headers.len()), body: "", trailers: "",
+            error: ""
+        };
+    }
+    if http_is_chunked(&headers) {
+        let decoded = http_decode_chunked(&rest);
+        if !decoded.valid {
+            return HttpResponseParts {
+                ok: false, complete: true, status: status,
+                headers: headers.slice(0, headers.len()), body: "", trailers: "",
+                error: decoded.error.slice(0, decoded.error.len())
+            };
+        }
+        return HttpResponseParts {
+            ok: decoded.complete, complete: decoded.complete,
+            status: status, headers: headers.slice(0, headers.len()),
+            body: decoded.body.slice(0, decoded.body.len()),
+            trailers: decoded.trailers.slice(0,
+                decoded.trailers.len()),
+            error: ""
+        };
+    }
+    let declared = http_content_length(&headers);
+    if declared == 0 - 2 {
+        return HttpResponseParts {
+            ok: false, complete: true, status: status,
+            headers: headers.slice(0, headers.len()), body: "", trailers: "",
+            error: "invalid content-length"
+        };
+    }
+    if declared >= 0 {
+        if rest.len() < declared {
+            return HttpResponseParts {
+                ok: false, complete: false, status: status,
+                headers: headers.slice(0, headers.len()), body: "", trailers: "",
+                error: ""
+            };
+        }
+        return HttpResponseParts {
+            ok: true, complete: true, status: status,
+            headers: headers.slice(0, headers.len()),
+            body: rest.slice(0, declared), trailers: "",
+            error: ""
+        };
+    }
+    // Close-delimited body: whatever arrived is the body; the
+    // caller knows whether the peer has closed.
+    return HttpResponseParts {
+        ok: true, complete: false, status: status,
+        headers: headers.slice(0, headers.len()), body: rest.slice(0, rest.len()), trailers: "", error: ""
+    };
+}
+fn http_clone_response_parts(p: &HttpResponseParts)
+    -> HttpResponseParts {
+    return HttpResponseParts {
+        ok: p.ok, complete: p.complete, status: p.status,
+        headers: p.headers.slice(0, p.headers.len()),
+        body: p.body.slice(0, p.body.len()),
+        trailers: p.trailers.slice(0, p.trailers.len()),
+        error: p.error.slice(0, p.error.len())
+    };
+}
+// Real TCP client round-trip that understands chunked and
+// Content-Length responses and stops as soon as the response
+// is complete (no waiting for the peer to close). Plain HTTP
+// only -- no TLS here.
+fn http_client_roundtrip_full(host: &String, port: Int,
+                              request: &String)
+    -> HttpResponseParts {
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return HttpResponseParts {
+            ok: false, complete: true, status: 0, headers: "",
+            body: "", trailers: "", error: "connect failed"
+        };
+    }
+    if !tcp_send(fd, request) {
+        tcp_close(fd);
+        return HttpResponseParts {
+            ok: false, complete: true, status: 0, headers: "",
+            body: "", trailers: "", error: "send failed"
+        };
+    }
+    var buffer = "";
+    loop {
+        let parsed = http_parse_response(&buffer);
+        if parsed.complete && parsed.status >= 100
+            && parsed.status < 200 && parsed.status != 101 {
+            // Interim response (e.g. 100 Continue): drop it and
+            // keep reading for the final one.
+            buffer = buffer.slice(parsed.headers.len(),
+                buffer.len());
+        } else if parsed.complete {
+            tcp_close(fd);
+            return http_clone_response_parts(&parsed);
+        }
+        if buffer.len() > HTTP_MAX_HEADER + HTTP_MAX_BODY {
+            tcp_close(fd);
+            return HttpResponseParts {
+                ok: false, complete: true, status: parsed.status,
+                headers: parsed.headers.slice(0, parsed.headers.len()),
+                body: "",
+                trailers: "", error: "response too large"
+            };
+        }
+        let chunk: String = tcp_recv(fd);
+        if chunk.len() == 0 {
+            tcp_close(fd);
+            // EOF: a close-delimited body is now complete; a
+            // truncated framed body stays an error.
+            let header_end = http_header_end(&buffer);
+            if header_end >= 0 {
+                let headers = buffer.slice(0, header_end);
+                if !http_is_chunked(&headers)
+                    && http_content_length(&headers) == 0 - 1
+                    && parsed.ok {
+                    return HttpResponseParts {
+                        ok: true, complete: true,
+                        status: parsed.status,
+                        headers: parsed.headers.slice(0,
+                            parsed.headers.len()),
+                        body: parsed.body.slice(0,
+                            parsed.body.len()),
+                        trailers: "",
+                        error: ""
+                    };
+                }
+            }
+            if parsed.error.len() > 0 {
+                return http_clone_response_parts(&parsed);
+            }
+            return HttpResponseParts {
+                ok: false, complete: true, status: parsed.status,
+                headers: parsed.headers.slice(0, parsed.headers.len()),
+                body: "",
+                trailers: "", error: "incomplete response"
+            };
+        }
+        buffer += chunk;
+    }
+    return HttpResponseParts {
+        ok: false, complete: true, status: 0, headers: "",
+        body: "", trailers: "", error: "incomplete response"
+    };
+}

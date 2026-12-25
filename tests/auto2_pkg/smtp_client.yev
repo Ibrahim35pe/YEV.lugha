@@ -1,0 +1,86 @@
+// SMTP client against a fake server on 19302 (run_all.py):
+// EHLO extensions, AUTH PLAIN, message with attachment and
+// Arabic subject, one accepted + one rejected recipient,
+// RSET, NOOP, second message via AUTH LOGIN on a fresh
+// connection is covered by the driver restarting this program
+// with mode "login".
+import "../../std/smtp.yev";
+fn main() -> Int {
+    let mode = if arg_count() >= 2 { arg(1) } else { "plain" };
+    var result = smtp_connect(&"127.0.0.1", 19302,
+        &"client.example");
+    if !result.ok {
+        println("connect failed: " + result.error);
+        return 1;
+    }
+    var conn = result.conn;
+    println("greeting " + conn.greeting);
+    if conn.extensions.starttls {
+        println("starttls advertised");
+    }
+    if smtp_starttls(&mut conn) {
+        println("starttls unexpectedly succeeded");
+        return 1;
+    }
+    println("starttls refused: " + conn.last_error);
+    var authed = false;
+    if &mode == &"login" {
+        authed = smtp_auth_login(&mut conn, &"yev", &"s3cret");
+    } else {
+        authed = smtp_auth_plain(&mut conn, &"yev", &"s3cret");
+    }
+    if !authed {
+        println("auth failed: " + conn.last_error);
+        return 1;
+    }
+    println("auth ok " + mode);
+    var recipients: List<String> = ["rcpt@example.com",
+        "ghost@example.com"];
+    var message = smtp_message(&"sender@example.com",
+        &recipients, &"تقرير اليوم",
+        &"Hello from YEV.\n.hidden line\nBye.");
+    message.html_body = "<p>Hello from YEV.</p>";
+    message.date = "Thu, 25 Dec 2026 03:00:00 +0200";
+    message.message_id = "<yev-test-1@client.example>";
+    message.attachments.push(SmtpAttachment {
+        filename: "data.bin",
+        content_type: "application/octet-stream",
+        data: "binary-ish attachment payload"
+    });
+    let built = smtp_build_message(&message,
+        &"yev-boundary-42");
+    if built.len() == 0 {
+        println("message build failed");
+        return 1;
+    }
+    let sent = smtp_send(&mut conn, &"sender@example.com",
+        &recipients, &built);
+    if !sent.ok {
+        println("send failed: " + sent.error);
+        return 1;
+    }
+    print("sent accepted=");
+    print(sent.accepted.len());
+    print(" rejected=");
+    println(sent.rejected.len());
+    if sent.accepted.len() != 1 || sent.rejected.len() != 1 {
+        println("unexpected recipient outcome");
+        return 1;
+    }
+    if !smtp_noop(&mut conn) {
+        println("noop failed: " + conn.last_error);
+        return 1;
+    }
+    println("noop ok");
+    if !smtp_rset(&mut conn) {
+        println("rset failed: " + conn.last_error);
+        return 1;
+    }
+    println("rset ok");
+    if !smtp_quit(&mut conn) {
+        println("quit not answered 221");
+        return 1;
+    }
+    println("SMTP CLIENT OK");
+    return 0;
+}

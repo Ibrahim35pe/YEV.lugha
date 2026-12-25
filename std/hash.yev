@@ -546,3 +546,169 @@ fn hash_constant_time_equal(a: &String, b: &String) -> Bool {
     }
     return diff == 0;
 }
+
+// ---------- CRC-32C, PBKDF2, HKDF (auto-std wave) ----------
+// CRC-32C (Castagnoli, reflected polynomial 0x82F63B78), the
+// checksum used by iSCSI/ext4; crc32c("123456789") == 0xE3069283.
+// Bitwise like crc32 above: correct, not table-fast.
+fn crc32c(s: &String) -> Int {
+    var crc = 4294967295;
+    var i = 0;
+    while i < s.len() {
+        crc = hash_xor32(crc, s.byte_at(i));
+        var bit = 0;
+        while bit < 8 {
+            if crc % 2 == 1 {
+                crc = hash_xor32(crc / 2, 2197175160);
+            } else {
+                crc = crc / 2;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return hash_xor32(crc, 4294967295);
+}
+fn crc32c_bytes(bytes: &List<Int>) -> Option<Int> {
+    var crc = 4294967295;
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Option::None;
+        }
+        crc = hash_xor32(crc, bytes[i]);
+        var bit = 0;
+        while bit < 8 {
+            if crc % 2 == 1 {
+                crc = hash_xor32(crc / 2, 2197175160);
+            } else {
+                crc = crc / 2;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(hash_xor32(crc, 4294967295));
+}
+fn hash_bytes_to_string(bytes: &List<Int>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        pieces.push(byte_string(bytes[i]));
+        i = i + 1;
+    }
+    var cur = pieces;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// PBKDF2-HMAC-SHA256 (RFC 8018), matching
+// hashlib.pbkdf2_hmac('sha256', password, salt, iterations, dklen).
+// None for iterations < 1 or dklen outside 1..4096. Password and
+// salt are byte strings. Cost is iterations * ceil(dklen/32) HMACs;
+// choose iterations accordingly (600k is the OWASP 2023 guidance
+// for PBKDF2-HMAC-SHA256, which is slow in interpreted YEV).
+fn hash_pbkdf2_sha256(password: &String, salt: &String,
+        iterations: Int, dklen: Int) -> Option<List<Int>> {
+    if iterations < 1 || dklen < 1 || dklen > 4096 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var block = 1;
+    while out.len() < dklen {
+        var first_input = salt.slice(0, salt.len())
+            + byte_string(block / 16777216 % 256)
+            + byte_string(block / 65536 % 256)
+            + byte_string(block / 256 % 256)
+            + byte_string(block % 256);
+        var u = hmac_sha256_digest(password, &first_input);
+        var t: List<Int> = [];
+        var i = 0;
+        while i < 32 {
+            t.push(u[i]);
+            i = i + 1;
+        }
+        var round = 1;
+        while round < iterations {
+            let u_text = hash_bytes_to_string(&u);
+            u = hmac_sha256_digest(password, &u_text);
+            var k = 0;
+            while k < 32 {
+                t[k] = hash_xor32(t[k], u[k]);
+                k = k + 1;
+            }
+            round = round + 1;
+        }
+        var m = 0;
+        while m < 32 && out.len() < dklen {
+            out.push(t[m]);
+            m = m + 1;
+        }
+        block = block + 1;
+    }
+    return Option::Some(out);
+}
+fn hash_pbkdf2_sha256_hex(password: &String, salt: &String,
+        iterations: Int, dklen: Int) -> Option<String> {
+    return match hash_pbkdf2_sha256(password, salt, iterations, dklen) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}
+// HKDF-HMAC-SHA256 (RFC 5869): extract with salt (empty salt means
+// 32 zero bytes), expand with info. None for length outside
+// 1..8160 (255 * 32, the RFC limit).
+fn hash_hkdf_sha256(ikm: &String, salt: &String, info: &String,
+        length: Int) -> Option<List<Int>> {
+    if length < 1 || length > 8160 {
+        return Option::None;
+    }
+    var effective_salt = salt.slice(0, salt.len());
+    if effective_salt.len() == 0 {
+        var zeros: List<Int> = [];
+        var i = 0;
+        while i < 32 {
+            zeros.push(0);
+            i = i + 1;
+        }
+        effective_salt = hash_bytes_to_string(&zeros);
+    }
+    let prk = hmac_sha256_digest(&effective_salt, ikm);
+    let prk_text = hash_bytes_to_string(&prk);
+    var out: List<Int> = [];
+    var previous: List<Int> = [];
+    var counter = 1;
+    while out.len() < length {
+        let input = hash_bytes_to_string(&previous)
+            + info.slice(0, info.len()) + byte_string(counter);
+        previous = hmac_sha256_digest(&prk_text, &input);
+        var k = 0;
+        while k < 32 && out.len() < length {
+            out.push(previous[k]);
+            k = k + 1;
+        }
+        counter = counter + 1;
+    }
+    return Option::Some(out);
+}
+fn hash_hkdf_sha256_hex(ikm: &String, salt: &String, info: &String,
+        length: Int) -> Option<String> {
+    return match hash_hkdf_sha256(ikm, salt, info, length) {
+        Some(digest) => hash_digest_hex(&digest),
+        None => Option::None
+    };
+}

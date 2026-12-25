@@ -1,0 +1,1482 @@
+// YEV SMTP engine (written in YEV): SMTP client (RFC 5321)
+// with ESMTP extensions and a MIME message builder (RFC 2045-
+// 2049), over the TCP syscalls.
+//
+// Client: greeting, EHLO with extension parsing (STARTTLS,
+// AUTH mechanisms, SIZE, 8BITMIME, PIPELINING,
+// ENHANCEDSTATUSCODES, CHUNKING, SMTPUTF8) and HELO fallback,
+// AUTH PLAIN and AUTH LOGIN, MAIL FROM / RCPT TO / DATA with
+// dot-stuffing, RSET, NOOP, VRFY, QUIT. Multiline replies are
+// parsed strictly (one code, "-" continuations, final line),
+// and RFC 3463 enhanced status codes are surfaced.
+//
+// Message builder: From/To/Cc/Subject (RFC 2047 encoded-words
+// for non-ASCII), text and/or HTML bodies (7bit when plain
+// ASCII, quoted-printable otherwise), multipart/alternative,
+// multipart/mixed with base64 attachments (RFC 2231 filename
+// encoding for non-ASCII names). Header injection (CR/LF in a
+// header value, address or filename) is refused, never sent.
+//
+// Honest limits: no TLS, so STARTTLS is detected and reported
+// but cannot be completed here -- smtp_starttls refuses rather
+// than pretending; no BDAT/CHUNKING sending, no quoted-string
+// local parts in addresses, no IDN/SMTPUTF8 addresses.
+// tcp_connect only reaches "localhost" or a dotted IPv4
+// literal (see std/dns.yev).
+
+import "encoding.yev";
+
+const SMTP_MAX_LINE: Int = 998;
+const SMTP_MAX_REPLY: Int = 65536;
+
+fn smtp_join_pieces(parts: &List<String>) -> String {
+    var cur: List<String> = [];
+    var i = 0;
+    while i < parts.len() {
+        cur.push(parts[i].slice(0, parts[i].len()));
+        i = i + 1;
+    }
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn smtp_upper(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 97 && b <= 122 {
+            b = b - 32;
+        }
+        pieces.push(byte_string(b));
+        i = i + 1;
+    }
+    return smtp_join_pieces(&pieces);
+}
+fn smtp_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end
+        && (s.byte_at(start) == 32 || s.byte_at(start) == 9) {
+        start = start + 1;
+    }
+    while end > start
+        && (s.byte_at(end - 1) == 32
+            || s.byte_at(end - 1) == 9) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+fn smtp_contains(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= haystack.len() {
+        var matched = true;
+        var j = 0;
+        while j < needle.len() {
+            if haystack.byte_at(i + j) != needle.byte_at(j) {
+                matched = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if matched {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn smtp_starts_with(s: &String, prefix: &String) -> Bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Split on CRLF or bare LF. A trailing line ending does not
+// produce a final empty line; interior empty lines are kept.
+fn smtp_split_lines(data: &String) -> List<String> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < data.len() {
+        if data.byte_at(i) == 10 {
+            var end = i;
+            if end > start && data.byte_at(end - 1) == 13 {
+                end = end - 1;
+            }
+            lines.push(data.slice(start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < data.len() {
+        lines.push(data.slice(start, data.len()));
+    }
+    return lines;
+}
+fn smtp_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+// RFC 3463 enhanced status code at the start of `text`
+// ("2.0.0", "5.7.26"), "" when there is none.
+fn smtp_enhanced_status(text: &String) -> String {
+    var i = 0;
+    var groups = 0;
+    while groups < 3 {
+        var digits = 0;
+        while i < text.len() && smtp_is_digit(text.byte_at(i)) {
+            i = i + 1;
+            digits = digits + 1;
+        }
+        if digits == 0 || digits > 3 {
+            return "";
+        }
+        if groups == 0 {
+            let first = text.byte_at(0);
+            if first != 50 && first != 52 && first != 53 {
+                return "";
+            }
+        }
+        groups = groups + 1;
+        if groups < 3 {
+            if i >= text.len() || text.byte_at(i) != 46 {
+                return "";
+            }
+            i = i + 1;
+        }
+    }
+    if i < text.len() && text.byte_at(i) != 32 {
+        return "";
+    }
+    return text.slice(0, i);
+}
+
+// ---- reply parsing ----
+
+// One SMTP reply. `complete` false with error "" means the
+// buffer holds a prefix (read more); `lines` are the reply
+// texts with codes and separators stripped; `consumed` is the
+// reply's byte count so pipelined replies decode in sequence.
+struct SmtpReply {
+    ok: Bool,
+    complete: Bool,
+    error: String,
+    code: Int,
+    enhanced: String,
+    lines: List<String>,
+    consumed: Int
+}
+fn smtp_reply_incomplete() -> SmtpReply {
+    return SmtpReply {
+        ok: false, complete: false, error: "", code: 0,
+        enhanced: "", lines: [], consumed: 0
+    };
+}
+fn smtp_reply_error(message: &String) -> SmtpReply {
+    return SmtpReply {
+        ok: false, complete: true,
+        error: message.slice(0, message.len()), code: 0,
+        enhanced: "", lines: [], consumed: 0
+    };
+}
+fn smtp_parse_reply(data: &String) -> SmtpReply {
+    var lines: List<String> = [];
+    var code = 0 - 1;
+    var offset = 0;
+    loop {
+        // Find the end of the next line.
+        var eol = 0 - 1;
+        var i = offset;
+        while i < data.len() {
+            if data.byte_at(i) == 10 {
+                eol = i;
+                i = data.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        if eol < 0 {
+            if data.len() - offset > SMTP_MAX_REPLY {
+                return smtp_reply_error(&"reply line too long");
+            }
+            return smtp_reply_incomplete();
+        }
+        var line_end = eol;
+        if line_end > offset
+            && data.byte_at(line_end - 1) == 13 {
+            line_end = line_end - 1;
+        }
+        let line = data.slice(offset, line_end);
+        if line.len() < 3
+            || !smtp_is_digit(line.byte_at(0))
+            || !smtp_is_digit(line.byte_at(1))
+            || !smtp_is_digit(line.byte_at(2)) {
+            return smtp_reply_error(&"malformed reply line");
+        }
+        let line_code = (line.byte_at(0) - 48) * 100
+            + (line.byte_at(1) - 48) * 10
+            + (line.byte_at(2) - 48);
+        if line_code < 200 || line_code > 599 {
+            return smtp_reply_error(&"reply code out of range");
+        }
+        if code < 0 {
+            code = line_code;
+        } else if line_code != code {
+            return smtp_reply_error(
+                &"multiline reply code changed");
+        }
+        var final_line = true;
+        var text = "";
+        if line.len() == 3 {
+            final_line = true;
+        } else if line.byte_at(3) == 45 {
+            final_line = false;
+            text = line.slice(4, line.len());
+        } else if line.byte_at(3) == 32 {
+            final_line = true;
+            text = line.slice(4, line.len());
+        } else {
+            return smtp_reply_error(&"malformed reply separator");
+        }
+        lines.push(text.slice(0, text.len()));
+        offset = eol + 1;
+        if final_line {
+            return SmtpReply {
+                ok: true, complete: true, error: "", code: code,
+                enhanced: smtp_enhanced_status(&text),
+                lines: smtp_clone_strings(&lines),
+                consumed: offset
+            };
+        }
+        if lines.len() > 100 {
+            return smtp_reply_error(&"too many reply lines");
+        }
+    }
+    return smtp_reply_error(&"malformed reply");
+}
+fn smtp_clone_strings(values: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < values.len() {
+        out.push(values[i].slice(0, values[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn smtp_reply_text(reply: &SmtpReply) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < reply.lines.len() {
+        if i > 0 {
+            pieces.push("\n");
+        }
+        pieces.push(reply.lines[i].slice(
+            0, reply.lines[i].len()));
+        i = i + 1;
+    }
+    return smtp_join_pieces(&pieces);
+}
+
+// ---- EHLO extensions ----
+
+struct SmtpExtensions {
+    starttls: Bool,
+    auth_mechanisms: List<String>,
+    size: Int,
+    eight_bit_mime: Bool,
+    pipelining: Bool,
+    enhanced_status_codes: Bool,
+    chunking: Bool,
+    smtputf8: Bool,
+    raw: List<String>
+}
+fn smtp_no_extensions() -> SmtpExtensions {
+    return SmtpExtensions {
+        starttls: false, auth_mechanisms: [], size: 0 - 1,
+        eight_bit_mime: false, pipelining: false,
+        enhanced_status_codes: false, chunking: false,
+        smtputf8: false, raw: []
+    };
+}
+fn smtp_split_words(s: &String) -> List<String> {
+    var words: List<String> = [];
+    var start = 0 - 1;
+    var i = 0;
+    while i <= s.len() {
+        let at_end = i == s.len();
+        let is_space = !at_end
+            && (s.byte_at(i) == 32 || s.byte_at(i) == 9);
+        if at_end || is_space {
+            if start >= 0 {
+                words.push(s.slice(start, i));
+                start = 0 - 1;
+            }
+        } else if start < 0 {
+            start = i;
+        }
+        i = i + 1;
+    }
+    return words;
+}
+fn smtp_parse_int(text: &String) -> Int {
+    if text.len() == 0 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        if !smtp_is_digit(text.byte_at(i)) {
+            return 0 - 1;
+        }
+        value = value * 10 + (text.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+// Parse an EHLO 250 reply. The first line is the server's
+// greeting domain; each following line is one extension.
+// Old-style "AUTH=PLAIN" is honoured too.
+fn smtp_parse_ehlo(reply: &SmtpReply) -> SmtpExtensions {
+    var ext = smtp_no_extensions();
+    if !reply.ok || reply.code != 250 {
+        return smtp_no_extensions();
+    }
+    var i = 1;
+    while i < reply.lines.len() {
+        let line = smtp_trim(&reply.lines[i]);
+        ext.raw.push(line.slice(0, line.len()));
+        let upper = smtp_upper(&line);
+        let words = smtp_split_words(&upper);
+        if words.len() > 0 {
+            let keyword = words[0].slice(0, words[0].len());
+            if &keyword == &"STARTTLS" {
+                ext.starttls = true;
+            } else if &keyword == &"8BITMIME" {
+                ext.eight_bit_mime = true;
+            } else if &keyword == &"PIPELINING" {
+                ext.pipelining = true;
+            } else if &keyword == &"ENHANCEDSTATUSCODES" {
+                ext.enhanced_status_codes = true;
+            } else if &keyword == &"CHUNKING" {
+                ext.chunking = true;
+            } else if &keyword == &"SMTPUTF8" {
+                ext.smtputf8 = true;
+            } else if &keyword == &"SIZE" {
+                if words.len() > 1 {
+                    ext.size = smtp_parse_int(&words[1]);
+                } else {
+                    ext.size = 0;
+                }
+            } else if &keyword == &"AUTH" {
+                var j = 1;
+                while j < words.len() {
+                    ext.auth_mechanisms.push(
+                        words[j].slice(0, words[j].len()));
+                    j = j + 1;
+                }
+            } else if smtp_starts_with(&upper, &"AUTH=") {
+                let rest = upper.slice(5, upper.len());
+                let mechs = smtp_split_words(&rest);
+                var j = 0;
+                while j < mechs.len() {
+                    ext.auth_mechanisms.push(
+                        mechs[j].slice(0, mechs[j].len()));
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return ext;
+}
+fn smtp_auth_supported(ext: &SmtpExtensions,
+                       mechanism: &String) -> Bool {
+    let want = smtp_upper(mechanism);
+    var i = 0;
+    while i < ext.auth_mechanisms.len() {
+        if &ext.auth_mechanisms[i] == &want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- addresses and header safety ----
+
+fn smtp_atext(b: Int) -> Bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || smtp_is_digit(b) {
+        return true;
+    }
+    // ! # $ % & ' * + - / = ? ^ _ ` { | } ~
+    return b == 33 || b == 35 || b == 36 || b == 37 || b == 38
+        || b == 39 || b == 42 || b == 43 || b == 45 || b == 47
+        || b == 61 || b == 63 || b == 94 || b == 95 || b == 96
+        || b == 123 || b == 124 || b == 125 || b == 126;
+}
+// Dot-atom local part, dotted domain labels. No quoted local
+// parts, no address literals, no non-ASCII (no SMTPUTF8).
+fn smtp_validate_address(address: &String) -> Bool {
+    if address.len() < 3 || address.len() > 254 {
+        return false;
+    }
+    var at = 0 - 1;
+    var i = 0;
+    while i < address.len() {
+        let b = address.byte_at(i);
+        if b <= 32 || b >= 127 {
+            return false;
+        }
+        if b == 64 {
+            if at >= 0 {
+                return false;
+            }
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at < 1 || at > 64 || at == address.len() - 1 {
+        return false;
+    }
+    // Local part: atext and dots, no leading/trailing/double dot.
+    if address.byte_at(0) == 46
+        || address.byte_at(at - 1) == 46 {
+        return false;
+    }
+    i = 0;
+    while i < at {
+        let b = address.byte_at(i);
+        if b == 46 {
+            if i + 1 < at && address.byte_at(i + 1) == 46 {
+                return false;
+            }
+        } else if !smtp_atext(b) {
+            return false;
+        }
+        i = i + 1;
+    }
+    // Domain: labels of letters/digits/hyphens.
+    var label_start = at + 1;
+    i = at + 1;
+    while i <= address.len() {
+        if i == address.len() || address.byte_at(i) == 46 {
+            let label_len = i - label_start;
+            if label_len < 1 || label_len > 63 {
+                return false;
+            }
+            if address.byte_at(label_start) == 45
+                || address.byte_at(i - 1) == 45 {
+                return false;
+            }
+            label_start = i + 1;
+        } else {
+            let b = address.byte_at(i);
+            let ok = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || smtp_is_digit(b) || b == 45;
+            if !ok {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// "Display Name <a@b.example>", "<a@b.example>" or a bare
+// address -> the bare address, "" when there is no valid one.
+fn smtp_extract_address(text: &String) -> String {
+    let trimmed = smtp_trim(text);
+    var open = 0 - 1;
+    var close = 0 - 1;
+    var i = 0;
+    while i < trimmed.len() {
+        if trimmed.byte_at(i) == 60 {
+            open = i;
+        }
+        if trimmed.byte_at(i) == 62 {
+            close = i;
+        }
+        i = i + 1;
+    }
+    var candidate = trimmed.slice(0, trimmed.len());
+    if open >= 0 && close > open {
+        candidate = smtp_trim(
+            &trimmed.slice(open + 1, close));
+    }
+    if smtp_validate_address(&candidate) {
+        return candidate;
+    }
+    return "";
+}
+// Reverse/forward path for MAIL FROM / RCPT TO. The empty
+// address gives the null reverse-path "<>" (bounces).
+fn smtp_path(address: &String) -> String {
+    if address.len() == 0 {
+        return "<>";
+    }
+    if !smtp_validate_address(address) {
+        return "";
+    }
+    return "<" + address.slice(0, address.len()) + ">";
+}
+fn smtp_header_safe(value: &String) -> Bool {
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b == 0 || b == 10 || b == 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn smtp_is_ascii_printable(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 32 || b > 126 {
+            if b != 9 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn smtp_utf8_sequence_len(b: Int) -> Int {
+    if b < 128 { return 1; }
+    if b >= 194 && b <= 223 { return 2; }
+    if b >= 224 && b <= 239 { return 3; }
+    if b >= 240 && b <= 244 { return 4; }
+    return 0 - 1;
+}
+// RFC 2047 encoded-word form for a header value: plain ASCII
+// passes through, anything else becomes UTF-8/base64 words
+// folded with CRLF + space, each word within 75 characters
+// and never splitting a UTF-8 sequence. "" on CR/LF or
+// invalid UTF-8.
+fn smtp_encode_header_text(value: &String) -> String {
+    if !smtp_header_safe(value) {
+        return "";
+    }
+    if smtp_is_ascii_printable(value) {
+        return value.slice(0, value.len());
+    }
+    if !utf8_is_valid(value) {
+        return "";
+    }
+    var words: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < value.len() {
+        let seq = smtp_utf8_sequence_len(value.byte_at(i));
+        if seq < 0 {
+            return "";
+        }
+        if i + seq - start > 45 && i > start {
+            words.push("=?UTF-8?B?"
+                + base64_encode(&value.slice(start, i)) + "?=");
+            start = i;
+        }
+        i = i + seq;
+    }
+    if start < value.len() {
+        words.push("=?UTF-8?B?"
+            + base64_encode(&value.slice(start, value.len()))
+            + "?=");
+    }
+    var pieces: List<String> = [];
+    var j = 0;
+    while j < words.len() {
+        if j > 0 {
+            pieces.push("\r\n ");
+        }
+        pieces.push(words[j].slice(0, words[j].len()));
+        j = j + 1;
+    }
+    return smtp_join_pieces(&pieces);
+}
+
+// ---- body encodings ----
+
+fn smtp_hex_pair(b: Int) -> String {
+    let digits = "0123456789ABCDEF";
+    return digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1)
+        + digits.slice(b & 15, (b & 15) + 1);
+}
+// Quoted-printable (RFC 2045 section 6.7) for a text body:
+// CRLF line endings, trailing whitespace encoded, soft breaks
+// keep lines within 75 characters.
+fn smtp_qp_encode(data: &String) -> String {
+    let lines = smtp_split_lines(data);
+    var out_lines: List<String> = [];
+    var li = 0;
+    while li < lines.len() {
+        let line = lines[li].slice(0, lines[li].len());
+        var current = "";
+        var i = 0;
+        while i < line.len() {
+            let b = line.byte_at(i);
+            var token = "";
+            let printable = b >= 33 && b <= 126 && b != 61;
+            let space = b == 32 || b == 9;
+            if printable {
+                token = byte_string(b);
+            } else if space && i + 1 < line.len() {
+                token = byte_string(b);
+            } else {
+                token = "=" + smtp_hex_pair(b);
+            }
+            if current.len() + token.len() > 75 {
+                out_lines.push(current + "=");
+                current = "";
+            }
+            current += token;
+            i = i + 1;
+        }
+        out_lines.push(current);
+        li = li + 1;
+    }
+    var pieces: List<String> = [];
+    var j = 0;
+    while j < out_lines.len() {
+        pieces.push(out_lines[j].slice(0, out_lines[j].len()));
+        pieces.push("\r\n");
+        j = j + 1;
+    }
+    return smtp_join_pieces(&pieces);
+}
+// Base64 wrapped at 76 characters with CRLF (RFC 2045 6.8).
+fn smtp_base64_wrap(data: &String) -> String {
+    let encoded = base64_encode(data);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < encoded.len() {
+        var end = i + 76;
+        if end > encoded.len() {
+            end = encoded.len();
+        }
+        pieces.push(encoded.slice(i, end));
+        pieces.push("\r\n");
+        i = end;
+    }
+    return smtp_join_pieces(&pieces);
+}
+// DATA transparency (RFC 5321 section 4.5.2): line endings
+// normalised to CRLF, a leading dot on any line doubled, and
+// the result ends with CRLF.
+fn smtp_dot_stuff(data: &String) -> String {
+    let lines = smtp_split_lines(data);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < lines.len() {
+        let line = lines[i].slice(0, lines[i].len());
+        if line.len() > 0 && line.byte_at(0) == 46 {
+            pieces.push(".");
+        }
+        pieces.push(line);
+        pieces.push("\r\n");
+        i = i + 1;
+    }
+    if lines.len() == 0 {
+        pieces.push("\r\n");
+    }
+    return smtp_join_pieces(&pieces);
+}
+// The exact bytes to send after a 354 reply.
+fn smtp_data_payload(message: &String) -> String {
+    return smtp_dot_stuff(message) + ".\r\n";
+}
+fn smtp_dot_unstuff(data: &String) -> String {
+    let lines = smtp_split_lines(data);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < lines.len() {
+        var line = lines[i].slice(0, lines[i].len());
+        if line.len() > 1 && line.byte_at(0) == 46
+            && line.byte_at(1) == 46 {
+            line = line.slice(1, line.len());
+        }
+        pieces.push(line);
+        pieces.push("\r\n");
+        i = i + 1;
+    }
+    return smtp_join_pieces(&pieces);
+}
+
+// ---- MIME message builder ----
+
+struct SmtpAttachment {
+    filename: String,
+    content_type: String,
+    data: String
+}
+struct SmtpMessage {
+    from_addr: String,
+    to: List<String>,
+    cc: List<String>,
+    subject: String,
+    body: String,
+    html_body: String,
+    attachments: List<SmtpAttachment>,
+    date: String,
+    message_id: String
+}
+fn smtp_message(from_addr: &String, to: &List<String>,
+                subject: &String, body: &String) -> SmtpMessage {
+    var recipients: List<String> = [];
+    var i = 0;
+    while i < to.len() {
+        recipients.push(to[i].slice(0, to[i].len()));
+        i = i + 1;
+    }
+    return SmtpMessage {
+        from_addr: from_addr.slice(0, from_addr.len()),
+        to: recipients, cc: [],
+        subject: subject.slice(0, subject.len()),
+        body: body.slice(0, body.len()),
+        html_body: "", attachments: [], date: "",
+        message_id: ""
+    };
+}
+fn smtp_validate_boundary(boundary: &String) -> Bool {
+    if boundary.len() < 1 || boundary.len() > 70 {
+        return false;
+    }
+    var i = 0;
+    while i < boundary.len() {
+        let b = boundary.byte_at(i);
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || smtp_is_digit(b) || b == 39 || b == 40 || b == 41
+            || b == 43 || b == 95 || b == 44 || b == 45
+            || b == 46 || b == 47 || b == 58 || b == 61
+            || b == 63;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    if boundary.byte_at(boundary.len() - 1) == 32 {
+        return false;
+    }
+    return true;
+}
+fn smtp_validate_content_type(content_type: &String) -> Bool {
+    // type/subtype, token characters only, exactly one slash.
+    var slash = 0 - 1;
+    var i = 0;
+    while i < content_type.len() {
+        let b = content_type.byte_at(i);
+        if b == 47 {
+            if slash >= 0 {
+                return false;
+            }
+            slash = i;
+        } else {
+            let ok = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122) || smtp_is_digit(b)
+                || b == 33 || b == 35 || b == 36 || b == 38
+                || b == 45 || b == 46 || b == 43 || b == 94
+                || b == 95;
+            if !ok {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return slash > 0 && slash < content_type.len() - 1;
+}
+fn smtp_percent_encode(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || smtp_is_digit(b)
+            || b == 45 || b == 46 || b == 95 || b == 126;
+        if unreserved {
+            pieces.push(byte_string(b));
+        } else {
+            pieces.push("%" + smtp_hex_pair(b));
+        }
+        i = i + 1;
+    }
+    return smtp_join_pieces(&pieces);
+}
+// Content-Disposition filename parameter: quoted ASCII, or
+// RFC 2231 filename*=UTF-8''... for non-ASCII. "" when the
+// name could break out of the header.
+fn smtp_filename_parameter(filename: &String) -> String {
+    if filename.len() == 0 || !smtp_header_safe(filename) {
+        return "";
+    }
+    var i = 0;
+    while i < filename.len() {
+        let b = filename.byte_at(i);
+        if b == 34 || b == 92 || b == 47 {
+            return "";
+        }
+        i = i + 1;
+    }
+    if smtp_is_ascii_printable(filename) {
+        return "filename=\"" + filename.slice(0, filename.len())
+            + "\"";
+    }
+    if !utf8_is_valid(filename) {
+        return "";
+    }
+    return "filename*=UTF-8''" + smtp_percent_encode(filename);
+}
+fn smtp_body_is_7bit(body: &String) -> Bool {
+    let lines = smtp_split_lines(body);
+    var i = 0;
+    while i < lines.len() {
+        if lines[i].len() > SMTP_MAX_LINE {
+            return false;
+        }
+        var j = 0;
+        while j < lines[i].len() {
+            let b = lines[i].byte_at(j);
+            if b > 126 || (b < 32 && b != 9) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// One text part: headers, blank line, encoded body ending
+// with CRLF. "" only when the content type is unusable.
+fn smtp_text_part(content_type: &String,
+                  body: &String) -> String {
+    if smtp_body_is_7bit(body) {
+        let lines = smtp_split_lines(body);
+        var pieces: List<String> = [];
+        pieces.push("Content-Type: " + content_type
+            + "; charset=utf-8\r\n");
+        pieces.push("Content-Transfer-Encoding: 7bit\r\n\r\n");
+        var i = 0;
+        while i < lines.len() {
+            pieces.push(lines[i].slice(0, lines[i].len()));
+            pieces.push("\r\n");
+            i = i + 1;
+        }
+        if lines.len() == 0 {
+            pieces.push("\r\n");
+        }
+        return smtp_join_pieces(&pieces);
+    }
+    return "Content-Type: " + content_type
+        + "; charset=utf-8\r\n"
+        + "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        + smtp_qp_encode(body);
+}
+fn smtp_join_addresses(addresses: &List<String>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < addresses.len() {
+        if i > 0 {
+            pieces.push(", ");
+        }
+        pieces.push(addresses[i].slice(0, addresses[i].len()));
+        i = i + 1;
+    }
+    return smtp_join_pieces(&pieces);
+}
+// Build the complete message (headers + body, CRLF endings).
+// `boundary` is used for multipart types and must not occur
+// in any body. "" when anything is invalid -- a message that
+// cannot be built honestly is never half-built.
+fn smtp_build_message(message: &SmtpMessage,
+                      boundary: &String) -> String {
+    if !smtp_validate_address(&message.from_addr)
+        || message.to.len() == 0 {
+        return "";
+    }
+    var i = 0;
+    while i < message.to.len() {
+        if !smtp_validate_address(&message.to[i]) {
+            return "";
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < message.cc.len() {
+        if !smtp_validate_address(&message.cc[i]) {
+            return "";
+        }
+        i = i + 1;
+    }
+    let subject = smtp_encode_header_text(&message.subject);
+    if subject.len() == 0 && message.subject.len() > 0 {
+        return "";
+    }
+    if !smtp_header_safe(&message.date)
+        || !smtp_header_safe(&message.message_id) {
+        return "";
+    }
+    let has_html = message.html_body.len() > 0;
+    let has_attachments = message.attachments.len() > 0;
+    if (has_html || has_attachments)
+        && !smtp_validate_boundary(boundary) {
+        return "";
+    }
+    if smtp_contains(&message.body, boundary)
+        || smtp_contains(&message.html_body, boundary) {
+        if has_html || has_attachments {
+            return "";
+        }
+    }
+    i = 0;
+    while i < message.attachments.len() {
+        if !smtp_validate_content_type(
+                &message.attachments[i].content_type)
+            || smtp_filename_parameter(
+                &message.attachments[i].filename).len() == 0 {
+            return "";
+        }
+        i = i + 1;
+    }
+    // The body entity: single text part, or alternative.
+    var entity = "";
+    if has_html && message.body.len() > 0 {
+        let alt_boundary = boundary.slice(0, boundary.len())
+            + "-alt";
+        if !smtp_validate_boundary(&alt_boundary)
+            || smtp_contains(&message.body, &alt_boundary)
+            || smtp_contains(&message.html_body, &alt_boundary) {
+            return "";
+        }
+        entity = "Content-Type: multipart/alternative; boundary=\""
+            + alt_boundary + "\"\r\n\r\n"
+            + "--" + alt_boundary + "\r\n"
+            + smtp_text_part(&"text/plain", &message.body)
+            + "--" + alt_boundary + "\r\n"
+            + smtp_text_part(&"text/html", &message.html_body)
+            + "--" + alt_boundary + "--\r\n";
+    } else if has_html {
+        entity = smtp_text_part(&"text/html", &message.html_body);
+    } else {
+        entity = smtp_text_part(&"text/plain", &message.body);
+    }
+    var pieces: List<String> = [];
+    pieces.push("From: " + message.from_addr + "\r\n");
+    pieces.push("To: " + smtp_join_addresses(&message.to)
+        + "\r\n");
+    if message.cc.len() > 0 {
+        pieces.push("Cc: " + smtp_join_addresses(&message.cc)
+            + "\r\n");
+    }
+    pieces.push("Subject: " + subject + "\r\n");
+    if message.date.len() > 0 {
+        pieces.push("Date: " + message.date + "\r\n");
+    }
+    if message.message_id.len() > 0 {
+        pieces.push("Message-ID: " + message.message_id
+            + "\r\n");
+    }
+    pieces.push("MIME-Version: 1.0\r\n");
+    if has_attachments {
+        pieces.push("Content-Type: multipart/mixed; boundary=\""
+            + boundary.slice(0, boundary.len()) + "\"\r\n\r\n");
+        pieces.push("--" + boundary.slice(0, boundary.len())
+            + "\r\n");
+        pieces.push(entity);
+        i = 0;
+        while i < message.attachments.len() {
+            pieces.push("--"
+                + boundary.slice(0, boundary.len()) + "\r\n");
+            pieces.push("Content-Type: "
+                + message.attachments[i].content_type.slice(0,
+                    message.attachments[i].content_type.len())
+                + "\r\n");
+            pieces.push("Content-Transfer-Encoding: base64\r\n");
+            pieces.push("Content-Disposition: attachment; "
+                + smtp_filename_parameter(
+                    &message.attachments[i].filename)
+                + "\r\n\r\n");
+            pieces.push(smtp_base64_wrap(
+                &message.attachments[i].data));
+            i = i + 1;
+        }
+        pieces.push("--" + boundary.slice(0, boundary.len())
+            + "--\r\n");
+    } else {
+        pieces.push(entity);
+    }
+    return smtp_join_pieces(&pieces);
+}
+
+// ---- connection layer ----
+
+struct SmtpConn {
+    fd: Int,
+    buffer: String,
+    closed: Bool,
+    extensions: SmtpExtensions,
+    greeting: String,
+    last_error: String
+}
+struct SmtpConnectResult {
+    ok: Bool,
+    error: String,
+    conn: SmtpConn
+}
+fn smtp_clone_extensions(
+        ext: &SmtpExtensions) -> SmtpExtensions {
+    return SmtpExtensions {
+        starttls: ext.starttls,
+        auth_mechanisms: smtp_clone_strings(
+            &ext.auth_mechanisms),
+        size: ext.size, eight_bit_mime: ext.eight_bit_mime,
+        pipelining: ext.pipelining,
+        enhanced_status_codes: ext.enhanced_status_codes,
+        chunking: ext.chunking, smtputf8: ext.smtputf8,
+        raw: smtp_clone_strings(&ext.raw)
+    };
+}
+fn smtp_clone_conn(conn: &SmtpConn) -> SmtpConn {
+    return SmtpConn {
+        fd: conn.fd,
+        buffer: conn.buffer.slice(0, conn.buffer.len()),
+        closed: conn.closed,
+        extensions: smtp_clone_extensions(&conn.extensions),
+        greeting: conn.greeting.slice(0, conn.greeting.len()),
+        last_error: conn.last_error.slice(
+            0, conn.last_error.len())
+    };
+}
+fn smtp_dead_conn() -> SmtpConn {
+    return SmtpConn {
+        fd: 0 - 1, buffer: "", closed: true,
+        extensions: smtp_no_extensions(), greeting: "",
+        last_error: ""
+    };
+}
+// Next reply from the server, blocking.
+fn smtp_read_reply(conn: &mut SmtpConn) -> SmtpReply {
+    if conn.closed || conn.fd < 0 {
+        return smtp_reply_error(&"connection closed");
+    }
+    loop {
+        let reply = smtp_parse_reply(&conn.buffer);
+        if reply.complete {
+            if reply.ok {
+                conn.buffer = conn.buffer.slice(reply.consumed,
+                    conn.buffer.len());
+            } else {
+                conn.last_error = reply.error.slice(
+                    0, reply.error.len());
+                conn.closed = true;
+                tcp_close(conn.fd);
+                conn.fd = 0 - 1;
+            }
+            return reply;
+        }
+        if conn.buffer.len() > SMTP_MAX_REPLY {
+            conn.closed = true;
+            tcp_close(conn.fd);
+            conn.fd = 0 - 1;
+            conn.last_error = "reply too large";
+            return smtp_reply_error(&conn.last_error);
+        }
+        let chunk: String = tcp_recv(conn.fd);
+        if chunk.len() == 0 {
+            conn.closed = true;
+            tcp_close(conn.fd);
+            conn.fd = 0 - 1;
+            conn.last_error = "server closed the connection";
+            return smtp_reply_error(&conn.last_error);
+        }
+        conn.buffer += chunk;
+    }
+    return smtp_reply_error(&"connection closed");
+}
+// Send one command line (CRLF added) and read its reply. A
+// line containing CR or LF is refused before anything is sent.
+fn smtp_command(conn: &mut SmtpConn,
+                line: &String) -> SmtpReply {
+    if conn.closed || conn.fd < 0 {
+        return smtp_reply_error(&"connection closed");
+    }
+    if !smtp_header_safe(line) || line.len() == 0
+        || line.len() > SMTP_MAX_LINE {
+        conn.last_error = "invalid command line";
+        return smtp_reply_error(&conn.last_error);
+    }
+    if !tcp_send(conn.fd, &(line.slice(0, line.len())
+        + "\r\n")) {
+        conn.closed = true;
+        conn.last_error = "send failed";
+        return smtp_reply_error(&conn.last_error);
+    }
+    return smtp_read_reply(conn);
+}
+fn smtp_expect(conn: &mut SmtpConn, reply: &SmtpReply,
+               want_code: Int, what: &String) -> Bool {
+    if reply.ok && reply.code == want_code {
+        return true;
+    }
+    if reply.ok {
+        conn.last_error = what.slice(0, what.len())
+            + " refused: " + to_string(reply.code) + " "
+            + smtp_reply_text(reply);
+    } else {
+        conn.last_error = reply.error.slice(
+            0, reply.error.len());
+    }
+    return false;
+}
+// Connect, read the greeting, EHLO (HELO fallback when the
+// server does not know EHLO). ehlo_name is our domain literal
+// or name, e.g. "client.example" or "[127.0.0.1]".
+fn smtp_connect(host: &String, port: Int,
+                ehlo_name: &String) -> SmtpConnectResult {
+    if ehlo_name.len() == 0 || !smtp_header_safe(ehlo_name)
+        || smtp_contains(ehlo_name, &" ") {
+        return SmtpConnectResult {
+            ok: false, error: "invalid EHLO name",
+            conn: smtp_dead_conn()
+        };
+    }
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return SmtpConnectResult {
+            ok: false, error: "connect failed",
+            conn: smtp_dead_conn()
+        };
+    }
+    var conn = SmtpConn {
+        fd: fd, buffer: "", closed: false,
+        extensions: smtp_no_extensions(), greeting: "",
+        last_error: ""
+    };
+    let greeting = smtp_read_reply(&mut conn);
+    if !greeting.ok || greeting.code != 220 {
+        let detail = if greeting.ok {
+            "greeting refused: " + to_string(greeting.code)
+                + " " + smtp_reply_text(&greeting)
+        } else {
+            greeting.error.slice(0, greeting.error.len())
+        };
+        if !conn.closed {
+            tcp_close(fd);
+        }
+        return SmtpConnectResult {
+            ok: false, error: detail, conn: smtp_dead_conn()
+        };
+    }
+    conn.greeting = smtp_reply_text(&greeting);
+    let ehlo = smtp_command(&mut conn,
+        &("EHLO " + ehlo_name.slice(0, ehlo_name.len())));
+    if ehlo.ok && ehlo.code == 250 {
+        conn.extensions = smtp_parse_ehlo(&ehlo);
+        return SmtpConnectResult {
+            ok: true, error: "", conn: smtp_clone_conn(&conn)
+        };
+    }
+    if ehlo.ok && (ehlo.code == 500 || ehlo.code == 502
+        || ehlo.code == 504) {
+        let helo = smtp_command(&mut conn,
+            &("HELO " + ehlo_name.slice(0, ehlo_name.len())));
+        if helo.ok && helo.code == 250 {
+            return SmtpConnectResult {
+                ok: true, error: "", conn: smtp_clone_conn(&conn)
+            };
+        }
+        if !conn.closed {
+            tcp_close(fd);
+        }
+        return SmtpConnectResult {
+            ok: false, error: "HELO refused",
+            conn: smtp_dead_conn()
+        };
+    }
+    if !conn.closed {
+        tcp_close(fd);
+    }
+    return SmtpConnectResult {
+        ok: false,
+        error: if ehlo.ok {
+            "EHLO refused: " + to_string(ehlo.code) + " "
+                + smtp_reply_text(&ehlo)
+        } else {
+            ehlo.error.slice(0, ehlo.error.len())
+        },
+        conn: smtp_dead_conn()
+    };
+}
+// True when the server advertised STARTTLS. Completing it
+// needs TLS, which this runtime does not have yet.
+fn smtp_starttls_supported(conn: &SmtpConn) -> Bool {
+    return conn.extensions.starttls;
+}
+// Refuses explicitly: sending STARTTLS and then speaking
+// plaintext anyway would be a silent downgrade.
+fn smtp_starttls(conn: &mut SmtpConn) -> Bool {
+    if !conn.extensions.starttls {
+        conn.last_error = "STARTTLS not advertised";
+    } else {
+        conn.last_error = "STARTTLS advertised but TLS is not "
+            + "available in this runtime";
+    }
+    return false;
+}
+fn smtp_auth_plain(conn: &mut SmtpConn, username: &String,
+                   password: &String) -> Bool {
+    if conn.extensions.auth_mechanisms.len() > 0
+        && !smtp_auth_supported(&conn.extensions, &"PLAIN") {
+        conn.last_error = "AUTH PLAIN not advertised";
+        return false;
+    }
+    if username.len() == 0 || !smtp_header_safe(username)
+        || !smtp_header_safe(password) {
+        conn.last_error = "invalid credentials";
+        return false;
+    }
+    let material = byte_string(0)
+        + username.slice(0, username.len()) + byte_string(0)
+        + password.slice(0, password.len());
+    let reply = smtp_command(conn,
+        &("AUTH PLAIN " + base64_encode(&material)));
+    return smtp_expect(conn, &reply, 235, &"AUTH PLAIN");
+}
+fn smtp_auth_login(conn: &mut SmtpConn, username: &String,
+                   password: &String) -> Bool {
+    if conn.extensions.auth_mechanisms.len() > 0
+        && !smtp_auth_supported(&conn.extensions, &"LOGIN") {
+        conn.last_error = "AUTH LOGIN not advertised";
+        return false;
+    }
+    if username.len() == 0 || !smtp_header_safe(username)
+        || !smtp_header_safe(password) {
+        conn.last_error = "invalid credentials";
+        return false;
+    }
+    let first = smtp_command(conn, &"AUTH LOGIN");
+    if !smtp_expect(conn, &first, 334, &"AUTH LOGIN") {
+        return false;
+    }
+    let second = smtp_command(conn,
+        &base64_encode(username));
+    if !smtp_expect(conn, &second, 334, &"AUTH LOGIN username") {
+        return false;
+    }
+    let third = smtp_command(conn,
+        &base64_encode(password));
+    return smtp_expect(conn, &third, 235, &"AUTH LOGIN password");
+}
+// MAIL FROM with the SIZE parameter when the server offered
+// SIZE and a size is known (message_size 0 = unknown).
+fn smtp_mail_from(conn: &mut SmtpConn, from_addr: &String,
+                  message_size: Int) -> SmtpReply {
+    let path = smtp_path(from_addr);
+    if path.len() == 0 {
+        conn.last_error = "invalid sender address";
+        return smtp_reply_error(&conn.last_error);
+    }
+    var line = "MAIL FROM:" + path;
+    if message_size > 0 && conn.extensions.size >= 0 {
+        line += " SIZE=" + to_string(message_size);
+    }
+    if conn.extensions.eight_bit_mime {
+        line += " BODY=8BITMIME";
+    }
+    return smtp_command(conn, &line);
+}
+fn smtp_rcpt_to(conn: &mut SmtpConn,
+                recipient: &String) -> SmtpReply {
+    let path = smtp_path(recipient);
+    if path.len() == 0 || recipient.len() == 0 {
+        conn.last_error = "invalid recipient address";
+        return smtp_reply_error(&conn.last_error);
+    }
+    return smtp_command(conn, &("RCPT TO:" + path));
+}
+struct SmtpSendResult {
+    ok: Bool,
+    error: String,
+    accepted: List<String>,
+    rejected: List<String>,
+    final_code: Int
+}
+// Full transaction: MAIL FROM, RCPT TO per recipient (250/251
+// accepted, others collected in `rejected`), DATA with
+// dot-stuffing. ok only when the server queued the message
+// (final 250) for at least one accepted recipient.
+fn smtp_send(conn: &mut SmtpConn, from_addr: &String,
+             recipients: &List<String>,
+             message: &String) -> SmtpSendResult {
+    var accepted: List<String> = [];
+    var rejected: List<String> = [];
+    if recipients.len() == 0 {
+        return SmtpSendResult {
+            ok: false, error: "no recipients",
+            accepted: smtp_clone_strings(&accepted),
+            rejected: smtp_clone_strings(&rejected),
+            final_code: 0
+        };
+    }
+    if conn.extensions.size > 0
+        && message.len() > conn.extensions.size {
+        return SmtpSendResult {
+            ok: false,
+            error: "message exceeds server SIZE limit",
+            accepted: smtp_clone_strings(&accepted),
+            rejected: smtp_clone_strings(&rejected),
+            final_code: 0
+        };
+    }
+    let mail = smtp_mail_from(conn, from_addr, message.len());
+    if !mail.ok || mail.code != 250 {
+        return SmtpSendResult {
+            ok: false,
+            error: if mail.ok {
+                "MAIL FROM refused: " + to_string(mail.code)
+                    + " " + smtp_reply_text(&mail)
+            } else {
+                mail.error.slice(0, mail.error.len())
+            },
+            accepted: smtp_clone_strings(&accepted),
+            rejected: smtp_clone_strings(&rejected),
+            final_code: mail.code
+        };
+    }
+    var i = 0;
+    while i < recipients.len() {
+        let rcpt = smtp_rcpt_to(conn, &recipients[i]);
+        if rcpt.ok && (rcpt.code == 250 || rcpt.code == 251) {
+            accepted.push(recipients[i].slice(
+                0, recipients[i].len()));
+        } else {
+            rejected.push(recipients[i].slice(
+                0, recipients[i].len()));
+        }
+        i = i + 1;
+    }
+    if accepted.len() == 0 {
+        smtp_command(conn, &"RSET");
+        return SmtpSendResult {
+            ok: false, error: "all recipients rejected",
+            accepted: smtp_clone_strings(&accepted),
+            rejected: smtp_clone_strings(&rejected),
+            final_code: 0
+        };
+    }
+    let data_reply = smtp_command(conn, &"DATA");
+    if !data_reply.ok || data_reply.code != 354 {
+        return SmtpSendResult {
+            ok: false,
+            error: if data_reply.ok {
+                "DATA refused: " + to_string(data_reply.code)
+                    + " " + smtp_reply_text(&data_reply)
+            } else {
+                data_reply.error.slice(
+                    0, data_reply.error.len())
+            },
+            accepted: smtp_clone_strings(&accepted),
+            rejected: smtp_clone_strings(&rejected),
+            final_code: data_reply.code
+        };
+    }
+    if !tcp_send(conn.fd, &smtp_data_payload(message)) {
+        conn.closed = true;
+        conn.last_error = "send failed during DATA";
+        return SmtpSendResult {
+            ok: false, error: conn.last_error.slice(
+                0, conn.last_error.len()),
+            accepted: smtp_clone_strings(&accepted),
+            rejected: smtp_clone_strings(&rejected),
+            final_code: 0
+        };
+    }
+    let final_reply = smtp_read_reply(conn);
+    if !final_reply.ok || final_reply.code != 250 {
+        return SmtpSendResult {
+            ok: false,
+            error: if final_reply.ok {
+                "message refused: "
+                    + to_string(final_reply.code) + " "
+                    + smtp_reply_text(&final_reply)
+            } else {
+                final_reply.error.slice(
+                    0, final_reply.error.len())
+            },
+            accepted: smtp_clone_strings(&accepted),
+            rejected: smtp_clone_strings(&rejected),
+            final_code: final_reply.code
+        };
+    }
+    return SmtpSendResult {
+        ok: true, error: "", accepted: accepted,
+        rejected: rejected, final_code: 250
+    };
+}
+fn smtp_rset(conn: &mut SmtpConn) -> Bool {
+    let reply = smtp_command(conn, &"RSET");
+    return smtp_expect(conn, &reply, 250, &"RSET");
+}
+fn smtp_noop(conn: &mut SmtpConn) -> Bool {
+    let reply = smtp_command(conn, &"NOOP");
+    return smtp_expect(conn, &reply, 250, &"NOOP");
+}
+fn smtp_vrfy(conn: &mut SmtpConn,
+             address: &String) -> SmtpReply {
+    if !smtp_validate_address(address) {
+        conn.last_error = "invalid address";
+        return smtp_reply_error(&conn.last_error);
+    }
+    return smtp_command(conn,
+        &("VRFY " + address.slice(0, address.len())));
+}
+// QUIT and close; true when the server answered 221.
+fn smtp_quit(conn: &mut SmtpConn) -> Bool {
+    var answered = false;
+    if !conn.closed && conn.fd >= 0 {
+        let reply = smtp_command(conn, &"QUIT");
+        answered = reply.ok && reply.code == 221;
+        if !conn.closed {
+            tcp_close(conn.fd);
+        }
+    }
+    conn.closed = true;
+    conn.fd = 0 - 1;
+    return answered;
+}
+fn smtp_conn_close(conn: &mut SmtpConn) -> Unit {
+    if !conn.closed && conn.fd >= 0 {
+        tcp_close(conn.fd);
+    }
+    conn.closed = true;
+    conn.fd = 0 - 1;
+}

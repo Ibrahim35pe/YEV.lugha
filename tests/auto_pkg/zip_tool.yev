@@ -1,0 +1,68 @@
+// zip_tool write <path>  -- build an archive with YEV
+// zip_tool read <path>   -- parse an archive, print entries
+import "../../std/zip.yev";
+fn main() -> Int {
+    if arg_count() < 3 {
+        println("usage: zip_tool write|read <path>");
+        return 2;
+    }
+    let mode = arg(1);
+    let path = arg(2);
+    if &mode == &"write" {
+        var binary: List<String> = [];
+        var i = 0;
+        while i < 256 {
+            binary.push(byte_string(i));
+            i = i + 1;
+        }
+        var entries: List<ZipEntry> = [
+            ZipEntry { name: "hello.txt", data: "hello from yev zip" },
+            ZipEntry { name: "dir/", data: "" },
+            ZipEntry { name: "dir/all-bytes.bin",
+                data: zip_join_pieces(&binary) }
+        ];
+        let bytes = zip_build(&entries, zip_dos_time(12, 30, 0),
+            zip_dos_date(2026, 12, 25));
+        if bytes.len() == 0 {
+            println("build failed");
+            return 1;
+        }
+        if !write_file(&path, &bytes) {
+            println("write failed");
+            return 1;
+        }
+        print("wrote ");
+        println(bytes.len());
+        return 0;
+    }
+    match read_file(&path) {
+        Ok(content) => {
+            let archive = zip_parse(&content);
+            if !archive.ok {
+                println("parse error: " + archive.error);
+                return 1;
+            }
+            print("entries ");
+            println(archive.entries.len());
+            println("comment " + archive.comment);
+            var i = 0;
+            while i < archive.entries.len() {
+                println("entry " + archive.entries[i].name
+                    + " size=" + to_string(archive.entries[i].size)
+                    + " crc=" + to_string(archive.entries[i].crc));
+                i = i + 1;
+            }
+            match zip_extract(&archive, &"hello.txt") {
+                Some(text) => println("hello.txt=" + text),
+                None => println("hello.txt missing")
+            };
+            println("ZIP READ OK");
+            return 0;
+        },
+        Err(e) => {
+            println("read failed: " + e);
+            return 1;
+        }
+    };
+    return 1;
+}

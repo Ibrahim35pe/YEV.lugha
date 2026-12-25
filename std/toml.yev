@@ -1,0 +1,1514 @@
+// YEV standard library: TOML parser and serializer (written in YEV).
+//
+// Implements TOML 1.0: key/value pairs, dotted keys, [tables],
+// [[arrays of tables]], basic/literal strings (single- and
+// multi-line, with \u/\U escapes and line-ending backslash),
+// integers (decimal/hex/octal/binary, underscores), floats
+// (exponents, inf, nan), booleans, arrays (nested, comments,
+// trailing commas), inline tables, and RFC 3339 date/time values.
+// Redefinition rules are enforced: duplicate keys, redefined tables,
+// extending inline tables or dotted-key tables with headers, and
+// mixing static arrays with arrays of tables are all errors, as in
+// Python's tomllib (the reference for the tests).
+//
+// Documented limits/differences:
+//   * Date/time values keep their source text (kind TOML_DATETIME)
+//     instead of becoming a structured datetime; the text is
+//     range-validated (month/day incl. leap years, hour/minute/
+//     second, offset).
+//   * Integers must fit in Int (tomllib accepts arbitrary size).
+//   * Nesting depth is capped at 128.
+//   * Inline tables follow TOML 1.0: no newlines between braces
+//     (newlines inside a nested array value are still allowed).
+//   * The serializer emits a canonical layout (scalars/arrays first,
+//     then sub-tables, then arrays of tables); comments and original
+//     formatting are not preserved.
+
+const TOML_STRING: Int = 0;
+const TOML_INTEGER: Int = 1;
+const TOML_FLOAT: Int = 2;
+const TOML_BOOL: Int = 3;
+const TOML_ARRAY: Int = 4;
+const TOML_TABLE: Int = 5;
+const TOML_DATETIME: Int = 6;
+
+// `defined` tracks how a table/array came to exist, for the
+// redefinition rules: 0 implicit super-table, 1 [header] table,
+// 2 dotted-key table (extendable by dotted keys only),
+// 3 array of tables, 4 closed value (inline table / static array /
+// scalar).
+struct TomlValue {
+    kind: Int,
+    defined: Int,
+    b: Bool,
+    i: Int,
+    f: Float,
+    s: String,
+    items: List<TomlValue>,
+    keys: List<String>
+}
+fn toml_make(kind: Int) -> TomlValue {
+    return TomlValue {
+        kind: kind, defined: 4, b: false, i: 0, f: 0.0, s: "",
+        items: [], keys: []
+    };
+}
+fn toml_string(value: &String) -> TomlValue {
+    var v = toml_make(TOML_STRING);
+    v.s = value.slice(0, value.len());
+    return v;
+}
+fn toml_integer(value: Int) -> TomlValue {
+    var v = toml_make(TOML_INTEGER);
+    v.i = value;
+    return v;
+}
+fn toml_float(value: Float) -> TomlValue {
+    var v = toml_make(TOML_FLOAT);
+    v.f = value;
+    return v;
+}
+fn toml_bool(value: Bool) -> TomlValue {
+    var v = toml_make(TOML_BOOL);
+    v.b = value;
+    return v;
+}
+fn toml_array() -> TomlValue {
+    return toml_make(TOML_ARRAY);
+}
+fn toml_table() -> TomlValue {
+    var v = toml_make(TOML_TABLE);
+    v.defined = 1;
+    return v;
+}
+fn toml_clone(v: &TomlValue) -> TomlValue {
+    var out = TomlValue {
+        kind: v.kind, defined: v.defined, b: v.b, i: v.i, f: v.f,
+        s: v.s.slice(0, v.s.len()), items: [], keys: []
+    };
+    var i = 0;
+    while i < v.items.len() {
+        out.items.push(toml_clone(&v.items[i]));
+        i = i + 1;
+    }
+    var k = 0;
+    while k < v.keys.len() {
+        out.keys.push(v.keys[k].slice(0, v.keys[k].len()));
+        k = k + 1;
+    }
+    return out;
+}
+fn toml_kind_name(kind: Int) -> String {
+    if kind == TOML_STRING { return "string"; }
+    if kind == TOML_INTEGER { return "integer"; }
+    if kind == TOML_FLOAT { return "float"; }
+    if kind == TOML_BOOL { return "bool"; }
+    if kind == TOML_ARRAY { return "array"; }
+    if kind == TOML_TABLE { return "table"; }
+    if kind == TOML_DATETIME { return "datetime"; }
+    return "unknown";
+}
+fn toml_table_index(v: &TomlValue, key: &String) -> Int {
+    var i = 0;
+    while i < v.keys.len() {
+        if v.keys[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Builder API (not parser rules): put replaces an existing key.
+fn toml_table_put(v: &mut TomlValue, key: &String, value: TomlValue) -> Bool {
+    if v.kind != TOML_TABLE {
+        return false;
+    }
+    let at = toml_table_index(v, key);
+    if at >= 0 {
+        v.items[at] = value;
+    } else {
+        v.keys.push(key.slice(0, key.len()));
+        v.items.push(value);
+    }
+    return true;
+}
+fn toml_array_push(v: &mut TomlValue, value: TomlValue) -> Bool {
+    if v.kind != TOML_ARRAY {
+        return false;
+    }
+    v.items.push(value);
+    return true;
+}
+fn toml_get(v: &TomlValue, key: &String) -> Option<TomlValue> {
+    if v.kind != TOML_TABLE {
+        return Option::None;
+    }
+    let at = toml_table_index(v, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(toml_clone(&v.items[at]));
+}
+// Dotted path lookup "a.b.c" (keys containing dots are not
+// addressable this way; use toml_get step by step for those).
+fn toml_get_path(v: &TomlValue, path: &String) -> Option<TomlValue> {
+    var cur = toml_clone(v);
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 46 {
+            let key = path.slice(start, i);
+            var next = toml_make(TOML_STRING);
+            var found = false;
+            match toml_get(&cur, &key) {
+                Some(got) => { next = got; found = true; },
+                None => { found = false; }
+            };
+            if !found {
+                return Option::None;
+            }
+            cur = next;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(cur);
+}
+fn toml_keys(v: &TomlValue) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < v.keys.len() {
+        out.push(v.keys[i].slice(0, v.keys[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn toml_as_string(v: &TomlValue) -> Option<String> {
+    if v.kind != TOML_STRING && v.kind != TOML_DATETIME {
+        return Option::None;
+    }
+    return Option::Some(v.s.slice(0, v.s.len()));
+}
+fn toml_as_int(v: &TomlValue) -> Option<Int> {
+    if v.kind != TOML_INTEGER {
+        return Option::None;
+    }
+    return Option::Some(v.i);
+}
+fn toml_as_float(v: &TomlValue) -> Option<Float> {
+    if v.kind == TOML_FLOAT {
+        return Option::Some(v.f);
+    }
+    if v.kind == TOML_INTEGER {
+        return Option::Some(toFloat(v.i));
+    }
+    return Option::None;
+}
+fn toml_as_bool(v: &TomlValue) -> Option<Bool> {
+    if v.kind != TOML_BOOL {
+        return Option::None;
+    }
+    return Option::Some(v.b);
+}
+fn toml_deep_equal(a: &TomlValue, b: &TomlValue) -> Bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == TOML_STRING || a.kind == TOML_DATETIME {
+        return a.s == b.s;
+    }
+    if a.kind == TOML_INTEGER {
+        return a.i == b.i;
+    }
+    if a.kind == TOML_FLOAT {
+        return a.f == b.f || (a.f != a.f && b.f != b.f);
+    }
+    if a.kind == TOML_BOOL {
+        return a.b == b.b;
+    }
+    if a.kind == TOML_ARRAY {
+        if a.items.len() != b.items.len() {
+            return false;
+        }
+        var i = 0;
+        while i < a.items.len() {
+            if !toml_deep_equal(&a.items[i], &b.items[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if a.keys.len() != b.keys.len() {
+        return false;
+    }
+    var k = 0;
+    while k < a.keys.len() {
+        let at = toml_table_index(b, &a.keys[k]);
+        if at < 0 || !toml_deep_equal(&a.items[k], &b.items[at]) {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// ---------- parser ----------
+struct TomlParser {
+    src: String,
+    pos: Int,
+    failed: Bool,
+    error: String,
+    depth: Int
+}
+fn toml_parser_new(src: &String) -> TomlParser {
+    return TomlParser {
+        src: src.slice(0, src.len()), pos: 0, failed: false,
+        error: "", depth: 0
+    };
+}
+fn toml_fail(p: &mut TomlParser, message: &String) -> Unit {
+    if !p.failed {
+        p.failed = true;
+        // Line number of the current position, for a useful error.
+        var line = 1;
+        var i = 0;
+        while i < p.pos && i < p.src.len() {
+            if p.src.byte_at(i) == 10 {
+                line = line + 1;
+            }
+            i = i + 1;
+        }
+        p.error = "line " + to_string(line) + ": " + message;
+    }
+}
+fn toml_peek(p: &TomlParser) -> Int {
+    if p.pos >= p.src.len() {
+        return 0 - 1;
+    }
+    return p.src.byte_at(p.pos);
+}
+fn toml_peek_at(p: &TomlParser, offset: Int) -> Int {
+    if p.pos + offset >= p.src.len() {
+        return 0 - 1;
+    }
+    return p.src.byte_at(p.pos + offset);
+}
+fn toml_skip_ws(p: &mut TomlParser) -> Unit {
+    while p.pos < p.src.len()
+        && (p.src.byte_at(p.pos) == 32 || p.src.byte_at(p.pos) == 9) {
+        p.pos = p.pos + 1;
+    }
+}
+// Skip whitespace, newlines and whole comments (array context).
+fn toml_skip_ws_comments_newlines(p: &mut TomlParser) -> Unit {
+    var done = false;
+    while !done && p.pos < p.src.len() {
+        let b = p.src.byte_at(p.pos);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1;
+        } else if b == 35 {
+            while p.pos < p.src.len() && p.src.byte_at(p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+        } else {
+            done = true;
+        }
+    }
+}
+// After a key/value or header: optional ws, optional comment, then a
+// newline or end of input.
+fn toml_expect_line_end(p: &mut TomlParser) -> Unit {
+    toml_skip_ws(p);
+    if toml_peek(p) == 35 {
+        while p.pos < p.src.len() && p.src.byte_at(p.pos) != 10 {
+            let b = p.src.byte_at(p.pos);
+            if (b < 32 && b != 9) || b == 127 {
+                toml_fail(p, &"control character in comment");
+            }
+            p.pos = p.pos + 1;
+        }
+    }
+    if p.pos >= p.src.len() {
+        return;
+    }
+    if p.src.byte_at(p.pos) == 13 {
+        p.pos = p.pos + 1;
+    }
+    if p.pos < p.src.len() && p.src.byte_at(p.pos) == 10 {
+        p.pos = p.pos + 1;
+        return;
+    }
+    if p.pos >= p.src.len() {
+        return;
+    }
+    toml_fail(p, &"expected newline");
+}
+fn toml_is_bare_key_byte(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) || b == 95 || b == 45;
+}
+fn toml_parse_key_segment(p: &mut TomlParser) -> String {
+    toml_skip_ws(p);
+    let b = toml_peek(p);
+    if b == 34 || b == 39 {
+        // Quoted key: single-line string only.
+        if toml_peek_at(p, 1) == b && toml_peek_at(p, 2) == b {
+            toml_fail(p, &"multi-line string cannot be a key");
+            return "";
+        }
+        return toml_parse_string(p);
+    }
+    var out = "";
+    while p.pos < p.src.len() && toml_is_bare_key_byte(p.src.byte_at(p.pos)) {
+        out = out + p.src.slice(p.pos, p.pos + 1);
+        p.pos = p.pos + 1;
+    }
+    if out.len() == 0 {
+        toml_fail(p, &"expected a key");
+    }
+    return out;
+}
+fn toml_parse_key(p: &mut TomlParser) -> List<String> {
+    var keys: List<String> = [];
+    keys.push(toml_parse_key_segment(p));
+    var done = false;
+    while !done && !p.failed {
+        toml_skip_ws(p);
+        if toml_peek(p) == 46 {
+            p.pos = p.pos + 1;
+            keys.push(toml_parse_key_segment(p));
+        } else {
+            done = true;
+        }
+    }
+    return keys;
+}
+fn toml_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    return 0 - 1;
+}
+fn toml_parse_escape(p: &mut TomlParser) -> String {
+    // p.pos is just past the backslash.
+    let b = toml_peek(p);
+    p.pos = p.pos + 1;
+    if b == 98 { return byte_string(8); }
+    if b == 116 { return "\t"; }
+    if b == 110 { return "\n"; }
+    if b == 102 { return byte_string(12); }
+    if b == 114 { return "\r"; }
+    if b == 34 { return "\""; }
+    if b == 92 { return "\\"; }
+    if b == 117 || b == 85 {
+        var count = 4;
+        if b == 85 {
+            count = 8;
+        }
+        var cp = 0;
+        var i = 0;
+        while i < count {
+            let digit = toml_hex_value(toml_peek(p));
+            if digit < 0 {
+                toml_fail(p, &"invalid unicode escape");
+                return "";
+            }
+            cp = cp * 16 + digit;
+            p.pos = p.pos + 1;
+            i = i + 1;
+        }
+        if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            toml_fail(p, &"unicode escape out of range");
+            return "";
+        }
+        if cp < 128 {
+            return byte_string(cp);
+        }
+        return char_string(cp);
+    }
+    toml_fail(p, &"invalid escape sequence");
+    return "";
+}
+fn toml_parse_string(p: &mut TomlParser) -> String {
+    let quote = toml_peek(p);
+    let multiline = toml_peek_at(p, 1) == quote
+        && toml_peek_at(p, 2) == quote;
+    var out = "";
+    if multiline {
+        p.pos = p.pos + 3;
+        // A newline right after the opening delimiter is trimmed.
+        if toml_peek(p) == 13 && toml_peek_at(p, 1) == 10 {
+            p.pos = p.pos + 2;
+        } else if toml_peek(p) == 10 {
+            p.pos = p.pos + 1;
+        }
+        var done = false;
+        while !done {
+            if p.pos >= p.src.len() {
+                toml_fail(p, &"unterminated multi-line string");
+                return out.slice(0, out.len());
+            }
+            let b = p.src.byte_at(p.pos);
+            if b == quote && toml_peek_at(p, 1) == quote
+                && toml_peek_at(p, 2) == quote {
+                // 3 quotes end it; 4-5 quotes add 1-2 quote chars.
+                var run = 3;
+                while p.pos + run < p.src.len()
+                    && p.src.byte_at(p.pos + run) == quote && run < 5 {
+                    run = run + 1;
+                }
+                var extra = run - 3;
+                while extra > 0 {
+                    out = out + byte_string(quote);
+                    extra = extra - 1;
+                }
+                p.pos = p.pos + run;
+                done = true;
+            } else if b == 92 && quote == 34 {
+                // Line-ending backslash trims following whitespace
+                // including newlines.
+                var look = p.pos + 1;
+                while look < p.src.len()
+                    && (p.src.byte_at(look) == 32
+                        || p.src.byte_at(look) == 9) {
+                    look = look + 1;
+                }
+                if look < p.src.len() && (p.src.byte_at(look) == 10
+                    || (p.src.byte_at(look) == 13
+                        && look + 1 < p.src.len()
+                        && p.src.byte_at(look + 1) == 10)) {
+                    p.pos = look;
+                    toml_skip_ws_comments_newlines(p);
+                } else {
+                    p.pos = p.pos + 1;
+                    out = out + toml_parse_escape(p);
+                }
+            } else {
+                if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+                    toml_fail(p, &"control character in string");
+                    return out.slice(0, out.len());
+                }
+                out = out + p.src.slice(p.pos, p.pos + 1);
+                p.pos = p.pos + 1;
+            }
+        }
+        return out.slice(0, out.len());
+    }
+    p.pos = p.pos + 1;
+    var done2 = false;
+    while !done2 {
+        if p.pos >= p.src.len() {
+            toml_fail(p, &"unterminated string");
+            return out.slice(0, out.len());
+        }
+        let b = p.src.byte_at(p.pos);
+        if b == quote {
+            p.pos = p.pos + 1;
+            done2 = true;
+        } else if b == 10 || b == 13 {
+            toml_fail(p, &"newline in single-line string");
+            return out.slice(0, out.len());
+        } else if b == 92 && quote == 34 {
+            p.pos = p.pos + 1;
+            out = out + toml_parse_escape(p);
+        } else {
+            if (b < 32 && b != 9) || b == 127 {
+                toml_fail(p, &"control character in string");
+                return out.slice(0, out.len());
+            }
+            out = out + p.src.slice(p.pos, p.pos + 1);
+            p.pos = p.pos + 1;
+        }
+    }
+    return out.slice(0, out.len());
+}
+// Validate underscores: digits (per base) separated by single
+// underscores, none leading/trailing/doubled. Returns the digits
+// with underscores removed, or "" when invalid.
+fn toml_clean_digits(s: &String, base: Int) -> String {
+    if s.len() == 0 {
+        return "";
+    }
+    var out = "";
+    var i = 0;
+    var prev_underscore = true;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 95 {
+            if prev_underscore {
+                return "";
+            }
+            prev_underscore = true;
+        } else {
+            let digit = toml_hex_value(b);
+            if digit < 0 || digit >= base {
+                return "";
+            }
+            out = out + s.slice(i, i + 1);
+            prev_underscore = false;
+        }
+        i = i + 1;
+    }
+    if prev_underscore {
+        return "";
+    }
+    return out;
+}
+fn toml_digits_value(digits: &String, base: Int, negative: Bool) -> Option<Int> {
+    // Accumulate negatively so Int::MIN is reachable.
+    var value = 0;
+    var i = 0;
+    while i < digits.len() {
+        let digit = toml_hex_value(digits.byte_at(i));
+        // value*base - digit >= Int::MIN  <=>  value >= ceil((MIN+digit)/base)
+        let limit = (0 - 9223372036854775807 - 1 + digit) / base;
+        var floor_limit = limit;
+        if (0 - 9223372036854775807 - 1 + digit) % base != 0 {
+            // Truncation toward zero already rounds up for negatives.
+            floor_limit = limit;
+        }
+        if value < floor_limit {
+            return Option::None;
+        }
+        value = value * base - digit;
+        i = i + 1;
+    }
+    if negative {
+        return Option::Some(value);
+    }
+    if value == 0 - 9223372036854775807 - 1 {
+        return Option::None;
+    }
+    return Option::Some(0 - value);
+}
+fn toml_is_leap(year: Int) -> Bool {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+fn toml_valid_date(year: Int, month: Int, day: Int) -> Bool {
+    if month < 1 || month > 12 || day < 1 {
+        return false;
+    }
+    var days = 31;
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        days = 30;
+    } else if month == 2 {
+        if toml_is_leap(year) {
+            days = 29;
+        } else {
+            days = 28;
+        }
+    }
+    return day <= days;
+}
+fn toml_fixed_int(s: &String, at: Int, count: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < count {
+        if at + i >= s.len() {
+            return 0 - 1;
+        }
+        let b = s.byte_at(at + i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+// Classify a bare token as datetime when it has date/time shape;
+// returns true and validates ranges when the shape matches.
+fn toml_datetime_shape_ok(s: &String) -> Bool {
+    // Local time HH:MM:SS(.frac)?
+    if s.len() >= 8 && s.byte_at(2) == 58 && s.byte_at(5) == 58 {
+        let hh = toml_fixed_int(s, 0, 2);
+        let mm = toml_fixed_int(s, 3, 2);
+        let ss = toml_fixed_int(s, 6, 2);
+        if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
+            return false;
+        }
+        if s.len() == 8 {
+            return true;
+        }
+        if s.byte_at(8) != 46 || s.len() == 9 {
+            return false;
+        }
+        var i = 9;
+        while i < s.len() {
+            if s.byte_at(i) < 48 || s.byte_at(i) > 57 {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    // Date, optionally followed by time.
+    if s.len() >= 10 && s.byte_at(4) == 45 && s.byte_at(7) == 45 {
+        let year = toml_fixed_int(s, 0, 4);
+        let month = toml_fixed_int(s, 5, 2);
+        let day = toml_fixed_int(s, 8, 2);
+        if year < 0 || !toml_valid_date(year, month, day) {
+            return false;
+        }
+        if s.len() == 10 {
+            return true;
+        }
+        let sep = s.byte_at(10);
+        if sep != 84 && sep != 116 && sep != 32 {
+            return false;
+        }
+        let rest = s.slice(11, s.len());
+        // Offset suffix Z/z or +/-HH:MM after the time.
+        var time_part = rest.slice(0, rest.len());
+        var offset_ok = true;
+        if rest.len() > 0 && (rest.byte_at(rest.len() - 1) == 90
+            || rest.byte_at(rest.len() - 1) == 122) {
+            time_part = rest.slice(0, rest.len() - 1);
+        } else if rest.len() >= 6 {
+            let sign_at = rest.len() - 6;
+            let sign = rest.byte_at(sign_at);
+            if (sign == 43 || sign == 45)
+                && rest.byte_at(sign_at + 3) == 58 {
+                let oh = toml_fixed_int(&rest, sign_at + 1, 2);
+                let om = toml_fixed_int(&rest, sign_at + 4, 2);
+                if oh < 0 || oh > 23 || om < 0 || om > 59 {
+                    offset_ok = false;
+                }
+                time_part = rest.slice(0, sign_at);
+            }
+        }
+        if !offset_ok {
+            return false;
+        }
+        return toml_datetime_shape_ok(&time_part)
+            && time_part.len() >= 8 && time_part.byte_at(2) == 58;
+    }
+    return false;
+}
+fn toml_looks_like_datetime(s: &String) -> Bool {
+    if s.len() >= 8 && s.byte_at(2) == 58 {
+        return true;
+    }
+    if s.len() >= 10 && s.byte_at(4) == 45 && s.byte_at(7) == 45 {
+        return true;
+    }
+    return false;
+}
+// Parse a bare (unquoted) value token: bool, number or datetime.
+fn toml_parse_bare(p: &mut TomlParser, token: &String) -> TomlValue {
+    if token == "true" {
+        return toml_bool(true);
+    }
+    if token == "false" {
+        return toml_bool(false);
+    }
+    if toml_looks_like_datetime(token) {
+        if toml_datetime_shape_ok(token) {
+            var v = toml_make(TOML_DATETIME);
+            v.s = token.slice(0, token.len());
+            return v;
+        }
+        toml_fail(p, &"invalid date/time value");
+        return toml_make(TOML_DATETIME);
+    }
+    var rest = token.slice(0, token.len());
+    var negative = false;
+    var signed = false;
+    if rest.len() > 0 && (rest.byte_at(0) == 43 || rest.byte_at(0) == 45) {
+        signed = true;
+        negative = rest.byte_at(0) == 45;
+        rest = rest.slice(1, rest.len());
+    }
+    if rest == "inf" {
+        var v = toml_make(TOML_FLOAT);
+        v.f = 1.0 / 0.0;
+        if negative {
+            v.f = 0.0 - v.f;
+        }
+        return v;
+    }
+    if rest == "nan" {
+        var v2 = toml_make(TOML_FLOAT);
+        v2.f = 0.0 / 0.0;
+        return v2;
+    }
+    // Non-decimal integers: no sign allowed.
+    if !signed && rest.len() > 2 && rest.byte_at(0) == 48
+        && (rest.byte_at(1) == 120 || rest.byte_at(1) == 111
+            || rest.byte_at(1) == 98) {
+        var base = 16;
+        if rest.byte_at(1) == 111 {
+            base = 8;
+        } else if rest.byte_at(1) == 98 {
+            base = 2;
+        }
+        let digits = toml_clean_digits(
+            &rest.slice(2, rest.len()), base);
+        if digits.len() == 0 {
+            toml_fail(p, &"invalid integer");
+            return toml_make(TOML_INTEGER);
+        }
+        return match toml_digits_value(&digits, base, false) {
+            Some(n) => toml_integer(n),
+            None => toml_integer_overflow(p)
+        };
+    }
+    // Decimal integer or float.
+    var mantissa = rest.slice(0, rest.len());
+    var exponent = 0;
+    var has_exponent = false;
+    var e_at = 0 - 1;
+    var scan = 0;
+    while scan < rest.len() {
+        if rest.byte_at(scan) == 101 || rest.byte_at(scan) == 69 {
+            e_at = scan;
+            scan = rest.len();
+        } else {
+            scan = scan + 1;
+        }
+    }
+    if e_at >= 0 {
+        has_exponent = true;
+        mantissa = rest.slice(0, e_at);
+        var exp_text = rest.slice(e_at + 1, rest.len());
+        var exp_negative = false;
+        if exp_text.len() > 0 && (exp_text.byte_at(0) == 43
+            || exp_text.byte_at(0) == 45) {
+            exp_negative = exp_text.byte_at(0) == 45;
+            exp_text = exp_text.slice(1, exp_text.len());
+        }
+        let exp_digits = toml_clean_digits(&exp_text, 10);
+        if exp_digits.len() == 0 {
+            toml_fail(p, &"invalid float exponent");
+            return toml_make(TOML_FLOAT);
+        }
+        var ev = 0;
+        var ei = 0;
+        while ei < exp_digits.len() {
+            ev = ev * 10 + (exp_digits.byte_at(ei) - 48);
+            if ev > 100000 {
+                ev = 100000;
+            }
+            ei = ei + 1;
+        }
+        exponent = ev;
+        if exp_negative {
+            exponent = 0 - ev;
+        }
+    }
+    var int_part = mantissa.slice(0, mantissa.len());
+    var frac_part = "";
+    var has_dot = false;
+    var dot_at = 0 - 1;
+    var scan2 = 0;
+    while scan2 < mantissa.len() {
+        if mantissa.byte_at(scan2) == 46 {
+            if dot_at >= 0 {
+                toml_fail(p, &"invalid number");
+                return toml_make(TOML_FLOAT);
+            }
+            dot_at = scan2;
+        }
+        scan2 = scan2 + 1;
+    }
+    if dot_at >= 0 {
+        has_dot = true;
+        int_part = mantissa.slice(0, dot_at);
+        frac_part = mantissa.slice(dot_at + 1, mantissa.len());
+    }
+    let int_digits = toml_clean_digits(&int_part, 10);
+    if int_digits.len() == 0 {
+        toml_fail(p, &"invalid number");
+        return toml_make(TOML_FLOAT);
+    }
+    if int_digits.len() > 1 && int_digits.byte_at(0) == 48 {
+        toml_fail(p, &"leading zeros are not allowed");
+        return toml_make(TOML_FLOAT);
+    }
+    if !has_dot && !has_exponent {
+        return match toml_digits_value(&int_digits, 10, negative) {
+            Some(n) => toml_integer(n),
+            None => toml_integer_overflow(p)
+        };
+    }
+    var frac_digits = "";
+    if has_dot {
+        frac_digits = toml_clean_digits(&frac_part, 10);
+        if frac_digits.len() == 0 {
+            toml_fail(p, &"invalid float fraction");
+            return toml_make(TOML_FLOAT);
+        }
+    }
+    var value = 0.0;
+    var i = 0;
+    while i < int_digits.len() {
+        value = value * 10.0 + toFloat(int_digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    var scale = 0.1;
+    var j = 0;
+    while j < frac_digits.len() {
+        value = value + toFloat(frac_digits.byte_at(j) - 48) * scale;
+        scale = scale / 10.0;
+        j = j + 1;
+    }
+    var e = exponent;
+    while e > 0 {
+        value = value * 10.0;
+        e = e - 1;
+        if value * 2.0 == value {
+            e = 0;
+        }
+    }
+    while e < 0 {
+        value = value / 10.0;
+        e = e + 1;
+        if value == 0.0 {
+            e = 0;
+        }
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return toml_float(value);
+}
+fn toml_integer_overflow(p: &mut TomlParser) -> TomlValue {
+    toml_fail(p, &"integer out of Int range");
+    return toml_make(TOML_INTEGER);
+}
+fn toml_parse_value(p: &mut TomlParser) -> TomlValue {
+    toml_skip_ws(p);
+    if p.depth > 128 {
+        toml_fail(p, &"nesting too deep");
+        return toml_make(TOML_STRING);
+    }
+    let b = toml_peek(p);
+    if b == 34 || b == 39 {
+        return toml_string(&toml_parse_string(p));
+    }
+    if b == 91 {
+        return toml_parse_array(p);
+    }
+    if b == 123 {
+        return toml_parse_inline_table(p);
+    }
+    // Bare token: up to a delimiter.
+    let start = p.pos;
+    var end = start;
+    var scanning = true;
+    while scanning && end < p.src.len() {
+        let c = p.src.byte_at(end);
+        if c == 44 || c == 93 || c == 125 || c == 35 || c == 10
+            || c == 13 || c == 32 || c == 9 {
+            scanning = false;
+        } else {
+            end = end + 1;
+        }
+    }
+    p.pos = end;
+    var token = p.src.slice(start, end);
+    if token.len() == 0 {
+        toml_fail(p, &"expected a value");
+        return toml_make(TOML_STRING);
+    }
+    // Datetime with a space separator: "1979-05-27 07:32:00".
+    if token.len() == 10 && toml_looks_like_datetime(&token)
+        && toml_peek(p) == 32 {
+        var look = p.pos + 1;
+        var digits = 0;
+        while look < p.src.len() && p.src.byte_at(look) >= 48
+            && p.src.byte_at(look) <= 57 && digits < 2 {
+            look = look + 1;
+            digits = digits + 1;
+        }
+        if digits == 2 && look < p.src.len()
+            && p.src.byte_at(look) == 58 {
+            // Consume the time token too.
+            var time_end = p.pos + 1;
+            var scanning2 = true;
+            while scanning2 && time_end < p.src.len() {
+                let c = p.src.byte_at(time_end);
+                if c == 44 || c == 93 || c == 125 || c == 35
+                    || c == 10 || c == 13 || c == 32 || c == 9 {
+                    scanning2 = false;
+                } else {
+                    time_end = time_end + 1;
+                }
+            }
+            token = p.src.slice(start, time_end);
+            p.pos = time_end;
+        }
+    }
+    return toml_parse_bare(p, &token);
+}
+fn toml_parse_array(p: &mut TomlParser) -> TomlValue {
+    p.pos = p.pos + 1;
+    p.depth = p.depth + 1;
+    var out = toml_array();
+    toml_skip_ws_comments_newlines(p);
+    if toml_peek(p) == 93 {
+        p.pos = p.pos + 1;
+        p.depth = p.depth - 1;
+        return toml_clone(&out);
+    }
+    var done = false;
+    while !done && !p.failed {
+        let value = toml_parse_value(p);
+        out.items.push(value);
+        toml_skip_ws_comments_newlines(p);
+        if toml_peek(p) == 44 {
+            p.pos = p.pos + 1;
+            toml_skip_ws_comments_newlines(p);
+            if toml_peek(p) == 93 {
+                p.pos = p.pos + 1;
+                done = true;
+            }
+        } else if toml_peek(p) == 93 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else {
+            toml_fail(p, &"expected ',' or ']' in array");
+        }
+    }
+    p.depth = p.depth - 1;
+    return toml_clone(&out);
+}
+fn toml_parse_inline_table(p: &mut TomlParser) -> TomlValue {
+    p.pos = p.pos + 1;
+    p.depth = p.depth + 1;
+    var out = toml_make(TOML_TABLE);
+    out.defined = 4;
+    toml_skip_ws(p);
+    if toml_peek(p) == 125 {
+        p.pos = p.pos + 1;
+        p.depth = p.depth - 1;
+        return toml_clone(&out);
+    }
+    var done = false;
+    while !done && !p.failed {
+        if toml_peek(p) == 10 || toml_peek(p) == 13 {
+            toml_fail(p, &"newline in inline table");
+            done = true;
+        } else {
+            let keys = toml_parse_key(p);
+            toml_skip_ws(p);
+            if toml_peek(p) != 61 {
+                toml_fail(p, &"expected '=' in inline table");
+                done = true;
+            } else {
+                p.pos = p.pos + 1;
+                let value = toml_parse_value(p);
+                let (next, ok) = toml_insert_dotted(out, &keys, 0, value);
+                out = next;
+                if !ok {
+                    toml_fail(p, &"duplicate key in inline table");
+                }
+                toml_skip_ws(p);
+                if toml_peek(p) == 44 {
+                    p.pos = p.pos + 1;
+                    toml_skip_ws(p);
+                    if toml_peek(p) == 125 {
+                        toml_fail(p,
+                            &"trailing comma in inline table");
+                    }
+                } else if toml_peek(p) == 125 {
+                    p.pos = p.pos + 1;
+                    done = true;
+                } else {
+                    toml_fail(p, &"expected ',' or '}' in inline table");
+                    done = true;
+                }
+            }
+        }
+    }
+    p.depth = p.depth - 1;
+    return toml_clone(&out);
+}
+// Insert keys[idx..] = value into table, dotted-key rules: descend
+// only into tables this dotted insertion created (defined == 2).
+fn toml_insert_dotted(table: TomlValue, keys: &List<String>, idx: Int,
+        value: TomlValue) -> (TomlValue, Bool) {
+    var out = table;
+    if out.kind != TOML_TABLE {
+        return (toml_clone(&out), false);
+    }
+    let key = keys[idx].slice(0, keys[idx].len());
+    let at = toml_table_index(&out, &key);
+    if idx == keys.len() - 1 {
+        if at >= 0 {
+            return (toml_clone(&out), false);
+        }
+        out.keys.push(key.slice(0, key.len()));
+        out.items.push(toml_clone(&value));
+        return (toml_clone(&out), true);
+    }
+    if at < 0 {
+        var child = toml_make(TOML_TABLE);
+        child.defined = 2;
+        let (filled, ok) = toml_insert_dotted(child, keys, idx + 1, toml_clone(&value));
+        if !ok {
+            return (toml_clone(&out), false);
+        }
+        out.keys.push(key.slice(0, key.len()));
+        out.items.push(filled);
+        return (toml_clone(&out), true);
+    }
+    if out.items[at].kind != TOML_TABLE || out.items[at].defined != 2 {
+        return (toml_clone(&out), false);
+    }
+    let child = toml_clone(&out.items[at]);
+    let (filled, ok) = toml_insert_dotted(child, keys, idx + 1, toml_clone(&value));
+    if !ok {
+        return (toml_clone(&out), false);
+    }
+    out.items[at] = filled;
+    return (toml_clone(&out), true);
+}
+// Insert a key/value into the table addressed by current_path
+// (resolving arrays of tables to their last element).
+fn toml_insert_at(root: TomlValue, path: &List<String>, idx: Int,
+        keys: &List<String>, value: TomlValue) -> (TomlValue, Bool) {
+    var out = root;
+    if idx >= path.len() {
+        return toml_insert_dotted(toml_clone(&out), keys, 0, toml_clone(&value));
+    }
+    let key = path[idx].slice(0, path[idx].len());
+    let at = toml_table_index(&out, &key);
+    if at < 0 {
+        return (toml_clone(&out), false);
+    }
+    if out.items[at].kind == TOML_ARRAY && out.items[at].defined == 3 {
+        if out.items[at].items.len() == 0 {
+            return (toml_clone(&out), false);
+        }
+        var arr = toml_clone(&out.items[at]);
+        let last = arr.items.len() - 1;
+        let elem = toml_clone(&arr.items[last]);
+        let (filled, ok) = toml_insert_at(elem, path, idx + 1, keys, toml_clone(&value));
+        if !ok {
+            return (toml_clone(&out), false);
+        }
+        arr.items[last] = filled;
+        out.items[at] = arr;
+        return (toml_clone(&out), true);
+    }
+    if out.items[at].kind != TOML_TABLE {
+        return (toml_clone(&out), false);
+    }
+    let child = toml_clone(&out.items[at]);
+    let (filled, ok) = toml_insert_at(child, path, idx + 1, keys, toml_clone(&value));
+    if !ok {
+        return (toml_clone(&out), false);
+    }
+    out.items[at] = filled;
+    return (toml_clone(&out), true);
+}
+// Define a [table] or [[array]] header at path.
+fn toml_define_header(root: TomlValue, path: &List<String>, idx: Int,
+        is_array: Bool) -> (TomlValue, Bool) {
+    var out = root;
+    let key = path[idx].slice(0, path[idx].len());
+    let at = toml_table_index(&out, &key);
+    let last = idx == path.len() - 1;
+    if last {
+        if at < 0 {
+            if is_array {
+                var arr = toml_make(TOML_ARRAY);
+                arr.defined = 3;
+                var elem = toml_make(TOML_TABLE);
+                elem.defined = 1;
+                arr.items.push(elem);
+                out.keys.push(key.slice(0, key.len()));
+                out.items.push(arr);
+            } else {
+                var table = toml_make(TOML_TABLE);
+                table.defined = 1;
+                out.keys.push(key.slice(0, key.len()));
+                out.items.push(table);
+            }
+            return (toml_clone(&out), true);
+        }
+        if is_array {
+            if out.items[at].kind == TOML_ARRAY
+                && out.items[at].defined == 3 {
+                var arr = toml_clone(&out.items[at]);
+                var elem = toml_make(TOML_TABLE);
+                elem.defined = 1;
+                arr.items.push(elem);
+                out.items[at] = arr;
+                return (toml_clone(&out), true);
+            }
+            return (toml_clone(&out), false);
+        }
+        if out.items[at].kind == TOML_TABLE
+            && out.items[at].defined == 0 {
+            var table = toml_clone(&out.items[at]);
+            table.defined = 1;
+            out.items[at] = table;
+            return (toml_clone(&out), true);
+        }
+        return (toml_clone(&out), false);
+    }
+    // Intermediate segment.
+    if at < 0 {
+        var child = toml_make(TOML_TABLE);
+        child.defined = 0;
+        let (filled, ok) = toml_define_header(child, path, idx + 1, is_array);
+        if !ok {
+            return (toml_clone(&out), false);
+        }
+        out.keys.push(key.slice(0, key.len()));
+        out.items.push(filled);
+        return (toml_clone(&out), true);
+    }
+    if out.items[at].kind == TOML_ARRAY && out.items[at].defined == 3 {
+        var arr = toml_clone(&out.items[at]);
+        if arr.items.len() == 0 {
+            return (toml_clone(&out), false);
+        }
+        let last_idx = arr.items.len() - 1;
+        let elem = toml_clone(&arr.items[last_idx]);
+        let (filled, ok) = toml_define_header(elem, path, idx + 1, is_array);
+        if !ok {
+            return (toml_clone(&out), false);
+        }
+        arr.items[last_idx] = filled;
+        out.items[at] = arr;
+        return (toml_clone(&out), true);
+    }
+    if out.items[at].kind == TOML_TABLE
+        && (out.items[at].defined == 0 || out.items[at].defined == 1) {
+        let child = toml_clone(&out.items[at]);
+        let (filled, ok) = toml_define_header(child, path, idx + 1, is_array);
+        if !ok {
+            return (toml_clone(&out), false);
+        }
+        out.items[at] = filled;
+        return (toml_clone(&out), true);
+    }
+    return (toml_clone(&out), false);
+}
+// Parse a whole TOML document. Ok(root table) or Err(message with
+// line number).
+fn toml_parse(src: &String) -> Result<TomlValue, String> {
+    var p = toml_parser_new(src);
+    var root = toml_make(TOML_TABLE);
+    root.defined = 1;
+    var current_path: List<String> = [];
+    var done = false;
+    while !done && !p.failed {
+        // Skip blank lines and comment lines.
+        var skipping = true;
+        while skipping && p.pos < p.src.len() {
+            let b = p.src.byte_at(p.pos);
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                p.pos = p.pos + 1;
+            } else if b == 35 {
+                while p.pos < p.src.len()
+                    && p.src.byte_at(p.pos) != 10 {
+                    p.pos = p.pos + 1;
+                }
+            } else {
+                skipping = false;
+            }
+        }
+        if p.pos >= p.src.len() {
+            done = true;
+        } else if toml_peek(&p) == 91 {
+            let is_array = toml_peek_at(&p, 1) == 91;
+            if is_array {
+                p.pos = p.pos + 2;
+            } else {
+                p.pos = p.pos + 1;
+            }
+            let path = toml_parse_key(&mut p);
+            toml_skip_ws(&mut p);
+            if toml_peek(&p) != 93 {
+                toml_fail(&mut p, &"expected ']' after table name");
+            } else {
+                p.pos = p.pos + 1;
+                if is_array {
+                    if toml_peek(&p) != 93 {
+                        toml_fail(&mut p,
+                            &"expected ']]' after array table name");
+                    } else {
+                        p.pos = p.pos + 1;
+                    }
+                }
+            }
+            if !p.failed {
+                let (next, ok) = toml_define_header(
+                    root, &path, 0, is_array);
+                root = next;
+                if !ok {
+                    toml_fail(&mut p,
+                        &"table redefined or conflicts with a value");
+                } else {
+                    current_path = path;
+                }
+            }
+            toml_expect_line_end(&mut p);
+        } else {
+            let keys = toml_parse_key(&mut p);
+            toml_skip_ws(&mut p);
+            if toml_peek(&p) != 61 {
+                toml_fail(&mut p, &"expected '=' after key");
+            } else {
+                p.pos = p.pos + 1;
+                let value = toml_parse_value(&mut p);
+                if !p.failed {
+                    let (next, ok) = toml_insert_at(
+                        root, &current_path, 0, &keys, value);
+                    root = next;
+                    if !ok {
+                        toml_fail(&mut p,
+                            &"duplicate key or key conflicts with a table");
+                    }
+                }
+            }
+            toml_expect_line_end(&mut p);
+        }
+    }
+    if p.failed {
+        return Result::Err(p.error.slice(0, p.error.len()));
+    }
+    return Result::Ok(root);
+}
+fn toml_is_valid(src: &String) -> Bool {
+    return match toml_parse(src) {
+        Ok(v) => true,
+        Err(e) => false
+    };
+}
+
+// ---------- serializer ----------
+fn toml_escape_string(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "\"";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            out = out + "\\\"";
+        } else if b == 92 {
+            out = out + "\\\\";
+        } else if b == 8 {
+            out = out + "\\b";
+        } else if b == 9 {
+            out = out + "\\t";
+        } else if b == 10 {
+            out = out + "\\n";
+        } else if b == 12 {
+            out = out + "\\f";
+        } else if b == 13 {
+            out = out + "\\r";
+        } else if b < 32 || b == 127 {
+            out = out + "\\u00" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1);
+        } else {
+            out = out + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+fn toml_format_key(key: &String) -> String {
+    if key.len() == 0 {
+        return "\"\"";
+    }
+    var i = 0;
+    var bare = true;
+    while i < key.len() {
+        if !toml_is_bare_key_byte(key.byte_at(i)) {
+            bare = false;
+        }
+        i = i + 1;
+    }
+    if bare {
+        return key.slice(0, key.len());
+    }
+    return toml_escape_string(key);
+}
+fn toml_format_float(f: Float) -> String {
+    if f != f {
+        return "nan";
+    }
+    if f * 2.0 == f && f != 0.0 {
+        if f > 0.0 {
+            return "inf";
+        }
+        return "-inf";
+    }
+    var text = to_string(f);
+    var has_dot_or_exp = false;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 46 || b == 101 || b == 69 {
+            has_dot_or_exp = true;
+        }
+        i = i + 1;
+    }
+    if !has_dot_or_exp {
+        text = text + ".0";
+    }
+    return text;
+}
+// Inline form of any value (tables become inline tables).
+fn toml_format_value(v: &TomlValue) -> String {
+    if v.kind == TOML_STRING {
+        return toml_escape_string(&v.s);
+    }
+    if v.kind == TOML_DATETIME {
+        return v.s.slice(0, v.s.len());
+    }
+    if v.kind == TOML_INTEGER {
+        return to_string(v.i);
+    }
+    if v.kind == TOML_FLOAT {
+        return toml_format_float(v.f);
+    }
+    if v.kind == TOML_BOOL {
+        if v.b {
+            return "true";
+        }
+        return "false";
+    }
+    if v.kind == TOML_ARRAY {
+        var out = "[";
+        var i = 0;
+        while i < v.items.len() {
+            if i > 0 {
+                out = out + ", ";
+            }
+            out = out + toml_format_value(&v.items[i]);
+            i = i + 1;
+        }
+        return out + "]";
+    }
+    var out = "{";
+    var k = 0;
+    while k < v.keys.len() {
+        if k > 0 {
+            out = out + ", ";
+        }
+        out = out + toml_format_key(&v.keys[k]) + " = "
+            + toml_format_value(&v.items[k]);
+        k = k + 1;
+    }
+    return out + "}";
+}
+fn toml_is_array_of_tables(v: &TomlValue) -> Bool {
+    if v.kind != TOML_ARRAY || v.items.len() == 0 {
+        return false;
+    }
+    if v.defined == 3 {
+        return true;
+    }
+    // Builder-created arrays of tables serialise as [[...]] too when
+    // every element is a table and the array came from parsing is
+    // unknown; static arrays of tables from a document keep
+    // defined == 4 and stay inline. Only defined == 3 qualifies.
+    return false;
+}
+fn toml_stringify_table(v: &TomlValue, path: &String, is_root: Bool) -> String {
+    var out = "";
+    if !is_root {
+        out = out + "[" + path + "]\n";
+    }
+    // Scalars, arrays and empty tables first (empty tables need
+    // their own header, handled in the table pass).
+    var i = 0;
+    while i < v.keys.len() {
+        let child = toml_clone(&v.items[i]);
+        if child.kind != TOML_TABLE && !toml_is_array_of_tables(&child) {
+            out = out + toml_format_key(&v.keys[i]) + " = "
+                + toml_format_value(&child) + "\n";
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while j < v.keys.len() {
+        let child = toml_clone(&v.items[j]);
+        if child.kind == TOML_TABLE {
+            var child_path = toml_format_key(&v.keys[j]);
+            if path.len() > 0 {
+                child_path = path + "." + &child_path;
+            }
+            out = out + toml_stringify_table(&child, &child_path, false);
+        }
+        j = j + 1;
+    }
+    var k = 0;
+    while k < v.keys.len() {
+        let child = toml_clone(&v.items[k]);
+        if toml_is_array_of_tables(&child) {
+            var child_path = toml_format_key(&v.keys[k]);
+            if path.len() > 0 {
+                child_path = path + "." + &child_path;
+            }
+            var e = 0;
+            while e < child.items.len() {
+                out = out + "[[" + &child_path + "]]\n";
+                // Element body without its own header: reuse the
+                // table emitter with a marker path trick is messy,
+                // so emit fields directly via a root-style call.
+                out = out + toml_stringify_element(
+                    &child.items[e], &child_path);
+                e = e + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return out;
+}
+// Body of one [[array]] element: its scalars, then sub-tables
+// addressed relative to the array path (which resolves to this
+// element while it is the last one, per TOML semantics).
+fn toml_stringify_element(v: &TomlValue, path: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < v.keys.len() {
+        let child = toml_clone(&v.items[i]);
+        if child.kind != TOML_TABLE && !toml_is_array_of_tables(&child) {
+            out = out + toml_format_key(&v.keys[i]) + " = "
+                + toml_format_value(&child) + "\n";
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while j < v.keys.len() {
+        let child = toml_clone(&v.items[j]);
+        if child.kind == TOML_TABLE {
+            let child_path = path + "." + toml_format_key(&v.keys[j]);
+            out = out + toml_stringify_table(&child, &child_path, false);
+        }
+        j = j + 1;
+    }
+    var k = 0;
+    while k < v.keys.len() {
+        let child = toml_clone(&v.items[k]);
+        if toml_is_array_of_tables(&child) {
+            let child_path = path + "." + toml_format_key(&v.keys[k]);
+            var e = 0;
+            while e < child.items.len() {
+                out = out + "[[" + &child_path + "]]\n";
+                out = out + toml_stringify_element(
+                    &child.items[e], &child_path);
+                e = e + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return out;
+}
+// Serialise a root table to a TOML document. A non-table root
+// serialises as its inline value (not a valid document).
+fn toml_stringify(v: &TomlValue) -> String {
+    if v.kind != TOML_TABLE {
+        return toml_format_value(v);
+    }
+    let empty = "";
+    return toml_stringify_table(v, &empty, true);
+}

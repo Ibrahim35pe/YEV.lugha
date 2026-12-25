@@ -1319,3 +1319,716 @@ fn db_rename_table(db: &mut Db, old_name: &String,
     db.tables[at].name = new_name.slice(0, new_name.len());
     return true;
 }
+
+// ---- auto_pkg: SQLite file reader (real on-disk format) ----
+// Reads actual SQLite database files (file format documented at
+// sqlite.org/fileformat2.html): the 100-byte header, b-tree
+// page headers, cell pointer arrays, varints, record serial
+// types, table-leaf cells with overflow-page reassembly, and
+// interior-page walks, so the schema table on page 1 and any
+// table's rows can be read out of a file another tool wrote.
+//
+// Read-only and honest about scope: no WAL replay (a database
+// with uncheckpointed WAL content reads as its main file), no
+// index b-tree cell decoding, no SQLCipher/encrypted files
+// (their magic differs and is rejected), and text is returned
+// as the stored bytes (encoding is reported in the header).
+
+struct SqliteHeader {
+    ok: Bool,
+    error: String,
+    page_size: Int,
+    write_version: Int,
+    read_version: Int,
+    reserved_space: Int,
+    max_payload_fraction: Int,
+    min_payload_fraction: Int,
+    leaf_payload_fraction: Int,
+    change_counter: Int,
+    database_size_pages: Int,
+    freelist_trunk_page: Int,
+    freelist_count: Int,
+    schema_cookie: Int,
+    schema_format: Int,
+    default_cache_size: Int,
+    largest_root_page: Int,
+    text_encoding: Int,
+    user_version: Int,
+    incremental_vacuum: Int,
+    application_id: Int,
+    version_valid_for: Int,
+    sqlite_version: Int
+}
+fn sqlite_header_error(message: &String) -> SqliteHeader {
+    return SqliteHeader {
+        ok: false, error: message.slice(0, message.len()),
+        page_size: 0, write_version: 0, read_version: 0,
+        reserved_space: 0, max_payload_fraction: 0,
+        min_payload_fraction: 0, leaf_payload_fraction: 0,
+        change_counter: 0, database_size_pages: 0,
+        freelist_trunk_page: 0, freelist_count: 0,
+        schema_cookie: 0, schema_format: 0,
+        default_cache_size: 0, largest_root_page: 0,
+        text_encoding: 0, user_version: 0,
+        incremental_vacuum: 0, application_id: 0,
+        version_valid_for: 0, sqlite_version: 0
+    };
+}
+fn sqlite_u16be(data: &String, offset: Int) -> Int {
+    return (data.byte_at(offset) << 8) + data.byte_at(offset + 1);
+}
+fn sqlite_u32be(data: &String, offset: Int) -> Int {
+    return (data.byte_at(offset) << 24)
+        + (data.byte_at(offset + 1) << 16)
+        + (data.byte_at(offset + 2) << 8)
+        + data.byte_at(offset + 3);
+}
+fn sqlite_is_sqlite(data: &String) -> Bool {
+    if data.len() < 16 {
+        return false;
+    }
+    // "SQLite format 3" + NUL.
+    return &data.slice(0, 15) == &"SQLite format 3"
+        && data.byte_at(15) == 0;
+}
+fn sqlite_parse_header(data: &String) -> SqliteHeader {
+    if data.len() < 100 {
+        return sqlite_header_error(
+            &"shorter than the 100-byte sqlite header");
+    }
+    if !sqlite_is_sqlite(data) {
+        return sqlite_header_error(&"missing sqlite magic string");
+    }
+    var page_size = sqlite_u16be(data, 16);
+    if page_size == 1 {
+        page_size = 65536;
+    }
+    var power = 512;
+    var valid_size = false;
+    while power <= 65536 {
+        if power == page_size {
+            valid_size = true;
+        }
+        power = power * 2;
+    }
+    if !valid_size {
+        return sqlite_header_error(&"page size is not a power of two in 512..65536");
+    }
+    if data.byte_at(21) != 64 || data.byte_at(22) != 32
+        || data.byte_at(23) != 32 {
+        return sqlite_header_error(
+            &"payload fractions are not the required 64/32/32");
+    }
+    return SqliteHeader {
+        ok: true, error: "", page_size: page_size,
+        write_version: data.byte_at(18),
+        read_version: data.byte_at(19),
+        reserved_space: data.byte_at(20),
+        max_payload_fraction: data.byte_at(21),
+        min_payload_fraction: data.byte_at(22),
+        leaf_payload_fraction: data.byte_at(23),
+        change_counter: sqlite_u32be(data, 24),
+        database_size_pages: sqlite_u32be(data, 28),
+        freelist_trunk_page: sqlite_u32be(data, 32),
+        freelist_count: sqlite_u32be(data, 36),
+        schema_cookie: sqlite_u32be(data, 40),
+        schema_format: sqlite_u32be(data, 44),
+        default_cache_size: sqlite_u32be(data, 48),
+        largest_root_page: sqlite_u32be(data, 52),
+        text_encoding: sqlite_u32be(data, 56),
+        user_version: sqlite_u32be(data, 60),
+        incremental_vacuum: sqlite_u32be(data, 64),
+        application_id: sqlite_u32be(data, 68),
+        version_valid_for: sqlite_u32be(data, 92),
+        sqlite_version: sqlite_u32be(data, 96)
+    };
+}
+// Header of a database file on disk.
+fn sqlite_read_header_file(path: &String) -> SqliteHeader {
+    return match read_file(path) {
+        Ok(content) => sqlite_parse_header(&content),
+        Err(e) => sqlite_header_error(&e)
+    };
+}
+// 1 = UTF-8, 2 = UTF-16le, 3 = UTF-16be in the header.
+fn sqlite_encoding_name(encoding: Int) -> String {
+    if encoding == 1 { return "utf-8"; }
+    if encoding == 2 { return "utf-16le"; }
+    if encoding == 3 { return "utf-16be"; }
+    return "unknown";
+}
+
+// One b-tree page header. kind is "interior-index",
+// "interior-table", "leaf-index" or "leaf-table".
+struct SqlitePage {
+    ok: Bool,
+    error: String,
+    page_number: Int,
+    page_type: Int,
+    kind: String,
+    first_freeblock: Int,
+    cell_count: Int,
+    cell_content_start: Int,
+    fragmented_free_bytes: Int,
+    rightmost_pointer: Int,
+    header_offset: Int
+}
+fn sqlite_page_error(page_number: Int,
+                     message: &String) -> SqlitePage {
+    return SqlitePage {
+        ok: false, error: message.slice(0, message.len()),
+        page_number: page_number, page_type: 0, kind: "",
+        first_freeblock: 0, cell_count: 0,
+        cell_content_start: 0, fragmented_free_bytes: 0,
+        rightmost_pointer: 0, header_offset: 0
+    };
+}
+fn sqlite_parse_page(data: &String,
+                     page_number: Int) -> SqlitePage {
+    let header = sqlite_parse_header(data);
+    if !header.ok {
+        return sqlite_page_error(page_number, &header.error);
+    }
+    if page_number < 1 {
+        return sqlite_page_error(page_number,
+            &"page numbers start at 1");
+    }
+    let page_start = (page_number - 1) * header.page_size;
+    if page_start + header.page_size > data.len() {
+        return sqlite_page_error(page_number,
+            &"page runs past end of file");
+    }
+    // Page 1 carries the 100-byte database header first.
+    let at = page_start + if page_number == 1 { 100 } else { 0 };
+    let page_type = data.byte_at(at);
+    var kind = "";
+    var interior = false;
+    if page_type == 2 {
+        kind = "interior-index";
+        interior = true;
+    } else if page_type == 5 {
+        kind = "interior-table";
+        interior = true;
+    } else if page_type == 10 {
+        kind = "leaf-index";
+    } else if page_type == 13 {
+        kind = "leaf-table";
+    } else {
+        return sqlite_page_error(page_number,
+            &"not a b-tree page (overflow/freelist/pointer-map)");
+    }
+    let header_size = if interior { 12 } else { 8 };
+    if at + header_size > page_start + header.page_size {
+        return sqlite_page_error(page_number,
+            &"truncated page header");
+    }
+    var content_start = sqlite_u16be(data, at + 5);
+    if content_start == 0 {
+        content_start = 65536;
+    }
+    return SqlitePage {
+        ok: true, error: "", page_number: page_number,
+        page_type: page_type, kind: kind,
+        first_freeblock: sqlite_u16be(data, at + 1),
+        cell_count: sqlite_u16be(data, at + 3),
+        cell_content_start: content_start,
+        fragmented_free_bytes: data.byte_at(at + 7),
+        rightmost_pointer: if interior {
+            sqlite_u32be(data, at + 8)
+        } else { 0 },
+        header_offset: at
+    };
+}
+// Absolute file offsets of a page's cells, in key order. Empty
+// when the page does not parse (check sqlite_parse_page).
+fn sqlite_cell_pointers(data: &String,
+                        page_number: Int) -> List<Int> {
+    var out: List<Int> = [];
+    let header = sqlite_parse_header(data);
+    let page = sqlite_parse_page(data, page_number);
+    if !header.ok || !page.ok {
+        return [];
+    }
+    let page_start = (page_number - 1) * header.page_size;
+    let interior = page.page_type == 2 || page.page_type == 5;
+    let array_at = page.header_offset
+        + if interior { 12 } else { 8 };
+    if array_at + page.cell_count * 2
+        > page_start + header.page_size {
+        return [];
+    }
+    var i = 0;
+    while i < page.cell_count {
+        out.push(page_start
+            + sqlite_u16be(data, array_at + i * 2));
+        i = i + 1;
+    }
+    return out;
+}
+
+// SQLite varint: 7 bits per byte big-endian, except a ninth
+// byte contributes all 8 bits. Values that would overflow a
+// signed 64-bit integer are an error, not a wrap.
+struct SqliteVarint {
+    ok: Bool,
+    value: Int,
+    length: Int
+}
+fn sqlite_varint(data: &String, offset: Int) -> SqliteVarint {
+    if offset < 0 || offset >= data.len() {
+        return SqliteVarint { ok: false, value: 0, length: 0 };
+    }
+    // Find the length first: a 9-byte varint carries a full
+    // 64-bit pattern (rowid -1 is nine 0xFF bytes), so it is
+    // accumulated sign-extended from its top bit instead of
+    // overflowing on the way (overflow traps in YEV).
+    var length = 0;
+    var i = 0;
+    while i < 9 && length == 0 {
+        if offset + i >= data.len() {
+            return SqliteVarint { ok: false, value: 0, length: 0 };
+        }
+        if i == 8 || (data.byte_at(offset + i) & 128) == 0 {
+            length = i + 1;
+        }
+        i = i + 1;
+    }
+    var value = data.byte_at(offset) & 127;
+    if length == 9 && (value & 64) != 0 {
+        value = value - 128;
+    }
+    i = 1;
+    while i < length {
+        let b = data.byte_at(offset + i);
+        if i == 8 {
+            value = value * 256 + b;
+        } else {
+            value = value * 128 + (b & 127);
+        }
+        i = i + 1;
+    }
+    return SqliteVarint { ok: true, value: value, length: length };
+}
+// Signed big-endian integer of `width` bytes (1,2,3,4,6,8).
+fn sqlite_signed_be(data: &String, offset: Int,
+                    width: Int) -> Int {
+    // Start from the sign-extended first byte so an 8-byte
+    // negative never overflows on the way (overflow traps).
+    var value = data.byte_at(offset);
+    if value >= 128 {
+        value = value - 256;
+    }
+    var i = 1;
+    while i < width {
+        value = value * 256 + data.byte_at(offset + i);
+        i = i + 1;
+    }
+    return value;
+}
+// IEEE 754 double, big-endian, decoded arithmetically.
+fn sqlite_float64be(data: &String, offset: Int) -> Float {
+    let hi = sqlite_u32be(data, offset);
+    let lo = sqlite_u32be(data, offset + 4);
+    let negative = (hi & 2147483648) != 0;
+    let exponent = (hi >> 20) & 2047;
+    let mantissa_hi = hi & 1048575;
+    var mantissa: Float = toFloat(mantissa_hi) * 4294967296.0
+        + toFloat(lo);
+    var value: Float = 0.0;
+    if exponent == 2047 {
+        if mantissa > 0.0 {
+            value = 0.0 / 0.0;
+        } else {
+            value = 1.0 / 0.0;
+        }
+    } else if exponent == 0 {
+        // Subnormal (or zero): no implicit leading 1.
+        value = mantissa;
+        var scale = 0;
+        while scale < 1074 {
+            value = value / 2.0;
+            scale = scale + 1;
+        }
+    } else {
+        mantissa = mantissa + 4503599627370496.0;
+        value = mantissa;
+        var e = exponent - 1075;
+        while e > 0 {
+            value = value * 2.0;
+            e = e - 1;
+        }
+        while e < 0 {
+            value = value / 2.0;
+            e = e + 1;
+        }
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return value;
+}
+
+// One record column. kind: "null", "int", "float", "text" or
+// "blob"; the matching field carries the value.
+struct SqliteValue {
+    kind: String,
+    i: Int,
+    f: Float,
+    s: String
+}
+struct SqliteRecord {
+    ok: Bool,
+    error: String,
+    serial_types: List<Int>,
+    values: List<SqliteValue>
+}
+fn sqlite_record_error(message: &String) -> SqliteRecord {
+    return SqliteRecord {
+        ok: false, error: message.slice(0, message.len()),
+        serial_types: [], values: []
+    };
+}
+// Parse a record (header of serial types, then values) of
+// exactly `length` bytes at `offset`.
+fn sqlite_parse_record(data: &String, offset: Int,
+                       length: Int) -> SqliteRecord {
+    if offset < 0 || length < 1
+        || offset + length > data.len() {
+        return sqlite_record_error(&"record out of range");
+    }
+    let header_len = sqlite_varint(data, offset);
+    if !header_len.ok || header_len.value < header_len.length
+        || header_len.value > length {
+        return sqlite_record_error(&"bad record header length");
+    }
+    var serial_types: List<Int> = [];
+    var pos = offset + header_len.length;
+    let header_end = offset + header_len.value;
+    while pos < header_end {
+        let serial = sqlite_varint(data, pos);
+        if !serial.ok || pos + serial.length > header_end {
+            return sqlite_record_error(&"bad serial type");
+        }
+        serial_types.push(serial.value);
+        pos = pos + serial.length;
+    }
+    var values: List<SqliteValue> = [];
+    var at = header_end;
+    var i = 0;
+    while i < serial_types.len() {
+        let serial = serial_types[i];
+        if serial < 0 {
+            return sqlite_record_error(&"negative serial type");
+        }
+        var width = 0 - 1;
+        var kind = "";
+        if serial == 0 {
+            width = 0;
+            kind = "null";
+        } else if serial == 1 {
+            width = 1;
+            kind = "int";
+        } else if serial == 2 {
+            width = 2;
+            kind = "int";
+        } else if serial == 3 {
+            width = 3;
+            kind = "int";
+        } else if serial == 4 {
+            width = 4;
+            kind = "int";
+        } else if serial == 5 {
+            width = 6;
+            kind = "int";
+        } else if serial == 6 {
+            width = 8;
+            kind = "int";
+        } else if serial == 7 {
+            width = 8;
+            kind = "float";
+        } else if serial == 8 || serial == 9 {
+            width = 0;
+            kind = "int";
+        } else if serial == 10 || serial == 11 {
+            return sqlite_record_error(
+                &"reserved serial type");
+        } else if serial % 2 == 0 {
+            width = (serial - 12) / 2;
+            kind = "blob";
+        } else {
+            width = (serial - 13) / 2;
+            kind = "text";
+        }
+        if at + width > offset + length {
+            return sqlite_record_error(
+                &"record values overrun record");
+        }
+        var int_value = 0;
+        var float_value: Float = 0.0;
+        var text_value = "";
+        if &kind == &"int" {
+            if serial == 8 {
+                int_value = 0;
+            } else if serial == 9 {
+                int_value = 1;
+            } else {
+                int_value = sqlite_signed_be(data, at, width);
+            }
+        } else if &kind == &"float" {
+            float_value = sqlite_float64be(data, at);
+        } else if &kind == &"text" || &kind == &"blob" {
+            text_value = data.slice(at, at + width);
+        }
+        values.push(SqliteValue {
+            kind: kind, i: int_value, f: float_value,
+            s: text_value
+        });
+        at = at + width;
+        i = i + 1;
+    }
+    if at != offset + length {
+        return sqlite_record_error(
+            &"record has trailing bytes");
+    }
+    return SqliteRecord {
+        ok: true, error: "", serial_types: serial_types,
+        values: values
+    };
+}
+
+// One table-leaf cell: rowid plus its decoded record, with the
+// payload reassembled across overflow pages when it spills.
+struct SqliteCell {
+    ok: Bool,
+    error: String,
+    rowid: Int,
+    payload_length: Int,
+    overflow_page: Int,
+    record: SqliteRecord
+}
+fn sqlite_cell_error(message: &String) -> SqliteCell {
+    return SqliteCell {
+        ok: false, error: message.slice(0, message.len()),
+        rowid: 0, payload_length: 0, overflow_page: 0,
+        record: sqlite_record_error(&"no record")
+    };
+}
+fn sqlite_table_leaf_cell_at(data: &String,
+                             cell_offset: Int) -> SqliteCell {
+    let header = sqlite_parse_header(data);
+    if !header.ok {
+        return sqlite_cell_error(&header.error);
+    }
+    let payload_len = sqlite_varint(data, cell_offset);
+    if !payload_len.ok {
+        return sqlite_cell_error(&"bad payload length varint");
+    }
+    let rowid = sqlite_varint(data,
+        cell_offset + payload_len.length);
+    if !rowid.ok {
+        return sqlite_cell_error(&"bad rowid varint");
+    }
+    let payload_at = cell_offset + payload_len.length
+        + rowid.length;
+    let total = payload_len.value;
+    if total < 0 {
+        return sqlite_cell_error(&"negative payload length");
+    }
+    // Local payload amount for a table-leaf cell (file format
+    // section 1.6): usable size U, X = U-35, and the M/K rule
+    // when the payload spills to overflow pages.
+    let usable = header.page_size - header.reserved_space;
+    let max_local = usable - 35;
+    var local = total;
+    var overflow_page = 0;
+    if total > max_local {
+        let min_local = ((usable - 12) * 32 / 255) - 23;
+        let k = min_local + ((total - min_local) % (usable - 4));
+        if k <= max_local {
+            local = k;
+        } else {
+            local = min_local;
+        }
+    }
+    if payload_at + local > data.len() {
+        return sqlite_cell_error(&"cell payload past end of file");
+    }
+    var payload = data.slice(payload_at, payload_at + local);
+    if total > max_local {
+        if payload_at + local + 4 > data.len() {
+            return sqlite_cell_error(
+                &"missing overflow page pointer");
+        }
+        overflow_page = sqlite_u32be(data, payload_at + local);
+        var remaining = total - local;
+        var steps = 0;
+        var page = overflow_page;
+        while remaining > 0 {
+            steps = steps + 1;
+            if page < 1 || steps > data.len() / header.page_size + 1 {
+                return sqlite_cell_error(
+                    &"overflow chain is broken or loops");
+            }
+            let start = (page - 1) * header.page_size;
+            if start + header.page_size > data.len() {
+                return sqlite_cell_error(
+                    &"overflow page past end of file");
+            }
+            let next_page = sqlite_u32be(data, start);
+            var take = usable - 4;
+            if take > remaining {
+                take = remaining;
+            }
+            payload += data.slice(start + 4, start + 4 + take);
+            remaining = remaining - take;
+            page = next_page;
+            if remaining > 0 && page == 0 {
+                return sqlite_cell_error(
+                    &"overflow chain ends early");
+            }
+        }
+    }
+    let record = sqlite_parse_record(&payload, 0, total);
+    if !record.ok {
+        return sqlite_cell_error(&record.error);
+    }
+    return SqliteCell {
+        ok: true, error: "", rowid: rowid.value,
+        payload_length: total, overflow_page: overflow_page,
+        record: record
+    };
+}
+// All cells of one leaf-table page, in rowid order.
+fn sqlite_table_leaf_cells(data: &String,
+                           page_number: Int) -> List<SqliteCell> {
+    var out: List<SqliteCell> = [];
+    let page = sqlite_parse_page(data, page_number);
+    if !page.ok || page.page_type != 13 {
+        return [];
+    }
+    let pointers = sqlite_cell_pointers(data, page_number);
+    var i = 0;
+    while i < pointers.len() {
+        out.push(sqlite_table_leaf_cell_at(data, pointers[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// Child page numbers of an interior-table page, in key order
+// (rightmost pointer last). Empty for other page types.
+fn sqlite_interior_children(data: &String,
+                            page_number: Int) -> List<Int> {
+    var out: List<Int> = [];
+    let page = sqlite_parse_page(data, page_number);
+    if !page.ok || page.page_type != 5 {
+        return [];
+    }
+    let pointers = sqlite_cell_pointers(data, page_number);
+    var i = 0;
+    while i < pointers.len() {
+        if pointers[i] + 4 <= data.len() {
+            out.push(sqlite_u32be(data, pointers[i]));
+        }
+        i = i + 1;
+    }
+    out.push(page.rightmost_pointer);
+    return out;
+}
+fn sqlite_collect_leaf_pages(data: &String, page_number: Int,
+                             depth: Int,
+                             pages: &mut List<Int>) -> Unit {
+    if depth > 64 || pages.len() > 1000000 {
+        return;
+    }
+    let page = sqlite_parse_page(data, page_number);
+    if !page.ok {
+        return;
+    }
+    if page.page_type == 13 {
+        pages.push(page_number);
+        return;
+    }
+    if page.page_type != 5 {
+        return;
+    }
+    let children = sqlite_interior_children(data, page_number);
+    var i = 0;
+    while i < children.len() {
+        sqlite_collect_leaf_pages(data, children[i], depth + 1,
+            pages);
+        i = i + 1;
+    }
+}
+fn sqlite_clone_cell(cell: &SqliteCell) -> SqliteCell {
+    var serial_types: List<Int> = [];
+    var i = 0;
+    while i < cell.record.serial_types.len() {
+        serial_types.push(cell.record.serial_types[i]);
+        i = i + 1;
+    }
+    var values: List<SqliteValue> = [];
+    i = 0;
+    while i < cell.record.values.len() {
+        values.push(SqliteValue {
+            kind: cell.record.values[i].kind.slice(0,
+                cell.record.values[i].kind.len()),
+            i: cell.record.values[i].i,
+            f: cell.record.values[i].f,
+            s: cell.record.values[i].s.slice(0,
+                cell.record.values[i].s.len())
+        });
+        i = i + 1;
+    }
+    return SqliteCell {
+        ok: cell.ok,
+        error: cell.error.slice(0, cell.error.len()),
+        rowid: cell.rowid,
+        payload_length: cell.payload_length,
+        overflow_page: cell.overflow_page,
+        record: SqliteRecord {
+            ok: cell.record.ok,
+            error: cell.record.error.slice(0,
+                cell.record.error.len()),
+            serial_types: serial_types, values: values
+        }
+    };
+}
+// Every row of the table rooted at `root_page`, in rowid
+// order, walking interior pages as needed.
+fn sqlite_table_rows(data: &String,
+                     root_page: Int) -> List<SqliteCell> {
+    var leaf_pages: List<Int> = [];
+    sqlite_collect_leaf_pages(data, root_page, 0,
+        &mut leaf_pages);
+    var out: List<SqliteCell> = [];
+    var i = 0;
+    while i < leaf_pages.len() {
+        let cells = sqlite_table_leaf_cells(data, leaf_pages[i]);
+        var j = 0;
+        while j < cells.len() {
+            out.push(sqlite_clone_cell(&cells[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Schema entries (type, name, tbl_name, rootpage, sql) from
+// page 1 -- how a reader finds a table's root page.
+fn sqlite_schema_entries(data: &String) -> List<SqliteCell> {
+    return sqlite_table_rows(data, 1);
+}
+// Root page of a table/index by name from the schema, 0 when
+// absent.
+fn sqlite_root_page(data: &String, name: &String) -> Int {
+    let entries = sqlite_schema_entries(data);
+    var i = 0;
+    while i < entries.len() {
+        if entries[i].ok && entries[i].record.values.len() >= 4
+            && &entries[i].record.values[1].s == name {
+            return entries[i].record.values[3].i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}

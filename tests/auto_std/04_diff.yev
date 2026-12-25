@@ -1,0 +1,186 @@
+// Auto-std tests: std/diff.yev vs Python difflib (unified format)
+// and known Levenshtein values. Reference constants are verified
+// in run_auto_std.py.
+import "../../std/diff.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn lines_equal(a: &List<String>, b: &List<String>) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    // Line splitting.
+    check_int(&mut c, &"split empty", diff_split_lines(&"").len(), 0);
+    check_int(&mut c, &"split trailing nl", diff_split_lines(&"a\nb\n").len(), 2);
+    check_int(&mut c, &"split no trailing", diff_split_lines(&"a\nb").len(), 2);
+    check_int(&mut c, &"split blank line", diff_split_lines(&"a\n\nb\n").len(), 3);
+    check_int(&mut c, &"split crlf", diff_split_lines(&"a\r\nb\r\n").len(), 2);
+    check_str(&mut c, &"split crlf content", diff_split_lines(&"a\r\nb")[0].slice(0, 1), &"a");
+    check_str(&mut c, &"join lines", diff_join_lines(&diff_split_lines(&"a\nb\n")), &"a\nb\n");
+
+    // Minimal script + apply round-trip.
+    let a = diff_split_lines(&"one\ntwo\nthree\nfour\n");
+    let b = diff_split_lines(&"one\nTWO\nthree\nfive\nfour\n");
+    let ops = diff_lines(&a, &b);
+    check_int(&mut c, &"ops equal", diff_count_kind(&ops, DIFF_EQUAL), 3);
+    check_int(&mut c, &"ops delete", diff_count_kind(&ops, DIFF_DELETE), 1);
+    check_int(&mut c, &"ops insert", diff_count_kind(&ops, DIFF_INSERT), 2);
+    var applied: List<String> = [];
+    var applied_ok = false;
+    match diff_apply(&a, &ops) {
+        Some(v) => { applied = v; applied_ok = true; },
+        None => { applied_ok = false; }
+    };
+    check(&mut c, &"apply ok", applied_ok && lines_equal(&applied, &b));
+    check_int(&mut c, &"edit distance", diff_edit_distance_lines(&a, &b), 3);
+    check_int(&mut c, &"lcs", diff_lcs_length(&a, &b), 3);
+    check_int(&mut c, &"similarity identical", diff_similarity_milli(&a, &a), 1000);
+    check_int(&mut c, &"similarity half", diff_similarity_milli(&a, &b), 666);
+    // Apply rejects a script that does not match the input.
+    let wrong = diff_split_lines(&"x\ny\n");
+    var wrong_ok = true;
+    match diff_apply(&wrong, &ops) {
+        Some(v) => { wrong_ok = true; },
+        None => { wrong_ok = false; }
+    };
+    check(&mut c, &"apply mismatch rejected", !wrong_ok);
+
+    // Identical and empty diffs.
+    check_str(&mut c, &"unified identical", diff_unified(&a, &a, 3, &"a", &"b"), &"");
+    let empty: List<String> = [];
+    check_int(&mut c, &"diff empty to lines", diff_count_kind(&diff_lines(&empty, &a), DIFF_INSERT), 4);
+    check_int(&mut c, &"diff lines to empty", diff_count_kind(&diff_lines(&a, &empty), DIFF_DELETE), 4);
+
+    // Unified format, byte-identical to difflib for these cases.
+    let u1_a = diff_split_lines(&"a\nb\nc\n");
+    let u1_b = diff_split_lines(&"a\nx\nc\n");
+    check_str(&mut c, &"unified basic", diff_unified(&u1_a, &u1_b, 1, &"a", &"b"),
+        &"--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n");
+    let u2_a = diff_split_lines(&"one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    let u2_b = diff_split_lines(&"one\nTWO\nthree\nfour\nfive\nsix\nseven\n");
+    check_str(&mut c, &"unified context 2", diff_unified(&u2_a, &u2_b, 2, &"a.txt", &"b.txt"),
+        &"--- a.txt\n+++ b.txt\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n");
+    // Pure insertion at the start: range start/count conventions.
+    let u3_b = diff_split_lines(&"new\na\nb\nc\n");
+    check_str(&mut c, &"unified insert head", diff_unified(&u1_a, &u3_b, 3, &"a", &"b"),
+        &"--- a\n+++ b\n@@ -1,3 +1,4 @@\n+new\n a\n b\n c\n");
+    // Two hunks when changes are far apart with small context.
+    var big_a_text = "";
+    var big_b_text = "";
+    var i = 0;
+    while i < 20 {
+        big_a_text = big_a_text + "line" + to_string(i) + "\n";
+        if i == 1 {
+            big_b_text = big_b_text + "CHANGED1\n";
+        } else if i == 18 {
+            big_b_text = big_b_text + "CHANGED18\n";
+        } else {
+            big_b_text = big_b_text + "line" + to_string(i) + "\n";
+        }
+        i = i + 1;
+    }
+    let big_unified = diff_unified_texts(&big_a_text, &big_b_text, 1, &"a", &"b");
+    var hunk_count = 0;
+    var scan = 0;
+    while scan + 1 < big_unified.len() {
+        if big_unified.byte_at(scan) == 64 && big_unified.byte_at(scan + 1) == 64
+            && (scan == 0 || big_unified.byte_at(scan - 1) == 10) {
+            hunk_count = hunk_count + 1;
+        }
+        scan = scan + 1;
+    }
+    check_int(&mut c, &"unified two hunks", hunk_count, 2);
+    check(&mut c, &"unified hunk header 1", diff_unified_texts(&big_a_text, &big_b_text, 1, &"a", &"b").len() > 0);
+
+    // Levenshtein (codepoint-based).
+    check_int(&mut c, &"lev kitten", diff_levenshtein(&"kitten", &"sitting"), 3);
+    check_int(&mut c, &"lev same", diff_levenshtein(&"abc", &"abc"), 0);
+    check_int(&mut c, &"lev empty", diff_levenshtein(&"", &"abc"), 3);
+    check_int(&mut c, &"lev flaw lawn", diff_levenshtein(&"flaw", &"lawn"), 2);
+    check_int(&mut c, &"lev unicode", diff_levenshtein(&"héllo", &"hello"), 1);
+    check_int(&mut c, &"lev arabic", diff_levenshtein(&"سلام", &"سلا"), 1);
+
+    check_int(&mut c, &"common prefix", diff_common_prefix_lines(&a, &b), 1);
+    check_int(&mut c, &"common suffix", diff_common_suffix_lines(&a, &b), 1);
+
+    // Random-ish sweep: apply(diff(a,b), a) == b and the script is
+    // minimal (deletes+inserts == n+m-2*lcs) for generated cases.
+    var sweep_ok = true;
+    var seed = 12345;
+    var trial = 0;
+    while trial < 60 {
+        var xs: List<String> = [];
+        var ys: List<String> = [];
+        var n = 0;
+        while n < 12 {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            if seed % 3 != 0 {
+                xs.push("v" + to_string(seed % 7));
+            }
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            if seed % 3 != 0 {
+                ys.push("v" + to_string(seed % 7));
+            }
+            n = n + 1;
+        }
+        let script = diff_lines(&xs, &ys);
+        var result: List<String> = [];
+        var ok = false;
+        match diff_apply(&xs, &script) {
+            Some(v) => { result = v; ok = true; },
+            None => { ok = false; }
+        };
+        if !ok || !lines_equal(&result, &ys) {
+            sweep_ok = false;
+        }
+        let lcs = diff_lcs_length(&xs, &ys);
+        if diff_edit_distance_lines(&xs, &ys) != xs.len() + ys.len() - 2 * lcs {
+            sweep_ok = false;
+        }
+        trial = trial + 1;
+    }
+    check(&mut c, &"diff sweep apply+minimal", sweep_ok);
+
+    print("diff: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,712 @@
+// YEV DNS engine (written in YEV): real DNS wire format
+// (RFC 1035) -- query building, response parsing with name
+// compression, and a working resolver.
+//
+// Transport is DNS-over-TCP (RFC 1035 4.2.2, two-byte length
+// prefix): the runtime has TCP syscalls but no UDP, so there is
+// no UDP path here and none is faked. TCP also means truncated
+// (TC) answers are not a concern. The resolver address must be
+// "localhost" or a dotted IPv4 literal -- tcp_connect's limit,
+// and the reason this unit exists: resolve a name here, then
+// connect to the A record it returns.
+//
+// Parsed records: A (dotted quad), AAAA (RFC 5952-style text
+// with :: compression), CNAME/NS/PTR (name), MX (preference +
+// name), TXT (character-strings concatenated), SOA (mname,
+// rname and the five counters as text), SRV (priority, weight,
+// port, target as text). Any other type is returned as hex of
+// its raw RDATA so nothing is silently dropped.
+
+const DNS_TYPE_A: Int = 1;
+const DNS_TYPE_NS: Int = 2;
+const DNS_TYPE_CNAME: Int = 5;
+const DNS_TYPE_SOA: Int = 6;
+const DNS_TYPE_PTR: Int = 12;
+const DNS_TYPE_MX: Int = 15;
+const DNS_TYPE_TXT: Int = 16;
+const DNS_TYPE_AAAA: Int = 28;
+const DNS_TYPE_SRV: Int = 33;
+
+const DNS_CLASS_IN: Int = 1;
+const DNS_MAX_MESSAGE: Int = 65535;
+
+fn dns_join_pieces(parts: &List<String>) -> String {
+    var cur: List<String> = [];
+    var i = 0;
+    while i < parts.len() {
+        cur.push(parts[i].slice(0, parts[i].len()));
+        i = i + 1;
+    }
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn dns_u16be(value: Int) -> String {
+    return byte_string((value >> 8) & 255)
+        + byte_string(value & 255);
+}
+fn dns_read_u16(msg: &String, offset: Int) -> Int {
+    return (msg.byte_at(offset) << 8) + msg.byte_at(offset + 1);
+}
+fn dns_read_u32(msg: &String, offset: Int) -> Int {
+    return (msg.byte_at(offset) << 24)
+        + (msg.byte_at(offset + 1) << 16)
+        + (msg.byte_at(offset + 2) << 8)
+        + msg.byte_at(offset + 3);
+}
+
+// A name we are willing to put on the wire: labels of 1..63
+// letters/digits/hyphen/underscore, total wire length <= 255,
+// one optional trailing dot. "." (the root) is valid.
+fn dns_validate_name(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 254 {
+        return false;
+    }
+    if &name.slice(0, name.len()) == &"." {
+        return true;
+    }
+    var label_start = 0;
+    var wire_len = 1;
+    var i = 0;
+    while i <= name.len() {
+        if i == name.len() || name.byte_at(i) == 46 {
+            let label_len = i - label_start;
+            if label_len == 0 {
+                // Only the empty label after a trailing dot.
+                if i != name.len() || i == 0 {
+                    return false;
+                }
+            } else {
+                if label_len > 63 {
+                    return false;
+                }
+                if name.byte_at(label_start) == 45
+                    || name.byte_at(i - 1) == 45 {
+                    return false;
+                }
+                wire_len = wire_len + label_len + 1;
+            }
+            label_start = i + 1;
+        } else {
+            let b = name.byte_at(i);
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95;
+            if !ok {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return wire_len <= 255;
+}
+// Wire form of a name (length-prefixed labels, zero terminator),
+// "" when invalid.
+fn dns_encode_name(name: &String) -> String {
+    if !dns_validate_name(name) {
+        return "";
+    }
+    if &name.slice(0, name.len()) == &"." {
+        return byte_string(0);
+    }
+    var pieces: List<String> = [];
+    var label_start = 0;
+    var i = 0;
+    while i <= name.len() {
+        if i == name.len() || name.byte_at(i) == 46 {
+            if i > label_start {
+                pieces.push(byte_string(i - label_start));
+                pieces.push(name.slice(label_start, i));
+            }
+            label_start = i + 1;
+        }
+        i = i + 1;
+    }
+    pieces.push(byte_string(0));
+    return dns_join_pieces(&pieces);
+}
+// A one-question query. Recursion-desired is set when `rd`.
+// "" when the name or type is invalid.
+fn dns_build_query_flags(id: Int, name: &String, qtype: Int,
+                         rd: Bool) -> String {
+    let wire_name = dns_encode_name(name);
+    if wire_name.len() == 0 || qtype < 1 || qtype > 65535 {
+        return "";
+    }
+    let flags = if rd { 256 } else { 0 };
+    return dns_u16be(id & 65535) + dns_u16be(flags)
+        + dns_u16be(1) + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(0) + wire_name + dns_u16be(qtype)
+        + dns_u16be(DNS_CLASS_IN);
+}
+fn dns_build_query(id: Int, name: &String, qtype: Int) -> String {
+    return dns_build_query_flags(id, name, qtype, true);
+}
+
+// ---- parsing ----
+
+struct DnsNameResult {
+    ok: Bool,
+    name: String,
+    next_offset: Int,
+    error: String
+}
+fn dns_name_error(message: &String) -> DnsNameResult {
+    return DnsNameResult {
+        ok: false, name: "", next_offset: 0,
+        error: message.slice(0, message.len())
+    };
+}
+// Decode a possibly-compressed name at `offset`. next_offset is
+// where the field after the name starts in the original stream
+// (after the first pointer, when one was followed). Pointer
+// loops, pointers out of range, reserved label types and
+// overlong names are rejected, never followed forever.
+fn dns_parse_name(msg: &String, offset: Int) -> DnsNameResult {
+    if offset < 0 || offset >= msg.len() {
+        return dns_name_error(&"name offset out of range");
+    }
+    var labels: List<String> = [];
+    var pos = offset;
+    var next_offset = 0 - 1;
+    var jumps = 0;
+    var total = 0;
+    loop {
+        if pos >= msg.len() {
+            return dns_name_error(&"name runs past end of message");
+        }
+        let len = msg.byte_at(pos);
+        if len == 0 {
+            if next_offset < 0 {
+                next_offset = pos + 1;
+            }
+            var name = "";
+            var i = 0;
+            while i < labels.len() {
+                if i > 0 {
+                    name += ".";
+                }
+                name += labels[i].slice(0, labels[i].len());
+                i = i + 1;
+            }
+            if labels.len() == 0 {
+                name = ".";
+            }
+            return DnsNameResult {
+                ok: true, name: name, next_offset: next_offset,
+                error: ""
+            };
+        }
+        if (len & 192) == 192 {
+            if pos + 1 >= msg.len() {
+                return dns_name_error(&"truncated compression pointer");
+            }
+            let target = ((len & 63) << 8) + msg.byte_at(pos + 1);
+            if next_offset < 0 {
+                next_offset = pos + 2;
+            }
+            jumps = jumps + 1;
+            if jumps > 32 {
+                return dns_name_error(&"compression pointer loop");
+            }
+            if target >= msg.len() {
+                return dns_name_error(&"compression pointer out of range");
+            }
+            pos = target;
+        } else if (len & 192) != 0 {
+            return dns_name_error(&"reserved label type");
+        } else {
+            if pos + 1 + len > msg.len() {
+                return dns_name_error(&"label runs past end of message");
+            }
+            total = total + len + 1;
+            if total > 255 {
+                return dns_name_error(&"name too long");
+            }
+            labels.push(msg.slice(pos + 1, pos + 1 + len));
+            pos = pos + 1 + len;
+        }
+    }
+    return dns_name_error(&"name parsing failed");
+}
+
+struct DnsRecord {
+    name: String,
+    rtype: Int,
+    rclass: Int,
+    ttl: Int,
+    rdata: String,
+    preference: Int
+}
+struct DnsMessage {
+    ok: Bool,
+    error: String,
+    id: Int,
+    is_response: Bool,
+    opcode: Int,
+    authoritative: Bool,
+    truncated: Bool,
+    recursion_desired: Bool,
+    recursion_available: Bool,
+    rcode: Int,
+    question_name: String,
+    question_type: Int,
+    answers: List<DnsRecord>,
+    authorities: List<DnsRecord>,
+    additionals: List<DnsRecord>
+}
+fn dns_message_error(message: &String) -> DnsMessage {
+    return DnsMessage {
+        ok: false, error: message.slice(0, message.len()),
+        id: 0, is_response: false, opcode: 0,
+        authoritative: false, truncated: false,
+        recursion_desired: false, recursion_available: false,
+        rcode: 0, question_name: "", question_type: 0,
+        answers: [], authorities: [], additionals: []
+    };
+}
+fn dns_hex(data: &String) -> String {
+    let digits = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < data.len() {
+        let b = data.byte_at(i);
+        pieces.push(digits.slice(b >> 4, (b >> 4) + 1)
+            + digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+fn dns_hex_group(value: Int) -> String {
+    if value == 0 {
+        return "0";
+    }
+    let digits = "0123456789abcdef";
+    var out = "";
+    var v = value;
+    while v > 0 {
+        out = digits.slice(v & 15, (v & 15) + 1) + out;
+        v = v >> 4;
+    }
+    return out;
+}
+// IPv6 text with the longest run of >= 2 zero groups folded to
+// "::" (RFC 5952 section 4.2; a single zero group is not).
+fn dns_format_aaaa(rdata: &String) -> String {
+    var groups: List<Int> = [];
+    var i = 0;
+    while i < 8 {
+        groups.push(dns_read_u16(rdata, i * 2));
+        i = i + 1;
+    }
+    var best_start = 0 - 1;
+    var best_len = 0;
+    var run_start = 0 - 1;
+    var run_len = 0;
+    i = 0;
+    while i < 8 {
+        if groups[i] == 0 {
+            if run_start < 0 {
+                run_start = i;
+                run_len = 1;
+            } else {
+                run_len = run_len + 1;
+            }
+            if run_len > best_len {
+                best_len = run_len;
+                best_start = run_start;
+            }
+        } else {
+            run_start = 0 - 1;
+            run_len = 0;
+        }
+        i = i + 1;
+    }
+    if best_len < 2 {
+        best_start = 0 - 1;
+    }
+    var out = "";
+    i = 0;
+    while i < 8 {
+        if i == best_start {
+            out += "::";
+            i = i + best_len;
+        } else {
+            if i > 0 && !(best_start >= 0
+                && i == best_start + best_len) {
+                out += ":";
+            }
+            out += dns_hex_group(groups[i]);
+            i = i + 1;
+        }
+    }
+    if out.len() == 0 {
+        return "::";
+    }
+    return out;
+}
+// Format one record's RDATA. Returns ok=false via the record's
+// rdata being "" only when the caller checks `valid` -- YEV has
+// no tuple returns, so this packs into DnsNameResult: name is
+// the formatted rdata, next_offset carries the MX preference.
+fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
+                    rdlen: Int) -> DnsNameResult {
+    let end = offset + rdlen;
+    if rtype == DNS_TYPE_A {
+        if rdlen != 4 {
+            return dns_name_error(&"bad A record length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(msg.byte_at(offset)) + "."
+                + to_string(msg.byte_at(offset + 1)) + "."
+                + to_string(msg.byte_at(offset + 2)) + "."
+                + to_string(msg.byte_at(offset + 3)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_AAAA {
+        if rdlen != 16 {
+            return dns_name_error(&"bad AAAA record length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: dns_format_aaaa(&msg.slice(offset, end)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_CNAME || rtype == DNS_TYPE_NS
+        || rtype == DNS_TYPE_PTR {
+        let parsed = dns_parse_name(msg, offset);
+        if !parsed.ok {
+            return dns_name_error(&parsed.error);
+        }
+        return DnsNameResult {
+            ok: true, name: parsed.name.slice(0, parsed.name.len()), next_offset: 0 - 1,
+            error: ""
+        };
+    }
+    if rtype == DNS_TYPE_MX {
+        if rdlen < 3 {
+            return dns_name_error(&"bad MX record length");
+        }
+        let parsed = dns_parse_name(msg, offset + 2);
+        if !parsed.ok {
+            return dns_name_error(&parsed.error);
+        }
+        return DnsNameResult {
+            ok: true, name: parsed.name.slice(0, parsed.name.len()),
+            next_offset: dns_read_u16(msg, offset), error: ""
+        };
+    }
+    if rtype == DNS_TYPE_TXT {
+        var pieces: List<String> = [];
+        var pos = offset;
+        while pos < end {
+            let slen = msg.byte_at(pos);
+            if pos + 1 + slen > end {
+                return dns_name_error(&"TXT string overruns record");
+            }
+            pieces.push(msg.slice(pos + 1, pos + 1 + slen));
+            pos = pos + 1 + slen;
+        }
+        return DnsNameResult {
+            ok: true, name: dns_join_pieces(&pieces),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_SOA {
+        let mname = dns_parse_name(msg, offset);
+        if !mname.ok {
+            return dns_name_error(&mname.error);
+        }
+        let rname = dns_parse_name(msg, mname.next_offset);
+        if !rname.ok {
+            return dns_name_error(&rname.error);
+        }
+        let nums = rname.next_offset;
+        if nums + 20 > end {
+            return dns_name_error(&"bad SOA record length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: mname.name.slice(0, mname.name.len()) + " "
+                + rname.name.slice(0, rname.name.len()) + " "
+                + to_string(dns_read_u32(msg, nums)) + " "
+                + to_string(dns_read_u32(msg, nums + 4)) + " "
+                + to_string(dns_read_u32(msg, nums + 8)) + " "
+                + to_string(dns_read_u32(msg, nums + 12)) + " "
+                + to_string(dns_read_u32(msg, nums + 16)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_SRV {
+        if rdlen < 7 {
+            return dns_name_error(&"bad SRV record length");
+        }
+        let parsed = dns_parse_name(msg, offset + 6);
+        if !parsed.ok {
+            return dns_name_error(&parsed.error);
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(dns_read_u16(msg, offset)) + " "
+                + to_string(dns_read_u16(msg, offset + 2)) + " "
+                + to_string(dns_read_u16(msg, offset + 4)) + " "
+                + parsed.name.slice(0, parsed.name.len()),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    return DnsNameResult {
+        ok: true, name: dns_hex(&msg.slice(offset, end)),
+        next_offset: 0 - 1, error: ""
+    };
+}
+struct DnsSection {
+    ok: Bool,
+    error: String,
+    records: List<DnsRecord>,
+    next_offset: Int
+}
+fn dns_parse_section(msg: &String, offset: Int,
+                     count: Int) -> DnsSection {
+    var records: List<DnsRecord> = [];
+    var pos = offset;
+    var i = 0;
+    while i < count {
+        let owner = dns_parse_name(msg, pos);
+        if !owner.ok {
+            return DnsSection {
+                ok: false,
+                error: owner.error.slice(0, owner.error.len()),
+                records: [], next_offset: pos
+            };
+        }
+        pos = owner.next_offset;
+        if pos + 10 > msg.len() {
+            return DnsSection {
+                ok: false, error: "truncated resource record",
+                records: [], next_offset: pos
+            };
+        }
+        let rtype = dns_read_u16(msg, pos);
+        let rclass = dns_read_u16(msg, pos + 2);
+        let ttl = dns_read_u32(msg, pos + 4);
+        let rdlen = dns_read_u16(msg, pos + 8);
+        pos = pos + 10;
+        if pos + rdlen > msg.len() {
+            return DnsSection {
+                ok: false, error: "rdata runs past end of message",
+                records: [], next_offset: pos
+            };
+        }
+        let formatted = dns_format_rdata(msg, rtype, pos, rdlen);
+        if !formatted.ok {
+            return DnsSection {
+                ok: false,
+                error: formatted.error.slice(0,
+                    formatted.error.len()),
+                records: [], next_offset: pos
+            };
+        }
+        records.push(DnsRecord {
+            name: owner.name.slice(0, owner.name.len()),
+            rtype: rtype, rclass: rclass,
+            ttl: ttl,
+            rdata: formatted.name.slice(0, formatted.name.len()),
+            preference: formatted.next_offset
+        });
+        pos = pos + rdlen;
+        i = i + 1;
+    }
+    return DnsSection {
+        ok: true, error: "", records: records, next_offset: pos
+    };
+}
+// Parse a whole DNS message (query or response).
+fn dns_parse_message(msg: &String) -> DnsMessage {
+    if msg.len() < 12 {
+        return dns_message_error(&"message shorter than DNS header");
+    }
+    let flags = dns_read_u16(msg, 2);
+    let qd = dns_read_u16(msg, 4);
+    let an = dns_read_u16(msg, 6);
+    let ns = dns_read_u16(msg, 8);
+    let ar = dns_read_u16(msg, 10);
+    var pos = 12;
+    var question_name = "";
+    var question_type = 0;
+    var q = 0;
+    while q < qd {
+        let parsed = dns_parse_name(msg, pos);
+        if !parsed.ok {
+            return dns_message_error(&parsed.error);
+        }
+        pos = parsed.next_offset;
+        if pos + 4 > msg.len() {
+            return dns_message_error(&"truncated question");
+        }
+        if q == 0 {
+            question_name = parsed.name;
+            question_type = dns_read_u16(msg, pos);
+        }
+        pos = pos + 4;
+        q = q + 1;
+    }
+    let answers = dns_parse_section(msg, pos, an);
+    if !answers.ok {
+        return dns_message_error(&answers.error);
+    }
+    let authorities = dns_parse_section(msg,
+        answers.next_offset, ns);
+    if !authorities.ok {
+        return dns_message_error(&authorities.error);
+    }
+    let additionals = dns_parse_section(msg,
+        authorities.next_offset, ar);
+    if !additionals.ok {
+        return dns_message_error(&additionals.error);
+    }
+    return DnsMessage {
+        ok: true, error: "",
+        id: dns_read_u16(msg, 0),
+        is_response: (flags & 32768) != 0,
+        opcode: (flags >> 11) & 15,
+        authoritative: (flags & 1024) != 0,
+        truncated: (flags & 512) != 0,
+        recursion_desired: (flags & 256) != 0,
+        recursion_available: (flags & 128) != 0,
+        rcode: flags & 15,
+        question_name: question_name,
+        question_type: question_type,
+        answers: answers.records,
+        authorities: authorities.records,
+        additionals: additionals.records
+    };
+}
+fn dns_rcode_name(rcode: Int) -> String {
+    if rcode == 0 { return "NOERROR"; }
+    if rcode == 1 { return "FORMERR"; }
+    if rcode == 2 { return "SERVFAIL"; }
+    if rcode == 3 { return "NXDOMAIN"; }
+    if rcode == 4 { return "NOTIMP"; }
+    if rcode == 5 { return "REFUSED"; }
+    return "RCODE" + to_string(rcode);
+}
+fn dns_type_name(rtype: Int) -> String {
+    if rtype == DNS_TYPE_A { return "A"; }
+    if rtype == DNS_TYPE_NS { return "NS"; }
+    if rtype == DNS_TYPE_CNAME { return "CNAME"; }
+    if rtype == DNS_TYPE_SOA { return "SOA"; }
+    if rtype == DNS_TYPE_PTR { return "PTR"; }
+    if rtype == DNS_TYPE_MX { return "MX"; }
+    if rtype == DNS_TYPE_TXT { return "TXT"; }
+    if rtype == DNS_TYPE_AAAA { return "AAAA"; }
+    if rtype == DNS_TYPE_SRV { return "SRV"; }
+    return "TYPE" + to_string(rtype);
+}
+// First A answer as a dotted quad, "" when there is none.
+fn dns_first_a(message: &DnsMessage) -> String {
+    var i = 0;
+    while i < message.answers.len() {
+        if message.answers[i].rtype == DNS_TYPE_A {
+            return message.answers[i].rdata.slice(0,
+                message.answers[i].rdata.len());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---- resolver over TCP ----
+
+// Resolve one name/type against a DNS server over TCP. The
+// response must carry our id and be marked a response; anything
+// else is an error, never a guessed answer.
+fn dns_resolve(server: &String, port: Int, name: &String,
+               qtype: Int, id: Int) -> DnsMessage {
+    let query = dns_build_query(id, name, qtype);
+    if query.len() == 0 {
+        return dns_message_error(&"invalid name or query type");
+    }
+    let fd: Int = tcp_connect(server, port);
+    if fd < 0 {
+        return dns_message_error(&"connect failed");
+    }
+    let framed = dns_u16be(query.len()) + query;
+    if !tcp_send(fd, &framed) {
+        tcp_close(fd);
+        return dns_message_error(&"send failed");
+    }
+    var buffer = "";
+    var wanted = 0 - 1;
+    var done = false;
+    while !done {
+        if wanted >= 0 && buffer.len() >= 2 + wanted {
+            done = true;
+        } else {
+            let chunk: String = tcp_recv(fd);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                buffer += chunk;
+                if wanted < 0 && buffer.len() >= 2 {
+                    wanted = dns_read_u16(&buffer, 0);
+                    if wanted < 12 || wanted > DNS_MAX_MESSAGE {
+                        tcp_close(fd);
+                        return dns_message_error(
+                            &"implausible response length");
+                    }
+                }
+            }
+        }
+    }
+    tcp_close(fd);
+    if wanted < 0 || buffer.len() < 2 + wanted {
+        return dns_message_error(&"incomplete response");
+    }
+    let message = dns_parse_message(&buffer.slice(2, 2 + wanted));
+    if !message.ok {
+        return dns_message_error(&message.error);
+    }
+    if message.id != (id & 65535) {
+        return dns_message_error(&"response id mismatch");
+    }
+    if !message.is_response {
+        return dns_message_error(&"message is not a response");
+    }
+    return message;
+}
+// All A answers for a name from a server on the standard port,
+// empty when resolution fails for any reason (use dns_resolve
+// when the reason matters).
+fn dns_resolve_a(server: &String, name: &String) -> List<String> {
+    let id = time_ms() & 65535;
+    let message = dns_resolve(server, 53, name, DNS_TYPE_A, id);
+    var out: List<String> = [];
+    if !message.ok || message.rcode != 0 {
+        return [];
+    }
+    var i = 0;
+    while i < message.answers.len() {
+        if message.answers[i].rtype == DNS_TYPE_A {
+            out.push(message.answers[i].rdata.slice(0,
+                message.answers[i].rdata.len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}

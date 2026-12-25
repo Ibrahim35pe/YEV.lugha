@@ -1,0 +1,206 @@
+// Auto2-std tests: std/yaml.yev (YAML 1.2 core schema subset;
+// values cross-checked against PyYAML where the schemas agree,
+// in run_auto2_std.py).
+import "../../std/yaml.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+
+fn ydoc(s: &String) -> YamlValue {
+    return match yaml_parse(s) {
+        Ok(v) => v,
+        Err(e) => yaml_null(),
+    };
+}
+
+fn ypath_str(doc: &YamlValue, path: &String) -> String {
+    var value = yaml_string(&"<missing>");
+    match yaml_get_path(doc, path) {
+        Some(v) => {
+            value = v;
+        },
+        None => {
+            value = yaml_string(&"<missing>");
+        },
+    };
+    return match yaml_as_string(&value) {
+        Some(s) => s,
+        None => "<not-string>",
+    };
+}
+
+fn ypath_int(doc: &YamlValue, path: &String) -> Int {
+    var value = yaml_int(0 - 999999);
+    match yaml_get_path(doc, path) {
+        Some(v) => {
+            value = v;
+        },
+        None => {
+            value = yaml_int(0 - 999999);
+        },
+    };
+    return match yaml_as_int(&value) {
+        Some(n) => n,
+        None => 0 - 999999,
+    };
+}
+
+fn ypath_kind(doc: &YamlValue, path: &String) -> String {
+    var value = yaml_null();
+    match yaml_get_path(doc, path) {
+        Some(v) => {
+            value = v;
+        },
+        None => {
+            return "<missing>";
+        },
+    };
+    return yaml_kind_name(value.kind);
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let doc_text = "# comment\n" + "name: test\n" + "count: 42\n" + "negative: -7\n" + "hex: 0x1F\n" + "octal: 0o17\n" + "grouped: 1_000\n" + "ratio: 1.5\n" + "exp: 1e6\n" + "half: .5\n" + "enabled: true\n" + "disabled: False\n" + "nothing: ~\n" + "also_nothing:\n" + "word: yes\n" + "quoted: \"42\"\n" + "single: 'it''s'\n" + "url: http://example.com/x\n" + "tags:\n" + "  - alpha\n" + "  - beta\n" + "owner:\n" + "  city: Cairo\n" + "  age: 30\n" + "flow: [1, two, [3], {k: v}]\n" + "flowmap: {a: 1, b: [2, 3]}\n";
+    check(&mut c, &"yaml doc valid", yaml_is_valid(&doc_text));
+    let doc = ydoc(&doc_text);
+    check_str(&mut c, &"yaml name", ypath_str(&doc, &"name"), &"test");
+    check(&mut c, &"yaml count", ypath_int(&doc, &"count") == 42);
+    check(&mut c, &"yaml negative", ypath_int(&doc, &"negative") == 0 - 7);
+    check(&mut c, &"yaml hex", ypath_int(&doc, &"hex") == 31);
+    check(&mut c, &"yaml octal 0o", ypath_int(&doc, &"octal") == 15);
+    check(&mut c, &"yaml grouped", ypath_int(&doc, &"grouped") == 1000);
+    check_str(&mut c, &"yaml float kind", ypath_kind(&doc, &"ratio"), &"float");
+    check_str(&mut c, &"yaml exp float kind", ypath_kind(&doc, &"exp"), &"float");
+    check_str(&mut c, &"yaml bool kind", ypath_kind(&doc, &"enabled"), &"bool");
+    check_str(&mut c, &"yaml null kind", ypath_kind(&doc, &"nothing"), &"null");
+    check_str(&mut c, &"yaml empty null kind", ypath_kind(&doc, &"also_nothing"), &"null");
+    // YAML 1.2 core: yes is a plain string (PyYAML 1.1: boolean).
+    check_str(&mut c, &"yaml yes is string", ypath_str(&doc, &"word"), &"yes");
+    check_str(&mut c, &"yaml quoted stays string", ypath_str(&doc, &"quoted"), &"42");
+    check_str(&mut c, &"yaml single quote escape", ypath_str(&doc, &"single"), &"it's");
+    check_str(&mut c, &"yaml url plain", ypath_str(&doc, &"url"), &"http://example.com/x");
+    check_str(&mut c, &"yaml seq item", ypath_str(&doc, &"tags.1"), &"beta");
+    check_str(&mut c, &"yaml nested map", ypath_str(&doc, &"owner.city"), &"Cairo");
+    check(&mut c, &"yaml flow int", ypath_int(&doc, &"flow.0") == 1);
+    check_str(&mut c, &"yaml flow nested map", ypath_str(&doc, &"flow.3.k"), &"v");
+    check(&mut c, &"yaml flowmap list", ypath_int(&doc, &"flowmap.b.1") == 3);
+    check(&mut c, &"yaml keys count", yaml_keys(&doc).len() == 21);
+    // Sequences of mappings, nested sequences, same-indent seq.
+    let seq_doc = ydoc(&"items:\n  - name: first\n    qty: 1\n  - name: second\n    qty: 2\nmatrix:\n  - - 1\n    - 2\n  - - 3\nsame:\n- a\n- b\n");
+    check_str(&mut c, &"yaml seq of maps", ypath_str(&seq_doc, &"items.1.name"), &"second");
+    check(&mut c, &"yaml seq of maps int", ypath_int(&seq_doc, &"items.0.qty") == 1);
+    check(&mut c, &"yaml nested seq", ypath_int(&seq_doc, &"matrix.0.1") == 2);
+    check_str(&mut c, &"yaml same-indent seq", ypath_str(&seq_doc, &"same.0"), &"a");
+    // Block scalars.
+    let block_doc = ydoc(&"literal: |\n  line1\n  line2\nfolded: >\n  folded\n  text\n\n  para\nstripped: |-\n  x\nkept: >+\n  y\n\n\nnext: 1\n");
+    check_str(&mut c, &"yaml literal block", ypath_str(&block_doc, &"literal"), &"line1\nline2\n");
+    check_str(&mut c, &"yaml folded block", ypath_str(&block_doc, &"folded"), &"folded text\npara\n");
+    check_str(&mut c, &"yaml strip chomp", ypath_str(&block_doc, &"stripped"), &"x");
+    check_str(&mut c, &"yaml keep chomp", ypath_str(&block_doc, &"kept"), &"y\n\n\n");
+    check(&mut c, &"yaml after block", ypath_int(&block_doc, &"next") == 1);
+    // Anchors, aliases, merge keys, tags.
+    let anchor_doc = ydoc(&"base: &base\n  x: 1\n  y: 2\nderived:\n  <<: *base\n  y: 3\nref: *base\nnum: &n 7\ncopy: *n\nforced: !!str 123\n");
+    check(&mut c, &"yaml merge inherited", ypath_int(&anchor_doc, &"derived.x") == 1);
+    check(&mut c, &"yaml merge overridden", ypath_int(&anchor_doc, &"derived.y") == 3);
+    check(&mut c, &"yaml alias map", ypath_int(&anchor_doc, &"ref.x") == 1);
+    check(&mut c, &"yaml alias scalar", ypath_int(&anchor_doc, &"copy") == 7);
+    check_str(&mut c, &"yaml !!str tag", ypath_str(&anchor_doc, &"forced"), &"123");
+    // Quoted escapes, comments, plain folding, explicit key.
+    let misc = ydoc(&"esc: \"tab\\there \\u00e9\"\nplain: value # comment\nhash: a#b\nlong: a long\n  continuation here\nother: 2\n");
+    check_str(&mut c, &"yaml double quote escapes", ypath_str(&misc, &"esc"), &"tab\there é");
+    check_str(&mut c, &"yaml comment stripped", ypath_str(&misc, &"plain"), &"value");
+    check_str(&mut c, &"yaml hash in plain", ypath_str(&misc, &"hash"), &"a#b");
+    check_str(&mut c, &"yaml plain folding", ypath_str(&misc, &"long"), &"a long continuation here");
+    let explicit = ydoc(&"? complex key\n: value\n");
+    check_str(&mut c, &"yaml explicit key", ypath_str(&explicit, &"complex key"), &"value");
+    let int_keys = ydoc(&"1: one\n2: two\n");
+    check_str(&mut c, &"yaml int key path", ypath_str(&int_keys, &"1"), &"one");
+    // Special floats and scalar documents.
+    let specials = ydoc(&"inf: .inf\nninf: -.inf\nnan: .nan\n");
+    check_str(&mut c, &"yaml inf kind", ypath_kind(&specials, &"inf"), &"float");
+    check_str(&mut c, &"yaml scalar doc", match yaml_as_string(&ydoc(&"just words\n")) {
+    Some(s) => s,
+    None => "<not-string>",
+}, &"just words");
+    check(&mut c, &"yaml int doc", match yaml_as_int(&ydoc(&"42\n")) {
+    Some(n) => n == 42,
+    None => false,
+});
+    check(&mut c, &"yaml empty doc is null", yaml_is_null(&ydoc(&"")));
+    check_str(&mut c, &"yaml flow doc kind", yaml_kind_name(ydoc(&"[1, 2]\n").kind), &"sequence");
+    // Multi-document streams.
+    var docs: List<YamlValue> = [];
+    match yaml_parse_all(&"---\na: 1\n---\n- x\n- y\n...\n") {
+        Ok(v) => {
+            docs = v;
+        },
+        Err(e) => {
+            docs = [];
+        },
+    };
+    check(&mut c, &"yaml parse_all count", docs.len() == 2);
+    if docs.len() == 2 {
+        check(&mut c, &"yaml parse_all first", ypath_int(&docs[0], &"a") == 1);
+        check_str(&mut c, &"yaml parse_all second", ypath_str(&docs[1], &"1"), &"y");
+    }
+    check(&mut c, &"yaml single parse rejects multi", !yaml_is_valid(&"---\na: 1\n---\nb: 2\n"));
+    // Invalid documents.
+    let bad_docs: List<String> = ["a: 1\na: 2\n", "a:\n\tb: 1\n", "a: [1,\n", "a: *missing\n", "a: \"bad\\q\"\n", "- a\nb: 1\n", "a: 1\n b: 2\n", "a: {k: v, k: w}\n", "a: [,]\n", "%YAML 1.2\n---\na: 1\n", "a: !!timestamp 2026-12-25\n", "a: 99999999999999999999999\n"];
+    var bi = 0;
+    while bi < bad_docs.len() {
+        check(&mut c, &"yaml invalid doc", !yaml_is_valid(&bad_docs[bi]));
+        bi = bi + 1;
+    }
+    // Dump and round-trip.
+    var built = yaml_map();
+    yaml_map_put(&mut built, &"name", yaml_string(&"test"));
+    yaml_map_put(&mut built, &"count", yaml_int(42));
+    yaml_map_put(&mut built, &"ratio", yaml_float(1.5));
+    yaml_map_put(&mut built, &"word", yaml_string(&"yes"));
+    yaml_map_put(&mut built, &"numstr", yaml_string(&"42"));
+    var tags = yaml_seq();
+    yaml_seq_push(&mut tags, yaml_string(&"a"));
+    yaml_seq_push(&mut tags, yaml_string(&"b c"));
+    yaml_map_put(&mut built, &"tags", tags);
+    var owner = yaml_map();
+    yaml_map_put(&mut owner, &"city", yaml_string(&"Cairo"));
+    yaml_map_put(&mut built, &"owner", owner);
+    yaml_map_put(&mut built, &"empty_list", yaml_seq());
+    yaml_map_put(&mut built, &"nothing", yaml_null());
+    let dumped = yaml_dump(&built);
+    check_str(&mut c, &"yaml dump canonical", dumped.slice(0, dumped.len()), &"name: test\ncount: 42\nratio: 1.5\nword: yes\nnumstr: \"42\"\ntags:\n  - a\n  - b c\nowner:\n  city: Cairo\nempty_list: []\nnothing: null\n");
+    check(&mut c, &"yaml dump round-trip equals", yaml_equals(&ydoc(&dumped), &built));
+    check(&mut c, &"yaml parsed dump round-trip", yaml_equals(&ydoc(&yaml_dump(&doc)), &doc));
+    check(&mut c, &"yaml seq-of-maps dump round-trip", yaml_equals(&ydoc(&yaml_dump(&seq_doc)), &seq_doc));
+    check_str(&mut c, &"yaml dump scalar", yaml_dump(&yaml_int(7)), &"7\n");
+    check_str(&mut c, &"yaml dump string needing quotes", yaml_dump(&yaml_string(&"a: b")), &"\"a: b\"\n");
+    print("passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

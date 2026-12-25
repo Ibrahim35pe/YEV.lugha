@@ -4951,3 +4951,305 @@ fn mui_classify_gesture(dx_dp: Int, dy_dp: Int, duration_ms: Int,
     }
     return MUI_GESTURE_SWIPE_DOWN;
 }
+
+// ---- Sectioned virtual list + virtual grid window ----
+// mui_lazy_list virtualizes uniform rows inside the node tree.
+// Real phone lists are sectioned (contacts, settings, chats by
+// day) with a header per section that sticks to the top while
+// its section scrolls under it and is pushed off by the next
+// header. MuiSectionList is that engine as a pure model: rows
+// (headers + items) are flattened once with prefix-sum tops,
+// window/sticky/ensure-visible queries are binary searches, and
+// only the window needs materializing. mui_vgrid_window does
+// the same arithmetic for a uniform-cell grid (photo galleries).
+
+struct MuiSectionList {
+    section_counts: List<Int>,
+    header_h: Int,
+    item_h: Int,
+    viewport_h: Int,
+    scroll: Int,
+    overscan: Int,
+    row_tops: List<Int>,
+    row_section: List<Int>,
+    row_item: List<Int>,
+    total_h: Int
+}
+fn mui_sections_rebuild(sl: &mut MuiSectionList) -> Unit {
+    var tops: List<Int> = [];
+    var sections: List<Int> = [];
+    var items: List<Int> = [];
+    var y = 0;
+    var s = 0;
+    while s < sl.section_counts.len() {
+        if sl.section_counts[s] < 0 {
+            sl.section_counts[s] = 0;
+        }
+        tops.push(y);
+        sections.push(s);
+        items.push(0 - 1);
+        y = y + sl.header_h;
+        var i = 0;
+        while i < sl.section_counts[s] {
+            tops.push(y);
+            sections.push(s);
+            items.push(i);
+            y = y + sl.item_h;
+            i = i + 1;
+        }
+        s = s + 1;
+    }
+    sl.row_tops = tops;
+    sl.row_section = sections;
+    sl.row_item = items;
+    sl.total_h = y;
+    let max_scroll = mui_sections_max_scroll(sl);
+    if sl.scroll > max_scroll {
+        sl.scroll = max_scroll;
+    }
+    if sl.scroll < 0 {
+        sl.scroll = 0;
+    }
+}
+fn mui_sections_new(section_counts: &List<Int>, header_h: Int,
+                    item_h: Int, viewport_h: Int,
+                    overscan: Int) -> MuiSectionList {
+    var counts: List<Int> = [];
+    var i = 0;
+    while i < section_counts.len() {
+        counts.push(section_counts[i]);
+        i = i + 1;
+    }
+    var sl = MuiSectionList {
+        section_counts: counts,
+        header_h: mui_max(header_h, 1),
+        item_h: mui_max(item_h, 1),
+        viewport_h: mui_max(viewport_h, 0),
+        scroll: 0,
+        overscan: mui_max(overscan, 0),
+        row_tops: [], row_section: [], row_item: [], total_h: 0
+    };
+    mui_sections_rebuild(&mut sl);
+    return sl;
+}
+fn mui_sections_row_count(sl: &MuiSectionList) -> Int {
+    return sl.row_tops.len();
+}
+fn mui_sections_total_height(sl: &MuiSectionList) -> Int {
+    return sl.total_h;
+}
+fn mui_sections_max_scroll(sl: &MuiSectionList) -> Int {
+    return mui_max(sl.total_h - sl.viewport_h, 0);
+}
+fn mui_sections_set_scroll(sl: &mut MuiSectionList,
+                           scroll: Int) -> Int {
+    sl.scroll = mui_clamp(scroll, 0,
+                          mui_sections_max_scroll(sl));
+    return sl.scroll;
+}
+fn mui_sections_row_height(sl: &MuiSectionList,
+                           row: Int) -> Int {
+    if row < 0 || row >= sl.row_tops.len() {
+        return 0;
+    }
+    if sl.row_item[row] < 0 {
+        return sl.header_h;
+    }
+    return sl.item_h;
+}
+fn mui_sections_row_top(sl: &MuiSectionList, row: Int) -> Int {
+    if row < 0 || row >= sl.row_tops.len() {
+        return 0 - 1;
+    }
+    return sl.row_tops[row];
+}
+fn mui_sections_row_section(sl: &MuiSectionList,
+                            row: Int) -> Int {
+    if row < 0 || row >= sl.row_tops.len() {
+        return 0 - 1;
+    }
+    return sl.row_section[row];
+}
+// Item index within its section, -1 for a header row.
+fn mui_sections_row_item(sl: &MuiSectionList, row: Int) -> Int {
+    if row < 0 || row >= sl.row_tops.len() {
+        return 0 - 1;
+    }
+    return sl.row_item[row];
+}
+// Flat row containing content y (binary search), -1 outside.
+fn mui_sections_row_at(sl: &MuiSectionList, y: Int) -> Int {
+    if y < 0 || y >= sl.total_h || sl.row_tops.len() == 0 {
+        return 0 - 1;
+    }
+    var lo = 0;
+    var hi = sl.row_tops.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if sl.row_tops[mid] <= y {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+// Materialization window (visible rows widened by overscan).
+fn mui_sections_window(sl: &MuiSectionList) -> (Int, Int) {
+    if sl.row_tops.len() == 0 || sl.viewport_h <= 0 {
+        return (0 - 1, 0 - 1);
+    }
+    var first = mui_sections_row_at(sl, sl.scroll);
+    if first < 0 {
+        first = sl.row_tops.len() - 1;
+    }
+    var last = mui_sections_row_at(
+        sl, sl.scroll + sl.viewport_h - 1);
+    if last < 0 {
+        last = sl.row_tops.len() - 1;
+    }
+    first = mui_max(first - sl.overscan, 0);
+    last = mui_min(last + sl.overscan, sl.row_tops.len() - 1);
+    return (first, last);
+}
+// Flat row of a section header / of an item, -1 when absent.
+fn mui_sections_header_row(sl: &MuiSectionList,
+                           section: Int) -> Int {
+    var row = 0;
+    var s = 0;
+    while s < sl.section_counts.len() {
+        if s == section {
+            return row;
+        }
+        row = row + 1 + sl.section_counts[s];
+        s = s + 1;
+    }
+    return 0 - 1;
+}
+fn mui_sections_item_row(sl: &MuiSectionList, section: Int,
+                         item: Int) -> Int {
+    if section < 0 || section >= sl.section_counts.len()
+        || item < 0 || item >= sl.section_counts[section] {
+        return 0 - 1;
+    }
+    return mui_sections_header_row(sl, section) + 1 + item;
+}
+// Section whose header sticks at the current scroll: the last
+// section that has started at or above the viewport top.
+// -1 when there are no sections.
+fn mui_sections_sticky_section(sl: &MuiSectionList) -> Int {
+    if sl.section_counts.len() == 0 {
+        return 0 - 1;
+    }
+    let row = mui_sections_row_at(sl, sl.scroll);
+    if row < 0 {
+        return sl.section_counts.len() - 1;
+    }
+    return sl.row_section[row];
+}
+// Y offset (relative to viewport top, <= 0) at which to draw
+// the sticky header: 0 normally, negative while the next
+// section's header pushes it off.
+fn mui_sections_sticky_offset(sl: &MuiSectionList) -> Int {
+    let section = mui_sections_sticky_section(sl);
+    if section < 0 || section + 1 >= sl.section_counts.len() {
+        return 0;
+    }
+    let next_top = sl.row_tops[
+        mui_sections_header_row(sl, section + 1)];
+    let gap = next_top - sl.scroll - sl.header_h;
+    if gap < 0 {
+        return gap;
+    }
+    return 0;
+}
+// Scroll so an item is visible below the sticky header
+// (minimum movement); returns applied scroll or -1.
+fn mui_sections_ensure_visible(sl: &mut MuiSectionList,
+                               section: Int,
+                               item: Int) -> Int {
+    let row = mui_sections_item_row(sl, section, item);
+    if row < 0 {
+        return 0 - 1;
+    }
+    let top = sl.row_tops[row];
+    let bottom = top + sl.item_h;
+    if top - sl.header_h < sl.scroll {
+        return mui_sections_set_scroll(sl, top - sl.header_h);
+    }
+    if bottom > sl.scroll + sl.viewport_h {
+        return mui_sections_set_scroll(
+            sl, bottom - sl.viewport_h);
+    }
+    return sl.scroll;
+}
+// Replace one section's item count (data refresh), keeping the
+// scroll clamped.
+fn mui_sections_set_count(sl: &mut MuiSectionList,
+                          section: Int, count: Int) -> Bool {
+    if section < 0 || section >= sl.section_counts.len() {
+        return false;
+    }
+    sl.section_counts[section] = mui_max(count, 0);
+    mui_sections_rebuild(sl);
+    return true;
+}
+
+// Virtual grid window: uniform cells in `columns` columns with
+// `gap` between rows. Returns (first_item, last_item) to
+// materialize for the scroll/viewport, widened by overscan
+// rows; (-1, -1) for empty/invalid input.
+fn mui_vgrid_window(item_count: Int, columns: Int, cell_h: Int,
+                    gap: Int, viewport_h: Int, scroll: Int,
+                    overscan_rows: Int) -> (Int, Int) {
+    if item_count <= 0 || columns <= 0 || cell_h <= 0
+        || viewport_h <= 0 {
+        return (0 - 1, 0 - 1);
+    }
+    var row_gap = gap;
+    if row_gap < 0 {
+        row_gap = 0;
+    }
+    let row_h = cell_h + row_gap;
+    let rows = (item_count + columns - 1) / columns;
+    let total_h = rows * cell_h + (rows - 1) * row_gap;
+    var applied = scroll;
+    if applied < 0 {
+        applied = 0;
+    }
+    let max_scroll = mui_max(total_h - viewport_h, 0);
+    if applied > max_scroll {
+        applied = max_scroll;
+    }
+    var first_row = applied / row_h;
+    if first_row >= rows {
+        first_row = rows - 1;
+    }
+    var last_row = (applied + viewport_h - 1) / row_h;
+    if last_row >= rows {
+        last_row = rows - 1;
+    }
+    var overscan = overscan_rows;
+    if overscan < 0 {
+        overscan = 0;
+    }
+    first_row = mui_max(first_row - overscan, 0);
+    last_row = mui_min(last_row + overscan, rows - 1);
+    var last_item = (last_row + 1) * columns - 1;
+    if last_item >= item_count {
+        last_item = item_count - 1;
+    }
+    return (first_row * columns, last_item);
+}
+fn mui_vgrid_total_height(item_count: Int, columns: Int,
+                          cell_h: Int, gap: Int) -> Int {
+    if item_count <= 0 || columns <= 0 || cell_h <= 0 {
+        return 0;
+    }
+    var row_gap = gap;
+    if row_gap < 0 {
+        row_gap = 0;
+    }
+    let rows = (item_count + columns - 1) / columns;
+    return rows * cell_h + (rows - 1) * row_gap;
+}

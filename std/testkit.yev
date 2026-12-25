@@ -670,3 +670,51 @@ fn testkit_absorb(suite: &mut TestkitSuite,
         i = i + 1;
     }
 }
+
+// ---------- More assertions (auto-std wave) ----------
+fn testkit_assert_list_int_contains(suite: &mut TestkitSuite,
+        name: &String, xs: &List<Int>, want: Int) -> Bool {
+    var found = false;
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == want {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return testkit_record(suite, name, found,
+        &("missing " + to_string(want)));
+}
+fn testkit_assert_option_string_eq(suite: &mut TestkitSuite,
+        name: &String, got: Option<String>,
+        want: Option<String>) -> Bool {
+    var ok = false;
+    var detail = "";
+    match got {
+        Some(g) => {
+            match want {
+                Some(w) => {
+                    ok = g == w;
+                    detail = "got " + &g + " want " + &w;
+                },
+                None => {
+                    ok = false;
+                    detail = "got Some want None";
+                },
+            };
+        },
+        None => {
+            match want {
+                Some(w) => {
+                    ok = false;
+                    detail = "got None want Some";
+                },
+                None => {
+                    ok = true;
+                    detail = "";
+                },
+            };
+        },
+    };
+    return testkit_record(suite, name, ok, &detail);
+}

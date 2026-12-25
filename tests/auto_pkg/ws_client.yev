@@ -1,0 +1,49 @@
+// WebSocket client against a raw Python server on 19102.
+import "../../std/websocket.yev";
+fn main() -> Int {
+    var result = ws_client_connect(&"127.0.0.1", 19102, &"/chat",
+        &"dGhlIHNhbXBsZSBub25jZQ==");
+    if !result.ok {
+        println("connect failed: " + result.error);
+        return 1;
+    }
+    var conn = result.conn;
+    if !ws_conn_send_text(&mut conn, &"hello server") {
+        println("send failed");
+        return 1;
+    }
+    let reply = ws_conn_recv_message(&mut conn);
+    if !reply.ok || &reply.payload != &"hello client" {
+        println("bad reply: " + reply.payload + reply.error);
+        return 1;
+    }
+    println("got hello client");
+    // Ping: the Python side answers pong, then sends a text
+    // message; recv must skip the pong and deliver the text.
+    if !ws_conn_send_ping(&mut conn, &"hb") {
+        println("ping failed");
+        return 1;
+    }
+    let after_ping = ws_conn_recv_message(&mut conn);
+    if !after_ping.ok || &after_ping.payload != &"after ping" {
+        println("bad after-ping: " + after_ping.payload);
+        return 1;
+    }
+    println("got after ping");
+    // Fragmented send: text frame fin=0 + continuation fin=1.
+    if !ws_conn_send_frame(&mut conn, false, WS_OP_TEXT, &"frag")
+        || !ws_conn_send_frame(&mut conn, true,
+            WS_OP_CONTINUATION, &"mented") {
+        println("fragment send failed");
+        return 1;
+    }
+    let frag_reply = ws_conn_recv_message(&mut conn);
+    if !frag_reply.ok || &frag_reply.payload != &"got fragmented" {
+        println("bad frag reply: " + frag_reply.payload);
+        return 1;
+    }
+    println("got fragmented reply");
+    ws_conn_close(&mut conn, WS_CLOSE_NORMAL, &"bye");
+    println("WS CLIENT OK");
+    return 0;
+}

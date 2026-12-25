@@ -1163,3 +1163,934 @@ fn loc_format_list(locale: &String, items: &List<String>) -> String {
     }
     return loc_join_pieces(pieces);
 }
+
+// ---- UAX #9 bidirectional algorithm (levels + visual order) ----
+// loc_visual_order above is a label-level approximation. This is
+// the real algorithm for a single paragraph (paragraph separators
+// U+000A/U+000D/U+2028/U+2029 split it): P2/P3 base direction,
+// X1-X8 explicit embeddings/overrides/isolates with the 125-level
+// cap and overflow counters, X9 removal of formatting/BN, X10
+// isolating run sequences, W1-W7 weak resolution, N0 bracket
+// pairs, N1/N2 neutrals, I1/I2 implicit levels, L1 trailing
+// whitespace reset, L2 visual reordering with bracket mirroring
+// at odd levels. Bidi classes cover Latin/Greek/Cyrillic/CJK/
+// kana/Hangul (L), Hebrew/Thaana/NKo (R), Arabic/Syriac (AL),
+// EN/AN digits (note U+06F0..06F9 are EN, U+0660..0669 AN),
+// ES/ET/CS, NSM combining marks, and the explicit controls.
+// Honest limits: class tables are range-based for the scripts
+// above (not the full DerivedBidiClass for every block), and
+// there is no line breaking (L2 is applied per paragraph).
+
+const LOC_BIDI_L: Int = 0;
+const LOC_BIDI_R: Int = 1;
+const LOC_BIDI_AL: Int = 2;
+const LOC_BIDI_EN: Int = 3;
+const LOC_BIDI_AN: Int = 4;
+const LOC_BIDI_ES: Int = 5;
+const LOC_BIDI_ET: Int = 6;
+const LOC_BIDI_CS: Int = 7;
+const LOC_BIDI_NSM: Int = 8;
+const LOC_BIDI_B: Int = 9;
+const LOC_BIDI_S: Int = 10;
+const LOC_BIDI_WS: Int = 11;
+const LOC_BIDI_ON: Int = 12;
+const LOC_BIDI_LRE: Int = 13;
+const LOC_BIDI_RLE: Int = 14;
+const LOC_BIDI_LRO: Int = 15;
+const LOC_BIDI_RLO: Int = 16;
+const LOC_BIDI_PDF: Int = 17;
+const LOC_BIDI_LRI: Int = 18;
+const LOC_BIDI_RLI: Int = 19;
+const LOC_BIDI_FSI: Int = 20;
+const LOC_BIDI_PDI: Int = 21;
+const LOC_BIDI_BN: Int = 22;
+
+fn loc_bidi_class(cp: Int) -> Int {
+    if cp == 8234 {
+        return LOC_BIDI_LRE;
+    }
+    if cp == 8235 {
+        return LOC_BIDI_RLE;
+    }
+    if cp == 8237 {
+        return LOC_BIDI_LRO;
+    }
+    if cp == 8238 {
+        return LOC_BIDI_RLO;
+    }
+    if cp == 8236 {
+        return LOC_BIDI_PDF;
+    }
+    if cp == 8294 {
+        return LOC_BIDI_LRI;
+    }
+    if cp == 8295 {
+        return LOC_BIDI_RLI;
+    }
+    if cp == 8296 {
+        return LOC_BIDI_FSI;
+    }
+    if cp == 8297 {
+        return LOC_BIDI_PDI;
+    }
+    if cp == 8206 {
+        return LOC_BIDI_L;
+    }
+    if cp == 8207 {
+        return LOC_BIDI_R;
+    }
+    if cp == 10 || cp == 13 || cp == 133 || cp == 8232
+        || cp == 8233 {
+        return LOC_BIDI_B;
+    }
+    if cp == 9 || cp == 11 || cp == 12 || cp == 31 {
+        return LOC_BIDI_S;
+    }
+    if cp == 173 || cp == 1564 || cp == 6158 || cp == 8203
+        || cp == 8204 || cp == 8205 || cp == 8288 || cp == 65279
+        || (cp >= 0 && cp <= 8) || (cp >= 14 && cp <= 26)
+        || (cp >= 28 && cp <= 30) || cp == 127 {
+        return LOC_BIDI_BN;
+    }
+    if cp == 32 || cp == 5760 || (cp >= 8192 && cp <= 8202)
+        || cp == 8239 || cp == 8287 || cp == 12288 {
+        return LOC_BIDI_WS;
+    }
+    if (cp >= 48 && cp <= 57) || (cp >= 65296 && cp <= 65305)
+        || (cp >= 1776 && cp <= 1785) {
+        return LOC_BIDI_EN;
+    }
+    if cp >= 1632 && cp <= 1641 {
+        return LOC_BIDI_AN;
+    }
+    if cp == 43 || cp == 45 {
+        return LOC_BIDI_ES;
+    }
+    if cp == 35 || cp == 36 || cp == 37 || cp == 162 || cp == 163
+        || cp == 164 || cp == 165 || cp == 176 || cp == 8377
+        || (cp >= 8352 && cp <= 8383) || cp == 8240 || cp == 8241
+        || cp == 65284 || cp == 65285 {
+        return LOC_BIDI_ET;
+    }
+    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 160
+        || cp == 1548 || cp == 8260 || cp == 65044 || cp == 65048
+        || cp == 65292 || cp == 65294 || cp == 65306 {
+        return LOC_BIDI_CS;
+    }
+    if (cp >= 768 && cp <= 879) || (cp >= 1155 && cp <= 1161)
+        || (cp >= 1425 && cp <= 1469) || cp == 1471
+        || (cp >= 1473 && cp <= 1474)
+        || (cp >= 1476 && cp <= 1479)
+        || (cp >= 1552 && cp <= 1562)
+        || (cp >= 1611 && cp <= 1631) || cp == 1648
+        || (cp >= 1750 && cp <= 1756)
+        || (cp >= 1759 && cp <= 1764)
+        || (cp >= 1767 && cp <= 1768)
+        || (cp >= 1770 && cp <= 1773) || cp == 1809
+        || (cp >= 1840 && cp <= 1866)
+        || (cp >= 1958 && cp <= 1968)
+        || (cp >= 2027 && cp <= 2035)
+        || (cp >= 2070 && cp <= 2073)
+        || (cp >= 2075 && cp <= 2083)
+        || (cp >= 2085 && cp <= 2087) || cp == 2089
+        || (cp >= 2090 && cp <= 2093)
+        || (cp >= 2137 && cp <= 2139)
+        || (cp >= 2200 && cp <= 2207)
+        || (cp >= 2259 && cp <= 2273)
+        || (cp >= 8400 && cp <= 8432)
+        || (cp >= 65024 && cp <= 65039)
+        || (cp >= 65056 && cp <= 65071) {
+        return LOC_BIDI_NSM;
+    }
+    if (cp >= 1488 && cp <= 1514) || (cp >= 1520 && cp <= 1522)
+        || (cp >= 1920 && cp <= 1969)
+        || (cp >= 1984 && cp <= 2026)
+        || (cp >= 64336 && cp <= 64447) {
+        return LOC_BIDI_R;
+    }
+    if (cp >= 1568 && cp <= 1610) || (cp >= 1646 && cp <= 1747)
+        || cp == 1749 || (cp >= 1765 && cp <= 1766)
+        || (cp >= 1774 && cp <= 1775)
+        || (cp >= 1872 && cp <= 1919)
+        || (cp >= 2208 && cp <= 2258)
+        || (cp >= 64256 && cp <= 64335)
+        || (cp >= 64348 && cp <= 65023)
+        || (cp >= 65136 && cp <= 65276) {
+        return LOC_BIDI_AL;
+    }
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        || cp == 170 || cp == 186
+        || (cp >= 192 && cp <= 591 && cp != 215 && cp != 247)
+        || (cp >= 880 && cp <= 1423)
+        || (cp >= 2304 && cp <= 3583)
+        || (cp >= 3585 && cp <= 5759)
+        || (cp >= 5761 && cp <= 6143)
+        || (cp >= 6144 && cp <= 8191)
+        || (cp >= 11904 && cp <= 40959)
+        || (cp >= 44032 && cp <= 55215)
+        || (cp >= 63744 && cp <= 64255)
+        || (cp >= 65313 && cp <= 65338)
+        || (cp >= 65345 && cp <= 65370) {
+        return LOC_BIDI_L;
+    }
+    return LOC_BIDI_ON;
+}
+fn loc_bidi_class_name(cls: Int) -> String {
+    let names: List<String> = ["L", "R", "AL", "EN", "AN", "ES",
+        "ET", "CS", "NSM", "B", "S", "WS", "ON", "LRE", "RLE",
+        "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI", "BN"];
+    if cls < 0 || cls >= names.len() {
+        return "?";
+    }
+    return names[cls].slice(0, names[cls].len());
+}
+// P2/P3: first strong character outside any isolate decides;
+// L -> level 0, R/AL -> level 1, none -> 0.
+fn loc_bidi_base_level(s: &String) -> Int {
+    let cps = loc_utf8_decode(s);
+    var depth = 0;
+    var i = 0;
+    while i < cps.len() {
+        let cls = loc_bidi_class(cps[i]);
+        if cls == LOC_BIDI_LRI || cls == LOC_BIDI_RLI
+            || cls == LOC_BIDI_FSI {
+            depth = depth + 1;
+        } else if cls == LOC_BIDI_PDI {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        } else if cls == LOC_BIDI_B {
+            return 0;
+        } else if depth == 0 {
+            if cls == LOC_BIDI_L {
+                return 0;
+            }
+            if cls == LOC_BIDI_R || cls == LOC_BIDI_AL {
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+// First strong type inside the isolate starting before `from`
+// (for FSI): LOC_BIDI_L, LOC_BIDI_R, or -1. Nested isolates are
+// skipped as units.
+fn loc_bidi_fsi_strong(cps: &List<Int>, from: Int) -> Int {
+    var depth = 0;
+    var i = from;
+    while i < cps.len() {
+        let cls = loc_bidi_class(cps[i]);
+        if cls == LOC_BIDI_LRI || cls == LOC_BIDI_RLI
+            || cls == LOC_BIDI_FSI {
+            depth = depth + 1;
+        } else if cls == LOC_BIDI_PDI {
+            if depth == 0 {
+                return 0 - 1;
+            }
+            depth = depth - 1;
+        } else if cls == LOC_BIDI_B {
+            return 0 - 1;
+        } else if depth == 0 {
+            if cls == LOC_BIDI_L {
+                return LOC_BIDI_L;
+            }
+            if cls == LOC_BIDI_R || cls == LOC_BIDI_AL {
+                return LOC_BIDI_R;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn loc_bidi_least_greater(level: Int, odd: Bool) -> Int {
+    var next = level + 1;
+    if odd && next % 2 == 0 {
+        next = next + 1;
+    }
+    if !odd && next % 2 == 1 {
+        next = next + 1;
+    }
+    return next;
+}
+fn loc_bidi_is_strong(cls: Int) -> Bool {
+    return cls == LOC_BIDI_L || cls == LOC_BIDI_R
+        || cls == LOC_BIDI_AL;
+}
+// Resolve embedding levels for every codepoint. Removed
+// characters (X9: embeddings, overrides, PDF, BN) get level -1.
+fn loc_bidi_resolve(cps: &List<Int>,
+                    base_level: Int) -> List<Int> {
+    let n = cps.len();
+    var classes: List<Int> = [];
+    var types: List<Int> = [];
+    var levels: List<Int> = [];
+    var runs: List<Int> = [];
+    var i = 0;
+    while i < n {
+        classes.push(loc_bidi_class(cps[i]));
+        types.push(classes[i]);
+        levels.push(base_level);
+        runs.push(0);
+        i = i + 1;
+    }
+    // X1-X8 explicit phase. Stack entries are parallel lists.
+    var st_level: List<Int> = [base_level];
+    var st_override: List<Int> = [0 - 1];
+    var st_isolate: List<Bool> = [false];
+    var st_run: List<Int> = [0];
+    var overflow_embedding = 0;
+    var overflow_isolate = 0;
+    var valid_isolates = 0;
+    var cur_run = 0;
+    var next_run = 1;
+    i = 0;
+    while i < n {
+        let cls = classes[i];
+        let top = st_level.len() - 1;
+        let cur_level = st_level[top];
+        let cur_override = st_override[top];
+        runs[i] = cur_run;
+        levels[i] = cur_level;
+        if cls == LOC_BIDI_B {
+            levels[i] = base_level;
+            types[i] = LOC_BIDI_B;
+            st_level = [base_level];
+            st_override = [0 - 1];
+            st_isolate = [false];
+            cur_run = next_run;
+            next_run = next_run + 1;
+            st_run = [cur_run];
+            overflow_embedding = 0;
+            overflow_isolate = 0;
+            valid_isolates = 0;
+        } else if cls == LOC_BIDI_LRE || cls == LOC_BIDI_RLE
+            || cls == LOC_BIDI_LRO || cls == LOC_BIDI_RLO {
+            levels[i] = 0 - 1;
+            let odd = cls == LOC_BIDI_RLE || cls == LOC_BIDI_RLO;
+            let new_level = loc_bidi_least_greater(cur_level, odd);
+            if new_level <= 125 && overflow_isolate == 0
+                && overflow_embedding == 0 {
+                var override = 0 - 1;
+                if cls == LOC_BIDI_LRO {
+                    override = LOC_BIDI_L;
+                }
+                if cls == LOC_BIDI_RLO {
+                    override = LOC_BIDI_R;
+                }
+                cur_run = next_run;
+                next_run = next_run + 1;
+                st_level.push(new_level);
+                st_override.push(override);
+                st_isolate.push(false);
+                st_run.push(cur_run);
+            } else if overflow_isolate == 0 {
+                overflow_embedding = overflow_embedding + 1;
+            }
+        } else if cls == LOC_BIDI_PDF {
+            levels[i] = 0 - 1;
+            if overflow_isolate > 0 {
+                // Nothing: PDF inside an overflow isolate.
+            } else if overflow_embedding > 0 {
+                overflow_embedding = overflow_embedding - 1;
+            } else if st_level.len() > 1
+                && !st_isolate[st_level.len() - 1] {
+                st_level.pop();
+                st_override.pop();
+                st_isolate.pop();
+                st_run.pop();
+                cur_run = next_run;
+                next_run = next_run + 1;
+            }
+        } else if cls == LOC_BIDI_LRI || cls == LOC_BIDI_RLI
+            || cls == LOC_BIDI_FSI {
+            types[i] = LOC_BIDI_ON;
+            if cur_override >= 0 {
+                types[i] = cur_override;
+            }
+            var odd = cls == LOC_BIDI_RLI;
+            if cls == LOC_BIDI_FSI {
+                odd = loc_bidi_fsi_strong(cps, i + 1)
+                    == LOC_BIDI_R;
+            }
+            let new_level = loc_bidi_least_greater(cur_level, odd);
+            if new_level <= 125 && overflow_isolate == 0
+                && overflow_embedding == 0 {
+                valid_isolates = valid_isolates + 1;
+                st_level.push(new_level);
+                st_override.push(0 - 1);
+                st_isolate.push(true);
+                st_run.push(cur_run);
+                cur_run = next_run;
+                next_run = next_run + 1;
+            } else {
+                overflow_isolate = overflow_isolate + 1;
+            }
+        } else if cls == LOC_BIDI_PDI {
+            types[i] = LOC_BIDI_ON;
+            if overflow_isolate > 0 {
+                overflow_isolate = overflow_isolate - 1;
+                if cur_override >= 0 {
+                    types[i] = cur_override;
+                }
+            } else if valid_isolates == 0 {
+                if cur_override >= 0 {
+                    types[i] = cur_override;
+                }
+            } else {
+                overflow_embedding = 0;
+                var outer_run = cur_run;
+                var popping = true;
+                while popping && st_level.len() > 1 {
+                    let was_isolate =
+                        st_isolate[st_level.len() - 1];
+                    if was_isolate {
+                        outer_run = st_run[st_level.len() - 1];
+                    }
+                    st_level.pop();
+                    st_override.pop();
+                    st_isolate.pop();
+                    st_run.pop();
+                    if was_isolate {
+                        popping = false;
+                    }
+                }
+                valid_isolates = valid_isolates - 1;
+                cur_run = outer_run;
+                runs[i] = cur_run;
+                levels[i] = st_level[st_level.len() - 1];
+                let outer_override =
+                    st_override[st_level.len() - 1];
+                if outer_override >= 0 {
+                    types[i] = outer_override;
+                }
+            }
+        } else if cls == LOC_BIDI_BN {
+            levels[i] = 0 - 1;
+        } else {
+            if cur_override >= 0 {
+                types[i] = cur_override;
+            }
+        }
+        i = i + 1;
+    }
+    // X10 + W/N/I per isolating run sequence.
+    var run_id = 0;
+    while run_id < next_run {
+        var idx: List<Int> = [];
+        i = 0;
+        while i < n {
+            if runs[i] == run_id && levels[i] >= 0 {
+                idx.push(i);
+            }
+            i = i + 1;
+        }
+        if idx.len() > 0 {
+            let run_level = levels[idx[0]];
+            let embedding_dir = if run_level % 2 == 1 {
+                LOC_BIDI_R
+            } else {
+                LOC_BIDI_L
+            };
+            // W1: NSM takes the previous type (sos at the start).
+            var k = 0;
+            while k < idx.len() {
+                if types[idx[k]] == LOC_BIDI_NSM {
+                    if k == 0 {
+                        types[idx[k]] = embedding_dir;
+                    } else {
+                        types[idx[k]] = types[idx[k - 1]];
+                    }
+                }
+                k = k + 1;
+            }
+            // W2: EN after AL (first strong back) becomes AN.
+            k = 0;
+            while k < idx.len() {
+                if types[idx[k]] == LOC_BIDI_EN {
+                    var back = k - 1;
+                    var found = embedding_dir;
+                    var searching = true;
+                    while searching && back >= 0 {
+                        let t = types[idx[back]];
+                        if loc_bidi_is_strong(t) {
+                            found = t;
+                            searching = false;
+                        }
+                        back = back - 1;
+                    }
+                    if found == LOC_BIDI_AL {
+                        types[idx[k]] = LOC_BIDI_AN;
+                    }
+                }
+                k = k + 1;
+            }
+            // W3: AL becomes R.
+            k = 0;
+            while k < idx.len() {
+                if types[idx[k]] == LOC_BIDI_AL {
+                    types[idx[k]] = LOC_BIDI_R;
+                }
+                k = k + 1;
+            }
+            // W4: single ES/CS between numbers of the same kind.
+            k = 1;
+            while k + 1 < idx.len() {
+                let t = types[idx[k]];
+                let before = types[idx[k - 1]];
+                let after = types[idx[k + 1]];
+                if t == LOC_BIDI_ES && before == LOC_BIDI_EN
+                    && after == LOC_BIDI_EN {
+                    types[idx[k]] = LOC_BIDI_EN;
+                } else if t == LOC_BIDI_CS && before == after
+                    && (before == LOC_BIDI_EN
+                        || before == LOC_BIDI_AN) {
+                    types[idx[k]] = before;
+                }
+                k = k + 1;
+            }
+            // W5: ET adjacent to EN becomes EN.
+            k = 0;
+            while k < idx.len() {
+                if types[idx[k]] == LOC_BIDI_ET {
+                    var end = k;
+                    while end < idx.len()
+                        && types[idx[end]] == LOC_BIDI_ET {
+                        end = end + 1;
+                    }
+                    var adjacent = false;
+                    if k > 0
+                        && types[idx[k - 1]] == LOC_BIDI_EN {
+                        adjacent = true;
+                    }
+                    if end < idx.len()
+                        && types[idx[end]] == LOC_BIDI_EN {
+                        adjacent = true;
+                    }
+                    if adjacent {
+                        var m = k;
+                        while m < end {
+                            types[idx[m]] = LOC_BIDI_EN;
+                            m = m + 1;
+                        }
+                    }
+                    k = end;
+                } else {
+                    k = k + 1;
+                }
+            }
+            // W6: remaining separators/terminators become ON.
+            k = 0;
+            while k < idx.len() {
+                let t = types[idx[k]];
+                if t == LOC_BIDI_ES || t == LOC_BIDI_ET
+                    || t == LOC_BIDI_CS {
+                    types[idx[k]] = LOC_BIDI_ON;
+                }
+                k = k + 1;
+            }
+            // W7: EN after L (first strong back) becomes L.
+            k = 0;
+            while k < idx.len() {
+                if types[idx[k]] == LOC_BIDI_EN {
+                    var back = k - 1;
+                    var found = embedding_dir;
+                    var searching = true;
+                    while searching && back >= 0 {
+                        let t = types[idx[back]];
+                        if loc_bidi_is_strong(t) {
+                            found = t;
+                            searching = false;
+                        }
+                        back = back - 1;
+                    }
+                    if found == LOC_BIDI_L {
+                        types[idx[k]] = LOC_BIDI_L;
+                    }
+                }
+                k = k + 1;
+            }
+            // N0: bracket pairs.
+            loc_bidi_brackets(cps, &idx, &mut types,
+                              embedding_dir);
+            // N1/N2: neutral sequences (ON/WS; EN/AN count as R).
+            k = 0;
+            while k < idx.len() {
+                let t = types[idx[k]];
+                if t == LOC_BIDI_ON || t == LOC_BIDI_WS {
+                    var end = k;
+                    while end < idx.len()
+                        && (types[idx[end]] == LOC_BIDI_ON
+                            || types[idx[end]] == LOC_BIDI_WS) {
+                        end = end + 1;
+                    }
+                    var before = embedding_dir;
+                    if k > 0 {
+                        before = types[idx[k - 1]];
+                        if before == LOC_BIDI_EN
+                            || before == LOC_BIDI_AN {
+                            before = LOC_BIDI_R;
+                        }
+                    }
+                    var after = embedding_dir;
+                    if end < idx.len() {
+                        after = types[idx[end]];
+                        if after == LOC_BIDI_EN
+                            || after == LOC_BIDI_AN {
+                            after = LOC_BIDI_R;
+                        }
+                    }
+                    var resolved = embedding_dir;
+                    if before == after {
+                        resolved = before;
+                    }
+                    var m = k;
+                    while m < end {
+                        types[idx[m]] = resolved;
+                        m = m + 1;
+                    }
+                    k = end;
+                } else {
+                    k = k + 1;
+                }
+            }
+            // I1/I2: implicit level adjustment.
+            k = 0;
+            while k < idx.len() {
+                let t = types[idx[k]];
+                if run_level % 2 == 0 {
+                    if t == LOC_BIDI_R {
+                        levels[idx[k]] = run_level + 1;
+                    } else if t == LOC_BIDI_EN
+                        || t == LOC_BIDI_AN {
+                        levels[idx[k]] = run_level + 2;
+                    }
+                } else {
+                    if t == LOC_BIDI_L || t == LOC_BIDI_EN
+                        || t == LOC_BIDI_AN {
+                        levels[idx[k]] = run_level + 1;
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        run_id = run_id + 1;
+    }
+    // L1: segment/paragraph separators and preceding or trailing
+    // whitespace reset to the paragraph level.
+    i = 0;
+    while i < n {
+        if classes[i] == LOC_BIDI_B || classes[i] == LOC_BIDI_S {
+            levels[i] = base_level;
+            var back = i - 1;
+            var going = true;
+            while going && back >= 0 {
+                if classes[back] == LOC_BIDI_WS {
+                    levels[back] = base_level;
+                    back = back - 1;
+                } else if levels[back] < 0 {
+                    back = back - 1;
+                } else {
+                    going = false;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    var tail = n - 1;
+    var going_tail = true;
+    while going_tail && tail >= 0 {
+        if classes[tail] == LOC_BIDI_WS {
+            levels[tail] = base_level;
+            tail = tail - 1;
+        } else if levels[tail] < 0 {
+            tail = tail - 1;
+        } else {
+            going_tail = false;
+        }
+    }
+    return levels;
+}
+fn loc_bidi_bracket_pair(cp: Int) -> Int {
+    // Returns the matching close for an open bracket, -1 for a
+    // close bracket's open handled by caller tables, else 0.
+    if cp == 40 {
+        return 41;
+    }
+    if cp == 91 {
+        return 93;
+    }
+    if cp == 123 {
+        return 125;
+    }
+    if cp == 60 {
+        return 62;
+    }
+    if cp == 171 {
+        return 187;
+    }
+    if cp == 8216 {
+        return 8217;
+    }
+    if cp == 8220 {
+        return 8221;
+    }
+    if cp == 12296 {
+        return 12297;
+    }
+    if cp == 12298 {
+        return 12299;
+    }
+    if cp == 12304 {
+        return 12305;
+    }
+    return 0;
+}
+fn loc_bidi_is_close_bracket(cp: Int) -> Bool {
+    return cp == 41 || cp == 93 || cp == 125 || cp == 62
+        || cp == 187 || cp == 8217 || cp == 8221 || cp == 12297
+        || cp == 12299 || cp == 12305;
+}
+// N0: resolve bracket pairs inside one run sequence. Pairs are
+// found with a stack (BD16, simplified: unmatched closers are
+// ignored); a pair takes the embedding direction when the
+// enclosed strong text contains it, else the enclosed direction
+// when the preceding strong context matches it, else stays ON
+// for N1/N2.
+fn loc_bidi_brackets(cps: &List<Int>, idx: &List<Int>,
+                     types: &mut List<Int>,
+                     embedding_dir: Int) -> Unit {
+    var stack_pos: List<Int> = [];
+    var stack_close: List<Int> = [];
+    var pair_open: List<Int> = [];
+    var pair_close: List<Int> = [];
+    var k = 0;
+    while k < idx.len() {
+        let cp = cps[idx[k]];
+        let close = loc_bidi_bracket_pair(cp);
+        if close != 0 && types[idx[k]] == LOC_BIDI_ON {
+            if stack_pos.len() < 63 {
+                stack_pos.push(k);
+                stack_close.push(close);
+            }
+        } else if loc_bidi_is_close_bracket(cp)
+            && types[idx[k]] == LOC_BIDI_ON {
+            var depth = stack_pos.len() - 1;
+            var found = 0 - 1;
+            while depth >= 0 && found < 0 {
+                if stack_close[depth] == cp {
+                    found = depth;
+                }
+                depth = depth - 1;
+            }
+            if found >= 0 {
+                pair_open.push(stack_pos[found]);
+                pair_close.push(k);
+                while stack_pos.len() > found {
+                    stack_pos.pop();
+                    stack_close.pop();
+                }
+            }
+        }
+        k = k + 1;
+    }
+    // Process pairs in order of opening position.
+    var a = 0;
+    while a < pair_open.len() {
+        var b = a + 1;
+        while b < pair_open.len() {
+            if pair_open[b] < pair_open[a] {
+                let tmp_o = pair_open[a];
+                pair_open[a] = pair_open[b];
+                pair_open[b] = tmp_o;
+                let tmp_c = pair_close[a];
+                pair_close[a] = pair_close[b];
+                pair_close[b] = tmp_c;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    var p = 0;
+    while p < pair_open.len() {
+        let open_at = pair_open[p];
+        let close_at = pair_close[p];
+        var has_l = false;
+        var has_r = false;
+        var m = open_at + 1;
+        while m < close_at {
+            let t = types[idx[m]];
+            if t == LOC_BIDI_L {
+                has_l = true;
+            }
+            if t == LOC_BIDI_R || t == LOC_BIDI_EN
+                || t == LOC_BIDI_AN {
+                has_r = true;
+            }
+            m = m + 1;
+        }
+        var resolved = 0 - 1;
+        if embedding_dir == LOC_BIDI_L && has_l {
+            resolved = LOC_BIDI_L;
+        } else if embedding_dir == LOC_BIDI_R && has_r {
+            resolved = LOC_BIDI_R;
+        } else if has_l || has_r {
+            let enclosed = if has_r { LOC_BIDI_R }
+                else { LOC_BIDI_L };
+            var back = open_at - 1;
+            var context = embedding_dir;
+            var searching = true;
+            while searching && back >= 0 {
+                let t = types[idx[back]];
+                if t == LOC_BIDI_L || t == LOC_BIDI_R {
+                    context = t;
+                    searching = false;
+                } else if t == LOC_BIDI_EN
+                    || t == LOC_BIDI_AN {
+                    context = LOC_BIDI_R;
+                    searching = false;
+                }
+                back = back - 1;
+            }
+            if context == enclosed {
+                resolved = enclosed;
+            }
+        }
+        if resolved >= 0 {
+            types[idx[open_at]] = resolved;
+            types[idx[close_at]] = resolved;
+        }
+        p = p + 1;
+    }
+}
+// Levels for a string with an explicit base direction.
+fn loc_bidi_levels(s: &String, base_rtl: Bool) -> List<Int> {
+    let cps = loc_utf8_decode(s);
+    return loc_bidi_resolve(&cps, if base_rtl { 1 } else { 0 });
+}
+// Levels with P2/P3 automatic base direction.
+fn loc_bidi_levels_auto(s: &String) -> List<Int> {
+    let cps = loc_utf8_decode(s);
+    return loc_bidi_resolve(&cps, loc_bidi_base_level(s));
+}
+fn loc_bidi_mirror(cp: Int) -> Int {
+    let close = loc_bidi_bracket_pair(cp);
+    if close != 0 {
+        return close;
+    }
+    if cp == 41 {
+        return 40;
+    }
+    if cp == 93 {
+        return 91;
+    }
+    if cp == 125 {
+        return 123;
+    }
+    if cp == 62 {
+        return 60;
+    }
+    if cp == 187 {
+        return 171;
+    }
+    if cp == 8217 {
+        return 8216;
+    }
+    if cp == 8221 {
+        return 8220;
+    }
+    if cp == 12297 {
+        return 12296;
+    }
+    if cp == 12299 {
+        return 12298;
+    }
+    if cp == 12305 {
+        return 12304;
+    }
+    return cp;
+}
+// Logical -> visual order (L2), dropping X9-removed characters
+// and mirroring brackets at odd levels. Paragraph separators
+// stay in place and bound the reordering.
+fn loc_bidi_visual(s: &String, base_rtl: Bool) -> String {
+    let cps = loc_utf8_decode(s);
+    let base_level = if base_rtl { 1 } else { 0 };
+    let levels = loc_bidi_resolve(&cps, base_level);
+    var order: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        if levels[i] >= 0 {
+            order.push(i);
+        }
+        i = i + 1;
+    }
+    // L2 within each paragraph segment of `order`.
+    var seg_start = 0;
+    while seg_start < order.len() {
+        var seg_end = seg_start;
+        while seg_end < order.len()
+            && loc_bidi_class(cps[order[seg_end]])
+                != LOC_BIDI_B {
+            seg_end = seg_end + 1;
+        }
+        var max_level = 0;
+        var lowest_odd = 0 - 1;
+        var k = seg_start;
+        while k < seg_end {
+            let lv = levels[order[k]];
+            if lv > max_level {
+                max_level = lv;
+            }
+            if lv % 2 == 1
+                && (lowest_odd < 0 || lv < lowest_odd) {
+                lowest_odd = lv;
+            }
+            k = k + 1;
+        }
+        if lowest_odd >= 0 {
+            var threshold = max_level;
+            while threshold >= lowest_odd {
+                var at = seg_start;
+                while at < seg_end {
+                    if levels[order[at]] >= threshold {
+                        var run_end = at;
+                        while run_end < seg_end
+                            && levels[order[run_end]]
+                                >= threshold {
+                            run_end = run_end + 1;
+                        }
+                        var lo = at;
+                        var hi = run_end - 1;
+                        while lo < hi {
+                            let tmp = order[lo];
+                            order[lo] = order[hi];
+                            order[hi] = tmp;
+                            lo = lo + 1;
+                            hi = hi - 1;
+                        }
+                        at = run_end;
+                    } else {
+                        at = at + 1;
+                    }
+                }
+                threshold = threshold - 1;
+            }
+        }
+        seg_start = seg_end + 1;
+    }
+    var out_cps: List<Int> = [];
+    i = 0;
+    while i < order.len() {
+        var cp = cps[order[i]];
+        if levels[order[i]] % 2 == 1 {
+            cp = loc_bidi_mirror(cp);
+        }
+        out_cps.push(cp);
+        i = i + 1;
+    }
+    return loc_utf8_encode(&out_cps);
+}
+fn loc_bidi_visual_auto(s: &String) -> String {
+    return loc_bidi_visual(s, loc_bidi_base_level(s) == 1);
+}

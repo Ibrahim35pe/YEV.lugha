@@ -1,0 +1,819 @@
+// YEV standard library: URL parsing, building, resolution and query
+// strings (written in YEV), following RFC 3986.
+//
+// A Url keeps the components separate and remembers whether an
+// authority ("//..."), query ("?...") and fragment ("#...") were
+// present, so url_to_string(url_parse(s)) == s for every accepted s
+// (no silent normalisation; call url_normalize for that).
+//
+// Validation is stricter than Python's urllib.parse (which accepts
+// almost anything): the scheme must match RFC 3986, a port must be
+// digits in 0..65535, percent-escapes must be well-formed, spaces and
+// control characters are rejected everywhere, and an IPv6 host must
+// be bracketed. Relative references parse fine (scheme == "") so
+// url_resolve can consume them; url_is_absolute tells them apart.
+// Host names are not IDNA/punycode processed and are kept as written
+// (url_normalize lowercases them).
+
+struct Url {
+    scheme: String,
+    has_authority: Bool,
+    userinfo: String,
+    host: String,
+    port: Int,
+    path: String,
+    has_query: Bool,
+    query: String,
+    has_fragment: Bool,
+    fragment: String
+}
+struct UrlQueryPair {
+    key: String,
+    value: String,
+    has_value: Bool
+}
+
+fn url_empty() -> Url {
+    return Url {
+        scheme: "", has_authority: false, userinfo: "", host: "",
+        port: 0 - 1, path: "", has_query: false, query: "",
+        has_fragment: false, fragment: ""
+    };
+}
+fn url_clone(u: &Url) -> Url {
+    return Url {
+        scheme: u.scheme.slice(0, u.scheme.len()),
+        has_authority: u.has_authority,
+        userinfo: u.userinfo.slice(0, u.userinfo.len()),
+        host: u.host.slice(0, u.host.len()),
+        port: u.port,
+        path: u.path.slice(0, u.path.len()),
+        has_query: u.has_query,
+        query: u.query.slice(0, u.query.len()),
+        has_fragment: u.has_fragment,
+        fragment: u.fragment.slice(0, u.fragment.len())
+    };
+}
+fn url_is_alpha(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+fn url_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+fn url_is_unreserved(b: Int) -> Bool {
+    return url_is_alpha(b) || url_is_digit(b)
+        || b == 45 || b == 46 || b == 95 || b == 126;
+}
+fn url_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    return 0 - 1;
+}
+// Every % must be followed by two hex digits; no byte <= 32 or 127.
+fn url_component_ok(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b <= 32 || b == 127 {
+            return false;
+        }
+        if b == 37 {
+            if i + 2 >= s.len()
+                || url_hex_value(s.byte_at(i + 1)) < 0
+                || url_hex_value(s.byte_at(i + 2)) < 0 {
+                return false;
+            }
+            i = i + 2;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn url_index_of(s: &String, b: Int, from: Int) -> Int {
+    var i = from;
+    while i < s.len() {
+        if s.byte_at(i) == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn url_last_index_of(s: &String, b: Int) -> Int {
+    var i = s.len() - 1;
+    while i >= 0 {
+        if s.byte_at(i) == b {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+fn url_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        out = out + byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Parse an absolute URL or a relative reference. None when invalid
+// (see header for the validation rules). A scheme is only recognised
+// when the text before the first ':' is a valid scheme and no '/',
+// '?' or '#' precedes that ':'.
+fn url_parse(s: &String) -> Option<Url> {
+    var u = url_empty();
+    var rest = s.slice(0, s.len());
+    // Fragment: everything after the first '#'.
+    let hash = url_index_of(&rest, 35, 0);
+    if hash >= 0 {
+        u.has_fragment = true;
+        u.fragment = rest.slice(hash + 1, rest.len());
+        rest = rest.slice(0, hash);
+        if !url_component_ok(&u.fragment) {
+            return Option::None;
+        }
+    }
+    // Scheme.
+    var i = 0;
+    var scheme_end = 0 - 1;
+    while i < rest.len() {
+        let b = rest.byte_at(i);
+        if b == 58 {
+            scheme_end = i;
+            i = rest.len();
+        } else if b == 47 || b == 63 {
+            i = rest.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if scheme_end > 0 {
+        let cand = rest.slice(0, scheme_end);
+        if !url_is_alpha(cand.byte_at(0)) {
+            return Option::None;
+        }
+        var j = 1;
+        var ok = true;
+        while j < cand.len() {
+            let b = cand.byte_at(j);
+            if !(url_is_alpha(b) || url_is_digit(b)
+                || b == 43 || b == 45 || b == 46) {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        if !ok {
+            return Option::None;
+        }
+        u.scheme = cand;
+        rest = rest.slice(scheme_end + 1, rest.len());
+    } else if scheme_end == 0 {
+        return Option::None;
+    }
+    // Authority.
+    if rest.len() >= 2 && rest.byte_at(0) == 47 && rest.byte_at(1) == 47 {
+        u.has_authority = true;
+        var end = 2;
+        while end < rest.len() && rest.byte_at(end) != 47
+            && rest.byte_at(end) != 63 {
+            end = end + 1;
+        }
+        var authority = rest.slice(2, end);
+        rest = rest.slice(end, rest.len());
+        let at = url_last_index_of(&authority, 64);
+        if at >= 0 {
+            u.userinfo = authority.slice(0, at);
+            authority = authority.slice(at + 1, authority.len());
+            if !url_component_ok(&u.userinfo) {
+                return Option::None;
+            }
+        }
+        if authority.len() > 0 && authority.byte_at(0) == 91 {
+            // Bracketed IPv6 literal, kept with its brackets.
+            let close = url_index_of(&authority, 93, 0);
+            if close < 0 {
+                return Option::None;
+            }
+            u.host = authority.slice(0, close + 1);
+            let tail = authority.slice(close + 1, authority.len());
+            if tail.len() > 0 {
+                if tail.byte_at(0) != 58 {
+                    return Option::None;
+                }
+                let port = url_parse_port(&tail.slice(1, tail.len()));
+                if port < 0 {
+                    return Option::None;
+                }
+                u.port = port;
+            }
+            if !url_ipv6_literal_ok(&u.host) {
+                return Option::None;
+            }
+        } else {
+            let colon = url_last_index_of(&authority, 58);
+            if colon >= 0 {
+                u.host = authority.slice(0, colon);
+                let port = url_parse_port(
+                    &authority.slice(colon + 1, authority.len()));
+                if port < 0 {
+                    return Option::None;
+                }
+                u.port = port;
+            } else {
+                u.host = authority;
+            }
+            if url_index_of(&u.host, 58, 0) >= 0 {
+                return Option::None;
+            }
+            if !url_component_ok(&u.host) {
+                return Option::None;
+            }
+        }
+    }
+    // Path and query.
+    let q = url_index_of(&rest, 63, 0);
+    if q >= 0 {
+        u.has_query = true;
+        u.path = rest.slice(0, q);
+        u.query = rest.slice(q + 1, rest.len());
+    } else {
+        u.path = rest;
+    }
+    if !url_component_ok(&u.path) || !url_component_ok(&u.query) {
+        return Option::None;
+    }
+    // A relative reference whose first path segment contains ':' is
+    // ambiguous with a scheme and forbidden by RFC 3986.
+    if u.scheme.len() == 0 && !u.has_authority {
+        var k = 0;
+        while k < u.path.len() && u.path.byte_at(k) != 47 {
+            if u.path.byte_at(k) == 58 {
+                return Option::None;
+            }
+            k = k + 1;
+        }
+    }
+    return Option::Some(u);
+}
+// Port text to value; -1 when empty/non-digit/> 65535. (An empty port
+// after ':' is rejected here; RFC 3986 allows it meaning "default".)
+fn url_parse_port(s: &String) -> Int {
+    if s.len() == 0 || s.len() > 5 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        if !url_is_digit(s.byte_at(i)) {
+            return 0 - 1;
+        }
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    if value > 65535 {
+        return 0 - 1;
+    }
+    return value;
+}
+// Loose IPv6 literal check inside brackets: hex digits, ':' and '.'
+// (for IPv4 tails), at least one ':', no ":::" and no leading/trailing
+// single ':'. Full group counting is validation.yev's job.
+fn url_ipv6_literal_ok(host: &String) -> Bool {
+    if host.len() < 4 {
+        return false;
+    }
+    let inner = host.slice(1, host.len() - 1);
+    var colons = 0;
+    var i = 0;
+    while i < inner.len() {
+        let b = inner.byte_at(i);
+        if b == 58 {
+            colons = colons + 1;
+        } else if !(url_hex_value(b) >= 0 || b == 46) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if colons == 0 {
+        return false;
+    }
+    if inner.byte_at(0) == 58 && inner.byte_at(1) != 58 {
+        return false;
+    }
+    if inner.byte_at(inner.len() - 1) == 58
+        && inner.byte_at(inner.len() - 2) != 58 {
+        return false;
+    }
+    var j = 0;
+    while j + 2 < inner.len() {
+        if inner.byte_at(j) == 58 && inner.byte_at(j + 1) == 58
+            && inner.byte_at(j + 2) == 58 {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+fn url_is_absolute(u: &Url) -> Bool {
+    return u.scheme.len() > 0;
+}
+fn url_to_string(u: &Url) -> String {
+    var out = "";
+    if u.scheme.len() > 0 {
+        out = out + &u.scheme + ":";
+    }
+    if u.has_authority {
+        out = out + "//";
+        if u.userinfo.len() > 0 {
+            out = out + &u.userinfo + "@";
+        }
+        out = out + &u.host;
+        if u.port >= 0 {
+            out = out + ":" + to_string(u.port);
+        }
+    }
+    out = out + &u.path;
+    if u.has_query {
+        out = out + "?" + &u.query;
+    }
+    if u.has_fragment {
+        out = out + "#" + &u.fragment;
+    }
+    return out;
+}
+// Default port for well-known schemes, -1 when unknown/none.
+fn url_default_port(scheme: &String) -> Int {
+    let s = url_lower(scheme);
+    if s == "http" || s == "ws" {
+        return 80;
+    }
+    if s == "https" || s == "wss" {
+        return 443;
+    }
+    if s == "ftp" {
+        return 21;
+    }
+    if s == "ssh" {
+        return 22;
+    }
+    if s == "smtp" {
+        return 25;
+    }
+    if s == "pop3" {
+        return 110;
+    }
+    if s == "imap" {
+        return 143;
+    }
+    if s == "ldap" {
+        return 389;
+    }
+    if s == "ldaps" {
+        return 636;
+    }
+    if s == "postgres" || s == "postgresql" {
+        return 5432;
+    }
+    if s == "mysql" {
+        return 3306;
+    }
+    if s == "redis" {
+        return 6379;
+    }
+    if s == "mongodb" {
+        return 27017;
+    }
+    return 0 - 1;
+}
+fn url_effective_port(u: &Url) -> Int {
+    if u.port >= 0 {
+        return u.port;
+    }
+    return url_default_port(&u.scheme);
+}
+// Origin "scheme://host[:port]" with default ports omitted; "" for
+// non-hierarchical URLs (no authority).
+fn url_origin(u: &Url) -> String {
+    if !u.has_authority || u.scheme.len() == 0 {
+        return "";
+    }
+    var out = url_lower(&u.scheme) + "://" + url_lower(&u.host);
+    if u.port >= 0 && u.port != url_default_port(&u.scheme) {
+        out = out + ":" + to_string(u.port);
+    }
+    return out;
+}
+
+// ---------- percent encoding ----------
+// Encode every byte except unreserved and the caller's `safe` bytes.
+// Operates on raw bytes, so UTF-8 text encodes byte-wise like
+// urllib.parse.quote.
+fn url_percent_encode(s: &String, safe: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var keep = url_is_unreserved(b);
+        var j = 0;
+        while j < safe.len() && !keep {
+            if safe.byte_at(j) == b {
+                keep = true;
+            }
+            j = j + 1;
+        }
+        if keep {
+            out = out + byte_string(b);
+        } else {
+            out = out + "%" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Decode %XX escapes to raw bytes. '+' is a literal plus here (path
+// semantics); use url_form_decode for query/form data. None on a
+// malformed escape.
+fn url_percent_decode(s: &String) -> Option<String> {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 37 {
+            if i + 2 >= s.len() {
+                return Option::None;
+            }
+            let hi = url_hex_value(s.byte_at(i + 1));
+            let lo = url_hex_value(s.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return Option::None;
+            }
+            out = out + byte_string(hi * 16 + lo);
+            i = i + 3;
+        } else {
+            out = out + s.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return Option::Some(out);
+}
+// application/x-www-form-urlencoded encoding of one component:
+// space -> '+', everything non-unreserved except * - . _ escaped
+// (WHATWG form serializer; Python quote_plus also keeps '~').
+fn url_form_encode(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 32 {
+            out = out + "+";
+        } else if url_is_alpha(b) || url_is_digit(b)
+            || b == 42 || b == 45 || b == 46 || b == 95 {
+            out = out + byte_string(b);
+        } else {
+            out = out + "%" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn url_form_decode(s: &String) -> Option<String> {
+    var spaced = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 43 {
+            spaced = spaced + " ";
+        } else {
+            spaced = spaced + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return url_percent_decode(&spaced);
+}
+
+// ---------- query strings ----------
+// Parse "a=1&b&c=" preserving order and blank values (like
+// parse_qsl(keep_blank_values=True), except a bare "b" keeps
+// has_value=false instead of becoming ("b", "")). ';' is NOT a
+// separator (modern WHATWG/Python behaviour). None on bad escapes.
+fn url_query_parse(query: &String) -> Option<List<UrlQueryPair>> {
+    var out: List<UrlQueryPair> = [];
+    if query.len() == 0 {
+        var empty: List<UrlQueryPair> = [];
+        return Option::Some(empty);
+    }
+    var start = 0;
+    var i = 0;
+    while i <= query.len() {
+        if i == query.len() || query.byte_at(i) == 38 {
+            let piece = query.slice(start, i);
+            if piece.len() > 0 {
+                let eq = url_index_of(&piece, 61, 0);
+                var key_raw = piece.slice(0, piece.len());
+                var value_raw = "";
+                var has_value = false;
+                if eq >= 0 {
+                    key_raw = piece.slice(0, eq);
+                    value_raw = piece.slice(eq + 1, piece.len());
+                    has_value = true;
+                }
+                var key = "";
+                var value = "";
+                var ok = true;
+                match url_form_decode(&key_raw) {
+                    Some(v) => { key = v; },
+                    None => { ok = false; }
+                };
+                match url_form_decode(&value_raw) {
+                    Some(v) => { value = v; },
+                    None => { ok = false; }
+                };
+                if !ok {
+                    return Option::None;
+                }
+                out.push(UrlQueryPair {
+                    key: key, value: value, has_value: has_value
+                });
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn url_query_build(pairs: &List<UrlQueryPair>) -> String {
+    var out = "";
+    var i = 0;
+    while i < pairs.len() {
+        if i > 0 {
+            out = out + "&";
+        }
+        out = out + url_form_encode(&pairs[i].key);
+        if pairs[i].has_value {
+            out = out + "=" + url_form_encode(&pairs[i].value);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn url_query_get(pairs: &List<UrlQueryPair>, key: &String) -> Option<String> {
+    var i = 0;
+    while i < pairs.len() {
+        if pairs[i].key == key {
+            return Option::Some(pairs[i].value.slice(
+                0, pairs[i].value.len()));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+fn url_query_get_all(pairs: &List<UrlQueryPair>, key: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < pairs.len() {
+        if pairs[i].key == key {
+            out.push(pairs[i].value.slice(0, pairs[i].value.len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- path handling ----------
+// RFC 3986 5.2.4 remove_dot_segments, exactly as specified.
+fn url_remove_dot_segments(path: &String) -> String {
+    var input = path.slice(0, path.len());
+    var output = "";
+    while input.len() > 0 {
+        if input.len() >= 3 && input.slice(0, 3) == "../" {
+            input = input.slice(3, input.len());
+        } else if input.len() >= 2 && input.slice(0, 2) == "./" {
+            input = input.slice(2, input.len());
+        } else if input.len() >= 3 && input.slice(0, 3) == "/./" {
+            input = "/" + input.slice(3, input.len());
+        } else if input == "/." {
+            input = "/";
+        } else if input.len() >= 4 && input.slice(0, 4) == "/../" {
+            input = "/" + input.slice(4, input.len());
+            output = url_drop_last_segment(&output);
+        } else if input == "/.." {
+            input = "/";
+            output = url_drop_last_segment(&output);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            // Move the first path segment (with its leading '/').
+            var end = 0;
+            if input.byte_at(0) == 47 {
+                end = 1;
+            }
+            while end < input.len() && input.byte_at(end) != 47 {
+                end = end + 1;
+            }
+            output = output + input.slice(0, end);
+            input = input.slice(end, input.len());
+        }
+    }
+    return output;
+}
+fn url_drop_last_segment(path: &String) -> String {
+    let at = url_last_index_of(path, 47);
+    if at < 0 {
+        return "";
+    }
+    return path.slice(0, at);
+}
+// Split a path into segments on '/', dropping the empty segment a
+// leading '/' produces but keeping interior/trailing empties:
+// "/a//b/" -> ["a", "", "b", ""], "" -> [], "/" -> [""].
+fn url_path_segments(path: &String) -> List<String> {
+    var out: List<String> = [];
+    if path.len() == 0 {
+        var empty: List<String> = [];
+        return empty;
+    }
+    var start = 0;
+    if path.byte_at(0) == 47 {
+        start = 1;
+    }
+    var i = start;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 47 {
+            out.push(path.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn url_join_path(base_path: &String, ref_path: &String) -> String {
+    let at = url_last_index_of(base_path, 47);
+    if at < 0 {
+        return ref_path.slice(0, ref_path.len());
+    }
+    return base_path.slice(0, at + 1) + ref_path;
+}
+
+// Resolve a reference against a base URL (RFC 3986 5.3, strict: a
+// reference with its own scheme is used as-is even when it equals the
+// base scheme, unlike urllib.parse.urljoin's non-strict default).
+// None when either side fails to parse.
+fn url_resolve(base: &String, ref: &String) -> Option<Url> {
+    var b = url_empty();
+    var r = url_empty();
+    var ok = true;
+    match url_parse(base) {
+        Some(v) => { b = v; },
+        None => { ok = false; }
+    };
+    match url_parse(ref) {
+        Some(v) => { r = v; },
+        None => { ok = false; }
+    };
+    if !ok {
+        return Option::None;
+    }
+    var t = url_empty();
+    t.has_fragment = r.has_fragment;
+    t.fragment = r.fragment.slice(0, r.fragment.len());
+    if r.scheme.len() > 0 {
+        t.scheme = r.scheme.slice(0, r.scheme.len());
+        t.has_authority = r.has_authority;
+        t.userinfo = r.userinfo.slice(0, r.userinfo.len());
+        t.host = r.host.slice(0, r.host.len());
+        t.port = r.port;
+        t.path = url_remove_dot_segments(&r.path);
+        t.has_query = r.has_query;
+        t.query = r.query.slice(0, r.query.len());
+        return Option::Some(url_clone(&t));
+    }
+    t.scheme = b.scheme.slice(0, b.scheme.len());
+    if r.has_authority {
+        t.has_authority = true;
+        t.userinfo = r.userinfo.slice(0, r.userinfo.len());
+        t.host = r.host.slice(0, r.host.len());
+        t.port = r.port;
+        t.path = url_remove_dot_segments(&r.path);
+        t.has_query = r.has_query;
+        t.query = r.query.slice(0, r.query.len());
+        return Option::Some(url_clone(&t));
+    }
+    t.has_authority = b.has_authority;
+    t.userinfo = b.userinfo.slice(0, b.userinfo.len());
+    t.host = b.host.slice(0, b.host.len());
+    t.port = b.port;
+    if r.path.len() == 0 {
+        t.path = b.path.slice(0, b.path.len());
+        if r.has_query {
+            t.has_query = true;
+            t.query = r.query.slice(0, r.query.len());
+        } else {
+            t.has_query = b.has_query;
+            t.query = b.query.slice(0, b.query.len());
+        }
+    } else {
+        if r.path.byte_at(0) == 47 {
+            t.path = url_remove_dot_segments(&r.path);
+        } else if b.has_authority && b.path.len() == 0 {
+            let merged = "/" + &r.path;
+            t.path = url_remove_dot_segments(&merged);
+        } else {
+            let merged = url_join_path(&b.path, &r.path);
+            t.path = url_remove_dot_segments(&merged);
+        }
+        t.has_query = r.has_query;
+        t.query = r.query.slice(0, r.query.len());
+    }
+    return Option::Some(url_clone(&t));
+}
+fn url_resolve_string(base: &String, ref: &String) -> Option<String> {
+    return match url_resolve(base, ref) {
+        Some(u) => Option::Some(url_to_string(&u)),
+        None => Option::None
+    };
+}
+
+// ---------- normalisation ----------
+// Percent-normalise one component: decode escapes of unreserved
+// bytes, uppercase the hex of the rest.
+fn url_percent_normalize(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 37 && i + 2 < s.len()
+            && url_hex_value(s.byte_at(i + 1)) >= 0
+            && url_hex_value(s.byte_at(i + 2)) >= 0 {
+            let value = url_hex_value(s.byte_at(i + 1)) * 16
+                + url_hex_value(s.byte_at(i + 2));
+            if url_is_unreserved(value) {
+                out = out + byte_string(value);
+            } else {
+                out = out + "%" + hex.slice(value / 16, value / 16 + 1)
+                    + hex.slice(value % 16, value % 16 + 1);
+            }
+            i = i + 3;
+        } else {
+            out = out + s.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+// RFC 3986 6.2.2 syntax-based normalisation: lowercase scheme/host,
+// drop a default port, remove dot segments, percent-normalise, and
+// give an authority URL with an empty path the path "/".
+fn url_normalize(u: &Url) -> Url {
+    var out = url_clone(u);
+    out.scheme = url_lower(&u.scheme);
+    out.host = url_lower(&u.host);
+    if out.port >= 0 && out.port == url_default_port(&out.scheme) {
+        out.port = 0 - 1;
+    }
+    out.path = url_percent_normalize(&url_remove_dot_segments(&u.path));
+    out.query = url_percent_normalize(&u.query);
+    out.fragment = url_percent_normalize(&u.fragment);
+    out.userinfo = url_percent_normalize(&u.userinfo);
+    if out.has_authority && out.path.len() == 0 {
+        out.path = "/";
+    }
+    return out;
+}
+fn url_normalize_string(s: &String) -> Option<String> {
+    return match url_parse(s) {
+        Some(u) => Option::Some(url_to_string(&url_normalize(&u))),
+        None => Option::None
+    };
+}
+// True when both URLs are equal after normalisation (fragments
+// included; strip them first for origin-style comparisons).
+fn url_equivalent(a: &String, b: &String) -> Bool {
+    var na = "";
+    var nb = "";
+    var ok = true;
+    match url_normalize_string(a) {
+        Some(v) => { na = v; },
+        None => { ok = false; }
+    };
+    match url_normalize_string(b) {
+        Some(v) => { nb = v; },
+        None => { ok = false; }
+    };
+    return ok && na == nb;
+}

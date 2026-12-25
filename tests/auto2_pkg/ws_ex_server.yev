@@ -1,0 +1,47 @@
+// WebSocket server with subprotocol + permessage-deflate on
+// 19303 (run_all.py drives it with a raw Python client):
+// echoes one text message (compressed when negotiated), then
+// answers a ping and closes.
+import "../../std/websocket.yev";
+fn main() -> Int {
+    let server: Int = tcp_listen(19303);
+    if server < 0 {
+        println("listen failed");
+        return 1;
+    }
+    let client: Int = tcp_accept(server);
+    tcp_close(server);
+    if client < 0 {
+        println("accept failed");
+        return 1;
+    }
+    var supported: List<String> = ["superchat", "chat"];
+    var accepted = ws_server_accept_ex(client, &supported, true);
+    if !accepted.ok {
+        println("handshake failed: " + accepted.error);
+        return 1;
+    }
+    var conn = accepted.conn;
+    println("subprotocol " + conn.subprotocol);
+    println("permessage_deflate "
+        + to_string(if conn.permessage_deflate { 1 } else { 0 }));
+    let message = ws_conn_ex_recv_message(&mut conn);
+    if !message.ok || message.opcode != WS_OP_TEXT {
+        println("recv failed: " + message.error);
+        return 1;
+    }
+    print("received len=");
+    println(message.payload.len());
+    if !ws_conn_ex_send_text(&mut conn,
+        &("echo:" + message.payload)) {
+        println("send failed");
+        return 1;
+    }
+    let close = ws_conn_ex_recv_message(&mut conn);
+    if !close.ok || close.opcode != WS_OP_CLOSE {
+        println("expected close: " + close.error);
+        return 1;
+    }
+    println("WS EX SERVER OK");
+    return 0;
+}

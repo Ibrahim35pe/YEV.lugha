@@ -674,3 +674,57 @@ fn sort_next_permutation_ints(xs: &mut List<Int>) -> Bool {
     }
     return true;
 }
+
+// ---------- argsort / permutation (auto-std wave) ----------
+// Indices that would sort xs ascending, stable for equal values
+// (like numpy.argsort(kind='stable')). Insertion sort: O(n^2),
+// consistent with this file's other helpers.
+fn sort_argsort_ints(xs: &List<Int>) -> List<Int> {
+    var order: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < order.len() {
+        let value = order[a];
+        var b = a - 1;
+        var shifting = true;
+        while shifting && b >= 0 {
+            if xs[order[b]] > xs[value] {
+                order[b + 1] = order[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        order[b + 1] = value;
+        a = a + 1;
+    }
+    return order;
+}
+// True when b is a permutation of a (same multiset of values).
+fn sort_is_permutation_ints(a: &List<Int>, b: &List<Int>) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var sa: List<Int> = [];
+    var sb: List<Int> = [];
+    var i = 0;
+    while i < a.len() {
+        sa.push(a[i]);
+        sb.push(b[i]);
+        i = i + 1;
+    }
+    sort_ints(&mut sa);
+    sort_ints(&mut sb);
+    var j = 0;
+    while j < sa.len() {
+        if sa[j] != sb[j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}

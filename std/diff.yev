@@ -1,0 +1,435 @@
+// YEV standard library: line diffs and edit distance (written in
+// YEV).
+//
+// diff_lines computes a minimal edit script (fewest deleted+inserted
+// lines) via a longest-common-subsequence dynamic program, so the
+// script length is optimal, unlike Python difflib's heuristic
+// SequenceMatcher. On inputs where several minimal scripts exist the
+// choice may differ from difflib; diff_unified follows difflib's
+// unified-diff format exactly (headers, hunk ranges, context
+// grouping), and for unambiguous inputs the output is byte-identical
+// to difflib.unified_diff.
+//
+// The DP table is O(n*m) Ints. When n*m would exceed 4,000,000 cells
+// diff_lines falls back to delete-all + insert-all: still a correct
+// script (diff_apply reproduces the target), just not minimal. That
+// bound is deliberate and documented rather than a silent OOM.
+
+const DIFF_EQUAL: Int = 0;
+const DIFF_DELETE: Int = 1;
+const DIFF_INSERT: Int = 2;
+
+struct DiffOp {
+    kind: Int,
+    text: String
+}
+fn diff_op_clone(op: &DiffOp) -> DiffOp {
+    return DiffOp {
+        kind: op.kind, text: op.text.slice(0, op.text.len())
+    };
+}
+fn diff_ops_clone(ops: &List<DiffOp>) -> List<DiffOp> {
+    var out: List<DiffOp> = [];
+    var i = 0;
+    while i < ops.len() {
+        out.push(diff_op_clone(&ops[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// Split into lines without terminators. A trailing newline does not
+// produce a final empty line; interior empty lines are kept. Both
+// "\n" and "\r\n" terminate a line (the '\r' is dropped); a lone
+// '\r' is content. "" -> [], "\n" -> [""].
+fn diff_split_lines(s: &String) -> List<String> {
+    var out: List<String> = [];
+    if s.len() == 0 {
+        var empty: List<String> = [];
+        return empty;
+    }
+    var start = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 10 {
+            var end = i;
+            if end > start && s.byte_at(end - 1) == 13 {
+                end = end - 1;
+            }
+            out.push(s.slice(start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < s.len() {
+        out.push(s.slice(start, s.len()));
+    }
+    return out;
+}
+fn diff_join_lines(lines: &List<String>) -> String {
+    var out = "";
+    var i = 0;
+    while i < lines.len() {
+        out = out + &lines[i] + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+// LCS length table as a flat list, (n+1) x (m+1), row-major.
+fn diff_lcs_table(a: &List<String>, b: &List<String>) -> List<Int> {
+    let cols = b.len() + 1;
+    var table: List<Int> = [];
+    var t = 0;
+    while t < (a.len() + 1) * cols {
+        table.push(0);
+        t = t + 1;
+    }
+    var i = a.len() - 1;
+    while i >= 0 {
+        var j = b.len() - 1;
+        while j >= 0 {
+            if a[i] == b[j] {
+                table[i * cols + j] = table[(i + 1) * cols + j + 1] + 1;
+            } else if table[(i + 1) * cols + j] >= table[i * cols + j + 1] {
+                table[i * cols + j] = table[(i + 1) * cols + j];
+            } else {
+                table[i * cols + j] = table[i * cols + j + 1];
+            }
+            j = j - 1;
+        }
+        i = i - 1;
+    }
+    return table;
+}
+fn diff_lcs_length(a: &List<String>, b: &List<String>) -> Int {
+    if a.len() == 0 || b.len() == 0 {
+        return 0;
+    }
+    if a.len() > 4000000 / b.len() {
+        return 0 - 1;
+    }
+    let table = diff_lcs_table(a, b);
+    return table[0];
+}
+// Minimal edit script turning a into b. Ties (delete vs insert with
+// equal LCS) prefer delete-first, which groups a replacement as
+// deletions followed by insertions, like unified diff expects.
+// Above the documented cell cap: delete-all + insert-all.
+fn diff_lines(a: &List<String>, b: &List<String>) -> List<DiffOp> {
+    var ops: List<DiffOp> = [];
+    if a.len() > 0 && b.len() > 0 && a.len() > 4000000 / b.len() {
+        var i0 = 0;
+        while i0 < a.len() {
+            ops.push(DiffOp {
+                kind: DIFF_DELETE,
+                text: a[i0].slice(0, a[i0].len())
+            });
+            i0 = i0 + 1;
+        }
+        var j0 = 0;
+        while j0 < b.len() {
+            ops.push(DiffOp {
+                kind: DIFF_INSERT,
+                text: b[j0].slice(0, b[j0].len())
+            });
+            j0 = j0 + 1;
+        }
+        return diff_ops_clone(&ops);
+    }
+    let cols = b.len() + 1;
+    let table = diff_lcs_table(a, b);
+    var i = 0;
+    var j = 0;
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            ops.push(DiffOp {
+                kind: DIFF_EQUAL, text: a[i].slice(0, a[i].len())
+            });
+            i = i + 1;
+            j = j + 1;
+        } else if j < b.len() && (i >= a.len()
+            || table[i * cols + j + 1] > table[(i + 1) * cols + j]) {
+            ops.push(DiffOp {
+                kind: DIFF_INSERT, text: b[j].slice(0, b[j].len())
+            });
+            j = j + 1;
+        } else {
+            ops.push(DiffOp {
+                kind: DIFF_DELETE, text: a[i].slice(0, a[i].len())
+            });
+            i = i + 1;
+        }
+    }
+    return ops;
+}
+fn diff_texts(a: &String, b: &String) -> List<DiffOp> {
+    let a_lines = diff_split_lines(a);
+    let b_lines = diff_split_lines(b);
+    return diff_lines(&a_lines, &b_lines);
+}
+// Apply a script to a; None when an equal/delete line does not match
+// the input or the script does not consume it exactly.
+fn diff_apply(a: &List<String>, ops: &List<DiffOp>) -> Option<List<String>> {
+    var out: List<String> = [];
+    var i = 0;
+    var k = 0;
+    while k < ops.len() {
+        let op = diff_op_clone(&ops[k]);
+        if op.kind == DIFF_INSERT {
+            out.push(op.text.slice(0, op.text.len()));
+        } else if op.kind == DIFF_EQUAL || op.kind == DIFF_DELETE {
+            if i >= a.len() || a[i] != op.text {
+                return Option::None;
+            }
+            if op.kind == DIFF_EQUAL {
+                out.push(op.text.slice(0, op.text.len()));
+            }
+            i = i + 1;
+        } else {
+            return Option::None;
+        }
+        k = k + 1;
+    }
+    if i != a.len() {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+fn diff_count_kind(ops: &List<DiffOp>, kind: Int) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < ops.len() {
+        if ops[i].kind == kind {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+// Edit distance in lines: deletions + insertions of a minimal
+// script (a substitution costs 2, delete+insert).
+fn diff_edit_distance_lines(a: &List<String>, b: &List<String>) -> Int {
+    let ops = diff_lines(a, b);
+    return diff_count_kind(&ops, DIFF_DELETE)
+        + diff_count_kind(&ops, DIFF_INSERT);
+}
+// Similarity ratio 2*M/(n+m) in thousandths (1000 == identical),
+// where M is the LCS length. This is difflib's ratio formula but
+// with the true LCS instead of SequenceMatcher's matching blocks.
+fn diff_similarity_milli(a: &List<String>, b: &List<String>) -> Int {
+    if a.len() + b.len() == 0 {
+        return 1000;
+    }
+    let m = diff_lcs_length(a, b);
+    if m < 0 {
+        return 0 - 1;
+    }
+    return 2000 * m / (a.len() + b.len());
+}
+
+// ---------- unified diff format (difflib-compatible) ----------
+fn diff_format_range(start: Int, length: Int) -> String {
+    // difflib._format_range_unified: start is 0-based here.
+    var beginning = start + 1;
+    if length == 1 {
+        return to_string(beginning);
+    }
+    if length == 0 {
+        beginning = beginning - 1;
+    }
+    return to_string(beginning) + "," + to_string(length);
+}
+// Unified diff of two line lists with `context` lines of context
+// (clamped to >= 0). Identical inputs give "" (no headers), like
+// difflib. Names are emitted after "--- "/"+++ " verbatim.
+fn diff_unified(a: &List<String>, b: &List<String>, context: Int,
+        a_name: &String, b_name: &String) -> String {
+    let ops = diff_lines(a, b);
+    if diff_count_kind(&ops, DIFF_DELETE) == 0
+        && diff_count_kind(&ops, DIFF_INSERT) == 0 {
+        return "";
+    }
+    var ctx = context;
+    if ctx < 0 {
+        ctx = 0;
+    }
+    // Positions: a_pos[k]/b_pos[k] are the a/b line indexes before
+    // op k.
+    var a_pos: List<Int> = [];
+    var b_pos: List<Int> = [];
+    var ai = 0;
+    var bi = 0;
+    var k = 0;
+    while k < ops.len() {
+        a_pos.push(ai);
+        b_pos.push(bi);
+        if ops[k].kind != DIFF_INSERT {
+            ai = ai + 1;
+        }
+        if ops[k].kind != DIFF_DELETE {
+            bi = bi + 1;
+        }
+        k = k + 1;
+    }
+    a_pos.push(ai);
+    b_pos.push(bi);
+    // Group ops into hunks: changes separated by more than
+    // 2*context equal lines split into separate hunks.
+    var out = "--- " + a_name + "\n+++ " + b_name + "\n";
+    var idx = 0;
+    while idx < ops.len() {
+        // Skip leading equals beyond context of the next change.
+        var first_change = idx;
+        while first_change < ops.len()
+            && ops[first_change].kind == DIFF_EQUAL {
+            first_change = first_change + 1;
+        }
+        if first_change >= ops.len() {
+            idx = ops.len();
+        } else {
+            var hunk_start = first_change - ctx;
+            if hunk_start < idx {
+                hunk_start = idx;
+            }
+            // Extend while changes are within 2*ctx equals.
+            var hunk_end = first_change;
+            var last_change = first_change;
+            var scan = first_change;
+            while scan < ops.len() {
+                if ops[scan].kind != DIFF_EQUAL {
+                    last_change = scan;
+                } else if scan - last_change > 2 * ctx {
+                    scan = ops.len();
+                }
+                if scan < ops.len() {
+                    scan = scan + 1;
+                }
+            }
+            hunk_end = last_change + 1 + ctx;
+            if hunk_end > ops.len() {
+                hunk_end = ops.len();
+            }
+            let a_start = a_pos[hunk_start];
+            let a_len = a_pos[hunk_end] - a_start;
+            let b_start = b_pos[hunk_start];
+            let b_len = b_pos[hunk_end] - b_start;
+            out = out + "@@ -" + diff_format_range(a_start, a_len)
+                + " +" + diff_format_range(b_start, b_len) + " @@\n";
+            var m = hunk_start;
+            while m < hunk_end {
+                var prefix = " ";
+                if ops[m].kind == DIFF_DELETE {
+                    prefix = "-";
+                } else if ops[m].kind == DIFF_INSERT {
+                    prefix = "+";
+                }
+                out = out + &prefix + &ops[m].text + "\n";
+                m = m + 1;
+            }
+            idx = hunk_end;
+        }
+    }
+    return out;
+}
+fn diff_unified_texts(a: &String, b: &String, context: Int,
+        a_name: &String, b_name: &String) -> String {
+    let a_lines = diff_split_lines(a);
+    let b_lines = diff_split_lines(b);
+    return diff_unified(&a_lines, &b_lines, context, a_name, b_name);
+}
+
+// ---------- Levenshtein over codepoints ----------
+fn diff_codepoints(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        var cp = b0;
+        var width = 1;
+        if b0 >= 194 && b0 <= 223 && i + 1 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191 {
+            cp = (b0 - 192) * 64 + (s.byte_at(i + 1) - 128);
+            width = 2;
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191 {
+            cp = (b0 - 224) * 4096 + (s.byte_at(i + 1) - 128) * 64
+                + (s.byte_at(i + 2) - 128);
+            width = 3;
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                cp = b0;
+                width = 1;
+            }
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191
+            && s.byte_at(i + 3) >= 128 && s.byte_at(i + 3) <= 191 {
+            cp = (b0 - 240) * 262144 + (s.byte_at(i + 1) - 128) * 4096
+                + (s.byte_at(i + 2) - 128) * 64
+                + (s.byte_at(i + 3) - 128);
+            width = 4;
+            if cp < 65536 || cp > 1114111 {
+                cp = b0;
+                width = 1;
+            }
+        }
+        out.push(cp);
+        i = i + width;
+    }
+    return out;
+}
+// Classic Levenshtein distance (insert/delete/substitute cost 1)
+// over Unicode codepoints. Two DP rows: O(min) memory.
+fn diff_levenshtein(a: &String, b: &String) -> Int {
+    var xs = diff_codepoints(a);
+    var ys = diff_codepoints(b);
+    if ys.len() > xs.len() {
+        let tmp = xs;
+        xs = ys;
+        ys = tmp;
+    }
+    var prev: List<Int> = [];
+    var j = 0;
+    while j <= ys.len() {
+        prev.push(j);
+        j = j + 1;
+    }
+    var i = 1;
+    while i <= xs.len() {
+        var cur: List<Int> = [i];
+        var k = 1;
+        while k <= ys.len() {
+            var cost = 1;
+            if xs[i - 1] == ys[k - 1] {
+                cost = 0;
+            }
+            var best = prev[k] + 1;
+            if cur[k - 1] + 1 < best {
+                best = cur[k - 1] + 1;
+            }
+            if prev[k - 1] + cost < best {
+                best = prev[k - 1] + cost;
+            }
+            cur.push(best);
+            k = k + 1;
+        }
+        prev = cur;
+        i = i + 1;
+    }
+    return prev[ys.len()];
+}
+// Longest common prefix/suffix lengths in lines.
+fn diff_common_prefix_lines(a: &List<String>, b: &List<String>) -> Int {
+    var n = 0;
+    while n < a.len() && n < b.len() && a[n] == b[n] {
+        n = n + 1;
+    }
+    return n;
+}
+fn diff_common_suffix_lines(a: &List<String>, b: &List<String>) -> Int {
+    var n = 0;
+    while n < a.len() && n < b.len()
+        && a[a.len() - 1 - n] == b[b.len() - 1 - n] {
+        n = n + 1;
+    }
+    return n;
+}

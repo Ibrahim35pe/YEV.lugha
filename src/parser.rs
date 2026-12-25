@@ -18,6 +18,12 @@ pub struct Parser {
     /// Positive while parsing a `generator fn` body (reset inside a
     /// closure body, where `yield` is not allowed).
     in_generator: usize,
+    /// Nesting depth of pattern `let`s whose continuation (the
+    /// rest of the block) is still being parsed. Each one nests
+    /// a `match` around everything that follows, so this is
+    /// capped well below the general depth limit to keep the
+    /// checker/lowering/drop recursion on the nested AST safe.
+    let_pattern_depth: usize,
 }
 
 /// A macro definition: `macro name(a, b) => template;`. The
@@ -31,6 +37,16 @@ struct MacroDecl {
     params: Vec<String>,
     body: Expr,
     span: Span,
+}
+
+/// One segment of an `if let` / `while let` chain:
+/// `if let Some(a) = x && a > 0 && let Some(b) = y { ... }`.
+/// Chains desugar to nested `match`/`if` expressions, so a
+/// later segment sees the bindings of every earlier pattern
+/// segment, and the `else` block sees none of them.
+enum LetChainSeg {
+    Pattern(Pattern, Expr),
+    Cond(Expr),
 }
 
 /// Compile-time reflection forms invoked like macros:
@@ -63,6 +79,7 @@ impl Parser {
             macros: Vec::new(),
             fn_sigs: std::collections::HashMap::new(),
             in_generator: 0,
+            let_pattern_depth: 0,
         }
     }
 
@@ -1053,6 +1070,28 @@ impl Parser {
         let span = self.expect(&Tok::LBrace, "`{`")?;
         let saved = self.no_struct_lit;
         self.no_struct_lit = false;
+        let contents = self.parse_block_contents();
+        let (stmts, tail) = match contents {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.no_struct_lit = saved;
+                return Err(e);
+            }
+        };
+        self.expect(&Tok::RBrace, "`}`")?;
+        self.no_struct_lit = saved;
+        Ok(Block { stmts, tail, span })
+    }
+
+    /// Statements and tail of a block whose `{` is already
+    /// consumed, up to (not including) the closing `}`. Split
+    /// out so a pattern `let` (`let Some(x) = o else { ... }`,
+    /// `let Point { x, .. } = p;`) can parse the rest of the
+    /// block as its continuation: the desugaring is a `match`
+    /// whose matching arm body is everything that follows, so
+    /// the pattern bindings are in scope for the rest of the
+    /// block exactly as written.
+    fn parse_block_contents(&mut self) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
         let mut stmts = Vec::new();
         let mut tail = None;
         while *self.peek() != Tok::RBrace {
@@ -1060,7 +1099,12 @@ impl Parser {
                 return Err(self.err_expected("`}`"));
             }
             match self.peek() {
-                Tok::Let | Tok::Var => stmts.push(self.parse_let()?),
+                Tok::Let | Tok::Var => {
+                    if self.let_starts_pattern() {
+                        return self.finish_let_pattern(stmts);
+                    }
+                    stmts.push(self.parse_let()?);
+                }
                 Tok::Return => {
                     let sp = self.bump().span;
                     let value = if *self.peek() == Tok::Semi {
@@ -1224,9 +1268,177 @@ impl Parser {
                 }
             }
         }
-        self.expect(&Tok::RBrace, "`}`")?;
-        self.no_struct_lit = saved;
-        Ok(Block { stmts, tail, span })
+        Ok((stmts, tail))
+    }
+
+    /// Does the `let`/`var` at the cursor bind a pattern (rather
+    /// than a plain name with an optional type annotation)?
+    /// Plain: `let x = ...`, `let x: Int = ...`. Pattern:
+    /// `let Some(x) = ... else { ... }`, `let Point { x } = ...`,
+    /// `let (a, Point { x }) = ...`, `let _ = ...`,
+    /// `let n @ 1..=9 = ... else { ... }`.
+    fn let_starts_pattern(&self) -> bool {
+        match self.peek2() {
+            // A plain tuple of names (`let (a, b) = pair;`) keeps
+            // the historical iterative `LetTuple` parse, so a
+            // block with thousands of them cannot overflow the
+            // parser stack through continuation nesting.
+            Tok::LParen => !self.plain_tuple_let_ahead(),
+            Tok::Underscore
+            | Tok::Int(_)
+            | Tok::Minus
+            | Tok::Str(_)
+            | Tok::True
+            | Tok::False
+            | Tok::DotDot
+            | Tok::DotDotEq => true,
+            Tok::Ident(name) => {
+                let upper = name.chars().next().is_some_and(|c| c.is_uppercase());
+                match self.peek_at(2) {
+                    // `let x @ pat = ...`
+                    Tok::At => !upper,
+                    // `let Some(x) = ...` / `let Point { x } = ...`
+                    Tok::LParen | Tok::LBrace => upper,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Token scan: is this `let (name, _, ...) =` with only
+    /// names/`_` inside the parentheses?
+    fn plain_tuple_let_ahead(&self) -> bool {
+        let mut i = self.pos + 2; // past `let` and `(`
+        let mut names = 0usize;
+        loop {
+            match self.toks.get(i).map(|t| &t.tok) {
+                Some(Tok::Ident(_)) | Some(Tok::Underscore) => {
+                    names += 1;
+                    i += 1;
+                }
+                Some(Tok::Comma) => i += 1,
+                Some(Tok::RParen) => {
+                    return names > 0
+                        && matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::Eq));
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Parse a pattern `let`/`var` and the rest of the enclosing
+    /// block, returning the block contents with the desugared
+    /// `match` as the tail:
+    ///
+    /// ```text
+    /// let PAT = expr else { DIVERGE } REST
+    ///   ==>  match expr { PAT => { REST }, _ => { DIVERGE } }
+    /// let PAT = expr; REST            (PAT irrefutable)
+    ///   ==>  match expr { PAT => { REST } }
+    /// ```
+    ///
+    /// `var` makes every pattern binding mutable by shadowing it
+    /// with a `var` copy at the top of REST. (A plain tuple of
+    /// names never reaches here; it keeps the historical
+    /// `LetTuple` node via `plain_tuple_let_ahead`.)
+    fn finish_let_pattern(&mut self, stmts: Vec<Stmt>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
+        let mutable = *self.peek() == Tok::Var;
+        let span = self.bump().span; // `let` / `var`
+        let pattern = self.parse_pattern()?;
+        self.expect(&Tok::Eq, "`=` after `let` pattern")?;
+        let scrutinee = self.parse_expr()?;
+        let els = if self.eat(&Tok::Else) {
+            let block = self.parse_block()?;
+            self.eat(&Tok::Semi);
+            Some(block)
+        } else {
+            self.expect(&Tok::Semi, "`;`")?;
+            None
+        };
+        let refutable = pattern_is_refutable(&pattern);
+        match &els {
+            None if refutable => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "this pattern can fail to match, so it needs an `else` block that exits the scope: `let Some(x) = value else { return 0; }`",
+                ));
+            }
+            Some(_) if !refutable => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "this pattern always matches, so the `else` block can never run; remove the `else` block",
+                ));
+            }
+            Some(block) if !block_diverges_syntactic(block) => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "`let ... else` block must exit the scope (`return`, `break`, `continue`, or `panic(...)`), because the pattern bindings are not available after it",
+                ));
+            }
+            _ => {}
+        }
+        // The rest of the block is the matching arm's body. The
+        // depth cap keeps a long run of pattern `let`s a
+        // diagnostic instead of a stack overflow in the
+        // parser/checker/lowering recursion over the nested
+        // `match`es this desugaring builds.
+        if self.let_pattern_depth >= 64 {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "too many nested pattern `let` bindings in one block (at most 64); split the rest into a helper function",
+            ));
+        }
+        self.let_pattern_depth += 1;
+        let rest = self.parse_block_contents();
+        self.let_pattern_depth -= 1;
+        let (mut rest_stmts, rest_tail) = rest?;
+        if mutable {
+            let mut bound = Vec::new();
+            collect_pattern_bindings(&pattern, &mut bound);
+            let mut shadows: Vec<Stmt> = bound
+                .into_iter()
+                .map(|name| Stmt::Let {
+                    value: Expr {
+                        kind: ExprKind::Name(name.clone()),
+                        span,
+                    },
+                    name,
+                    span,
+                    mutable: true,
+                    ty: None,
+                })
+                .collect();
+            shadows.append(&mut rest_stmts);
+            rest_stmts = shadows;
+        }
+        let mut arms = vec![Arm {
+            pattern,
+            guard: None,
+            body: ArmBody::Block(Block {
+                stmts: rest_stmts,
+                tail: rest_tail,
+                span,
+            }),
+            span,
+        }];
+        if let Some(block) = els {
+            arms.push(Arm {
+                pattern: Pattern::Wildcard,
+                guard: None,
+                body: ArmBody::Block(block),
+                span,
+            });
+        }
+        let matched = Expr {
+            kind: ExprKind::Match(Box::new(scrutinee), arms),
+            span,
+        };
+        Ok((stmts, Some(Box::new(matched))))
     }
 
     fn parse_let(&mut self) -> PResult<Stmt> {
@@ -1291,8 +1503,152 @@ impl Parser {
         r
     }
 
+    /// Scrutinee / condition segment of a let-chain. Parsed
+    /// below `&&`/`||` so the chain can continue, with struct
+    /// literals disabled so the following `{` starts the body
+    /// block (parenthesize a struct literal scrutinee), and
+    /// pipelines still allowed: `if let Some(v) = xs |> first`.
+    fn parse_chain_expr(&mut self) -> PResult<Expr> {
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
+        let mut lhs = self.parse_bitor();
+        if lhs.is_ok() {
+            let mut chain = 0usize;
+            while *self.peek() == Tok::PipeGt {
+                if let Err(e) = self.chain_tick(&mut chain) {
+                    lhs = Err(e);
+                    break;
+                }
+                let span = self.bump().span;
+                match self.parse_unary() {
+                    Ok(rhs) => match pipeline_insert(lhs.unwrap(), rhs, span) {
+                        Ok(joined) => lhs = Ok(joined),
+                        Err(e) => {
+                            lhs = Err(e);
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        lhs = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+        self.no_struct_lit = saved;
+        lhs
+    }
+
+    /// Parse `let PAT = expr (&& (let PAT = expr | cond))*`
+    /// after the leading `if`/`while`. The cursor is on the
+    /// first `let`.
+    fn parse_let_chain(&mut self, kw: &str) -> PResult<Vec<LetChainSeg>> {
+        let mut segs = Vec::new();
+        loop {
+            if segs.len() >= 32 {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "E002",
+                    format!("`{kw} let` chain is too long (at most 32 segments)"),
+                ));
+            }
+            if self.eat(&Tok::Let) {
+                let pattern = self.parse_pattern()?;
+                if matches!(pattern, Pattern::Binding(_) | Pattern::Wildcard) {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        format!(
+                            "`{kw} let` needs a pattern that can fail to match, such as `Some(x)`, `Ok(v)`, `1..=9` or `Point {{ x: 0, .. }}`"
+                        ),
+                    ));
+                }
+                self.expect(&Tok::Eq, "`=` after pattern")?;
+                let scrutinee = self.parse_chain_expr()?;
+                segs.push(LetChainSeg::Pattern(pattern, scrutinee));
+            } else {
+                let cond = self.parse_chain_expr()?;
+                segs.push(LetChainSeg::Cond(cond));
+            }
+            if !self.eat(&Tok::AmpAmp) {
+                break;
+            }
+        }
+        Ok(segs)
+    }
+
+    /// Desugar a let-chain: pattern segments become `match`,
+    /// condition segments become `if`, both nesting into
+    /// `then`, with `els` cloned as every segment's failure
+    /// branch (exactly one copy runs).
+    fn build_let_chain(segs: Vec<LetChainSeg>, then: Block, els: Block, span: Span) -> Expr {
+        let mut inner = then;
+        for seg in segs.into_iter().rev() {
+            let expr = match seg {
+                LetChainSeg::Pattern(pattern, scrutinee) => Expr {
+                    kind: ExprKind::Match(
+                        Box::new(scrutinee),
+                        vec![
+                            Arm {
+                                pattern,
+                                guard: None,
+                                body: ArmBody::Block(inner),
+                                span,
+                            },
+                            Arm {
+                                pattern: Pattern::Wildcard,
+                                guard: None,
+                                body: ArmBody::Block(els.clone()),
+                                span,
+                            },
+                        ],
+                    ),
+                    span,
+                },
+                LetChainSeg::Cond(cond) => Expr {
+                    kind: ExprKind::If(Box::new(cond), inner, els.clone()),
+                    span,
+                },
+            };
+            inner = Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(expr)),
+                span,
+            };
+        }
+        match inner.tail {
+            Some(expr) => *expr,
+            None => Expr {
+                kind: ExprKind::Block(inner),
+                span,
+            },
+        }
+    }
+
     fn parse_if_stmt_inner(&mut self) -> PResult<Stmt> {
         let span = self.expect(&Tok::If, "`if`")?;
+        if *self.peek() == Tok::Let {
+            let segs = self.parse_let_chain("if")?;
+            let then = self.parse_block()?;
+            let els = if self.eat(&Tok::Else) {
+                if *self.peek() == Tok::If {
+                    Block {
+                        stmts: vec![self.parse_if_stmt()?],
+                        tail: None,
+                        span,
+                    }
+                } else {
+                    self.parse_block()?
+                }
+            } else {
+                Block {
+                    stmts: Vec::new(),
+                    tail: None,
+                    span,
+                }
+            };
+            return Ok(Stmt::Expr(Self::build_let_chain(segs, then, els, span)));
+        }
         let cond = self.parse_cond()?;
         let then = self.parse_block()?;
         let els = if self.eat(&Tok::Else) {
@@ -1312,8 +1668,68 @@ impl Parser {
         })
     }
 
+    /// `if let PAT = expr { ... } else { ... }` in value
+    /// position; the `else` branch is required, as for a plain
+    /// if-expression, and may itself be an `if let`.
+    fn parse_if_let_expr(&mut self, span: Span) -> PResult<Expr> {
+        let segs = self.parse_let_chain("if")?;
+        let then = self.parse_block()?;
+        self.expect(&Tok::Else, "`else` after `if let` expression")?;
+        let els = if *self.peek() == Tok::If {
+            let inner_span = self.span();
+            self.bump(); // `if`
+            let inner = if *self.peek() == Tok::Let {
+                self.parse_if_let_expr(inner_span)?
+            } else {
+                let cond = self.parse_cond()?;
+                let then = self.parse_block()?;
+                self.expect(&Tok::Else, "`else`")?;
+                let els = self.parse_block()?;
+                Expr {
+                    kind: ExprKind::If(Box::new(cond), then, els),
+                    span: inner_span,
+                }
+            };
+            Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(inner)),
+                span,
+            }
+        } else {
+            self.parse_block()?
+        };
+        Ok(Self::build_let_chain(segs, then, els, span))
+    }
+
     fn parse_while(&mut self, label: Option<String>) -> PResult<Stmt> {
         let span = self.expect(&Tok::While, "`while`")?;
+        if *self.peek() == Tok::Let {
+            // `while let PAT = expr { body }` desugars to
+            // `while true { match expr { PAT => body, _ => break } }`,
+            // so the scrutinee is re-evaluated every iteration
+            // and `break`/`continue`/labels keep their meaning.
+            let segs = self.parse_let_chain("while")?;
+            let body = self.parse_block()?;
+            let els = Block {
+                stmts: vec![Stmt::Break(None, span)],
+                tail: None,
+                span,
+            };
+            let matched = Self::build_let_chain(segs, body, els, span);
+            return Ok(Stmt::While {
+                cond: Expr {
+                    kind: ExprKind::Bool(true),
+                    span,
+                },
+                body: Block {
+                    stmts: vec![Stmt::Expr(matched)],
+                    tail: None,
+                    span,
+                },
+                span,
+                label,
+            });
+        }
         let cond = self.parse_cond()?;
         let body = self.parse_block()?;
         Ok(Stmt::While {
@@ -2070,6 +2486,9 @@ impl Parser {
             }
             Tok::If => {
                 self.bump();
+                if *self.peek() == Tok::Let {
+                    return self.parse_if_let_expr(span);
+                }
                 let cond = self.parse_cond()?;
                 let then = self.parse_block()?;
                 self.expect(&Tok::Else, "`else`")?;
@@ -2222,6 +2641,29 @@ impl Parser {
         Ok(Pattern::Or(alts))
     }
 
+    /// One integer bound of a range pattern (or a negative
+    /// integer literal pattern): `-`? integer literal.
+    fn parse_pattern_int(&mut self) -> PResult<i64> {
+        let neg = self.eat(&Tok::Minus);
+        match self.peek().clone() {
+            Tok::Int(n) => {
+                self.bump();
+                if neg {
+                    n.checked_neg().ok_or_else(|| {
+                        Diagnostic::new(
+                            self.span(),
+                            "E002",
+                            "integer pattern is out of range for `Int`",
+                        )
+                    })
+                } else {
+                    Ok(n)
+                }
+            }
+            _ => Err(self.err_expected("integer pattern bound")),
+        }
+    }
+
     fn parse_pattern_atom(&mut self) -> PResult<Pattern> {
         match self.peek().clone() {
             Tok::LParen => {
@@ -2245,18 +2687,44 @@ impl Parser {
                 self.bump();
                 Ok(Pattern::Wildcard)
             }
-            Tok::Int(n) => {
+            // Open-start range pattern: `..=9` / `..10`.
+            Tok::DotDot | Tok::DotDotEq => {
+                let inclusive = *self.peek() == Tok::DotDotEq;
                 self.bump();
-                Ok(Pattern::Literal(LitPat::Int(n)))
+                if !matches!(self.peek(), Tok::Int(_) | Tok::Minus) {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "range pattern needs at least one bound: `..=9`, `..10`, `5..` or `1..=9` (a bare `..` matches everything; use `_`)",
+                    ));
+                }
+                let hi = self.parse_pattern_int()?;
+                Ok(Pattern::Range {
+                    lo: None,
+                    hi: Some(hi),
+                    inclusive,
+                })
             }
-            Tok::Minus => {
-                self.bump();
-                match self.peek().clone() {
-                    Tok::Int(n) => {
-                        self.bump();
-                        Ok(Pattern::Literal(LitPat::Int(-n)))
-                    }
-                    _ => Err(self.err_expected("integer pattern")),
+            Tok::Int(_) | Tok::Minus => {
+                let lo = self.parse_pattern_int()?;
+                if *self.peek() == Tok::DotDot || *self.peek() == Tok::DotDotEq {
+                    let inclusive = *self.peek() == Tok::DotDotEq;
+                    self.bump();
+                    // `5..` is open-ended; `5..=` must name its end.
+                    let hi = if matches!(self.peek(), Tok::Int(_) | Tok::Minus) {
+                        Some(self.parse_pattern_int()?)
+                    } else if inclusive {
+                        return Err(self.err_expected("integer bound after `..=`"));
+                    } else {
+                        None
+                    };
+                    Ok(Pattern::Range {
+                        lo: Some(lo),
+                        hi,
+                        inclusive,
+                    })
+                } else {
+                    Ok(Pattern::Literal(LitPat::Int(lo)))
                 }
             }
             Tok::Str(s) => {
@@ -2273,6 +2741,11 @@ impl Parser {
             }
             Tok::Ident(name) => {
                 self.bump();
+                // `name @ pattern` binds the whole value too.
+                if !name.chars().next().is_some_and(|c| c.is_uppercase()) && self.eat(&Tok::At) {
+                    let inner = self.parse_pattern_atom()?;
+                    return Ok(Pattern::At(name, Box::new(inner)));
+                }
                 if self.eat(&Tok::LParen) {
                     let mut bindings = Vec::new();
                     loop {
@@ -2288,6 +2761,46 @@ impl Parser {
                     }
                     self.expect(&Tok::RParen, "`)`")?;
                     Ok(Pattern::Variant(name, bindings))
+                } else if name.chars().next().is_some_and(|c| c.is_uppercase())
+                    && *self.peek() == Tok::LBrace
+                {
+                    // Struct pattern: `Point { x, y: py, .. }`.
+                    self.bump(); // `{`
+                    let mut fields: Vec<(String, Pattern)> = Vec::new();
+                    let mut rest = false;
+                    while *self.peek() != Tok::RBrace {
+                        if self.eat(&Tok::DotDot) {
+                            rest = true;
+                            self.eat(&Tok::Comma);
+                            if *self.peek() != Tok::RBrace {
+                                return Err(Diagnostic::new(
+                                    self.span(),
+                                    "E002",
+                                    "`..` in a struct pattern must come last: `Point { x, .. }`",
+                                ));
+                            }
+                            break;
+                        }
+                        let (field, fspan) = self.ident()?;
+                        if fields.iter().any(|(f, _)| *f == field) {
+                            return Err(Diagnostic::new(
+                                fspan,
+                                "E002",
+                                format!("duplicate field `{field}` in struct pattern"),
+                            ));
+                        }
+                        let sub = if self.eat(&Tok::Colon) {
+                            self.parse_pattern()?
+                        } else {
+                            Pattern::Binding(field.clone())
+                        };
+                        fields.push((field, sub));
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RBrace, "`}`")?;
+                    Ok(Pattern::Struct { name, fields, rest })
                 } else if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                     Ok(Pattern::Variant(name, Vec::new()))
                 } else {
@@ -4584,6 +5097,72 @@ impl Subst<'_> {
     }
 }
 
+/// Can this pattern fail to match some value of its type?
+/// Syntactic only: a variant pattern is refutable even for a
+/// single-variant enum, and a struct/tuple pattern is
+/// irrefutable exactly when every sub-pattern is.
+fn pattern_is_refutable(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Wildcard | Pattern::Binding(_) => false,
+        Pattern::Variant(..) | Pattern::Literal(_) | Pattern::Range { .. } => true,
+        Pattern::Tuple(pats) => pats.iter().any(pattern_is_refutable),
+        Pattern::Struct { fields, .. } => fields.iter().any(|(_, sub)| pattern_is_refutable(sub)),
+        Pattern::At(_, inner) => pattern_is_refutable(inner),
+        // An or-pattern is treated as refutable even if one
+        // alternative covers everything (`x | 1`): the binding
+        // rules make that form useless anyway.
+        Pattern::Or(_) => true,
+    }
+}
+
+/// Syntactic divergence for a `let ... else` block: does it
+/// certainly exit the enclosing scope? Mirrors the checker's
+/// `block_diverges`, plus `panic(...)` / `exit(...)` calls
+/// (which the checker types as `Never`). A call to a user
+/// function that happens to diverge does not count.
+fn block_diverges_syntactic(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_diverges_syntactic)
+        || block
+            .tail
+            .as_ref()
+            .is_some_and(|tail| expr_diverges_syntactic(tail))
+}
+
+fn stmt_diverges_syntactic(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return(_, _) | Stmt::Break(_, _) | Stmt::Continue(_, _) => true,
+        Stmt::If { then, els, .. } => {
+            block_diverges_syntactic(then)
+                && match els {
+                    Some(e) => match &**e {
+                        StmtOrBlock::Block(b) => block_diverges_syntactic(b),
+                        StmtOrBlock::If(s) => stmt_diverges_syntactic(s),
+                    },
+                    None => false,
+                }
+        }
+        Stmt::Expr(e) => expr_diverges_syntactic(e),
+        _ => false,
+    }
+}
+
+fn expr_diverges_syntactic(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call(callee, _) => {
+            matches!(&callee.kind, ExprKind::Name(name) if name == "panic" || name == "exit")
+        }
+        ExprKind::Match(_, arms) => arms.iter().all(|arm| match &arm.body {
+            ArmBody::Block(b) => block_diverges_syntactic(b),
+            ArmBody::Expr(body) => expr_diverges_syntactic(body),
+        }),
+        ExprKind::If(_, then, els) => {
+            block_diverges_syntactic(then) && block_diverges_syntactic(els)
+        }
+        ExprKind::Block(b) => block_diverges_syntactic(b),
+        _ => false,
+    }
+}
+
 fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<String>) {
     match pattern {
         Pattern::Binding(name) => {
@@ -4603,7 +5182,18 @@ fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<String>) {
                 collect_pattern_bindings(pat, out);
             }
         }
-        Pattern::Wildcard | Pattern::Literal(_) => {}
+        Pattern::At(name, inner) => {
+            if name != "_" && !out.contains(name) {
+                out.push(name.clone());
+            }
+            collect_pattern_bindings(inner, out);
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                collect_pattern_bindings(sub, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
     }
 }
 
@@ -4626,7 +5216,18 @@ fn rename_pattern(pattern: &mut Pattern, subst: &mut Subst) {
                 rename_pattern(pat, subst);
             }
         }
-        Pattern::Wildcard | Pattern::Literal(_) => {}
+        Pattern::At(name, inner) => {
+            if let Some(fresh) = subst.renamed(name) {
+                *name = fresh;
+            }
+            rename_pattern(inner, subst);
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                rename_pattern(sub, subst);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
     }
 }
 
@@ -5556,5 +6157,114 @@ mod tests {
             "struct P { x: Int } fn main() -> Int { let p: P = P { x: 1 }; if p.x > 0 { return 1; } return 0; }",
         );
         assert_eq!(p.items.len(), 2);
+    }
+
+    #[test]
+    fn parses_range_at_and_struct_patterns() {
+        let p = parse(
+            "struct P { x: Int, y: Int } \
+             fn main() -> Int { \
+                 let a: Int = match 5 { v @ 1..=9 => v, ..0 => 0, 10.. => 1, _ => 2 }; \
+                 let p: P = P { x: 1, y: 2 }; \
+                 let b: Int = match p { P { x, .. } => x }; \
+                 return a + b; \
+             }",
+        );
+        let Item::Fn(main) = &p.items[1] else {
+            panic!("expected fn");
+        };
+        let Stmt::Let { value, .. } = &main.body.stmts[0] else {
+            panic!("expected let");
+        };
+        let ExprKind::Match(_, arms) = &value.kind else {
+            panic!("expected match");
+        };
+        assert!(matches!(
+            &arms[0].pattern,
+            Pattern::At(name, inner)
+                if name == "v"
+                    && matches!(
+                        **inner,
+                        Pattern::Range {
+                            lo: Some(1),
+                            hi: Some(9),
+                            inclusive: true
+                        }
+                    )
+        ));
+        assert!(matches!(
+            arms[1].pattern,
+            Pattern::Range {
+                lo: None,
+                hi: Some(0),
+                inclusive: false
+            }
+        ));
+        assert!(matches!(
+            arms[2].pattern,
+            Pattern::Range {
+                lo: Some(10),
+                hi: None,
+                inclusive: false
+            }
+        ));
+        let Stmt::Let { value, .. } = &main.body.stmts[2] else {
+            panic!("expected let");
+        };
+        let ExprKind::Match(_, arms) = &value.kind else {
+            panic!("expected match");
+        };
+        assert!(matches!(
+            &arms[0].pattern,
+            Pattern::Struct { name, fields, rest: true }
+                if name == "P" && fields.len() == 1 && fields[0].0 == "x"
+        ));
+    }
+
+    #[test]
+    fn let_else_desugars_to_match_over_rest_of_block() {
+        let p = parse(
+            "fn main() -> Int { \
+                 let Some(v) = Option::Some(3) else { return 0; }; \
+                 println(v); \
+                 return v; \
+             }",
+        );
+        let Item::Fn(main) = &p.items[0] else {
+            panic!("expected fn");
+        };
+        assert!(main.body.stmts.is_empty());
+        let tail = main.body.tail.as_ref().expect("match tail");
+        let ExprKind::Match(_, arms) = &tail.kind else {
+            panic!("expected match tail");
+        };
+        assert_eq!(arms.len(), 2);
+        assert!(matches!(&arms[0].pattern, Pattern::Variant(name, _) if name == "Some"));
+        assert!(matches!(arms[1].pattern, Pattern::Wildcard));
+        let ArmBody::Block(rest) = &arms[0].body else {
+            panic!("expected block arm");
+        };
+        assert_eq!(rest.stmts.len(), 2);
+    }
+
+    #[test]
+    fn pattern_let_errors_are_e002() {
+        for src in [
+            // refutable pattern without else
+            "fn main() -> Int { let Some(v) = Option::Some(1); return v; }",
+            // else block that falls through
+            "fn main() -> Int { let Some(v) = Option::Some(1) else { println(0); }; return v; }",
+            // irrefutable pattern with else
+            "struct P { x: Int } fn main() -> Int { let P { x } = P { x: 1 } else { return 0; }; return x; }",
+            // if let with a plain binding
+            "fn main() -> Int { if let v = 1 { println(v); } return 0; }",
+            // bare range
+            "fn main() -> Int { return match 1 { .. => 1, _ => 0 }; }",
+            // duplicate struct-pattern field
+            "struct P { x: Int } fn main() -> Int { let p: P = P { x: 1 }; return match p { P { x, x: y } => x + y }; }",
+        ] {
+            let err = Parser::new(lex(src).unwrap()).parse_program().unwrap_err();
+            assert_eq!(err.code, "E002", "{src}");
+        }
     }
 }

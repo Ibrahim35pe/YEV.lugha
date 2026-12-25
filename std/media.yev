@@ -998,3 +998,2146 @@ fn media_png_save(canvas: &GfxCanvas, path: &String) -> Bool {
     }
     return write_file(path, &bytes);
 }
+
+// =====================================================================
+// DEFLATE (RFC 1951) compressor + decompressor, zlib (RFC 1950)
+// and gzip (RFC 1952) wrappers, and full PNG decode -- all in YEV.
+//
+// Compressor: greedy LZ77 (hash chains over 3-byte sequences,
+// 32 KiB window, matches 3..258) emitted as one fixed-Huffman
+// block; when that would not beat stored blocks (incompressible
+// data) stored blocks are emitted instead, so output is never
+// meaningfully larger than the input. Decompressor: stored,
+// fixed-Huffman and dynamic-Huffman blocks, with the usual
+// validity checks (over-subscribed/incomplete codes, distances
+// reaching before the output, bad block type, repeat codes with
+// nothing to repeat). media_inflate caps output (zip-bomb guard);
+// media_inflate_limited takes an explicit cap.
+// =====================================================================
+
+fn media_copy_ints(values: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < values.len() {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+struct MediaBitWriter {
+    bytes: List<Int>,
+    bitbuf: Int,
+    bitcnt: Int
+}
+fn media_bw_new() -> MediaBitWriter {
+    return MediaBitWriter { bytes: [], bitbuf: 0, bitcnt: 0 };
+}
+// Write `count` low bits of value, least-significant bit first
+// (the DEFLATE bit order for everything except Huffman codes).
+fn media_bw_bits(w: &mut MediaBitWriter, value: Int,
+                 count: Int) -> Unit {
+    w.bitbuf = w.bitbuf | ((value & ((1 << count) - 1)) << w.bitcnt);
+    w.bitcnt = w.bitcnt + count;
+    while w.bitcnt >= 8 {
+        w.bytes.push(w.bitbuf & 255);
+        w.bitbuf = w.bitbuf >> 8;
+        w.bitcnt = w.bitcnt - 8;
+    }
+}
+fn media_reverse_bits(value: Int, count: Int) -> Int {
+    var out = 0;
+    var v = value;
+    var i = 0;
+    while i < count {
+        out = (out << 1) | (v & 1);
+        v = v >> 1;
+        i = i + 1;
+    }
+    return out;
+}
+// Huffman codes are packed starting with the most-significant bit
+// of the code, so reverse before the LSB-first writer.
+fn media_bw_code(w: &mut MediaBitWriter, code: Int,
+                 count: Int) -> Unit {
+    media_bw_bits(w, media_reverse_bits(code, count), count);
+}
+fn media_bw_finish(w: &mut MediaBitWriter) -> String {
+    if w.bitcnt > 0 {
+        w.bytes.push(w.bitbuf & 255);
+        w.bitbuf = 0;
+        w.bitcnt = 0;
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < w.bytes.len() {
+        pieces.push(byte_string(w.bytes[i]));
+        i = i + 1;
+    }
+    return media_join_pieces(pieces);
+}
+// Canonical Huffman codes for the given code lengths (0 = unused).
+fn media_huffman_codes(lengths: &List<Int>) -> List<Int> {
+    var bl_count: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        bl_count.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < lengths.len() {
+        if lengths[i] > 0 && lengths[i] < 16 {
+            bl_count[lengths[i]] = bl_count[lengths[i]] + 1;
+        }
+        i = i + 1;
+    }
+    var next_code: List<Int> = [];
+    var code = 0;
+    var bits = 1;
+    while bits < 16 {
+        code = (code + bl_count[bits - 1]) << 1;
+        next_code.push(code);
+        bits = bits + 1;
+    }
+    var codes: List<Int> = [];
+    i = 0;
+    while i < lengths.len() {
+        if lengths[i] > 0 {
+            codes.push(next_code[lengths[i] - 1]);
+            next_code[lengths[i] - 1] =
+                next_code[lengths[i] - 1] + 1;
+        } else {
+            codes.push(0);
+        }
+        i = i + 1;
+    }
+    return codes;
+}
+fn media_fixed_lit_lengths() -> List<Int> {
+    var lengths: List<Int> = [];
+    var i = 0;
+    while i < 288 {
+        if i < 144 {
+            lengths.push(8);
+        } else if i < 256 {
+            lengths.push(9);
+        } else if i < 280 {
+            lengths.push(7);
+        } else {
+            lengths.push(8);
+        }
+        i = i + 1;
+    }
+    return lengths;
+}
+fn media_fixed_dist_lengths() -> List<Int> {
+    var lengths: List<Int> = [];
+    var i = 0;
+    while i < 32 {
+        lengths.push(5);
+        i = i + 1;
+    }
+    return lengths;
+}
+// Length symbol 257..285 for a match length 3..258, with its
+// extra-bit count/value packed as symbol*100000 + extra*1000 + val
+// is fragile; use three small table lookups instead.
+fn media_length_symbol(length: Int) -> Int {
+    let bases: List<Int> = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15,
+        17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+        163, 195, 227, 258];
+    var sym = 28;
+    while sym > 0 && bases[sym] > length {
+        sym = sym - 1;
+    }
+    return 257 + sym;
+}
+fn media_length_base(symbol: Int) -> Int {
+    let bases: List<Int> = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15,
+        17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+        163, 195, 227, 258];
+    if symbol < 257 || symbol > 285 {
+        return 0;
+    }
+    return bases[symbol - 257];
+}
+fn media_length_extra_bits(symbol: Int) -> Int {
+    let extra: List<Int> = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2,
+        2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    if symbol < 257 || symbol > 285 {
+        return 0;
+    }
+    return extra[symbol - 257];
+}
+fn media_dist_symbol(dist: Int) -> Int {
+    let bases: List<Int> = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33,
+        49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+        3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    var sym = 29;
+    while sym > 0 && bases[sym] > dist {
+        sym = sym - 1;
+    }
+    return sym;
+}
+fn media_dist_base(symbol: Int) -> Int {
+    let bases: List<Int> = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33,
+        49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+        3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    if symbol < 0 || symbol > 29 {
+        return 0;
+    }
+    return bases[symbol];
+}
+fn media_dist_extra_bits(symbol: Int) -> Int {
+    let extra: List<Int> = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5,
+        5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    if symbol < 0 || symbol > 29 {
+        return 0;
+    }
+    return extra[symbol];
+}
+fn media_deflate_hash(data: &String, at: Int) -> Int {
+    let v = (data.byte_at(at) << 16) ^ (data.byte_at(at + 1) << 8)
+        ^ data.byte_at(at + 2);
+    return (v * 2654435761 >> 17) & 32767;
+}
+// Raw DEFLATE stream for `data` (no zlib/gzip wrapper).
+fn media_deflate_compress(data: &String) -> String {
+    let n = data.len();
+    if n == 0 {
+        // One final fixed block containing only end-of-block.
+        var w0 = media_bw_new();
+        media_bw_bits(&mut w0, 1, 1);
+        media_bw_bits(&mut w0, 1, 2);
+        let lengths0 = media_fixed_lit_lengths();
+        let codes0 = media_huffman_codes(&lengths0);
+        media_bw_code(&mut w0, codes0[256], lengths0[256]);
+        return media_bw_finish(&mut w0);
+    }
+    let lit_lengths = media_fixed_lit_lengths();
+    let lit_codes = media_huffman_codes(&lit_lengths);
+    let dist_lengths = media_fixed_dist_lengths();
+    let dist_codes = media_huffman_codes(&dist_lengths);
+    // Hash chains: head[hash] = latest position, prev[pos] = the
+    // previous position with the same hash (or -1).
+    var head: List<Int> = [];
+    var i = 0;
+    while i < 32768 {
+        head.push(0 - 1);
+        i = i + 1;
+    }
+    var prev: List<Int> = [];
+    i = 0;
+    while i < n {
+        prev.push(0 - 1);
+        i = i + 1;
+    }
+    var w = media_bw_new();
+    media_bw_bits(&mut w, 1, 1);
+    media_bw_bits(&mut w, 1, 2);
+    var pos = 0;
+    while pos < n {
+        var best_len = 0;
+        var best_dist = 0;
+        if pos + 2 < n {
+            var cand = head[media_deflate_hash(data, pos)];
+            var tries = 0;
+            while cand >= 0 && pos - cand <= 32768 && tries < 64 {
+                var len = 0;
+                let max_len = if n - pos > 258 { 258 }
+                    else { n - pos };
+                while len < max_len
+                    && data.byte_at(cand + len)
+                        == data.byte_at(pos + len) {
+                    len = len + 1;
+                }
+                if len >= 3 && len > best_len {
+                    best_len = len;
+                    best_dist = pos - cand;
+                    if len >= 258 {
+                        tries = 64;
+                    }
+                }
+                cand = prev[cand];
+                tries = tries + 1;
+            }
+        }
+        if best_len >= 3 {
+            let sym = media_length_symbol(best_len);
+            media_bw_code(&mut w, lit_codes[sym], lit_lengths[sym]);
+            let eb = media_length_extra_bits(sym);
+            if eb > 0 {
+                media_bw_bits(&mut w,
+                    best_len - media_length_base(sym), eb);
+            }
+            let dsym = media_dist_symbol(best_dist);
+            media_bw_code(&mut w, dist_codes[dsym],
+                          dist_lengths[dsym]);
+            let deb = media_dist_extra_bits(dsym);
+            if deb > 0 {
+                media_bw_bits(&mut w,
+                    best_dist - media_dist_base(dsym), deb);
+            }
+            // Index every position the match covers so later
+            // matches can start inside it.
+            var k = 0;
+            while k < best_len {
+                if pos + k + 2 < n {
+                    let h = media_deflate_hash(data, pos + k);
+                    prev[pos + k] = head[h];
+                    head[h] = pos + k;
+                }
+                k = k + 1;
+            }
+            pos = pos + best_len;
+        } else {
+            let b = data.byte_at(pos);
+            media_bw_code(&mut w, lit_codes[b], lit_lengths[b]);
+            if pos + 2 < n {
+                let h = media_deflate_hash(data, pos);
+                prev[pos] = head[h];
+                head[h] = pos;
+            }
+            pos = pos + 1;
+        }
+    }
+    media_bw_code(&mut w, lit_codes[256], lit_lengths[256]);
+    let compressed = media_bw_finish(&mut w);
+    // Stored-block fallback when compression does not pay.
+    let stored_len = n + 5 * ((n + 65534) / 65535);
+    if compressed.len() >= stored_len {
+        var pieces: List<String> = [];
+        var at = 0;
+        var done = false;
+        while !done {
+            var block_len = n - at;
+            if block_len > 65535 {
+                block_len = 65535;
+            }
+            let last = at + block_len >= n;
+            pieces.push(byte_string(if last { 1 } else { 0 }));
+            pieces.push(byte_string(block_len & 255));
+            pieces.push(byte_string((block_len >> 8) & 255));
+            let nlen = 65535 - block_len;
+            pieces.push(byte_string(nlen & 255));
+            pieces.push(byte_string((nlen >> 8) & 255));
+            pieces.push(data.slice(at, at + block_len));
+            at = at + block_len;
+            done = last;
+        }
+        return media_join_pieces(pieces);
+    }
+    return compressed;
+}
+
+struct MediaBitReader {
+    data: String,
+    pos: Int,
+    bitbuf: Int,
+    bitcnt: Int,
+    err: Bool
+}
+fn media_br_new(data: &String) -> MediaBitReader {
+    return MediaBitReader {
+        data: data.slice(0, data.len()), pos: 0, bitbuf: 0,
+        bitcnt: 0, err: false
+    };
+}
+fn media_br_bits(r: &mut MediaBitReader, count: Int) -> Int {
+    while r.bitcnt < count {
+        if r.pos >= r.data.len() {
+            r.err = true;
+            return 0;
+        }
+        r.bitbuf = r.bitbuf | (r.data.byte_at(r.pos) << r.bitcnt);
+        r.pos = r.pos + 1;
+        r.bitcnt = r.bitcnt + 8;
+    }
+    let value = r.bitbuf & ((1 << count) - 1);
+    r.bitbuf = r.bitbuf >> count;
+    r.bitcnt = r.bitcnt - count;
+    return value;
+}
+fn media_br_align_byte(r: &mut MediaBitReader) -> Unit {
+    let drop = r.bitcnt % 8;
+    r.bitbuf = r.bitbuf >> drop;
+    r.bitcnt = r.bitcnt - drop;
+}
+// A canonical Huffman decoder: counts per length + symbols in
+// canonical order (the puff.c construction).
+struct MediaHuffman {
+    counts: List<Int>,
+    symbols: List<Int>,
+    ok: Bool
+}
+fn media_huffman_build(lengths: &List<Int>) -> MediaHuffman {
+    var counts: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        counts.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < lengths.len() {
+        if lengths[i] < 0 || lengths[i] > 15 {
+            return MediaHuffman { counts: media_copy_ints(&counts), symbols: [],
+                                  ok: false };
+        }
+        counts[lengths[i]] = counts[lengths[i]] + 1;
+        i = i + 1;
+    }
+    if counts[0] == lengths.len() {
+        // No codes at all: valid only if never used (e.g. an
+        // unused distance table); decoding from it errors.
+        return MediaHuffman { counts: media_copy_ints(&counts), symbols: [],
+                              ok: true };
+    }
+    // Over-subscribed / incomplete check (Kraft), allowing the
+    // single-code-of-length-1 case DEFLATE permits.
+    var left = 1;
+    var len = 1;
+    while len < 16 {
+        left = left << 1;
+        left = left - counts[len];
+        if left < 0 {
+            return MediaHuffman { counts: media_copy_ints(&counts), symbols: [],
+                                  ok: false };
+        }
+        len = len + 1;
+    }
+    var total = 0;
+    len = 1;
+    while len < 16 {
+        total = total + counts[len];
+        len = len + 1;
+    }
+    if left > 0 && !(total == 1 && counts[1] == 1) {
+        return MediaHuffman { counts: media_copy_ints(&counts), symbols: [],
+                              ok: false };
+    }
+    var offsets: List<Int> = [];
+    offsets.push(0);
+    offsets.push(0);
+    len = 1;
+    while len < 15 {
+        offsets.push(offsets[len] + counts[len]);
+        len = len + 1;
+    }
+    var symbols: List<Int> = [];
+    i = 0;
+    while i < total {
+        symbols.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < lengths.len() {
+        if lengths[i] != 0 {
+            symbols[offsets[lengths[i]]] = i;
+            offsets[lengths[i]] = offsets[lengths[i]] + 1;
+        }
+        i = i + 1;
+    }
+    return MediaHuffman { counts: media_copy_ints(&counts), symbols: symbols,
+                          ok: true };
+}
+fn media_huffman_decode(r: &mut MediaBitReader,
+                        h: &MediaHuffman) -> Int {
+    var code = 0;
+    var first = 0;
+    var index = 0;
+    var len = 1;
+    while len < 16 {
+        code = code | media_br_bits(r, 1);
+        if r.err {
+            return 0 - 1;
+        }
+        let count = h.counts[len];
+        if code - first < count {
+            return h.symbols[index + (code - first)];
+        }
+        index = index + count;
+        first = (first + count) << 1;
+        code = code << 1;
+        len = len + 1;
+    }
+    r.err = true;
+    return 0 - 1;
+}
+// Inflate one compressed block body; appends to `out` (byte list).
+// Returns false on any format error or when the cap is exceeded.
+fn media_inflate_block(r: &mut MediaBitReader,
+                       lit: &MediaHuffman, dist: &MediaHuffman,
+                       out: &mut List<Int>,
+                       max_out: Int) -> Bool {
+    var done = false;
+    while !done {
+        let sym = media_huffman_decode(r, lit);
+        if sym < 0 {
+            return false;
+        }
+        if sym < 256 {
+            out.push(sym);
+            if out.len() > max_out {
+                return false;
+            }
+        } else if sym == 256 {
+            done = true;
+        } else if sym <= 285 {
+            var length = media_length_base(sym);
+            let eb = media_length_extra_bits(sym);
+            if eb > 0 {
+                length = length + media_br_bits(r, eb);
+            }
+            let dsym = media_huffman_decode(r, dist);
+            if dsym < 0 || dsym > 29 {
+                return false;
+            }
+            var distance = media_dist_base(dsym);
+            let deb = media_dist_extra_bits(dsym);
+            if deb > 0 {
+                distance = distance + media_br_bits(r, deb);
+            }
+            if r.err || distance > out.len() || distance <= 0 {
+                return false;
+            }
+            if out.len() + length > max_out {
+                return false;
+            }
+            var k = 0;
+            while k < length {
+                out.push(out[out.len() - distance]);
+                k = k + 1;
+            }
+        } else {
+            return false;
+        }
+    }
+    return !r.err;
+}
+// Raw DEFLATE decompress with an output cap. None on any error:
+// truncation, bad block type, invalid codes/distances, or output
+// over the cap. Trailing bytes after the final block are ignored
+// here (wrappers check their own trailers); the bit reader's byte
+// position is not exposed.
+fn media_inflate_limited(data: &String,
+                         max_out: Int) -> Option<String> {
+    if max_out < 0 {
+        return Option::None;
+    }
+    var r = media_br_new(data);
+    var out: List<Int> = [];
+    var final_block = false;
+    while !final_block {
+        final_block = media_br_bits(&mut r, 1) == 1;
+        let btype = media_br_bits(&mut r, 2);
+        if r.err {
+            return Option::None;
+        }
+        if btype == 0 {
+            media_br_align_byte(&mut r);
+            let len = media_br_bits(&mut r, 16);
+            let nlen = media_br_bits(&mut r, 16);
+            if r.err || len != (65535 - nlen) {
+                return Option::None;
+            }
+            if out.len() + len > max_out {
+                return Option::None;
+            }
+            var k = 0;
+            while k < len {
+                out.push(media_br_bits(&mut r, 8));
+                k = k + 1;
+            }
+            if r.err {
+                return Option::None;
+            }
+        } else if btype == 1 || btype == 2 {
+            var lit_lengths: List<Int> = [];
+            var dist_lengths: List<Int> = [];
+            if btype == 1 {
+                lit_lengths = media_fixed_lit_lengths();
+                dist_lengths = media_fixed_dist_lengths();
+            } else {
+                let hlit = media_br_bits(&mut r, 5) + 257;
+                let hdist = media_br_bits(&mut r, 5) + 1;
+                let hclen = media_br_bits(&mut r, 4) + 4;
+                if r.err || hlit > 288 || hdist > 32 {
+                    return Option::None;
+                }
+                let order: List<Int> = [16, 17, 18, 0, 8, 7, 9, 6,
+                    10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                var cl_lengths: List<Int> = [];
+                var i = 0;
+                while i < 19 {
+                    cl_lengths.push(0);
+                    i = i + 1;
+                }
+                i = 0;
+                while i < hclen {
+                    cl_lengths[order[i]] =
+                        media_br_bits(&mut r, 3);
+                    i = i + 1;
+                }
+                if r.err {
+                    return Option::None;
+                }
+                let cl = media_huffman_build(&cl_lengths);
+                if !cl.ok || cl.symbols.len() == 0 {
+                    return Option::None;
+                }
+                var all_lengths: List<Int> = [];
+                while all_lengths.len() < hlit + hdist {
+                    let sym = media_huffman_decode(&mut r, &cl);
+                    if sym < 0 {
+                        return Option::None;
+                    }
+                    if sym < 16 {
+                        all_lengths.push(sym);
+                    } else if sym == 16 {
+                        if all_lengths.len() == 0 {
+                            return Option::None;
+                        }
+                        let repeat = 3 + media_br_bits(&mut r, 2);
+                        let prev_len =
+                            all_lengths[all_lengths.len() - 1];
+                        var k = 0;
+                        while k < repeat {
+                            all_lengths.push(prev_len);
+                            k = k + 1;
+                        }
+                    } else if sym == 17 {
+                        let repeat = 3 + media_br_bits(&mut r, 3);
+                        var k = 0;
+                        while k < repeat {
+                            all_lengths.push(0);
+                            k = k + 1;
+                        }
+                    } else {
+                        let repeat = 11 + media_br_bits(&mut r, 7);
+                        var k = 0;
+                        while k < repeat {
+                            all_lengths.push(0);
+                            k = k + 1;
+                        }
+                    }
+                    if r.err
+                        || all_lengths.len() > hlit + hdist {
+                        return Option::None;
+                    }
+                }
+                if all_lengths[256] == 0 {
+                    return Option::None;
+                }
+                var i2 = 0;
+                while i2 < hlit {
+                    lit_lengths.push(all_lengths[i2]);
+                    i2 = i2 + 1;
+                }
+                while i2 < hlit + hdist {
+                    dist_lengths.push(all_lengths[i2]);
+                    i2 = i2 + 1;
+                }
+            }
+            let lit = media_huffman_build(&lit_lengths);
+            let dist = media_huffman_build(&dist_lengths);
+            if !lit.ok || !dist.ok || lit.symbols.len() == 0 {
+                return Option::None;
+            }
+            if !media_inflate_block(&mut r, &lit, &dist, &mut out,
+                                    max_out) {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < out.len() {
+        pieces.push(byte_string(out[i]));
+        i = i + 1;
+    }
+    return Option::Some(media_join_pieces(pieces));
+}
+// Inflate with a 256 MiB output cap.
+fn media_inflate(data: &String) -> Option<String> {
+    return media_inflate_limited(data, 268435456);
+}
+// zlib wrapper: 2-byte header + DEFLATE + Adler-32 (big-endian).
+fn media_zlib_compress(raw: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push(byte_string(120));
+    pieces.push(byte_string(156));
+    pieces.push(media_deflate_compress(raw));
+    pieces.push(media_u32be(media_adler32(raw)));
+    return media_join_pieces(pieces);
+}
+// Verify header check bits, method and window; a preset
+// dictionary (FDICT) is rejected. Adler-32 is verified.
+fn media_zlib_decompress(data: &String) -> Option<String> {
+    if data.len() < 6 {
+        return Option::None;
+    }
+    let cmf = data.byte_at(0);
+    let flg = data.byte_at(1);
+    if (cmf & 15) != 8 || (cmf >> 4) > 7
+        || (cmf * 256 + flg) % 31 != 0 || (flg & 32) != 0 {
+        return Option::None;
+    }
+    let body = data.slice(2, data.len() - 4);
+    match media_inflate(&body) {
+        Some(raw) => {
+            let want = (data.byte_at(data.len() - 4) << 24)
+                | (data.byte_at(data.len() - 3) << 16)
+                | (data.byte_at(data.len() - 2) << 8)
+                | data.byte_at(data.len() - 1);
+            if media_adler32(&raw) != want {
+                return Option::None;
+            }
+            return Option::Some(raw);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+// gzip wrapper: header (no name/comment, mtime 0) + DEFLATE +
+// CRC-32 + input size mod 2^32, both little-endian.
+fn media_gzip_compress(raw: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push(byte_string(31));
+    pieces.push(byte_string(139));
+    pieces.push(byte_string(8));
+    pieces.push(byte_string(0));
+    pieces.push(media_u32le(0));
+    pieces.push(byte_string(0));
+    pieces.push(byte_string(255));
+    pieces.push(media_deflate_compress(raw));
+    pieces.push(media_u32le(media_crc32(raw)));
+    pieces.push(media_u32le(raw.len() & 4294967295));
+    return media_join_pieces(pieces);
+}
+// Parse one gzip member starting at `at`; returns
+// (payload, next_offset) or ("", -1) on error. FEXTRA/FNAME/
+// FCOMMENT/FHCRC header fields are honoured (FHCRC verified).
+fn media_gzip_member(data: &String,
+                     at: Int) -> (String, Int) {
+    if at + 18 > data.len() || data.byte_at(at) != 31
+        || data.byte_at(at + 1) != 139
+        || data.byte_at(at + 2) != 8 {
+        return ("", 0 - 1);
+    }
+    let flags = data.byte_at(at + 3);
+    if (flags & 224) != 0 {
+        return ("", 0 - 1);
+    }
+    var pos = at + 10;
+    if (flags & 4) != 0 {
+        if pos + 2 > data.len() {
+            return ("", 0 - 1);
+        }
+        let xlen = media_read_u16le(data, pos);
+        pos = pos + 2 + xlen;
+        if pos > data.len() {
+            return ("", 0 - 1);
+        }
+    }
+    if (flags & 8) != 0 {
+        while pos < data.len() && data.byte_at(pos) != 0 {
+            pos = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if (flags & 16) != 0 {
+        while pos < data.len() && data.byte_at(pos) != 0 {
+            pos = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if (flags & 2) != 0 {
+        if pos + 2 > data.len() {
+            return ("", 0 - 1);
+        }
+        let header = data.slice(at, pos);
+        if (media_crc32(&header) & 65535)
+            != media_read_u16le(data, pos) {
+            return ("", 0 - 1);
+        }
+        pos = pos + 2;
+    }
+    if pos + 8 > data.len() {
+        return ("", 0 - 1);
+    }
+    // The DEFLATE stream ends where it ends; the trailer is the
+    // final 8 bytes of the member. For a single member that is
+    // the end of input. Multi-member streams are handled by
+    // trying each candidate trailer position from the end: the
+    // correct one is where CRC+ISIZE match the inflated payload.
+    // In practice members written by real tools inflate cleanly
+    // only at their true boundary; we scan for the next gzip
+    // magic as a boundary hint and fall back to end-of-input.
+    var ends: List<Int> = [];
+    var scan = pos + 2;
+    while scan + 8 <= data.len() {
+        if data.byte_at(scan) == 31
+            && data.byte_at(scan + 1) == 139
+            && data.byte_at(scan + 2) == 8 {
+            ends.push(scan);
+        }
+        scan = scan + 1;
+    }
+    ends.push(data.len());
+    var e = 0;
+    while e < ends.len() {
+        let end = ends[e];
+        if end - 8 >= pos {
+            let body = data.slice(pos, end - 8);
+            match media_inflate(&body) {
+                Some(raw) => {
+                    let crc = media_read_u32le(data, end - 8);
+                    let isize = media_read_u32le(data, end - 4);
+                    if media_crc32(&raw) == crc
+                        && (raw.len() & 4294967295) == isize {
+                        return (raw, end);
+                    }
+                },
+                None => {
+                },
+            };
+        }
+        e = e + 1;
+    }
+    return ("", 0 - 1);
+}
+// Decompress a gzip stream (one or more members concatenated).
+fn media_gzip_decompress(data: &String) -> Option<String> {
+    var pieces: List<String> = [];
+    var at = 0;
+    while at < data.len() {
+        let member = media_gzip_member(data, at);
+        if member.1 < 0 {
+            return Option::None;
+        }
+        at = member.1;
+        pieces.push(member.0);
+    }
+    if pieces.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(media_join_pieces(pieces));
+}
+
+// ---- PNG: filtered+compressed encode, full decode ----
+// The original media_png_encode writes filter-0 rows in stored
+// blocks (valid, bulky). media_png_encode_compressed picks the
+// best of the five PNG row filters per row (minimum sum of
+// absolute signed filtered bytes, the usual heuristic) and runs
+// the result through real DEFLATE, so photographic/gradient
+// canvases shrink by an order of magnitude. The decoder handles
+// colour types 0 (grey), 2 (RGB), 3 (palette), 4 (grey+alpha)
+// and 6 (RGBA), bit depths 1/2/4/8/16 as the spec allows per
+// type, all five filters, Adam7 interlacing, PLTE/tRNS, split
+// IDATs, and verifies every chunk CRC. Alpha is returned
+// separately (the canvas is 24-bit RGB); 16-bit samples keep
+// their high byte, sub-8-bit grey scales to 0..255.
+
+struct MediaPngImage {
+    canvas: GfxCanvas,
+    alpha: List<Int>,
+    width: Int,
+    height: Int,
+    color_type: Int,
+    bit_depth: Int,
+    interlaced: Bool
+}
+fn media_png_paeth(a: Int, b: Int, c: Int) -> Int {
+    let p = a + b - c;
+    var pa = p - a;
+    if pa < 0 {
+        pa = 0 - pa;
+    }
+    var pb = p - b;
+    if pb < 0 {
+        pb = 0 - pb;
+    }
+    var pc = p - c;
+    if pc < 0 {
+        pc = 0 - pc;
+    }
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc {
+        return b;
+    }
+    return c;
+}
+// Filter one raw row; `prev` is the previous raw row (zeros for
+// the first), bpp the filter byte-distance. Returns filtered
+// bytes without the filter-type byte.
+fn media_png_filter_row(filter: Int, row: &List<Int>,
+                        prev: &List<Int>,
+                        bpp: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < row.len() {
+        var left = 0;
+        var up_left = 0;
+        if i >= bpp {
+            left = row[i - bpp];
+            up_left = prev[i - bpp];
+        }
+        let up = prev[i];
+        var predictor = 0;
+        if filter == 1 {
+            predictor = left;
+        } else if filter == 2 {
+            predictor = up;
+        } else if filter == 3 {
+            predictor = (left + up) / 2;
+        } else if filter == 4 {
+            predictor = media_png_paeth(left, up, up_left);
+        }
+        out.push((row[i] - predictor) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+fn media_png_filter_score(filtered: &List<Int>) -> Int {
+    var score = 0;
+    var i = 0;
+    while i < filtered.len() {
+        let v = filtered[i];
+        if v < 128 {
+            score = score + v;
+        } else {
+            score = score + (256 - v);
+        }
+        i = i + 1;
+    }
+    return score;
+}
+// Shared encoder core: rows of packed samples (RGB or RGBA,
+// 8-bit), colour type 2 or 6.
+fn media_png_encode_rows(w: Int, h: Int, color_type: Int,
+                         rows: &List<List<Int>>) -> String {
+    let bpp = if color_type == 6 { 4 } else { 3 };
+    var raw_pieces: List<String> = [];
+    var prev: List<Int> = [];
+    var i = 0;
+    while i < w * bpp {
+        prev.push(0);
+        i = i + 1;
+    }
+    var y = 0;
+    while y < h {
+        var best_filter = 0;
+        var best = media_png_filter_row(0, &rows[y], &prev, bpp);
+        var best_score = media_png_filter_score(&best);
+        var f = 1;
+        while f <= 4 {
+            let cand = media_png_filter_row(f, &rows[y], &prev,
+                                            bpp);
+            let score = media_png_filter_score(&cand);
+            if score < best_score {
+                best_score = score;
+                best = cand;
+                best_filter = f;
+            }
+            f = f + 1;
+        }
+        raw_pieces.push(byte_string(best_filter));
+        var x = 0;
+        while x < best.len() {
+            raw_pieces.push(byte_string(best[x]));
+            x = x + 1;
+        }
+        prev = media_copy_ints(&rows[y]);
+        y = y + 1;
+    }
+    let raw = media_join_pieces(raw_pieces);
+    var ihdr_pieces: List<String> = [];
+    ihdr_pieces.push(media_u32be(w));
+    ihdr_pieces.push(media_u32be(h));
+    ihdr_pieces.push(byte_string(8));
+    ihdr_pieces.push(byte_string(color_type));
+    ihdr_pieces.push(byte_string(0));
+    ihdr_pieces.push(byte_string(0));
+    ihdr_pieces.push(byte_string(0));
+    let ihdr = media_join_pieces(ihdr_pieces);
+    var pieces: List<String> = [];
+    pieces.push(byte_string(137));
+    pieces.push("PNG");
+    pieces.push(byte_string(13));
+    pieces.push(byte_string(10));
+    pieces.push(byte_string(26));
+    pieces.push(byte_string(10));
+    pieces.push(media_png_chunk(&"IHDR", &ihdr));
+    pieces.push(media_png_chunk(&"IDAT",
+                                &media_zlib_compress(&raw)));
+    pieces.push(media_png_chunk(&"IEND", &""));
+    return media_join_pieces(pieces);
+}
+// Compressed truecolour PNG (colour type 2).
+fn media_png_encode_compressed(canvas: &GfxCanvas) -> String {
+    if canvas.is_empty() {
+        return "";
+    }
+    var rows: List<List<Int>> = [];
+    var y = 0;
+    while y < canvas.height() {
+        var row: List<Int> = [];
+        var x = 0;
+        while x < canvas.width() {
+            let c = canvas.get_pixel(x, y);
+            row.push(gfx_red_of(c));
+            row.push(gfx_green_of(c));
+            row.push(gfx_blue_of(c));
+            x = x + 1;
+        }
+        rows.push(row);
+        y = y + 1;
+    }
+    return media_png_encode_rows(canvas.width(), canvas.height(),
+                                 2, &rows);
+}
+// Compressed RGBA PNG (colour type 6); alpha is one 0..255 value
+// per pixel, row-major. A short alpha list pads with 255, extra
+// values are ignored, values clamp.
+fn media_png_encode_rgba(canvas: &GfxCanvas,
+                         alpha: &List<Int>) -> String {
+    if canvas.is_empty() {
+        return "";
+    }
+    var rows: List<List<Int>> = [];
+    var y = 0;
+    while y < canvas.height() {
+        var row: List<Int> = [];
+        var x = 0;
+        while x < canvas.width() {
+            let c = canvas.get_pixel(x, y);
+            row.push(gfx_red_of(c));
+            row.push(gfx_green_of(c));
+            row.push(gfx_blue_of(c));
+            let at = y * canvas.width() + x;
+            var a = 255;
+            if at < alpha.len() {
+                a = alpha[at];
+            }
+            if a < 0 {
+                a = 0;
+            }
+            if a > 255 {
+                a = 255;
+            }
+            row.push(a);
+            x = x + 1;
+        }
+        rows.push(row);
+        y = y + 1;
+    }
+    return media_png_encode_rows(canvas.width(), canvas.height(),
+                                 6, &rows);
+}
+fn media_png_save_compressed(canvas: &GfxCanvas,
+                             path: &String) -> Bool {
+    let bytes = media_png_encode_compressed(canvas);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+fn media_read_u32be(data: &String, at: Int) -> Int {
+    return (data.byte_at(at) << 24) | (data.byte_at(at + 1) << 16)
+        | (data.byte_at(at + 2) << 8) | data.byte_at(at + 3);
+}
+fn media_png_channels(color_type: Int) -> Int {
+    if color_type == 0 || color_type == 3 {
+        return 1;
+    }
+    if color_type == 2 {
+        return 3;
+    }
+    if color_type == 4 {
+        return 2;
+    }
+    if color_type == 6 {
+        return 4;
+    }
+    return 0;
+}
+fn media_png_depth_ok(color_type: Int, depth: Int) -> Bool {
+    if color_type == 0 {
+        return depth == 1 || depth == 2 || depth == 4
+            || depth == 8 || depth == 16;
+    }
+    if color_type == 3 {
+        return depth == 1 || depth == 2 || depth == 4
+            || depth == 8;
+    }
+    if color_type == 2 || color_type == 4 || color_type == 6 {
+        return depth == 8 || depth == 16;
+    }
+    return false;
+}
+// Extract sample `index` from an unfiltered row at the given bit
+// depth (MSB-first packing for sub-byte depths).
+fn media_png_sample(row: &List<Int>, index: Int,
+                    depth: Int) -> Int {
+    if depth == 8 {
+        return row[index];
+    }
+    if depth == 16 {
+        return (row[index * 2] << 8) | row[index * 2 + 1];
+    }
+    let bit_at = index * depth;
+    let byte = row[bit_at / 8];
+    let shift = 8 - depth - (bit_at % 8);
+    return (byte >> shift) & ((1 << depth) - 1);
+}
+// Scale a raw sample to 0..255 (16-bit keeps the high byte,
+// sub-8-bit stretches over the full range).
+fn media_png_scale(sample: Int, depth: Int) -> Int {
+    if depth == 8 {
+        return sample;
+    }
+    if depth == 16 {
+        return sample >> 8;
+    }
+    let maxv = (1 << depth) - 1;
+    return (sample * 255 + maxv / 2) / maxv;
+}
+// Decode PNG bytes. None for: bad signature/CRC, unknown
+// critical chunk, invalid IHDR combination, missing PLTE for
+// palette images, truncated/extra image data, bad filter type,
+// or a zlib stream that fails or has the wrong length.
+fn media_png_decode(data: &String) -> Option<MediaPngImage> {
+    let signature: List<Int> = [137, 80, 78, 71, 13, 10, 26, 10];
+    if data.len() < 8 {
+        return Option::None;
+    }
+    var s = 0;
+    while s < 8 {
+        if data.byte_at(s) != signature[s] {
+            return Option::None;
+        }
+        s = s + 1;
+    }
+    var w = 0;
+    var h = 0;
+    var depth = 0;
+    var color_type = 0 - 1;
+    var interlace = 0;
+    var palette: List<Int> = [];
+    var trns: List<Int> = [];
+    var idat_pieces: List<String> = [];
+    var seen_ihdr = false;
+    var seen_iend = false;
+    var pos = 8;
+    while pos + 12 <= data.len() && !seen_iend {
+        let length = media_read_u32be(data, pos);
+        if length < 0 || pos + 12 + length > data.len() {
+            return Option::None;
+        }
+        let kind = data.slice(pos + 4, pos + 8);
+        let body_at = pos + 8;
+        let crc_want = media_read_u32be(data, body_at + length);
+        let crc_data = data.slice(pos + 4, body_at + length);
+        if media_crc32(&crc_data) != crc_want {
+            return Option::None;
+        }
+        if kind == "IHDR" {
+            if seen_ihdr || pos != 8 || length != 13 {
+                return Option::None;
+            }
+            seen_ihdr = true;
+            w = media_read_u32be(data, body_at);
+            h = media_read_u32be(data, body_at + 4);
+            depth = data.byte_at(body_at + 8);
+            color_type = data.byte_at(body_at + 9);
+            if data.byte_at(body_at + 10) != 0
+                || data.byte_at(body_at + 11) != 0 {
+                return Option::None;
+            }
+            interlace = data.byte_at(body_at + 12);
+            if w <= 0 || h <= 0 || w > GFX_MAX_SIDE
+                || h > GFX_MAX_SIDE || w > GFX_MAX_PIXELS / h
+                || !media_png_depth_ok(color_type, depth)
+                || (interlace != 0 && interlace != 1) {
+                return Option::None;
+            }
+        } else if kind == "PLTE" {
+            if length % 3 != 0 || length == 0 || length > 768 {
+                return Option::None;
+            }
+            var i = 0;
+            while i < length {
+                palette.push(gfx_rgb(data.byte_at(body_at + i),
+                    data.byte_at(body_at + i + 1),
+                    data.byte_at(body_at + i + 2)));
+                i = i + 3;
+            }
+        } else if kind == "tRNS" {
+            var i = 0;
+            while i < length {
+                trns.push(data.byte_at(body_at + i));
+                i = i + 1;
+            }
+        } else if kind == "IDAT" {
+            idat_pieces.push(data.slice(body_at,
+                                        body_at + length));
+        } else if kind == "IEND" {
+            seen_iend = true;
+        } else if data.byte_at(pos + 4) >= 65
+            && data.byte_at(pos + 4) <= 90 {
+            // Unknown critical chunk: refuse rather than guess.
+            return Option::None;
+        }
+        pos = pos + 12 + length;
+    }
+    if !seen_ihdr || !seen_iend || idat_pieces.len() == 0 {
+        return Option::None;
+    }
+    if color_type == 3 && palette.len() == 0 {
+        return Option::None;
+    }
+    let channels = media_png_channels(color_type);
+    // Expected inflated size over all passes.
+    let starts_x: List<Int> = [0, 4, 0, 2, 0, 1, 0];
+    let starts_y: List<Int> = [0, 0, 4, 0, 2, 0, 1];
+    let steps_x: List<Int> = [8, 8, 4, 4, 2, 2, 1];
+    let steps_y: List<Int> = [8, 8, 8, 4, 4, 2, 2];
+    let passes = if interlace == 1 { 7 } else { 1 };
+    var expected = 0;
+    var p = 0;
+    while p < passes {
+        var pw = w;
+        var ph = h;
+        if interlace == 1 {
+            pw = (w - starts_x[p] + steps_x[p] - 1) / steps_x[p];
+            if w <= starts_x[p] {
+                pw = 0;
+            }
+            ph = (h - starts_y[p] + steps_y[p] - 1) / steps_y[p];
+            if h <= starts_y[p] {
+                ph = 0;
+            }
+        }
+        if pw > 0 && ph > 0 {
+            let row_bytes = (pw * channels * depth + 7) / 8;
+            expected = expected + ph * (1 + row_bytes);
+        }
+        p = p + 1;
+    }
+    let idat = media_join_pieces(idat_pieces);
+    var raw = "";
+    match media_zlib_decompress(&idat) {
+        Some(bytes) => {
+            raw = bytes;
+        },
+        None => {
+            return Option::None;
+        },
+    };
+    if raw.len() != expected {
+        return Option::None;
+    }
+    var canvas = gfx_canvas_new(w, h, GFX_BLACK);
+    var alpha: List<Int> = [];
+    var i = 0;
+    while i < w * h {
+        alpha.push(255);
+        i = i + 1;
+    }
+    let filter_bpp = (channels * depth + 7) / 8;
+    var at = 0;
+    p = 0;
+    while p < passes {
+        var pw = w;
+        var ph = h;
+        var x0 = 0;
+        var y0 = 0;
+        var dx = 1;
+        var dy = 1;
+        if interlace == 1 {
+            x0 = starts_x[p];
+            y0 = starts_y[p];
+            dx = steps_x[p];
+            dy = steps_y[p];
+            pw = if w > x0 { (w - x0 + dx - 1) / dx } else { 0 };
+            ph = if h > y0 { (h - y0 + dy - 1) / dy } else { 0 };
+        }
+        if pw > 0 && ph > 0 {
+            let row_bytes = (pw * channels * depth + 7) / 8;
+            var prev: List<Int> = [];
+            var z = 0;
+            while z < row_bytes {
+                prev.push(0);
+                z = z + 1;
+            }
+            var py = 0;
+            while py < ph {
+                let filter = raw.byte_at(at);
+                if filter > 4 {
+                    return Option::None;
+                }
+                at = at + 1;
+                var row: List<Int> = [];
+                var bx = 0;
+                while bx < row_bytes {
+                    var left = 0;
+                    var up_left = 0;
+                    if bx >= filter_bpp {
+                        left = row[bx - filter_bpp];
+                        up_left = prev[bx - filter_bpp];
+                    }
+                    let up = prev[bx];
+                    var predictor = 0;
+                    if filter == 1 {
+                        predictor = left;
+                    } else if filter == 2 {
+                        predictor = up;
+                    } else if filter == 3 {
+                        predictor = (left + up) / 2;
+                    } else if filter == 4 {
+                        predictor = media_png_paeth(left, up,
+                                                    up_left);
+                    }
+                    row.push((raw.byte_at(at + bx) + predictor)
+                        & 255);
+                    bx = bx + 1;
+                }
+                at = at + row_bytes;
+                var px = 0;
+                while px < pw {
+                    let x = x0 + px * dx;
+                    let y = y0 + py * dy;
+                    var color = GFX_BLACK;
+                    var a = 255;
+                    if color_type == 0 {
+                        let sample = media_png_sample(&row, px,
+                                                      depth);
+                        let gray = media_png_scale(sample, depth);
+                        color = gfx_rgb(gray, gray, gray);
+                        if trns.len() >= 2 {
+                            let transparent =
+                                (trns[0] << 8) | trns[1];
+                            if sample == transparent {
+                                a = 0;
+                            }
+                        }
+                    } else if color_type == 3 {
+                        let index = media_png_sample(&row, px,
+                                                     depth);
+                        if index >= palette.len() {
+                            return Option::None;
+                        }
+                        color = palette[index];
+                        if index < trns.len() {
+                            a = trns[index];
+                        }
+                    } else if color_type == 2 {
+                        let r = media_png_sample(&row, px * 3,
+                                                 depth);
+                        let g = media_png_sample(&row, px * 3 + 1,
+                                                 depth);
+                        let b = media_png_sample(&row, px * 3 + 2,
+                                                 depth);
+                        color = gfx_rgb(
+                            media_png_scale(r, depth),
+                            media_png_scale(g, depth),
+                            media_png_scale(b, depth));
+                        if trns.len() >= 6 {
+                            if r == ((trns[0] << 8) | trns[1])
+                                && g == ((trns[2] << 8) | trns[3])
+                                && b == ((trns[4] << 8) | trns[5]) {
+                                a = 0;
+                            }
+                        }
+                    } else if color_type == 4 {
+                        let sample = media_png_sample(&row, px * 2,
+                                                      depth);
+                        let gray = media_png_scale(sample, depth);
+                        color = gfx_rgb(gray, gray, gray);
+                        a = media_png_scale(
+                            media_png_sample(&row, px * 2 + 1,
+                                             depth), depth);
+                    } else {
+                        let r = media_png_sample(&row, px * 4,
+                                                 depth);
+                        let g = media_png_sample(&row, px * 4 + 1,
+                                                 depth);
+                        let b = media_png_sample(&row, px * 4 + 2,
+                                                 depth);
+                        color = gfx_rgb(
+                            media_png_scale(r, depth),
+                            media_png_scale(g, depth),
+                            media_png_scale(b, depth));
+                        a = media_png_scale(
+                            media_png_sample(&row, px * 4 + 3,
+                                             depth), depth);
+                    }
+                    canvas.set_pixel(x, y, color);
+                    alpha[y * w + x] = a;
+                    px = px + 1;
+                }
+                prev = row;
+                py = py + 1;
+            }
+        }
+        p = p + 1;
+    }
+    return Option::Some(MediaPngImage {
+        canvas: canvas, alpha: alpha, width: w, height: h,
+        color_type: color_type, bit_depth: depth,
+        interlaced: interlace == 1
+    });
+}
+fn media_png_decode_canvas(data: &String) -> Option<GfxCanvas> {
+    match media_png_decode(data) {
+        Some(image) => {
+            return Option::Some(image.canvas);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+fn media_png_load(path: &String) -> Option<MediaPngImage> {
+    match read_file(path) {
+        Ok(data) => {
+            return media_png_decode(&data);
+        },
+        Err(e) => {
+            return Option::None;
+        },
+    };
+}
+
+// ---- JPEG baseline encoder (appended) ----
+//
+// Real JFIF/JPEG (ITU T.81) baseline DCT encoding written in
+// YEV: RGB -> YCbCr, level shift, 8x8 forward DCT, quality-
+// scaled Annex K quantization tables, zigzag scan, standard
+// Annex K Huffman tables, byte stuffing (FF -> FF 00) in the
+// entropy stream. Colour is 4:4:4 (no chroma subsampling, so
+// no colour bleeding); a grayscale variant writes one
+// component. Partial edge blocks replicate the edge pixels.
+// Files written here decode in other tools (verified against
+// Pillow in tests/auto2_pkg).
+//
+// Honest limits: encoder only -- there is no JPEG decoder
+// here, media_jpeg_info only walks the marker structure.
+// No progressive, arithmetic, lossless, restart markers, EXIF
+// or embedded thumbnail.
+
+fn media_jpeg_zigzag() -> List<Int> {
+    return [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11,
+        4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,
+        7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22,
+        15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39,
+        46, 53, 60, 61, 54, 47, 55, 62, 63];
+}
+// Annex K quantization tables (raster order), scaled by
+// quality 1..100 the usual libjpeg way.
+fn media_jpeg_quant_table(chroma: Bool,
+                          quality: Int) -> List<Int> {
+    var base: List<Int> = [];
+    if chroma {
+        base = [17, 18, 24, 47, 99, 99, 99, 99,
+            18, 21, 26, 66, 99, 99, 99, 99,
+            24, 26, 56, 99, 99, 99, 99, 99,
+            47, 66, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99];
+    } else {
+        base = [16, 11, 10, 16, 24, 40, 51, 61,
+            12, 12, 14, 19, 26, 58, 60, 55,
+            14, 13, 16, 24, 40, 57, 69, 56,
+            14, 17, 22, 29, 51, 87, 80, 62,
+            18, 22, 37, 56, 68, 109, 103, 77,
+            24, 35, 55, 64, 81, 104, 113, 92,
+            49, 64, 78, 87, 103, 121, 120, 101,
+            72, 92, 95, 98, 112, 100, 103, 99];
+    }
+    var q = quality;
+    if q < 1 {
+        q = 1;
+    }
+    if q > 100 {
+        q = 100;
+    }
+    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 };
+    var table: List<Int> = [];
+    var i = 0;
+    while i < 64 {
+        var value = (base[i] * scale + 50) / 100;
+        if value < 1 {
+            value = 1;
+        }
+        if value > 255 {
+            value = 255;
+        }
+        table.push(value);
+        i = i + 1;
+    }
+    return table;
+}
+// Annex K Huffman tables. which: 0 DC luminance, 1 AC
+// luminance, 2 DC chrominance, 3 AC chrominance.
+// Returns (code-length counts, symbols in code order).
+fn media_jpeg_huff_table(which: Int) -> (List<Int>, List<Int>) {
+    if which == 0 {
+        return ([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+    if which == 2 {
+        return ([0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+    if which == 1 {
+        return ([0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125],
+            [1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81,
+             97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66,
+             177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130,
+             9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42,
+             52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72,
+             73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100,
+             101, 102, 103, 104, 105, 106, 115, 116, 117, 118,
+             119, 120, 121, 122, 131, 132, 133, 134, 135, 136,
+             137, 138, 146, 147, 148, 149, 150, 151, 152, 153,
+             154, 162, 163, 164, 165, 166, 167, 168, 169, 170,
+             178, 179, 180, 181, 182, 183, 184, 185, 186, 194,
+             195, 196, 197, 198, 199, 200, 201, 202, 210, 211,
+             212, 213, 214, 215, 216, 217, 218, 225, 226, 227,
+             228, 229, 230, 231, 232, 233, 234, 241, 242, 243,
+             244, 245, 246, 247, 248, 249, 250]);
+    }
+    return ([0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119],
+        [0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97,
+         113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193,
+         9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52,
+         225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53,
+         54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74,
+         83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102,
+         103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121,
+         122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146,
+         147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164,
+         165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182,
+         183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200,
+         201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218,
+         226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243,
+         244, 245, 246, 247, 248, 249, 250]);
+}
+// Canonical Huffman codes/lengths indexed by symbol (0..255).
+fn media_jpeg_huff_codes(which: Int) -> (List<Int>, List<Int>) {
+    let (counts, symbols) = media_jpeg_huff_table(which);
+    var codes: List<Int> = [];
+    var lengths: List<Int> = [];
+    var i = 0;
+    while i < 256 {
+        codes.push(0);
+        lengths.push(0);
+        i = i + 1;
+    }
+    var code = 0;
+    var k = 0;
+    var length = 1;
+    while length <= 16 {
+        var j = 0;
+        while j < counts[length - 1] {
+            codes[symbols[k]] = code;
+            lengths[symbols[k]] = length;
+            code = code + 1;
+            k = k + 1;
+            j = j + 1;
+        }
+        code = code << 1;
+        length = length + 1;
+    }
+    return (codes, lengths);
+}
+struct MediaJpegBitWriter {
+    pieces: List<String>,
+    accumulator: Int,
+    bits: Int
+}
+fn media_jpeg_bw_new() -> MediaJpegBitWriter {
+    return MediaJpegBitWriter {
+        pieces: [], accumulator: 0, bits: 0
+    };
+}
+fn media_jpeg_bw_bits(w: &mut MediaJpegBitWriter, code: Int,
+                      length: Int) -> Unit {
+    w.accumulator = (w.accumulator << length) + code;
+    w.bits = w.bits + length;
+    while w.bits >= 8 {
+        let byte = (w.accumulator >> (w.bits - 8)) & 255;
+        w.pieces.push(byte_string(byte));
+        if byte == 255 {
+            w.pieces.push(byte_string(0));
+        }
+        w.bits = w.bits - 8;
+        if w.bits == 0 {
+            w.accumulator = 0;
+        } else {
+            w.accumulator = w.accumulator
+                & ((1 << w.bits) - 1);
+        }
+    }
+}
+fn media_jpeg_bw_finish(w: &mut MediaJpegBitWriter) -> String {
+    if w.bits > 0 {
+        let pad = 8 - w.bits;
+        media_jpeg_bw_bits(w, (1 << pad) - 1, pad);
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < w.pieces.len() {
+        pieces.push(w.pieces[i].slice(0, w.pieces[i].len()));
+        i = i + 1;
+    }
+    return media_join_pieces(pieces);
+}
+fn media_jpeg_category(value: Int) -> Int {
+    var rest = value;
+    if rest < 0 {
+        rest = 0 - rest;
+    }
+    var category = 0;
+    while rest > 0 {
+        category = category + 1;
+        rest = rest >> 1;
+    }
+    return category;
+}
+// Append a coefficient's magnitude bits: positive as-is,
+// negative as value-1 in `category` bits (ones' complement).
+fn media_jpeg_bw_value(w: &mut MediaJpegBitWriter, value: Int,
+                       category: Int) -> Unit {
+    if category == 0 {
+        return;
+    }
+    if value > 0 {
+        media_jpeg_bw_bits(w, value, category);
+    } else {
+        media_jpeg_bw_bits(w,
+            (value - 1) & ((1 << category) - 1), category);
+    }
+}
+
+fn media_jpeg_round(value: Float) -> Int {
+    if value >= 0.0 {
+        return toInt(value + 0.5);
+    }
+    return 0 - toInt(0.5 - value);
+}
+fn media_jpeg_clamp_byte(value: Int) -> Int {
+    if value < 0 {
+        return 0;
+    }
+    if value > 255 {
+        return 255;
+    }
+    return value;
+}
+// cos((2x+1) * u * pi / 16) for u,x in 0..7, index u*8+x.
+fn media_jpeg_cos_table() -> List<Float> {
+    let pi: Float = 3.141592653589793;
+    var table: List<Float> = [];
+    var u = 0;
+    while u < 8 {
+        var x = 0;
+        while x < 8 {
+            let angle = toFloat((2 * x + 1) * u) * pi / 16.0;
+            table.push(media_sin(angle + pi / 2.0));
+            x = x + 1;
+        }
+        u = u + 1;
+    }
+    return table;
+}
+// Forward DCT + quantization of one 8x8 block (samples
+// 0..255, raster order) -> 64 coefficients, raster order.
+fn media_jpeg_dct_quantize(samples: &List<Int>,
+                           quant: &List<Int>,
+                           cos_table: &List<Float>) -> List<Int> {
+    var coeffs: List<Int> = [];
+    var v = 0;
+    while v < 8 {
+        var u = 0;
+        while u < 8 {
+            var sum: Float = 0.0;
+            var y = 0;
+            while y < 8 {
+                var x = 0;
+                while x < 8 {
+                    let sample = toFloat(samples[y * 8 + x] - 128);
+                    sum = sum + sample * cos_table[u * 8 + x]
+                        * cos_table[v * 8 + y];
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            let cu = if u == 0 { 0.7071067811865476 } else { 1.0 };
+            let cv = if v == 0 { 0.7071067811865476 } else { 1.0 };
+            let coeff = 0.25 * cu * cv * sum;
+            coeffs.push(media_jpeg_round(
+                coeff / toFloat(quant[v * 8 + u])));
+            u = u + 1;
+        }
+        v = v + 1;
+    }
+    return coeffs;
+}
+// Entropy-code one quantized block; returns the new DC
+// predictor for this component.
+fn media_jpeg_encode_block(w: &mut MediaJpegBitWriter,
+                           coeffs: &List<Int>, dc_pred: Int,
+                           dc_codes: &List<Int>,
+                           dc_lengths: &List<Int>,
+                           ac_codes: &List<Int>,
+                           ac_lengths: &List<Int>) -> Int {
+    let diff = coeffs[0] - dc_pred;
+    let category = media_jpeg_category(diff);
+    media_jpeg_bw_bits(w, dc_codes[category],
+        dc_lengths[category]);
+    media_jpeg_bw_value(w, diff, category);
+    let zigzag = media_jpeg_zigzag();
+    var run = 0;
+    var i = 1;
+    while i < 64 {
+        let coeff = coeffs[zigzag[i]];
+        if coeff == 0 {
+            run = run + 1;
+        } else {
+            while run > 15 {
+                media_jpeg_bw_bits(w, ac_codes[240],
+                    ac_lengths[240]);
+                run = run - 16;
+            }
+            let size = media_jpeg_category(coeff);
+            let symbol = (run << 4) + size;
+            media_jpeg_bw_bits(w, ac_codes[symbol],
+                ac_lengths[symbol]);
+            media_jpeg_bw_value(w, coeff, size);
+            run = 0;
+        }
+        i = i + 1;
+    }
+    if run > 0 {
+        media_jpeg_bw_bits(w, ac_codes[0], ac_lengths[0]);
+    }
+    return coeffs[0];
+}
+fn media_jpeg_segment(marker: Int, payload: &String) -> String {
+    let length = payload.len() + 2;
+    return byte_string(255) + byte_string(marker)
+        + byte_string((length >> 8) & 255)
+        + byte_string(length & 255)
+        + payload.slice(0, payload.len());
+}
+fn media_jpeg_dqt_segment(table_id: Int,
+                          quant: &List<Int>) -> String {
+    let zigzag = media_jpeg_zigzag();
+    var pieces: List<String> = [];
+    pieces.push(byte_string(table_id));
+    var i = 0;
+    while i < 64 {
+        pieces.push(byte_string(quant[zigzag[i]]));
+        i = i + 1;
+    }
+    return media_jpeg_segment(219, &media_join_pieces(pieces));
+}
+fn media_jpeg_dht_segment(class_and_id: Int,
+                          which: Int) -> String {
+    let (counts, symbols) = media_jpeg_huff_table(which);
+    var pieces: List<String> = [];
+    pieces.push(byte_string(class_and_id));
+    var i = 0;
+    while i < 16 {
+        pieces.push(byte_string(counts[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < symbols.len() {
+        pieces.push(byte_string(symbols[i]));
+        i = i + 1;
+    }
+    return media_jpeg_segment(196, &media_join_pieces(pieces));
+}
+// One component sample at (x, y) with edge replication.
+// component: 0 = Y, 1 = Cb, 2 = Cr.
+fn media_jpeg_component_at(canvas: &GfxCanvas, x: Int, y: Int,
+                           component: Int) -> Int {
+    var cx = x;
+    var cy = y;
+    if cx >= canvas.w {
+        cx = canvas.w - 1;
+    }
+    if cy >= canvas.h {
+        cy = canvas.h - 1;
+    }
+    let pixel = canvas.pixels[cy * canvas.w + cx];
+    let r = toFloat((pixel >> 16) & 255);
+    let g = toFloat((pixel >> 8) & 255);
+    let b = toFloat(pixel & 255);
+    if component == 0 {
+        return media_jpeg_clamp_byte(media_jpeg_round(
+            0.299 * r + 0.587 * g + 0.114 * b));
+    }
+    if component == 1 {
+        return media_jpeg_clamp_byte(media_jpeg_round(
+            128.0 - 0.16873589 * r - 0.33126411 * g + 0.5 * b));
+    }
+    return media_jpeg_clamp_byte(media_jpeg_round(
+        128.0 + 0.5 * r - 0.41868759 * g - 0.08131241 * b));
+}
+fn media_jpeg_canvas_valid(canvas: &GfxCanvas) -> Bool {
+    return canvas.w >= 1 && canvas.h >= 1
+        && canvas.w <= 65535 && canvas.h <= 65535
+        && canvas.pixels.len() == canvas.w * canvas.h;
+}
+// Encode a canvas as a colour JPEG (4:4:4). "" for an empty
+// or malformed canvas. quality is clamped to 1..100.
+fn media_jpeg_encode(canvas: &GfxCanvas, quality: Int) -> String {
+    if !media_jpeg_canvas_valid(canvas) {
+        return "";
+    }
+    let quant_y = media_jpeg_quant_table(false, quality);
+    let quant_c = media_jpeg_quant_table(true, quality);
+    let (dc_y_codes, dc_y_lengths) = media_jpeg_huff_codes(0);
+    let (ac_y_codes, ac_y_lengths) = media_jpeg_huff_codes(1);
+    let (dc_c_codes, dc_c_lengths) = media_jpeg_huff_codes(2);
+    let (ac_c_codes, ac_c_lengths) = media_jpeg_huff_codes(3);
+    let cos_table = media_jpeg_cos_table();
+    var pieces: List<String> = [];
+    pieces.push(byte_string(255) + byte_string(216));
+    pieces.push(media_jpeg_segment(224,
+        &("JFIF" + byte_string(0) + byte_string(1)
+            + byte_string(1) + byte_string(0)
+            + byte_string(0) + byte_string(1)
+            + byte_string(0) + byte_string(1)
+            + byte_string(0) + byte_string(0))));
+    pieces.push(media_jpeg_dqt_segment(0, &quant_y));
+    pieces.push(media_jpeg_dqt_segment(1, &quant_c));
+    var sof: List<String> = [];
+    sof.push(byte_string(8));
+    sof.push(byte_string((canvas.h >> 8) & 255));
+    sof.push(byte_string(canvas.h & 255));
+    sof.push(byte_string((canvas.w >> 8) & 255));
+    sof.push(byte_string(canvas.w & 255));
+    sof.push(byte_string(3));
+    sof.push(byte_string(1) + byte_string(17) + byte_string(0));
+    sof.push(byte_string(2) + byte_string(17) + byte_string(1));
+    sof.push(byte_string(3) + byte_string(17) + byte_string(1));
+    pieces.push(media_jpeg_segment(192,
+        &media_join_pieces(sof)));
+    pieces.push(media_jpeg_dht_segment(0, 0));
+    pieces.push(media_jpeg_dht_segment(16, 1));
+    pieces.push(media_jpeg_dht_segment(1, 2));
+    pieces.push(media_jpeg_dht_segment(17, 3));
+    var sos: List<String> = [];
+    sos.push(byte_string(3));
+    sos.push(byte_string(1) + byte_string(0));
+    sos.push(byte_string(2) + byte_string(17));
+    sos.push(byte_string(3) + byte_string(17));
+    sos.push(byte_string(0) + byte_string(63) + byte_string(0));
+    pieces.push(media_jpeg_segment(218,
+        &media_join_pieces(sos)));
+    var writer = media_jpeg_bw_new();
+    var dc_pred: List<Int> = [0, 0, 0];
+    var block_y = 0;
+    while block_y < canvas.h {
+        var block_x = 0;
+        while block_x < canvas.w {
+            var component = 0;
+            while component < 3 {
+                var samples: List<Int> = [];
+                var y = 0;
+                while y < 8 {
+                    var x = 0;
+                    while x < 8 {
+                        samples.push(media_jpeg_component_at(
+                            canvas, block_x + x, block_y + y,
+                            component));
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                var coeffs: List<Int> = [];
+                if component == 0 {
+                    coeffs = media_jpeg_dct_quantize(
+                        &samples, &quant_y, &cos_table);
+                } else {
+                    coeffs = media_jpeg_dct_quantize(
+                        &samples, &quant_c, &cos_table);
+                }
+                if component == 0 {
+                    dc_pred[0] = media_jpeg_encode_block(
+                        &mut writer, &coeffs, dc_pred[0],
+                        &dc_y_codes, &dc_y_lengths,
+                        &ac_y_codes, &ac_y_lengths);
+                } else {
+                    dc_pred[component] =
+                        media_jpeg_encode_block(
+                            &mut writer, &coeffs,
+                            dc_pred[component],
+                            &dc_c_codes, &dc_c_lengths,
+                            &ac_c_codes, &ac_c_lengths);
+                }
+                component = component + 1;
+            }
+            block_x = block_x + 8;
+        }
+        block_y = block_y + 8;
+    }
+    pieces.push(media_jpeg_bw_finish(&mut writer));
+    pieces.push(byte_string(255) + byte_string(217));
+    return media_join_pieces(pieces);
+}
+// Encode a canvas as a grayscale JPEG (luminance only).
+fn media_jpeg_encode_gray(canvas: &GfxCanvas,
+                          quality: Int) -> String {
+    if !media_jpeg_canvas_valid(canvas) {
+        return "";
+    }
+    let quant_y = media_jpeg_quant_table(false, quality);
+    let (dc_codes, dc_lengths) = media_jpeg_huff_codes(0);
+    let (ac_codes, ac_lengths) = media_jpeg_huff_codes(1);
+    let cos_table = media_jpeg_cos_table();
+    var pieces: List<String> = [];
+    pieces.push(byte_string(255) + byte_string(216));
+    pieces.push(media_jpeg_segment(224,
+        &("JFIF" + byte_string(0) + byte_string(1)
+            + byte_string(1) + byte_string(0)
+            + byte_string(0) + byte_string(1)
+            + byte_string(0) + byte_string(1)
+            + byte_string(0) + byte_string(0))));
+    pieces.push(media_jpeg_dqt_segment(0, &quant_y));
+    var sof: List<String> = [];
+    sof.push(byte_string(8));
+    sof.push(byte_string((canvas.h >> 8) & 255));
+    sof.push(byte_string(canvas.h & 255));
+    sof.push(byte_string((canvas.w >> 8) & 255));
+    sof.push(byte_string(canvas.w & 255));
+    sof.push(byte_string(1));
+    sof.push(byte_string(1) + byte_string(17) + byte_string(0));
+    pieces.push(media_jpeg_segment(192,
+        &media_join_pieces(sof)));
+    pieces.push(media_jpeg_dht_segment(0, 0));
+    pieces.push(media_jpeg_dht_segment(16, 1));
+    var sos: List<String> = [];
+    sos.push(byte_string(1));
+    sos.push(byte_string(1) + byte_string(0));
+    sos.push(byte_string(0) + byte_string(63) + byte_string(0));
+    pieces.push(media_jpeg_segment(218,
+        &media_join_pieces(sos)));
+    var writer = media_jpeg_bw_new();
+    var dc_pred = 0;
+    var block_y = 0;
+    while block_y < canvas.h {
+        var block_x = 0;
+        while block_x < canvas.w {
+            var samples: List<Int> = [];
+            var y = 0;
+            while y < 8 {
+                var x = 0;
+                while x < 8 {
+                    samples.push(media_jpeg_component_at(
+                        canvas, block_x + x, block_y + y, 0));
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            let coeffs = media_jpeg_dct_quantize(
+                &samples, &quant_y, &cos_table);
+            dc_pred = media_jpeg_encode_block(
+                &mut writer, &coeffs, dc_pred,
+                &dc_codes, &dc_lengths, &ac_codes, &ac_lengths);
+            block_x = block_x + 8;
+        }
+        block_y = block_y + 8;
+    }
+    pieces.push(media_jpeg_bw_finish(&mut writer));
+    pieces.push(byte_string(255) + byte_string(217));
+    return media_join_pieces(pieces);
+}
+fn media_jpeg_save(canvas: &GfxCanvas, path: &String,
+                   quality: Int) -> Bool {
+    let bytes = media_jpeg_encode(canvas, quality);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+fn media_jpeg_save_gray(canvas: &GfxCanvas, path: &String,
+                        quality: Int) -> Bool {
+    let bytes = media_jpeg_encode_gray(canvas, quality);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+
+// Marker-structure reader for JPEG files (not a decoder):
+// dimensions, component count, precision, progressive flag,
+// JFIF presence and entropy-scan size, with truncation and
+// bad-marker detection.
+struct MediaJpegInfo {
+    ok: Bool,
+    error: String,
+    width: Int,
+    height: Int,
+    components: Int,
+    precision: Int,
+    progressive: Bool,
+    has_jfif: Bool,
+    scan_bytes: Int
+}
+fn media_jpeg_info_error(message: &String) -> MediaJpegInfo {
+    return MediaJpegInfo {
+        ok: false, error: message.slice(0, message.len()),
+        width: 0, height: 0, components: 0, precision: 0,
+        progressive: false, has_jfif: false, scan_bytes: 0
+    };
+}
+fn media_jpeg_clone_info(info: &MediaJpegInfo) -> MediaJpegInfo {
+    return MediaJpegInfo {
+        ok: info.ok, error: info.error.slice(0, info.error.len()),
+        width: info.width, height: info.height,
+        components: info.components, precision: info.precision,
+        progressive: info.progressive, has_jfif: info.has_jfif,
+        scan_bytes: info.scan_bytes
+    };
+}
+fn media_jpeg_is_sof(marker: Int) -> Bool {
+    return marker == 192 || marker == 193 || marker == 194
+        || marker == 195 || marker == 197 || marker == 198
+        || marker == 199 || marker == 201 || marker == 202
+        || marker == 203 || marker == 205 || marker == 206
+        || marker == 207;
+}
+fn media_jpeg_info(data: &String) -> MediaJpegInfo {
+    if data.len() < 4 || data.byte_at(0) != 255
+        || data.byte_at(1) != 216 {
+        return media_jpeg_info_error(&"missing SOI marker");
+    }
+    var info = MediaJpegInfo {
+        ok: false, error: "", width: 0, height: 0,
+        components: 0, precision: 0, progressive: false,
+        has_jfif: false, scan_bytes: 0
+    };
+    var saw_sof = false;
+    var pos = 2;
+    loop {
+        if pos + 2 > data.len() {
+            return media_jpeg_info_error(
+                &"truncated before EOI");
+        }
+        if data.byte_at(pos) != 255 {
+            return media_jpeg_info_error(&"expected marker");
+        }
+        var marker = data.byte_at(pos + 1);
+        // Skip padding FF bytes.
+        while marker == 255 {
+            pos = pos + 1;
+            if pos + 2 > data.len() {
+                return media_jpeg_info_error(
+                    &"truncated marker");
+            }
+            marker = data.byte_at(pos + 1);
+        }
+        if marker == 0 || marker == 216 {
+            return media_jpeg_info_error(&"unexpected marker");
+        }
+        if marker == 217 {
+            if !saw_sof {
+                return media_jpeg_info_error(
+                    &"EOI before any frame");
+            }
+            info.ok = true;
+            return media_jpeg_clone_info(&info);
+        }
+        // Standalone markers carry no length: TEM, RST0-7.
+        if marker == 1 || (marker >= 208 && marker <= 215) {
+            pos = pos + 2;
+        } else {
+            if pos + 4 > data.len() {
+                return media_jpeg_info_error(
+                    &"truncated segment");
+            }
+            let length = (data.byte_at(pos + 2) << 8)
+                + data.byte_at(pos + 3);
+            if length < 2 || pos + 2 + length > data.len() {
+                return media_jpeg_info_error(
+                    &"segment overruns file");
+            }
+            let seg = pos + 4;
+            if marker == 224 && length >= 7
+                && data.byte_at(seg) == 74
+                && data.byte_at(seg + 1) == 70
+                && data.byte_at(seg + 2) == 73
+                && data.byte_at(seg + 3) == 70
+                && data.byte_at(seg + 4) == 0 {
+                info.has_jfif = true;
+            }
+            if media_jpeg_is_sof(marker) {
+                if length < 8 {
+                    return media_jpeg_info_error(
+                        &"short SOF segment");
+                }
+                info.precision = data.byte_at(seg);
+                info.height = (data.byte_at(seg + 1) << 8)
+                    + data.byte_at(seg + 2);
+                info.width = (data.byte_at(seg + 3) << 8)
+                    + data.byte_at(seg + 4);
+                info.components = data.byte_at(seg + 5);
+                info.progressive = marker == 194;
+                if info.width == 0 || info.height == 0
+                    || info.components == 0
+                    || length != 8 + info.components * 3 {
+                    return media_jpeg_info_error(
+                        &"bad SOF fields");
+                }
+                saw_sof = true;
+            }
+            pos = pos + 2 + length;
+            if marker == 218 {
+                // Entropy-coded scan: FF 00 is stuffed data,
+                // FF D0-D7 are restart markers; any other
+                // FF xx ends the scan.
+                if !saw_sof {
+                    return media_jpeg_info_error(
+                        &"scan before any frame");
+                }
+                let scan_start = pos;
+                var done = false;
+                while !done {
+                    if pos + 2 > data.len() {
+                        return media_jpeg_info_error(
+                            &"truncated scan");
+                    }
+                    if data.byte_at(pos) == 255 {
+                        let next = data.byte_at(pos + 1);
+                        if next == 0
+                            || (next >= 208 && next <= 215) {
+                            pos = pos + 2;
+                        } else {
+                            done = true;
+                        }
+                    } else {
+                        pos = pos + 1;
+                    }
+                }
+                info.scan_bytes = info.scan_bytes
+                    + (pos - scan_start);
+            }
+        }
+    }
+    return media_jpeg_info_error(&"truncated before EOI");
+}
+fn media_jpeg_is_jpeg(data: &String) -> Bool {
+    return media_jpeg_info(data).ok;
+}

@@ -1081,3 +1081,133 @@ fn parse_int_radix(s: &String, radix: Int) -> Option<Int> {
     }
     return Option::Some(0 - acc);
 }
+
+// ---------- expand_tabs / dedent / wrap (auto-std wave) ----------
+// Python str.expandtabs: a tab advances the column to the next
+// multiple of tabsize; the column resets on '\n' and '\r'.
+// tabsize <= 0 removes tabs entirely (Python behaviour).
+fn text_expand_tabs(s: &String, tabsize: Int) -> String {
+    var pieces: List<String> = [];
+    var column = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 9 {
+            if tabsize > 0 {
+                var spaces = tabsize - column % tabsize;
+                column = column + spaces;
+                while spaces > 0 {
+                    pieces.push(" ");
+                    spaces = spaces - 1;
+                }
+            }
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            if b == 10 || b == 13 {
+                column = 0;
+            } else {
+                column = column + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+// Python textwrap.dedent: remove the common leading whitespace of
+// all non-blank lines; blank lines become empty.
+fn text_dedent(s: &String) -> String {
+    let lines = text_split_lines(s);
+    var common = "";
+    var have_common = false;
+    var i = 0;
+    while i < lines.len() {
+        let line = lines[i].slice(0, lines[i].len());
+        var indent_end = 0;
+        while indent_end < line.len()
+            && (line.byte_at(indent_end) == 32
+                || line.byte_at(indent_end) == 9) {
+            indent_end = indent_end + 1;
+        }
+        if indent_end < line.len() {
+            let indent = line.slice(0, indent_end);
+            if !have_common {
+                common = indent;
+                have_common = true;
+            } else {
+                var keep = 0;
+                while keep < common.len() && keep < indent.len()
+                    && common.byte_at(keep) == indent.byte_at(keep) {
+                    keep = keep + 1;
+                }
+                common = common.slice(0, keep);
+            }
+        }
+        i = i + 1;
+    }
+    var out_lines: List<String> = [];
+    var j = 0;
+    while j < lines.len() {
+        let line = lines[j].slice(0, lines[j].len());
+        var blank = true;
+        var k = 0;
+        while k < line.len() {
+            if line.byte_at(k) != 32 && line.byte_at(k) != 9 {
+                blank = false;
+            }
+            k = k + 1;
+        }
+        if blank {
+            out_lines.push("");
+        } else if common.len() > 0
+            && line.slice(0, common.len()) == common {
+            out_lines.push(line.slice(common.len(), line.len()));
+        } else {
+            out_lines.push(line);
+        }
+        j = j + 1;
+    }
+    var out = "";
+    var m = 0;
+    while m < out_lines.len() {
+        if m > 0 {
+            out = out + "\n";
+        }
+        out = out + &out_lines[m];
+        m = m + 1;
+    }
+    if s.len() > 0 && s.byte_at(s.len() - 1) == 10 {
+        out = out + "\n";
+    }
+    return out;
+}
+// Greedy word wrap to `width` columns (bytes; words longer than
+// width stay whole on their own line, i.e. textwrap with
+// break_long_words=False, break_on_hyphens=False). Runs of
+// whitespace collapse to single spaces; empty input gives [].
+// width < 1 is treated as 1.
+fn text_wrap_words(s: &String, width: Int) -> List<String> {
+    var limit = width;
+    if limit < 1 {
+        limit = 1;
+    }
+    let words = text_split_whitespace(s);
+    var lines: List<String> = [];
+    var current = "";
+    var i = 0;
+    while i < words.len() {
+        let word = words[i].slice(0, words[i].len());
+        if current.len() == 0 {
+            current = word;
+        } else if current.len() + 1 + word.len() <= limit {
+            current = current + " " + &word;
+        } else {
+            lines.push(current);
+            current = word;
+        }
+        i = i + 1;
+    }
+    if current.len() > 0 {
+        lines.push(current);
+    }
+    return lines;
+}

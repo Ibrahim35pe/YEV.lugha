@@ -40,6 +40,17 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   octal) وتعميق كل وحدات `std/` الـ55 (+425 دالة) ورسم عربي متصل
   وPNG حقيقي. الحالة في `docs/DEEPEN_WAVE.md`، والتحقق
   `python3 scripts/check_deepen.py`.
+- موجة التعميق التلقائية: مطابقة أنماط كاملة (مدى/@/بنية/if-let/
+  while-let/let-else)، 9 وحدات `std/` جديدة (decimal/url/toml/xml/
+  diff/glob/websocket/dns/zip) فصارت 64 وحدة، DEFLATE/PNG مضغوط
+  وbidi UAX#9 وvirtualization، HTTP chunked وقارئ SQLite.
+  الحالة في `docs/AUTO_WAVE.md`، والتحقق
+  `python3 scripts/check_auto.py`.
+- الموجة التلقائية الثانية: الاستضافة الذاتية تفهم الأنماط الجديدة
+  بنقطة ثبات حرفية، محسن `--opt` بـinlining و`yevc disasm`،
+  وحدات yaml/markdown/template/ini/mqtt/smtp فصارت 70 وحدة
+  `std/`، ZIP بـDEFLATE وJPEG وpermessage-deflate. الحالة في
+  `docs/AUTO2_WAVE.md`، والتحقق `python3 scripts/check_auto2.py`.
 - `yevc check|emit-yir|emit-asm <file.yev>` و`yevc build <file.yev> -o <output>` ينتج ملفًا تنفيذيًا ثابتًا x86-64 Linux بمجمّع ورابط YEV، بلا libc ولا أدوات لغة أخرى في مسار البناء (`--linker=cc` مسار انتقالي اختياري).
 
 ## وثائق M0

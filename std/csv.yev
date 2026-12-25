@@ -543,3 +543,58 @@ fn csv_format_table(table: &CsvTable) -> Result<String, String> {
     }
     return csv_format(&rows);
 }
+
+// ---------- Delimiter sniffing (auto-std wave) ----------
+// Guess the delimiter among comma, semicolon, tab and pipe: each
+// candidate is parsed properly (quotes honoured) and scored by how
+// many rows share the most common column count > 1. Ties keep the
+// earlier candidate in that order; no candidate scoring above zero
+// (single-column input) returns comma. This is a heuristic in the
+// spirit of Python csv.Sniffer, not a guarantee.
+fn csv_sniff_delimiter(s: &String) -> Int {
+    let candidates: List<Int> = [44, 59, 9, 124];
+    var best_delim = 44;
+    var best_score = 0;
+    var c = 0;
+    while c < candidates.len() {
+        let delim = candidates[c];
+        var rows: List<List<String>> = [];
+        var parsed_ok = false;
+        match csv_parse_delimited(s, delim) {
+            Ok(v) => { rows = v; parsed_ok = true; },
+            Err(e) => { parsed_ok = false; }
+        };
+        if parsed_ok && rows.len() > 0 {
+            // Most common column count.
+            var modal_cols = 0;
+            var modal_rows = 0;
+            var i = 0;
+            while i < rows.len() {
+                let cols = rows[i].len();
+                var count = 0;
+                var j = 0;
+                while j < rows.len() {
+                    if rows[j].len() == cols {
+                        count = count + 1;
+                    }
+                    j = j + 1;
+                }
+                if count > modal_rows
+                    || (count == modal_rows && cols > modal_cols) {
+                    modal_rows = count;
+                    modal_cols = cols;
+                }
+                i = i + 1;
+            }
+            if modal_cols > 1 {
+                let score = modal_rows * modal_cols;
+                if score > best_score {
+                    best_score = score;
+                    best_delim = delim;
+                }
+            }
+        }
+        c = c + 1;
+    }
+    return best_delim;
+}

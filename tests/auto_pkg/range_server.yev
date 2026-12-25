@@ -1,0 +1,17 @@
+// Range-capable file route on 19106, 4 requests.
+import "../../std/server.yev";
+fn ap_file(req: ServerRequest) -> ServerResponse {
+    return server_range_response(&req, &"text/plain",
+        &"0123456789abcdefghijklmnopqrstuvwxyz");
+}
+fn main() -> Int {
+    var srv = server_new();
+    server_get(&mut srv, &"/file", ap_file);
+    println("range listening on 19106");
+    if server_serve_n(&srv, 19106, 4) {
+        println("range served");
+        return 0;
+    }
+    println("range serve failed");
+    return 1;
+}

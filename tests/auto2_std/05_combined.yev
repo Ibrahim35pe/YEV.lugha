@@ -1,0 +1,106 @@
+// Auto2-std tests: all four new std units imported together
+// (proves their names do not collide) in one small pipeline:
+// INI config + YAML data -> Markdown -> template rendering.
+import "../../std/ini.yev";
+
+import "../../std/yaml.yev";
+
+import "../../std/markdown.yev";
+
+import "../../std/template.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    var config = ini_new();
+    match ini_parse(&"[site]\ntitle = My Site\n") {
+        Ok(v) => {
+            config = v;
+        },
+        Err(e) => {
+            config = ini_new();
+        },
+    };
+    var data = yaml_null();
+    match yaml_parse(&"author: Ibrahim\ntags: [yev, std]\n") {
+        Ok(v) => {
+            data = v;
+        },
+        Err(e) => {
+            data = yaml_null();
+        },
+    };
+    var title = "";
+    match ini_get(&config, &"site", &"title") {
+        Some(v) => {
+            title = v;
+        },
+        None => {
+            title = "";
+        },
+    };
+    var author = "";
+    match yaml_get_path(&data, &"author") {
+        Some(v) => {
+            match yaml_as_string(&v) {
+                Some(s) => {
+                    author = s;
+                },
+                None => {
+                    author = "";
+                },
+            };
+        },
+        None => {
+            author = "";
+        },
+    };
+    let body_html = md_to_html(&"# Welcome\n\nHello *world*.\n");
+    var ctx = tpl_map();
+    tpl_map_put(&mut ctx, &"title", tpl_string(&title));
+    tpl_map_put(&mut ctx, &"author", tpl_string(&author));
+    tpl_map_put(&mut ctx, &"body", tpl_string(&body_html));
+    let page = match tpl_render(&"<h1>{{ title }}</h1>{{ body | safe }}<footer>{{ author }}</footer>", &ctx) {
+        Ok(v) => v,
+        Err(e) => "<error: " + e + ">",
+    };
+    check_str(&mut c, &"combined pipeline", page, &"<h1>My Site</h1><h1 id=\"welcome\">Welcome</h1>\n<p>Hello <em>world</em>.</p>\n<footer>Ibrahim</footer>");
+    check(&mut c, &"combined yaml tags", match yaml_get_path(&data, &"tags.1") {
+    Some(v) => match yaml_as_string(&v) {
+        Some(s) => s == "std",
+        None => false,
+    },
+    None => false,
+});
+    print("passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

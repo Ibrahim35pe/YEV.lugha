@@ -1,0 +1,24 @@
+// Chunked-aware HTTP client against a Python server on 19105
+// that keeps the socket open after the full response: this
+// must return on the terminating chunk, not on EOF.
+import "../../std/http.yev";
+fn main() -> Int {
+    let request = http_build_client_request(&"GET",
+        &"127.0.0.1", &"/stream", &"");
+    let started = time_ms();
+    let response = http_client_roundtrip_full(&"127.0.0.1",
+        19105, &request);
+    let elapsed = time_ms() - started;
+    if !response.ok {
+        println("client failed: " + response.error);
+        return 1;
+    }
+    print("status ");
+    println(response.status);
+    println("body " + response.body);
+    print("trailers " + response.trailers);
+    print("elapsed_ms ");
+    println(elapsed);
+    println("HTTP CLIENT OK");
+    return 0;
+}

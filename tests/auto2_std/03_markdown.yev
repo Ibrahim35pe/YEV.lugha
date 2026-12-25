@@ -1,0 +1,114 @@
+// Auto2-std tests: std/markdown.yev. Expected HTML follows
+// CommonMark / GitHub-flavoured Markdown examples (no Markdown
+// library is available in this environment's Python, so the
+// runner verifies only escaping/slug helpers against Python).
+import "../../std/markdown.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+
+fn html(s: &String) -> String {
+    return md_to_html(s);
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    check_str(&mut c, &"md atx heading", html(&"# Hello\n"), &"<h1 id=\"hello\">Hello</h1>\n");
+    check_str(&mut c, &"md atx closing hashes", html(&"## Hello ##\n"), &"<h2 id=\"hello\">Hello</h2>\n");
+    check_str(&mut c, &"md heading needs space", html(&"#5 bolt\n"), &"<p>#5 bolt</p>\n");
+    check_str(&mut c, &"md setext h1", html(&"Title\n=====\n"), &"<h1 id=\"title\">Title</h1>\n");
+    check_str(&mut c, &"md setext h2", html(&"Title\n-----\n"), &"<h2 id=\"title\">Title</h2>\n");
+    check_str(&mut c, &"md duplicate heading ids", html(&"# A\n\n# A\n"), &"<h1 id=\"a\">A</h1>\n<h1 id=\"a-1\">A</h1>\n");
+    check_str(&mut c, &"md paragraph", html(&"hello\nworld\n"), &"<p>hello\nworld</p>\n");
+    check_str(&mut c, &"md hard break", html(&"hello  \nworld\n"), &"<p>hello<br />\nworld</p>\n");
+    check_str(&mut c, &"md thematic break", html(&"---\n"), &"<hr />\n");
+    check_str(&mut c, &"md thematic break spaced", html(&"* * *\n"), &"<hr />\n");
+    check_str(&mut c, &"md emphasis", html(&"*em* and _em2_\n"), &"<p><em>em</em> and <em>em2</em></p>\n");
+    check_str(&mut c, &"md strong", html(&"**bold** and __bold2__\n"), &"<p><strong>bold</strong> and <strong>bold2</strong></p>\n");
+    check_str(&mut c, &"md strong em", html(&"***both***\n"), &"<p><em><strong>both</strong></em></p>\n");
+    check_str(&mut c, &"md intraword underscore", html(&"foo_bar_baz\n"), &"<p>foo_bar_baz</p>\n");
+    check_str(&mut c, &"md strikethrough", html(&"~~gone~~\n"), &"<p><del>gone</del></p>\n");
+    check_str(&mut c, &"md code span", html(&"`a < b`\n"), &"<p><code>a &lt; b</code></p>\n");
+    check_str(&mut c, &"md code span backticks", html(&"``code ` tick``\n"), &"<p><code>code ` tick</code></p>\n");
+    check_str(&mut c, &"md link", html(&"[text](https://example.com \"Title\")\n"), &"<p><a href=\"https://example.com\" title=\"Title\">text</a></p>\n");
+    check_str(&mut c, &"md link angle dest", html(&"[text](<https://example.com/a b>)\n"), &"<p><a href=\"https://example.com/a b\">text</a></p>\n");
+    check_str(&mut c, &"md image", html(&"![alt text](/img.png)\n"), &"<p><img src=\"/img.png\" alt=\"alt text\" /></p>\n");
+    check_str(&mut c, &"md reference link", html(&"[text][id]\n\n[id]: https://example.com \"T\"\n"), &"<p><a href=\"https://example.com\" title=\"T\">text</a></p>\n");
+    check_str(&mut c, &"md shortcut reference", html(&"[id]\n\n[id]: /url\n"), &"<p><a href=\"/url\">id</a></p>\n");
+    check_str(&mut c, &"md autolink", html(&"<https://example.com>\n"), &"<p><a href=\"https://example.com\">https://example.com</a></p>\n");
+    check_str(&mut c, &"md email autolink", html(&"<a@example.com>\n"), &"<p><a href=\"mailto:a@example.com\">a@example.com</a></p>\n");
+    check_str(&mut c, &"md bare autolink", html(&"visit www.example.com/a.\n"), &"<p>visit <a href=\"http://www.example.com/a\">www.example.com/a</a>.</p>\n");
+    check_str(&mut c, &"md entity", html(&"&copy; &amp; &#35;\n"), &"<p>&copy; &amp; &#35;</p>\n");
+    check_str(&mut c, &"md bare ampersand", html(&"a & b\n"), &"<p>a &amp; b</p>\n");
+    check_str(&mut c, &"md backslash escape", html(&"\\*not em\\*\n"), &"<p>*not em*</p>\n");
+    check_str(&mut c, &"md raw inline html", html(&"a <b>bold</b> c\n"), &"<p>a <b>bold</b> c</p>\n");
+    check_str(&mut c, &"md escaped raw html", md_to_html_escaped(&"a <b>bold</b> c\n"), &"<p>a &lt;b&gt;bold&lt;/b&gt; c</p>\n");
+    check_str(&mut c, &"md fenced code", html(&"```rust\nfn main() {}\n```\n"), &"<pre><code class=\"language-rust\">fn main() {}\n</code></pre>\n");
+    check_str(&mut c, &"md fenced code escapes", html(&"```\n<a> & </a>\n```\n"), &"<pre><code>&lt;a&gt; &amp; &lt;/a&gt;\n</code></pre>\n");
+    check_str(&mut c, &"md indented code", html(&"    code line\n"), &"<pre><code>code line\n</code></pre>\n");
+    check_str(&mut c, &"md blockquote", html(&"> quoted\n> more\n"), &"<blockquote>\n<p>quoted\nmore</p>\n</blockquote>\n");
+    check_str(&mut c, &"md nested blockquote", html(&"> > deep\n"), &"<blockquote>\n<blockquote>\n<p>deep</p>\n</blockquote>\n</blockquote>\n");
+    check_str(&mut c, &"md blockquote lazy", html(&"> quoted\nlazy\n"), &"<blockquote>\n<p>quoted\nlazy</p>\n</blockquote>\n");
+    check_str(&mut c, &"md unordered list", html(&"- one\n- two\n"), &"<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n");
+    check_str(&mut c, &"md nested list", html(&"- one\n  - nested\n- two\n"), &"<ul>\n<li>one\n<ul>\n<li>nested</li>\n</ul>\n</li>\n<li>two</li>\n</ul>\n");
+    check_str(&mut c, &"md ordered list", html(&"1. one\n2. two\n"), &"<ol>\n<li>one</li>\n<li>two</li>\n</ol>\n");
+    check_str(&mut c, &"md ordered list start", html(&"3. three\n4. four\n"), &"<ol start=\"3\">\n<li>three</li>\n<li>four</li>\n</ol>\n");
+    check_str(&mut c, &"md loose list", html(&"- one\n\n- two\n"), &"<ul>\n<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n</ul>\n");
+    check_str(&mut c, &"md task list", html(&"- [ ] todo\n- [x] done\n"), &"<ul>\n<li><input disabled=\"\" type=\"checkbox\"> todo</li>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> done</li>\n</ul>\n");
+    check_str(&mut c, &"md list with code", html(&"- item\n\n      code\n"), &"<ul>\n<li>\n<p>item</p>\n<pre><code>code\n</code></pre>\n</li>\n</ul>\n");
+    check_str(&mut c, &"md table", html(&"| A | B |\n| :- | -: |\n| 1 | 2 |\n"), &"<table>\n<thead>\n<tr>\n<th align=\"left\">A</th>\n<th align=\"right\">B</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">1</td>\n<td align=\"right\">2</td>\n</tr>\n</tbody>\n</table>\n");
+    check_str(&mut c, &"md table inline and escaped pipe", html(&"| A |\n| --- |\n| *x* \\| y |\n"), &"<table>\n<thead>\n<tr>\n<th>A</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><em>x</em> | y</td>\n</tr>\n</tbody>\n</table>\n");
+    check_str(&mut c, &"md html block", html(&"<div>\nraw *not md*\n</div>\n"), &"<div>\nraw *not md*\n</div>\n");
+    check_str(&mut c, &"md link with emphasis", html(&"[*em*](/url)\n"), &"<p><a href=\"/url\"><em>em</em></a></p>\n");
+    check_str(&mut c, &"md unclosed emphasis literal", html(&"*oops\n"), &"<p>*oops</p>\n");
+    check_str(&mut c, &"md empty doc", html(&""), &"");
+    // Structure helpers.
+    let headings = md_headings(&"# Top\n\ntext\n\n## Sub *Section*\n\n```\n# not heading\n```\n");
+    check(&mut c, &"md headings count", headings.len() == 2);
+    if headings.len() == 2 {
+        check(&mut c, &"md heading level", headings[1].level == 2);
+        check_str(&mut c, &"md heading plain text", headings[1].text.slice(0, headings[1].text.len()), &"Sub Section");
+        check_str(&mut c, &"md heading id", headings[1].id.slice(0, headings[1].id.len()), &"sub-section");
+    }
+    check_str(&mut c, &"md slug", md_slug(&"Hello, World! 2"), &"hello-world-2");
+    let links = md_links(&"[a](/1) ![img](/2.png) <https://x.example> and ` [not](/no) `\n\n[ref]: /3\n[ref]\n");
+    check(&mut c, &"md links count", links.len() == 4);
+    if links.len() == 4 {
+        check_str(&mut c, &"md link url", links[0].url.slice(0, links[0].url.len()), &"/1");
+        check(&mut c, &"md image flag", links[1].is_image);
+        check_str(&mut c, &"md autolink url", links[2].url.slice(0, links[2].url.len()), &"https://x.example");
+        check_str(&mut c, &"md ref link url", links[3].url.slice(0, links[3].url.len()), &"/3");
+    }
+    check_str(&mut c, &"md plain text", md_plain_text(&"# Title\n\nHello *world*, see [docs](/d).\n\n- one\n- two\n"), &"Title\n\nHello world, see docs.\n\n- one\n- two\n");
+    check_str(&mut c, &"md escape html", md_escape_html(&"<a> & </a>"), &"&lt;a&gt; &amp; &lt;/a&gt;");
+    check_str(&mut c, &"md escape attr", md_escape_attr(&"a\"b&c"), &"a&quot;b&amp;c");
+    print("passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

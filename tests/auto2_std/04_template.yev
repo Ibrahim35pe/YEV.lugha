@@ -1,0 +1,134 @@
+// Auto2-std tests: std/template.yev (Jinja-style safe template
+// engine; jinja2 is not installed in this environment's Python,
+// so the runner verifies filter/escaping equivalents directly).
+import "../../std/template.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+
+fn render(src: &String, ctx: &TplValue) -> String {
+    return match tpl_render(src, ctx) {
+        Ok(v) => v,
+        Err(e) => "<error: " + e + ">",
+    };
+}
+
+fn render_err(src: &String, ctx: &TplValue) -> Bool {
+    return match tpl_render(src, ctx) {
+        Ok(v) => false,
+        Err(e) => true,
+    };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    var ctx = tpl_map();
+    tpl_map_put(&mut ctx, &"name", tpl_string(&"<World>"));
+    tpl_map_put(&mut ctx, &"n", tpl_int(3));
+    tpl_map_put(&mut ctx, &"price", tpl_float(1.5));
+    tpl_map_put(&mut ctx, &"admin", tpl_bool(true));
+    var items = tpl_list();
+    tpl_list_push(&mut items, tpl_string(&"a"));
+    tpl_list_push(&mut items, tpl_string(&"b"));
+    tpl_list_push(&mut items, tpl_string(&"c"));
+    tpl_map_put(&mut ctx, &"items", items);
+    var user = tpl_map();
+    tpl_map_put(&mut user, &"name", tpl_string(&"Ibrahim"));
+    tpl_map_put(&mut user, &"age", tpl_int(30));
+    tpl_map_put(&mut ctx, &"user", user);
+    check_str(&mut c, &"tpl output escaped", render(&"Hello {{ name }}!", &ctx), &"Hello &lt;World&gt;!");
+    check_str(&mut c, &"tpl output safe", render(&"Hello {{ name | safe }}!", &ctx), &"Hello <World>!");
+    check_str(&mut c, &"tpl unescaped render", match tpl_render_unescaped(&"Hello {{ name }}!", &ctx) {
+    Ok(v) => v,
+    Err(e) => "<error>",
+}, &"Hello <World>!");
+    check_str(&mut c, &"tpl dotted access", render(&"{{ user.name }} is {{ user.age }}", &ctx), &"Ibrahim is 30");
+    check_str(&mut c, &"tpl index access", render(&"{{ items[1] }} {{ items[-1] }} {{ user['name'] }}", &ctx), &"b c Ibrahim");
+    check_str(&mut c, &"tpl arithmetic", render(&"{{ n + 2 }} {{ n * 2 }} {{ n / 2 }} {{ n // 2 }} {{ n % 2 }} {{ 2 ** 10 }}", &ctx), &"5 6 1.5 1 1 1024");
+    check_str(&mut c, &"tpl string concat and repeat", render(&"{{ 'ab' + 'cd' }} {{ 'x' * 3 }}", &ctx), &"abcd xxx");
+    check_str(&mut c, &"tpl comparison and logic", render(&"{% if n > 2 and admin %}yes{% else %}no{% endif %}", &ctx), &"yes");
+    check_str(&mut c, &"tpl elif chain", render(&"{% if n == 1 %}one{% elif n == 3 %}three{% else %}other{% endif %}", &ctx), &"three");
+    check_str(&mut c, &"tpl not and or", render(&"{{ not admin }} {{ missing or 'fallback' }}", &ctx), &"false fallback");
+    check_str(&mut c, &"tpl in operator", render(&"{% if 'b' in items %}found{% endif %}{% if 'name' in user %} key{% endif %}", &ctx), &"found key");
+    check_str(&mut c, &"tpl is defined", render(&"{% if missing is defined %}yes{% else %}no{% endif %}{% if n is defined %} yes{% endif %}", &ctx), &"no yes");
+    check_str(&mut c, &"tpl undefined renders empty", render(&"[{{ missing }}]", &ctx), &"[]");
+    check_str(&mut c, &"tpl for loop", render(&"{% for x in items %}{{ loop.index }}:{{ x }}{% if not loop.last %},{% endif %}{% endfor %}", &ctx), &"1:a,2:b,3:c");
+    check_str(&mut c, &"tpl for else empty", render(&"{% for x in missing %}x{% else %}empty{% endfor %}", &ctx), &"empty");
+    check_str(&mut c, &"tpl for over map keys", render(&"{% for k in user %}{{ k }};{% endfor %}", &ctx), &"name;age;");
+    check_str(&mut c, &"tpl nested for", render(&"{% for row in [[1, 2], [3]] %}{% for v in row %}{{ v }}{% endfor %};{% endfor %}", &ctx), &"12;3;");
+    check_str(&mut c, &"tpl set", render(&"{% set total = n * 10 %}{{ total }}", &ctx), &"30");
+    check_str(&mut c, &"tpl comment", render(&"a{# hidden {{ n }} #}b", &ctx), &"ab");
+    check_str(&mut c, &"tpl raw", render(&"{% raw %}{{ n }}{% endraw %}", &ctx), &"{{ n }}");
+    check_str(&mut c, &"tpl whitespace control", render(&"a  \n  {{- n -}}  \n  b", &ctx), &"a3b");
+    check_str(&mut c, &"tpl filters case", render(&"{{ 'hello world' | title }} {{ 'ABC' | lower }} {{ ' abc ' | trim | upper }}", &ctx), &"Hello World abc ABC");
+    check_str(&mut c, &"tpl filters length join", render(&"{{ items | length }} {{ items | join(', ') }}", &ctx), &"3 a, b, c");
+    check_str(&mut c, &"tpl filter default", render(&"{{ missing | default('anon') }} {{ '' | default('anon', true) }}", &ctx), &"anon anon");
+    check_str(&mut c, &"tpl filters first last reverse", render(&"{{ items | first }} {{ items | last }} {{ items | reverse | join('') }}", &ctx), &"a c cba");
+    check_str(&mut c, &"tpl filter replace truncate", render(&"{{ 'hello world' | replace('world', 'there') }} {{ 'hello world' | truncate(8) }}", &ctx), &"hello there hello...");
+    check_str(&mut c, &"tpl filter urlencode", render(&"{{ 'a b&c' | urlencode }}", &ctx), &"a%20b%26c");
+    check_str(&mut c, &"tpl filter int float string", render(&"{{ '42' | int + 1 }} {{ price | string }} {{ 'x' | int(7) }}", &ctx), &"43 1.5 7");
+    check_str(&mut c, &"tpl list and map literals", render(&"{{ [1, 2, 3] | length }} {{ {'a': 5}.a }}", &ctx), &"3 5");
+    check_str(&mut c, &"tpl short circuit and", render(&"{{ false and (1 / 0) }} {{ true or (1 / 0) }}", &ctx), &"false true");
+    // Include and inheritance.
+    var templates: List<TplFile> = [];
+    templates.push(TplFile { name: "base", source: "<title>{% block title %}Base{% endblock %}</title><body>{% block body %}base body{% endblock %}</body>" });
+    templates.push(TplFile { name: "child", source: "{% extends \"base\" %}{% block title %}Child{% endblock %}{% block body %}child + {{ super() }}{% endblock %}" });
+    templates.push(TplFile { name: "partial", source: "[{{ user.name }}]" });
+    check_str(&mut c, &"tpl extends and super", match tpl_render_named(&"child", &ctx, &templates) {
+    Ok(v) => v,
+    Err(e) => "<error: " + e + ">",
+}, &"<title>Child</title><body>child + base body</body>");
+    check_str(&mut c, &"tpl include", match tpl_render_with(&"A{% include \"partial\" %}B", &ctx, &templates) {
+    Ok(v) => v,
+    Err(e) => "<error: " + e + ">",
+}, &"A[Ibrahim]B");
+    check_str(&mut c, &"tpl block without extends", render(&"{% block x %}content{% endblock %}", &ctx), &"content");
+    // Errors are reported, never silent.
+    check(&mut c, &"tpl unknown tag error", render_err(&"{% frobnicate %}", &ctx));
+    check(&mut c, &"tpl unclosed if error", render_err(&"{% if true %}x", &ctx));
+    check(&mut c, &"tpl unclosed output error", render_err(&"{{ n ", &ctx));
+    check(&mut c, &"tpl division by zero error", render_err(&"{{ 1 / 0 }}", &ctx));
+    check(&mut c, &"tpl unknown filter error", render_err(&"{{ n | frobnicate }}", &ctx));
+    check(&mut c, &"tpl arithmetic on undefined error", render_err(&"{{ missing + 1 }}", &ctx));
+    check(&mut c, &"tpl print list error", render_err(&"{{ items }}", &ctx));
+    check(&mut c, &"tpl unknown include error", render_err(&"{% include \"nope\" %}", &ctx));
+    check(&mut c, &"tpl strict undefined error", match tpl_render_strict(&"{{ missing }}", &ctx) {
+    Ok(v) => false,
+    Err(e) => true,
+});
+    check(&mut c, &"tpl is_valid true", tpl_is_valid(&"{% if true %}x{% endif %}"));
+    check(&mut c, &"tpl is_valid false", !tpl_is_valid(&"{% if %}x"));
+    check(&mut c, &"tpl context must be map", match tpl_render(&"x", &tpl_int(1)) {
+    Ok(v) => false,
+    Err(e) => true,
+});
+    print("passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

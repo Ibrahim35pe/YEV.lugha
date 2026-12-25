@@ -1,0 +1,17 @@
+// One chunked-aware HTTP request on 19104; the handler echoes
+// method + decoded body back as a chunked response.
+import "../../std/http.yev";
+fn ap_handler(request: String) -> String {
+    let body = http_request_body(&request);
+    return http_chunked_response(200, &"text/plain",
+        &(http_request_method(&request) + " " + body), 4);
+}
+fn main() -> Int {
+    println("http listening on 19104");
+    if http_serve_once_full(19104, ap_handler) {
+        println("http served");
+        return 0;
+    }
+    println("http serve failed");
+    return 1;
+}

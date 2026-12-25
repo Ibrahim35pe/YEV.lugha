@@ -1331,3 +1331,427 @@ fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
         i = i + 1;
     }
 }
+
+// ---- Virtualized list (variable row heights) ----
+// A retained widget per row does not scale to 100k rows. This is
+// the windowing engine a virtual list needs: prefix-sum offsets
+// over per-item heights (each clamped to >= 1), binary-search
+// hit-testing and visible-window computation with overscan,
+// scroll clamping, ensure-visible, paging, height changes and
+// insert/remove that keep the scroll anchor stable, plus a
+// recycling pool that reuses a fixed set of row slots as the
+// window moves (the RecyclerView/UICollectionView model).
+// Rendering draws only the window (ui_vlist_render).
+
+const UI_ALIGN_START: Int = 0;
+const UI_ALIGN_CENTER: Int = 1;
+const UI_ALIGN_END: Int = 2;
+const UI_ALIGN_NEAREST: Int = 3;
+
+struct UiVirtualList {
+    heights: List<Int>,
+    offsets: List<Int>,
+    viewport_h: Int,
+    scroll: Int,
+    overscan: Int
+}
+fn ui_vlist_rebuild(vl: &mut UiVirtualList) -> Unit {
+    var offsets: List<Int> = [0];
+    var i = 0;
+    while i < vl.heights.len() {
+        if vl.heights[i] < 1 {
+            vl.heights[i] = 1;
+        }
+        offsets.push(offsets[i] + vl.heights[i]);
+        i = i + 1;
+    }
+    vl.offsets = offsets;
+    let max_scroll = ui_vlist_max_scroll(vl);
+    if vl.scroll > max_scroll {
+        vl.scroll = max_scroll;
+    }
+    if vl.scroll < 0 {
+        vl.scroll = 0;
+    }
+}
+fn ui_vlist_new(heights: &List<Int>, viewport_h: Int,
+                overscan: Int) -> UiVirtualList {
+    var copy: List<Int> = [];
+    var i = 0;
+    while i < heights.len() {
+        copy.push(heights[i]);
+        i = i + 1;
+    }
+    var vl = UiVirtualList {
+        heights: copy, offsets: [0],
+        viewport_h: if viewport_h < 0 { 0 } else { viewport_h },
+        scroll: 0,
+        overscan: if overscan < 0 { 0 } else { overscan }
+    };
+    ui_vlist_rebuild(&mut vl);
+    return vl;
+}
+// Uniform-height convenience constructor.
+fn ui_vlist_uniform(count: Int, item_h: Int, viewport_h: Int,
+                    overscan: Int) -> UiVirtualList {
+    var heights: List<Int> = [];
+    var i = 0;
+    while i < count {
+        heights.push(item_h);
+        i = i + 1;
+    }
+    return ui_vlist_new(&heights, viewport_h, overscan);
+}
+fn ui_vlist_count(vl: &UiVirtualList) -> Int {
+    return vl.heights.len();
+}
+fn ui_vlist_total_height(vl: &UiVirtualList) -> Int {
+    return vl.offsets[vl.offsets.len() - 1];
+}
+fn ui_vlist_max_scroll(vl: &UiVirtualList) -> Int {
+    let total = ui_vlist_total_height(vl);
+    if total <= vl.viewport_h {
+        return 0;
+    }
+    return total - vl.viewport_h;
+}
+fn ui_vlist_set_viewport(vl: &mut UiVirtualList,
+                         viewport_h: Int) -> Unit {
+    vl.viewport_h = if viewport_h < 0 { 0 } else { viewport_h };
+    ui_vlist_rebuild(vl);
+}
+// Set scroll, clamped; returns the applied offset.
+fn ui_vlist_set_scroll(vl: &mut UiVirtualList,
+                       scroll: Int) -> Int {
+    var applied = scroll;
+    if applied < 0 {
+        applied = 0;
+    }
+    let max_scroll = ui_vlist_max_scroll(vl);
+    if applied > max_scroll {
+        applied = max_scroll;
+    }
+    vl.scroll = applied;
+    return applied;
+}
+fn ui_vlist_scroll_by(vl: &mut UiVirtualList,
+                      delta: Int) -> Int {
+    return ui_vlist_set_scroll(vl, vl.scroll + delta);
+}
+fn ui_vlist_page_down(vl: &mut UiVirtualList) -> Int {
+    return ui_vlist_scroll_by(vl, vl.viewport_h);
+}
+fn ui_vlist_page_up(vl: &mut UiVirtualList) -> Int {
+    return ui_vlist_scroll_by(vl, 0 - vl.viewport_h);
+}
+fn ui_vlist_item_top(vl: &UiVirtualList, index: Int) -> Int {
+    if index < 0 || index >= vl.heights.len() {
+        return 0 - 1;
+    }
+    return vl.offsets[index];
+}
+fn ui_vlist_item_height(vl: &UiVirtualList, index: Int) -> Int {
+    if index < 0 || index >= vl.heights.len() {
+        return 0;
+    }
+    return vl.heights[index];
+}
+// Item containing content y (binary search over prefix sums),
+// -1 outside the content.
+fn ui_vlist_index_at(vl: &UiVirtualList, y: Int) -> Int {
+    if y < 0 || y >= ui_vlist_total_height(vl) {
+        return 0 - 1;
+    }
+    var lo = 0;
+    var hi = vl.heights.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if vl.offsets[mid] <= y {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+// First at-least-partially visible item, -1 when empty or the
+// viewport has no height.
+fn ui_vlist_first_visible(vl: &UiVirtualList) -> Int {
+    if vl.heights.len() == 0 || vl.viewport_h <= 0 {
+        return 0 - 1;
+    }
+    let at = ui_vlist_index_at(vl, vl.scroll);
+    if at >= 0 {
+        return at;
+    }
+    return vl.heights.len() - 1;
+}
+// Last at-least-partially visible item (inclusive).
+fn ui_vlist_last_visible(vl: &UiVirtualList) -> Int {
+    if vl.heights.len() == 0 || vl.viewport_h <= 0 {
+        return 0 - 1;
+    }
+    let bottom = vl.scroll + vl.viewport_h - 1;
+    let at = ui_vlist_index_at(vl, bottom);
+    if at >= 0 {
+        return at;
+    }
+    return vl.heights.len() - 1;
+}
+// Window to materialize: visible range widened by overscan on
+// both sides, clamped. (-1, -1) when nothing is visible.
+fn ui_vlist_window(vl: &UiVirtualList) -> (Int, Int) {
+    let first = ui_vlist_first_visible(vl);
+    if first < 0 {
+        return (0 - 1, 0 - 1);
+    }
+    var start = first - vl.overscan;
+    if start < 0 {
+        start = 0;
+    }
+    var end = ui_vlist_last_visible(vl) + vl.overscan;
+    if end >= vl.heights.len() {
+        end = vl.heights.len() - 1;
+    }
+    return (start, end);
+}
+fn ui_vlist_window_count(vl: &UiVirtualList) -> Int {
+    let window = ui_vlist_window(vl);
+    if window.0 < 0 {
+        return 0;
+    }
+    return window.1 - window.0 + 1;
+}
+// Scroll so `index` is visible with the given alignment;
+// UI_ALIGN_NEAREST moves the minimum amount (no-op when already
+// fully visible). Returns the applied scroll, -1 for bad index.
+fn ui_vlist_ensure_visible(vl: &mut UiVirtualList, index: Int,
+                           align: Int) -> Int {
+    if index < 0 || index >= vl.heights.len() {
+        return 0 - 1;
+    }
+    let top = vl.offsets[index];
+    let bottom = top + vl.heights[index];
+    var target = vl.scroll;
+    if align == UI_ALIGN_START {
+        target = top;
+    } else if align == UI_ALIGN_END {
+        target = bottom - vl.viewport_h;
+    } else if align == UI_ALIGN_CENTER {
+        target = top + vl.heights[index] / 2 - vl.viewport_h / 2;
+    } else {
+        if top < vl.scroll {
+            target = top;
+        } else if bottom > vl.scroll + vl.viewport_h {
+            target = bottom - vl.viewport_h;
+            if vl.heights[index] > vl.viewport_h {
+                target = top;
+            }
+        }
+    }
+    return ui_vlist_set_scroll(vl, target);
+}
+// Scroll position as per-mille of the scrollable range (for a
+// scrollbar thumb); 0 when everything fits.
+fn ui_vlist_scroll_fraction(vl: &UiVirtualList) -> Int {
+    let max_scroll = ui_vlist_max_scroll(vl);
+    if max_scroll <= 0 {
+        return 0;
+    }
+    return vl.scroll * 1000 / max_scroll;
+}
+fn ui_vlist_set_fraction(vl: &mut UiVirtualList,
+                         per_mille: Int) -> Int {
+    var clamped = per_mille;
+    if clamped < 0 {
+        clamped = 0;
+    }
+    if clamped > 1000 {
+        clamped = 1000;
+    }
+    return ui_vlist_set_scroll(
+        vl, ui_vlist_max_scroll(vl) * clamped / 1000);
+}
+// Change one item's height. When the item is entirely above the
+// viewport the scroll shifts by the same delta, so the visible
+// content does not jump (scroll anchoring).
+fn ui_vlist_set_height(vl: &mut UiVirtualList, index: Int,
+                       height: Int) -> Bool {
+    if index < 0 || index >= vl.heights.len() {
+        return false;
+    }
+    var new_height = height;
+    if new_height < 1 {
+        new_height = 1;
+    }
+    let delta = new_height - vl.heights[index];
+    let above = vl.offsets[index] + vl.heights[index]
+        <= vl.scroll;
+    vl.heights[index] = new_height;
+    ui_vlist_rebuild(vl);
+    if above && delta != 0 {
+        ui_vlist_set_scroll(vl, vl.scroll + delta);
+    }
+    return true;
+}
+// Insert an item; inserting above the viewport anchors scroll.
+fn ui_vlist_insert(vl: &mut UiVirtualList, index: Int,
+                   height: Int) -> Bool {
+    if index < 0 || index > vl.heights.len() {
+        return false;
+    }
+    var new_height = height;
+    if new_height < 1 {
+        new_height = 1;
+    }
+    let above = index < vl.heights.len()
+        && vl.offsets[index] <= vl.scroll && vl.scroll > 0;
+    var next: List<Int> = [];
+    var i = 0;
+    while i < vl.heights.len() {
+        if i == index {
+            next.push(new_height);
+        }
+        next.push(vl.heights[i]);
+        i = i + 1;
+    }
+    if index == vl.heights.len() {
+        next.push(new_height);
+    }
+    vl.heights = next;
+    ui_vlist_rebuild(vl);
+    if above {
+        ui_vlist_set_scroll(vl, vl.scroll + new_height);
+    }
+    return true;
+}
+// Remove an item; removing above the viewport anchors scroll.
+fn ui_vlist_remove(vl: &mut UiVirtualList, index: Int) -> Bool {
+    if index < 0 || index >= vl.heights.len() {
+        return false;
+    }
+    let removed_h = vl.heights[index];
+    let above = vl.offsets[index] + removed_h <= vl.scroll;
+    var next: List<Int> = [];
+    var i = 0;
+    while i < vl.heights.len() {
+        if i != index {
+            next.push(vl.heights[i]);
+        }
+        i = i + 1;
+    }
+    vl.heights = next;
+    ui_vlist_rebuild(vl);
+    if above {
+        ui_vlist_set_scroll(vl, vl.scroll - removed_h);
+    }
+    return true;
+}
+// Draw only the materialized window into a canvas region:
+// alternating row bands plus the item label (labels beyond the
+// list render blank). Returns rows drawn -- proof that a huge
+// list costs O(window), not O(count).
+fn ui_vlist_render(vl: &UiVirtualList, canvas: &mut GfxCanvas,
+                   x: Int, y: Int, w: Int,
+                   labels: &List<String>, fg: Int,
+                   band_a: Int, band_b: Int) -> Int {
+    let window = ui_vlist_window(vl);
+    if window.0 < 0 || w <= 0 {
+        return 0;
+    }
+    var drawn = 0;
+    var index = window.0;
+    while index <= window.1 {
+        let row_y = y + vl.offsets[index] - vl.scroll;
+        let row_h = vl.heights[index];
+        var clip_y = row_y;
+        var clip_h = row_h;
+        if clip_y < y {
+            clip_h = clip_h - (y - clip_y);
+            clip_y = y;
+        }
+        if clip_y + clip_h > y + vl.viewport_h {
+            clip_h = y + vl.viewport_h - clip_y;
+        }
+        if clip_h > 0 {
+            let band = if index % 2 == 0 { band_a } else { band_b };
+            canvas.fill_rect(x, clip_y, w, clip_h, band);
+            if index < labels.len() && row_y >= y - 8 {
+                canvas.draw_text(x + 4, row_y + 2, &labels[index],
+                                 fg, 1);
+            }
+            drawn = drawn + 1;
+        }
+        index = index + 1;
+    }
+    return drawn;
+}
+
+// Recycling pool: a fixed set of row slots reused across window
+// moves. ui_pool_assign keeps slots already showing a wanted
+// item, frees the rest, and binds free slots to new items;
+// returns how many slots changed item (rebinds), the cost a
+// real toolkit pays per scroll step.
+struct UiRecyclePool {
+    slots: List<Int>
+}
+fn ui_pool_new(capacity: Int) -> UiRecyclePool {
+    var slots: List<Int> = [];
+    var i = 0;
+    while i < capacity {
+        slots.push(0 - 1);
+        i = i + 1;
+    }
+    return UiRecyclePool { slots: slots };
+}
+fn ui_pool_capacity(pool: &UiRecyclePool) -> Int {
+    return pool.slots.len();
+}
+fn ui_pool_slot_of(pool: &UiRecyclePool, item: Int) -> Int {
+    var i = 0;
+    while i < pool.slots.len() {
+        if pool.slots[i] == item {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn ui_pool_item_at(pool: &UiRecyclePool, slot: Int) -> Int {
+    if slot < 0 || slot >= pool.slots.len() {
+        return 0 - 1;
+    }
+    return pool.slots[slot];
+}
+fn ui_pool_assign(pool: &mut UiRecyclePool, first: Int,
+                  last: Int) -> Int {
+    var rebinds = 0;
+    var i = 0;
+    while i < pool.slots.len() {
+        let item = pool.slots[i];
+        if item >= 0 && (item < first || item > last) {
+            pool.slots[i] = 0 - 1;
+        }
+        i = i + 1;
+    }
+    var item = first;
+    while item <= last {
+        if ui_pool_slot_of(pool, item) < 0 {
+            var slot = 0;
+            var placed = false;
+            while slot < pool.slots.len() && !placed {
+                if pool.slots[slot] < 0 {
+                    pool.slots[slot] = item;
+                    rebinds = rebinds + 1;
+                    placed = true;
+                }
+                slot = slot + 1;
+            }
+            if !placed {
+                return rebinds;
+            }
+        }
+        item = item + 1;
+    }
+    return rebinds;
+}

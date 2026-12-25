@@ -1069,3 +1069,254 @@ fn server_cors(resp: ServerResponse, origin: &String,
     out.extra_headers.push("Vary: Origin");
     return out;
 }
+
+// ---- auto_pkg: HTTP Range requests (RFC 9110 section 14) ----
+// Single-range byte serving for resumable downloads and media
+// seeking: 206 with Content-Range, 416 for a range past the
+// end, Accept-Ranges on every response, and If-Range honoured
+// in its ETag form (a stale validator gets the full 200 body,
+// never a slice of a different version). Multi-range requests
+// and malformed Range headers are ignored with a full 200, as
+// the RFC permits, rather than answered with a multipart body
+// this unit does not build.
+
+struct ServerRange {
+    present: Bool,
+    valid: Bool,
+    satisfiable: Bool,
+    start: Int,
+    end: Int
+}
+fn server_range_none() -> ServerRange {
+    return ServerRange {
+        present: false, valid: false, satisfiable: false,
+        start: 0, end: 0 - 1
+    };
+}
+fn server_parse_range_number(text: &String, start: Int,
+                             end: Int) -> Int {
+    // Digits in text[start..end], clamped so a hostile header
+    // cannot overflow; -1 when empty or not all digits.
+    if start >= end {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = start;
+    while i < end {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        if value < 100000000000000000 {
+            value = value * 10 + (b - 48);
+        }
+        i = i + 1;
+    }
+    return value;
+}
+// Parse the request's Range header against a body of `total`
+// bytes. end is inclusive. present=false means no Range header.
+fn server_range_parse(req: &ServerRequest,
+                      total: Int) -> ServerRange {
+    let value = server_header(req, &"Range");
+    if value.len() == 0 {
+        return server_range_none();
+    }
+    var result = ServerRange {
+        present: true, valid: false, satisfiable: false,
+        start: 0, end: 0 - 1
+    };
+    if total < 0 {
+        return result;
+    }
+    // Unit must be "bytes" (case-insensitive), then "=".
+    var eq = 0;
+    while eq < value.len() && value.byte_at(eq) != 61 {
+        eq = eq + 1;
+    }
+    if eq >= value.len() {
+        return result;
+    }
+    var unit_end = eq;
+    while unit_end > 0 && (value.byte_at(unit_end - 1) == 32
+        || value.byte_at(unit_end - 1) == 9) {
+        unit_end = unit_end - 1;
+    }
+    if !server_ascii_ieq(&value.slice(0, unit_end), &"bytes") {
+        return result;
+    }
+    var spec_start = eq + 1;
+    while spec_start < value.len()
+        && (value.byte_at(spec_start) == 32
+            || value.byte_at(spec_start) == 9) {
+        spec_start = spec_start + 1;
+    }
+    var spec_end = value.len();
+    while spec_end > spec_start
+        && (value.byte_at(spec_end - 1) == 32
+            || value.byte_at(spec_end - 1) == 9) {
+        spec_end = spec_end - 1;
+    }
+    // Multi-range: valid HTTP, unsupported here -> ignore.
+    var i = spec_start;
+    while i < spec_end {
+        if value.byte_at(i) == 44 {
+            return result;
+        }
+        i = i + 1;
+    }
+    var dash = spec_start;
+    while dash < spec_end && value.byte_at(dash) != 45 {
+        dash = dash + 1;
+    }
+    if dash >= spec_end {
+        return result;
+    }
+    let first = server_parse_range_number(&value, spec_start,
+        dash);
+    let last = server_parse_range_number(&value, dash + 1,
+        spec_end);
+    if first < 0 && last < 0 {
+        return result;
+    }
+    if dash > spec_start && first < 0 {
+        return result;
+    }
+    if dash + 1 < spec_end && last < 0 {
+        return result;
+    }
+    result.valid = true;
+    if first < 0 {
+        // Suffix range: the last `last` bytes.
+        if last == 0 || total == 0 {
+            result.valid = last != 0;
+            return result;
+        }
+        result.satisfiable = true;
+        result.end = total - 1;
+        if last >= total {
+            result.start = 0;
+        } else {
+            result.start = total - last;
+        }
+        return result;
+    }
+    if total == 0 || first >= total {
+        // Well-formed but past the end: 416 territory.
+        return result;
+    }
+    if last >= 0 && last < first {
+        result.valid = false;
+        return result;
+    }
+    result.satisfiable = true;
+    result.start = first;
+    if last < 0 || last >= total {
+        result.end = total - 1;
+    } else {
+        result.end = last;
+    }
+    return result;
+}
+// Answer a request for `body` honouring Range / If-Range.
+// 200 full body (also when Range is absent, malformed,
+// multi-range, or If-Range does not match the current ETag),
+// 206 with the slice, or 416 with "Content-Range: bytes */N".
+fn server_range_response(req: &ServerRequest,
+                         content_type: &String,
+                         body: &String) -> ServerResponse {
+    let range = server_range_parse(req, body.len());
+    var honour = range.present && range.valid;
+    if honour {
+        let if_range = server_header(req, &"If-Range");
+        if if_range.len() > 0
+            && &if_range != &server_etag(body) {
+            honour = false;
+        }
+    }
+    if honour && !range.satisfiable {
+        var resp = server_text(416, &"range not satisfiable");
+        server_response_header(&mut resp, &"Content-Range",
+            &("bytes */" + to_string(body.len())));
+        server_response_header(&mut resp, &"Accept-Ranges",
+            &"bytes");
+        return resp;
+    }
+    if honour && range.satisfiable {
+        var resp = server_response_new(206, content_type,
+            &body.slice(range.start, range.end + 1));
+        server_response_header(&mut resp, &"Content-Range",
+            &("bytes " + to_string(range.start) + "-"
+                + to_string(range.end) + "/"
+                + to_string(body.len())));
+        server_response_header(&mut resp, &"Accept-Ranges",
+            &"bytes");
+        server_response_header(&mut resp, &"ETag",
+            &server_etag(body));
+        return resp;
+    }
+    var resp = server_response_new(200, content_type, body);
+    server_response_header(&mut resp, &"Accept-Ranges",
+        &"bytes");
+    server_response_header(&mut resp, &"ETag",
+        &server_etag(body));
+    return resp;
+}
+// Reason phrases including the codes the original table lacks
+// (206/416 among them), for callers formatting their own wire
+// bytes with server_format_response_full.
+fn server_status_text_full(status: Int) -> String {
+    if status == 206 { return "Partial Content"; }
+    if status == 308 { return "Permanent Redirect"; }
+    if status == 400 { return "Bad Request"; }
+    if status == 408 { return "Request Timeout"; }
+    if status == 409 { return "Conflict"; }
+    if status == 410 { return "Gone"; }
+    if status == 411 { return "Length Required"; }
+    if status == 413 { return "Content Too Large"; }
+    if status == 414 { return "URI Too Long"; }
+    if status == 415 { return "Unsupported Media Type"; }
+    if status == 416 { return "Range Not Satisfiable"; }
+    if status == 422 { return "Unprocessable Content"; }
+    if status == 429 { return "Too Many Requests"; }
+    if status == 502 { return "Bad Gateway"; }
+    if status == 503 { return "Service Unavailable"; }
+    if status == 504 { return "Gateway Timeout"; }
+    return server_status_text(status);
+}
+// server_format_response with the fuller reason-phrase table.
+fn server_format_response_full(resp: &ServerResponse) -> String {
+    var code = resp.status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    var pieces: List<String> = [];
+    pieces.push("HTTP/1.1 " + to_string(code) + " "
+        + server_status_text_full(code));
+    pieces.push("\r\nContent-Type: ");
+    pieces.push(server_safe_content_type(&resp.content_type));
+    pieces.push("\r\nContent-Length: ");
+    pieces.push(to_string(resp.body.len()));
+    pieces.push("\r\nConnection: close\r\n");
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = server_copy_string(&resp.extra_headers[i]);
+        var safe = header.len() > 0;
+        var j = 0;
+        while j < header.len() {
+            let b = header.byte_at(j);
+            if b < 32 || b > 126 {
+                safe = false;
+            }
+            j = j + 1;
+        }
+        if safe {
+            pieces.push(header);
+            pieces.push("\r\n");
+        }
+        i = i + 1;
+    }
+    pieces.push("\r\n");
+    pieces.push(server_copy_string(&resp.body));
+    return server_join_pieces(pieces);
+}

@@ -1,0 +1,188 @@
+// Auto-std tests: std/url.yev (RFC 3986, vs urllib.parse) and
+// std/glob.yev (vs fnmatch.fnmatchcase). Reference constants are
+// verified in run_auto_std.py.
+import "../../std/url.yev";
+import "../../std/glob.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn opt_str(o: Option<String>) -> String {
+    return match o { Some(v) => v, None => "<none>" };
+}
+fn resolve(base: &String, ref: &String) -> String {
+    return opt_str(url_resolve_string(base, ref));
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let base = "http://a/b/c/d;p?q";
+
+    // RFC 3986 section 5.4 normal examples (== urllib urljoin).
+    check_str(&mut c, &"resolve g", resolve(&base, &"g"), &"http://a/b/c/g");
+    check_str(&mut c, &"resolve ./g", resolve(&base, &"./g"), &"http://a/b/c/g");
+    check_str(&mut c, &"resolve g/", resolve(&base, &"g/"), &"http://a/b/c/g/");
+    check_str(&mut c, &"resolve /g", resolve(&base, &"/g"), &"http://a/g");
+    check_str(&mut c, &"resolve //g", resolve(&base, &"//g"), &"http://g");
+    check_str(&mut c, &"resolve ?y", resolve(&base, &"?y"), &"http://a/b/c/d;p?y");
+    check_str(&mut c, &"resolve g?y", resolve(&base, &"g?y"), &"http://a/b/c/g?y");
+    check_str(&mut c, &"resolve #s", resolve(&base, &"#s"), &"http://a/b/c/d;p?q#s");
+    check_str(&mut c, &"resolve g#s", resolve(&base, &"g#s"), &"http://a/b/c/g#s");
+    check_str(&mut c, &"resolve ;x", resolve(&base, &";x"), &"http://a/b/c/;x");
+    check_str(&mut c, &"resolve empty", resolve(&base, &""), &"http://a/b/c/d;p?q");
+    check_str(&mut c, &"resolve .", resolve(&base, &"."), &"http://a/b/c/");
+    check_str(&mut c, &"resolve ..", resolve(&base, &".."), &"http://a/b/");
+    check_str(&mut c, &"resolve ../g", resolve(&base, &"../g"), &"http://a/b/g");
+    check_str(&mut c, &"resolve ../..", resolve(&base, &"../.."), &"http://a/");
+    check_str(&mut c, &"resolve ../../g", resolve(&base, &"../../g"), &"http://a/g");
+    // RFC 3986 section 5.4 abnormal examples.
+    check_str(&mut c, &"resolve ../../../g", resolve(&base, &"../../../g"), &"http://a/g");
+    check_str(&mut c, &"resolve /./g", resolve(&base, &"/./g"), &"http://a/g");
+    check_str(&mut c, &"resolve /../g", resolve(&base, &"/../g"), &"http://a/g");
+    check_str(&mut c, &"resolve g.", resolve(&base, &"g."), &"http://a/b/c/g.");
+    check_str(&mut c, &"resolve .g", resolve(&base, &".g"), &"http://a/b/c/.g");
+    check_str(&mut c, &"resolve ./../g", resolve(&base, &"./../g"), &"http://a/b/g");
+    check_str(&mut c, &"resolve g/./h", resolve(&base, &"g/./h"), &"http://a/b/c/g/h");
+    check_str(&mut c, &"resolve g/../h", resolve(&base, &"g/../h"), &"http://a/b/c/h");
+    check_str(&mut c, &"resolve g;x=1/../y", resolve(&base, &"g;x=1/../y"), &"http://a/b/c/y");
+    check_str(&mut c, &"resolve query dots kept", resolve(&base, &"g?y/./x"), &"http://a/b/c/g?y/./x");
+    check_str(&mut c, &"resolve absolute", resolve(&base, &"https://x.example/p"), &"https://x.example/p");
+
+    // Parsing components and round-trip.
+    let full = "https://user:pass@host.example:8443/a/b?x=1#frag";
+    var parsed = url_empty();
+    var parsed_ok = false;
+    match url_parse(&full) {
+        Some(u) => { parsed = u; parsed_ok = true; },
+        None => { parsed_ok = false; }
+    };
+    check(&mut c, &"parse full ok", parsed_ok);
+    check_str(&mut c, &"scheme", parsed.scheme.slice(0, parsed.scheme.len()), &"https");
+    check_str(&mut c, &"userinfo", parsed.userinfo.slice(0, parsed.userinfo.len()), &"user:pass");
+    check_str(&mut c, &"host", parsed.host.slice(0, parsed.host.len()), &"host.example");
+    check_int(&mut c, &"port", parsed.port, 8443);
+    check_str(&mut c, &"path", parsed.path.slice(0, parsed.path.len()), &"/a/b");
+    check_str(&mut c, &"round trip", url_to_string(&parsed), &full);
+    check_str(&mut c, &"origin nondefault", url_origin(&parsed), &"https://host.example:8443");
+    check_int(&mut c, &"effective port", url_effective_port(&parsed), 8443);
+
+    let v6 = "http://[2001:db8::1]:8080/x";
+    var parsed6 = url_empty();
+    match url_parse(&v6) {
+        Some(u) => { parsed6 = u; },
+        None => { parsed6 = url_empty(); }
+    };
+    check_str(&mut c, &"ipv6 host", parsed6.host.slice(0, parsed6.host.len()), &"[2001:db8::1]");
+    check_int(&mut c, &"ipv6 port", parsed6.port, 8080);
+    check_str(&mut c, &"ipv6 round trip", url_to_string(&parsed6), &v6);
+
+    // Invalid inputs are rejected (stricter than urllib, documented).
+    check_str(&mut c, &"reject space", opt_str(url_normalize_string(&"http://a/b c")), &"<none>");
+    check_str(&mut c, &"reject bad port", opt_str(url_normalize_string(&"http://a:99999/")), &"<none>");
+    check_str(&mut c, &"reject port text", opt_str(url_normalize_string(&"http://a:http/")), &"<none>");
+    check_str(&mut c, &"reject bad escape", opt_str(url_normalize_string(&"http://a/%zz")), &"<none>");
+    check_str(&mut c, &"reject scheme digit", opt_str(url_normalize_string(&"1http://a/")), &"<none>");
+    check_str(&mut c, &"scheme wins", opt_str(url_resolve_string(&base, &"a:b/c")), &"a:b/c");
+
+    // Normalisation and equivalence.
+    check_str(&mut c, &"normalize", opt_str(url_normalize_string(&"HTTP://EXAMPLE.COM:80/%7euser/./a/../b")), &"http://example.com/~user/b");
+    check_str(&mut c, &"normalize empty path", opt_str(url_normalize_string(&"https://example.com:443")), &"https://example.com/");
+    check_str(&mut c, &"normalize pct case", opt_str(url_normalize_string(&"http://a/%2f%41")), &"http://a/%2FA");
+    check(&mut c, &"equivalent", url_equivalent(&"HTTP://EXAMPLE.COM:80/a", &"http://example.com/a"));
+    check(&mut c, &"not equivalent", !url_equivalent(&"http://example.com/a", &"http://example.com/b"));
+    check_str(&mut c, &"remove dot segments", url_remove_dot_segments(&"/a/b/c/./../../g"), &"/a/g");
+    check_int(&mut c, &"path segments", url_path_segments(&"/a//b/").len(), 4);
+    check_str(&mut c, &"path segment empty", url_path_segments(&"/a//b/")[1].slice(0, 0), &"");
+
+    // Percent and form encoding.
+    let empty_safe = "";
+    check_str(&mut c, &"pct encode", url_percent_encode(&"a b/c~d", &empty_safe), &"a%20b%2Fc~d");
+    check_str(&mut c, &"pct decode", opt_str(url_percent_decode(&"a%20b%2Fc")), &"a b/c");
+    check_str(&mut c, &"pct decode plus literal", opt_str(url_percent_decode(&"a+b")), &"a+b");
+    check_str(&mut c, &"pct decode bad", opt_str(url_percent_decode(&"%2")), &"<none>");
+    check_str(&mut c, &"form encode", url_form_encode(&"a b+c"), &"a+b%2Bc");
+    check_str(&mut c, &"form decode", opt_str(url_form_decode(&"a+b%2Bc")), &"a b+c");
+
+    // Query strings: order, blanks, repeated keys.
+    var pairs: List<UrlQueryPair> = [];
+    var pairs_ok = false;
+    match url_query_parse(&"a=1&b&c=&a=2") {
+        Some(v) => { pairs = v; pairs_ok = true; },
+        None => { pairs_ok = false; }
+    };
+    check(&mut c, &"query parse ok", pairs_ok);
+    check_int(&mut c, &"query count", pairs.len(), 4);
+    check_str(&mut c, &"query get first", opt_str(url_query_get(&pairs, &"a")), &"1");
+    check_int(&mut c, &"query get all", url_query_get_all(&pairs, &"a").len(), 2);
+    check(&mut c, &"query bare has no value", !pairs[1].has_value);
+    check(&mut c, &"query blank has value", pairs[2].has_value);
+    check_str(&mut c, &"query rebuild", url_query_build(&pairs), &"a=1&b&c=&a=2");
+    check_str(&mut c, &"query missing", opt_str(url_query_get(&pairs, &"zzz")), &"<none>");
+
+    // ---- glob: fnmatch.fnmatchcase semantics ----
+    check(&mut c, &"glob star slash", glob_match(&"*.txt", &"a/b.txt"));
+    check(&mut c, &"glob star empty", glob_match(&"*", &""));
+    check(&mut c, &"glob qmark", glob_match(&"a?c", &"abc") && !glob_match(&"a?c", &"ac"));
+    check(&mut c, &"glob class", glob_match(&"[a-c]x", &"bx") && !glob_match(&"[a-c]x", &"dx"));
+    check(&mut c, &"glob neg class", glob_match(&"[!a-c]x", &"dx") && !glob_match(&"[!a-c]x", &"bx"));
+    check(&mut c, &"glob literal bracket", glob_match(&"[[]", &"["));
+    check(&mut c, &"glob bracket first", glob_match(&"[]a]", &"]") && glob_match(&"[]a]", &"a"));
+    check(&mut c, &"glob dash last", glob_match(&"[a-]", &"-"));
+    check(&mut c, &"glob unterminated", glob_match(&"[abc", &"[abc"));
+    check(&mut c, &"glob case sensitive", !glob_match(&"*.TXT", &"a.txt"));
+    check(&mut c, &"glob utf8 qmark", glob_match(&"h?llo", &"héllo"));
+    check(&mut c, &"glob posix alpha", glob_match(&"[[:alpha:]][[:digit:]]", &"a1") && !glob_match(&"[[:alpha:]]", &"1"));
+    check(&mut c, &"glob escape", glob_match(&glob_escape(&"a*b?.txt"), &"a*b?.txt") && !glob_match(&glob_escape(&"a*b"), &"axb"));
+    check(&mut c, &"glob has magic", glob_has_magic(&"a*b") && !glob_has_magic(&"abc"));
+    let names: List<String> = ["a.txt", "b.md", "c.txt"];
+    check_int(&mut c, &"glob filter", glob_filter(&"*.txt", &names).len(), 2);
+    // Adversarial pattern stays fast (DP, not backtracking).
+    var long_a = "";
+    var i = 0;
+    while i < 200 {
+        long_a = long_a + "a";
+        i = i + 1;
+    }
+    check(&mut c, &"glob adversarial", !glob_match(&"*a*a*a*a*a*b", &long_a));
+
+    // Pathname matching with **.
+    check(&mut c, &"path star no slash", !glob_match_path(&"*.txt", &"a/b.txt"));
+    check(&mut c, &"path star segment", glob_match_path(&"src/*.yev", &"src/main.yev") && !glob_match_path(&"src/*.yev", &"src/a/main.yev"));
+    check(&mut c, &"path globstar deep", glob_match_path(&"src/**/*.yev", &"src/a/b/c.yev"));
+    check(&mut c, &"path globstar zero", glob_match_path(&"src/**/*.yev", &"src/c.yev"));
+    check(&mut c, &"path globstar tail", glob_match_path(&"a/**", &"a/b/c") && glob_match_path(&"a/**", &"a"));
+    check(&mut c, &"path globstar middle zero", glob_match_path(&"a/**/b", &"a/b"));
+    check(&mut c, &"path qmark no slash", !glob_match_path(&"a?c", &"a/c"));
+    check(&mut c, &"path class", glob_match_path(&"[a-z]*.md", &"readme.md"));
+    let paths: List<String> = ["src/a.yev", "src/x/b.yev", "doc/c.md"];
+    check_int(&mut c, &"path filter", glob_filter_path(&"src/**/*.yev", &paths).len(), 2);
+
+    print("url_glob: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

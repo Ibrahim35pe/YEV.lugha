@@ -1,0 +1,548 @@
+// auto2_pkg unit checks: mqtt / smtp / zip-deflate / jpeg /
+// websocket subprotocols+permessage-deflate, one program.
+// Real-socket and cross-tool checks live in run_all.py.
+import "../../std/mqtt.yev";
+import "../../std/smtp.yev";
+import "../../std/zip.yev";
+import "../../std/media.yev";
+import "../../std/websocket.yev";
+
+struct A2Checks {
+    passed: Int,
+    failed: Int
+}
+fn a2_check(c: &mut A2Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn a2_int(c: &mut A2Checks, name: &String, got: Int,
+          want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn a2_str(c: &mut A2Checks, name: &String, got: &String,
+          want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+            + want + "]");
+    }
+}
+fn a2_repeat(text: &String, count: Int) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < count {
+        pieces.push(text.slice(0, text.len()));
+        i = i + 1;
+    }
+    return mqtt_join_pieces(&pieces);
+}
+
+fn main() -> Int {
+    var c = A2Checks { passed: 0, failed: 0 };
+
+    // ---- MQTT remaining length ----
+    a2_int(&mut c, &"mqtt rl 0 len",
+        mqtt_encode_remaining_length(0).len(), 1);
+    a2_int(&mut c, &"mqtt rl 127 len",
+        mqtt_encode_remaining_length(127).len(), 1);
+    a2_int(&mut c, &"mqtt rl 128 len",
+        mqtt_encode_remaining_length(128).len(), 2);
+    a2_int(&mut c, &"mqtt rl 16383 len",
+        mqtt_encode_remaining_length(16383).len(), 2);
+    a2_int(&mut c, &"mqtt rl 16384 len",
+        mqtt_encode_remaining_length(16384).len(), 3);
+    a2_int(&mut c, &"mqtt rl max len",
+        mqtt_encode_remaining_length(268435455).len(), 4);
+    a2_str(&mut c, &"mqtt rl too big",
+        &mqtt_encode_remaining_length(268435456), &"");
+    let (rl_value, rl_bytes) = mqtt_decode_remaining_length(
+        &mqtt_encode_remaining_length(2097152), 0);
+    a2_int(&mut c, &"mqtt rl roundtrip", rl_value, 2097152);
+    a2_int(&mut c, &"mqtt rl roundtrip bytes", rl_bytes, 4);
+    let (bad_value, bad_bytes) = mqtt_decode_remaining_length(
+        &(byte_string(255) + byte_string(255) + byte_string(255)
+            + byte_string(255) + byte_string(127)), 0);
+    a2_int(&mut c, &"mqtt rl malformed", bad_value, 0 - 2);
+    a2_int(&mut c, &"mqtt rl malformed bytes", bad_bytes, 0);
+
+    // ---- MQTT topics ----
+    a2_check(&mut c, &"mqtt topic ok",
+        mqtt_validate_publish_topic(&"home/living/temp"));
+    a2_check(&mut c, &"mqtt topic wildcard refused",
+        !mqtt_validate_publish_topic(&"home/+/temp"));
+    a2_check(&mut c, &"mqtt topic empty refused",
+        !mqtt_validate_publish_topic(&""));
+    a2_check(&mut c, &"mqtt filter hash ok",
+        mqtt_validate_topic_filter(&"home/#"));
+    a2_check(&mut c, &"mqtt filter hash alone ok",
+        mqtt_validate_topic_filter(&"#"));
+    a2_check(&mut c, &"mqtt filter hash mid refused",
+        !mqtt_validate_topic_filter(&"home/#/temp"));
+    a2_check(&mut c, &"mqtt filter plus partial refused",
+        !mqtt_validate_topic_filter(&"home/te+mp"));
+    a2_check(&mut c, &"mqtt match plus",
+        mqtt_topic_matches(&"home/+/temp", &"home/kitchen/temp"));
+    a2_check(&mut c, &"mqtt match plus one level only",
+        !mqtt_topic_matches(&"home/+", &"home/a/b"));
+    a2_check(&mut c, &"mqtt match hash parent",
+        mqtt_topic_matches(&"sport/#", &"sport"));
+    a2_check(&mut c, &"mqtt match hash deep",
+        mqtt_topic_matches(&"sport/#", &"sport/a/b/c"));
+    a2_check(&mut c, &"mqtt match dollar hidden",
+        !mqtt_topic_matches(&"#", &"$SYS/broker/uptime"));
+    a2_check(&mut c, &"mqtt match dollar explicit",
+        mqtt_topic_matches(&"$SYS/#", &"$SYS/broker/uptime"));
+    a2_check(&mut c, &"mqtt match empty level",
+        mqtt_topic_matches(&"a/+/c", &"a//c"));
+
+    // ---- MQTT CONNECT ----
+    var options = mqtt_connect_options(&"yev-client-1");
+    options.username = "user";
+    options.password = "secret";
+    options.will_topic = "clients/yev-client-1/status";
+    options.will_payload = "offline";
+    options.will_qos = 1;
+    options.will_retain = true;
+    options.keep_alive = 30;
+    let connect = mqtt_connect_packet(&options);
+    let connect_packet = mqtt_decode_packet(&connect);
+    a2_check(&mut c, &"mqtt connect decodes", connect_packet.ok);
+    a2_int(&mut c, &"mqtt connect type",
+        connect_packet.packet_type, MQTT_CONNECT);
+    a2_int(&mut c, &"mqtt connect consumed",
+        connect_packet.consumed, connect.len());
+    // Variable header: "MQTT", level 4, flags, keep-alive.
+    let (proto, after_proto) = mqtt_read_utf8_field(
+        &connect_packet.body, 0);
+    a2_str(&mut c, &"mqtt connect protocol", &proto, &"MQTT");
+    a2_int(&mut c, &"mqtt connect level",
+        connect_packet.body.byte_at(after_proto), 4);
+    a2_int(&mut c, &"mqtt connect flags",
+        connect_packet.body.byte_at(after_proto + 1),
+        128 + 64 + 32 + 8 + 4 + 2);
+    a2_int(&mut c, &"mqtt connect keepalive",
+        mqtt_read_u16(&connect_packet.body, after_proto + 2), 30);
+    let (client_id, after_id) = mqtt_read_utf8_field(
+        &connect_packet.body, after_proto + 4);
+    a2_str(&mut c, &"mqtt connect client id", &client_id,
+        &"yev-client-1");
+    let (will_topic, after_will) = mqtt_read_utf8_field(
+        &connect_packet.body, after_id);
+    a2_str(&mut c, &"mqtt connect will topic", &will_topic,
+        &"clients/yev-client-1/status");
+    a2_check(&mut c, &"mqtt connect will payload present",
+        after_will < connect_packet.body.len());
+    var bad_options = mqtt_connect_options(&"");
+    bad_options.clean_session = false;
+    a2_str(&mut c, &"mqtt connect empty id needs clean",
+        &mqtt_connect_packet(&bad_options), &"");
+    var password_only = mqtt_connect_options(&"x");
+    password_only.password = "secret";
+    a2_str(&mut c, &"mqtt connect password needs username",
+        &mqtt_connect_packet(&password_only), &"");
+
+    // ---- MQTT CONNACK / PUBLISH / SUBACK ----
+    let connack = mqtt_parse_connack(&mqtt_decode_packet(
+        &(byte_string(32) + byte_string(2) + byte_string(1)
+            + byte_string(0))));
+    a2_check(&mut c, &"mqtt connack ok", connack.ok);
+    a2_check(&mut c, &"mqtt connack session present",
+        connack.session_present);
+    a2_int(&mut c, &"mqtt connack code", connack.return_code, 0);
+    let refused = mqtt_parse_connack(&mqtt_decode_packet(
+        &(byte_string(32) + byte_string(2) + byte_string(0)
+            + byte_string(5))));
+    a2_str(&mut c, &"mqtt connack refused name",
+        &mqtt_connack_return_name(refused.return_code),
+        &"not authorized");
+
+    let publish = mqtt_publish_packet(&"a/b",
+        &"hello", 1, true, false, 42);
+    let parsed_publish = mqtt_parse_publish(
+        &mqtt_decode_packet(&publish));
+    a2_check(&mut c, &"mqtt publish parses", parsed_publish.ok);
+    a2_str(&mut c, &"mqtt publish topic",
+        &parsed_publish.message.topic, &"a/b");
+    a2_str(&mut c, &"mqtt publish payload",
+        &parsed_publish.message.payload, &"hello");
+    a2_int(&mut c, &"mqtt publish qos",
+        parsed_publish.message.qos, 1);
+    a2_check(&mut c, &"mqtt publish retain",
+        parsed_publish.message.retain);
+    a2_int(&mut c, &"mqtt publish id",
+        parsed_publish.message.packet_id, 42);
+    a2_str(&mut c, &"mqtt publish qos0 with id refused",
+        &mqtt_publish_packet(&"a/b", &"x", 0, false, false, 1),
+        &"");
+    a2_str(&mut c, &"mqtt publish wildcard refused",
+        &mqtt_publish_packet(&"a/+", &"x", 0, false, false, 0),
+        &"");
+    // Pipelined packets decode one after another.
+    let pipelined = mqtt_pingreq_packet() + publish;
+    let first = mqtt_decode_packet(&pipelined);
+    a2_int(&mut c, &"mqtt pipelined first type",
+        first.packet_type, MQTT_PINGREQ);
+    let second = mqtt_decode_packet(
+        &pipelined.slice(first.consumed, pipelined.len()));
+    a2_int(&mut c, &"mqtt pipelined second type",
+        second.packet_type, MQTT_PUBLISH);
+    let partial = mqtt_decode_packet(
+        &publish.slice(0, publish.len() - 2));
+    a2_check(&mut c, &"mqtt partial is incomplete",
+        !partial.complete && partial.error.len() == 0);
+    let bad_flags = mqtt_decode_packet(
+        &(byte_string(128) + byte_string(0)));
+    a2_check(&mut c, &"mqtt reserved type refused",
+        bad_flags.complete && !bad_flags.ok);
+
+    var filters: List<String> = ["home/#", "alerts"];
+    var qoses: List<Int> = [1, 2];
+    let subscribe = mqtt_decode_packet(
+        &mqtt_subscribe_packet(7, &filters, &qoses));
+    a2_check(&mut c, &"mqtt subscribe decodes", subscribe.ok);
+    a2_int(&mut c, &"mqtt subscribe flags", subscribe.flags, 2);
+    let suback = mqtt_parse_suback(&mqtt_decode_packet(
+        &(byte_string(144) + byte_string(4) + byte_string(0)
+            + byte_string(7) + byte_string(1)
+            + byte_string(128))));
+    a2_check(&mut c, &"mqtt suback ok", suback.ok);
+    a2_int(&mut c, &"mqtt suback granted", suback.granted[0], 1);
+    a2_int(&mut c, &"mqtt suback refused code",
+        suback.granted[1], 128);
+    a2_int(&mut c, &"mqtt ack id",
+        mqtt_parse_packet_id(&mqtt_decode_packet(
+            &mqtt_ack_packet(MQTT_PUBREL, 99))), 99);
+    a2_str(&mut c, &"mqtt type name",
+        &mqtt_packet_type_name(MQTT_PUBLISH), &"PUBLISH");
+
+    // ---- SMTP reply parsing ----
+    let greeting = smtp_parse_reply(
+        &"220-mail.example ESMTP\r\n220 ready\r\n");
+    a2_check(&mut c, &"smtp greeting ok", greeting.ok);
+    a2_int(&mut c, &"smtp greeting code", greeting.code, 220);
+    a2_int(&mut c, &"smtp greeting lines",
+        greeting.lines.len(), 2);
+    let ehlo_reply = smtp_parse_reply(&("250-mail.example\r\n"
+        + "250-STARTTLS\r\n250-AUTH PLAIN LOGIN\r\n"
+        + "250-SIZE 1048576\r\n250-8BITMIME\r\n"
+        + "250 ENHANCEDSTATUSCODES\r\n"));
+    let ext = smtp_parse_ehlo(&ehlo_reply);
+    a2_check(&mut c, &"smtp ehlo starttls", ext.starttls);
+    a2_check(&mut c, &"smtp ehlo auth plain",
+        smtp_auth_supported(&ext, &"PLAIN"));
+    a2_check(&mut c, &"smtp ehlo auth login",
+        smtp_auth_supported(&ext, &"login"));
+    a2_check(&mut c, &"smtp ehlo auth cram absent",
+        !smtp_auth_supported(&ext, &"CRAM-MD5"));
+    a2_int(&mut c, &"smtp ehlo size", ext.size, 1048576);
+    a2_check(&mut c, &"smtp ehlo 8bitmime", ext.eight_bit_mime);
+    a2_check(&mut c, &"smtp ehlo enhanced",
+        ext.enhanced_status_codes);
+    let enhanced = smtp_parse_reply(
+        &"550 5.7.26 Authentication required\r\n");
+    a2_str(&mut c, &"smtp enhanced status", &enhanced.enhanced,
+        &"5.7.26");
+    let incomplete = smtp_parse_reply(&"250-mail.example\r\n");
+    a2_check(&mut c, &"smtp incomplete reply",
+        !incomplete.complete && incomplete.error.len() == 0);
+    let changed = smtp_parse_reply(&"250-one\r\n251 two\r\n");
+    a2_check(&mut c, &"smtp code change refused",
+        changed.complete && !changed.ok);
+    let pipelined_replies = smtp_parse_reply(
+        &"250 ok\r\n221 bye\r\n");
+    a2_int(&mut c, &"smtp pipelined consumed",
+        pipelined_replies.consumed, 8);
+
+    // ---- SMTP addresses / headers ----
+    a2_check(&mut c, &"smtp address ok",
+        smtp_validate_address(&"first.last+tag@mail.example.com"));
+    a2_check(&mut c, &"smtp address double dot refused",
+        !smtp_validate_address(&"a..b@example.com"));
+    a2_check(&mut c, &"smtp address no at refused",
+        !smtp_validate_address(&"not-an-address"));
+    a2_check(&mut c, &"smtp address domain hyphen refused",
+        !smtp_validate_address(&"a@-example.com"));
+    a2_str(&mut c, &"smtp extract address",
+        &smtp_extract_address(&"Ibrahim <ib@example.com>"),
+        &"ib@example.com");
+    a2_str(&mut c, &"smtp null path", &smtp_path(&""), &"<>");
+    a2_str(&mut c, &"smtp header ascii",
+        &smtp_encode_header_text(&"plain subject"),
+        &"plain subject");
+    let encoded_subject = smtp_encode_header_text(
+        &"مرحبا بالعالم");
+    a2_check(&mut c, &"smtp header encoded word",
+        smtp_starts_with(&encoded_subject, &"=?UTF-8?B?")
+            && smtp_contains(&encoded_subject, &"?="));
+    a2_str(&mut c, &"smtp header injection refused",
+        &smtp_encode_header_text(&"x\r\nBcc: victim@example.com"),
+        &"");
+
+    // ---- SMTP body encodings ----
+    a2_str(&mut c, &"smtp qp ascii",
+        &smtp_qp_encode(&"hello world"), &"hello world\r\n");
+    a2_check(&mut c, &"smtp qp encodes equals",
+        smtp_contains(&smtp_qp_encode(&"a=b"), &"a=3Db"));
+    a2_check(&mut c, &"smtp qp encodes utf8",
+        smtp_contains(&smtp_qp_encode(&"é"), &"=C3=A9"));
+    a2_str(&mut c, &"smtp dot stuff",
+        &smtp_dot_stuff(&"line\n.hidden\n..dots"),
+        &"line\r\n..hidden\r\n...dots\r\n");
+    a2_str(&mut c, &"smtp dot unstuff roundtrip",
+        &smtp_dot_unstuff(&smtp_dot_stuff(&"a\n.b\nc")),
+        &"a\r\n.b\r\nc\r\n");
+    a2_check(&mut c, &"smtp data payload terminator",
+        smtp_contains(&smtp_data_payload(&"body"),
+            &"body\r\n.\r\n"));
+    a2_str(&mut c, &"smtp base64 wrap",
+        &smtp_base64_wrap(&"hello"), &"aGVsbG8=\r\n");
+
+    // ---- SMTP MIME builder ----
+    var recipients: List<String> = ["rcpt@example.com"];
+    var message = smtp_message(&"sender@example.com",
+        &recipients, &"Hello", &"plain body");
+    let built = smtp_build_message(&message, &"BOUNDARY");
+    a2_check(&mut c, &"smtp message built", built.len() > 0);
+    a2_check(&mut c, &"smtp message from header",
+        smtp_contains(&built, &"From: sender@example.com\r\n"));
+    a2_check(&mut c, &"smtp message text part",
+        smtp_contains(&built, &"Content-Type: text/plain"));
+    a2_check(&mut c, &"smtp message body",
+        smtp_contains(&built, &"plain body\r\n"));
+    message.html_body = "<p>plain body</p>";
+    message.attachments.push(SmtpAttachment {
+        filename: "notes.txt", content_type: "text/plain",
+        data: "attachment bytes"
+    });
+    let built_mixed = smtp_build_message(&message, &"BOUNDARY");
+    a2_check(&mut c, &"smtp mixed built",
+        built_mixed.len() > 0);
+    a2_check(&mut c, &"smtp mixed type",
+        smtp_contains(&built_mixed, &"multipart/mixed"));
+    a2_check(&mut c, &"smtp alternative inside",
+        smtp_contains(&built_mixed, &"multipart/alternative"));
+    a2_check(&mut c, &"smtp attachment disposition",
+        smtp_contains(&built_mixed,
+            &("Content-Disposition: attachment; "
+                + "filename=\"notes.txt\"")));
+    a2_check(&mut c, &"smtp attachment base64",
+        smtp_contains(&built_mixed,
+            &base64_encode(&"attachment bytes")));
+    var bad_message = smtp_message(&"sender@example.com",
+        &recipients, &"x\r\nBcc: victim@example.com", &"body");
+    a2_str(&mut c, &"smtp message injection refused",
+        &smtp_build_message(&bad_message, &"BOUNDARY"), &"");
+    a2_str(&mut c, &"smtp filename rfc2231",
+        &smtp_filename_parameter(&"تقرير.txt"),
+        &"filename*=UTF-8''%D8%AA%D9%82%D8%B1%D9%8A%D8%B1.txt");
+
+    // ---- ZIP DEFLATE ----
+    let big_data = a2_repeat(&"compressible zip entry. ", 40);
+    var zip_entries: List<ZipEntry> = [
+        ZipEntry { name: "big.txt",
+            data: big_data.slice(0, big_data.len()) },
+        ZipEntry { name: "tiny.txt", data: "xy" },
+        ZipEntry { name: "dir/", data: "" }
+    ];
+    let deflated = zip_build_deflated(&zip_entries,
+        zip_dos_time(12, 30, 0), zip_dos_date(2026, 12, 25));
+    a2_check(&mut c, &"zip deflated built", deflated.len() > 0);
+    a2_check(&mut c, &"zip deflated smaller than stored",
+        deflated.len() < zip_build_epoch(&zip_entries).len());
+    let parsed_full = zip_parse_full(&deflated);
+    a2_check(&mut c, &"zip parse full ok", parsed_full.ok);
+    a2_int(&mut c, &"zip deflated method",
+        parsed_full.entries[0].method, ZIP_METHOD_DEFLATE);
+    a2_str(&mut c, &"zip deflated roundtrip",
+        &parsed_full.entries[0].data, &big_data);
+    a2_int(&mut c, &"zip tiny stays stored",
+        parsed_full.entries[1].method, ZIP_METHOD_STORED);
+    a2_int(&mut c, &"zip total size",
+        zip_total_size(&parsed_full), big_data.len() + 2);
+    a2_check(&mut c, &"zip compressed total smaller",
+        zip_total_compressed_size(&parsed_full)
+            < zip_total_size(&parsed_full));
+    // The original stored-only parser still refuses deflate.
+    let parsed_old = zip_parse(&deflated);
+    a2_check(&mut c, &"zip old parser refuses deflate",
+        !parsed_old.ok
+            && smtp_contains(&parsed_old.error,
+                &"unsupported compression method 8"));
+    var ex_entries: List<ZipEntryEx> = [
+        ZipEntryEx { name: "forced.txt", data: "xy",
+            method: ZIP_METHOD_DEFLATE }
+    ];
+    let forced = zip_parse_full(&zip_build_ex(&ex_entries,
+        zip_dos_time(0, 0, 0), zip_dos_date(1980, 1, 1),
+        &"a comment"));
+    a2_check(&mut c, &"zip forced deflate ok", forced.ok);
+    a2_int(&mut c, &"zip forced method",
+        forced.entries[0].method, ZIP_METHOD_DEFLATE);
+    a2_str(&mut c, &"zip comment roundtrip", &forced.comment,
+        &"a comment");
+    a2_str(&mut c, &"zip forced data",
+        &forced.entries[0].data, &"xy");
+    // Corrupting a deflated byte must be caught, not returned.
+    var corrupted = deflated.slice(0, deflated.len());
+    let flip_at = 60;
+    corrupted = corrupted.slice(0, flip_at)
+        + byte_string(corrupted.byte_at(flip_at) ^ 255)
+        + corrupted.slice(flip_at + 1, corrupted.len());
+    a2_check(&mut c, &"zip corrupted deflate refused",
+        !zip_parse_full(&corrupted).ok);
+
+    // ---- JPEG ----
+    var canvas = gfx_canvas_new(24, 16, gfx_rgb(10, 20, 30));
+    var y = 0;
+    while y < 16 {
+        var x = 0;
+        while x < 24 {
+            canvas.set_pixel(x, y,
+                gfx_rgb(x * 10, y * 15, 128));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let jpeg = media_jpeg_encode(&canvas, 90);
+    a2_check(&mut c, &"jpeg encoded", jpeg.len() > 200);
+    a2_int(&mut c, &"jpeg soi", jpeg.byte_at(0) * 256
+        + jpeg.byte_at(1), 65496);
+    a2_int(&mut c, &"jpeg eoi",
+        jpeg.byte_at(jpeg.len() - 2) * 256
+            + jpeg.byte_at(jpeg.len() - 1), 65497);
+    let jpeg_info = media_jpeg_info(&jpeg);
+    a2_check(&mut c, &"jpeg info ok", jpeg_info.ok);
+    a2_int(&mut c, &"jpeg info width", jpeg_info.width, 24);
+    a2_int(&mut c, &"jpeg info height", jpeg_info.height, 16);
+    a2_int(&mut c, &"jpeg info components",
+        jpeg_info.components, 3);
+    a2_check(&mut c, &"jpeg info jfif", jpeg_info.has_jfif);
+    a2_check(&mut c, &"jpeg info not progressive",
+        !jpeg_info.progressive);
+    a2_check(&mut c, &"jpeg scan present",
+        jpeg_info.scan_bytes > 0);
+    let gray = media_jpeg_encode_gray(&canvas, 85);
+    let gray_info = media_jpeg_info(&gray);
+    a2_check(&mut c, &"jpeg gray ok", gray_info.ok);
+    a2_int(&mut c, &"jpeg gray components",
+        gray_info.components, 1);
+    a2_check(&mut c, &"jpeg quality affects size",
+        media_jpeg_encode(&canvas, 20).len()
+            < media_jpeg_encode(&canvas, 98).len());
+    a2_check(&mut c, &"jpeg truncated refused",
+        !media_jpeg_info(&jpeg.slice(0, jpeg.len() - 10)).ok);
+    a2_check(&mut c, &"jpeg empty canvas refused",
+        media_jpeg_encode(&gfx_canvas_new(0, 0, 0), 90).len()
+            == 0);
+    let quant = media_jpeg_quant_table(false, 50);
+    a2_int(&mut c, &"jpeg quant q50 first", quant[0], 16);
+    a2_int(&mut c, &"jpeg category 0", media_jpeg_category(0), 0);
+    a2_int(&mut c, &"jpeg category 255",
+        media_jpeg_category(255), 8);
+    a2_int(&mut c, &"jpeg category -256",
+        media_jpeg_category(0 - 256), 9);
+
+    // ---- WebSocket extensions ----
+    a2_check(&mut c, &"ws close code 1000",
+        ws_close_code_valid(1000));
+    a2_check(&mut c, &"ws close code 1005 refused",
+        !ws_close_code_valid(1005));
+    a2_check(&mut c, &"ws close code 1006 refused",
+        !ws_close_code_valid(1006));
+    a2_check(&mut c, &"ws close code 3000",
+        ws_close_code_valid(3000));
+    a2_check(&mut c, &"ws subprotocol valid",
+        ws_validate_subprotocol(&"chat.v2"));
+    a2_check(&mut c, &"ws subprotocol space refused",
+        !ws_validate_subprotocol(&"bad name"));
+    let offered = ws_parse_subprotocols(&"chat, superchat, chat");
+    a2_int(&mut c, &"ws subprotocols deduped", offered.len(), 2);
+    var supported: List<String> = ["superchat", "chat"];
+    a2_str(&mut c, &"ws subprotocol server preference",
+        &ws_select_subprotocol(&offered, &supported),
+        &"superchat");
+    var unsupported: List<String> = ["other"];
+    a2_str(&mut c, &"ws subprotocol no overlap",
+        &ws_select_subprotocol(&offered, &unsupported), &"");
+    a2_check(&mut c, &"ws extensions include pmd",
+        ws_extensions_include(
+            &"permessage-deflate; client_no_context_takeover",
+            &"permessage-deflate"));
+    let request_ex = ws_client_handshake_request_ex(
+        &"127.0.0.1", &"/chat", &"dGhlIHNhbXBsZSBub25jZQ==",
+        &offered, true);
+    a2_check(&mut c, &"ws request subprotocol header",
+        smtp_contains(&request_ex,
+            &"Sec-WebSocket-Protocol: chat, superchat\r\n"));
+    a2_check(&mut c, &"ws request pmd offered",
+        ws_permessage_deflate_in(&request_ex));
+    let response_ex = ws_handshake_response_ex(
+        &"dGhlIHNhbXBsZSBub25jZQ==", &"superchat", true);
+    a2_check(&mut c, &"ws response subprotocol header",
+        smtp_contains(&response_ex,
+            &"Sec-WebSocket-Protocol: superchat\r\n"));
+    a2_check(&mut c, &"ws response pmd negotiated",
+        ws_permessage_deflate_in(&response_ex));
+    a2_check(&mut c, &"ws response still verifies",
+        ws_verify_server_handshake(&response_ex,
+            &"dGhlIHNhbXBsZSBub25jZQ=="));
+
+    let frame_ex = ws_encode_frame_ex(true, true, WS_OP_TEXT,
+        &"compressed-bytes", 0 - 1);
+    let decoded_ex = ws_decode_frame_ex(&frame_ex);
+    a2_check(&mut c, &"ws frame ex ok", decoded_ex.ok);
+    a2_check(&mut c, &"ws frame ex rsv1", decoded_ex.rsv1);
+    a2_str(&mut c, &"ws frame ex payload",
+        &decoded_ex.payload, &"compressed-bytes");
+    a2_str(&mut c, &"ws rsv1 on ping refused",
+        &ws_encode_frame_ex(true, true, WS_OP_PING, &"x", 0 - 1),
+        &"");
+    let plain_frame = ws_encode_frame(true, WS_OP_TEXT,
+        &"plain", 0 - 1);
+    a2_check(&mut c, &"ws plain frame no rsv1",
+        !ws_decode_frame_ex(&plain_frame).rsv1);
+
+    let compressible = a2_repeat(&"hello websocket ", 30);
+    let pmd = ws_pmd_compress(&compressible);
+    a2_check(&mut c, &"ws pmd compressed", pmd.len() > 0);
+    a2_check(&mut c, &"ws pmd smaller",
+        pmd.len() < compressible.len());
+    match ws_pmd_decompress(&pmd) {
+        Some(restored) => {
+            a2_str(&mut c, &"ws pmd roundtrip", &restored,
+                &compressible);
+        },
+        None => {
+            a2_check(&mut c, &"ws pmd roundtrip", false);
+        },
+    };
+    a2_check(&mut c, &"ws pmd garbage refused",
+        match ws_pmd_decompress(&"not deflate at all") {
+            Some(data) => data.len() == 999999,
+            None => true
+        });
+
+    print("passed: ");
+    print(c.passed);
+    print(" failed: ");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

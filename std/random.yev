@@ -483,3 +483,88 @@ fn rng_uuid_v4(rng: &mut Rng) -> String {
     }
     return out;
 }
+
+// ---------- Poisson / binomial (auto-std wave) ----------
+// Poisson(lambda) by Knuth's product method for lambda <= 30 and a
+// normal approximation (rounded, clamped at 0) above that, where
+// the approximation is already excellent. lambda <= 0 gives 0.
+fn rng_poisson(rng: &mut Rng, lambda: Float) -> Int {
+    if lambda <= 0.0 || lambda != lambda {
+        return 0;
+    }
+    if lambda > 30.0 {
+        let approx = rng_normal(rng, lambda, rng_sqrt(lambda));
+        var value = 0;
+        if approx > 0.0 {
+            value = toInt(approx + 0.5);
+        }
+        return value;
+    }
+    // exp(-lambda) via rng_ln's inverse: use the series-free
+    // identity with repeated squaring on exp(-lambda/2^k).
+    var limit = 1.0;
+    var scaled = lambda;
+    var halvings = 0;
+    while scaled > 0.5 {
+        scaled = scaled / 2.0;
+        halvings = halvings + 1;
+    }
+    // exp(-scaled) by Taylor (scaled <= 0.5 converges fast).
+    var term = 1.0;
+    var sum = 1.0;
+    var n = 1;
+    while n <= 20 {
+        term = 0.0 - term * scaled / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    limit = sum;
+    while halvings > 0 {
+        limit = limit * limit;
+        halvings = halvings - 1;
+    }
+    var count = 0;
+    var product = rng_float01(rng);
+    while product > limit {
+        count = count + 1;
+        product = product * rng_float01(rng);
+    }
+    return count;
+}
+// Binomial(n, p): exact sum of Bernoulli trials for n <= 10000
+// (O(n)); above that a normal approximation with continuity
+// correction, clamped to [0, n]. p outside [0,1] is clamped.
+fn rng_binomial(rng: &mut Rng, n: Int, p: Float) -> Int {
+    if n <= 0 {
+        return 0;
+    }
+    var prob = p;
+    if prob < 0.0 || prob != prob {
+        prob = 0.0;
+    }
+    if prob > 1.0 {
+        prob = 1.0;
+    }
+    if n > 10000 {
+        let mean = toFloat(n) * prob;
+        let sd = rng_sqrt(toFloat(n) * prob * (1.0 - prob));
+        let approx = rng_normal(rng, mean, sd);
+        var value = toInt(approx + 0.5);
+        if value < 0 {
+            value = 0;
+        }
+        if value > n {
+            value = n;
+        }
+        return value;
+    }
+    var successes = 0;
+    var i = 0;
+    while i < n {
+        if rng_float01(rng) < prob {
+            successes = successes + 1;
+        }
+        i = i + 1;
+    }
+    return successes;
+}

@@ -757,3 +757,261 @@ fn exp_float(x: Float) -> Float {
     }
     return sum * pow_float(2.0, k);
 }
+
+// ---------- Trigonometry / hyperbolic (auto-std wave) ----------
+// sin/cos use Cody-Waite range reduction by pi/2 (two-part pi/2) and
+// Taylor kernels on [-pi/4, pi/4]; accurate to a few ulp for
+// |x| <= 1e6 and gracefully degrading beyond (no Payne-Hanek).
+// NaN propagates; sin/cos/tan of infinity are NaN, like Python.
+const MATH_PI: Float = 3.141592653589793;
+const MATH_TAU: Float = 6.283185307179586;
+const MATH_E: Float = 2.718281828459045;
+const MATH_PI_2: Float = 1.5707963267948966;
+const MATH_PI_4: Float = 0.7853981633974483;
+
+fn math_sin_kernel(x: Float) -> Float {
+    let x2 = x * x;
+    var term = x;
+    var sum = x;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * x2 / toFloat((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+fn math_cos_kernel(x: Float) -> Float {
+    let x2 = x * x;
+    var term = 1.0;
+    var sum = 1.0;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * x2 / toFloat((2 * n - 1) * (2 * n));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+// Reduce x to r in [-pi/4, pi/4] and quadrant k mod 4, returned as
+// (r, k) with k in 0..3, such that x ~= k*pi/2 + r.
+fn math_reduce_pi2(x: Float) -> (Float, Int) {
+    let pio2_hi = 1.5707963267948966;
+    let pio2_lo = 6.123233995736766e-17;
+    let k_float = round_half_even_float(x / pio2_hi);
+    let r = x - k_float * pio2_hi - k_float * pio2_lo;
+    // k mod 4 without converting a huge k to Int.
+    let k_mod = k_float - 4.0 * floor_float(k_float / 4.0);
+    var k = 0;
+    if k_mod > 2.5 {
+        k = 3;
+    } else if k_mod > 1.5 {
+        k = 2;
+    } else if k_mod > 0.5 {
+        k = 1;
+    }
+    return (r, k);
+}
+fn sin_float(x: Float) -> Float {
+    if math_is_nan(x) || x * 2.0 == x && x != 0.0 {
+        return 0.0 / 0.0;
+    }
+    let (r, k) = math_reduce_pi2(x);
+    if k == 0 {
+        return math_sin_kernel(r);
+    }
+    if k == 1 {
+        return math_cos_kernel(r);
+    }
+    if k == 2 {
+        return 0.0 - math_sin_kernel(r);
+    }
+    return 0.0 - math_cos_kernel(r);
+}
+fn cos_float(x: Float) -> Float {
+    if math_is_nan(x) || x * 2.0 == x && x != 0.0 {
+        return 0.0 / 0.0;
+    }
+    let (r, k) = math_reduce_pi2(x);
+    if k == 0 {
+        return math_cos_kernel(r);
+    }
+    if k == 1 {
+        return 0.0 - math_sin_kernel(r);
+    }
+    if k == 2 {
+        return 0.0 - math_cos_kernel(r);
+    }
+    return math_sin_kernel(r);
+}
+fn tan_float(x: Float) -> Float {
+    let c = cos_float(x);
+    if math_is_nan(c) {
+        return c;
+    }
+    return sin_float(x) / c;
+}
+// atan via three argument halvings atan(x) = 2*atan(x/(1+sqrt(1+x^2)))
+// then a Taylor series; exact at 0 and +-infinity (+-pi/2).
+fn atan_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if x * 2.0 == x && x != 0.0 {
+        if x > 0.0 {
+            return MATH_PI_2;
+        }
+        return 0.0 - MATH_PI_2;
+    }
+    var t = x;
+    var halvings = 0;
+    while halvings < 3 {
+        t = t / (1.0 + sqrt_float(1.0 + t * t));
+        halvings = halvings + 1;
+    }
+    let t2 = t * t;
+    var term = t;
+    var sum = t;
+    var n = 1;
+    while n <= 12 {
+        term = 0.0 - term * t2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    return sum * 8.0;
+}
+fn atan2_float(y: Float, x: Float) -> Float {
+    if math_is_nan(y) || math_is_nan(x) {
+        return 0.0 / 0.0;
+    }
+    if x > 0.0 {
+        return atan_float(y / x);
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return atan_float(y / x) + MATH_PI;
+        }
+        return atan_float(y / x) - MATH_PI;
+    }
+    if y > 0.0 {
+        return MATH_PI_2;
+    }
+    if y < 0.0 {
+        return 0.0 - MATH_PI_2;
+    }
+    return 0.0;
+}
+fn asin_float(x: Float) -> Float {
+    if math_is_nan(x) || x > 1.0 || x < 0.0 - 1.0 {
+        return 0.0 / 0.0;
+    }
+    return atan2_float(x, sqrt_float(1.0 - x * x));
+}
+fn acos_float(x: Float) -> Float {
+    if math_is_nan(x) || x > 1.0 || x < 0.0 - 1.0 {
+        return 0.0 / 0.0;
+    }
+    return atan2_float(sqrt_float(1.0 - x * x), x);
+}
+fn sinh_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if x > 20.0 || x < 0.0 - 20.0 {
+        let e = exp_float(x);
+        return (e - 1.0 / e) / 2.0;
+    }
+    // expm1 form keeps small-x accuracy.
+    let e = expm1_float(x);
+    return e * (2.0 + e) / (2.0 * (1.0 + e));
+}
+fn cosh_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    let e = exp_float(abs_float(x));
+    return (e + 1.0 / e) / 2.0;
+}
+fn tanh_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if x > 20.0 {
+        return 1.0;
+    }
+    if x < 0.0 - 20.0 {
+        return 0.0 - 1.0;
+    }
+    let e = expm1_float(2.0 * x);
+    return e / (e + 2.0);
+}
+// exp(x) - 1 without cancellation for small |x|.
+fn expm1_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if x > 0.5 || x < 0.0 - 0.5 {
+        return exp_float(x) - 1.0;
+    }
+    var term = x;
+    var sum = x;
+    var n = 2;
+    while n <= 20 {
+        term = term * x / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+// ln(1 + x) without cancellation for small |x|; NaN for x < -1,
+// -infinity at x == -1, like Python math.log1p.
+fn log1p_float(x: Float) -> Float {
+    if math_is_nan(x) || x < 0.0 - 1.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 - 1.0 {
+        return 0.0 - 1.0 / 0.0;
+    }
+    if x > 0.5 || x < 0.0 - 0.5 {
+        return ln_float(1.0 + x);
+    }
+    var term = x;
+    var sum = x;
+    var n = 2;
+    while n <= 40 {
+        term = 0.0 - term * x;
+        sum = sum + term / toFloat(n);
+        n = n + 1;
+    }
+    return sum;
+}
+// Cube root, defined for negative x (unlike pow(x, 1/3) in Python,
+// which returns a complex/float nan path); cbrt(-8) == -2.
+fn cbrt_float(x: Float) -> Float {
+    if math_is_nan(x) || x == 0.0 {
+        return x;
+    }
+    if x * 2.0 == x {
+        return x;
+    }
+    var sign = 1.0;
+    var ax = x;
+    if ax < 0.0 {
+        sign = 0.0 - 1.0;
+        ax = 0.0 - ax;
+    }
+    var y = exp_float(ln_float(ax) / 3.0);
+    var i = 0;
+    while i < 4 {
+        y = (2.0 * y + ax / (y * y)) / 3.0;
+        i = i + 1;
+    }
+    return sign * y;
+}
+// Degrees/radians conversion, like Python math.degrees/radians.
+fn degrees_float(x: Float) -> Float {
+    return x * 180.0 / MATH_PI;
+}
+fn radians_float(x: Float) -> Float {
+    return x * MATH_PI / 180.0;
+}

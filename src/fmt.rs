@@ -225,6 +225,30 @@ fn pattern(p: &Pattern) -> String {
                 format!("{head}({})", bindings.join(", "))
             }
         }
+        Pattern::Range { lo, hi, inclusive } => format!(
+            "{}..{}{}",
+            lo.map(|n| n.to_string()).unwrap_or_default(),
+            if *inclusive { "=" } else { "" },
+            hi.map(|n| n.to_string()).unwrap_or_default()
+        ),
+        Pattern::At(name, inner) => format!("{name} @ {}", pattern(inner)),
+        Pattern::Struct { name, fields, rest } => {
+            let mut parts: Vec<String> = fields
+                .iter()
+                .map(|(field, sub)| match sub {
+                    Pattern::Binding(bound) if bound == field => field.clone(),
+                    _ => format!("{field}: {}", pattern(sub)),
+                })
+                .collect();
+            if *rest {
+                parts.push("..".to_string());
+            }
+            if parts.is_empty() {
+                format!("{name} {{}}")
+            } else {
+                format!("{name} {{ {} }}", parts.join(", "))
+            }
+        }
     }
 }
 

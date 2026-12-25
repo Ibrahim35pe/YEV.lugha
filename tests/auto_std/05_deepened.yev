@@ -1,0 +1,312 @@
+// Auto-std tests: append-only deepening of existing std units
+// (math trig, hash KDFs, base58, text wrap/dedent/tabs, functional
+// collections, argsort, ordinal dates, ISBN/EAN, Poisson/binomial,
+// JSON Patch, CSV sniffing, regex word search, stream_skip,
+// membership contracts, extra testkit assertions).
+// Reference values verified against Python in run_auto_std.py.
+import "../../std/math.yev";
+import "../../std/text.yev";
+import "../../std/collections.yev";
+import "../../std/sort.yev";
+import "../../std/datetime.yev";
+import "../../std/validation.yev";
+import "../../std/random.yev";
+import "../../std/hash.yev";
+import "../../std/encoding.yev";
+import "../../std/json.yev";
+import "../../std/csv.yev";
+import "../../std/regex.yev";
+import "../../std/concurrent.yev";
+import "../../std/contracts.yev";
+import "../../std/testkit.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn check_near(c: &mut Checks, name: &String, got: Float, want: Float, tol: Float) -> Unit {
+    var diff = got - want;
+    if diff < 0.0 { diff = 0.0 - diff; }
+    check(c, name, got == got && diff <= tol);
+}
+fn opt_str(o: Option<String>) -> String {
+    return match o { Some(v) => v, None => "<none>" };
+}
+fn dbl(v: Int) -> Int { return v * 2; }
+fn is_even_int(v: Int) -> Bool { return v % 2 == 0; }
+fn add_ints(a: Int, b: Int) -> Int { return a + b; }
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    // ---- math: trig/hyperbolic vs Python math ----
+    check_near(&mut c, &"sin 1", sin_float(1.0), 0.8414709848078965, 0.000000000000001);
+    check_near(&mut c, &"cos 1", cos_float(1.0), 0.5403023058681398, 0.000000000000001);
+    check_near(&mut c, &"sin 0.5", sin_float(0.5), 0.479425538604203, 0.000000000000001);
+    check_near(&mut c, &"sin 3", sin_float(3.0), 0.1411200080598672, 0.000000000000001);
+    check_near(&mut c, &"sin -2", sin_float(0.0 - 2.0), 0.0 - 0.9092974268256817, 0.000000000000001);
+    check_near(&mut c, &"sin 100", sin_float(100.0), 0.0 - 0.5063656411097588, 0.000000000001);
+    check_near(&mut c, &"tan 0.5", tan_float(0.5), 0.5463024898437905, 0.000000000000001);
+    check_near(&mut c, &"atan 2", atan_float(2.0), 1.1071487177940904, 0.000000000000001);
+    check_near(&mut c, &"atan -2", atan_float(0.0 - 2.0), 0.0 - 1.1071487177940904, 0.000000000000001);
+    check_near(&mut c, &"asin 0.5", asin_float(0.5), 0.5235987755982989, 0.000000000000001);
+    check_near(&mut c, &"acos 0.5", acos_float(0.5), 1.0471975511965979, 0.000000000000001);
+    check_near(&mut c, &"atan2 quad2", atan2_float(1.0, 0.0 - 1.0), 2.356194490192345, 0.000000000000001);
+    check_near(&mut c, &"atan2 axis", atan2_float(1.0, 0.0), MATH_PI_2, 0.0);
+    check(&mut c, &"asin domain nan", math_is_nan(asin_float(2.0)));
+    check(&mut c, &"sin inf nan", math_is_nan(sin_float(1.0 / 0.0)));
+    check_near(&mut c, &"sinh 1", sinh_float(1.0), 1.1752011936438014, 0.000000000000001);
+    check_near(&mut c, &"cosh 1", cosh_float(1.0), 1.5430806348152437, 0.000000000000001);
+    check_near(&mut c, &"tanh 0.5", tanh_float(0.5), 0.46211715726000974, 0.000000000000001);
+    check_near(&mut c, &"tanh big", tanh_float(100.0), 1.0, 0.0);
+    check_near(&mut c, &"expm1 tiny", expm1_float(0.00000001), 0.00000001000000005, 0.0000000000000001);
+    check_near(&mut c, &"log1p tiny", log1p_float(0.00000001), 0.00000000999999995, 0.0000000000000001);
+    check(&mut c, &"log1p -1 -inf", log1p_float(0.0 - 1.0) < 0.0 && log1p_float(0.0 - 1.0) * 2.0 == log1p_float(0.0 - 1.0));
+    check_near(&mut c, &"cbrt -27", cbrt_float(0.0 - 27.0), 0.0 - 3.0, 0.000000000001);
+    check_near(&mut c, &"cbrt 2", cbrt_float(2.0), 1.2599210498948732, 0.000000000000001);
+    check_near(&mut c, &"degrees pi", degrees_float(MATH_PI), 180.0, 0.000000000001);
+    check_near(&mut c, &"radians 180", radians_float(180.0), MATH_PI, 0.000000000000001);
+    // Pythagorean identity sweep.
+    var ident_ok = true;
+    var x = 0.0 - 10.0;
+    while x <= 10.0 {
+        let s = sin_float(x);
+        let co = cos_float(x);
+        var diff = s * s + co * co - 1.0;
+        if diff < 0.0 { diff = 0.0 - diff; }
+        if diff > 0.000000000001 { ident_ok = false; }
+        x = x + 0.37;
+    }
+    check(&mut c, &"sin^2+cos^2 sweep", ident_ok);
+
+    // ---- hash: CRC32C / PBKDF2 / HKDF ----
+    check_int(&mut c, &"crc32c check value", crc32c(&"123456789"), 3808858755);
+    check_int(&mut c, &"crc32c empty", crc32c(&""), 0);
+    check_str(&mut c, &"pbkdf2 iter1", opt_str(hash_pbkdf2_sha256_hex(&"password", &"salt", 1, 32)),
+        &"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    check_str(&mut c, &"pbkdf2 iter2", opt_str(hash_pbkdf2_sha256_hex(&"password", &"salt", 2, 32)),
+        &"ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+    check_str(&mut c, &"pbkdf2 bad iter", opt_str(hash_pbkdf2_sha256_hex(&"p", &"s", 0, 32)), &"<none>");
+    check_str(&mut c, &"hkdf empty salt", opt_str(hash_hkdf_sha256_hex(&"key material", &"", &"info", 32)),
+        &"3a615ec0953eb252046eee567882ea045fa873e9dd6110c92d8a18532c722578");
+    check_str(&mut c, &"hkdf too long", opt_str(hash_hkdf_sha256_hex(&"k", &"", &"i", 8161)), &"<none>");
+
+    // ---- encoding: base58 ----
+    check_str(&mut c, &"base58 hello", base58_encode(&"Hello World!"), &"2NEpo7TZRRrLZSi2U");
+    check_str(&mut c, &"base58 decode", opt_str(base58_decode(&"2NEpo7TZRRrLZSi2U")), &"Hello World!");
+    check_str(&mut c, &"base58 empty", base58_encode(&""), &"");
+    check_str(&mut c, &"base58 leading zeros", opt_str(base58_encode_bytes(&[0, 0, 1])), &"112");
+    var leading_bytes: List<Int> = [];
+    match base58_decode_bytes(&"112") {
+        Some(v) => { leading_bytes = v; },
+        None => { leading_bytes = []; }
+    };
+    check(&mut c, &"base58 decode leading", leading_bytes.len() == 3
+        && leading_bytes[0] == 0 && leading_bytes[1] == 0
+        && leading_bytes[2] == 1);
+    check_str(&mut c, &"base58 invalid char", opt_str(base58_decode(&"0OIl")), &"<none>");
+    check_str(&mut c, &"base58 round trip", opt_str(base58_decode(&base58_encode(&"yev stdlib"))), &"yev stdlib");
+
+    // ---- text: expand_tabs / dedent / wrap ----
+    check_str(&mut c, &"expand tabs 1", text_expand_tabs(&"a\tb", 4), &"a   b");
+    check_str(&mut c, &"expand tabs 2", text_expand_tabs(&"ab\tc", 4), &"ab  c");
+    check_str(&mut c, &"expand tabs 3", text_expand_tabs(&"abcd\te", 4), &"abcd    e");
+    check_str(&mut c, &"expand tabs zero", text_expand_tabs(&"a\tb", 0), &"ab");
+    check_str(&mut c, &"expand tabs newline", text_expand_tabs(&"ab\nc\td", 4), &"ab\nc   d");
+    check_str(&mut c, &"dedent", text_dedent(&"  a\n    b\n\n  c\n"), &"a\n  b\n\nc\n");
+    check_str(&mut c, &"dedent none", text_dedent(&"a\n b"), &"a\n b");
+    let wrapped = text_wrap_words(&"the quick brown fox jumps over", 10);
+    check_int(&mut c, &"wrap lines", wrapped.len(), 3);
+    check_str(&mut c, &"wrap first", wrapped[0].slice(0, wrapped[0].len()), &"the quick");
+    check_str(&mut c, &"wrap last", wrapped[2].slice(0, wrapped[2].len()), &"jumps over");
+    check_int(&mut c, &"wrap empty", text_wrap_words(&"   ", 10).len(), 0);
+    check_int(&mut c, &"wrap long word", text_wrap_words(&"abcdefghij kl", 5).len(), 2);
+
+    // ---- collections: functional helpers ----
+    let xs: List<Int> = [1, 2, 3, 4, 5];
+    check_int(&mut c, &"map sum", list_fold_ints(&list_map_ints(&xs, dbl), 0, add_ints), 30);
+    check_int(&mut c, &"filter evens", list_filter_ints(&xs, is_even_int).len(), 2);
+    check(&mut c, &"any", list_any_ints(&xs, is_even_int));
+    check(&mut c, &"all not", !list_all_ints(&xs, is_even_int));
+    let running = list_running_max_ints(&[3, 1, 4, 1, 5, 2]);
+    check_int(&mut c, &"running max last", running[5], 5);
+    check_int(&mut c, &"running max mid", running[1], 3);
+
+    // ---- sort: argsort / permutation ----
+    let order = sort_argsort_ints(&[30, 10, 20, 10]);
+    check(&mut c, &"argsort stable", order[0] == 1 && order[1] == 3 && order[2] == 2 && order[3] == 0);
+    check(&mut c, &"permutation yes", sort_is_permutation_ints(&[1, 2, 2, 3], &[2, 1, 3, 2]));
+    check(&mut c, &"permutation no", !sort_is_permutation_ints(&[1, 2, 3], &[1, 2, 4]));
+
+    // ---- datetime: ordinals and ISO weeks ----
+    let epoch = DateTime { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, millisecond: 0 };
+    check_int(&mut c, &"ordinal epoch", dt_to_ordinal(&epoch), 719163);
+    let day1 = DateTime { year: 1, month: 1, day: 1, hour: 0, minute: 0, second: 0, millisecond: 0 };
+    check_int(&mut c, &"ordinal day1", dt_to_ordinal(&day1), 1);
+    let back = dt_from_ordinal(739975);
+    check(&mut c, &"from ordinal 2026-12-25", back.year == 2026 && back.month == 12 && back.day == 25);
+    check_int(&mut c, &"iso weeks 2015", dt_iso_weeks_in_year(2015), 53);
+    check_int(&mut c, &"iso weeks 2016", dt_iso_weeks_in_year(2016), 52);
+    check_int(&mut c, &"iso weeks 2020", dt_iso_weeks_in_year(2020), 53);
+    check_int(&mut c, &"iso weeks 2026", dt_iso_weeks_in_year(2026), 53);
+
+    // ---- validation: ISBN / EAN ----
+    check(&mut c, &"isbn10 valid", valid_isbn10_is_valid(&"0-306-40615-2"));
+    check(&mut c, &"isbn10 X", valid_isbn10_is_valid(&"0-8044-2957-X"));
+    check(&mut c, &"isbn10 invalid", !valid_isbn10_is_valid(&"0-306-40615-3"));
+    check(&mut c, &"isbn13 valid", valid_isbn13_is_valid(&"978-0-306-40615-7"));
+    check(&mut c, &"isbn13 bad prefix", !valid_isbn13_is_valid(&"977-0-306-40615-8") || !valid_ean13_is_valid(&"9770306406158"));
+    check(&mut c, &"ean13 valid", valid_ean13_is_valid(&"9780306406157"));
+    check(&mut c, &"ean13 invalid", !valid_ean13_is_valid(&"9780306406158"));
+
+    // ---- random: Poisson / binomial statistics (seeded) ----
+    var rng = rng_new(42);
+    var poisson_sum = 0;
+    var poisson_min = 999;
+    var poisson_max = 0;
+    var i = 0;
+    while i < 2000 {
+        let v = rng_poisson(&mut rng, 4.0);
+        poisson_sum = poisson_sum + v;
+        if v < poisson_min { poisson_min = v; }
+        if v > poisson_max { poisson_max = v; }
+        i = i + 1;
+    }
+    let poisson_mean = toFloat(poisson_sum) / 2000.0;
+    check(&mut c, &"poisson mean", poisson_mean > 3.7 && poisson_mean < 4.3);
+    check(&mut c, &"poisson range", poisson_min >= 0 && poisson_max <= 15);
+    check_int(&mut c, &"poisson zero lambda", rng_poisson(&mut rng, 0.0), 0);
+    var binomial_sum = 0;
+    var j = 0;
+    while j < 2000 {
+        binomial_sum = binomial_sum + rng_binomial(&mut rng, 20, 0.3);
+        j = j + 1;
+    }
+    let binomial_mean = toFloat(binomial_sum) / 2000.0;
+    check(&mut c, &"binomial mean", binomial_mean > 5.6 && binomial_mean < 6.4);
+    check_int(&mut c, &"binomial p1", rng_binomial(&mut rng, 10, 1.0), 10);
+    check_int(&mut c, &"binomial p0", rng_binomial(&mut rng, 10, 0.0), 0);
+
+    // ---- json: JSON Patch (RFC 6902 examples) ----
+    let doc = match json_parse(&"{\"foo\": \"bar\"}") { Ok(v) => v, Err(e) => json_null() };
+    let patch1 = match json_parse(&"[{\"op\": \"add\", \"path\": \"/baz\", \"value\": \"qux\"}]") { Ok(v) => v, Err(e) => json_null() };
+    var patched = json_null();
+    var patch_ok = false;
+    match json_patch_apply(&doc, &patch1) {
+        Some(v) => { patched = v; patch_ok = true; },
+        None => { patch_ok = false; }
+    };
+    check(&mut c, &"patch add ok", patch_ok);
+    check_str(&mut c, &"patch add value", opt_str(json_object_get_string(&patched, &"baz")), &"qux");
+    let doc2 = match json_parse(&"{\"foo\": [\"bar\", \"baz\"]}") { Ok(v) => v, Err(e) => json_null() };
+    let patch2 = match json_parse(&"[{\"op\": \"add\", \"path\": \"/foo/1\", \"value\": \"qux\"}]") { Ok(v) => v, Err(e) => json_null() };
+    var patched2 = json_null();
+    match json_patch_apply(&doc2, &patch2) {
+        Some(v) => { patched2 = v; },
+        None => { patched2 = json_null(); }
+    };
+    check_str(&mut c, &"patch array insert", json_stringify(&patched2), &"{\"foo\":[\"bar\",\"qux\",\"baz\"]}");
+    let patch3 = match json_parse(&"[{\"op\": \"test\", \"path\": \"/foo\", \"value\": \"bar\"}, {\"op\": \"replace\", \"path\": \"/foo\", \"value\": \"baz\"}]") { Ok(v) => v, Err(e) => json_null() };
+    var patched3 = json_null();
+    match json_patch_apply(&doc, &patch3) {
+        Some(v) => { patched3 = v; },
+        None => { patched3 = json_null(); }
+    };
+    check_str(&mut c, &"patch test+replace", opt_str(json_object_get_string(&patched3, &"foo")), &"baz");
+    let patch_bad_test = match json_parse(&"[{\"op\": \"test\", \"path\": \"/foo\", \"value\": \"nope\"}]") { Ok(v) => v, Err(e) => json_null() };
+    var bad_ok = true;
+    match json_patch_apply(&doc, &patch_bad_test) {
+        Some(v) => { bad_ok = true; },
+        None => { bad_ok = false; }
+    };
+    check(&mut c, &"patch failed test rejected", !bad_ok);
+    let doc3 = match json_parse(&"{\"a\": {\"b\": 1}, \"c\": 2}") { Ok(v) => v, Err(e) => json_null() };
+    let patch_move = match json_parse(&"[{\"op\": \"move\", \"from\": \"/a/b\", \"path\": \"/d\"}]") { Ok(v) => v, Err(e) => json_null() };
+    var patched4 = json_null();
+    match json_patch_apply(&doc3, &patch_move) {
+        Some(v) => { patched4 = v; },
+        None => { patched4 = json_null(); }
+    };
+    check_str(&mut c, &"patch move", json_stringify(&patched4), &"{\"a\":{},\"c\":2,\"d\":1}");
+    let patch_into_child = match json_parse(&"[{\"op\": \"move\", \"from\": \"/a\", \"path\": \"/a/b/c\"}]") { Ok(v) => v, Err(e) => json_null() };
+    var child_ok = true;
+    match json_patch_apply(&doc3, &patch_into_child) {
+        Some(v) => { child_ok = true; },
+        None => { child_ok = false; }
+    };
+    check(&mut c, &"patch move into child rejected", !child_ok);
+    let patch_remove_missing = match json_parse(&"[{\"op\": \"remove\", \"path\": \"/zzz\"}]") { Ok(v) => v, Err(e) => json_null() };
+    var remove_ok = true;
+    match json_patch_apply(&doc, &patch_remove_missing) {
+        Some(v) => { remove_ok = true; },
+        None => { remove_ok = false; }
+    };
+    check(&mut c, &"patch remove missing rejected", !remove_ok);
+    // Original document untouched (atomicity/immutability).
+    check_str(&mut c, &"patch input untouched", json_stringify(&doc), &"{\"foo\":\"bar\"}");
+
+    // ---- csv: delimiter sniffing ----
+    check_int(&mut c, &"sniff comma", csv_sniff_delimiter(&"a,b,c\n1,2,3\n4,5,6\n"), 44);
+    check_int(&mut c, &"sniff semicolon", csv_sniff_delimiter(&"a;b;c\n1;2;3\n4;5;6\n"), 59);
+    check_int(&mut c, &"sniff tab", csv_sniff_delimiter(&"a\tb\tc\n1\t2\t3\n"), 9);
+    check_int(&mut c, &"sniff pipe", csv_sniff_delimiter(&"a|b|c\n1|2|3\n"), 124);
+    check_int(&mut c, &"sniff quoted commas", csv_sniff_delimiter(&"a;\"x,y\";c\n1;\"p,q\";3\n"), 59);
+    check_int(&mut c, &"sniff single column", csv_sniff_delimiter(&"abc\ndef\n"), 44);
+
+    // ---- regex: word-boundary search ----
+    var word_span = (0 - 1, 0 - 1);
+    match regex_search_word(&"cat", &"concatenate cat cats") {
+        Some(span) => { word_span = span; },
+        None => { word_span = (0 - 1, 0 - 1); }
+    };
+    let (ws, we) = word_span;
+    check(&mut c, &"regex word span", ws == 12 && we == 15);
+    var words: List<String> = [];
+    match regex_find_all_words(&"[a-z]+", &"hi, there world!") {
+        Some(v) => { words = v; },
+        None => { words = []; }
+    };
+    check_int(&mut c, &"regex words count", words.len(), 3);
+    check_str(&mut c, &"regex word 2", words[1].slice(0, words[1].len()), &"there");
+
+    // ---- concurrent: stream_skip ----
+    let stream = stream_range(0, 10, 16);
+    check_int(&mut c, &"stream skip 3", stream_skip(stream, 3), 3);
+
+    // ---- contracts + testkit additions ----
+    var contract = contract_new(&"demo");
+    check(&mut c, &"contract one of ok", contract_require_one_of_ints(&mut contract, &"mode", 2, &[1, 2, 3]));
+    let allowed_envs: List<String> = ["dev", "test"];
+    check(&mut c, &"contract one of bad", !contract_require_one_of_strings(&mut contract, &"env", &"prod", &allowed_envs));
+    var suite = testkit_suite_new(&"demo", 7);
+    check(&mut c, &"testkit contains", testkit_assert_list_int_contains(&mut suite, &"has 3", &[1, 2, 3], 3));
+    check(&mut c, &"testkit option string", testkit_assert_option_string_eq(&mut suite, &"opt", Option::Some("x"), Option::Some("x")));
+
+    print("deepened: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

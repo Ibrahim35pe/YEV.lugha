@@ -673,3 +673,32 @@ fn contract_ensure_frame_ints(c: &mut Contract, name: &String,
           + " len_after=" + to_string(after.len())
           + " unexpected_change_at=" + to_string(changed_at)));
 }
+
+// ---------- Membership contracts (auto-std wave) ----------
+// Precondition: value is one of the allowed ints/strings.
+fn contract_require_one_of_ints(c: &mut Contract, name: &String,
+        value: Int, allowed: &List<Int>) -> Bool {
+    var found = false;
+    var i = 0;
+    while i < allowed.len() {
+        if allowed[i] == value {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return contract_record(c, name, CONTRACT_PRE, found,
+        &("value=" + to_string(value)));
+}
+fn contract_require_one_of_strings(c: &mut Contract, name: &String,
+        value: &String, allowed: &List<String>) -> Bool {
+    var found = false;
+    var i = 0;
+    while i < allowed.len() {
+        if allowed[i] == value {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return contract_record(c, name, CONTRACT_PRE, found,
+        &("value=" + value.slice(0, value.len())));
+}

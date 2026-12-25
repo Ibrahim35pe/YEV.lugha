@@ -1,0 +1,106 @@
+// Read a real SQLite file (created by Python sqlite3 in
+// run_all.py): header, schema, and the users table rows.
+import "../../std/db.yev";
+fn main() -> Int {
+    if arg_count() < 2 {
+        println("usage: sqlite_read <path>");
+        return 2;
+    }
+    let path = arg(1);
+    var data = "";
+    match read_file(&path) {
+        Ok(content) => { data = content; },
+        Err(e) => {
+            println("read failed: " + e);
+            return 1;
+        }
+    };
+    let header = sqlite_parse_header(&data);
+    if !header.ok {
+        println("header error: " + header.error);
+        return 1;
+    }
+    print("page_size ");
+    println(header.page_size);
+    print("encoding ");
+    println(sqlite_encoding_name(header.text_encoding));
+    print("schema_format ");
+    println(header.schema_format);
+    print("database_size_pages ");
+    println(header.database_size_pages);
+    let schema = sqlite_schema_entries(&data);
+    print("schema_entries ");
+    println(schema.len());
+    var i = 0;
+    while i < schema.len() {
+        if schema[i].ok && schema[i].record.values.len() >= 4 {
+            println("schema " + schema[i].record.values[0].s
+                + " " + schema[i].record.values[1].s
+                + " root=" + to_string(schema[i].record.values[3].i));
+        }
+        i = i + 1;
+    }
+    let root = sqlite_root_page(&data, &"users");
+    print("users_root ");
+    println(root);
+    let rows = sqlite_table_rows(&data, root);
+    print("users_rows ");
+    println(rows.len());
+    var ok_rows = 0;
+    var big_len = 0;
+    var big_first = 0;
+    var big_last = 0;
+    var float_seen = false;
+    var null_seen = false;
+    var blob_len = 0 - 1;
+    var last_rowid = 0;
+    i = 0;
+    while i < rows.len() {
+        if rows[i].ok {
+            ok_rows = ok_rows + 1;
+            last_rowid = rows[i].rowid;
+            if rows[i].record.values.len() >= 5 {
+                if &rows[i].record.values[2].kind == &"float"
+                    && rows[i].record.values[2].f > 2.4999
+                    && rows[i].record.values[2].f < 2.5001 {
+                    float_seen = true;
+                }
+                if &rows[i].record.values[4].kind == &"null" {
+                    null_seen = true;
+                }
+                if &rows[i].record.values[3].kind == &"blob"
+                    && rows[i].record.values[3].s.len() > blob_len {
+                    blob_len = rows[i].record.values[3].s.len();
+                }
+                if rows[i].record.values[1].s.len() > big_len {
+                    big_len = rows[i].record.values[1].s.len();
+                    big_first = rows[i].record.values[1].s.byte_at(0);
+                    big_last = rows[i].record.values[1].s.byte_at(
+                        big_len - 1);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    print("ok_rows ");
+    println(ok_rows);
+    print("last_rowid ");
+    println(last_rowid);
+    print("big_text_len ");
+    println(big_len);
+    print("big_first_byte ");
+    println(big_first);
+    print("big_last_byte ");
+    println(big_last);
+    println("float_seen " + to_string(float_seen));
+    println("null_seen " + to_string(null_seen));
+    print("blob_len ");
+    println(blob_len);
+    if rows.len() > 0 && rows[0].ok {
+        println("first_name " + rows[0].record.values[1].s);
+        print("first_rowid ");
+        println(rows[0].rowid);
+    }
+    println("SQLITE READ OK");
+    return 0;
+}

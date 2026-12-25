@@ -1,0 +1,15 @@
+// WebSocket echo server on 19101, driven by run_all.py with a
+// raw Python client (masked frames, fragmentation, ping, close).
+import "../../std/websocket.yev";
+fn ap_ws_handler(message: String) -> String {
+    return "echo:" + message;
+}
+fn main() -> Int {
+    println("ws listening on 19101");
+    if ws_serve_once(19101, ap_ws_handler) {
+        println("ws served");
+        return 0;
+    }
+    println("ws serve failed");
+    return 1;
+}

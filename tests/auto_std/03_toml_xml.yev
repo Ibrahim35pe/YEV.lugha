@@ -1,0 +1,245 @@
+// Auto-std tests: std/toml.yev (vs Python tomllib) and
+// std/xml.yev (vs xml.etree.ElementTree). Reference constants are
+// verified in run_auto_std.py.
+import "../../std/toml.yev";
+import "../../std/xml.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn toml_doc(s: &String) -> TomlValue {
+    return match toml_parse(s) {
+        Ok(v) => v,
+        Err(e) => toml_table()
+    };
+}
+fn toml_path_str(doc: &TomlValue, path: &String) -> String {
+    var value = toml_string(&"<missing>");
+    match toml_get_path(doc, path) {
+        Some(v) => { value = v; },
+        None => { value = toml_string(&"<missing>"); }
+    };
+    return match toml_as_string(&value) {
+        Some(s) => s,
+        None => "<not-string>"
+    };
+}
+fn toml_path_int(doc: &TomlValue, path: &String) -> Int {
+    var value = toml_integer(0 - 999999);
+    match toml_get_path(doc, path) {
+        Some(v) => { value = v; },
+        None => { value = toml_integer(0 - 999999); }
+    };
+    return match toml_as_int(&value) {
+        Some(n) => n,
+        None => 0 - 999999
+    };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    let doc_text = "# comment\n"
+        + "title = \"TOML Example\"\n"
+        + "count = 1_000\n"
+        + "hex = 0xDEADBEEF\n"
+        + "oct = 0o17\n"
+        + "bin = 0b1010\n"
+        + "ratio = 3.14\n"
+        + "exp = 1e6\n"
+        + "enabled = true\n"
+        + "when = 1979-05-27T07:32:00Z\n"
+        + "day = 1979-05-27\n"
+        + "clock = 07:32:00.5\n"
+        + "tags = [\"a\", \"b\",]\n"
+        + "matrix = [[1, 2], [3]]\n"
+        + "point = {x = 1, y = 2}\n"
+        + "[owner]\n"
+        + "name = \"Tom\"\n"
+        + "age = 42\n"
+        + "[owner.address]\n"
+        + "city = \"Cairo\"\n"
+        + "[[items]]\n"
+        + "name = \"first\"\n"
+        + "[[items]]\n"
+        + "name = \"second\"\n"
+        + "[items.meta]\n"
+        + "k = true\n";
+    check(&mut c, &"toml doc valid", toml_is_valid(&doc_text));
+    let doc = toml_doc(&doc_text);
+    check_str(&mut c, &"toml title", toml_path_str(&doc, &"title"), &"TOML Example");
+    check_int(&mut c, &"toml underscore int", toml_path_int(&doc, &"count"), 1000);
+    check_int(&mut c, &"toml hex", toml_path_int(&doc, &"hex"), 3735928559);
+    check_int(&mut c, &"toml oct", toml_path_int(&doc, &"oct"), 15);
+    check_int(&mut c, &"toml bin", toml_path_int(&doc, &"bin"), 10);
+    check_str(&mut c, &"toml datetime raw", toml_path_str(&doc, &"when"), &"1979-05-27T07:32:00Z");
+    check_str(&mut c, &"toml date raw", toml_path_str(&doc, &"day"), &"1979-05-27");
+    check_str(&mut c, &"toml time raw", toml_path_str(&doc, &"clock"), &"07:32:00.5");
+    check_str(&mut c, &"toml nested table", toml_path_str(&doc, &"owner.address.city"), &"Cairo");
+    check_int(&mut c, &"toml inline x", toml_path_int(&doc, &"point.x"), 1);
+    var items = toml_array();
+    match toml_get(&doc, &"items") {
+        Some(v) => { items = v; },
+        None => { items = toml_array(); }
+    };
+    check_int(&mut c, &"toml aot len", items.items.len(), 2);
+    check_str(&mut c, &"toml aot first", toml_path_str(&items.items[0], &"name"), &"first");
+    check_str(&mut c, &"toml aot meta on last", toml_path_str(&items.items[1], &"meta.k"), &"<not-string>");
+    var ratio = 0.0;
+    match toml_get(&doc, &"ratio") {
+        Some(v) => {
+            match toml_as_float(&v) {
+                Some(f) => { ratio = f; },
+                None => { ratio = 0.0; }
+            };
+        },
+        None => { ratio = 0.0; }
+    };
+    check(&mut c, &"toml float", ratio > 3.139 && ratio < 3.141);
+
+    // String forms.
+    let strings_doc = "basic = \"a\\tb\\u00e9\"\n"
+        + "literal = 'C:\\path'\n"
+        + "multi = \"\"\"\nline1\nline2\"\"\"\n"
+        + "multi_lit = '''\nraw \\ text'''\n"
+        + "joined = \"\"\"one \\\n   two\"\"\"\n"
+        + "\"quoted key\" = 7\n"
+        + "dotted.key = 8\n"
+        + "dotted.other = 9\n";
+    check(&mut c, &"toml strings valid", toml_is_valid(&strings_doc));
+    let sdoc = toml_doc(&strings_doc);
+    check_str(&mut c, &"toml escapes", toml_path_str(&sdoc, &"basic"), &"a\tbé");
+    check_str(&mut c, &"toml literal", toml_path_str(&sdoc, &"literal"), &"C:\\path");
+    check_str(&mut c, &"toml multiline", toml_path_str(&sdoc, &"multi"), &"line1\nline2");
+    check_str(&mut c, &"toml multiline literal", toml_path_str(&sdoc, &"multi_lit"), &"raw \\ text");
+    check_str(&mut c, &"toml line ending backslash", toml_path_str(&sdoc, &"joined"), &"one two");
+    check_int(&mut c, &"toml quoted key", toml_path_int(&sdoc, &"quoted key"), 7);
+    check_int(&mut c, &"toml dotted", toml_path_int(&sdoc, &"dotted.key"), 8);
+    check_int(&mut c, &"toml dotted sibling", toml_path_int(&sdoc, &"dotted.other"), 9);
+
+    // Super-tables defined afterwards are fine.
+    check(&mut c, &"toml supertable later", toml_is_valid(&"[x.y.z]\na = 1\n[x]\nb = 2\n"));
+    check(&mut c, &"toml array comments", toml_is_valid(&"a = [\n 1, # one\n 2,\n]\n"));
+    check(&mut c, &"toml inf nan", toml_is_valid(&"a = inf\nb = -inf\nc = nan\nd = +nan\n"));
+    check(&mut c, &"toml int min", toml_is_valid(&"a = -9223372036854775808\n"));
+
+    // Invalid documents (tomllib rejects all of these too).
+    check(&mut c, &"toml dup key", !toml_is_valid(&"a = 1\na = 2\n"));
+    check(&mut c, &"toml dup table", !toml_is_valid(&"[a]\nb = 1\n[a]\nc = 2\n"));
+    check(&mut c, &"toml dotted then header", !toml_is_valid(&"a.b = 1\n[a]\nc = 2\n"));
+    check(&mut c, &"toml inline extend", !toml_is_valid(&"a = {b = 1}\na.c = 2\n"));
+    check(&mut c, &"toml static vs aot", !toml_is_valid(&"a = []\n[[a]]\nb = 1\n"));
+    check(&mut c, &"toml leading zero", !toml_is_valid(&"a = 0123\n"));
+    check(&mut c, &"toml bad underscore", !toml_is_valid(&"a = 1__2\n"));
+    check(&mut c, &"toml trailing underscore", !toml_is_valid(&"a = 1_\n"));
+    check(&mut c, &"toml bare word", !toml_is_valid(&"a = hello\n"));
+    check(&mut c, &"toml missing value", !toml_is_valid(&"a =\n"));
+    check(&mut c, &"toml bad date", !toml_is_valid(&"a = 2023-02-29\n"));
+    check(&mut c, &"toml leap date ok", toml_is_valid(&"a = 2024-02-29\n"));
+    check(&mut c, &"toml bad time", !toml_is_valid(&"a = 24:00:00\n"));
+    check(&mut c, &"toml int overflow", !toml_is_valid(&"a = 9223372036854775808\n"));
+    check(&mut c, &"toml inline trailing comma", !toml_is_valid(&"a = {b = 1,}\n"));
+    check(&mut c, &"toml inline newline", !toml_is_valid(&"a = {b = 1,\nc = 2}\n"));
+    check(&mut c, &"toml unterminated string", !toml_is_valid(&"a = \"x\n"));
+    check(&mut c, &"toml bad escape", !toml_is_valid(&"a = \"\\q\"\n"));
+    check(&mut c, &"toml array missing comma", !toml_is_valid(&"a = [1 2]\n"));
+
+    // Serializer round-trip: parse(stringify(parse(doc))) == parse(doc).
+    let rendered = toml_stringify(&doc);
+    check(&mut c, &"toml rendered valid", toml_is_valid(&rendered));
+    let reparsed = toml_doc(&rendered);
+    check(&mut c, &"toml round trip equal", toml_deep_equal(&doc, &reparsed));
+    // Builder API.
+    var built = toml_table();
+    toml_table_put(&mut built, &"name", toml_string(&"yev"));
+    toml_table_put(&mut built, &"version", toml_integer(3));
+    check_str(&mut c, &"toml built render", toml_stringify(&built), &"name = \"yev\"\nversion = 3\n");
+
+    // ---- XML ----
+    let xml_text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        + "<root a=\"1&amp;2\" b='x'>hi <b>bold</b> tail"
+        + "<![CDATA[<raw>&]]><!-- note --><?pi data?>"
+        + "<empty/></root>";
+    check(&mut c, &"xml valid", xml_is_valid(&xml_text));
+    var root = xml_element(&"none");
+    match xml_parse(&xml_text) {
+        Ok(v) => { root = v; },
+        Err(e) => { root = xml_element(&"error"); }
+    };
+    check_str(&mut c, &"xml root name", root.name.slice(0, root.name.len()), &"root");
+    check_str(&mut c, &"xml attr entity", match xml_attr(&root, &"a") { Some(v) => v, None => "<none>" }, &"1&2");
+    check_str(&mut c, &"xml text content", xml_text_content(&root), &"hi bold tail<raw>&");
+    check_int(&mut c, &"xml child elements", xml_child_elements(&root).len(), 2);
+    check_int(&mut c, &"xml find b", xml_find_all(&root, &"b").len(), 1);
+    check_str(&mut c, &"xml serialize", xml_serialize(&root),
+        &"<root a=\"1&amp;2\" b=\"x\">hi <b>bold</b> tail<![CDATA[<raw>&]]><!-- note --><?pi data?><empty/></root>");
+    // Round-trip through the serializer.
+    var root2 = xml_element(&"none");
+    match xml_parse(&xml_serialize(&root)) {
+        Ok(v) => { root2 = v; },
+        Err(e) => { root2 = xml_element(&"error"); }
+    };
+    check_str(&mut c, &"xml round trip", xml_serialize(&root2), &xml_serialize(&root));
+
+    check_str(&mut c, &"xml char refs", xml_text_content(&match xml_parse(&"<a>&#65;&#x42;&#x1F600;</a>") { Ok(v) => v, Err(e) => xml_element(&"x") }), &"AB😀");
+    check_str(&mut c, &"xml attr ws normalise", match xml_attr(&match xml_parse(&"<a b=\"x\ty\nz\"/>") { Ok(v) => v, Err(e) => xml_element(&"x") }, &"b") { Some(v) => v, None => "<none>" }, &"x y z");
+    check_str(&mut c, &"xml attr char ref kept", match xml_attr(&match xml_parse(&"<a b=\"x&#9;y\"/>") { Ok(v) => v, Err(e) => xml_element(&"x") }, &"b") { Some(v) => v, None => "<none>" }, &"x\ty");
+    check(&mut c, &"xml doctype plain", xml_is_valid(&"<!DOCTYPE root><root/>"));
+    check(&mut c, &"xml namespace name", xml_is_valid(&"<ns:root xmlns:ns=\"urn:x\"><ns:child/></ns:root>"));
+    check(&mut c, &"xml crlf text", xml_is_valid(&"<a>x\r\ny</a>"));
+
+    // Invalid XML (ElementTree rejects these too, except the DTD
+    // entity case which ElementTree also rejects as undefined).
+    check(&mut c, &"xml mismatched", !xml_is_valid(&"<a><b></a>"));
+    check(&mut c, &"xml unclosed", !xml_is_valid(&"<a>"));
+    check(&mut c, &"xml two roots", !xml_is_valid(&"<a/><b/>"));
+    check(&mut c, &"xml text outside root", !xml_is_valid(&"hello<a/>"));
+    check(&mut c, &"xml dup attr", !xml_is_valid(&"<a b=\"1\" b=\"2\"/>"));
+    check(&mut c, &"xml unquoted attr", !xml_is_valid(&"<a b=1/>"));
+    check(&mut c, &"xml lt in attr", !xml_is_valid(&"<a b=\"<\"/>"));
+    check(&mut c, &"xml undefined entity", !xml_is_valid(&"<a>&xxe;</a>"));
+    check(&mut c, &"xml dtd entity rejected", !xml_is_valid(&"<!DOCTYPE a [<!ENTITY x \"y\">]><a>&x;</a>"));
+    check(&mut c, &"xml bad comment", !xml_is_valid(&"<a><!-- x -- y --></a>"));
+    check(&mut c, &"xml cdata close in text", !xml_is_valid(&"<a>]]></a>"));
+    check(&mut c, &"xml bad char ref", !xml_is_valid(&"<a>&#0;</a>"));
+    check(&mut c, &"xml surrogate ref", !xml_is_valid(&"<a>&#xD800;</a>"));
+    check(&mut c, &"xml empty", !xml_is_valid(&""));
+    check(&mut c, &"xml bad name", !xml_is_valid(&"<1a/>"));
+
+    // Builder + escaping.
+    var built_xml = xml_element(&"note");
+    xml_set_attr(&mut built_xml, &"id", &"a\"b");
+    xml_append_child(&mut built_xml, xml_text_node(&"1 < 2 & 3 > 2"));
+    check_str(&mut c, &"xml built", xml_serialize(&built_xml),
+        &"<note id=\"a&quot;b\">1 &lt; 2 &amp; 3 &gt; 2</note>");
+    check_str(&mut c, &"xml escape text", xml_escape_text(&"<a>&"), &"&lt;a&gt;&amp;");
+
+    print("toml_xml: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

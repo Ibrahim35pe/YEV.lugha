@@ -799,3 +799,131 @@ fn encoding_rot13(s: &String) -> String {
     }
     return encoding_join_pieces(pieces);
 }
+
+// ---------- Base58 (auto-std wave) ----------
+// Bitcoin alphabet base58. Leading zero bytes encode as leading
+// '1' characters. Decoding rejects characters outside the alphabet
+// (including '0', 'O', 'I', 'l'). Matches the well-known test
+// vectors, e.g. "Hello World!" <-> "2NEpo7TZRRrLZSi2U".
+fn encoding_base58_alphabet() -> String {
+    return "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+}
+fn base58_encode_bytes(bytes: &List<Int>) -> Option<String> {
+    if !encoding_bytes_valid(bytes) {
+        return Option::None;
+    }
+    let alphabet = encoding_base58_alphabet();
+    var leading_zeros = 0;
+    while leading_zeros < bytes.len() && bytes[leading_zeros] == 0 {
+        leading_zeros = leading_zeros + 1;
+    }
+    // Repeated division of the big-endian byte array by 58.
+    var work: List<Int> = [];
+    var i = leading_zeros;
+    while i < bytes.len() {
+        work.push(bytes[i]);
+        i = i + 1;
+    }
+    var rev = "";
+    while work.len() > 0 {
+        var remainder = 0;
+        var next: List<Int> = [];
+        var j = 0;
+        while j < work.len() {
+            let cur = remainder * 256 + work[j];
+            let q = cur / 58;
+            remainder = cur % 58;
+            if next.len() > 0 || q > 0 {
+                next.push(q);
+            }
+            j = j + 1;
+        }
+        rev = rev + alphabet.slice(remainder, remainder + 1);
+        work = next;
+    }
+    var out = "";
+    var z = 0;
+    while z < leading_zeros {
+        out = out + "1";
+        z = z + 1;
+    }
+    var k = rev.len() - 1;
+    while k >= 0 {
+        out = out + rev.slice(k, k + 1);
+        k = k - 1;
+    }
+    return Option::Some(out);
+}
+fn base58_encode(s: &String) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return match base58_encode_bytes(&bytes) {
+        Some(v) => v,
+        None => ""
+    };
+}
+fn base58_decode_bytes(s: &String) -> Option<List<Int>> {
+    let alphabet = encoding_base58_alphabet();
+    var leading_ones = 0;
+    while leading_ones < s.len() && s.byte_at(leading_ones) == 49 {
+        leading_ones = leading_ones + 1;
+    }
+    // Accumulate into a big-endian byte array: value = value*58 + d.
+    var bytes: List<Int> = [];
+    var i = leading_ones;
+    while i < s.len() {
+        var digit = 0 - 1;
+        var j = 0;
+        while j < alphabet.len() {
+            if alphabet.byte_at(j) == s.byte_at(i) {
+                digit = j;
+            }
+            j = j + 1;
+        }
+        if digit < 0 {
+            return Option::None;
+        }
+        var carry = digit;
+        var k = bytes.len() - 1;
+        while k >= 0 {
+            let cur = bytes[k] * 58 + carry;
+            bytes[k] = cur % 256;
+            carry = cur / 256;
+            k = k - 1;
+        }
+        while carry > 0 {
+            // Prepend one byte.
+            var next: List<Int> = [carry % 256];
+            var m = 0;
+            while m < bytes.len() {
+                next.push(bytes[m]);
+                m = m + 1;
+            }
+            bytes = next;
+            carry = carry / 256;
+        }
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    var z = 0;
+    while z < leading_ones {
+        out.push(0);
+        z = z + 1;
+    }
+    var t = 0;
+    while t < bytes.len() {
+        out.push(bytes[t]);
+        t = t + 1;
+    }
+    return Option::Some(out);
+}
+fn base58_decode(s: &String) -> Option<String> {
+    return match base58_decode_bytes(s) {
+        Some(bytes) => encoding_bytes_to_string(&bytes),
+        None => Option::None
+    };
+}

@@ -1,0 +1,1265 @@
+// YEV MQTT engine (written in YEV): MQTT 3.1.1 (OASIS) client
+// over the TCP syscalls -- real wire format, not a stub.
+//
+// Codec layer: remaining-length varint, UTF-8 string fields,
+// CONNECT (clean session, keep-alive, username/password, last
+// will), CONNACK, PUBLISH at QoS 0/1/2 with DUP/RETAIN,
+// PUBACK/PUBREC/PUBREL/PUBCOMP, SUBSCRIBE/SUBACK,
+// UNSUBSCRIBE/UNSUBACK, PINGREQ/PINGRESP, DISCONNECT, topic
+// filter validation and matching ("+"/"#").
+//
+// Connection layer: mqtt_connect runs the CONNECT/CONNACK
+// handshake; mqtt_publish completes the QoS 1 (PUBACK) and QoS 2
+// (PUBREC -> PUBREL -> PUBCOMP) flows; mqtt_subscribe waits for
+// SUBACK; mqtt_recv_message answers inbound QoS 1 with PUBACK
+// and QoS 2 with PUBREC/PUBCOMP. Publishes that arrive while
+// waiting for an acknowledgement are queued in the connection's
+// inbox and delivered by the next mqtt_recv_message, never
+// dropped.
+//
+// Honest limits: MQTT 3.1.1 only (no MQTT 5 properties), no TLS
+// (mqtts:// needs a TLS stack this runtime does not have), and
+// no background keep-alive thread -- the caller must call
+// mqtt_ping within the negotiated keep-alive interval, exactly
+// as with any single-threaded client. tcp_connect only reaches
+// "localhost" or a dotted IPv4 literal (see std/dns.yev).
+
+const MQTT_CONNECT: Int = 1;
+const MQTT_CONNACK: Int = 2;
+const MQTT_PUBLISH: Int = 3;
+const MQTT_PUBACK: Int = 4;
+const MQTT_PUBREC: Int = 5;
+const MQTT_PUBREL: Int = 6;
+const MQTT_PUBCOMP: Int = 7;
+const MQTT_SUBSCRIBE: Int = 8;
+const MQTT_SUBACK: Int = 9;
+const MQTT_UNSUBSCRIBE: Int = 10;
+const MQTT_UNSUBACK: Int = 11;
+const MQTT_PINGREQ: Int = 12;
+const MQTT_PINGRESP: Int = 13;
+const MQTT_DISCONNECT: Int = 14;
+
+const MQTT_MAX_REMAINING: Int = 268435455;
+const MQTT_MAX_PACKET: Int = 16777216;
+
+fn mqtt_join_pieces(parts: &List<String>) -> String {
+    var cur: List<String> = [];
+    var i = 0;
+    while i < parts.len() {
+        cur.push(parts[i].slice(0, parts[i].len()));
+        i = i + 1;
+    }
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn mqtt_u16be(value: Int) -> String {
+    return byte_string((value >> 8) & 255)
+        + byte_string(value & 255);
+}
+fn mqtt_read_u16(data: &String, offset: Int) -> Int {
+    return (data.byte_at(offset) << 8) + data.byte_at(offset + 1);
+}
+
+// Remaining Length varint (MQTT 3.1.1 section 2.2.3): 7 bits
+// per byte, little-endian groups, at most 4 bytes. "" when the
+// value cannot be represented.
+fn mqtt_encode_remaining_length(value: Int) -> String {
+    if value < 0 || value > MQTT_MAX_REMAINING {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var rest = value;
+    var done = false;
+    while !done {
+        var digit = rest % 128;
+        rest = rest / 128;
+        if rest > 0 {
+            digit = digit + 128;
+        } else {
+            done = true;
+        }
+        pieces.push(byte_string(digit));
+    }
+    return mqtt_join_pieces(&pieces);
+}
+// (value, bytes used). value -1 = incomplete (read more),
+// -2 = malformed (continuation past the 4th byte).
+fn mqtt_decode_remaining_length(data: &String,
+                                offset: Int) -> (Int, Int) {
+    var value = 0;
+    var multiplier = 1;
+    var i = 0;
+    while i < 4 {
+        if offset + i >= data.len() {
+            return (0 - 1, 0);
+        }
+        let digit = data.byte_at(offset + i);
+        value = value + (digit & 127) * multiplier;
+        if (digit & 128) == 0 {
+            return (value, i + 1);
+        }
+        multiplier = multiplier * 128;
+        i = i + 1;
+    }
+    return (0 - 2, 0);
+}
+
+// Well-formed UTF-8 without U+0000 and without the U+FEFF byte
+// order mark, as MQTT string fields require (section 1.5.3).
+fn mqtt_utf8_valid(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 0 {
+            return false;
+        }
+        if b < 128 {
+            i = i + 1;
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= s.len()
+                || (s.byte_at(i + 1) & 192) != 128 {
+                return false;
+            }
+            i = i + 2;
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= s.len()
+                || (s.byte_at(i + 1) & 192) != 128
+                || (s.byte_at(i + 2) & 192) != 128 {
+                return false;
+            }
+            // Overlong forms and UTF-16 surrogates.
+            if b == 224 && s.byte_at(i + 1) < 160 {
+                return false;
+            }
+            if b == 237 && s.byte_at(i + 1) >= 160 {
+                return false;
+            }
+            if b == 239 && s.byte_at(i + 1) == 187
+                && s.byte_at(i + 2) == 191 {
+                return false;
+            }
+            i = i + 3;
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= s.len()
+                || (s.byte_at(i + 1) & 192) != 128
+                || (s.byte_at(i + 2) & 192) != 128
+                || (s.byte_at(i + 3) & 192) != 128 {
+                return false;
+            }
+            if b == 240 && s.byte_at(i + 1) < 144 {
+                return false;
+            }
+            if b == 244 && s.byte_at(i + 1) >= 144 {
+                return false;
+            }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+// Two-byte length + UTF-8 bytes. "" when unrepresentable.
+fn mqtt_encode_utf8_field(s: &String) -> String {
+    if s.len() > 65535 || !mqtt_utf8_valid(s) {
+        return "";
+    }
+    return mqtt_u16be(s.len()) + s.slice(0, s.len());
+}
+// (text, offset just past the field); offset -1 when the field
+// is truncated or not valid MQTT UTF-8.
+fn mqtt_read_utf8_field(data: &String,
+                        offset: Int) -> (String, Int) {
+    if offset < 0 || offset + 2 > data.len() {
+        return ("", 0 - 1);
+    }
+    let length = mqtt_read_u16(data, offset);
+    if offset + 2 + length > data.len() {
+        return ("", 0 - 1);
+    }
+    let text = data.slice(offset + 2, offset + 2 + length);
+    if !mqtt_utf8_valid(&text) {
+        return ("", 0 - 1);
+    }
+    return (text, offset + 2 + length);
+}
+
+// A topic name for PUBLISH: non-empty, no wildcards, no NUL,
+// valid UTF-8 (section 4.7.1).
+fn mqtt_validate_publish_topic(topic: &String) -> Bool {
+    if topic.len() == 0 || topic.len() > 65535
+        || !mqtt_utf8_valid(topic) {
+        return false;
+    }
+    var i = 0;
+    while i < topic.len() {
+        let b = topic.byte_at(i);
+        if b == 35 || b == 43 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// A topic filter for SUBSCRIBE: "#" only as the whole last
+// level, "+" only as a whole level (section 4.7.1).
+fn mqtt_validate_topic_filter(filter: &String) -> Bool {
+    if filter.len() == 0 || filter.len() > 65535
+        || !mqtt_utf8_valid(filter) {
+        return false;
+    }
+    var level_start = 0;
+    var i = 0;
+    while i <= filter.len() {
+        if i == filter.len() || filter.byte_at(i) == 47 {
+            let level_len = i - level_start;
+            var j = level_start;
+            while j < i {
+                let b = filter.byte_at(j);
+                if b == 35 {
+                    // "#" must be alone and last.
+                    if level_len != 1 || i != filter.len() {
+                        return false;
+                    }
+                }
+                if b == 43 && level_len != 1 {
+                    return false;
+                }
+                j = j + 1;
+            }
+            level_start = i + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn mqtt_split_levels(topic: &String) -> List<String> {
+    var levels: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= topic.len() {
+        if i == topic.len() || topic.byte_at(i) == 47 {
+            levels.push(topic.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return levels;
+}
+// Does `topic` match `filter`? "#" also matches its parent
+// level ("sport/#" matches "sport"); a filter not starting
+// with "$" never matches a "$"-topic (section 4.7.2).
+fn mqtt_topic_matches(filter: &String, topic: &String) -> Bool {
+    if !mqtt_validate_topic_filter(filter)
+        || !mqtt_validate_publish_topic(topic) {
+        return false;
+    }
+    if topic.byte_at(0) == 36 && filter.byte_at(0) != 36 {
+        return false;
+    }
+    let f_levels = mqtt_split_levels(filter);
+    let t_levels = mqtt_split_levels(topic);
+    var i = 0;
+    while i < f_levels.len() {
+        if &f_levels[i] == &"#" {
+            return true;
+        }
+        if i >= t_levels.len() {
+            return false;
+        }
+        if &f_levels[i] != &"+"
+            && &f_levels[i] != &t_levels[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return f_levels.len() == t_levels.len();
+}
+
+// One decoded packet. `complete` false with error "" means the
+// buffer holds a prefix: read more and retry. `body` is the
+// variable header + payload; `consumed` is the whole packet's
+// byte count so pipelined packets decode one after another.
+struct MqttPacket {
+    ok: Bool,
+    complete: Bool,
+    error: String,
+    packet_type: Int,
+    flags: Int,
+    body: String,
+    consumed: Int
+}
+fn mqtt_packet_incomplete() -> MqttPacket {
+    return MqttPacket {
+        ok: false, complete: false, error: "", packet_type: 0,
+        flags: 0, body: "", consumed: 0
+    };
+}
+fn mqtt_packet_error(message: &String) -> MqttPacket {
+    return MqttPacket {
+        ok: false, complete: true,
+        error: message.slice(0, message.len()),
+        packet_type: 0, flags: 0, body: "", consumed: 0
+    };
+}
+fn mqtt_packet_type_name(packet_type: Int) -> String {
+    if packet_type == 1 { return "CONNECT"; }
+    if packet_type == 2 { return "CONNACK"; }
+    if packet_type == 3 { return "PUBLISH"; }
+    if packet_type == 4 { return "PUBACK"; }
+    if packet_type == 5 { return "PUBREC"; }
+    if packet_type == 6 { return "PUBREL"; }
+    if packet_type == 7 { return "PUBCOMP"; }
+    if packet_type == 8 { return "SUBSCRIBE"; }
+    if packet_type == 9 { return "SUBACK"; }
+    if packet_type == 10 { return "UNSUBSCRIBE"; }
+    if packet_type == 11 { return "UNSUBACK"; }
+    if packet_type == 12 { return "PINGREQ"; }
+    if packet_type == 13 { return "PINGRESP"; }
+    if packet_type == 14 { return "DISCONNECT"; }
+    return "RESERVED";
+}
+// Fixed-header flag rules (section 2.2.2): PUBREL, SUBSCRIBE
+// and UNSUBSCRIBE must carry 0010; every type except PUBLISH
+// must carry 0000; PUBLISH QoS bits must not be 11.
+fn mqtt_flags_valid(packet_type: Int, flags: Int) -> Bool {
+    if packet_type < 1 || packet_type > 14
+        || flags < 0 || flags > 15 {
+        return false;
+    }
+    if packet_type == MQTT_PUBLISH {
+        return ((flags >> 1) & 3) != 3;
+    }
+    if packet_type == MQTT_PUBREL
+        || packet_type == MQTT_SUBSCRIBE
+        || packet_type == MQTT_UNSUBSCRIBE {
+        return flags == 2;
+    }
+    return flags == 0;
+}
+// Assemble a packet from type, flags and body. "" when the
+// combination is not legal MQTT.
+fn mqtt_build_packet(packet_type: Int, flags: Int,
+                     body: &String) -> String {
+    if !mqtt_flags_valid(packet_type, flags)
+        || body.len() > MQTT_MAX_REMAINING {
+        return "";
+    }
+    return byte_string((packet_type << 4) + flags)
+        + mqtt_encode_remaining_length(body.len())
+        + body.slice(0, body.len());
+}
+fn mqtt_decode_packet(data: &String) -> MqttPacket {
+    if data.len() < 2 {
+        return mqtt_packet_incomplete();
+    }
+    let packet_type = data.byte_at(0) >> 4;
+    let flags = data.byte_at(0) & 15;
+    if !mqtt_flags_valid(packet_type, flags) {
+        return mqtt_packet_error(&"invalid packet type or flags");
+    }
+    let (remaining, length_bytes) =
+        mqtt_decode_remaining_length(data, 1);
+    if remaining == 0 - 1 {
+        return mqtt_packet_incomplete();
+    }
+    if remaining == 0 - 2 {
+        return mqtt_packet_error(&"malformed remaining length");
+    }
+    if remaining > MQTT_MAX_PACKET {
+        return mqtt_packet_error(&"packet too large");
+    }
+    let header_len = 1 + length_bytes;
+    if data.len() < header_len + remaining {
+        return mqtt_packet_incomplete();
+    }
+    return MqttPacket {
+        ok: true, complete: true, error: "",
+        packet_type: packet_type, flags: flags,
+        body: data.slice(header_len, header_len + remaining),
+        consumed: header_len + remaining
+    };
+}
+
+// ---- CONNECT / CONNACK ----
+
+struct MqttConnectOptions {
+    client_id: String,
+    clean_session: Bool,
+    keep_alive: Int,
+    username: String,
+    password: String,
+    will_topic: String,
+    will_payload: String,
+    will_qos: Int,
+    will_retain: Bool
+}
+fn mqtt_connect_options(client_id: &String) -> MqttConnectOptions {
+    return MqttConnectOptions {
+        client_id: client_id.slice(0, client_id.len()),
+        clean_session: true, keep_alive: 60,
+        username: "", password: "",
+        will_topic: "", will_payload: "",
+        will_qos: 0, will_retain: false
+    };
+}
+// CONNECT packet for MQTT 3.1.1, "" when the options are not
+// legal (empty client id without clean session, password
+// without username, bad will topic/QoS, keep-alive range).
+fn mqtt_connect_packet(options: &MqttConnectOptions) -> String {
+    if options.keep_alive < 0 || options.keep_alive > 65535 {
+        return "";
+    }
+    if options.client_id.len() == 0 && !options.clean_session {
+        return "";
+    }
+    if options.password.len() > 0
+        && options.username.len() == 0 {
+        return "";
+    }
+    let has_will = options.will_topic.len() > 0;
+    if has_will
+        && (!mqtt_validate_publish_topic(&options.will_topic)
+            || options.will_qos < 0 || options.will_qos > 2
+            || options.will_payload.len() > 65535) {
+        return "";
+    }
+    if !has_will && (options.will_qos != 0
+        || options.will_retain
+        || options.will_payload.len() > 0) {
+        return "";
+    }
+    var connect_flags = 0;
+    if options.username.len() > 0 {
+        connect_flags = connect_flags + 128;
+    }
+    if options.password.len() > 0 {
+        connect_flags = connect_flags + 64;
+    }
+    if has_will {
+        connect_flags = connect_flags + 4
+            + (options.will_qos << 3);
+        if options.will_retain {
+            connect_flags = connect_flags + 32;
+        }
+    }
+    if options.clean_session {
+        connect_flags = connect_flags + 2;
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_encode_utf8_field(&"MQTT"));
+    pieces.push(byte_string(4));
+    pieces.push(byte_string(connect_flags));
+    pieces.push(mqtt_u16be(options.keep_alive));
+    let id_field = mqtt_encode_utf8_field(&options.client_id);
+    if id_field.len() == 0 && options.client_id.len() > 0 {
+        return "";
+    }
+    // An empty client id still needs its two length bytes.
+    if options.client_id.len() == 0 {
+        pieces.push(mqtt_u16be(0));
+    } else {
+        pieces.push(id_field.slice(0, id_field.len()));
+    }
+    if has_will {
+        pieces.push(mqtt_encode_utf8_field(&options.will_topic));
+        pieces.push(mqtt_u16be(options.will_payload.len())
+            + options.will_payload.slice(
+                0, options.will_payload.len()));
+    }
+    if options.username.len() > 0 {
+        let field = mqtt_encode_utf8_field(&options.username);
+        if field.len() == 0 {
+            return "";
+        }
+        pieces.push(field.slice(0, field.len()));
+    }
+    if options.password.len() > 0 {
+        if options.password.len() > 65535 {
+            return "";
+        }
+        pieces.push(mqtt_u16be(options.password.len())
+            + options.password.slice(0, options.password.len()));
+    }
+    return mqtt_build_packet(MQTT_CONNECT, 0,
+        &mqtt_join_pieces(&pieces));
+}
+struct MqttConnack {
+    ok: Bool,
+    error: String,
+    session_present: Bool,
+    return_code: Int
+}
+fn mqtt_connack_return_name(return_code: Int) -> String {
+    if return_code == 0 { return "accepted"; }
+    if return_code == 1 {
+        return "unacceptable protocol version";
+    }
+    if return_code == 2 { return "identifier rejected"; }
+    if return_code == 3 { return "server unavailable"; }
+    if return_code == 4 { return "bad username or password"; }
+    if return_code == 5 { return "not authorized"; }
+    return "reserved return code";
+}
+fn mqtt_parse_connack(packet: &MqttPacket) -> MqttConnack {
+    if !packet.ok || packet.packet_type != MQTT_CONNACK
+        || packet.body.len() != 2 {
+        return MqttConnack {
+            ok: false, error: "not a CONNACK packet",
+            session_present: false, return_code: 0 - 1
+        };
+    }
+    let ack_flags = packet.body.byte_at(0);
+    let return_code = packet.body.byte_at(1);
+    if (ack_flags & 254) != 0 || return_code > 5
+        || (return_code != 0 && ack_flags != 0) {
+        return MqttConnack {
+            ok: false, error: "malformed CONNACK",
+            session_present: false, return_code: return_code
+        };
+    }
+    return MqttConnack {
+        ok: true, error: "",
+        session_present: ack_flags == 1,
+        return_code: return_code
+    };
+}
+
+// ---- PUBLISH and its acknowledgements ----
+
+struct MqttMessage {
+    topic: String,
+    payload: String,
+    qos: Int,
+    retain: Bool,
+    dup: Bool,
+    packet_id: Int
+}
+fn mqtt_clone_message(message: &MqttMessage) -> MqttMessage {
+    return MqttMessage {
+        topic: message.topic.slice(0, message.topic.len()),
+        payload: message.payload.slice(0, message.payload.len()),
+        qos: message.qos, retain: message.retain,
+        dup: message.dup, packet_id: message.packet_id
+    };
+}
+fn mqtt_empty_message() -> MqttMessage {
+    return MqttMessage {
+        topic: "", payload: "", qos: 0, retain: false,
+        dup: false, packet_id: 0
+    };
+}
+// PUBLISH packet. packet_id must be 1..65535 for QoS 1/2 and
+// is ignored (must be 0) for QoS 0. "" when illegal.
+fn mqtt_publish_packet(topic: &String, payload: &String,
+                       qos: Int, retain: Bool, dup: Bool,
+                       packet_id: Int) -> String {
+    if !mqtt_validate_publish_topic(topic)
+        || qos < 0 || qos > 2 {
+        return "";
+    }
+    if qos == 0 && packet_id != 0 {
+        return "";
+    }
+    if qos > 0 && (packet_id < 1 || packet_id > 65535) {
+        return "";
+    }
+    if qos == 0 && dup {
+        return "";
+    }
+    var flags = qos << 1;
+    if dup {
+        flags = flags + 8;
+    }
+    if retain {
+        flags = flags + 1;
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_encode_utf8_field(topic));
+    if qos > 0 {
+        pieces.push(mqtt_u16be(packet_id));
+    }
+    pieces.push(payload.slice(0, payload.len()));
+    return mqtt_build_packet(MQTT_PUBLISH, flags,
+        &mqtt_join_pieces(&pieces));
+}
+struct MqttParsedPublish {
+    ok: Bool,
+    error: String,
+    message: MqttMessage
+}
+fn mqtt_parse_publish(packet: &MqttPacket) -> MqttParsedPublish {
+    if !packet.ok || packet.packet_type != MQTT_PUBLISH {
+        return MqttParsedPublish {
+            ok: false, error: "not a PUBLISH packet",
+            message: mqtt_empty_message()
+        };
+    }
+    let qos = (packet.flags >> 1) & 3;
+    let (topic, after_topic) =
+        mqtt_read_utf8_field(&packet.body, 0);
+    if after_topic < 0
+        || !mqtt_validate_publish_topic(&topic) {
+        return MqttParsedPublish {
+            ok: false, error: "bad PUBLISH topic",
+            message: mqtt_empty_message()
+        };
+    }
+    var offset = after_topic;
+    var packet_id = 0;
+    if qos > 0 {
+        if offset + 2 > packet.body.len() {
+            return MqttParsedPublish {
+                ok: false, error: "truncated PUBLISH packet id",
+                message: mqtt_empty_message()
+            };
+        }
+        packet_id = mqtt_read_u16(&packet.body, offset);
+        if packet_id == 0 {
+            return MqttParsedPublish {
+                ok: false, error: "zero PUBLISH packet id",
+                message: mqtt_empty_message()
+            };
+        }
+        offset = offset + 2;
+    }
+    return MqttParsedPublish {
+        ok: true, error: "",
+        message: MqttMessage {
+            topic: topic,
+            payload: packet.body.slice(offset, packet.body.len()),
+            qos: qos,
+            retain: (packet.flags & 1) != 0,
+            dup: (packet.flags & 8) != 0,
+            packet_id: packet_id
+        }
+    };
+}
+// PUBACK / PUBREC / PUBREL / PUBCOMP / UNSUBACK packet.
+fn mqtt_ack_packet(packet_type: Int, packet_id: Int) -> String {
+    if packet_id < 1 || packet_id > 65535 {
+        return "";
+    }
+    if packet_type != MQTT_PUBACK && packet_type != MQTT_PUBREC
+        && packet_type != MQTT_PUBREL
+        && packet_type != MQTT_PUBCOMP
+        && packet_type != MQTT_UNSUBACK {
+        return "";
+    }
+    let flags = if packet_type == MQTT_PUBREL { 2 } else { 0 };
+    return mqtt_build_packet(packet_type, flags,
+        &mqtt_u16be(packet_id));
+}
+// Packet identifier of an acknowledgement packet, -1 when the
+// packet is not a well-formed two-byte acknowledgement.
+fn mqtt_parse_packet_id(packet: &MqttPacket) -> Int {
+    if !packet.ok || packet.body.len() != 2 {
+        return 0 - 1;
+    }
+    let packet_id = mqtt_read_u16(&packet.body, 0);
+    if packet_id == 0 {
+        return 0 - 1;
+    }
+    return packet_id;
+}
+
+// ---- SUBSCRIBE / UNSUBSCRIBE ----
+
+fn mqtt_subscribe_packet(packet_id: Int,
+                         filters: &List<String>,
+                         qoses: &List<Int>) -> String {
+    if packet_id < 1 || packet_id > 65535
+        || filters.len() == 0
+        || filters.len() != qoses.len() {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_u16be(packet_id));
+    var i = 0;
+    while i < filters.len() {
+        if !mqtt_validate_topic_filter(&filters[i])
+            || qoses[i] < 0 || qoses[i] > 2 {
+            return "";
+        }
+        pieces.push(mqtt_encode_utf8_field(&filters[i]));
+        pieces.push(byte_string(qoses[i]));
+        i = i + 1;
+    }
+    return mqtt_build_packet(MQTT_SUBSCRIBE, 2,
+        &mqtt_join_pieces(&pieces));
+}
+fn mqtt_unsubscribe_packet(packet_id: Int,
+                           filters: &List<String>) -> String {
+    if packet_id < 1 || packet_id > 65535
+        || filters.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_u16be(packet_id));
+    var i = 0;
+    while i < filters.len() {
+        if !mqtt_validate_topic_filter(&filters[i]) {
+            return "";
+        }
+        pieces.push(mqtt_encode_utf8_field(&filters[i]));
+        i = i + 1;
+    }
+    return mqtt_build_packet(MQTT_UNSUBSCRIBE, 2,
+        &mqtt_join_pieces(&pieces));
+}
+struct MqttSuback {
+    ok: Bool,
+    error: String,
+    packet_id: Int,
+    granted: List<Int>
+}
+// Granted QoS per filter: 0, 1, 2, or 128 for failure.
+fn mqtt_parse_suback(packet: &MqttPacket) -> MqttSuback {
+    if !packet.ok || packet.packet_type != MQTT_SUBACK
+        || packet.body.len() < 3 {
+        return MqttSuback {
+            ok: false, error: "not a SUBACK packet",
+            packet_id: 0 - 1, granted: []
+        };
+    }
+    let packet_id = mqtt_read_u16(&packet.body, 0);
+    if packet_id == 0 {
+        return MqttSuback {
+            ok: false, error: "zero SUBACK packet id",
+            packet_id: 0 - 1, granted: []
+        };
+    }
+    var granted: List<Int> = [];
+    var i = 2;
+    while i < packet.body.len() {
+        let code = packet.body.byte_at(i);
+        if code > 2 && code != 128 {
+            return MqttSuback {
+                ok: false, error: "bad SUBACK return code",
+                packet_id: packet_id, granted: []
+            };
+        }
+        granted.push(code);
+        i = i + 1;
+    }
+    return MqttSuback {
+        ok: true, error: "", packet_id: packet_id,
+        granted: granted
+    };
+}
+fn mqtt_pingreq_packet() -> String {
+    return mqtt_build_packet(MQTT_PINGREQ, 0, &"");
+}
+fn mqtt_pingresp_packet() -> String {
+    return mqtt_build_packet(MQTT_PINGRESP, 0, &"");
+}
+fn mqtt_disconnect_packet() -> String {
+    return mqtt_build_packet(MQTT_DISCONNECT, 0, &"");
+}
+
+// ---- connection layer ----
+
+struct MqttConn {
+    fd: Int,
+    buffer: String,
+    closed: Bool,
+    next_packet_id: Int,
+    session_present: Bool,
+    inbox: List<MqttMessage>,
+    last_error: String
+}
+struct MqttConnectResult {
+    ok: Bool,
+    error: String,
+    return_code: Int,
+    conn: MqttConn
+}
+fn mqtt_dead_conn() -> MqttConn {
+    return MqttConn {
+        fd: 0 - 1, buffer: "", closed: true, next_packet_id: 1,
+        session_present: false, inbox: [], last_error: ""
+    };
+}
+fn mqtt_conn_allocate_id(conn: &mut MqttConn) -> Int {
+    let packet_id = conn.next_packet_id;
+    conn.next_packet_id = conn.next_packet_id + 1;
+    if conn.next_packet_id > 65535 {
+        conn.next_packet_id = 1;
+    }
+    return packet_id;
+}
+fn mqtt_conn_send_raw(conn: &mut MqttConn,
+                      bytes: &String) -> Bool {
+    if conn.closed || conn.fd < 0 || bytes.len() == 0 {
+        conn.last_error = "connection closed or empty packet";
+        return false;
+    }
+    if !tcp_send(conn.fd, bytes) {
+        conn.closed = true;
+        conn.last_error = "send failed";
+        return false;
+    }
+    return true;
+}
+// Next packet from the broker, blocking. On failure the
+// returned packet has ok false, complete true and an error;
+// the connection is closed.
+fn mqtt_conn_recv_packet(conn: &mut MqttConn) -> MqttPacket {
+    if conn.closed || conn.fd < 0 {
+        return mqtt_packet_error(&"connection closed");
+    }
+    loop {
+        let packet = mqtt_decode_packet(&conn.buffer);
+        if packet.complete {
+            if packet.ok {
+                conn.buffer = conn.buffer.slice(packet.consumed,
+                    conn.buffer.len());
+            } else {
+                conn.last_error = packet.error.slice(
+                    0, packet.error.len());
+                conn.closed = true;
+                tcp_close(conn.fd);
+                conn.fd = 0 - 1;
+            }
+            return packet;
+        }
+        let chunk: String = tcp_recv(conn.fd);
+        if chunk.len() == 0 {
+            conn.closed = true;
+            tcp_close(conn.fd);
+            conn.fd = 0 - 1;
+            conn.last_error = "broker closed the connection";
+            return mqtt_packet_error(&conn.last_error);
+        }
+        conn.buffer += chunk;
+        if conn.buffer.len() > MQTT_MAX_PACKET + 8 {
+            conn.closed = true;
+            tcp_close(conn.fd);
+            conn.fd = 0 - 1;
+            conn.last_error = "packet too large";
+            return mqtt_packet_error(&conn.last_error);
+        }
+    }
+    return mqtt_packet_error(&"connection closed");
+}
+// Queue an inbound PUBLISH that arrived while waiting for
+// something else, acknowledging QoS 1 at once. QoS 2 inbound
+// during a wait is acknowledged with PUBREC and queued; its
+// PUBREL is answered by mqtt_recv_message's loop or the next
+// wait. False when the packet is not a usable PUBLISH.
+fn mqtt_conn_queue_publish(conn: &mut MqttConn,
+                           packet: &MqttPacket) -> Bool {
+    let parsed = mqtt_parse_publish(packet);
+    if !parsed.ok {
+        conn.last_error = parsed.error.slice(
+            0, parsed.error.len());
+        return false;
+    }
+    if parsed.message.qos == 1 {
+        if !mqtt_conn_send_raw(conn, &mqtt_ack_packet(
+            MQTT_PUBACK, parsed.message.packet_id)) {
+            return false;
+        }
+    }
+    if parsed.message.qos == 2 {
+        if !mqtt_conn_send_raw(conn, &mqtt_ack_packet(
+            MQTT_PUBREC, parsed.message.packet_id)) {
+            return false;
+        }
+    }
+    conn.inbox.push(parsed.message);
+    return true;
+}
+// Wait for one acknowledgement type/id, queueing inbound
+// publishes and answering PUBREL/PINGRESP along the way.
+fn mqtt_conn_wait_ack(conn: &mut MqttConn, want_type: Int,
+                      want_id: Int) -> Bool {
+    loop {
+        let packet = mqtt_conn_recv_packet(conn);
+        if !packet.ok {
+            return false;
+        }
+        if packet.packet_type == MQTT_PUBLISH {
+            if !mqtt_conn_queue_publish(conn, &packet) {
+                return false;
+            }
+        } else if packet.packet_type == want_type
+            && mqtt_parse_packet_id(&packet) == want_id {
+            return true;
+        } else if packet.packet_type == MQTT_PUBREL {
+            let packet_id = mqtt_parse_packet_id(&packet);
+            if packet_id < 0 || !mqtt_conn_send_raw(conn,
+                &mqtt_ack_packet(MQTT_PUBCOMP, packet_id)) {
+                return false;
+            }
+        } else if packet.packet_type == MQTT_PINGRESP {
+            // Liveness only.
+        } else {
+            conn.last_error = "unexpected packet "
+                + mqtt_packet_type_name(packet.packet_type)
+                + " while waiting for "
+                + mqtt_packet_type_name(want_type);
+            return false;
+        }
+    }
+    return false;
+}
+// Connect and run the CONNECT/CONNACK handshake. A refused
+// CONNACK is reported with its return code, not hidden.
+fn mqtt_connect(host: &String, port: Int,
+                options: &MqttConnectOptions) -> MqttConnectResult {
+    let packet = mqtt_connect_packet(options);
+    if packet.len() == 0 {
+        return MqttConnectResult {
+            ok: false, error: "invalid connect options",
+            return_code: 0 - 1, conn: mqtt_dead_conn()
+        };
+    }
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return MqttConnectResult {
+            ok: false, error: "connect failed",
+            return_code: 0 - 1, conn: mqtt_dead_conn()
+        };
+    }
+    var conn = MqttConn {
+        fd: fd, buffer: "", closed: false, next_packet_id: 1,
+        session_present: false, inbox: [], last_error: ""
+    };
+    if !mqtt_conn_send_raw(&mut conn, &packet) {
+        tcp_close(fd);
+        return MqttConnectResult {
+            ok: false, error: "send failed",
+            return_code: 0 - 1, conn: mqtt_dead_conn()
+        };
+    }
+    let reply = mqtt_conn_recv_packet(&mut conn);
+    if !reply.ok {
+        return MqttConnectResult {
+            ok: false,
+            error: reply.error.slice(0, reply.error.len()),
+            return_code: 0 - 1, conn: mqtt_dead_conn()
+        };
+    }
+    let connack = mqtt_parse_connack(&reply);
+    if !connack.ok {
+        tcp_close(fd);
+        return MqttConnectResult {
+            ok: false,
+            error: connack.error.slice(0, connack.error.len()),
+            return_code: connack.return_code,
+            conn: mqtt_dead_conn()
+        };
+    }
+    if connack.return_code != 0 {
+        tcp_close(fd);
+        return MqttConnectResult {
+            ok: false,
+            error: "broker refused: "
+                + mqtt_connack_return_name(connack.return_code),
+            return_code: connack.return_code,
+            conn: mqtt_dead_conn()
+        };
+    }
+    conn.session_present = connack.session_present;
+    return MqttConnectResult {
+        ok: true, error: "", return_code: 0, conn: conn
+    };
+}
+// Publish, completing the QoS flow before returning true.
+fn mqtt_publish(conn: &mut MqttConn, topic: &String,
+                payload: &String, qos: Int,
+                retain: Bool) -> Bool {
+    if qos == 0 {
+        return mqtt_conn_send_raw(conn, &mqtt_publish_packet(
+            topic, payload, 0, retain, false, 0));
+    }
+    let packet_id = mqtt_conn_allocate_id(conn);
+    if !mqtt_conn_send_raw(conn, &mqtt_publish_packet(
+        topic, payload, qos, retain, false, packet_id)) {
+        return false;
+    }
+    if qos == 1 {
+        return mqtt_conn_wait_ack(conn, MQTT_PUBACK, packet_id);
+    }
+    if qos == 2 {
+        if !mqtt_conn_wait_ack(conn, MQTT_PUBREC, packet_id) {
+            return false;
+        }
+        if !mqtt_conn_send_raw(conn, &mqtt_ack_packet(
+            MQTT_PUBREL, packet_id)) {
+            return false;
+        }
+        return mqtt_conn_wait_ack(conn, MQTT_PUBCOMP, packet_id);
+    }
+    conn.last_error = "invalid QoS";
+    return false;
+}
+// Subscribe to several filters at once; granted QoS codes
+// (128 = refused) in filter order, empty on failure.
+fn mqtt_subscribe_many(conn: &mut MqttConn,
+                       filters: &List<String>,
+                       qoses: &List<Int>) -> List<Int> {
+    let packet_id = mqtt_conn_allocate_id(conn);
+    if !mqtt_conn_send_raw(conn, &mqtt_subscribe_packet(
+        packet_id, filters, qoses)) {
+        return [];
+    }
+    loop {
+        let packet = mqtt_conn_recv_packet(conn);
+        if !packet.ok {
+            return [];
+        }
+        if packet.packet_type == MQTT_PUBLISH {
+            if !mqtt_conn_queue_publish(conn, &packet) {
+                return [];
+            }
+        } else if packet.packet_type == MQTT_SUBACK {
+            let suback = mqtt_parse_suback(&packet);
+            if !suback.ok || suback.packet_id != packet_id
+                || suback.granted.len() != filters.len() {
+                conn.last_error = "bad SUBACK";
+                return [];
+            }
+            return suback.granted;
+        } else if packet.packet_type == MQTT_PINGRESP {
+            // Liveness only.
+        } else {
+            conn.last_error = "unexpected packet "
+                + mqtt_packet_type_name(packet.packet_type)
+                + " while waiting for SUBACK";
+            return [];
+        }
+    }
+    return [];
+}
+// Subscribe to one filter; granted QoS, 128 when the broker
+// refused it, -1 on transport/protocol failure.
+fn mqtt_subscribe(conn: &mut MqttConn, filter: &String,
+                  qos: Int) -> Int {
+    var filters: List<String> = [filter.slice(0, filter.len())];
+    var qoses: List<Int> = [qos];
+    let granted = mqtt_subscribe_many(conn, &filters, &qoses);
+    if granted.len() != 1 {
+        return 0 - 1;
+    }
+    return granted[0];
+}
+fn mqtt_unsubscribe(conn: &mut MqttConn,
+                    filter: &String) -> Bool {
+    let packet_id = mqtt_conn_allocate_id(conn);
+    var filters: List<String> = [filter.slice(0, filter.len())];
+    if !mqtt_conn_send_raw(conn, &mqtt_unsubscribe_packet(
+        packet_id, &filters)) {
+        return false;
+    }
+    return mqtt_conn_wait_ack(conn, MQTT_UNSUBACK, packet_id);
+}
+struct MqttRecvResult {
+    ok: Bool,
+    error: String,
+    message: MqttMessage
+}
+// Next inbound message: queued inbox first, then the socket.
+// Inbound QoS 1 is PUBACKed, QoS 2 completes PUBREC/PUBREL/
+// PUBCOMP before delivery.
+fn mqtt_recv_message(conn: &mut MqttConn) -> MqttRecvResult {
+    if conn.inbox.len() > 0 {
+        let message = mqtt_clone_message(&conn.inbox[0]);
+        var rest: List<MqttMessage> = [];
+        var i = 1;
+        while i < conn.inbox.len() {
+            rest.push(mqtt_clone_message(&conn.inbox[i]));
+            i = i + 1;
+        }
+        conn.inbox = rest;
+        return MqttRecvResult {
+            ok: true, error: "", message: message
+        };
+    }
+    loop {
+        let packet = mqtt_conn_recv_packet(conn);
+        if !packet.ok {
+            return MqttRecvResult {
+                ok: false,
+                error: packet.error.slice(0, packet.error.len()),
+                message: mqtt_empty_message()
+            };
+        }
+        if packet.packet_type == MQTT_PUBLISH {
+            let parsed = mqtt_parse_publish(&packet);
+            if !parsed.ok {
+                return MqttRecvResult {
+                    ok: false,
+                    error: parsed.error.slice(
+                        0, parsed.error.len()),
+                    message: mqtt_empty_message()
+                };
+            }
+            if parsed.message.qos == 1 {
+                if !mqtt_conn_send_raw(conn, &mqtt_ack_packet(
+                    MQTT_PUBACK, parsed.message.packet_id)) {
+                    return MqttRecvResult {
+                        ok: false,
+                        error: conn.last_error.slice(
+                            0, conn.last_error.len()),
+                        message: mqtt_empty_message()
+                    };
+                }
+                return MqttRecvResult {
+                    ok: true, error: "", message: mqtt_clone_message(&parsed.message)
+                };
+            }
+            if parsed.message.qos == 2 {
+                if !mqtt_conn_send_raw(conn, &mqtt_ack_packet(
+                    MQTT_PUBREC, parsed.message.packet_id)) {
+                    return MqttRecvResult {
+                        ok: false,
+                        error: conn.last_error.slice(
+                            0, conn.last_error.len()),
+                        message: mqtt_empty_message()
+                    };
+                }
+                // Wait for PUBREL, queueing other publishes.
+                var released = false;
+                while !released {
+                    let next = mqtt_conn_recv_packet(conn);
+                    if !next.ok {
+                        return MqttRecvResult {
+                            ok: false,
+                            error: next.error.slice(
+                                0, next.error.len()),
+                            message: mqtt_empty_message()
+                        };
+                    }
+                    if next.packet_type == MQTT_PUBLISH {
+                        if !mqtt_conn_queue_publish(conn, &next) {
+                            return MqttRecvResult {
+                                ok: false,
+                                error: conn.last_error.slice(
+                                    0, conn.last_error.len()),
+                                message: mqtt_empty_message()
+                            };
+                        }
+                    } else if next.packet_type == MQTT_PUBREL
+                        && mqtt_parse_packet_id(&next)
+                            == parsed.message.packet_id {
+                        released = true;
+                    } else if next.packet_type
+                        == MQTT_PINGRESP {
+                        // Liveness only.
+                    } else {
+                        return MqttRecvResult {
+                            ok: false,
+                            error: "unexpected packet during "
+                                + "QoS 2 delivery",
+                            message: mqtt_empty_message()
+                        };
+                    }
+                }
+                if !mqtt_conn_send_raw(conn, &mqtt_ack_packet(
+                    MQTT_PUBCOMP, parsed.message.packet_id)) {
+                    return MqttRecvResult {
+                        ok: false,
+                        error: conn.last_error.slice(
+                            0, conn.last_error.len()),
+                        message: mqtt_empty_message()
+                    };
+                }
+                return MqttRecvResult {
+                    ok: true, error: "", message: mqtt_clone_message(&parsed.message)
+                };
+            }
+            return MqttRecvResult {
+                ok: true, error: "", message: mqtt_clone_message(&parsed.message)
+            };
+        }
+        if packet.packet_type == MQTT_PUBREL {
+            // A QoS 2 message queued during an earlier wait:
+            // answer PUBCOMP and keep reading.
+            let packet_id = mqtt_parse_packet_id(&packet);
+            if packet_id < 0 || !mqtt_conn_send_raw(conn,
+                &mqtt_ack_packet(MQTT_PUBCOMP, packet_id)) {
+                return MqttRecvResult {
+                    ok: false, error: "bad PUBREL",
+                    message: mqtt_empty_message()
+                };
+            }
+        } else if packet.packet_type == MQTT_PINGRESP {
+            // Liveness only.
+        } else {
+            return MqttRecvResult {
+                ok: false,
+                error: "unexpected packet "
+                    + mqtt_packet_type_name(packet.packet_type),
+                message: mqtt_empty_message()
+            };
+        }
+    }
+    return MqttRecvResult {
+        ok: false, error: "connection closed",
+        message: mqtt_empty_message()
+    };
+}
+// PINGREQ and wait for PINGRESP (keep-alive).
+fn mqtt_ping(conn: &mut MqttConn) -> Bool {
+    if !mqtt_conn_send_raw(conn, &mqtt_pingreq_packet()) {
+        return false;
+    }
+    loop {
+        let packet = mqtt_conn_recv_packet(conn);
+        if !packet.ok {
+            return false;
+        }
+        if packet.packet_type == MQTT_PINGRESP {
+            if packet.body.len() != 0 {
+                conn.last_error = "malformed PINGRESP";
+                return false;
+            }
+            return true;
+        }
+        if packet.packet_type == MQTT_PUBLISH {
+            if !mqtt_conn_queue_publish(conn, &packet) {
+                return false;
+            }
+        } else {
+            conn.last_error = "unexpected packet "
+                + mqtt_packet_type_name(packet.packet_type)
+                + " while waiting for PINGRESP";
+            return false;
+        }
+    }
+    return false;
+}
+// Clean DISCONNECT, then close. The will is not published.
+fn mqtt_disconnect(conn: &mut MqttConn) -> Unit {
+    if !conn.closed && conn.fd >= 0 {
+        mqtt_conn_send_raw(conn, &mqtt_disconnect_packet());
+        tcp_close(conn.fd);
+    }
+    conn.closed = true;
+    conn.fd = 0 - 1;
+}
+// Abrupt close without DISCONNECT (the will, if any, fires).
+fn mqtt_conn_close(conn: &mut MqttConn) -> Unit {
+    if !conn.closed && conn.fd >= 0 {
+        tcp_close(conn.fd);
+    }
+    conn.closed = true;
+    conn.fd = 0 - 1;
+}

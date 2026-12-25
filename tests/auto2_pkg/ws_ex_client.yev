@@ -1,0 +1,46 @@
+// WebSocket client with subprotocol + permessage-deflate
+// against a raw Python server on 19304 (run_all.py): sends a
+// compressible text message (must arrive RSV1-compressed),
+// receives a compressed reply, closes.
+import "../../std/websocket.yev";
+fn main() -> Int {
+    var subprotocols: List<String> = ["chat", "superchat"];
+    var result = ws_client_connect_ex(&"127.0.0.1", 19304,
+        &"/chat", &"dGhlIHNhbXBsZSBub25jZQ==", &subprotocols,
+        true);
+    if !result.ok {
+        println("connect failed: " + result.error);
+        return 1;
+    }
+    var conn = result.conn;
+    println("subprotocol " + conn.subprotocol);
+    println("permessage_deflate "
+        + to_string(if conn.permessage_deflate { 1 } else { 0 }));
+    if &conn.subprotocol != &"superchat"
+        || !conn.permessage_deflate {
+        println("negotiation mismatch");
+        return 1;
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < 40 {
+        pieces.push("compressible websocket payload ");
+        i = i + 1;
+    }
+    let payload = http_join_chunks(&pieces);
+    if !ws_conn_ex_send_text(&mut conn, &payload) {
+        println("send failed");
+        return 1;
+    }
+    println("sent compressible");
+    let reply = ws_conn_ex_recv_message(&mut conn);
+    if !reply.ok || &reply.payload
+        != &"reply reply reply reply reply" {
+        println("bad reply: " + reply.payload + reply.error);
+        return 1;
+    }
+    println("got compressed reply");
+    ws_conn_ex_close(&mut conn, WS_CLOSE_NORMAL, &"bye");
+    println("WS EX CLIENT OK");
+    return 0;
+}
