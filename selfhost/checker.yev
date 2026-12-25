@@ -93,8 +93,11 @@
 //   * missing or wrongly-signed main (unless --lib).
 // Imports are followed for declarations (relative paths, transitive,
 // each file once); imported bodies are not re-checked. `pkg:` imports
-// cannot be resolved here, so names from them are treated as unknown
-// (gradual) instead of erroring.
+// resolve like Stage 0's loader and the self compiler (wave 13:
+// project/workspace/path/lock/vendor/registry, HTTP(S) fetch with
+// mandatory TLS verification, Ed25519 signature verification), and
+// the package entry's declarations are registered like a relative
+// import; resolution failures are E101 at the import.
 //
 // Deliberate limits (gradual typing): unknown/inferred types ("?")
 // are compatible with everything, so some wrong programs pass.
@@ -106,6 +109,13 @@
 // parser.yev remains the AST printer; this file reuses its lexer
 // and type-syntax code (copied, since YEV has no module system for
 // sharing it without also importing parser.yev's main).
+
+// std/https.yev (over std/tls.yev + std/x509.yev +
+// std/crypto.yev + std/hash.yev + std/encoding.yev +
+// std/http.yev) for https registry fetching and Ed25519
+// verification in the `pkg:` resolver below, exactly as in
+// selfhost/compiler.yev.
+import "../std/https.yev";
 
 struct Res {
     text: String,
@@ -2389,7 +2399,13 @@ struct Checker {
     discard_depth: Int,
     meta_collected: Int,
     pending_must_use_msg: String,
-    pending_must_use_pos: Int
+    pending_must_use_pos: Int,
+    import_stack: List<String>,
+    pkg_seen_extra: List<String>,
+    pkg_pin_names: List<String>,
+    pkg_pin_versions: List<String>,
+    pkg_ca_pem: String,
+    pkg_ca_loaded: Int
 }
 
 fn new_checker() -> Checker {
@@ -2436,7 +2452,10 @@ fn new_checker() -> Checker {
         meta_kind: [], meta_target: [], meta_owner: [],
         meta_name: [], meta_msg: [], cur_meta_key: "",
         discard_depth: 0, meta_collected: 0,
-        pending_must_use_msg: "", pending_must_use_pos: 0
+        pending_must_use_msg: "", pending_must_use_pos: 0,
+        import_stack: [], pkg_seen_extra: [],
+        pkg_pin_names: [], pkg_pin_versions: [],
+        pkg_ca_pem: "", pkg_ca_loaded: 0
     };
 }
 
@@ -3513,7 +3532,35 @@ fn merge_moved(c: &mut Checker, a: &List<Int>,
 
 // ---------- declaration registration (pass A) ----------
 
+
+// Wave 12+13 networking builtin signatures, mirroring
+// Stage 0 NET12_BUILTINS plus the older TCP/UDP set:
+// "name:ARGS>RET;..." with I Int, S &String, B Bool,
+// L List<String>. Returns "ARGS>RET" or "".
+fn net_builtin_sig(name: &String) -> String {
+    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I";
+    var i: Int = 0;
+    while i < table.len() {
+        var end: Int = i;
+        while end < table.len() && table.byte_at(end) != 59 {
+            end = end + 1;
+        }
+        var colon: Int = i;
+        while colon < end && table.byte_at(colon) != 58 {
+            colon = colon + 1;
+        }
+        if str_eq(&table.slice(i, colon), name) {
+            return table.slice(colon + 1, end);
+        }
+        i = end + 1;
+    }
+    return "";
+}
+
 fn is_builtin_name(name: &String) -> Bool {
+    if net_builtin_sig(name).len() > 0 {
+        return true;
+    }
     return str_eq(name, &"print") || str_eq(name, &"println")
         || str_eq(name, &"eprint") || str_eq(name, &"eprintln")
         || str_eq(name, &"exit") || str_eq(name, &"panic")
@@ -3525,9 +3572,11 @@ fn is_builtin_name(name: &String) -> Bool {
         || str_eq(name, &"sleep_ms") || str_eq(name, &"to_string")
         || num_conversion_target(name).len() > 0
         || str_eq(name, &"char_string") || str_eq(name, &"byte_string")
+        || str_eq(name, &"os_random")
         || str_eq(name, &"tcp_connect") || str_eq(name, &"tcp_listen")
         || str_eq(name, &"tcp_accept") || str_eq(name, &"tcp_send")
         || str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
+        || str_eq(name, &"tcp_connect_timeout")
         || str_eq(name, &"udp_bind") || str_eq(name, &"udp_connect")
         || str_eq(name, &"udp_send") || str_eq(name, &"udp_send_to")
         || str_eq(name, &"udp_recv") || str_eq(name, &"udp_recv_from")
@@ -4566,33 +4615,50 @@ fn register_program(c: &mut Checker, src: &String,
             let import_path: String = dup(&tok.text);
             p = tok.end;
             p = expect(src, p, &";");
+            var resolved: String = "";
             if starts_with(&import_path, &"pkg:") {
-                c.unknown_import = 1;
+                // Resolve like Stage 0 / the self compiler
+                // (wave 13); failures die E101 at the import
+                // inside the resolver.
+                resolved = checker_resolve_pkg(
+                    c, src, item_pos,
+                    &import_path.slice(4, import_path.len()),
+                    path);
+                resolved = normalize_path(&resolved);
             } else {
-                var resolved: String = dup(&import_path);
+                resolved = dup(&import_path);
                 if !starts_with(&import_path, &"/") {
                     resolved = dir_of(path) + &import_path;
                 }
                 resolved = normalize_path(&resolved);
-                if !contains_str(&c.visited, &resolved) {
-                    c.visited.push(dup(&resolved));
-                    let imported: String = match read_file(&resolved) {
-                        Ok(text) => text,
-                        Err(_) => {
-                            var msg: String = "cannot read import `";
-                            msg = msg + &import_path;
-                            msg = msg + "`";
-                            print_sem_error(src, item_pos, &"E101", &msg);
-                            exit(1);
-                            ""
-                        }
-                    };
-                    let expanded_import: String =
-                        meta_expand_source(&imported, 1,
-                                           c.visited.len());
-                    register_program(c, &expanded_import,
-                                     &resolved);
-                }
+            }
+            if contains_str(&c.import_stack, &resolved) {
+                var msg: String = "import cycle involving `";
+                msg = msg + &resolved;
+                msg = msg + "`";
+                print_sem_error(src, item_pos, &"E101", &msg);
+                exit(1);
+            }
+            if !contains_str(&c.visited, &resolved) {
+                c.visited.push(dup(&resolved));
+                let imported: String = match read_file(&resolved) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        var msg: String = "cannot read import `";
+                        msg = msg + &import_path;
+                        msg = msg + "`";
+                        print_sem_error(src, item_pos, &"E101", &msg);
+                        exit(1);
+                        ""
+                    }
+                };
+                let expanded_import: String =
+                    meta_expand_source(&imported, 1,
+                                       c.visited.len());
+                c.import_stack.push(dup(&resolved));
+                register_program(c, &expanded_import,
+                                 &resolved);
+                c.import_stack.pop();
             }
         } else if at_text(src, p, &"fn") || at_text(src, p, &"async")
             || at_word(src, p, &"generator")
@@ -6431,7 +6497,8 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
         return "Unit";
     }
     if str_eq(name, &"arg") || str_eq(name, &"char_string")
-        || str_eq(name, &"byte_string") {
+        || str_eq(name, &"byte_string")
+        || str_eq(name, &"os_random") {
         arity_check(c, src, pos, 1, &what);
         if c.arg_types.len() == 1 {
             expect_compat(c, src, pos, &"Int", &arg_types[0],
@@ -6484,8 +6551,59 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
         arity_check(c, src, pos, 1, &what);
         return "Bool";
     }
+    let net_sig: String = net_builtin_sig(name);
+    if net_sig.len() > 0 {
+        var gt: Int = 0;
+        while gt < net_sig.len() && net_sig.byte_at(gt) != 62 {
+            gt = gt + 1;
+        }
+        arity_check(c, src, pos, gt, &what);
+        if arg_types.len() == gt {
+            var ai: Int = 0;
+            while ai < gt {
+                let kind: Int = net_sig.byte_at(ai);
+                if kind == 73 {
+                    expect_compat(c, src, pos, &"Int",
+                                  &arg_types[ai], &what);
+                } else if kind == 83 {
+                    expect_compat(c, src, pos, &"String",
+                                  &strip_ref(&arg_types[ai]),
+                                  &what);
+                } else if kind == 66 {
+                    expect_compat(c, src, pos, &"Bool",
+                                  &arg_types[ai], &what);
+                } else if kind == 76 {
+                    expect_compat(c, src, pos,
+                                  &"(List String)",
+                                  &strip_ref(&arg_types[ai]),
+                                  &what);
+                }
+                ai = ai + 1;
+            }
+        }
+        let ret_kind: Int = net_sig.byte_at(gt + 1);
+        if ret_kind == 83 {
+            return "String";
+        }
+        if ret_kind == 66 {
+            return "Bool";
+        }
+        return "Int";
+    }
     if str_eq(name, &"tcp_connect") {
         arity_check(c, src, pos, 2, &what);
+        return "Int";
+    }
+    if str_eq(name, &"tcp_connect_timeout") {
+        arity_check(c, src, pos, 3, &what);
+        if arg_types.len() == 3 {
+            expect_compat(c, src, pos, &"String",
+                          &strip_ref(&arg_types[0]), &what);
+            expect_compat(c, src, pos, &"Int",
+                          &arg_types[1], &what);
+            expect_compat(c, src, pos, &"Int",
+                          &arg_types[2], &what);
+        }
         return "Int";
     }
     if str_eq(name, &"tcp_listen") || str_eq(name, &"tcp_accept") {
@@ -13136,7 +13254,14 @@ struct Meta {
     var_name: List<String>,
     var_payload: List<String>,
     pending_meta_src: List<String>,
-    pending_meta_line: List<Int>
+    pending_meta_line: List<Int>,
+    seen_extra: List<String>,
+    pin_names: List<String>,
+    pin_versions: List<String>,
+    pkg_line: Int,
+    pkg_col: Int,
+    ca_pem: String,
+    ca_loaded: Int
 }
 
 fn meta_die_at(line: Int, col: Int, code: &String,
@@ -13206,14 +13331,34 @@ fn meta_contains(s: &String, needle: &String) -> Bool {
     return false;
 }
 
+// Pairwise join: left-fold concatenation copies the growing
+// prefix per part (quadratic in the rendered size), which made
+// import inlining of a std-sized file take minutes and OOM on
+// the https import graph. The result bytes are identical.
 fn meta_join(parts: &List<String>) -> String {
-    var out: String = "";
+    var level: List<String> = [];
     var i: Int = 0;
     while i < parts.len() {
-        out = out + &parts[i];
+        level.push(dup(&parts[i]));
         i = i + 1;
     }
-    return out;
+    while level.len() > 1 {
+        var next: List<String> = [];
+        i = 0;
+        while i < level.len() {
+            if i + 1 < level.len() {
+                next.push(dup(&level[i]) + &level[i + 1]);
+            } else {
+                next.push(dup(&level[i]));
+            }
+            i = i + 2;
+        }
+        level = next;
+    }
+    if level.len() == 0 {
+        return "";
+    }
+    return dup(&level[0]);
 }
 
 fn meta_is_keyword(word: &String) -> Bool {
@@ -15544,7 +15689,15 @@ fn mt_pattern_range(m: &mut Meta, toks: &List<MTok>, i: Int,
 fn mt_fstring(m: &mut Meta, tok: MTok,
               out: &mut List<MTok>, env: &mut MEnv) -> Unit {
     let raw: String = dup(&tok.text);
-    if !meta_contains(&raw, &"!(") {
+    // Holes must also be processed when hygiene renaming is
+    // active: locals are renamed in the expanded source, so
+    // an unrenamed hole would name a variable that no longer
+    // exists (this broke every f-string in a file with an
+    // import, including compiler.yev itself once it imported
+    // std/https.yev).
+    if !meta_contains(&raw, &"!(")
+        && env.ren_old.len() == 0
+        && env.names.len() == 0 {
         out.push(mt_clone(&tok));
         return;
     }
@@ -18562,7 +18715,9 @@ fn meta_new(src: &String, emit_meta: Int,
         type_parent: [], fld_owner: [], fld_name: [],
         fld_ty: [], var_owner: [], var_name: [],
         var_payload: [], pending_meta_src: [],
-        pending_meta_line: []
+        pending_meta_line: [], seen_extra: [],
+        pin_names: [], pin_versions: [], pkg_line: 1,
+        pkg_col: 1, ca_pem: "", ca_loaded: 0
     };
 }
 
@@ -18767,6 +18922,4197 @@ fn meta_expand_file(m: &mut Meta, src: &String,
     meta_process_program(m, &rest, out);
 }
 
+// ---------- wave 12/13: `pkg:` import resolution ----------
+// Mirrors Stage 0's loader (src/main.rs Loader::resolve_import
+// + src/tools.rs): nearest yev.toml project context, workspace
+// members, path dependencies, yev.lock pins (accumulated across
+// contexts, first pin wins), vendor directories, local
+// registries with semver requirements / yanked versions /
+// published-package metadata verification (entry FNV hash,
+// per-file SHA-256 set, Ed25519 signature verification and
+// signature policy), and HTTP(S) registries through the
+// verified cache plus fetch (https through std/https.yev with
+// mandatory certificate + hostname verification). Copied from
+// selfhost/compiler.yev (wave 13) so the checker resolves
+// `pkg:` imports exactly like the compiler; keep the two
+// copies in sync. Canonical-path checks are textual.
+
+struct PkgManifest {
+    name: String,
+    version: String,
+    entry: String,
+    has_name: Int,
+    dep_names: List<String>,
+    dep_reqs: List<String>,
+    path_names: List<String>,
+    path_dirs: List<String>,
+    members: List<String>
+}
+
+struct PkgVer {
+    ok: Int,
+    major: Int,
+    minor: Int,
+    patch: Int,
+    written: Int,
+    pre: String
+}
+
+struct PkgReq {
+    ok: Int,
+    any: Int,
+    ops: List<Int>,
+    majors: List<Int>,
+    minors: List<Int>,
+    patches: List<Int>,
+    pres: List<String>
+}
+
+struct PkgCtx {
+    has_ctx: Int,
+    dir: String,
+    manifest: PkgManifest,
+    local_names: List<String>,
+    local_dirs: List<String>
+}
+
+struct PkgStr {
+    value: String,
+    next: Int
+}
+
+fn pkg_die(m: &Meta, msg: &String) -> Int {
+    return meta_die_at(m.pkg_line, m.pkg_col, &"E101", msg);
+}
+
+fn pkg_trim(s: &String) -> String {
+    var lo: Int = 0;
+    var hi: Int = s.len();
+    while lo < hi && is_space(s.byte_at(lo)) {
+        lo = lo + 1;
+    }
+    while hi > lo && is_space(s.byte_at(hi - 1)) {
+        hi = hi - 1;
+    }
+    return s.slice(lo, hi);
+}
+
+fn pkg_lines(text: &String) -> List<String> {
+    var out: List<String> = [];
+    var start: Int = 0;
+    var i: Int = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            var line: String = text.slice(start, i);
+            if line.len() > 0
+                && line.byte_at(line.len() - 1) == 13 {
+                line = line.slice(0, line.len() - 1);
+            }
+            out.push(line);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pkg_split_char(s: &String, sep: Int) -> List<String> {
+    var out: List<String> = [];
+    var start: Int = 0;
+    var i: Int = 0;
+    while i <= s.len() {
+        if i == s.len() || s.byte_at(i) == sep {
+            out.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pkg_str_cmp(a: &String, b: &String) -> Int {
+    var i: Int = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            if a.byte_at(i) < b.byte_at(i) {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len() < b.len() {
+        return 0 - 1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+
+fn pkg_list_has(list: &List<String>, value: &String) -> Bool {
+    var i: Int = 0;
+    while i < list.len() {
+        if str_eq(&list[i], value) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pkg_clone_strings(list: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i: Int = 0;
+    while i < list.len() {
+        out.push(dup(&list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pkg_clone_ints(list: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i: Int = 0;
+    while i < list.len() {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pkg_sort_strings(list: &mut List<String>) -> Unit {
+    var i: Int = 1;
+    while i < list.len() {
+        let v: String = dup(&list[i]);
+        var j: Int = i;
+        while j > 0 && pkg_str_cmp(&list[j - 1], &v) > 0 {
+            list[j] = dup(&list[j - 1]);
+            j = j - 1;
+        }
+        list[j] = v;
+        i = i + 1;
+    }
+}
+
+fn pkg_env(name: &String) -> String {
+    return match env(name) {
+        Some(v) => v,
+        None => ""
+    };
+}
+
+fn pkg_env_flag(name: &String) -> Bool {
+    let v: String = pkg_trim(&pkg_env(name));
+    return str_eq(&v, &"1") || str_eq(&v, &"true")
+        || str_eq(&v, &"yes");
+}
+
+fn pkg_join(dir: &String, rel: &String) -> String {
+    if meta_starts(rel, &"/") {
+        return dup(rel);
+    }
+    if dir.len() == 0 || str_eq(dir, &".") {
+        return dup(rel);
+    }
+    if dir.byte_at(dir.len() - 1) == 47 {
+        return dir + rel;
+    }
+    var out: String = dup(dir);
+    out = out + "/";
+    out = out + rel;
+    return out;
+}
+
+fn pkg_parent(dir: &String) -> String {
+    if str_eq(dir, &"/") {
+        return dup(dir);
+    }
+    var p: String = meta_normalize_path(
+        &pkg_join(dir, &".."));
+    if p.len() == 0 {
+        p = ".";
+    }
+    return p;
+}
+
+fn pkg_dir_of(path: &String) -> String {
+    var d: String = meta_dir_of(path);
+    if d.len() > 1 && d.byte_at(d.len() - 1) == 47 {
+        d = d.slice(0, d.len() - 1);
+    }
+    if d.len() == 0 {
+        return ".";
+    }
+    return d;
+}
+
+fn pkg_valid_name(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false;
+    }
+    if name.byte_at(0) == 46 || name.byte_at(0) == 45 {
+        return false;
+    }
+    var i: Int = 0;
+    while i < name.len() {
+        let b: Int = name.byte_at(i);
+        if !is_alnum(b) && b != 45 && b != 95 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pkg_valid_version(v: &String) -> Bool {
+    if v.len() == 0 || v.len() > 64 {
+        return false;
+    }
+    if v.byte_at(0) == 46 {
+        return false;
+    }
+    var i: Int = 0;
+    while i < v.len() {
+        let b: Int = v.byte_at(i);
+        if b == 46 && i + 1 < v.len()
+            && v.byte_at(i + 1) == 46 {
+            return false;
+        }
+        if !is_alnum(b) && b != 46 && b != 45 && b != 95
+            && b != 43 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pkg_safe_rel_path(path: &String) -> Bool {
+    if path.len() == 0 || path.len() > 512 {
+        return false;
+    }
+    if path.byte_at(0) == 47 {
+        return false;
+    }
+    let segs: List<String> = pkg_split_char(path, 47);
+    if segs.len() > 32 {
+        return false;
+    }
+    var i: Int = 0;
+    while i < segs.len() {
+        if segs[i].len() == 0 || str_eq(&segs[i], &".")
+            || str_eq(&segs[i], &"..") {
+            return false;
+        }
+        var j: Int = 0;
+        while j < segs[i].len() {
+            let b: Int = segs[i].byte_at(j);
+            if b == 92 || b == 0 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ----- manifest (yev.toml) parsing, mirroring parse_manifest
+
+fn pkg_strip_comment(line: &String) -> String {
+    var in_single: Bool = false;
+    var in_double: Bool = false;
+    var i: Int = 0;
+    while i < line.len() {
+        let b: Int = line.byte_at(i);
+        if in_double && b == 92 {
+            i = i + 2;
+        } else if b == 34 && !in_single {
+            in_double = !in_double;
+            i = i + 1;
+        } else if b == 39 && !in_double {
+            in_single = !in_single;
+            i = i + 1;
+        } else if b == 35 && !in_single && !in_double {
+            return line.slice(0, i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return dup(line);
+}
+
+fn pkg_toml_string(raw: &String) -> String {
+    let v: String = pkg_trim(raw);
+    if v.len() >= 2 && v.byte_at(0) == 34
+        && v.byte_at(v.len() - 1) == 34 {
+        var out: String = "";
+        var i: Int = 1;
+        while i < v.len() - 1 {
+            let b: Int = v.byte_at(i);
+            if b == 92 && i + 1 < v.len() - 1 {
+                let e: Int = v.byte_at(i + 1);
+                if e == 110 {
+                    out = out + "\n";
+                } else if e == 116 {
+                    out = out + "\t";
+                } else if e == 114 {
+                    out = out + "\r";
+                } else {
+                    out = out + &v.slice(i + 1, i + 2);
+                }
+                i = i + 2;
+            } else {
+                out = out + &v.slice(i, i + 1);
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+    if v.len() >= 2 && v.byte_at(0) == 39
+        && v.byte_at(v.len() - 1) == 39 {
+        return v.slice(1, v.len() - 1);
+    }
+    return v;
+}
+
+fn pkg_split_top(s: &String) -> List<String> {
+    var out: List<String> = [];
+    var depth: Int = 0;
+    var in_single: Bool = false;
+    var in_double: Bool = false;
+    var start: Int = 0;
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if in_double && b == 92 {
+            i = i + 2;
+        } else if b == 34 && !in_single {
+            in_double = !in_double;
+            i = i + 1;
+        } else if b == 39 && !in_double {
+            in_single = !in_single;
+            i = i + 1;
+        } else if !in_single && !in_double
+            && (b == 91 || b == 123) {
+            depth = depth + 1;
+            i = i + 1;
+        } else if !in_single && !in_double
+            && (b == 93 || b == 125) {
+            depth = depth - 1;
+            i = i + 1;
+        } else if b == 44 && depth == 0 && !in_single
+            && !in_double {
+            out.push(pkg_trim(&s.slice(start, i)));
+            start = i + 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    let last: String = pkg_trim(&s.slice(start, s.len()));
+    if last.len() > 0 || out.len() > 0 {
+        out.push(last);
+    }
+    return out;
+}
+
+fn pkg_bracket_depth(s: &String) -> Int {
+    var depth: Int = 0;
+    var in_single: Bool = false;
+    var in_double: Bool = false;
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if in_double && b == 92 {
+            i = i + 2;
+        } else if b == 34 && !in_single {
+            in_double = !in_double;
+            i = i + 1;
+        } else if b == 39 && !in_double {
+            in_single = !in_single;
+            i = i + 1;
+        } else {
+            if !in_single && !in_double
+                && (b == 91 || b == 123) {
+                depth = depth + 1;
+            }
+            if !in_single && !in_double
+                && (b == 93 || b == 125) {
+                depth = depth - 1;
+            }
+            i = i + 1;
+        }
+    }
+    return depth;
+}
+
+fn pkg_empty_manifest() -> PkgManifest {
+    return PkgManifest {
+        name: "app", version: "0.1.0", entry: "src/main.yev",
+        has_name: 0, dep_names: [], dep_reqs: [],
+        path_names: [], path_dirs: [], members: []
+    };
+}
+
+fn pkg_parse_manifest(m: &Meta, text: &String,
+                      origin: &String) -> PkgManifest {
+    var man: PkgManifest = pkg_empty_manifest();
+    var section: String = "";
+    let raw_lines: List<String> = pkg_lines(text);
+    var idx: Int = 0;
+    while idx < raw_lines.len() {
+        var line: String = pkg_trim(
+            &pkg_strip_comment(&raw_lines[idx]));
+        idx = idx + 1;
+        if line.len() == 0 {
+            continue;
+        }
+        if line.byte_at(0) == 91 {
+            if line.len() < 2
+                || line.byte_at(line.len() - 1) != 93 {
+                var msg: String = "malformed section header in ";
+                msg = msg + origin;
+                msg = msg + ": `";
+                msg = msg + &line;
+                msg = msg + "`";
+                pkg_die(m, &msg);
+            }
+            section = pkg_trim(&line.slice(1, line.len() - 1));
+            continue;
+        }
+        var eq: Int = 0 - 1;
+        var i: Int = 0;
+        var in_single: Bool = false;
+        var in_double: Bool = false;
+        while i < line.len() && eq < 0 {
+            let b: Int = line.byte_at(i);
+            if in_double && b == 92 {
+                i = i + 2;
+            } else if b == 34 && !in_single {
+                in_double = !in_double;
+                i = i + 1;
+            } else if b == 39 && !in_double {
+                in_single = !in_single;
+                i = i + 1;
+            } else if b == 61 && !in_single && !in_double {
+                eq = i;
+            } else {
+                i = i + 1;
+            }
+        }
+        if eq < 0 {
+            var msg: String = "malformed line in ";
+            msg = msg + origin;
+            msg = msg + ": `";
+            msg = msg + &line;
+            msg = msg + "` (expected key = value)";
+            pkg_die(m, &msg);
+        }
+        let key: String = pkg_trim(&line.slice(0, eq));
+        var value: String = pkg_trim(
+            &line.slice(eq + 1, line.len()));
+        if value.len() > 0
+            && (value.byte_at(0) == 91
+                || value.byte_at(0) == 123) {
+            while pkg_bracket_depth(&value) > 0
+                && idx < raw_lines.len() {
+                value = value + " ";
+                value = value + &pkg_trim(
+                    &pkg_strip_comment(&raw_lines[idx]));
+                idx = idx + 1;
+            }
+            if pkg_bracket_depth(&value) > 0 {
+                var msg: String = "unterminated value for `";
+                msg = msg + &key;
+                msg = msg + "` in ";
+                msg = msg + origin;
+                pkg_die(m, &msg);
+            }
+        }
+        if str_eq(&section, &"dependencies") {
+            if pkg_list_has(&man.dep_names, &key) {
+                var msg: String = "duplicate dependency `";
+                msg = msg + &key;
+                msg = msg + "` in ";
+                msg = msg + origin;
+                pkg_die(m, &msg);
+            }
+            if value.len() > 0 && value.byte_at(0) == 123 {
+                var req: String = "";
+                var has_req: Int = 0;
+                var path: String = "";
+                var has_path: Int = 0;
+                let inner: String = value.slice(
+                    1, value.len() - 1);
+                let parts: List<String> = pkg_split_top(
+                    &inner);
+                var p: Int = 0;
+                while p < parts.len() {
+                    let part: String = dup(&parts[p]);
+                    if part.len() > 0 {
+                        var peq: Int = 0 - 1;
+                        var q: Int = 0;
+                        while q < part.len() && peq < 0 {
+                            if part.byte_at(q) == 61 {
+                                peq = q;
+                            }
+                            q = q + 1;
+                        }
+                        if peq < 0 {
+                            var msg: String =
+                                "malformed dependency `";
+                            msg = msg + &key;
+                            msg = msg + "` in ";
+                            msg = msg + origin;
+                            pkg_die(m, &msg);
+                        }
+                        let k: String = pkg_trim(
+                            &part.slice(0, peq));
+                        let v: String = pkg_toml_string(
+                            &part.slice(peq + 1, part.len()));
+                        if str_eq(&k, &"version") {
+                            req = v;
+                            has_req = 1;
+                        } else if str_eq(&k, &"path") {
+                            path = v;
+                            has_path = 1;
+                        } else {
+                            var msg: String =
+                                "dependency `";
+                            msg = msg + &key;
+                            msg = msg + "` has unknown key `";
+                            msg = msg + &k;
+                            msg = msg + "` in ";
+                            msg = msg + origin;
+                            pkg_die(m, &msg);
+                        }
+                    }
+                    p = p + 1;
+                }
+                if has_req == 0 && has_path == 0 {
+                    var msg: String = "dependency `";
+                    msg = msg + &key;
+                    msg = msg + "` needs a version or a path in ";
+                    msg = msg + origin;
+                    pkg_die(m, &msg);
+                }
+                if has_req == 0 {
+                    req = "*";
+                }
+                man.dep_names.push(dup(&key));
+                man.dep_reqs.push(req);
+                if has_path == 1 {
+                    man.path_names.push(dup(&key));
+                    man.path_dirs.push(path);
+                }
+            } else {
+                man.dep_names.push(dup(&key));
+                man.dep_reqs.push(pkg_toml_string(&value));
+            }
+        } else if str_eq(&section, &"workspace") {
+            if str_eq(&key, &"members") {
+                if value.len() == 0
+                    || value.byte_at(0) != 91 {
+                    var msg: String =
+                        "workspace members must be an array in ";
+                    msg = msg + origin;
+                    pkg_die(m, &msg);
+                }
+                let inner: String = value.slice(
+                    1, value.len() - 1);
+                let parts: List<String> = pkg_split_top(
+                    &inner);
+                var p: Int = 0;
+                while p < parts.len() {
+                    if parts[p].len() > 0 {
+                        man.members.push(
+                            pkg_toml_string(&parts[p]));
+                    }
+                    p = p + 1;
+                }
+            }
+        } else if section.len() == 0
+            || str_eq(&section, &"package") {
+            if str_eq(&key, &"name") {
+                man.name = pkg_toml_string(&value);
+                man.has_name = 1;
+            } else if str_eq(&key, &"version") {
+                man.version = pkg_toml_string(&value);
+            } else if str_eq(&key, &"entry") {
+                man.entry = pkg_toml_string(&value);
+            }
+        }
+    }
+    return man;
+}
+
+fn pkg_read_manifest(m: &Meta, dir: &String) -> PkgManifest {
+    let path: String = pkg_join(dir, &"yev.toml");
+    let text: String = match read_file(&path) {
+        Ok(t) => t,
+        Err(message) => {
+            var msg: String = "cannot read ";
+            msg = msg + &path;
+            msg = msg + ": ";
+            msg = msg + &message;
+            pkg_die(m, &msg);
+            ""
+        }
+    };
+    return pkg_parse_manifest(m, &text, &path);
+}
+
+// ----- semver and version requirements (mirroring tools.rs)
+
+fn pkg_parse_uint(s: &String) -> Int {
+    // -1 when not a plain non-negative integer without a
+    // leading zero, or too large.
+    if s.len() == 0 || s.len() > 9 {
+        return 0 - 1;
+    }
+    if s.len() > 1 && s.byte_at(0) == 48 {
+        return 0 - 1;
+    }
+    var v: Int = 0;
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        v = v * 10 + (b - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn pkg_bad_ver() -> PkgVer {
+    return PkgVer {
+        ok: 0, major: 0, minor: 0, patch: 0, written: 0,
+        pre: ""
+    };
+}
+
+fn pkg_parse_semver(text: &String,
+                    allow_partial: Int) -> PkgVer {
+    var core_pre: String = dup(text);
+    var plus: Int = 0 - 1;
+    var i: Int = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 43 && plus < 0 {
+            plus = i;
+        }
+        i = i + 1;
+    }
+    if plus >= 0 {
+        core_pre = text.slice(0, plus);
+        let build: String = text.slice(plus + 1, text.len());
+        if build.len() == 0 {
+            return pkg_bad_ver();
+        }
+        let ids: List<String> = pkg_split_char(&build, 46);
+        var k: Int = 0;
+        while k < ids.len() {
+            if ids[k].len() == 0 {
+                return pkg_bad_ver();
+            }
+            var j: Int = 0;
+            while j < ids[k].len() {
+                let b: Int = ids[k].byte_at(j);
+                if !is_alnum(b) && b != 45 {
+                    return pkg_bad_ver();
+                }
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+    }
+    var core: String = dup(&core_pre);
+    var pre: String = "";
+    var dash: Int = 0 - 1;
+    i = 0;
+    while i < core_pre.len() {
+        if core_pre.byte_at(i) == 45 && dash < 0 {
+            dash = i;
+        }
+        i = i + 1;
+    }
+    if dash >= 0 {
+        core = core_pre.slice(0, dash);
+        pre = core_pre.slice(dash + 1, core_pre.len());
+        if pre.len() == 0 {
+            return pkg_bad_ver();
+        }
+        let ids: List<String> = pkg_split_char(&pre, 46);
+        var k: Int = 0;
+        while k < ids.len() {
+            if ids[k].len() == 0 {
+                return pkg_bad_ver();
+            }
+            var numeric: Bool = true;
+            var j: Int = 0;
+            while j < ids[k].len() {
+                let b: Int = ids[k].byte_at(j);
+                if !is_alnum(b) && b != 45 {
+                    return pkg_bad_ver();
+                }
+                if b < 48 || b > 57 {
+                    numeric = false;
+                }
+                j = j + 1;
+            }
+            if numeric && pkg_parse_uint(&ids[k]) < 0 {
+                return pkg_bad_ver();
+            }
+            k = k + 1;
+        }
+    }
+    let parts: List<String> = pkg_split_char(&core, 46);
+    if parts.len() == 0 || parts.len() > 3 {
+        return pkg_bad_ver();
+    }
+    if allow_partial == 0 && parts.len() != 3 {
+        return pkg_bad_ver();
+    }
+    var nums: List<Int> = [0, 0, 0];
+    var k: Int = 0;
+    while k < parts.len() {
+        let v: Int = pkg_parse_uint(&parts[k]);
+        if v < 0 {
+            return pkg_bad_ver();
+        }
+        nums[k] = v;
+        k = k + 1;
+    }
+    return PkgVer {
+        ok: 1, major: nums[0], minor: nums[1],
+        patch: nums[2], written: parts.len(), pre: pre
+    };
+}
+
+fn pkg_cmp_int(a: Int, b: Int) -> Int {
+    if a < b {
+        return 0 - 1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+
+fn pkg_compare_pre(a: &String, b: &String) -> Int {
+    if a.len() == 0 && b.len() == 0 {
+        return 0;
+    }
+    if a.len() == 0 {
+        return 1;
+    }
+    if b.len() == 0 {
+        return 0 - 1;
+    }
+    let ai: List<String> = pkg_split_char(a, 46);
+    let bi: List<String> = pkg_split_char(b, 46);
+    var i: Int = 0;
+    while i < ai.len() && i < bi.len() {
+        let na: Int = pkg_parse_uint(&ai[i]);
+        let nb: Int = pkg_parse_uint(&bi[i]);
+        var c: Int = 0;
+        if na >= 0 && nb >= 0 {
+            c = pkg_cmp_int(na, nb);
+        } else if na >= 0 {
+            c = 0 - 1;
+        } else if nb >= 0 {
+            c = 1;
+        } else {
+            c = pkg_str_cmp(&ai[i], &bi[i]);
+        }
+        if c != 0 {
+            return c;
+        }
+        i = i + 1;
+    }
+    return pkg_cmp_int(ai.len(), bi.len());
+}
+
+fn pkg_compare_semver(a: &PkgVer, b: &PkgVer) -> Int {
+    var c: Int = pkg_cmp_int(a.major, b.major);
+    if c != 0 {
+        return c;
+    }
+    c = pkg_cmp_int(a.minor, b.minor);
+    if c != 0 {
+        return c;
+    }
+    c = pkg_cmp_int(a.patch, b.patch);
+    if c != 0 {
+        return c;
+    }
+    return pkg_compare_pre(&a.pre, &b.pre);
+}
+
+fn pkg_legacy_key_cmp(a: &String, b: &String) -> Int {
+    let ai: List<String> = pkg_split_char(a, 46);
+    let bi: List<String> = pkg_split_char(b, 46);
+    var i: Int = 0;
+    while i < ai.len() || i < bi.len() {
+        var na: Int = 0;
+        var nb: Int = 0;
+        if i < ai.len() {
+            let v: Int = pkg_parse_uint(&ai[i]);
+            if v >= 0 {
+                na = v;
+            }
+        }
+        if i < bi.len() {
+            let v: Int = pkg_parse_uint(&bi[i]);
+            if v >= 0 {
+                nb = v;
+            }
+        }
+        let c: Int = pkg_cmp_int(na, nb);
+        if c != 0 {
+            return c;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn pkg_compare_versions(a: &String, b: &String) -> Int {
+    let va: PkgVer = pkg_parse_semver(a, 0);
+    let vb: PkgVer = pkg_parse_semver(b, 0);
+    if va.ok == 1 && vb.ok == 1 {
+        let c: Int = pkg_compare_semver(&va, &vb);
+        if c != 0 {
+            return c;
+        }
+        return pkg_str_cmp(a, b);
+    }
+    if va.ok == 1 {
+        return 1;
+    }
+    if vb.ok == 1 {
+        return 0 - 1;
+    }
+    let c: Int = pkg_legacy_key_cmp(a, b);
+    if c != 0 {
+        return c;
+    }
+    return pkg_str_cmp(a, b);
+}
+
+fn pkg_sort_versions(list: &mut List<String>) -> Unit {
+    var i: Int = 1;
+    while i < list.len() {
+        let v: String = dup(&list[i]);
+        var j: Int = i;
+        while j > 0
+            && pkg_compare_versions(&list[j - 1], &v) > 0 {
+            list[j] = dup(&list[j - 1]);
+            j = j - 1;
+        }
+        list[j] = v;
+        i = i + 1;
+    }
+}
+
+// Requirement comparator ops: 0 >=, 1 >, 2 <=, 3 <, 4 ==.
+fn pkg_req_push(r: &mut PkgReq, op: Int, v: &PkgVer) -> Unit {
+    r.ops.push(op);
+    r.majors.push(v.major);
+    r.minors.push(v.minor);
+    r.patches.push(v.patch);
+    r.pres.push(dup(&v.pre));
+}
+
+fn pkg_req_clone(r: &PkgReq) -> PkgReq {
+    return PkgReq {
+        ok: r.ok, any: r.any,
+        ops: pkg_clone_ints(&r.ops),
+        majors: pkg_clone_ints(&r.majors),
+        minors: pkg_clone_ints(&r.minors),
+        patches: pkg_clone_ints(&r.patches),
+        pres: pkg_clone_strings(&r.pres)
+    };
+}
+
+fn pkg_parse_requirement(text_in: &String) -> PkgReq {
+    var r: PkgReq = PkgReq {
+        ok: 1, any: 0, ops: [], majors: [], minors: [],
+        patches: [], pres: []
+    };
+    let text: String = pkg_trim(text_in);
+    if text.len() == 0 || str_eq(&text, &"*")
+        || str_eq(&text, &"x") || str_eq(&text, &"X") {
+        r.any = 1;
+        return pkg_req_clone(&r);
+    }
+    // Split on commas and whitespace.
+    var tokens: List<String> = [];
+    var start: Int = 0 - 1;
+    var i: Int = 0;
+    while i <= text.len() {
+        let sep: Bool = i == text.len()
+            || text.byte_at(i) == 44
+            || is_space(text.byte_at(i));
+        if sep {
+            if start >= 0 {
+                tokens.push(text.slice(start, i));
+                start = 0 - 1;
+            }
+        } else if start < 0 {
+            start = i;
+        }
+        i = i + 1;
+    }
+    if tokens.len() == 0 {
+        r.ok = 0;
+        return pkg_req_clone(&r);
+    }
+    var t: Int = 0;
+    while t < tokens.len() {
+        var tok: String = dup(&tokens[t]);
+        t = t + 1;
+        if str_eq(&tok, &"*") || str_eq(&tok, &"x")
+            || str_eq(&tok, &"X") {
+            continue;
+        }
+        var op: Int = 0 - 1;
+        if meta_starts(&tok, &">=") {
+            op = 0;
+            tok = tok.slice(2, tok.len());
+        } else if meta_starts(&tok, &"<=") {
+            op = 2;
+            tok = tok.slice(2, tok.len());
+        } else if meta_starts(&tok, &">") {
+            op = 1;
+            tok = tok.slice(1, tok.len());
+        } else if meta_starts(&tok, &"<") {
+            op = 3;
+            tok = tok.slice(1, tok.len());
+        } else if meta_starts(&tok, &"=") {
+            op = 4;
+            tok = tok.slice(1, tok.len());
+        } else if meta_starts(&tok, &"^") {
+            let v: PkgVer = pkg_parse_semver(
+                &tok.slice(1, tok.len()), 1);
+            if v.ok == 0 {
+                r.ok = 0;
+                return pkg_req_clone(&r);
+            }
+            pkg_req_push(&mut r, 0, &v);
+            var hi: PkgVer = PkgVer {
+                ok: 1, major: v.major + 1, minor: 0,
+                patch: 0, written: 3, pre: ""
+            };
+            if v.major == 0 && v.written >= 2 {
+                hi.major = 0;
+                hi.minor = v.minor + 1;
+                if v.minor == 0 && v.written == 3 {
+                    hi.minor = 0;
+                    hi.patch = v.patch + 1;
+                }
+            }
+            pkg_req_push(&mut r, 3, &hi);
+            continue;
+        } else if meta_starts(&tok, &"~") {
+            let v: PkgVer = pkg_parse_semver(
+                &tok.slice(1, tok.len()), 1);
+            if v.ok == 0 {
+                r.ok = 0;
+                return pkg_req_clone(&r);
+            }
+            pkg_req_push(&mut r, 0, &v);
+            var hi: PkgVer = PkgVer {
+                ok: 1, major: v.major + 1, minor: 0,
+                patch: 0, written: 3, pre: ""
+            };
+            if v.written >= 2 {
+                hi.major = v.major;
+                hi.minor = v.minor + 1;
+            }
+            pkg_req_push(&mut r, 3, &hi);
+            continue;
+        }
+        if op >= 0 {
+            let v: PkgVer = pkg_parse_semver(&tok, 1);
+            if v.ok == 0 {
+                r.ok = 0;
+                return pkg_req_clone(&r);
+            }
+            pkg_req_push(&mut r, op, &v);
+            continue;
+        }
+        // Bare version: full = exact (handled by
+        // pkg_req_exact before matching), partial or
+        // wildcard = range.
+        var wild: Int = 0 - 1;
+        let segs: List<String> = pkg_split_char(&tok, 46);
+        var s: Int = 0;
+        while s < segs.len() {
+            if str_eq(&segs[s], &"x")
+                || str_eq(&segs[s], &"X")
+                || str_eq(&segs[s], &"*") {
+                if wild < 0 {
+                    wild = s;
+                }
+            }
+            s = s + 1;
+        }
+        if wild == 0 {
+            continue;
+        }
+        if wild > 0 {
+            var base: String = "";
+            s = 0;
+            while s < wild {
+                if s > 0 {
+                    base = base + ".";
+                }
+                base = base + &segs[s];
+                s = s + 1;
+            }
+            let v: PkgVer = pkg_parse_semver(&base, 1);
+            if v.ok == 0 || v.written != wild {
+                r.ok = 0;
+                return pkg_req_clone(&r);
+            }
+            pkg_req_push(&mut r, 0, &v);
+            var hi: PkgVer = PkgVer {
+                ok: 1, major: v.major + 1, minor: 0,
+                patch: 0, written: 3, pre: ""
+            };
+            if wild == 2 {
+                hi.major = v.major;
+                hi.minor = v.minor + 1;
+            }
+            pkg_req_push(&mut r, 3, &hi);
+            continue;
+        }
+        let v: PkgVer = pkg_parse_semver(&tok, 1);
+        if v.ok == 0 {
+            r.ok = 0;
+            return pkg_req_clone(&r);
+        }
+        if v.written == 3 {
+            pkg_req_push(&mut r, 4, &v);
+        } else {
+            pkg_req_push(&mut r, 0, &v);
+            var hi: PkgVer = PkgVer {
+                ok: 1, major: v.major + 1, minor: 0,
+                patch: 0, written: 3, pre: ""
+            };
+            if v.written == 2 {
+                hi.major = v.major;
+                hi.minor = v.minor + 1;
+            }
+            pkg_req_push(&mut r, 3, &hi);
+        }
+    }
+    if r.ops.len() == 0 {
+        r.any = 1;
+    }
+    return r;
+}
+
+fn pkg_req_exact(text_in: &String) -> String {
+    let text: String = pkg_trim(text_in);
+    if meta_starts(&text, &"=") {
+        let rest: String = pkg_trim(
+            &text.slice(1, text.len()));
+        if pkg_parse_semver(&rest, 0).ok == 1 {
+            return rest;
+        }
+        return "";
+    }
+    if pkg_parse_semver(&text, 0).ok == 1 {
+        return dup(&text);
+    }
+    if pkg_valid_version(&text)
+        && !meta_contains(&text, &"^")
+        && !meta_contains(&text, &"~")
+        && !meta_contains(&text, &">")
+        && !meta_contains(&text, &"<")
+        && !meta_contains(&text, &"=")
+        && !meta_contains(&text, &",")
+        && !meta_contains(&text, &" ")
+        && !meta_contains(&text, &"*")
+        && pkg_parse_requirement(&text).ok == 0 {
+        return dup(&text);
+    }
+    return "";
+}
+
+fn pkg_req_matches(req: &String, version: &String) -> Bool {
+    let exact: String = pkg_req_exact(req);
+    if exact.len() > 0 {
+        return str_eq(&exact, version);
+    }
+    let r: PkgReq = pkg_parse_requirement(req);
+    if r.ok == 0 {
+        return false;
+    }
+    let v: PkgVer = pkg_parse_semver(version, 0);
+    if v.ok == 0 {
+        return false;
+    }
+    if r.any == 1 {
+        return v.pre.len() == 0;
+    }
+    var i: Int = 0;
+    while i < r.ops.len() {
+        let bound: PkgVer = PkgVer {
+            ok: 1, major: r.majors[i], minor: r.minors[i],
+            patch: r.patches[i], written: 3,
+            pre: dup(&r.pres[i])
+        };
+        let c: Int = pkg_compare_semver(&v, &bound);
+        let op: Int = r.ops[i];
+        var holds: Bool = false;
+        if op == 0 {
+            holds = c >= 0;
+        } else if op == 1 {
+            holds = c > 0;
+        } else if op == 2 {
+            holds = c <= 0;
+        } else if op == 3 {
+            holds = c < 0;
+        } else {
+            holds = c == 0;
+        }
+        if !holds {
+            return false;
+        }
+        i = i + 1;
+    }
+    if v.pre.len() > 0 {
+        // npm prerelease rule: some comparator must mention
+        // a prerelease with the same core.
+        var allowed: Bool = false;
+        i = 0;
+        while i < r.ops.len() {
+            if r.pres[i].len() > 0
+                && r.majors[i] == v.major
+                && r.minors[i] == v.minor
+                && r.patches[i] == v.patch {
+                allowed = true;
+            }
+            i = i + 1;
+        }
+        if !allowed {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn pkg_best_satisfying(versions: &List<String>,
+                       req: &String) -> String {
+    var best: String = "";
+    var i: Int = 0;
+    while i < versions.len() {
+        if pkg_req_matches(req, &versions[i]) {
+            if best.len() == 0
+                || pkg_compare_versions(&versions[i], &best)
+                    > 0 {
+                best = dup(&versions[i]);
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn pkg_latest(versions: &List<String>) -> String {
+    var best_stable: String = "";
+    var best: String = "";
+    var i: Int = 0;
+    while i < versions.len() {
+        let v: String = dup(&versions[i]);
+        if best.len() == 0
+            || pkg_compare_versions(&v, &best) > 0 {
+            best = dup(&v);
+        }
+        let parsed: PkgVer = pkg_parse_semver(&v, 0);
+        if parsed.ok == 1 && parsed.pre.len() == 0 {
+            if best_stable.len() == 0
+                || pkg_compare_versions(&v, &best_stable)
+                    > 0 {
+                best_stable = dup(&v);
+            }
+        }
+        i = i + 1;
+    }
+    if best_stable.len() > 0 {
+        return best_stable;
+    }
+    return best;
+}
+
+// ----- lockfile pins (yev.lock), mirroring parse_lockfile
+
+fn pkg_parse_lock(m: &mut Meta, lock_dir: &String) -> Unit {
+    let path: String = pkg_join(lock_dir, &"yev.lock");
+    if !file_exists(&path) {
+        return;
+    }
+    let text: String = match read_file(&path) {
+        Ok(t) => t,
+        Err(message) => {
+            var msg: String = "cannot read ";
+            msg = msg + &path;
+            msg = msg + ": ";
+            msg = msg + &message;
+            pkg_die(m, &msg);
+            ""
+        }
+    };
+    var dep_names: List<String> = [];
+    var sha_names: List<String> = [];
+    var signer_names: List<String> = [];
+    var member_names: List<String> = [];
+    let lines: List<String> = pkg_lines(&text);
+    var idx: Int = 0;
+    while idx < lines.len() {
+        let line: String = pkg_trim(
+            &pkg_strip_comment(&lines[idx]));
+        idx = idx + 1;
+        if line.len() == 0 {
+            continue;
+        }
+        var eq: Int = 0 - 1;
+        var i: Int = 0;
+        while i < line.len() && eq < 0 {
+            if line.byte_at(i) == 61 {
+                eq = i;
+            }
+            i = i + 1;
+        }
+        if eq < 0 {
+            var msg: String = "malformed lockfile line in ";
+            msg = msg + &path;
+            msg = msg + ": `";
+            msg = msg + &line;
+            msg = msg + "`";
+            pkg_die(m, &msg);
+        }
+        let key: String = pkg_trim(&line.slice(0, eq));
+        let value: String = pkg_toml_string(
+            &line.slice(eq + 1, line.len()));
+        if str_eq(&key, &"dependency") {
+            let parts: List<String> = pkg_split_char(
+                &value, 32);
+            var fields: List<String> = [];
+            var p: Int = 0;
+            while p < parts.len() {
+                if parts[p].len() > 0 {
+                    fields.push(dup(&parts[p]));
+                }
+                p = p + 1;
+            }
+            if fields.len() != 3
+                || !pkg_valid_name(&fields[0])
+                || !pkg_valid_version(&fields[1]) {
+                var msg: String =
+                    "malformed dependency pin in ";
+                msg = msg + &path;
+                msg = msg + ": `";
+                msg = msg + &value;
+                msg = msg + "`";
+                pkg_die(m, &msg);
+            }
+            if pkg_list_has(&dep_names, &fields[0]) {
+                var msg: String = "duplicate pin for `";
+                msg = msg + &fields[0];
+                msg = msg + "` in ";
+                msg = msg + &path;
+                pkg_die(m, &msg);
+            }
+            dep_names.push(dup(&fields[0]));
+            if !pkg_list_has(&m.pin_names, &fields[0]) {
+                m.pin_names.push(dup(&fields[0]));
+                m.pin_versions.push(dup(&fields[1]));
+            }
+        } else if str_eq(&key, &"member") {
+            let parts: List<String> = pkg_split_char(
+                &value, 32);
+            var fields: List<String> = [];
+            var p: Int = 0;
+            while p < parts.len() {
+                if parts[p].len() > 0 {
+                    fields.push(dup(&parts[p]));
+                }
+                p = p + 1;
+            }
+            if fields.len() != 2
+                || !pkg_valid_name(&fields[0])
+                || !pkg_valid_version(&fields[1]) {
+                var msg: String = "malformed member pin in ";
+                msg = msg + &path;
+                msg = msg + ": `";
+                msg = msg + &value;
+                msg = msg + "`";
+                pkg_die(m, &msg);
+            }
+            if pkg_list_has(&member_names, &fields[0]) {
+                var msg: String = "duplicate member pin for `";
+                msg = msg + &fields[0];
+                msg = msg + "` in ";
+                msg = msg + &path;
+                pkg_die(m, &msg);
+            }
+            member_names.push(dup(&fields[0]));
+        } else if str_eq(&key, &"dependency-sha256")
+            || str_eq(&key, &"dependency-signer") {
+            let parts: List<String> = pkg_split_char(
+                &value, 32);
+            var fields: List<String> = [];
+            var p: Int = 0;
+            while p < parts.len() {
+                if parts[p].len() > 0 {
+                    fields.push(dup(&parts[p]));
+                }
+                p = p + 1;
+            }
+            if fields.len() != 2 {
+                var msg: String = "malformed ";
+                msg = msg + &key;
+                msg = msg + " pin in ";
+                msg = msg + &path;
+                pkg_die(m, &msg);
+            }
+            if str_eq(&key, &"dependency-sha256") {
+                if fields[1].len() != 64 {
+                    var msg: String =
+                        "malformed dependency-sha256 pin in ";
+                    msg = msg + &path;
+                    pkg_die(m, &msg);
+                }
+                if pkg_list_has(&sha_names, &fields[0]) {
+                    var msg: String =
+                        "duplicate dependency-sha256 pin for `";
+                    msg = msg + &fields[0];
+                    msg = msg + "` in ";
+                    msg = msg + &path;
+                    pkg_die(m, &msg);
+                }
+                sha_names.push(dup(&fields[0]));
+            } else {
+                if pkg_list_has(&signer_names, &fields[0]) {
+                    var msg: String =
+                        "duplicate dependency-signer pin for `";
+                    msg = msg + &fields[0];
+                    msg = msg + "` in ";
+                    msg = msg + &path;
+                    pkg_die(m, &msg);
+                }
+                signer_names.push(dup(&fields[0]));
+            }
+        }
+    }
+    var i: Int = 0;
+    while i < sha_names.len() {
+        if !pkg_list_has(&dep_names, &sha_names[i]) {
+            var msg: String = "dependency-sha256 pin for `";
+            msg = msg + &sha_names[i];
+            msg = msg + "` has no dependency pin in ";
+            msg = msg + &path;
+            pkg_die(m, &msg);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < signer_names.len() {
+        if !pkg_list_has(&dep_names, &signer_names[i]) {
+            var msg: String = "dependency-signer pin for `";
+            msg = msg + &signer_names[i];
+            msg = msg + "` has no dependency pin in ";
+            msg = msg + &path;
+            pkg_die(m, &msg);
+        }
+        i = i + 1;
+    }
+}
+
+// ----- JSON field extraction for package metadata / yanked /
+// HTTP index documents (the shapes Stage 0 writes and reads)
+
+fn pkg_json_skip_ws(text: &String, i: Int) -> Int {
+    var j: Int = i;
+    while j < text.len() && is_space(text.byte_at(j)) {
+        j = j + 1;
+    }
+    return j;
+}
+
+fn pkg_hex_val(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+fn pkg_utf8_encode(cp_in: Int) -> String {
+    var cp: Int = cp_in;
+    if cp < 0 || cp > 1114111
+        || (cp >= 55296 && cp <= 57343) {
+        cp = 65533;
+    }
+    let c: Char = toChar(cp);
+    return f"{c}";
+}
+
+fn pkg_json_string_at(text: &String, i: Int) -> PkgStr {
+    // text[i] must be the opening quote.
+    var out: String = "";
+    var j: Int = i + 1;
+    while j < text.len() {
+        let b: Int = text.byte_at(j);
+        if b == 34 {
+            return PkgStr { value: dup(&out), next: j + 1 };
+        }
+        if b == 92 && j + 1 < text.len() {
+            let e: Int = text.byte_at(j + 1);
+            if e == 110 {
+                out = out + "\n";
+                j = j + 2;
+            } else if e == 116 {
+                out = out + "\t";
+                j = j + 2;
+            } else if e == 114 {
+                out = out + "\r";
+                j = j + 2;
+            } else if e == 98 {
+                out = out + &pkg_utf8_encode(8);
+                j = j + 2;
+            } else if e == 102 {
+                out = out + &pkg_utf8_encode(12);
+                j = j + 2;
+            } else if e == 117 && j + 5 < text.len() {
+                var cp: Int = 0;
+                var k: Int = 0;
+                var ok: Bool = true;
+                while k < 4 {
+                    let h: Int = pkg_hex_val(
+                        text.byte_at(j + 2 + k));
+                    if h < 0 {
+                        ok = false;
+                    } else {
+                        cp = cp * 16 + h;
+                    }
+                    k = k + 1;
+                }
+                j = j + 6;
+                if ok && cp >= 55296 && cp <= 56319
+                    && j + 5 < text.len()
+                    && text.byte_at(j) == 92
+                    && text.byte_at(j + 1) == 117 {
+                    var lo: Int = 0;
+                    k = 0;
+                    while k < 4 {
+                        let h: Int = pkg_hex_val(
+                            text.byte_at(j + 2 + k));
+                        if h >= 0 {
+                            lo = lo * 16 + h;
+                        }
+                        k = k + 1;
+                    }
+                    if lo >= 56320 && lo <= 57343 {
+                        cp = 65536 + (cp - 55296) * 1024
+                            + (lo - 56320);
+                        j = j + 6;
+                    }
+                }
+                if ok {
+                    out = out + &pkg_utf8_encode(cp);
+                }
+            } else {
+                out = out + &text.slice(j + 1, j + 2);
+                j = j + 2;
+            }
+        } else {
+            out = out + &text.slice(j, j + 1);
+            j = j + 1;
+        }
+    }
+    return PkgStr { value: out, next: j };
+}
+
+fn pkg_json_find_key(text: &String, key: &String) -> Int {
+    // Index just past `"key" :`, or -1.
+    var needle: String = "\"";
+    needle = needle + key;
+    needle = needle + "\"";
+    var i: Int = 0;
+    while i + needle.len() <= text.len() {
+        if meta_starts(&text.slice(i, text.len()), &needle) {
+            var j: Int = pkg_json_skip_ws(
+                text, i + needle.len());
+            if j < text.len() && text.byte_at(j) == 58 {
+                return pkg_json_skip_ws(text, j + 1);
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pkg_json_string_field(text: &String,
+                         key: &String) -> String {
+    let at: Int = pkg_json_find_key(text, key);
+    if at < 0 || at >= text.len()
+        || text.byte_at(at) != 34 {
+        return "";
+    }
+    return pkg_json_string_at(text, at).value;
+}
+
+fn pkg_json_has_field(text: &String, key: &String) -> Bool {
+    return pkg_json_find_key(text, key) >= 0;
+}
+
+fn pkg_json_string_array(text: &String,
+                         key: &String) -> List<String> {
+    var out: List<String> = [];
+    var at: Int = pkg_json_find_key(text, key);
+    if at < 0 || at >= text.len()
+        || text.byte_at(at) != 91 {
+        return pkg_clone_strings(&out);
+    }
+    at = at + 1;
+    while at < text.len() {
+        at = pkg_json_skip_ws(text, at);
+        if at >= text.len() || text.byte_at(at) == 93 {
+            return pkg_clone_strings(&out);
+        }
+        if text.byte_at(at) == 34 {
+            let item: PkgStr = pkg_json_string_at(text, at);
+            out.push(dup(&item.value));
+            at = item.next;
+        } else {
+            at = at + 1;
+        }
+    }
+    return out;
+}
+
+// ----- hashes: FNV-1a 64 (entry hash) and SHA-256 (files)
+
+fn pkg_hex_digit(v: Int) -> String {
+    let digits: String = "0123456789abcdef";
+    return digits.slice(v, v + 1);
+}
+
+fn pkg_fnv_hash(text: &String) -> String {
+    var h: UInt64 = 0xcbf29ce484222325u64;
+    var i: Int = 0;
+    while i < text.len() {
+        h = (h ^ toUInt64(text.byte_at(i)))
+            .wrapping_mul(0x100000001b3u64);
+        i = i + 1;
+    }
+    var out: String = "";
+    var shift: Int = 60;
+    while shift >= 0 {
+        let nib: Int = toInt(
+            (h >> toUInt64(shift)) & 15u64);
+        out = out + &pkg_hex_digit(nib);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn pkg_rotr32(x: UInt32, n: UInt32) -> UInt32 {
+    return (x >> n) | (x << (32u32 - n));
+}
+
+fn pkg_sha256_hex(text: &String) -> String {
+    var k: List<UInt32> = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32,
+        0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32,
+        0x923f82a4u32, 0xab1c5ed5u32, 0xd807aa98u32,
+        0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32,
+        0xc19bf174u32, 0xe49b69c1u32, 0xefbe4786u32,
+        0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32,
+        0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32,
+        0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32,
+        0x06ca6351u32, 0x14292967u32, 0x27b70a85u32,
+        0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32,
+        0x92722c85u32, 0xa2bfe8a1u32, 0xa81a664bu32,
+        0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32,
+        0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32,
+        0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32,
+        0x5b9cca4fu32, 0x682e6ff3u32, 0x748f82eeu32,
+        0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32,
+        0xc67178f2u32
+    ];
+    var h: List<UInt32> = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32,
+        0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32,
+        0x1f83d9abu32, 0x5be0cd19u32
+    ];
+    let n: Int = text.len();
+    let bit_len: Int = n * 8;
+    var total: Int = n + 9;
+    while total % 64 != 0 {
+        total = total + 1;
+    }
+    var msg: List<Int> = [];
+    var i: Int = 0;
+    while i < total {
+        if i < n {
+            msg.push(text.byte_at(i));
+        } else if i == n {
+            msg.push(128);
+        } else if i >= total - 8 {
+            let shift: Int = (total - 1 - i) * 8;
+            msg.push((bit_len >> shift) & 255);
+        } else {
+            msg.push(0);
+        }
+        i = i + 1;
+    }
+    var block: Int = 0;
+    while block < total {
+        var w: List<UInt32> = [];
+        i = 0;
+        while i < 16 {
+            let at: Int = block + i * 4;
+            var word: UInt32 = toUInt32(msg[at]);
+            word = (word << 8u32)
+                | toUInt32(msg[at + 1]);
+            word = (word << 8u32)
+                | toUInt32(msg[at + 2]);
+            word = (word << 8u32)
+                | toUInt32(msg[at + 3]);
+            w.push(word);
+            i = i + 1;
+        }
+        i = 16;
+        while i < 64 {
+            let x: UInt32 = w[i - 15];
+            let s0: UInt32 = pkg_rotr32(x, 7u32)
+                ^ pkg_rotr32(x, 18u32) ^ (x >> 3u32);
+            let y: UInt32 = w[i - 2];
+            let s1: UInt32 = pkg_rotr32(y, 17u32)
+                ^ pkg_rotr32(y, 19u32) ^ (y >> 10u32);
+            w.push(w[i - 16].wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1));
+            i = i + 1;
+        }
+        var a: UInt32 = h[0];
+        var b: UInt32 = h[1];
+        var c: UInt32 = h[2];
+        var d: UInt32 = h[3];
+        var e: UInt32 = h[4];
+        var f: UInt32 = h[5];
+        var g: UInt32 = h[6];
+        var hh: UInt32 = h[7];
+        i = 0;
+        while i < 64 {
+            let s1: UInt32 = pkg_rotr32(e, 6u32)
+                ^ pkg_rotr32(e, 11u32)
+                ^ pkg_rotr32(e, 25u32);
+            let ch: UInt32 = (e & f) ^ (~e & g);
+            let t1: UInt32 = hh.wrapping_add(s1)
+                .wrapping_add(ch).wrapping_add(k[i])
+                .wrapping_add(w[i]);
+            let s0: UInt32 = pkg_rotr32(a, 2u32)
+                ^ pkg_rotr32(a, 13u32)
+                ^ pkg_rotr32(a, 22u32);
+            let maj: UInt32 = (a & b) ^ (a & c) ^ (b & c);
+            let t2: UInt32 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+            i = i + 1;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+        block = block + 64;
+    }
+    var out: String = "";
+    i = 0;
+    while i < 8 {
+        var shift: Int = 28;
+        while shift >= 0 {
+            let nib: Int = toInt(
+                (h[i] >> toUInt32(shift)) & 15u32);
+            out = out + &pkg_hex_digit(nib);
+            shift = shift - 4;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ----- published package verification
+
+fn pkg_is_secret_rel(rel: &String) -> Bool {
+    let segs: List<String> = pkg_split_char(rel, 47);
+    var i: Int = 0;
+    while i < segs.len() {
+        let seg: String = dup(&segs[i]);
+        if str_eq(&seg, &".git") || str_eq(&seg, &".env")
+            || meta_starts(&seg, &".env.")
+            || ends_with(&seg, &".keystore")
+            || ends_with(&seg, &".yevkey")
+            || ends_with(&seg, &".yevkey.pub")
+            || str_eq(&seg, &"yev-package.json")
+            || str_eq(&seg, &"yev-files.json") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pkg_collect_files(m: &Meta, base: &String,
+                     dir: &String, rel_prefix: &String,
+                     paths: &mut List<String>,
+                     hashes: &mut List<String>,
+                     sizes: &mut List<Int>) -> Unit {
+    let entries: List<String> = match list_dir(dir) {
+        Ok(names) => names,
+        Err(message) => {
+            var msg: String = "cannot read ";
+            msg = msg + dir;
+            msg = msg + ": ";
+            msg = msg + &message;
+            pkg_die(m, &msg);
+            []
+        }
+    };
+    var sorted: List<String> = entries;
+    pkg_sort_strings(&mut sorted);
+    var i: Int = 0;
+    while i < sorted.len() {
+        let name: String = dup(&sorted[i]);
+        let path: String = pkg_join(dir, &name);
+        var rel: String = dup(&name);
+        if rel_prefix.len() > 0 {
+            rel = dup(rel_prefix);
+            rel = rel + "/";
+            rel = rel + &name;
+        }
+        if is_symlink(&path) {
+            var msg: String = "package contains a symlink `";
+            msg = msg + &rel;
+            msg = msg + "`; refusing to verify it";
+            pkg_die(m, &msg);
+        }
+        if is_dir(&path) {
+            if !str_eq(&name, &".git")
+                && !str_eq(&name, &"build")
+                && !str_eq(&name, &"target")
+                && !str_eq(&name, &"vendor") {
+                pkg_collect_files(m, base, &path, &rel,
+                                  paths, hashes, sizes);
+            }
+        } else if file_exists(&path) {
+            if pkg_is_secret_rel(&rel) {
+                if !str_eq(&rel, &"yev-package.json")
+                    && !str_eq(&rel, &"yev-files.json") {
+                    var msg: String =
+                        "package contains secret/metadata file `";
+                    msg = msg + &rel;
+                    msg = msg + "`; refusing to verify it";
+                    pkg_die(m, &msg);
+                }
+            } else {
+                let bytes: String = match read_file(&path) {
+                    Ok(t) => t,
+                    Err(message) => {
+                        var msg: String = "cannot read ";
+                        msg = msg + &path;
+                        msg = msg + ": ";
+                        msg = msg + &message;
+                        pkg_die(m, &msg);
+                        ""
+                    }
+                };
+                paths.push(rel);
+                hashes.push(pkg_sha256_hex(&bytes));
+                sizes.push(bytes.len());
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn pkg_signature_policy(m: &Meta, signer: &String,
+                        desc: &String) -> Unit {
+    let trusted_raw: String = pkg_env(
+        &"YEV_TRUSTED_PUBLIC_KEYS");
+    var trusted: List<String> = [];
+    var token: String = "";
+    var i: Int = 0;
+    while i <= trusted_raw.len() {
+        let sep: Bool = i == trusted_raw.len()
+            || trusted_raw.byte_at(i) == 44
+            || trusted_raw.byte_at(i) == 32
+            || trusted_raw.byte_at(i) == 59;
+        if sep {
+            let t: String = pkg_trim(&token);
+            if t.len() > 0 {
+                trusted.push(t);
+            }
+            token = "";
+        } else {
+            token = token
+                + &trusted_raw.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < trusted.len() {
+        var valid: Bool = trusted[i].len() == 64;
+        var j: Int = 0;
+        while j < trusted[i].len() {
+            if pkg_hex_val(trusted[i].byte_at(j)) < 0 {
+                valid = false;
+            }
+            j = j + 1;
+        }
+        if !valid {
+            var msg: String =
+                "YEV_TRUSTED_PUBLIC_KEYS entry `";
+            msg = msg + &trusted[i];
+            msg = msg
+                + "` is not a 32-byte hex public key";
+            pkg_die(m, &msg);
+        }
+        i = i + 1;
+    }
+    let require: Bool = pkg_env_flag(
+        &"YEV_REQUIRE_SIGNATURE");
+    if signer.len() == 0 {
+        if require || trusted.len() > 0 {
+            var msg: String = "package ";
+            msg = msg + desc;
+            msg = msg + " is unsigned and the signature "
+                + "policy (YEV_REQUIRE_SIGNATURE/"
+                + "YEV_TRUSTED_PUBLIC_KEYS) refuses "
+                + "unsigned packages";
+            pkg_die(m, &msg);
+        }
+        return;
+    }
+    if trusted.len() > 0 {
+        var found: Bool = false;
+        i = 0;
+        while i < trusted.len() {
+            if str_eq(&trusted[i], signer) {
+                found = true;
+            }
+            i = i + 1;
+        }
+        if !found {
+            var msg: String = "package ";
+            msg = msg + desc;
+            msg = msg + " is signed by untrusted key ";
+            msg = msg + signer;
+            msg = msg
+                + "; it is not in YEV_TRUSTED_PUBLIC_KEYS";
+            pkg_die(m, &msg);
+        }
+    }
+}
+
+fn pkg_lower(s: &String) -> String {
+    var out: String = "";
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            out = out + &pkg_utf8_encode(b + 32);
+        } else {
+            out = out + &s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+
+// Extract the "files" list of a yev-package.json document
+// into parallel lists. Returns 1 when the field is present.
+fn pkg_meta_files(m: &Meta, text: &String,
+                  paths: &mut List<String>,
+                  hashes: &mut List<String>,
+                  sizes: &mut List<Int>) -> Int {
+    if !pkg_json_has_field(text, &"files") {
+        return 0;
+    }
+    var at: Int = pkg_json_find_key(text, &"files");
+    if at < 0 || at >= text.len()
+        || text.byte_at(at) != 91 {
+        pkg_die(m, &"yev-package.json \"files\" is not a list");
+    }
+    at = at + 1;
+    while at < text.len() {
+        at = pkg_json_skip_ws(text, at);
+        if at >= text.len() || text.byte_at(at) == 93 {
+            at = text.len();
+        } else if text.byte_at(at) == 123 {
+            var depth: Int = 0;
+            var end: Int = at;
+            var in_str: Bool = false;
+            while end < text.len() {
+                let b: Int = text.byte_at(end);
+                if in_str && b == 92 {
+                    end = end + 2;
+                } else if b == 34 {
+                    in_str = !in_str;
+                    end = end + 1;
+                } else if !in_str && b == 123 {
+                    depth = depth + 1;
+                    end = end + 1;
+                } else if !in_str && b == 125 {
+                    depth = depth - 1;
+                    end = end + 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    end = end + 1;
+                }
+            }
+            let obj: String = text.slice(at, end);
+            let fpath: String = pkg_json_string_field(
+                &obj, &"path");
+            let fhash: String = pkg_json_string_field(
+                &obj, &"sha256");
+            var fsize: Int = 0 - 1;
+            let sat: Int = pkg_json_find_key(&obj, &"size");
+            if sat >= 0 {
+                var v: Int = 0;
+                var j: Int = sat;
+                var any_digit: Bool = false;
+                while j < obj.len()
+                    && obj.byte_at(j) >= 48
+                    && obj.byte_at(j) <= 57 {
+                    v = v * 10 + (obj.byte_at(j) - 48);
+                    any_digit = true;
+                    j = j + 1;
+                }
+                if any_digit {
+                    fsize = v;
+                }
+            }
+            if fpath.len() == 0 || fhash.len() != 64
+                || fsize < 0 {
+                pkg_die(m, &"yev-package.json file entry is malformed");
+            }
+            if !pkg_safe_rel_path(&fpath) {
+                var msg: String =
+                    "yev-package.json has unsafe file path `";
+                msg = msg + &fpath;
+                msg = msg + "`";
+                pkg_die(m, &msg);
+            }
+            if pkg_list_has(paths, &fpath) {
+                var msg: String = "yev-package.json lists `";
+                msg = msg + &fpath;
+                msg = msg + "` twice";
+                pkg_die(m, &msg);
+            }
+            paths.push(fpath);
+            hashes.push(pkg_lower(&fhash));
+            sizes.push(fsize);
+            at = end;
+        } else {
+            at = at + 1;
+        }
+    }
+    if paths.len() == 0 || paths.len() > 4096 {
+        pkg_die(m, &"yev-package.json lists an invalid number of files (expected 1..=4096)");
+    }
+    return 1;
+}
+
+// ----- Ed25519 package signature verification (wave 13) -----
+// RFC 8032 verification, adapted from std/dns.yev's DNSSEC
+// algorithm-15 verifier (same strictness: canonical point
+// encodings, small-order rejection for both the public key
+// and R, S < L, cofactorless equation [S]B = R + [H]A).
+// Field/bignum arithmetic and SHA-512 come from std/crypto.yev
+// and std/hash.yev, which this file now imports through
+// std/https.yev for the TLS registry fetch below.
+
+struct PkgEdPoint {
+    x: List<Int>,
+    y: List<Int>,
+    z: List<Int>,
+    t: List<Int>
+}
+
+fn pkg_ed_fe_small(value: Int) -> List<Int> {
+    var bytes: List<Int> = crypto_zeros(32);
+    bytes[0] = value & 255;
+    bytes[1] = (value >> 8) & 255;
+    bytes[2] = (value >> 16) & 255;
+    return crypto_fe_from_bytes(&bytes);
+}
+
+fn pkg_ed_fe_neg(a: &List<Int>) -> List<Int> {
+    return crypto_fe_sub(&crypto_fe_zero(), a);
+}
+
+fn pkg_ed_fe_equal(a: &List<Int>, b: &List<Int>) -> Bool {
+    return crypto_ct_equal(&crypto_fe_to_bytes(a),
+                           &crypto_fe_to_bytes(b));
+}
+
+fn pkg_ed_bn_hex(hex: &String) -> List<Int> {
+    let bytes: List<Int> = match hex_decode_bytes(hex) {
+        Some(decoded) => decoded,
+        None => []
+    };
+    return crypto_bn_from_bytes_be(&bytes);
+}
+
+fn pkg_ed_fe_pow(base: &List<Int>,
+                 exponent_hex: &String) -> List<Int> {
+    let exponent: List<Int> = pkg_ed_bn_hex(exponent_hex);
+    var result: List<Int> = crypto_fe_one();
+    var bit: Int = crypto_bn_bit_len(&exponent) - 1;
+    while bit >= 0 {
+        result = crypto_fe_mul(&result, &result);
+        if crypto_bn_bit(&exponent, bit) == 1 {
+            result = crypto_fe_mul(&result, base);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+
+fn pkg_ed_d() -> List<Int> {
+    // d = -121665/121666 mod p.
+    return pkg_ed_fe_neg(&crypto_fe_mul(
+        &pkg_ed_fe_small(121665),
+        &crypto_fe_invert(&pkg_ed_fe_small(121666))));
+}
+
+fn pkg_ed_clone(point: &PkgEdPoint) -> PkgEdPoint {
+    return PkgEdPoint {
+        x: crypto_slice(&point.x, 0, 16),
+        y: crypto_slice(&point.y, 0, 16),
+        z: crypto_slice(&point.z, 0, 16),
+        t: crypto_slice(&point.t, 0, 16)
+    };
+}
+
+fn pkg_ed_identity() -> PkgEdPoint {
+    return PkgEdPoint {
+        x: crypto_fe_zero(), y: crypto_fe_one(),
+        z: crypto_fe_one(), t: crypto_fe_zero()
+    };
+}
+
+fn pkg_ed_add(a: &PkgEdPoint, b: &PkgEdPoint) -> PkgEdPoint {
+    // 2*d mod p as little-endian bytes (d = -121665/121666);
+    // a constant because recomputing d costs a field inversion
+    // per point addition.
+    let d2: List<Int> = crypto_fe_from_bytes(
+        &match hex_decode_bytes(
+            &"59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624") {
+            Some(bytes) => bytes,
+            None => crypto_zeros(32)
+        });
+    let a_val: List<Int> = crypto_fe_mul(
+        &crypto_fe_sub(&a.y, &a.x),
+        &crypto_fe_sub(&b.y, &b.x));
+    let b_val: List<Int> = crypto_fe_mul(
+        &crypto_fe_add(&a.y, &a.x),
+        &crypto_fe_add(&b.y, &b.x));
+    let c_val: List<Int> = crypto_fe_mul(
+        &d2, &crypto_fe_mul(&a.t, &b.t));
+    let d_val: List<Int> = crypto_fe_mul_small(
+        &crypto_fe_mul(&a.z, &b.z), 2);
+    let e_val: List<Int> = crypto_fe_sub(&b_val, &a_val);
+    let f_val: List<Int> = crypto_fe_sub(&d_val, &c_val);
+    let g_val: List<Int> = crypto_fe_add(&d_val, &c_val);
+    let h_val: List<Int> = crypto_fe_add(&b_val, &a_val);
+    return PkgEdPoint {
+        x: crypto_fe_mul(&e_val, &f_val),
+        y: crypto_fe_mul(&g_val, &h_val),
+        t: crypto_fe_mul(&e_val, &h_val),
+        z: crypto_fe_mul(&f_val, &g_val)
+    };
+}
+
+fn pkg_ed_scalar_mul(scalar: &List<Int>,
+                     point: &PkgEdPoint) -> PkgEdPoint {
+    var result: PkgEdPoint = pkg_ed_identity();
+    var addend: PkgEdPoint = pkg_ed_clone(point);
+    let bits: Int = crypto_bn_bit_len(scalar);
+    var i: Int = 0;
+    while i < bits {
+        if crypto_bn_bit(scalar, i) == 1 {
+            result = pkg_ed_add(&result, &addend);
+        }
+        addend = pkg_ed_add(&addend, &addend);
+        i = i + 1;
+    }
+    return result;
+}
+
+struct PkgEdDecoded {
+    ok: Bool,
+    point: PkgEdPoint
+}
+
+// Decode a compressed Ed25519 point; rejects non-canonical y
+// and encodings with no square root (RFC 8032 section 5.1.3).
+fn pkg_ed_decode(encoded: &String) -> PkgEdDecoded {
+    if encoded.len() != 32 {
+        return PkgEdDecoded {
+            ok: false, point: pkg_ed_identity()
+        };
+    }
+    let sign: Int = (encoded.byte_at(31) >> 7) & 1;
+    var y_bytes: List<Int> = crypto_bytes_of(encoded);
+    y_bytes[31] = y_bytes[31] & 127;
+    let y: List<Int> = crypto_fe_from_bytes(&y_bytes);
+    // Canonical: re-encoding y must reproduce the input bits.
+    if !crypto_ct_equal(&crypto_fe_to_bytes(&y), &y_bytes) {
+        return PkgEdDecoded {
+            ok: false, point: pkg_ed_identity()
+        };
+    }
+    let y2: List<Int> = crypto_fe_mul(&y, &y);
+    let u: List<Int> = crypto_fe_sub(&y2, &crypto_fe_one());
+    let v: List<Int> = crypto_fe_add(
+        &crypto_fe_mul(&pkg_ed_d(), &y2), &crypto_fe_one());
+    // RFC 8032 section 5.1.3: x = (u*v^3) * (u*v^7)^((p-5)/8)
+    // with (p-5)/8 = 2^252 - 3; then v*x^2 is u or -u.
+    let v2: List<Int> = crypto_fe_mul(&v, &v);
+    let v3: List<Int> = crypto_fe_mul(&v2, &v);
+    let v7: List<Int> = crypto_fe_mul(
+        &crypto_fe_mul(&v3, &v3), &v);
+    var x: List<Int> = crypto_fe_mul(
+        &crypto_fe_mul(&u, &v3),
+        &pkg_ed_fe_pow(&crypto_fe_mul(&u, &v7),
+            &"0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"));
+    let vx2: List<Int> = crypto_fe_mul(
+        &v, &crypto_fe_mul(&x, &x));
+    if pkg_ed_fe_equal(&vx2, &pkg_ed_fe_neg(&u)) {
+        let i_val: List<Int> = pkg_ed_fe_pow(
+            &pkg_ed_fe_small(2),
+            &"1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb");
+        x = crypto_fe_mul(&x, &i_val);
+    } else if !pkg_ed_fe_equal(&vx2, &u) {
+        return PkgEdDecoded {
+            ok: false, point: pkg_ed_identity()
+        };
+    }
+    if crypto_bn_is_zero(&crypto_bn_from_bytes_be(
+        &crypto_fe_to_bytes(&x))) && sign == 1 {
+        return PkgEdDecoded {
+            ok: false, point: pkg_ed_identity()
+        };
+    }
+    let x_bytes: List<Int> = crypto_fe_to_bytes(&x);
+    if (x_bytes[0] & 1) != sign {
+        x = pkg_ed_fe_neg(&x);
+    }
+    let t_val: List<Int> = crypto_fe_mul(&x, &y);
+    return PkgEdDecoded {
+        ok: true,
+        point: PkgEdPoint {
+            x: crypto_slice(&x, 0, 16),
+            y: crypto_slice(&y, 0, 16),
+            z: crypto_fe_one(), t: t_val
+        }
+    };
+}
+
+fn pkg_ed_is_identity(point: &PkgEdPoint) -> Bool {
+    // x/z == 0 and y/z == 1.
+    return pkg_ed_fe_equal(&point.x, &crypto_fe_zero())
+        && pkg_ed_fe_equal(&point.y, &point.z);
+}
+
+fn pkg_ed_small_order(point: &PkgEdPoint) -> Bool {
+    let eight: PkgEdPoint = pkg_ed_scalar_mul(
+        &pkg_ed_bn_hex(&"08"), point);
+    return pkg_ed_is_identity(&eight);
+}
+
+fn pkg_ed_reverse_bytes(data: &String) -> String {
+    var pieces: List<String> = [];
+    var i: Int = data.len() - 1;
+    while i >= 0 {
+        pieces.push(data.slice(i, i + 1));
+        i = i - 1;
+    }
+    return meta_join(&pieces);
+}
+
+// Strict Ed25519 verification (RFC 8032): public_key and
+// signature are raw byte strings (32 and 64 bytes).
+fn pkg_ed25519_verify(public_key: &String,
+                      message: &String,
+                      signature: &String) -> Bool {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    let a_decoded: PkgEdDecoded = pkg_ed_decode(public_key);
+    if !a_decoded.ok || pkg_ed_small_order(&a_decoded.point) {
+        return false;
+    }
+    let r_encoded: String = signature.slice(0, 32);
+    let r_decoded: PkgEdDecoded = pkg_ed_decode(&r_encoded);
+    if !r_decoded.ok || pkg_ed_small_order(&r_decoded.point) {
+        return false;
+    }
+    // S little-endian, must be < L.
+    var s_bytes: List<Int> = [];
+    var i: Int = 31;
+    while i >= 0 {
+        s_bytes.push(signature.byte_at(32 + i));
+        i = i - 1;
+    }
+    let s: List<Int> = crypto_bn_from_bytes_be(&s_bytes);
+    let order: List<Int> = pkg_ed_bn_hex(
+        &"1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed");
+    if crypto_bn_cmp(&s, &order) >= 0 {
+        return false;
+    }
+    let hash: List<Int> = sha512_digest(
+        &(r_encoded + dup(public_key) + dup(message)));
+    let h: List<Int> = crypto_bn_mod(
+        &crypto_bn_from_bytes_be(&crypto_bytes_of(
+            &pkg_ed_reverse_bytes(&crypto_string_of(&hash)))),
+        &order);
+    var base_encoded: String = byte_string(88);
+    i = 0;
+    while i < 31 {
+        base_encoded = base_encoded + byte_string(102);
+        i = i + 1;
+    }
+    let base: PkgEdDecoded = pkg_ed_decode(&base_encoded);
+    if !base.ok {
+        return false;
+    }
+    let left: PkgEdPoint = pkg_ed_scalar_mul(&s, &base.point);
+    let right: PkgEdPoint = pkg_ed_add(
+        &r_decoded.point,
+        &pkg_ed_scalar_mul(&h, &a_decoded.point));
+    // Compare projectively: x1*z2 == x2*z1, y1*z2 == y2*z1.
+    return pkg_ed_fe_equal(
+            &crypto_fe_mul(&left.x, &right.z),
+            &crypto_fe_mul(&right.x, &left.z))
+        && pkg_ed_fe_equal(
+            &crypto_fe_mul(&left.y, &right.z),
+            &crypto_fe_mul(&right.y, &left.z));
+}
+
+// Hex text to raw bytes; "" when malformed (callers check the
+// expected length, so a malformed key/signature never verifies).
+fn pkg_hex_decode(text: &String) -> String {
+    if text.len() % 2 != 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var i: Int = 0;
+    while i < text.len() {
+        let hi: Int = pkg_hex_val(text.byte_at(i));
+        let lo: Int = pkg_hex_val(text.byte_at(i + 1));
+        if hi < 0 || lo < 0 {
+            return "";
+        }
+        pieces.push(byte_string(hi * 16 + lo));
+        i = i + 2;
+    }
+    return meta_join(&pieces);
+}
+
+// The exact bytes a package signature covers, mirroring
+// Stage 0's canonical_package_payload: files sorted by path,
+// one `sha256 size path` line each.
+fn pkg_signature_payload(name: &String, version: &String,
+                         entry: &String,
+                         entry_hash: &String,
+                         paths: &List<String>,
+                         hashes: &List<String>,
+                         sizes: &List<Int>) -> String {
+    var order: List<Int> = [];
+    var i: Int = 0;
+    while i < paths.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    var a: Int = 0;
+    while a < order.len() {
+        var b: Int = a + 1;
+        while b < order.len() {
+            if pkg_str_cmp(&paths[order[b]],
+                           &paths[order[a]]) < 0 {
+                let tmp: Int = order[a];
+                order[a] = order[b];
+                order[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    var pieces: List<String> = [];
+    var head: String = "yev-package-signature v1\n";
+    head = head + "alg=ed25519\nname=";
+    head = head + name;
+    head = head + "\nversion=";
+    head = head + version;
+    head = head + "\nentry=";
+    head = head + entry;
+    head = head + "\nentry-hash=";
+    head = head + entry_hash;
+    head = head + "\nfiles=";
+    head = head + int_to_string(paths.len());
+    head = head + "\n";
+    pieces.push(head);
+    i = 0;
+    while i < order.len() {
+        var line: String = dup(&hashes[order[i]]);
+        line = line + " ";
+        line = line + int_to_string(sizes[order[i]]);
+        line = line + " ";
+        line = line + &paths[order[i]];
+        line = line + "\n";
+        pieces.push(line);
+        i = i + 1;
+    }
+    return meta_join(&pieces);
+}
+
+// Validate the signature fields of package metadata text and,
+// when signed, verify the Ed25519 signature over the canonical
+// payload. Returns the signer public key (lowercase hex), or
+// "" for an unsigned package. Dies on partial/unsupported/
+// malformed signature fields and on verification failure,
+// with Stage 0's diagnostics.
+fn pkg_check_signature(m: &Meta, text: &String,
+                       name: &String, version: &String,
+                       entry: &String, entry_hash: &String,
+                       has_files: Bool,
+                       paths: &List<String>,
+                       hashes: &List<String>,
+                       sizes: &List<Int>) -> String {
+    let alg: String = pkg_json_string_field(
+        text, &"signing-alg");
+    let public_key: String = pkg_json_string_field(
+        text, &"signing-public-key");
+    let signature: String = pkg_json_string_field(
+        text, &"signature");
+    if alg.len() == 0 && public_key.len() == 0
+        && signature.len() == 0 {
+        return "";
+    }
+    if alg.len() == 0 || public_key.len() == 0
+        || signature.len() == 0 {
+        pkg_die(m, &"yev-package.json has a partial signature (need signing-alg, signing-public-key and signature together)");
+    }
+    if !str_eq(&alg, &"ed25519") {
+        var msg: String =
+            "unsupported package signing algorithm `";
+        msg = msg + &alg;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    let public_bytes: String = pkg_hex_decode(&public_key);
+    if public_bytes.len() != 32 {
+        pkg_die(m, &"signing-public-key is not 32 bytes of hex");
+    }
+    let signature_bytes: String = pkg_hex_decode(&signature);
+    if signature_bytes.len() != 64 {
+        pkg_die(m, &"signature is not 64 bytes of hex");
+    }
+    if !has_files {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + " ";
+        msg = msg + version;
+        msg = msg + "` is signed but lists no files; "
+            + "refusing it";
+        pkg_die(m, &msg);
+    }
+    if entry_hash.len() == 0 {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + " ";
+        msg = msg + version;
+        msg = msg + "` is signed but has no entry-hash; "
+            + "refusing it";
+        pkg_die(m, &msg);
+    }
+    let payload: String = pkg_signature_payload(
+        name, version, entry, entry_hash, paths, hashes,
+        sizes);
+    if !pkg_ed25519_verify(&public_bytes, &payload,
+                           &signature_bytes) {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + "` ";
+        msg = msg + version;
+        msg = msg + " signature verification FAILED "
+            + "(signer SHA256:";
+        msg = msg + &pkg_sha256_hex(&public_bytes).slice(0, 32);
+        msg = msg + "): the package or its metadata was "
+            + "modified after signing";
+        pkg_die(m, &msg);
+    }
+    return pkg_lower(&public_key);
+}
+
+// Verify a published package directory; returns entry path.
+fn pkg_verify_package_dir(m: &Meta, dir: &String,
+                          expected_name: &String,
+                          expected_version: &String)
+                          -> String {
+    let meta_path: String = pkg_join(
+        dir, &"yev-package.json");
+    let text: String = match read_file(&meta_path) {
+        Ok(t) => t,
+        Err(message) => {
+            var msg: String = "cannot read ";
+            msg = msg + &meta_path;
+            msg = msg + ": ";
+            msg = msg + &message;
+            pkg_die(m, &msg);
+            ""
+        }
+    };
+    let name: String = pkg_json_string_field(&text, &"name");
+    let version: String = pkg_json_string_field(
+        &text, &"version");
+    let entry: String = pkg_json_string_field(
+        &text, &"entry");
+    if name.len() == 0 || version.len() == 0
+        || entry.len() == 0 {
+        pkg_die(m, &"yev-package.json is missing name, version or entry");
+    }
+    if !pkg_valid_name(&name) || !pkg_valid_version(&version) {
+        var msg: String =
+            "package metadata has invalid name/version `";
+        msg = msg + &name;
+        msg = msg + " ";
+        msg = msg + &version;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    if expected_name.len() > 0
+        && !str_eq(&name, expected_name) {
+        var msg: String = "package metadata mismatch: ";
+        msg = msg + &meta_path;
+        msg = msg + " says name `";
+        msg = msg + &name;
+        msg = msg + "`, expected `";
+        msg = msg + expected_name;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    if expected_version.len() > 0
+        && !str_eq(&version, expected_version) {
+        var msg: String = "package metadata mismatch: ";
+        msg = msg + &meta_path;
+        msg = msg + " says version `";
+        msg = msg + &version;
+        msg = msg + "`, expected `";
+        msg = msg + expected_version;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    if !pkg_safe_rel_path(&entry) {
+        var msg: String = "package `";
+        msg = msg + &name;
+        msg = msg + " ";
+        msg = msg + &version;
+        msg = msg + "` has an unsafe entry `";
+        msg = msg + &entry;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    let entry_path: String = pkg_join(dir, &entry);
+    if is_symlink(&entry_path) {
+        var msg: String = "package `";
+        msg = msg + &name;
+        msg = msg + " ";
+        msg = msg + &version;
+        msg = msg + "` entry is a symlink; refusing it";
+        pkg_die(m, &msg);
+    }
+    let entry_bytes: String = match read_file(&entry_path) {
+        Ok(t) => t,
+        Err(message) => {
+            var msg: String = "package `";
+            msg = msg + &name;
+            msg = msg + " ";
+            msg = msg + &version;
+            msg = msg + "` entry ";
+            msg = msg + &entry_path;
+            msg = msg + " cannot be read: ";
+            msg = msg + &message;
+            pkg_die(m, &msg);
+            ""
+        }
+    };
+    let entry_hash: String = pkg_json_string_field(
+        &text, &"entry-hash");
+    if entry_hash.len() > 0 {
+        let actual: String = pkg_fnv_hash(&entry_bytes);
+        if !str_eq(&actual, &entry_hash) {
+            var msg: String = "package `";
+            msg = msg + &name;
+            msg = msg + " ";
+            msg = msg + &version;
+            msg = msg + "` failed its integrity check: "
+                + "entry hash ";
+            msg = msg + &actual;
+            msg = msg + " != published ";
+            msg = msg + &entry_hash;
+            msg = msg + " (registry copy is corrupted or "
+                + "was modified)";
+            pkg_die(m, &msg);
+        }
+    }
+    // Listed files, when present, must match the directory
+    // exactly (path, SHA-256, size).
+    var listed_paths: List<String> = [];
+    var listed_hashes: List<String> = [];
+    var listed_sizes: List<Int> = [];
+    let has_files: Bool = pkg_meta_files(
+        m, &text, &mut listed_paths, &mut listed_hashes,
+        &mut listed_sizes) == 1;
+    if has_files {
+        var actual_paths: List<String> = [];
+        var actual_hashes: List<String> = [];
+        var actual_sizes: List<Int> = [];
+        pkg_collect_files(m, dir, dir, &"",
+                          &mut actual_paths,
+                          &mut actual_hashes,
+                          &mut actual_sizes);
+        var i: Int = 0;
+        while i < listed_paths.len() {
+            var found: Int = 0 - 1;
+            var j: Int = 0;
+            while j < actual_paths.len() {
+                if str_eq(&actual_paths[j],
+                          &listed_paths[i]) {
+                    found = j;
+                }
+                j = j + 1;
+            }
+            if found < 0 {
+                var msg: String = "package `";
+                msg = msg + &name;
+                msg = msg + " ";
+                msg = msg + &version;
+                msg = msg + "` failed its file integrity "
+                    + "check: listed file `";
+                msg = msg + &listed_paths[i];
+                msg = msg + "` is missing";
+                pkg_die(m, &msg);
+            }
+            if !str_eq(&actual_hashes[found],
+                       &listed_hashes[i])
+                || actual_sizes[found] != listed_sizes[i] {
+                var msg: String = "package `";
+                msg = msg + &name;
+                msg = msg + " ";
+                msg = msg + &version;
+                msg = msg + "` failed its file integrity "
+                    + "check: file `";
+                msg = msg + &listed_paths[i];
+                msg = msg + "` does not match its published "
+                    + "SHA-256/size";
+                pkg_die(m, &msg);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < actual_paths.len() {
+            if !pkg_list_has(&listed_paths, &actual_paths[i]) {
+                var msg: String = "package `";
+                msg = msg + &name;
+                msg = msg + " ";
+                msg = msg + &version;
+                msg = msg + "` failed its file integrity "
+                    + "check: unlisted file `";
+                msg = msg + &actual_paths[i];
+                msg = msg + "` was added";
+                pkg_die(m, &msg);
+            }
+            i = i + 1;
+        }
+    }
+    let signer: String = pkg_check_signature(
+        m, &text, &name, &version, &entry, &entry_hash,
+        has_files, &listed_paths, &listed_hashes,
+        &listed_sizes);
+    var desc: String = "`";
+    desc = desc + &name;
+    desc = desc + " ";
+    desc = desc + &version;
+    desc = desc + "`";
+    pkg_signature_policy(m, &signer, &desc);
+    return meta_normalize_path(&entry_path);
+}
+
+// ----- project context, workspace, local packages
+
+fn pkg_find_manifest_dir(start: &String) -> String {
+    var dir: String = dup(start);
+    var hops: Int = 0;
+    while hops < 128 {
+        if file_exists(&pkg_join(&dir, &"yev.toml")) {
+            return dup(&dir);
+        }
+        let parent: String = pkg_parent(&dir);
+        if str_eq(&parent, &dir) {
+            return "";
+        }
+        dir = parent;
+        hops = hops + 1;
+    }
+    return "";
+}
+
+fn pkg_empty_ctx() -> PkgCtx {
+    return PkgCtx {
+        has_ctx: 0, dir: "",
+        manifest: pkg_empty_manifest(),
+        local_names: [], local_dirs: []
+    };
+}
+
+fn pkg_project_context(m: &mut Meta,
+                       importer_dir: &String) -> PkgCtx {
+    var ctx: PkgCtx = PkgCtx {
+        has_ctx: 0, dir: "",
+        manifest: pkg_empty_manifest(),
+        local_names: [], local_dirs: []
+    };
+    let dir: String = pkg_find_manifest_dir(importer_dir);
+    if dir.len() == 0 {
+        return pkg_empty_ctx();
+    }
+    ctx.has_ctx = 1;
+    ctx.dir = dup(&dir);
+    ctx.manifest = pkg_read_manifest(m, &dir);
+    var ws_root: String = "";
+    var ws_manifest: PkgManifest = pkg_empty_manifest();
+    if ctx.manifest.members.len() > 0 {
+        ws_root = dup(&dir);
+        ws_manifest = pkg_read_manifest(m, &dir);
+    } else {
+        var ancestor: String = pkg_parent(&dir);
+        var hops: Int = 0;
+        while hops < 128 && ws_root.len() == 0 {
+            if file_exists(
+                &pkg_join(&ancestor, &"yev.toml")) {
+                let aman: PkgManifest = pkg_read_manifest(
+                    m, &ancestor);
+                if aman.members.len() > 0 {
+                    var i: Int = 0;
+                    while i < aman.members.len() {
+                        let member_dir: String =
+                            meta_normalize_path(&pkg_join(
+                                &ancestor,
+                                &aman.members[i]));
+                        if str_eq(&member_dir,
+                                  &meta_normalize_path(
+                                      &dir)) {
+                            ws_root = dup(&ancestor);
+                            ws_manifest = pkg_read_manifest(
+                                m, &ancestor);
+                        }
+                        i = i + 1;
+                    }
+                }
+            }
+            let parent: String = pkg_parent(&ancestor);
+            if str_eq(&parent, &ancestor) {
+                hops = 128;
+            } else {
+                ancestor = parent;
+                hops = hops + 1;
+            }
+        }
+    }
+    var lock_dir: String = dup(&dir);
+    if ws_root.len() > 0 {
+        lock_dir = dup(&ws_root);
+        if ws_manifest.has_name == 1 {
+            ctx.local_names.push(dup(&ws_manifest.name));
+            ctx.local_dirs.push(dup(&ws_root));
+        }
+        var seen_dirs: List<String> = [];
+        var i: Int = 0;
+        while i < ws_manifest.members.len() {
+            let member: String = dup(
+                &ws_manifest.members[i]);
+            let member_dir: String = meta_normalize_path(
+                &pkg_join(&ws_root, &member));
+            if is_symlink(&member_dir) {
+                var msg: String = "workspace member `";
+                msg = msg + &member;
+                msg = msg + "` is a symlink; refusing it";
+                pkg_die(m, &msg);
+            }
+            let root_norm: String = meta_normalize_path(
+                &ws_root);
+            if !str_eq(&member_dir, &root_norm)
+                && !meta_starts(&member_dir,
+                                &(root_norm + "/")) {
+                var msg: String = "workspace member `";
+                msg = msg + &member;
+                msg = msg + "` escapes the workspace root";
+                pkg_die(m, &msg);
+            }
+            if pkg_list_has(&seen_dirs, &member_dir) {
+                var msg: String = "workspace member `";
+                msg = msg + &member;
+                msg = msg + "` is listed twice";
+                pkg_die(m, &msg);
+            }
+            seen_dirs.push(dup(&member_dir));
+            let mman: PkgManifest = pkg_read_manifest(
+                m, &member_dir);
+            if mman.members.len() > 0 {
+                var msg: String = "workspace member `";
+                msg = msg + &member;
+                msg = msg + "` declares its own workspace; "
+                    + "nested workspaces are refused";
+                pkg_die(m, &msg);
+            }
+            if pkg_list_has(&ctx.local_names, &mman.name) {
+                var msg: String =
+                    "duplicate workspace member name `";
+                msg = msg + &mman.name;
+                msg = msg + "`";
+                pkg_die(m, &msg);
+            }
+            ctx.local_names.push(dup(&mman.name));
+            ctx.local_dirs.push(member_dir);
+            i = i + 1;
+        }
+    }
+    pkg_parse_lock(m, &lock_dir);
+    var extra: List<String> = [];
+    extra.push(pkg_join(&dir, &"vendor"));
+    extra.push(pkg_join(&lock_dir, &"vendor"));
+    extra.push(pkg_join(&dir, &"yev-registry"));
+    extra.push(pkg_join(&lock_dir, &"yev-registry"));
+    var i: Int = 0;
+    while i < extra.len() {
+        if !pkg_list_has(&m.seen_extra, &extra[i]) {
+            m.seen_extra.push(dup(&extra[i]));
+        }
+        i = i + 1;
+    }
+    return ctx;
+}
+
+fn pkg_resolve_local(m: &Meta, dir: &String,
+                     name: &String,
+                     version_out: &mut List<String>)
+                     -> String {
+    let man: PkgManifest = pkg_read_manifest(m, dir);
+    if !str_eq(&man.name, name) {
+        var msg: String = "local package at ";
+        msg = msg + dir;
+        msg = msg + " is named `";
+        msg = msg + &man.name;
+        msg = msg + "`, expected `";
+        msg = msg + name;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    if !pkg_valid_name(&man.name)
+        || !pkg_valid_version(&man.version) {
+        var msg: String = "local package `";
+        msg = msg + name;
+        msg = msg + "` at ";
+        msg = msg + dir;
+        msg = msg + " has invalid name/version `";
+        msg = msg + &man.name;
+        msg = msg + " ";
+        msg = msg + &man.version;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    if meta_starts(&man.entry, &"/")
+        || pkg_list_has(&pkg_split_char(&man.entry, 47),
+                        &"..") {
+        var msg: String = "local package `";
+        msg = msg + name;
+        msg = msg + "` entry `";
+        msg = msg + &man.entry;
+        msg = msg + "` must be a relative path inside ";
+        msg = msg + dir;
+        pkg_die(m, &msg);
+    }
+    let entry_path: String = pkg_join(dir, &man.entry);
+    if is_symlink(&entry_path) {
+        var msg: String = "local package `";
+        msg = msg + name;
+        msg = msg + "` entry `";
+        msg = msg + &man.entry;
+        msg = msg + "` is a symlink; refusing it";
+        pkg_die(m, &msg);
+    }
+    match read_file(&entry_path) {
+        Ok(_) => {
+        },
+        Err(message) => {
+            var msg: String = "local package `";
+            msg = msg + name;
+            msg = msg + "` entry ";
+            msg = msg + &entry_path;
+            msg = msg + " cannot be read: ";
+            msg = msg + &message;
+            pkg_die(m, &msg);
+        }
+    };
+    version_out.push(dup(&man.version));
+    return meta_normalize_path(&entry_path);
+}
+
+// ----- registry / vendor resolution
+
+fn pkg_is_vendor_dir(dir: &String) -> Bool {
+    return file_exists(&pkg_join(dir, &".yev-vendor.json"));
+}
+
+fn pkg_yanked_versions(m: &Meta, registry: &String,
+                       name: &String) -> List<String> {
+    var out: List<String> = [];
+    let path: String = pkg_join(
+        registry, &".registry/yanked.json");
+    if !file_exists(&path) {
+        return [];
+    }
+    let text: String = match read_file(&path) {
+        Ok(t) => t,
+        Err(_) => ""
+    };
+    if !pkg_json_has_field(&text, &"yanked") {
+        var msg: String = "registry state ";
+        msg = msg + &path;
+        msg = msg + " has no \"yanked\" object";
+        pkg_die(m, &msg);
+    }
+    let versions: List<String> = pkg_json_string_array(
+        &text, name);
+    var i: Int = 0;
+    while i < versions.len() {
+        if pkg_valid_version(&versions[i]) {
+            out.push(dup(&versions[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pkg_available_versions(m: &Meta, registry: &String,
+                          name: &String) -> List<String> {
+    let pkg_dir: String = pkg_join(registry, name);
+    if is_symlink(&pkg_dir) {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + "` in registry ";
+        msg = msg + registry;
+        msg = msg + " is a symlink; refusing to resolve "
+            + "through it";
+        pkg_die(m, &msg);
+    }
+    let yanked: List<String> = pkg_yanked_versions(
+        m, registry, name);
+    let allow: Bool = pkg_env_flag(&"YEV_ALLOW_YANKED");
+    var versions: List<String> = [];
+    if is_dir(&pkg_dir) {
+        let entries: List<String> = match list_dir(&pkg_dir) {
+            Ok(names) => names,
+            Err(_) => []
+        };
+        var i: Int = 0;
+        while i < entries.len() {
+            let v: String = dup(&entries[i]);
+            let vdir: String = pkg_join(&pkg_dir, &v);
+            if pkg_valid_version(&v) && is_dir(&vdir)
+                && !is_symlink(&vdir)
+                && (allow || !pkg_list_has(&yanked, &v))
+                && !pkg_list_has(&versions, &v) {
+                versions.push(v);
+            }
+            i = i + 1;
+        }
+    }
+    pkg_sort_versions(&mut versions);
+    return versions;
+}
+
+fn pkg_join_versions(versions: &List<String>) -> String {
+    if versions.len() == 0 {
+        return "none";
+    }
+    var out: String = "";
+    var i: Int = 0;
+    while i < versions.len() {
+        if i > 0 {
+            out = out + ", ";
+        }
+        out = out + &versions[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pkg_resolve_in_registry(m: &Meta, registry: &String,
+                           name: &String, req: &String,
+                           has_req: Int) -> String {
+    let pkg_dir: String = pkg_join(registry, name);
+    if is_symlink(&pkg_dir) {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + "` in registry ";
+        msg = msg + registry;
+        msg = msg + " is a symlink; refusing to resolve "
+            + "through it";
+        pkg_die(m, &msg);
+    }
+    let yanked: List<String> = pkg_yanked_versions(
+        m, registry, name);
+    let allow: Bool = pkg_env_flag(&"YEV_ALLOW_YANKED");
+    var version: String = "";
+    let exact: String = if has_req == 1 {
+        pkg_req_exact(req)
+    } else {
+        ""
+    };
+    if exact.len() > 0 {
+        if !pkg_valid_version(&exact) {
+            var msg: String = "invalid version `";
+            msg = msg + &exact;
+            msg = msg + "` for package `";
+            msg = msg + name;
+            msg = msg + "`";
+            pkg_die(m, &msg);
+        }
+        if pkg_list_has(&yanked, &exact) && !allow {
+            var msg: String = "package `";
+            msg = msg + name;
+            msg = msg + "` version `";
+            msg = msg + &exact;
+            msg = msg + "` is yanked in registry ";
+            msg = msg + registry;
+            msg = msg + " (set YEV_ALLOW_YANKED=1 to use "
+                + "it anyway)";
+            pkg_die(m, &msg);
+        }
+        version = exact;
+    } else {
+        let versions: List<String> =
+            pkg_available_versions(m, registry, name);
+        if has_req == 1 {
+            version = pkg_best_satisfying(&versions, req);
+            if version.len() == 0 {
+                var msg: String =
+                    "no published version of `";
+                msg = msg + name;
+                msg = msg + "` in registry ";
+                msg = msg + registry;
+                msg = msg + " satisfies requirement `";
+                msg = msg + req;
+                msg = msg + "` (available: ";
+                msg = msg + &pkg_join_versions(&versions);
+                msg = msg + ")";
+                pkg_die(m, &msg);
+            }
+        } else {
+            version = pkg_latest(&versions);
+            if version.len() == 0 {
+                var msg: String = "package `";
+                msg = msg + name;
+                msg = msg + "` has no published versions "
+                    + "in registry ";
+                msg = msg + registry;
+                pkg_die(m, &msg);
+            }
+        }
+    }
+    let version_dir: String = pkg_join(&pkg_dir, &version);
+    if is_symlink(&version_dir) {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + "` version `";
+        msg = msg + &version;
+        msg = msg + "` in registry ";
+        msg = msg + registry;
+        msg = msg + " is a symlink; refusing it";
+        pkg_die(m, &msg);
+    }
+    if !is_dir(&version_dir) {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + "` version `";
+        msg = msg + &version;
+        msg = msg + "` not found in registry ";
+        msg = msg + registry;
+        pkg_die(m, &msg);
+    }
+    if file_exists(&pkg_join(&version_dir,
+                             &"yev-package.json")) {
+        return pkg_verify_package_dir(
+            m, &version_dir, name, &version);
+    }
+    var candidates: List<String> = [
+        "src/lib.yev", "lib.yev", "src/main.yev"
+    ];
+    var i: Int = 0;
+    while i < candidates.len() {
+        let entry_path: String = pkg_join(
+            &version_dir, &candidates[i]);
+        if file_exists(&entry_path)
+            && !is_dir(&entry_path) {
+            if is_symlink(&entry_path) {
+                var msg: String = "package `";
+                msg = msg + name;
+                msg = msg + "` entry is a symlink; "
+                    + "refusing it";
+                pkg_die(m, &msg);
+            }
+            var desc: String = "`";
+            desc = desc + name;
+            desc = desc + " ";
+            desc = desc + &version;
+            desc = desc + "`";
+            pkg_signature_policy(m, &"", &desc);
+            return meta_normalize_path(&entry_path);
+        }
+        i = i + 1;
+    }
+    var msg: String = "package `";
+    msg = msg + name;
+    msg = msg + "` ";
+    msg = msg + &version;
+    msg = msg + " in registry ";
+    msg = msg + registry;
+    msg = msg + " has no entry (src/lib.yev, lib.yev or "
+        + "src/main.yev)";
+    pkg_die(m, &msg);
+    return "";
+}
+
+// ----- HTTP(S) registry (verified cache + fetch; https
+// through std/https.yev with mandatory certificate and
+// hostname verification, wave 13)
+
+fn pkg_mkdir_p(path: &String) -> Bool {
+    if is_dir(path) {
+        return true;
+    }
+    let segs: List<String> = pkg_split_char(path, 47);
+    var cur: String = "";
+    if meta_starts(path, &"/") {
+        cur = "/";
+    }
+    var i: Int = 0;
+    while i < segs.len() {
+        if segs[i].len() > 0 && !str_eq(&segs[i], &".") {
+            if cur.len() == 0 {
+                cur = dup(&segs[i]);
+            } else if str_eq(&cur, &"/") {
+                cur = cur + &segs[i];
+            } else {
+                cur = cur + "/";
+                cur = cur + &segs[i];
+            }
+            if !is_dir(&cur) && !make_dir(&cur) {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return is_dir(path);
+}
+
+fn pkg_remove_tree(path: &String) -> Unit {
+    if is_symlink(path) || !is_dir(path) {
+        remove_file(path);
+        return;
+    }
+    let entries: List<String> = match list_dir(path) {
+        Ok(names) => names,
+        Err(_) => []
+    };
+    var i: Int = 0;
+    while i < entries.len() {
+        pkg_remove_tree(&pkg_join(path, &entries[i]));
+        i = i + 1;
+    }
+    remove_dir(path);
+}
+
+fn pkg_url_encode(s: &String, keep_slash: Int) -> String {
+    var out: String = "";
+    var i: Int = 0;
+    while i < s.len() {
+        let b: Int = s.byte_at(i);
+        let unreserved: Bool = is_alnum(b) || b == 45
+            || b == 46 || b == 95 || b == 126
+            || (keep_slash == 1 && b == 47);
+        if unreserved {
+            out = out + &s.slice(i, i + 1);
+        } else {
+            out = out + "%";
+            out = out + &pkg_hex_digit(b / 16);
+            out = out + &pkg_hex_digit(b % 16);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pkg_http_cache_root(url: &String) -> String {
+    var root: String = pkg_env(&"YEV_CACHE");
+    if root.len() == 0 {
+        let home: String = pkg_env(&"HOME");
+        if home.len() > 0 {
+            root = pkg_join(&home, &".cache/yev/http-registry");
+        } else {
+            root = "/tmp/yev-http-registry";
+        }
+    }
+    var trimmed: String = dup(url);
+    while trimmed.len() > 0
+        && trimmed.byte_at(trimmed.len() - 1) == 47 {
+        trimmed = trimmed.slice(0, trimmed.len() - 1);
+    }
+    return pkg_join(&root, &pkg_fnv_hash(&trimmed));
+}
+
+// Trust anchors for https registries, mirroring Stage 0's
+// registry_ca_file: $YEV_REGISTRY_CA_FILE, else the system
+// bundle. No bundle and no override is an error, never a
+// silent skip of verification. Cached in Meta so a multi-file
+// fetch reads the bundle once.
+fn pkg_registry_ca(m: &mut Meta) -> String {
+    if m.ca_loaded == 1 {
+        return dup(&m.ca_pem);
+    }
+    let override_path: String = pkg_env(
+        &"YEV_REGISTRY_CA_FILE");
+    if override_path.len() > 0 {
+        let pem: String = match read_file(&override_path) {
+            Ok(text) => text,
+            Err(_) => {
+                var msg: String = "YEV_REGISTRY_CA_FILE ";
+                msg = msg + &override_path;
+                msg = msg + " does not exist";
+                pkg_die(m, &msg);
+                ""
+            }
+        };
+        m.ca_pem = pem;
+        m.ca_loaded = 1;
+        return dup(&m.ca_pem);
+    }
+    var candidates: List<String> = [];
+    candidates.push("/etc/ssl/certs/ca-certificates.crt");
+    candidates.push("/etc/pki/tls/certs/ca-bundle.crt");
+    candidates.push("/etc/ssl/cert.pem");
+    candidates.push("/usr/local/etc/openssl/cert.pem");
+    var i: Int = 0;
+    while i < candidates.len() {
+        if file_exists(&candidates[i])
+            && !is_dir(&candidates[i]) {
+            let pem: String = match read_file(
+                &candidates[i]) {
+                Ok(text) => text,
+                Err(_) => ""
+            };
+            if pem.len() > 0 {
+                m.ca_pem = pem;
+                m.ca_loaded = 1;
+                return dup(&m.ca_pem);
+            }
+        }
+        i = i + 1;
+    }
+    pkg_die(m, &"no CA bundle found for https registry verification; set YEV_REGISTRY_CA_FILE to a PEM file of trust anchors");
+    return "";
+}
+
+fn pkg_is_ipv4_literal(host: &String) -> Bool {
+    var parts: Int = 0;
+    var digits: Int = 0;
+    var value: Int = 0;
+    var i: Int = 0;
+    while i <= host.len() {
+        if i == host.len() || host.byte_at(i) == 46 {
+            if digits == 0 || value > 255 {
+                return false;
+            }
+            parts = parts + 1;
+            digits = 0;
+            value = 0;
+        } else {
+            let b: Int = host.byte_at(i);
+            if b < 48 || b > 57 {
+                return false;
+            }
+            digits = digits + 1;
+            if digits > 3 {
+                return false;
+            }
+            value = value * 10 + (b - 48);
+        }
+        i = i + 1;
+    }
+    return parts == 4;
+}
+
+// The address tcp_connect dials for a registry host:
+// "localhost" and dotted IPv4 literals directly, other names
+// through /etc/hosts (IPv4 entries). SNI and certificate
+// hostname verification always use the original host name.
+// Stage 0 resolves through the OS resolver instead; a name
+// that is neither a literal nor in /etc/hosts is a clear
+// diagnostic here, never a silent fallback.
+fn pkg_dial_host(m: &Meta, host: &String) -> String {
+    if str_eq(host, &"localhost")
+        || pkg_is_ipv4_literal(host) {
+        return dup(host);
+    }
+    let hosts: String = match read_file(&"/etc/hosts") {
+        Ok(text) => text,
+        Err(_) => ""
+    };
+    let lines: List<String> = pkg_lines(&hosts);
+    var i: Int = 0;
+    while i < lines.len() {
+        var line: String = dup(&lines[i]);
+        var hash_at: Int = 0 - 1;
+        var j: Int = 0;
+        while j < line.len() && hash_at < 0 {
+            if line.byte_at(j) == 35 {
+                hash_at = j;
+            }
+            j = j + 1;
+        }
+        if hash_at >= 0 {
+            line = line.slice(0, hash_at);
+        }
+        var fields: List<String> = [];
+        var token: String = "";
+        j = 0;
+        while j <= line.len() {
+            if j == line.len() || line.byte_at(j) == 32
+                || line.byte_at(j) == 9 {
+                if token.len() > 0 {
+                    fields.push(token);
+                    token = "";
+                }
+            } else {
+                token = token + &line.slice(j, j + 1);
+            }
+            j = j + 1;
+        }
+        if fields.len() >= 2
+            && pkg_is_ipv4_literal(&fields[0]) {
+            j = 1;
+            while j < fields.len() {
+                if str_eq(&fields[j], host) {
+                    return dup(&fields[0]);
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    var msg: String = "cannot resolve registry host `";
+    msg = msg + host;
+    msg = msg + "` (the self-host compiler dials localhost, "
+        + "a dotted IPv4 literal, or an /etc/hosts name; "
+        + "use Stage 0 for OS-resolver names)";
+    pkg_die(m, &msg);
+    return "";
+}
+
+// One https GET through std/https.yev: full TLS with
+// mandatory certificate-chain and hostname verification
+// against the registry CA bundle -- there is no skip-verify
+// mode. Returns the raw HTTP response for the shared parser
+// in pkg_http_get.
+fn pkg_https_raw(m: &mut Meta, host: &String, port: Int,
+                  authority: &String,
+                  path: &String) -> String {
+    let dial: String = pkg_dial_host(m, host);
+    let ca_pem: String = pkg_registry_ca(m);
+    let result: Result<String, String> = https_get_raw(
+        &dial, port, host, &ca_pem, path, authority);
+    return match result {
+        Ok(raw) => raw,
+        Err(reason) => {
+            var msg: String = "https fetch from registry `";
+            msg = msg + authority;
+            msg = msg + "` failed: ";
+            msg = msg + &reason;
+            pkg_die(m, &msg);
+            ""
+        }
+    };
+}
+
+fn pkg_http_get(m: &mut Meta, https: Bool,
+                authority: &String,
+                path: &String) -> String {
+    // authority is host[:port]. Plain http dials through
+    // tcp_connect (localhost or a dotted IPv4 host only, the
+    // language builtin's limit); https dials the same way
+    // (plus /etc/hosts names, see pkg_dial_host) and then
+    // speaks TLS with SNI + hostname verification on the
+    // original host name.
+    if meta_starts(authority, &"[") {
+        var msg: String = "registry authority `";
+        msg = msg + authority;
+        msg = msg + "` is an IPv6 literal; the self-host "
+            + "compiler dials IPv4 only (use Stage 0)";
+        pkg_die(m, &msg);
+    }
+    var host: String = dup(authority);
+    var port: Int = if https { 443 } else { 80 };
+    var colon: Int = 0 - 1;
+    var i: Int = 0;
+    while i < authority.len() {
+        if authority.byte_at(i) == 58 {
+            colon = i;
+        }
+        i = i + 1;
+    }
+    if colon > 0 {
+        host = authority.slice(0, colon);
+        let p: Int = pkg_parse_uint(
+            &authority.slice(colon + 1, authority.len()));
+        if p < 0 || p > 65535 {
+            var msg: String = "registry URL has an invalid "
+                + "port in `";
+            msg = msg + authority;
+            msg = msg + "`";
+            pkg_die(m, &msg);
+        }
+        port = p;
+    }
+    var redirects: Int = 0;
+    var cur_authority: String = dup(authority);
+    var cur_host: String = dup(&host);
+    var cur_port: Int = port;
+    var cur_path: String = dup(path);
+    while redirects <= 3 {
+        var raw: String = "";
+        if https {
+            raw = pkg_https_raw(m, &cur_host, cur_port,
+                                &cur_authority, &cur_path);
+            if raw.len() > 67108864 {
+                pkg_die(m, &"registry response is too large");
+            }
+        } else {
+        let fd: Int = tcp_connect(&cur_host, cur_port);
+        if fd < 0 {
+            var msg: String = "cannot connect to registry "
+                + "host `";
+            msg = msg + &cur_host;
+            msg = msg + "` (the self-host compiler fetches "
+                + "plain http from localhost or a dotted "
+                + "IPv4 host only)";
+            pkg_die(m, &msg);
+        }
+        tcp_set_timeout(fd, 30000);
+        var request: String = "GET ";
+        request = request + &cur_path;
+        request = request + " HTTP/1.1\r\nHost: ";
+        request = request + &cur_authority;
+        request = request + "\r\nConnection: close\r\n"
+            + "Accept: */*\r\n\r\n";
+        if !tcp_send(fd, &request) {
+            tcp_close(fd);
+            pkg_die(m, &"cannot send registry request");
+        }
+        var chunk: String = tcp_recv(fd);
+        while chunk.len() > 0 {
+            raw = raw + &chunk;
+            if raw.len() > 67108864 {
+                tcp_close(fd);
+                pkg_die(m, &"registry response is too large");
+            }
+            chunk = tcp_recv(fd);
+        }
+        tcp_close(fd);
+        }
+        var head_end: Int = 0 - 1;
+        i = 0;
+        while i + 3 < raw.len() && head_end < 0 {
+            if raw.byte_at(i) == 13
+                && raw.byte_at(i + 1) == 10
+                && raw.byte_at(i + 2) == 13
+                && raw.byte_at(i + 3) == 10 {
+                head_end = i;
+            }
+            i = i + 1;
+        }
+        var body_at: Int = 0;
+        if head_end >= 0 {
+            body_at = head_end + 4;
+        } else {
+            i = 0;
+            while i + 1 < raw.len() && head_end < 0 {
+                if raw.byte_at(i) == 10
+                    && raw.byte_at(i + 1) == 10 {
+                    head_end = i;
+                    body_at = i + 2;
+                }
+                i = i + 1;
+            }
+        }
+        if head_end < 0 {
+            pkg_die(m, &"registry sent a malformed HTTP response");
+        }
+        let head: String = raw.slice(0, head_end);
+        var body: String = raw.slice(body_at, raw.len());
+        let lines: List<String> = pkg_lines(&head);
+        var status: Int = 0;
+        if lines.len() > 0 {
+            let parts: List<String> = pkg_split_char(
+                &lines[0], 32);
+            if parts.len() >= 2 {
+                status = pkg_parse_uint(&parts[1]);
+            }
+        }
+        var location: String = "";
+        var chunked: Bool = false;
+        var content_length: Int = 0 - 1;
+        i = 1;
+        while i < lines.len() {
+            let line: String = pkg_lower(&lines[i]);
+            if meta_starts(&line, &"location:") {
+                location = pkg_trim(
+                    &lines[i].slice(9, lines[i].len()));
+            }
+            if meta_starts(&line, &"transfer-encoding:")
+                && meta_contains(&line, &"chunked") {
+                chunked = true;
+            }
+            if meta_starts(&line, &"content-length:") {
+                content_length = pkg_parse_uint(&pkg_trim(
+                    &line.slice(15, line.len())));
+            }
+            i = i + 1;
+        }
+        if chunked {
+            var decoded: String = "";
+            var at: Int = 0;
+            var done: Bool = false;
+            while !done && at < body.len() {
+                var eol: Int = at;
+                while eol < body.len()
+                    && body.byte_at(eol) != 10 {
+                    eol = eol + 1;
+                }
+                let size_text: String = pkg_trim(
+                    &body.slice(at, eol));
+                var size: Int = 0;
+                var j: Int = 0;
+                var valid: Bool = size_text.len() > 0;
+                while j < size_text.len() {
+                    let h: Int = pkg_hex_val(
+                        size_text.byte_at(j));
+                    if h < 0 {
+                        valid = false;
+                        j = size_text.len();
+                    } else {
+                        size = size * 16 + h;
+                        j = j + 1;
+                    }
+                }
+                if !valid {
+                    pkg_die(m, &"registry sent malformed chunked encoding");
+                }
+                at = eol + 1;
+                if size == 0 {
+                    done = true;
+                } else {
+                    if at + size > body.len() {
+                        pkg_die(m, &"registry response was truncated");
+                    }
+                    decoded = decoded
+                        + &body.slice(at, at + size);
+                    at = at + size;
+                    if at + 1 < body.len()
+                        && body.byte_at(at) == 13
+                        && body.byte_at(at + 1) == 10 {
+                        at = at + 2;
+                    } else if at < body.len()
+                        && body.byte_at(at) == 10 {
+                        at = at + 1;
+                    }
+                }
+            }
+            body = decoded;
+        } else if content_length >= 0
+            && body.len() > content_length {
+            body = body.slice(0, content_length);
+        }
+        if status == 301 || status == 302 || status == 307
+            || status == 308 {
+            if location.len() == 0 {
+                var msg: String = "registry replied ";
+                msg = msg + int_to_string(status);
+                msg = msg + " without a Location header";
+                pkg_die(m, &msg);
+            }
+            if https && meta_starts(&location, &"http://") {
+                var msg: String = "registry tried to "
+                    + "redirect https to plain http (`";
+                msg = msg + &location;
+                msg = msg + "`); refusing the downgrade";
+                pkg_die(m, &msg);
+            }
+            if meta_starts(&location, &"http://")
+                && !https
+                || meta_starts(&location, &"https://")
+                && https {
+                let rest: String = location.slice(
+                    if https { 8 } else { 7 },
+                    location.len());
+                var slash: Int = 0 - 1;
+                i = 0;
+                while i < rest.len() && slash < 0 {
+                    if rest.byte_at(i) == 47 {
+                        slash = i;
+                    }
+                    i = i + 1;
+                }
+                if slash < 0 {
+                    cur_authority = rest;
+                    cur_path = "/";
+                } else {
+                    cur_authority = rest.slice(0, slash);
+                    cur_path = rest.slice(slash, rest.len());
+                }
+                cur_host = dup(&cur_authority);
+                cur_port = if https { 443 } else { 80 };
+                colon = 0 - 1;
+                i = 0;
+                while i < cur_authority.len() {
+                    if cur_authority.byte_at(i) == 58 {
+                        colon = i;
+                    }
+                    i = i + 1;
+                }
+                if colon > 0 {
+                    cur_host = cur_authority.slice(0, colon);
+                    let p: Int = pkg_parse_uint(
+                        &cur_authority.slice(
+                            colon + 1,
+                            cur_authority.len()));
+                    if p >= 0 {
+                        cur_port = p;
+                    }
+                }
+            } else if meta_starts(&location, &"/") {
+                cur_path = location;
+            } else {
+                var msg: String =
+                    "registry sent an unsupported redirect "
+                    + "to `";
+                msg = msg + &location;
+                msg = msg + "`";
+                pkg_die(m, &msg);
+            }
+            redirects = redirects + 1;
+            continue;
+        }
+        if status != 200 {
+            var msg: String = "registry replied ";
+            msg = msg + int_to_string(status);
+            msg = msg + " for ";
+            msg = msg + path;
+            msg = msg + ": ";
+            msg = msg + &body.slice(0, 200);
+            pkg_die(m, &msg);
+        }
+        return body;
+    }
+    pkg_die(m, &"registry redirected too many times");
+    return "";
+}
+
+fn pkg_cache_is_valid(m: &Meta, cache_root: &String,
+                      name: &String,
+                      version: &String) -> Bool {
+    let dir: String = pkg_join(
+        &pkg_join(cache_root, name), version);
+    let meta_path: String = pkg_join(
+        &dir, &"yev-package.json");
+    let text: String = match read_file(&meta_path) {
+        Ok(t) => t,
+        Err(_) => {
+            return false;
+        }
+    };
+    if !str_eq(&pkg_json_string_field(&text, &"name"), name)
+        || !str_eq(&pkg_json_string_field(&text, &"version"),
+                   version) {
+        return false;
+    }
+    var paths: List<String> = [];
+    var hashes: List<String> = [];
+    var sizes: List<Int> = [];
+    // A malformed cache metadata is simply not valid; the
+    // extraction dies on malformed entries, so guard the
+    // common shapes first.
+    if !pkg_json_has_field(&text, &"files") {
+        return false;
+    }
+    pkg_meta_files(m, &text, &mut paths, &mut hashes,
+                   &mut sizes);
+    if paths.len() == 0 {
+        return false;
+    }
+    var i: Int = 0;
+    while i < paths.len() {
+        let path: String = pkg_join(&dir, &paths[i]);
+        if is_symlink(&path) {
+            return false;
+        }
+        let bytes: String = match read_file(&path) {
+            Ok(t) => t,
+            Err(_) => {
+                return false;
+            }
+        };
+        if bytes.len() != sizes[i]
+            || !str_eq(&pkg_sha256_hex(&bytes),
+                       &pkg_lower(&hashes[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pkg_resolve_http(m: &mut Meta, url: &String, name: &String,
+                    req: &String, has_req: Int) -> String {
+    let https: Bool = meta_starts(url, &"https://");
+    let rest: String = if https {
+        url.slice(8, url.len())
+    } else {
+        url.slice(7, url.len())
+    };
+    if meta_contains(&rest, &"?")
+        || meta_contains(&rest, &"#") {
+        var msg: String = "registry URL `";
+        msg = msg + url;
+        msg = msg + "` must not contain a query or fragment";
+        pkg_die(m, &msg);
+    }
+    var authority: String = dup(&rest);
+    var prefix: String = "";
+    var slash: Int = 0 - 1;
+    var i: Int = 0;
+    while i < rest.len() && slash < 0 {
+        if rest.byte_at(i) == 47 {
+            slash = i;
+        }
+        i = i + 1;
+    }
+    if slash >= 0 {
+        authority = rest.slice(0, slash);
+        prefix = rest.slice(slash, rest.len());
+        while prefix.len() > 0
+            && prefix.byte_at(prefix.len() - 1) == 47 {
+            prefix = prefix.slice(0, prefix.len() - 1);
+        }
+    }
+    if authority.len() == 0
+        || meta_contains(&authority, &"@") {
+        var msg: String = "registry URL `";
+        msg = msg + url;
+        msg = msg + "` has no valid host";
+        pkg_die(m, &msg);
+    }
+    let cache_root: String = pkg_http_cache_root(url);
+    let offline: Bool = pkg_env_flag(&"YEV_OFFLINE");
+    var version: String = "";
+    let exact: String = if has_req == 1 {
+        pkg_req_exact(req)
+    } else {
+        ""
+    };
+    if exact.len() > 0 {
+        if !pkg_valid_version(&exact) {
+            var msg: String = "invalid version `";
+            msg = msg + &exact;
+            msg = msg + "` for package `";
+            msg = msg + name;
+            msg = msg + "`";
+            pkg_die(m, &msg);
+        }
+        version = exact;
+    } else {
+        var versions: List<String> = [];
+        if offline {
+            versions = pkg_available_versions(
+                m, &cache_root, name);
+        } else {
+            var index_path: String = dup(&prefix);
+            index_path = index_path + "/packages/";
+            index_path = index_path
+                + &pkg_url_encode(name, 0);
+            let body: String = pkg_http_get(
+                m, https, &authority, &index_path);
+            if !pkg_json_has_field(&body, &"versions") {
+                var msg: String = "registry ";
+                msg = msg + url;
+                msg = msg + " index for `";
+                msg = msg + name;
+                msg = msg + "` has no \"versions\" list";
+                pkg_die(m, &msg);
+            }
+            let yanked: List<String> =
+                pkg_json_string_array(&body, &"yanked");
+            let allow: Bool = pkg_env_flag(
+                &"YEV_ALLOW_YANKED");
+            let listed: List<String> =
+                pkg_json_string_array(&body, &"versions");
+            i = 0;
+            while i < listed.len() {
+                if pkg_valid_version(&listed[i])
+                    && (allow
+                        || !pkg_list_has(&yanked,
+                                         &listed[i])) {
+                    versions.push(dup(&listed[i]));
+                }
+                i = i + 1;
+            }
+            pkg_sort_versions(&mut versions);
+        }
+        if has_req == 1 {
+            version = pkg_best_satisfying(&versions, req);
+            if version.len() == 0 {
+                var msg: String =
+                    "no published version of `";
+                msg = msg + name;
+                msg = msg + "` in registry ";
+                msg = msg + url;
+                msg = msg + " satisfies requirement `";
+                msg = msg + req;
+                msg = msg + "` (available: ";
+                msg = msg + &pkg_join_versions(&versions);
+                msg = msg + ")";
+                pkg_die(m, &msg);
+            }
+        } else {
+            version = pkg_latest(&versions);
+            if version.len() == 0 {
+                var msg: String = "package `";
+                msg = msg + name;
+                msg = msg + "` has no published versions "
+                    + "in registry ";
+                msg = msg + url;
+                pkg_die(m, &msg);
+            }
+        }
+    }
+    let no_cache_env: String = pkg_env(&"YEV_NO_CACHE");
+    let no_cache: Bool = no_cache_env.len() > 0
+        && !str_eq(&no_cache_env, &"0");
+    if !no_cache
+        && pkg_cache_is_valid(m, &cache_root, name, &version) {
+        return pkg_resolve_in_registry(
+            m, &cache_root, name, &version, 1);
+    }
+    if offline {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + "` ";
+        msg = msg + &version;
+        msg = msg + " is not in the verified cache and "
+            + "YEV_OFFLINE=1 forbids fetching it from ";
+        msg = msg + url;
+        msg = msg + "; vendor it with `yevc vendor` or "
+            + "unset YEV_OFFLINE";
+        pkg_die(m, &msg);
+    }
+    var meta_path: String = dup(&prefix);
+    meta_path = meta_path + "/packages/";
+    meta_path = meta_path + &pkg_url_encode(name, 0);
+    meta_path = meta_path + "/";
+    meta_path = meta_path + &pkg_url_encode(&version, 0);
+    meta_path = meta_path + "/yev-package.json";
+    let meta_text: String = pkg_http_get(
+        m, https, &authority, &meta_path);
+    if !str_eq(&pkg_json_string_field(&meta_text, &"name"),
+               name)
+        || !str_eq(&pkg_json_string_field(&meta_text,
+                                          &"version"),
+                   &version) {
+        var msg: String = "registry ";
+        msg = msg + url;
+        msg = msg + " metadata for `";
+        msg = msg + name;
+        msg = msg + "` ";
+        msg = msg + &version;
+        msg = msg + " does not match the requested package";
+        pkg_die(m, &msg);
+    }
+    // Download and verify every listed file in memory before
+    // touching the cache.
+    var paths: List<String> = [];
+    var hashes: List<String> = [];
+    var sizes: List<Int> = [];
+    if pkg_meta_files(m, &meta_text, &mut paths,
+                      &mut hashes, &mut sizes) == 0 {
+        pkg_die(m, &"registry metadata lists no files");
+    }
+    var bodies: List<String> = [];
+    i = 0;
+    while i < paths.len() {
+        var file_path: String = dup(&prefix);
+        file_path = file_path + "/packages/";
+        file_path = file_path + &pkg_url_encode(name, 0);
+        file_path = file_path + "/";
+        file_path = file_path
+            + &pkg_url_encode(&version, 0);
+        file_path = file_path + "/files/";
+        file_path = file_path
+            + &pkg_url_encode(&paths[i], 1);
+        if pkg_env_flag(&"YEV_ALLOW_YANKED") {
+            file_path = file_path + "?allow-yanked=1";
+        }
+        let body: String = pkg_http_get(
+            m, https, &authority, &file_path);
+        if body.len() != sizes[i]
+            || !str_eq(&pkg_sha256_hex(&body), &hashes[i]) {
+            var msg: String = "package `";
+            msg = msg + name;
+            msg = msg + "` ";
+            msg = msg + &version;
+            msg = msg + " file `";
+            msg = msg + &paths[i];
+            msg = msg + "` failed its SHA-256 integrity "
+                + "check (registry copy is corrupted or "
+                + "was modified); not caching it";
+            pkg_die(m, &msg);
+        }
+        bodies.push(body);
+        i = i + 1;
+    }
+    // Verify the signature (when signed) over the downloaded
+    // metadata before anything is cached, like Stage 0; the
+    // cached copy is verified again on every resolve.
+    pkg_check_signature(
+        m, &meta_text, name, &version,
+        &pkg_json_string_field(&meta_text, &"entry"),
+        &pkg_json_string_field(&meta_text, &"entry-hash"),
+        true, &paths, &hashes, &sizes);
+    let pkg_cache_dir: String = pkg_join(&cache_root, name);
+    if !pkg_mkdir_p(&pkg_cache_dir) {
+        var msg: String = "cannot create package cache ";
+        msg = msg + &pkg_cache_dir;
+        pkg_die(m, &msg);
+    }
+    var staging: String = pkg_join(&pkg_cache_dir,
+                                   &".staging-");
+    staging = staging + &version;
+    staging = staging + "-";
+    staging = staging + int_to_string(time_ms());
+    if file_exists(&staging) || is_dir(&staging) {
+        pkg_remove_tree(&staging);
+    }
+    if !pkg_mkdir_p(&staging) {
+        var msg: String = "cannot create cache staging ";
+        msg = msg + &staging;
+        pkg_die(m, &msg);
+    }
+    i = 0;
+    while i < paths.len() {
+        let dest: String = pkg_join(&staging, &paths[i]);
+        let parent: String = pkg_dir_of(&dest);
+        if !pkg_mkdir_p(&parent)
+            || !write_file(&dest, &bodies[i]) {
+            pkg_remove_tree(&staging);
+            var msg: String = "cannot write ";
+            msg = msg + &dest;
+            pkg_die(m, &msg);
+        }
+        i = i + 1;
+    }
+    if !write_file(&pkg_join(&staging, &"yev-package.json"),
+                   &meta_text) {
+        pkg_remove_tree(&staging);
+        pkg_die(m, &"cannot write cached metadata");
+    }
+    let dest_dir: String = pkg_join(&pkg_cache_dir, &version);
+    if file_exists(&dest_dir) || is_dir(&dest_dir) {
+        pkg_remove_tree(&dest_dir);
+    }
+    if !rename_file(&staging, &dest_dir) {
+        pkg_remove_tree(&staging);
+        var msg: String =
+            "cannot move package into cache ";
+        msg = msg + &dest_dir;
+        pkg_die(m, &msg);
+    }
+    return pkg_resolve_in_registry(
+        m, &cache_root, name, &version, 1);
+}
+
+// ----- top-level package resolution, mirroring
+// Loader::resolve_import + tools::resolve_package
+
+fn pkg_resolve_package(m: &mut Meta, name: &String,
+                       req: &String, has_req: Int) -> String {
+    if !pkg_valid_name(name) {
+        var msg: String = "invalid package name `";
+        msg = msg + name;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    if has_req == 1 && pkg_req_exact(req).len() == 0
+        && pkg_parse_requirement(req).ok == 0 {
+        var msg: String = "package `";
+        msg = msg + name;
+        msg = msg + "`: invalid version requirement `";
+        msg = msg + req;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    var vendors: List<String> = [];
+    let env_vendor: String = pkg_env(&"YEV_VENDOR");
+    if env_vendor.len() > 0 {
+        vendors.push(env_vendor);
+    }
+    var i: Int = 0;
+    while i < m.seen_extra.len() {
+        if pkg_is_vendor_dir(&m.seen_extra[i])
+            && !pkg_list_has(&vendors, &m.seen_extra[i]) {
+            vendors.push(dup(&m.seen_extra[i]));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vendors.len() {
+        if is_dir(&pkg_join(&vendors[i], name)) {
+            return pkg_resolve_in_registry(
+                m, &vendors[i], name, req, has_req);
+        }
+        i = i + 1;
+    }
+    let env_registry: String = pkg_trim(
+        &pkg_env(&"YEV_REGISTRY"));
+    if meta_starts(&env_registry, &"http://")
+        || meta_starts(&env_registry, &"https://") {
+        return pkg_resolve_http(
+            m, &env_registry, name, req, has_req);
+    }
+    var candidates: List<String> = [];
+    i = 0;
+    while i < vendors.len() {
+        candidates.push(dup(&vendors[i]));
+        i = i + 1;
+    }
+    if env_registry.len() > 0 {
+        if !pkg_list_has(&candidates, &env_registry) {
+            candidates.push(env_registry);
+        }
+    } else {
+        i = 0;
+        while i < m.seen_extra.len() {
+            if !pkg_list_has(&candidates, &m.seen_extra[i]) {
+                candidates.push(dup(&m.seen_extra[i]));
+            }
+            i = i + 1;
+        }
+        if !pkg_list_has(&candidates, &"yev-registry") {
+            candidates.push("yev-registry");
+        }
+    }
+    i = 0;
+    while i < candidates.len() {
+        if is_dir(&pkg_join(&candidates[i], name)) {
+            return pkg_resolve_in_registry(
+                m, &candidates[i], name, req, has_req);
+        }
+        i = i + 1;
+    }
+    var msg: String = "package `";
+    msg = msg + name;
+    msg = msg + "` not found in any registry (searched: ";
+    i = 0;
+    while i < candidates.len() {
+        if i > 0 {
+            msg = msg + ", ";
+        }
+        msg = msg + &candidates[i];
+        i = i + 1;
+    }
+    msg = msg + "); set YEV_REGISTRY to a registry "
+        + "directory or URL, or vendor it with `yevc vendor`";
+    pkg_die(m, &msg);
+    return "";
+}
+
+fn pkg_resolve_import(m: &mut Meta, name: &String,
+                      importer_path: &String) -> String {
+    if !pkg_valid_name(name) {
+        var msg: String = "invalid package name `";
+        msg = msg + name;
+        msg = msg + "` in import `pkg:";
+        msg = msg + name;
+        msg = msg + "`";
+        pkg_die(m, &msg);
+    }
+    let importer_dir: String = pkg_dir_of(importer_path);
+    let ctx: PkgCtx = pkg_project_context(m, &importer_dir);
+    var req: String = "";
+    var has_req: Int = 0;
+    if ctx.has_ctx == 1 {
+        var i: Int = 0;
+        while i < ctx.manifest.dep_names.len() {
+            if str_eq(&ctx.manifest.dep_names[i], name) {
+                req = dup(&ctx.manifest.dep_reqs[i]);
+                has_req = 1;
+            }
+            i = i + 1;
+        }
+        let published: Bool = file_exists(
+            &pkg_join(&ctx.dir, &"yev-package.json"));
+        if !published {
+            var local_dir: String = "";
+            i = 0;
+            while i < ctx.manifest.path_names.len() {
+                if str_eq(&ctx.manifest.path_names[i],
+                          name) {
+                    local_dir = meta_normalize_path(
+                        &pkg_join(
+                            &ctx.dir,
+                            &ctx.manifest.path_dirs[i]));
+                }
+                i = i + 1;
+            }
+            if local_dir.len() == 0 {
+                i = 0;
+                while i < ctx.local_names.len() {
+                    if str_eq(&ctx.local_names[i], name) {
+                        local_dir = dup(&ctx.local_dirs[i]);
+                    }
+                    i = i + 1;
+                }
+            }
+            if local_dir.len() > 0 {
+                var version_out: List<String> = [];
+                let entry: String = pkg_resolve_local(
+                    m, &local_dir, name, &mut version_out);
+                if has_req == 1
+                    && !pkg_req_matches(
+                        &req, &version_out[0]) {
+                    var msg: String = "local package `";
+                    msg = msg + name;
+                    msg = msg + "` ";
+                    msg = msg + &version_out[0];
+                    msg = msg + " at ";
+                    msg = msg + &local_dir;
+                    msg = msg + " does not satisfy "
+                        + "requirement `";
+                    msg = msg + &req;
+                    msg = msg + "`";
+                    pkg_die(m, &msg);
+                }
+                return entry;
+            }
+        }
+    }
+    var i: Int = 0;
+    while i < m.pin_names.len() {
+        if str_eq(&m.pin_names[i], name) {
+            let pin: String = dup(&m.pin_versions[i]);
+            if has_req == 0 || pkg_req_matches(&req, &pin) {
+                return pkg_resolve_package(m, name, &pin, 1);
+            }
+        }
+        i = i + 1;
+    }
+    return pkg_resolve_package(m, name, &req, has_req);
+}
+
+
+
+// Resolve one `pkg:name` import for the checker, sharing the
+// accumulated registry/vendor directories, lock pins and CA
+// cache across imports (the resolver state lives in Checker
+// and is handed to the copied resolver through a Meta).
+fn checker_resolve_pkg(c: &mut Checker, src: &String,
+                       pos: Int, name: &String,
+                       importer_path: &String) -> String {
+    var line: Int = 1;
+    var col: Int = 1;
+    var i: Int = 0;
+    let limit: Int = if pos < src.len() { pos } else { src.len() };
+    while i < limit {
+        if src.byte_at(i) == 10 {
+            line = line + 1;
+            col = 1;
+        } else {
+            col = col + 1;
+        }
+        i = i + 1;
+    }
+    var m: Meta = meta_new(src, 1, 1, 0);
+    m.seen_extra = pkg_clone_strings(&c.pkg_seen_extra);
+    m.pin_names = pkg_clone_strings(&c.pkg_pin_names);
+    m.pin_versions = pkg_clone_strings(&c.pkg_pin_versions);
+    m.pkg_line = line;
+    m.pkg_col = col;
+    m.ca_pem = dup(&c.pkg_ca_pem);
+    m.ca_loaded = c.pkg_ca_loaded;
+    let entry: String = pkg_resolve_import(
+        &mut m, name, importer_path);
+    c.pkg_seen_extra = pkg_clone_strings(&m.seen_extra);
+    c.pkg_pin_names = pkg_clone_strings(&m.pin_names);
+    c.pkg_pin_versions = pkg_clone_strings(&m.pin_versions);
+    c.pkg_ca_pem = dup(&m.ca_pem);
+    c.pkg_ca_loaded = m.ca_loaded;
+    return entry;
+}
+
 fn main() -> Int {
     if arg_count() < 2 {
         eprintln("usage: checker <file.yev> [--lib]");
@@ -18793,6 +23139,7 @@ fn main() -> Int {
     let expanded: String = meta_expand_source(&source, 1, 0);
     var checker: Checker = new_checker();
     checker.visited.push(normalize_path(&path));
+    checker.import_stack.push(normalize_path(&path));
     register_program(&mut checker, &expanded, &path);
     validate_inheritance(&mut checker, &expanded);
     check_program(&mut checker, &expanded);

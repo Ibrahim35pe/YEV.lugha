@@ -8,11 +8,13 @@ metadata verification: entry FNV hash + per-file SHA-256
 set), transitive/diamond/cycle imports, published-package
 no-shadowing, symlink refusal, and HTTP registries through
 the verified cache plus plain-http fetch. Named limits
-asserted as such: https fetch and Ed25519 signature
-verification are refused with a clear diagnostic by the
-self compiler (Stage 0 does both); the self checker still
-treats `pkg:` imports gradually, so invalid packages are
-rejected by Stage 0 and the self compiler, not the checker.
+asserted as such in wave 12 and closed in wave 13
+(scripts/check_deepen13_selfhost.py): https fetch and
+Ed25519 signature verification in the self compiler and
+checker, `pkg:` resolution in the self checker, and match
+exhaustiveness in the self compiler. The expectations below
+were updated to the wave-13 behaviour; the wave-12 coverage
+itself is unchanged.
 
 (2) AArch64 emission from the YEV-written compiler
 (`compiler --aarch64`): translated output assembles with
@@ -169,20 +171,20 @@ class Harness:
               err.strip()[:200])
 
     def gap(self, name, text, code=None):
-        # Stage 0 and self checker reject; self compiler
-        # alone accepts (exhaustiveness is checker territory).
+        # Wave 12 named gap, closed in wave 13: Stage 0, self
+        # checker and self compiler all reject.
         path = self.src(text)
         rc, out, err = run([YEVC, "check", path])
-        check(f"{name}: stage0 rejects (named gap)", rc != 0,
+        check(f"{name}: stage0 rejects", rc != 0,
               (out + err).strip()[:200])
         rc, out, err = run([self.tools["checker"], path])
         ok = rc != 0 and (code is None or code in err)
-        check(f"{name}: self checker rejects (named gap)", ok,
+        check(f"{name}: self checker rejects", ok,
               (out + err).strip()[:300])
         rc, _, err = run([self.tools["compiler"], path,
                           self.tmp / f"case{self.n}.s"])
-        check(f"{name}: self compiler accepts (named gap)",
-              rc == 0, err.strip()[:200])
+        check(f"{name}: self compiler rejects (wave 13)",
+              rc != 0, err.strip()[:200])
 
     # ---- pkg project trials ----
 
@@ -212,7 +214,7 @@ class Harness:
               f"stage0 {(out0, err0, rc0)!r}")
         rc, out, err = run([self.tools["checker"], app_main],
                            env=env)
-        check(f"{name}: self checker accepts (gradual)",
+        check(f"{name}: self checker accepts (resolves pkg:)",
               rc == 0, (out + err).strip()[:300])
 
     def pkg_invalid(self, name, app_main, env=None,
@@ -230,8 +232,10 @@ class Harness:
               err.strip()[:300])
         rc, out, err = run([self.tools["checker"], app_main],
                            env=env)
-        check(f"{name}: self checker gradual (named gap)",
-              rc == 0, (out + err).strip()[:200])
+        check(f"{name}: self checker rejects (wave 13)",
+              rc != 0 and ("E101" in err
+                           or "signature" in err),
+              (out + err).strip()[:200])
 
 
 def write(path, text):
@@ -673,9 +677,10 @@ def main():
         }, tamper_file=True)
         h.pkg_invalid("pkg-file-sha-tamper", app_main)
 
-        # Signed package: Stage 0 verifies the signature and
-        # rejects this forged one; the self compiler refuses
-        # signed packages with its named Ed25519 diagnostic.
+        # Signed package with a forged signature: Stage 0,
+        # the self compiler and the self checker all verify
+        # Ed25519 and reject it (wave 13; wave 12 refused
+        # signed packages with a named diagnostic).
         publish(registry, "foo", "1.0.0", {
             "src/lib.yev":
                 "fn foo_value() -> Int { return 1; }\n",
@@ -685,8 +690,8 @@ def main():
             "signing-public-key": "ab" * 32,
             "signature": "cd" * 64,
         })
-        h.pkg_invalid("pkg-signed-named-limit", app_main,
-                      self_needle="Ed25519")
+        h.pkg_invalid("pkg-signed-forged", app_main,
+                      self_needle="signature verification FAILED")
 
         # ---- pkg: HTTP registry fetch + offline cache ----
         proj = base / "http"
@@ -795,7 +800,7 @@ def main():
         h.n += 1
         rc, _, err = run([h.tools["compiler"], app_main,
                           h.tmp / f"pkg{h.n}.s"], env=https_env)
-        check("pkg-https-cache-miss: named diagnostic",
+        check("pkg-https-unreachable: fetch diagnostic (wave 13)",
               rc != 0 and "https" in err, err.strip()[:300])
 
         # ---- AArch64 emission ----

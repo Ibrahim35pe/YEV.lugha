@@ -40,7 +40,12 @@ yev_rt_write_checked:
     cmp rax, -4
     je .Lwc_loop
     test rax, rax
-    jle .Lwc_fail
+    jg .Lwc_advance
+    test rax, rax
+    jz .Lwc_fail
+    call yev_w12_set_err
+    jmp .Lwc_fail
+.Lwc_advance:
     add r12, rax
     sub r13, rax
     jmp .Lwc_loop
@@ -1153,6 +1158,7 @@ yev_rt_tcp_recv:
     syscall
     test rax, rax
     jns .Ltcp_recv_ok
+    call yev_w12_set_err
     xor rax, rax
 .Ltcp_recv_ok:
     mov r12, rax
@@ -4554,14 +4560,17 @@ yev_w12_dns_resolve:
     ret
 
 # resolve: rdi = &String host, rsi = list, rdx = want
-# -> rax = count. Literal, localhost, /etc/hosts, then DNS.
+# -> rax = count. Literal, localhost, /etc/hosts, then DNS
+# with search domains/ndots (wave 13). Non-ASCII names are
+# IDNA/punycode-encoded first (wave 13), so every host
+# argument in the runtime accepts international names.
 yev_w12_resolve:
     push rbx
     push r12
     push r13
     push r14
     push r15
-    sub rsp, 80
+    sub rsp, 592
     mov rbx, [rdi]
     mov r12, [rdi + 8]
     mov r13, rsi
@@ -4608,6 +4617,25 @@ yev_w12_resolve:
     test r8, r8
     jnz .Lw12_res_fail
 .Lw12_res_not_quad:
+    xor ecx, ecx
+.Lw13_res_idna_scan:
+    cmp rcx, r12
+    jae .Lw13_res_idna_done
+    cmp byte ptr [rbx + rcx], 128
+    jae .Lw13_res_idna_encode
+    inc rcx
+    jmp .Lw13_res_idna_scan
+.Lw13_res_idna_encode:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 80]
+    mov rcx, 512
+    call yev_w13_idna_encode
+    cmp rax, -1
+    je .Lw12_res_fail
+    lea rbx, [rsp + 80]
+    mov r12, rax
+.Lw13_res_idna_done:
     mov rdi, rbx
     mov rsi, r12
     lea rdx, [rip + .Lw12_str_localhost]
@@ -4659,12 +4687,12 @@ yev_w12_resolve:
     mov rsi, r12
     mov rdx, r13
     mov rcx, r14
-    call yev_w12_dns_resolve
+    call yev_w13_resolve_search
     jmp .Lw12_res_ret
 .Lw12_res_fail:
     xor eax, eax
 .Lw12_res_ret:
-    add rsp, 80
+    add rsp, 592
     pop r15
     pop r14
     pop r13
@@ -5154,11 +5182,20 @@ yev_w12_peer_local:
     push r12
     sub rsp, 56
     mov rbx, rdx
-    mov rax, rsi
     mov qword ptr [rsp + 32], 28
+    cmp rsi, 51
+    je .Lw12_pl_local
+    mov rax, 52
     mov rsi, rsp
     lea rdx, [rsp + 32]
     syscall
+    jmp .Lw12_pl_done
+.Lw12_pl_local:
+    mov rax, 51
+    mov rsi, rsp
+    lea rdx, [rsp + 32]
+    syscall
+.Lw12_pl_done:
     test rax, rax
     jnz .Lw12_pl_err
     mov rdi, rsp
@@ -5884,7 +5921,6 @@ yev_w12_multicast:
     mov rdx, 16
     call yev_w12_memcpy
     mov qword ptr [rsp + 56], 0
-    mov rax, 54
     mov rdi, rbx
     mov rsi, 41
     mov rdx, 20
@@ -5892,6 +5928,7 @@ yev_w12_multicast:
     jnz .Lw12_mc_v6_call
     mov rdx, 21
 .Lw12_mc_v6_call:
+    mov rax, 54
     lea r10, [rsp + 40]
     mov r8, 20
     syscall
@@ -5907,7 +5944,6 @@ yev_w12_multicast:
     mov rdx, 4
     call yev_w12_memcpy
     mov qword ptr [rsp + 44], 0
-    mov rax, 54
     mov rdi, rbx
     xor esi, esi
     mov rdx, 35
@@ -5915,6 +5951,7 @@ yev_w12_multicast:
     jnz .Lw12_mc_v4_call
     mov rdx, 36
 .Lw12_mc_v4_call:
+    mov rax, 54
     lea r10, [rsp + 40]
     mov r8, 8
     syscall
@@ -6594,6 +6631,3212 @@ yev_w12_udp_peers: .zero 196608
     .text
 
 # ---- directory listing / path kind (wave 12) ----
+
+    .text
+# ---- wave 13 networking remainders (docs/deepen13-net.md).
+# ---- Shared verbatim by the syscall and libc x86-64 runtimes;
+# ---- the self-host compiler embeds an adapted copy (String /
+# ---- List layout shims only). AArch64 implements the same
+# ---- symbols over libc. Failures record errno as in wave 12.
+
+# str_ptr_len: rdi = &String -> rax = ptr, rdx = len.
+# (Self-host adaptation point: layout differs there.)
+yev_w13_str:
+    mov rax, [rdi]
+    mov rdx, [rdi + 8]
+    ret
+
+# list_len: rdi = List<String> -> rax = count.
+yev_w13_list_len:
+    mov rax, [rdi + 8]
+    ret
+
+# list_get: rdi = List<String>, rsi = index -> rax = &String.
+yev_w13_list_get:
+    mov rax, [rdi]
+    mov rax, [rax + rsi * 8]
+    ret
+
+# now_ms: rdi = clock id (0 realtime, 1 monotonic) -> rax ms.
+yev_w13_now_ms:
+    sub rsp, 24
+    mov rax, 228
+    mov rsi, rsp
+    syscall
+    mov rax, [rsp]
+    mov rcx, 1000
+    imul rax, rcx
+    mov rcx, rax
+    mov rax, [rsp + 8]
+    xor edx, edx
+    mov r8, 1000000
+    div r8
+    add rax, rcx
+    add rsp, 24
+    ret
+
+# remaining_ms: rdi = absolute deadline (realtime ms, as
+# time_ms) -> rax = ms remaining, 0 when already past.
+yev_w13_remaining:
+    push rbx
+    mov rbx, rdi
+    xor edi, edi
+    call yev_w13_now_ms
+    mov rcx, rbx
+    sub rcx, rax
+    cmp rcx, 0
+    jg .Lw13_rem_ok
+    xor ecx, ecx
+.Lw13_rem_ok:
+    mov rax, rcx
+    pop rbx
+    ret
+
+    .globl yev_rt_net_clear_error
+yev_rt_net_clear_error:
+    call yev_w12_clear_err
+    xor eax, eax
+    ret
+
+# poll2: rdi = fd, rsi = events (1 read, 2 write),
+# rdx = cancel fd (-1 none), rcx = timeout_ms (-1 forever,
+# 0 poll) -> rax = mask (1 readable, 2 writable, 4 error/
+# hangup, 8 cancelled), 0 timeout, -1 error (errno recorded).
+# EINTR restarts with the remaining time, not the full span.
+yev_w13_poll2:
+    cmp rdi, 0
+    jl .Lw13_p2_bad
+    cmp rcx, -1
+    jl .Lw13_p2_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov rdi, 1
+    call yev_w13_now_ms
+    mov r15, rax
+.Lw13_p2_again:
+    mov [rsp], ebx
+    mov eax, r12d
+    and eax, 1
+    mov ecx, r12d
+    and ecx, 2
+    shl ecx, 1
+    or eax, ecx
+    mov [rsp + 4], eax
+    mov [rsp + 8], r13d
+    mov dword ptr [rsp + 12], 1
+    mov rdx, r14
+    cmp r14, 0
+    jl .Lw13_p2_call
+    mov rdi, 1
+    call yev_w13_now_ms
+    sub rax, r15
+    mov rdx, r14
+    sub rdx, rax
+    cmp rdx, 0
+    jge .Lw13_p2_call
+    xor edx, edx
+.Lw13_p2_call:
+    mov rdi, rsp
+    mov rsi, 1
+    cmp r13, 0
+    jl .Lw13_p2_nfds
+    mov rsi, 2
+.Lw13_p2_nfds:
+    mov rax, 7
+    syscall
+    cmp rax, -4
+    je .Lw13_p2_again
+    test rax, rax
+    jz .Lw13_p2_timeout
+    js .Lw13_p2_err
+    xor eax, eax
+    mov ecx, [rsp + 6]
+    and ecx, 65535
+    test ecx, 1
+    jz .Lw13_p2_w
+    or rax, 1
+.Lw13_p2_w:
+    test ecx, 4
+    jz .Lw13_p2_e
+    or rax, 2
+.Lw13_p2_e:
+    test ecx, 24
+    jz .Lw13_p2_c
+    or rax, 4
+.Lw13_p2_c:
+    cmp r13, 0
+    jl .Lw13_p2_done
+    mov ecx, [rsp + 14]
+    and ecx, 65535
+    test ecx, 25
+    jz .Lw13_p2_done
+    or rax, 8
+.Lw13_p2_done:
+    jmp .Lw13_p2_ret
+.Lw13_p2_timeout:
+    xor eax, eax
+    jmp .Lw13_p2_ret
+.Lw13_p2_err:
+    call yev_w12_set_err
+    mov rax, -1
+.Lw13_p2_ret:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw13_p2_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    mov rax, -1
+    ret
+
+    .globl yev_rt_sock_poll
+yev_rt_sock_poll:
+    mov rcx, rdx
+    mov rdx, -1
+    jmp yev_w13_poll2
+
+    .globl yev_rt_sock_poll_cancel
+yev_rt_sock_poll_cancel:
+    jmp yev_w13_poll2
+
+# Cancellation fd: an eventfd. signal wakes any poll_cancel
+# waiter; close it with tcp_close/udp_close (plain close).
+    .globl yev_rt_net_cancel_new
+yev_rt_net_cancel_new:
+    mov rax, 290
+    xor edi, edi
+    mov rsi, 2048
+    syscall
+    test rax, rax
+    jns .Lw13_cn_done
+    call yev_w12_set_err
+    mov rax, -1
+.Lw13_cn_done:
+    ret
+
+    .globl yev_rt_net_cancel_signal
+yev_rt_net_cancel_signal:
+    cmp rdi, 0
+    jl .Lw13_cs_fail
+    sub rsp, 16
+    mov qword ptr [rsp], 1
+    mov rax, 1
+    mov rsi, rsp
+    mov rdx, 8
+    syscall
+    add rsp, 16
+    cmp rax, 8
+    je .Lw13_cs_ok
+    cmp rax, -11
+    je .Lw13_cs_ok
+    call yev_w12_set_err
+.Lw13_cs_fail:
+    xor eax, eax
+    ret
+.Lw13_cs_ok:
+    mov rax, 1
+    ret
+
+# set_nonblocking: rdi = fd, rsi = on -> Bool (fcntl).
+yev_w13_set_nonblocking:
+    cmp rdi, 0
+    jl .Lw13_nb_fail
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    mov rax, 72
+    mov rsi, 3
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw13_nb_err
+    test r12, r12
+    jz .Lw13_nb_clear
+    or rax, 2048
+    jmp .Lw13_nb_set
+.Lw13_nb_clear:
+    and rax, -2049
+.Lw13_nb_set:
+    mov rdx, rax
+    mov rax, 72
+    mov rdi, rbx
+    mov rsi, 4
+    syscall
+    test rax, rax
+    js .Lw13_nb_err
+    mov rax, 1
+    jmp .Lw13_nb_ret
+.Lw13_nb_err:
+    call yev_w12_set_err
+    xor eax, eax
+.Lw13_nb_ret:
+    pop r12
+    pop rbx
+    ret
+.Lw13_nb_fail:
+    xor eax, eax
+    ret
+
+    .globl yev_rt_sock_set_nonblocking
+yev_rt_sock_set_nonblocking:
+    jmp yev_w13_set_nonblocking
+
+    .globl yev_rt_sock_get_nonblocking
+yev_rt_sock_get_nonblocking:
+    cmp rdi, 0
+    jl .Lw13_gnb_fail
+    mov rax, 72
+    mov rsi, 3
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw13_gnb_err
+    and rax, 2048
+    test rax, rax
+    jz .Lw13_gnb_zero
+    mov rax, 1
+    ret
+.Lw13_gnb_zero:
+    xor eax, eax
+    ret
+.Lw13_gnb_err:
+    call yev_w12_set_err
+.Lw13_gnb_fail:
+    mov rax, -1
+    ret
+
+# set_deadline_opt: rdi = fd, rsi = opt (20/21),
+# rdx = absolute deadline ms (0 clears; a past deadline
+# becomes a 1 ms timeout so the next operation times out
+# instead of blocking) -> Bool.
+yev_w13_set_deadline_opt:
+    cmp rdx, 0
+    jl .Lw13_sdo_fail
+    je .Lw13_sdo_clear
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, rdx
+    call yev_w13_remaining
+    test rax, rax
+    jnz .Lw13_sdo_set
+    mov rax, 1
+.Lw13_sdo_set:
+    mov rdx, rax
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w12_set_timeout_opt
+    pop r12
+    pop rbx
+    ret
+.Lw13_sdo_clear:
+    xor edx, edx
+    jmp yev_w12_set_timeout_opt
+.Lw13_sdo_fail:
+    xor eax, eax
+    ret
+
+    .globl yev_rt_sock_set_read_deadline
+yev_rt_sock_set_read_deadline:
+    mov rdx, rsi
+    mov rsi, 20
+    jmp yev_w13_set_deadline_opt
+
+    .globl yev_rt_sock_set_write_deadline
+yev_rt_sock_set_write_deadline:
+    mov rdx, rsi
+    mov rsi, 21
+    jmp yev_w13_set_deadline_opt
+
+    .globl yev_rt_sock_family
+yev_rt_sock_family:
+    jmp yev_w12_sock_family
+
+# bool_opt_checked: rdi fd, rsi level, rdx opt, rcx on.
+yev_w13_bool_opt:
+    cmp rcx, 0
+    jl .Lw13_bo_fail
+    cmp rcx, 1
+    jg .Lw13_bo_fail
+    jmp yev_w12_set_opt
+.Lw13_bo_fail:
+    xor eax, eax
+    ret
+
+    .globl yev_rt_sock_set_reuseport
+yev_rt_sock_set_reuseport:
+    mov rcx, rsi
+    mov rsi, 1
+    mov rdx, 15
+    jmp yev_w13_bool_opt
+    .globl yev_rt_sock_get_reuseport
+yev_rt_sock_get_reuseport:
+    mov rsi, 1
+    mov rdx, 15
+    jmp yev_w12_get_opt
+    .globl yev_rt_sock_set_v6only
+yev_rt_sock_set_v6only:
+    mov rcx, rsi
+    mov rsi, 41
+    mov rdx, 26
+    jmp yev_w13_bool_opt
+    .globl yev_rt_sock_get_v6only
+yev_rt_sock_get_v6only:
+    mov rsi, 41
+    mov rdx, 26
+    jmp yev_w12_get_opt
+    .globl yev_rt_tcp_set_quickack
+yev_rt_tcp_set_quickack:
+    mov rcx, rsi
+    mov rsi, 6
+    mov rdx, 12
+    jmp yev_w13_bool_opt
+    .globl yev_rt_tcp_get_quickack
+yev_rt_tcp_get_quickack:
+    mov rsi, 6
+    mov rdx, 12
+    jmp yev_w12_get_opt
+    .globl yev_rt_tcp_set_cork
+yev_rt_tcp_set_cork:
+    mov rcx, rsi
+    mov rsi, 6
+    mov rdx, 3
+    jmp yev_w13_bool_opt
+
+# linger: SO_LINGER {int on, int seconds}.
+    .globl yev_rt_sock_set_linger
+yev_rt_sock_set_linger:
+    cmp rdi, 0
+    jl .Lw13_lg_fail
+    cmp rsi, 0
+    jl .Lw13_lg_fail
+    cmp rsi, 1
+    jg .Lw13_lg_fail
+    cmp rdx, 0
+    jl .Lw13_lg_fail
+    sub rsp, 24
+    mov [rsp], rsi
+    mov [rsp + 4], edx
+    mov rax, 54
+    mov rsi, 1
+    mov rdx, 13
+    mov r10, rsp
+    mov r8, 8
+    syscall
+    add rsp, 24
+    test rax, rax
+    jnz .Lw13_lg_err
+    mov rax, 1
+    ret
+.Lw13_lg_err:
+    call yev_w12_set_err
+.Lw13_lg_fail:
+    xor eax, eax
+    ret
+
+# get_linger: seconds when on, -2 when off, -1 on error.
+    .globl yev_rt_sock_get_linger
+yev_rt_sock_get_linger:
+    cmp rdi, 0
+    jl .Lw13_gl_fail
+    sub rsp, 24
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 8
+    mov rax, 55
+    mov rsi, 1
+    mov rdx, 13
+    mov r10, rsp
+    lea r8, [rsp + 8]
+    syscall
+    test rax, rax
+    jnz .Lw13_gl_err
+    cmp dword ptr [rsp], 0
+    je .Lw13_gl_off
+    mov eax, [rsp + 4]
+    add rsp, 24
+    ret
+.Lw13_gl_off:
+    mov rax, -2
+    add rsp, 24
+    ret
+.Lw13_gl_err:
+    call yev_w12_set_err
+    add rsp, 24
+.Lw13_gl_fail:
+    mov rax, -1
+    ret
+
+    .globl yev_rt_udp_shutdown
+yev_rt_udp_shutdown:
+    cmp rdi, 0
+    jl .Lw13_us_fail
+    cmp rsi, 0
+    jl .Lw13_us_fail
+    cmp rsi, 2
+    jg .Lw13_us_fail
+    mov rax, 48
+    syscall
+    test rax, rax
+    jnz .Lw13_us_err
+    mov rax, 1
+    ret
+.Lw13_us_err:
+    call yev_w12_set_err
+.Lw13_us_fail:
+    xor eax, eax
+    ret
+
+# ---- IDNA (RFC 3492 punycode; declared subset of UTS #46:
+# ---- ASCII + Latin-1 + Greek + Cyrillic simple lowercasing,
+# ---- LDH validation, no bidi/joiner/context rules) ----
+
+# utf8_decode: rdi = ptr, rsi = len, rdx = out qwords
+# (cap 128) -> rax = codepoint count or -1 (strict: no
+# overlong forms, surrogates, or values above U+10FFFF).
+yev_w13_utf8_decode:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    xor r14d, r14d
+    xor ecx, ecx
+.Lw13_u8_loop:
+    cmp rcx, r12
+    jae .Lw13_u8_done
+    cmp r14, 128
+    jae .Lw13_u8_fail
+    movzx eax, byte ptr [rbx + rcx]
+    cmp rax, 128
+    jb .Lw13_u8_1
+    cmp rax, 194
+    jb .Lw13_u8_fail
+    cmp rax, 224
+    jb .Lw13_u8_2
+    cmp rax, 240
+    jb .Lw13_u8_3
+    cmp rax, 245
+    jb .Lw13_u8_4
+    jmp .Lw13_u8_fail
+.Lw13_u8_1:
+    mov [r13 + r14 * 8], rax
+    inc r14
+    inc rcx
+    jmp .Lw13_u8_loop
+.Lw13_u8_2:
+    lea r8, [rcx + 2]
+    cmp r8, r12
+    ja .Lw13_u8_fail
+    and rax, 31
+    shl rax, 6
+    movzx edx, byte ptr [rbx + rcx + 1]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw13_u8_fail
+    and rdx, 63
+    or rax, rdx
+    cmp rax, 128
+    jb .Lw13_u8_fail
+    mov [r13 + r14 * 8], rax
+    inc r14
+    add rcx, 2
+    jmp .Lw13_u8_loop
+.Lw13_u8_3:
+    lea r8, [rcx + 3]
+    cmp r8, r12
+    ja .Lw13_u8_fail
+    and rax, 15
+    shl rax, 12
+    movzx edx, byte ptr [rbx + rcx + 1]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw13_u8_fail
+    and rdx, 63
+    shl rdx, 6
+    or rax, rdx
+    movzx edx, byte ptr [rbx + rcx + 2]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw13_u8_fail
+    and rdx, 63
+    or rax, rdx
+    cmp rax, 2048
+    jb .Lw13_u8_fail
+    cmp rax, 55296
+    jb .Lw13_u8_3_ok
+    cmp rax, 57344
+    jb .Lw13_u8_fail
+.Lw13_u8_3_ok:
+    mov [r13 + r14 * 8], rax
+    inc r14
+    add rcx, 3
+    jmp .Lw13_u8_loop
+.Lw13_u8_4:
+    lea r8, [rcx + 4]
+    cmp r8, r12
+    ja .Lw13_u8_fail
+    and rax, 7
+    shl rax, 18
+    movzx edx, byte ptr [rbx + rcx + 1]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw13_u8_fail
+    and rdx, 63
+    shl rdx, 12
+    or rax, rdx
+    movzx edx, byte ptr [rbx + rcx + 2]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw13_u8_fail
+    and rdx, 63
+    shl rdx, 6
+    or rax, rdx
+    movzx edx, byte ptr [rbx + rcx + 3]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw13_u8_fail
+    and rdx, 63
+    or rax, rdx
+    cmp rax, 65536
+    jb .Lw13_u8_fail
+    cmp rax, 1114111
+    ja .Lw13_u8_fail
+    mov [r13 + r14 * 8], rax
+    inc r14
+    add rcx, 4
+    jmp .Lw13_u8_loop
+.Lw13_u8_done:
+    mov rax, r14
+    jmp .Lw13_u8_ret
+.Lw13_u8_fail:
+    mov rax, -1
+.Lw13_u8_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# lower_cp: rax = codepoint -> rax lowercased (declared
+# ranges only; other codepoints pass through).
+yev_w13_lower_cp:
+    cmp rax, 65
+    jb .Lw13_lc_done
+    cmp rax, 90
+    jbe .Lw13_lc_add32
+    cmp rax, 192
+    jb .Lw13_lc_done
+    cmp rax, 222
+    jbe .Lw13_lc_latin1
+    cmp rax, 913
+    jb .Lw13_lc_done
+    cmp rax, 937
+    jbe .Lw13_lc_add32
+    cmp rax, 1024
+    jb .Lw13_lc_done
+    cmp rax, 1039
+    jbe .Lw13_lc_add80
+    cmp rax, 1040
+    jb .Lw13_lc_done
+    cmp rax, 1071
+    jbe .Lw13_lc_add32
+    ret
+.Lw13_lc_latin1:
+    cmp rax, 215
+    je .Lw13_lc_done
+.Lw13_lc_add32:
+    add rax, 32
+    ret
+.Lw13_lc_add80:
+    add rax, 80
+.Lw13_lc_done:
+    ret
+
+# puny_adapt: rdi = delta, rsi = numpoints, rdx = first
+# -> rax = bias.
+yev_w13_puny_adapt:
+    mov rax, rdi
+    test rdx, rdx
+    jz .Lw13_pa_half
+    xor edx, edx
+    mov rcx, 700
+    div rcx
+    jmp .Lw13_pa_add
+.Lw13_pa_half:
+    shr rax, 1
+.Lw13_pa_add:
+    mov rcx, rax
+    xor edx, edx
+    div rsi
+    add rax, rcx
+    xor r8d, r8d
+.Lw13_pa_loop:
+    cmp rax, 455
+    jbe .Lw13_pa_done
+    xor edx, edx
+    mov rcx, 35
+    div rcx
+    add r8, 36
+    jmp .Lw13_pa_loop
+.Lw13_pa_done:
+    mov rcx, rax
+    add rcx, 38
+    mov r9, 36
+    imul rax, r9
+    xor edx, edx
+    div rcx
+    add rax, r8
+    ret
+
+# puny_digit: rax = value 0..35 -> rax = ASCII digit char.
+yev_w13_puny_digit:
+    cmp rax, 26
+    jae .Lw13_pd_num
+    add rax, 97
+    ret
+.Lw13_pd_num:
+    add rax, 22
+    ret
+
+# idna_label: rdi = label ptr, rsi = label len,
+# rdx = out, rcx = cap -> rax = out len or -1.
+# Frame: codepoints rsp+0 (128 qwords).
+yev_w13_idna_label:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1088
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 1024], rcx
+    test r12, r12
+    jz .Lw13_il_fail
+    cmp r12, 256
+    ja .Lw13_il_fail
+    # any non-ASCII byte?
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw13_il_scan:
+    cmp rcx, r12
+    jae .Lw13_il_scanned
+    cmp byte ptr [rbx + rcx], 128
+    jb .Lw13_il_scan_next
+    mov r8, 1
+.Lw13_il_scan_next:
+    inc rcx
+    jmp .Lw13_il_scan
+.Lw13_il_scanned:
+    test r8, r8
+    jnz .Lw13_il_unicode
+    # ASCII label: LDH + underscore, lowercase, 1..63,
+    # no leading/trailing hyphen.
+    cmp r12, 63
+    ja .Lw13_il_fail
+    cmp byte ptr [rbx], 45
+    je .Lw13_il_fail
+    mov rax, r12
+    dec rax
+    cmp byte ptr [rbx + rax], 45
+    je .Lw13_il_fail
+    xor ecx, ecx
+.Lw13_il_ascii:
+    cmp rcx, r12
+    jae .Lw13_il_ascii_done
+    cmp rcx, [rsp + 1024]
+    jae .Lw13_il_fail
+    movzx eax, byte ptr [rbx + rcx]
+    cmp rax, 65
+    jb .Lw13_il_ascii_check
+    cmp rax, 90
+    ja .Lw13_il_ascii_check
+    add rax, 32
+.Lw13_il_ascii_check:
+    cmp rax, 97
+    jb .Lw13_il_ascii_num
+    cmp rax, 122
+    jbe .Lw13_il_ascii_store
+    jmp .Lw13_il_fail
+.Lw13_il_ascii_num:
+    cmp rax, 48
+    jb .Lw13_il_ascii_punct
+    cmp rax, 57
+    jbe .Lw13_il_ascii_store
+    jmp .Lw13_il_fail
+.Lw13_il_ascii_punct:
+    cmp rax, 45
+    je .Lw13_il_ascii_store
+    cmp rax, 95
+    je .Lw13_il_ascii_store
+    jmp .Lw13_il_fail
+.Lw13_il_ascii_store:
+    mov [r13 + rcx], al
+    inc rcx
+    jmp .Lw13_il_ascii
+.Lw13_il_ascii_done:
+    mov rax, r12
+    jmp .Lw13_il_ret
+.Lw13_il_unicode:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, rsp
+    call yev_w13_utf8_decode
+    cmp rax, -1
+    je .Lw13_il_fail
+    mov r14, rax
+    # lowercase in place; validate basic codepoints LDH.
+    xor ecx, ecx
+.Lw13_il_lower:
+    cmp rcx, r14
+    jae .Lw13_il_lower_done
+    mov rax, [rsp + rcx * 8]
+    call yev_w13_lower_cp
+    mov [rsp + rcx * 8], rax
+    cmp rax, 128
+    jae .Lw13_il_lower_next
+    cmp rax, 97
+    jb .Lw13_il_basic_num
+    cmp rax, 122
+    jbe .Lw13_il_lower_next
+    jmp .Lw13_il_fail
+.Lw13_il_basic_num:
+    cmp rax, 48
+    jb .Lw13_il_basic_punct
+    cmp rax, 57
+    jbe .Lw13_il_lower_next
+    jmp .Lw13_il_fail
+.Lw13_il_basic_punct:
+    cmp rax, 45
+    je .Lw13_il_lower_next
+    cmp rax, 95
+    je .Lw13_il_lower_next
+    jmp .Lw13_il_fail
+.Lw13_il_lower_next:
+    inc rcx
+    jmp .Lw13_il_lower
+.Lw13_il_lower_done:
+    cmp qword ptr [rsp], 45
+    je .Lw13_il_fail
+    mov rax, r14
+    dec rax
+    cmp qword ptr [rsp + rax * 8], 45
+    je .Lw13_il_fail
+    # emit xn-- then basic codepoints
+    cmp qword ptr [rsp + 1024], 4
+    jb .Lw13_il_fail
+    mov byte ptr [r13], 120
+    mov byte ptr [r13 + 1], 110
+    mov byte ptr [r13 + 2], 45
+    mov byte ptr [r13 + 3], 45
+    mov r15, 4
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw13_il_basic:
+    cmp rcx, r14
+    jae .Lw13_il_basic_done
+    mov rax, [rsp + rcx * 8]
+    cmp rax, 128
+    jae .Lw13_il_basic_next
+    cmp r15, [rsp + 1024]
+    jae .Lw13_il_fail
+    mov [r13 + r15], al
+    inc r15
+    inc r8
+.Lw13_il_basic_next:
+    inc rcx
+    jmp .Lw13_il_basic
+.Lw13_il_basic_done:
+    mov [rsp + 1032], r8
+    test r8, r8
+    jz .Lw13_il_puny_init
+    cmp r15, [rsp + 1024]
+    jae .Lw13_il_fail
+    mov byte ptr [r13 + r15], 45
+    inc r15
+.Lw13_il_puny_init:
+    # n=128 delta=0 bias=72 h=basic; slots: 1040 n,
+    # 1048 delta, 1056 bias, 1064 h, 1072 m
+    mov qword ptr [rsp + 1040], 128
+    mov qword ptr [rsp + 1048], 0
+    mov qword ptr [rsp + 1056], 72
+    mov [rsp + 1064], r8
+.Lw13_il_puny_loop:
+    mov rax, [rsp + 1064]
+    cmp rax, r14
+    jae .Lw13_il_puny_done
+    # m = min cp >= n
+    mov qword ptr [rsp + 1072], -1
+    xor ecx, ecx
+.Lw13_il_find_m:
+    cmp rcx, r14
+    jae .Lw13_il_m_done
+    mov rax, [rsp + rcx * 8]
+    cmp rax, [rsp + 1040]
+    jb .Lw13_il_m_next
+    cmp rax, [rsp + 1072]
+    jae .Lw13_il_m_next
+    mov [rsp + 1072], rax
+.Lw13_il_m_next:
+    inc rcx
+    jmp .Lw13_il_find_m
+.Lw13_il_m_done:
+    cmp qword ptr [rsp + 1072], -1
+    je .Lw13_il_fail
+    mov rax, [rsp + 1072]
+    sub rax, [rsp + 1040]
+    mov rcx, [rsp + 1064]
+    inc rcx
+    imul rax, rcx
+    add [rsp + 1048], rax
+    mov rax, [rsp + 1072]
+    mov [rsp + 1040], rax
+    xor ecx, ecx
+.Lw13_il_each:
+    cmp rcx, r14
+    jae .Lw13_il_each_done
+    mov rax, [rsp + rcx * 8]
+    cmp rax, [rsp + 1040]
+    jb .Lw13_il_each_inc
+    ja .Lw13_il_each_next
+    # encode delta as generalized variable-length integer
+    mov r8, [rsp + 1048]
+    mov r9, 36
+.Lw13_il_var:
+    mov rax, [rsp + 1056]
+    cmp r9, rax
+    jbe .Lw13_il_var_t1
+    mov rax, r9
+    sub rax, [rsp + 1056]
+    cmp rax, 26
+    jae .Lw13_il_var_t26
+    mov r10, rax
+    jmp .Lw13_il_var_have_t
+.Lw13_il_var_t1:
+    mov r10, 1
+    jmp .Lw13_il_var_have_t
+.Lw13_il_var_t26:
+    mov r10, 26
+.Lw13_il_var_have_t:
+    cmp r8, r10
+    jb .Lw13_il_var_last
+    mov rax, r8
+    sub rax, r10
+    mov r11, 36
+    sub r11, r10
+    xor edx, edx
+    div r11
+    mov r8, rax
+    mov rax, rdx
+    add rax, r10
+    call yev_w13_puny_digit
+    cmp r15, [rsp + 1024]
+    jae .Lw13_il_fail
+    mov [r13 + r15], al
+    inc r15
+    add r9, 36
+    jmp .Lw13_il_var
+.Lw13_il_var_last:
+    mov rax, r8
+    call yev_w13_puny_digit
+    cmp r15, [rsp + 1024]
+    jae .Lw13_il_fail
+    mov [r13 + r15], al
+    inc r15
+    # bias = adapt(delta, h+1, h == basic)
+    mov rdi, [rsp + 1048]
+    mov rsi, [rsp + 1064]
+    inc rsi
+    xor edx, edx
+    mov rax, [rsp + 1064]
+    cmp rax, [rsp + 1032]
+    jne .Lw13_il_adapt
+    mov rdx, 1
+.Lw13_il_adapt:
+    push rcx
+    call yev_w13_puny_adapt
+    pop rcx
+    mov [rsp + 1056], rax
+    mov qword ptr [rsp + 1048], 0
+    inc qword ptr [rsp + 1064]
+    jmp .Lw13_il_each_next
+.Lw13_il_each_inc:
+    inc qword ptr [rsp + 1048]
+.Lw13_il_each_next:
+    inc rcx
+    jmp .Lw13_il_each
+.Lw13_il_each_done:
+    inc qword ptr [rsp + 1048]
+    inc qword ptr [rsp + 1040]
+    jmp .Lw13_il_puny_loop
+.Lw13_il_puny_done:
+    cmp r15, 63
+    ja .Lw13_il_fail
+    mov rax, r15
+    jmp .Lw13_il_ret
+.Lw13_il_fail:
+    mov rax, -1
+.Lw13_il_ret:
+    add rsp, 1088
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# idna_encode: rdi = ptr, rsi = len, rdx = out, rcx = cap
+# -> rax = out len or -1. Whole host name; one trailing
+# dot preserved; total <= 254 with the dot.
+yev_w13_idna_encode:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    test r12, r12
+    jz .Lw13_ie_fail
+    cmp r12, 1024
+    ja .Lw13_ie_fail
+    xor r15d, r15d
+    xor ecx, ecx
+.Lw13_ie_label:
+    cmp rcx, r12
+    jae .Lw13_ie_done
+    mov r8, rcx
+.Lw13_ie_scan:
+    cmp rcx, r12
+    jae .Lw13_ie_have
+    cmp byte ptr [rbx + rcx], 46
+    je .Lw13_ie_have
+    inc rcx
+    jmp .Lw13_ie_scan
+.Lw13_ie_have:
+    mov r9, rcx
+    sub r9, r8
+    test r9, r9
+    jnz .Lw13_ie_encode
+    # empty label: only a single trailing dot is allowed
+    lea rax, [rcx + 1]
+    cmp rax, r12
+    jne .Lw13_ie_fail
+    cmp r15, r14
+    jae .Lw13_ie_fail
+    mov byte ptr [r13 + r15], 46
+    inc r15
+    inc rcx
+    jmp .Lw13_ie_label
+.Lw13_ie_encode:
+    mov [rsp], rcx
+    mov [rsp + 8], r8
+    lea rdi, [rbx + r8]
+    mov rsi, r9
+    lea rdx, [r13 + r15]
+    mov rcx, r14
+    sub rcx, r15
+    call yev_w13_idna_label
+    cmp rax, -1
+    je .Lw13_ie_fail
+    add r15, rax
+    mov rcx, [rsp]
+    cmp rcx, r12
+    jae .Lw13_ie_done
+    cmp r15, r14
+    jae .Lw13_ie_fail
+    mov byte ptr [r13 + r15], 46
+    inc r15
+    inc rcx
+    jmp .Lw13_ie_label
+.Lw13_ie_done:
+    cmp r15, 254
+    ja .Lw13_ie_fail
+    mov rax, r15
+    jmp .Lw13_ie_ret
+.Lw13_ie_fail:
+    mov rax, -1
+.Lw13_ie_ret:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_net_idna_to_ascii
+yev_rt_net_idna_to_ascii:
+    push rbx
+    sub rsp, 528
+    call yev_w13_str
+    mov rsi, rdx
+    mov rdi, rax
+    lea rdx, [rsp + 8]
+    mov rcx, 512
+    call yev_w13_idna_encode
+    cmp rax, -1
+    je .Lw13_ia_fail
+    mov rsi, rax
+    lea rdi, [rsp + 8]
+    call yev_rt_string_from
+    jmp .Lw13_ia_ret
+.Lw13_ia_fail:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    call yev_w11_empty_string
+.Lw13_ia_ret:
+    add rsp, 528
+    pop rbx
+    ret
+
+# ---- search domains / ndots (resolv.conf) ----
+
+# append_domain: rdi = buf, rsi = cur len, rdx = tok ptr,
+# rcx = tok len, r8 = count ptr -> rax = new len.
+# Validates LDH/dot/underscore, strips one trailing dot,
+# caps at 6 domains and 512 bytes total.
+yev_w13_append_domain:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    cmp qword ptr [r15], 6
+    jae .Lw13_ad_ret_cur
+    test r14, r14
+    jz .Lw13_ad_ret_cur
+    mov rax, r14
+    dec rax
+    cmp byte ptr [r13 + rax], 46
+    jne .Lw13_ad_validate
+    dec r14
+    test r14, r14
+    jz .Lw13_ad_ret_cur
+.Lw13_ad_validate:
+    cmp r14, 253
+    ja .Lw13_ad_ret_cur
+    xor ecx, ecx
+.Lw13_ad_vloop:
+    cmp rcx, r14
+    jae .Lw13_ad_vdone
+    movzx eax, byte ptr [r13 + rcx]
+    cmp rax, 97
+    jb .Lw13_ad_vupper
+    cmp rax, 122
+    jbe .Lw13_ad_vnext
+    jmp .Lw13_ad_ret_cur
+.Lw13_ad_vupper:
+    cmp rax, 65
+    jb .Lw13_ad_vnum
+    cmp rax, 90
+    jbe .Lw13_ad_vnext
+    jmp .Lw13_ad_ret_cur
+.Lw13_ad_vnum:
+    cmp rax, 48
+    jb .Lw13_ad_vpunct
+    cmp rax, 57
+    jbe .Lw13_ad_vnext
+    jmp .Lw13_ad_ret_cur
+.Lw13_ad_vpunct:
+    cmp rax, 46
+    je .Lw13_ad_vnext
+    cmp rax, 45
+    je .Lw13_ad_vnext
+    cmp rax, 95
+    je .Lw13_ad_vnext
+    jmp .Lw13_ad_ret_cur
+.Lw13_ad_vnext:
+    inc rcx
+    jmp .Lw13_ad_vloop
+.Lw13_ad_vdone:
+    mov rax, r12
+    add rax, r14
+    inc rax
+    cmp rax, 512
+    ja .Lw13_ad_ret_cur
+    test r12, r12
+    jz .Lw13_ad_copy
+    mov byte ptr [rbx + r12], 32
+    inc r12
+.Lw13_ad_copy:
+    lea rdi, [rbx + r12]
+    mov rsi, r13
+    mov rdx, r14
+    call yev_w12_memcpy
+    add r12, r14
+    inc qword ptr [r15]
+    mov rax, r12
+    jmp .Lw13_ad_ret
+.Lw13_ad_ret_cur:
+    mov rax, r12
+.Lw13_ad_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# search_config: rdi = out buf (512) -> rax = ndots
+# (default 1, capped 15), rdx = domains length (space
+# separated, may be 0). Parses search/domain/options
+# ndots from /etc/resolv.conf like glibc (last search or
+# domain line wins; at most 6 domains).
+# Frame: file len rsp+0, buf rsp+8, curlen rsp+16,
+# count rsp+24, ndots rsp+32, file rsp+40.
+yev_w13_search_config:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56
+    mov [rsp + 8], rdi
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 1
+    lea rdi, [rip + .Lw12_path_resolv]
+    lea rsi, [rsp]
+    call yev_w12_read_small_file
+    test rax, rax
+    jz .Lw13_sc_done
+    mov [rsp + 40], rax
+    mov rbx, rax
+    xor r12d, r12d
+.Lw13_sc_line:
+    cmp r12, [rsp]
+    jae .Lw13_sc_finish
+    movzx eax, byte ptr [rbx + r12]
+    cmp rax, 32
+    je .Lw13_sc_ws
+    cmp rax, 9
+    je .Lw13_sc_ws
+    cmp rax, 13
+    je .Lw13_sc_ws
+    cmp rax, 10
+    je .Lw13_sc_ws
+    cmp rax, 35
+    je .Lw13_sc_skip_line
+    cmp rax, 59
+    je .Lw13_sc_skip_line
+    # first token [r13, r12)
+    mov r13, r12
+.Lw13_sc_tok1:
+    cmp r12, [rsp]
+    jae .Lw13_sc_tok1_done
+    movzx eax, byte ptr [rbx + r12]
+    cmp rax, 32
+    je .Lw13_sc_tok1_done
+    cmp rax, 9
+    je .Lw13_sc_tok1_done
+    cmp rax, 10
+    je .Lw13_sc_tok1_done
+    cmp rax, 13
+    je .Lw13_sc_tok1_done
+    inc r12
+    jmp .Lw13_sc_tok1
+.Lw13_sc_tok1_done:
+    lea rdi, [rbx + r13]
+    mov rsi, r12
+    sub rsi, r13
+    lea rdx, [rip + .Lw13_str_search]
+    mov rcx, 6
+    call yev_w12_name_eq_ci
+    test rax, rax
+    jnz .Lw13_sc_search
+    lea rdi, [rbx + r13]
+    mov rsi, r12
+    sub rsi, r13
+    lea rdx, [rip + .Lw13_str_domain]
+    mov rcx, 6
+    call yev_w12_name_eq_ci
+    test rax, rax
+    jnz .Lw13_sc_domain
+    lea rdi, [rbx + r13]
+    mov rsi, r12
+    sub rsi, r13
+    lea rdx, [rip + .Lw13_str_options]
+    mov rcx, 7
+    call yev_w12_name_eq_ci
+    test rax, rax
+    jnz .Lw13_sc_options
+    jmp .Lw13_sc_skip_line
+.Lw13_sc_search:
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 0
+    mov r14, -1
+    jmp .Lw13_sc_tokens
+.Lw13_sc_domain:
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 0
+    mov r14, 1
+    jmp .Lw13_sc_tokens
+.Lw13_sc_options:
+    mov r14, 0
+.Lw13_sc_tokens:
+    # token loop until EOL/comment; r14: -1 search,
+    # 1 domain (one token), 0 options
+    cmp r12, [rsp]
+    jae .Lw13_sc_finish
+    movzx eax, byte ptr [rbx + r12]
+    cmp rax, 10
+    je .Lw13_sc_line_next
+    cmp rax, 35
+    je .Lw13_sc_skip_line
+    cmp rax, 59
+    je .Lw13_sc_skip_line
+    cmp rax, 32
+    je .Lw13_sc_tok_ws
+    cmp rax, 9
+    je .Lw13_sc_tok_ws
+    cmp rax, 13
+    je .Lw13_sc_tok_ws
+    mov r13, r12
+.Lw13_sc_tok:
+    cmp r12, [rsp]
+    jae .Lw13_sc_tok_done
+    movzx eax, byte ptr [rbx + r12]
+    cmp rax, 32
+    je .Lw13_sc_tok_done
+    cmp rax, 9
+    je .Lw13_sc_tok_done
+    cmp rax, 10
+    je .Lw13_sc_tok_done
+    cmp rax, 13
+    je .Lw13_sc_tok_done
+    cmp rax, 35
+    je .Lw13_sc_tok_done
+    cmp rax, 59
+    je .Lw13_sc_tok_done
+    inc r12
+    jmp .Lw13_sc_tok
+.Lw13_sc_tok_done:
+    cmp r14, 0
+    je .Lw13_sc_option_tok
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rbx + r13]
+    mov rcx, r12
+    sub rcx, r13
+    lea r8, [rsp + 24]
+    call yev_w13_append_domain
+    mov [rsp + 16], rax
+    cmp r14, 1
+    je .Lw13_sc_skip_line
+    jmp .Lw13_sc_tokens
+.Lw13_sc_option_tok:
+    # ndots:N ?
+    mov rax, r12
+    sub rax, r13
+    cmp rax, 7
+    jb .Lw13_sc_tokens
+    lea rdi, [rbx + r13]
+    mov rsi, 6
+    lea rdx, [rip + .Lw13_str_ndots]
+    mov rcx, 6
+    call yev_w12_name_eq_ci
+    test rax, rax
+    jz .Lw13_sc_tokens
+    lea r8, [r13 + 6]
+    xor r9d, r9d
+    xor r10d, r10d
+.Lw13_sc_ndots_digit:
+    cmp r8, r12
+    jae .Lw13_sc_ndots_done
+    movzx eax, byte ptr [rbx + r8]
+    cmp rax, 48
+    jb .Lw13_sc_ndots_done
+    cmp rax, 57
+    ja .Lw13_sc_ndots_done
+    sub rax, 48
+    mov r11, 10
+    imul r9, r11
+    add r9, rax
+    mov r10, 1
+    inc r8
+    jmp .Lw13_sc_ndots_digit
+.Lw13_sc_ndots_done:
+    test r10, r10
+    jz .Lw13_sc_tokens
+    cmp r9, 15
+    jbe .Lw13_sc_ndots_store
+    mov r9, 15
+.Lw13_sc_ndots_store:
+    mov [rsp + 32], r9
+    jmp .Lw13_sc_tokens
+.Lw13_sc_tok_ws:
+    inc r12
+    jmp .Lw13_sc_tokens
+.Lw13_sc_ws:
+    inc r12
+    jmp .Lw13_sc_line
+.Lw13_sc_skip_line:
+    cmp r12, [rsp]
+    jae .Lw13_sc_finish
+    cmp byte ptr [rbx + r12], 10
+    je .Lw13_sc_line_next
+    inc r12
+    jmp .Lw13_sc_skip_line
+.Lw13_sc_line_next:
+    inc r12
+    jmp .Lw13_sc_line
+.Lw13_sc_finish:
+    mov rdi, [rsp + 40]
+    call yev_rt_free
+.Lw13_sc_done:
+    mov rax, [rsp + 32]
+    mov rdx, [rsp + 16]
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .section .rodata
+.Lw13_str_search: .asciz "search"
+.Lw13_str_domain: .asciz "domain"
+.Lw13_str_options: .asciz "options"
+.Lw13_str_ndots: .asciz "ndots:"
+    .text
+
+# resolve_search: rdi = name ptr, rsi = len, rdx = list,
+# rcx = want -> rax = count. DNS for the name and for
+# search-domain candidates in glibc order (ndots decides
+# whether the bare name goes first); candidates also check
+# /etc/hosts. The caller already checked hosts for the
+# bare name. A trailing dot is absolute: no search.
+# Frame: cfg rsp+0 (512), candidate rsp+512 (512),
+# ndots rsp+1024, cfglen rsp+1032, idx rsp+1040.
+yev_w13_resolve_search:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1064
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    test r12, r12
+    jz .Lw13_rs_fail
+    mov rax, r12
+    dec rax
+    cmp byte ptr [rbx + rax], 46
+    je .Lw13_rs_bare_dns
+    mov rdi, rsp
+    call yev_w13_search_config
+    mov [rsp + 1024], rax
+    mov [rsp + 1032], rdx
+    test rdx, rdx
+    jz .Lw13_rs_bare_dns
+    # count dots
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw13_rs_dots:
+    cmp rcx, r12
+    jae .Lw13_rs_dots_done
+    cmp byte ptr [rbx + rcx], 46
+    jne .Lw13_rs_dots_next
+    inc r8
+.Lw13_rs_dots_next:
+    inc rcx
+    jmp .Lw13_rs_dots
+.Lw13_rs_dots_done:
+    cmp r8, [rsp + 1024]
+    jb .Lw13_rs_candidates
+    # bare name first
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w12_dns_resolve
+    test rax, rax
+    jnz .Lw13_rs_ret
+    mov r15, 1
+    jmp .Lw13_rs_cand_init
+.Lw13_rs_candidates:
+    xor r15d, r15d
+.Lw13_rs_cand_init:
+    mov qword ptr [rsp + 1040], 0
+.Lw13_rs_cand_loop:
+    mov rcx, [rsp + 1040]
+    cmp rcx, [rsp + 1032]
+    jae .Lw13_rs_cand_done
+    mov r8, rcx
+.Lw13_rs_cand_scan:
+    cmp rcx, [rsp + 1032]
+    jae .Lw13_rs_cand_have
+    cmp byte ptr [rsp + rcx], 32
+    je .Lw13_rs_cand_have
+    inc rcx
+    jmp .Lw13_rs_cand_scan
+.Lw13_rs_cand_have:
+    mov [rsp + 1040], rcx
+    mov r9, rcx
+    sub r9, r8
+    mov rax, r12
+    add rax, r9
+    inc rax
+    cmp rax, 511
+    ja .Lw13_rs_cand_next
+    lea rdi, [rsp + 512]
+    mov rsi, rbx
+    mov rdx, r12
+    push r8
+    push r9
+    call yev_w12_memcpy
+    pop r9
+    pop r8
+    lea rax, [rsp + 512]
+    mov byte ptr [rax + r12], 46
+    lea rdi, [rax + r12 + 1]
+    lea rsi, [rsp + r8]
+    mov rdx, r9
+    call yev_w12_memcpy
+    mov rax, r12
+    add rax, r9
+    inc rax
+    mov [rsp + 1048], rax
+    lea rdi, [rsp + 512]
+    mov rsi, rax
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w12_hosts_resolve
+    test rax, rax
+    jnz .Lw13_rs_ret
+    lea rdi, [rsp + 512]
+    mov rsi, [rsp + 1048]
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w12_dns_resolve
+    test rax, rax
+    jnz .Lw13_rs_ret
+.Lw13_rs_cand_next:
+    mov rcx, [rsp + 1040]
+    cmp rcx, [rsp + 1032]
+    jae .Lw13_rs_cand_done
+    inc rcx
+    mov [rsp + 1040], rcx
+    jmp .Lw13_rs_cand_loop
+.Lw13_rs_cand_done:
+    test r15, r15
+    jnz .Lw13_rs_fail
+.Lw13_rs_bare_dns:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w12_dns_resolve
+    jmp .Lw13_rs_ret
+.Lw13_rs_fail:
+    xor eax, eax
+.Lw13_rs_ret:
+    add rsp, 1064
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# net_search_domains: "ndots=N" plus space-separated
+# search domains from /etc/resolv.conf (may be none).
+    .globl yev_rt_net_search_domains
+yev_rt_net_search_domains:
+    push rbx
+    push r12
+    sub rsp, 1048
+    lea rdi, [rsp + 512]
+    call yev_w13_search_config
+    mov rbx, rax
+    mov r12, rdx
+    lea rdi, [rsp + 8]
+    lea rsi, [rip + .Lw13_str_ndots_eq]
+    mov rdx, 6
+    call yev_w12_memcpy
+    lea rdi, [rsp + 14]
+    mov rsi, rbx
+    call yev_w12_append_dec
+    test r12, r12
+    jz .Lw13_sd_make
+    mov byte ptr [rax], 32
+    inc rax
+    mov rdi, rax
+    lea rsi, [rsp + 512]
+    mov rdx, r12
+    push rax
+    call yev_w12_memcpy
+    pop rax
+    add rax, r12
+.Lw13_sd_make:
+    mov rsi, rax
+    lea rdi, [rsp + 8]
+    sub rsi, rdi
+    call yev_rt_string_from
+    add rsp, 1048
+    pop r12
+    pop rbx
+    ret
+
+    .section .rodata
+.Lw13_str_ndots_eq: .asciz "ndots="
+    .text
+
+# ---- Happy Eyeballs (RFC 8305 style) + async connect ----
+
+# start_attempt: rdi = entry, rsi = port -> rax = fd
+# connecting/succeeded (nonblocking), rdx = 1 when already
+# connected, 0 when in progress; rax = -1 + rdx = errno
+# on immediate failure.
+yev_w13_start_attempt:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov rax, 41
+    mov rdi, [rbx]
+    mov rsi, 1
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw13_sa_err
+    mov r13, rax
+    mov rdi, r13
+    mov rsi, 1
+    call yev_w13_set_nonblocking
+    test rax, rax
+    jz .Lw13_sa_close_err
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, rsp
+    call yev_w12_sockaddr
+    mov rdx, rax
+    mov rax, 42
+    mov rdi, r13
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    jz .Lw13_sa_connected
+    cmp rax, -115
+    je .Lw13_sa_progress
+    neg rax
+    mov rdx, rax
+    mov rax, 3
+    mov rdi, r13
+    syscall
+    mov rax, -1
+    jmp .Lw13_sa_ret
+.Lw13_sa_connected:
+    mov rax, r13
+    mov rdx, 1
+    jmp .Lw13_sa_ret
+.Lw13_sa_progress:
+    mov rax, r13
+    xor edx, edx
+    jmp .Lw13_sa_ret
+.Lw13_sa_close_err:
+    mov rdx, [rip + yev_w12_last_error]
+    mov rax, 3
+    mov rdi, r13
+    syscall
+    mov rax, -1
+    jmp .Lw13_sa_ret
+.Lw13_sa_err:
+    neg rax
+    mov rdx, rax
+    mov rax, -1
+.Lw13_sa_ret:
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# tcp_connect_happy: rdi = &String host, rsi = port,
+# rdx = overall timeout_ms (0 = no overall bound),
+# rcx = stagger delay_ms (0 = start all at once; the
+# RFC 8305 default is 250) -> fd (blocking) or -1.
+# Resolved addresses are interleaved IPv6/IPv4, attempts
+# start staggered, first success wins and the rest are
+# closed. Frame: list rsp+0, order rsp+512, fds rsp+640,
+# pollfds rsp+768, state rsp+896, map rsp+1024, slots
+# rsp+1152 count, +1160 started, +1168 deadline (mono,
+# 0 none), +1176 next_start, +1184 last_err.
+yev_w13_dial_happy:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1216
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    cmp r12, 0
+    jl .Lw13_dh_bad
+    cmp r12, 65535
+    jg .Lw13_dh_bad
+    cmp r13, 0
+    jl .Lw13_dh_bad
+    cmp r14, 0
+    jl .Lw13_dh_bad
+    call yev_w12_clear_err
+    mov rdi, rbx
+    mov rsi, rsp
+    xor edx, edx
+    call yev_w12_resolve
+    test rax, rax
+    jz .Lw13_dh_noaddr
+    mov [rsp + 1152], rax
+    mov r15, rax
+    # interleave order: alternate v6 / v4, resolver order
+    # within each family, starting with the first entry's
+    # family.
+    xor ecx, ecx
+    mov qword ptr [rsp + 1192], 0
+    mov qword ptr [rsp + 1200], 0
+.Lw13_dh_order:
+    cmp rcx, r15
+    jae .Lw13_dh_order_done
+    # preferred family for this slot: alternate; slot 0
+    # takes entry 0's family. Track with a toggle slot.
+    test rcx, rcx
+    jnz .Lw13_dh_order_pref
+    mov rax, [rsp]
+    mov [rsp + 1208], rax
+.Lw13_dh_order_pref:
+    mov r8, rcx
+    and r8, 1
+    test r8, r8
+    jz .Lw13_dh_order_want_first
+    mov rax, 12
+    sub rax, [rsp + 1208]
+    jmp .Lw13_dh_order_want
+.Lw13_dh_order_want_first:
+    mov rax, [rsp + 1208]
+.Lw13_dh_order_want:
+    mov [rsp + 1184], rax
+    # scan from per-family cursor for wanted family
+    xor r9d, r9d
+    mov r10, -1
+.Lw13_dh_order_scan:
+    cmp r9, r15
+    jae .Lw13_dh_order_scanned
+    lea r11, [r9 * 4]
+    shl r11, 3
+    mov rax, [rsp + r11]
+    cmp rax, [rsp + 1184]
+    jne .Lw13_dh_order_scan_next
+    # already used? check order[0..rcx)
+    xor r11d, r11d
+.Lw13_dh_order_used:
+    cmp r11, rcx
+    jae .Lw13_dh_order_free
+    cmp [rsp + r11 * 8 + 512], r9
+    je .Lw13_dh_order_scan_next
+    inc r11
+    jmp .Lw13_dh_order_used
+.Lw13_dh_order_free:
+    mov r10, r9
+    jmp .Lw13_dh_order_scanned
+.Lw13_dh_order_scan_next:
+    inc r9
+    jmp .Lw13_dh_order_scan
+.Lw13_dh_order_scanned:
+    cmp r10, -1
+    jne .Lw13_dh_order_store
+    # wanted family exhausted: take first unused
+    xor r9d, r9d
+.Lw13_dh_order_any:
+    cmp r9, r15
+    jae .Lw13_dh_order_done
+    xor r11d, r11d
+.Lw13_dh_order_any_used:
+    cmp r11, rcx
+    jae .Lw13_dh_order_any_free
+    cmp [rsp + r11 * 8 + 512], r9
+    je .Lw13_dh_order_any_next
+    inc r11
+    jmp .Lw13_dh_order_any_used
+.Lw13_dh_order_any_free:
+    mov r10, r9
+    jmp .Lw13_dh_order_store
+.Lw13_dh_order_any_next:
+    inc r9
+    jmp .Lw13_dh_order_any
+.Lw13_dh_order_store:
+    mov [rsp + rcx * 8 + 512], r10
+    mov qword ptr [rsp + rcx * 8 + 640], -1
+    mov qword ptr [rsp + rcx * 8 + 896], 0
+    inc rcx
+    jmp .Lw13_dh_order
+.Lw13_dh_order_done:
+    mov qword ptr [rsp + 1160], 0
+    mov qword ptr [rsp + 1184], 0
+    mov rdi, 1
+    call yev_w13_now_ms
+    mov [rsp + 1176], rax
+    mov qword ptr [rsp + 1168], 0
+    test r13, r13
+    jz .Lw13_dh_loop
+    add rax, r13
+    mov [rsp + 1168], rax
+.Lw13_dh_loop:
+    mov rdi, 1
+    call yev_w13_now_ms
+    mov [rsp + 1192], rax
+    cmp qword ptr [rsp + 1168], 0
+    je .Lw13_dh_start_due
+    cmp rax, [rsp + 1168]
+    jae .Lw13_dh_deadline
+.Lw13_dh_start_due:
+    mov rax, [rsp + 1160]
+    cmp rax, [rsp + 1152]
+    jae .Lw13_dh_poll_setup
+    mov rax, [rsp + 1192]
+    cmp rax, [rsp + 1176]
+    jb .Lw13_dh_poll_setup
+    # start attempt number [rsp+1160]
+    mov rcx, [rsp + 1160]
+    mov rax, [rsp + rcx * 8 + 512]
+    lea r8, [rax * 4]
+    shl r8, 3
+    lea rdi, [rsp + r8]
+    mov rsi, r12
+    call yev_w13_start_attempt
+    mov rcx, [rsp + 1160]
+    inc qword ptr [rsp + 1160]
+    cmp rax, -1
+    je .Lw13_dh_start_failed
+    mov [rsp + rcx * 8 + 640], rax
+    test rdx, rdx
+    jnz .Lw13_dh_success
+    mov qword ptr [rsp + rcx * 8 + 896], 1
+    jmp .Lw13_dh_after_start
+.Lw13_dh_start_failed:
+    mov [rsp + 1184], rdx
+    mov qword ptr [rsp + rcx * 8 + 896], 2
+.Lw13_dh_after_start:
+    mov rax, [rsp + 1192]
+    add rax, r14
+    mov [rsp + 1176], rax
+    jmp .Lw13_dh_start_due
+.Lw13_dh_poll_setup:
+    # any connecting?
+    xor ecx, ecx
+    xor r8d, r8d
+    xor r9d, r9d
+.Lw13_dh_build:
+    cmp rcx, [rsp + 1160]
+    jae .Lw13_dh_built
+    cmp qword ptr [rsp + rcx * 8 + 896], 1
+    jne .Lw13_dh_build_next
+    mov rax, [rsp + rcx * 8 + 640]
+    mov [rsp + r8 * 8 + 768], eax
+    mov dword ptr [rsp + r8 * 8 + 772], 4
+    mov [rsp + r8 * 8 + 1024], rcx
+    inc r8
+.Lw13_dh_build_next:
+    inc rcx
+    jmp .Lw13_dh_build
+.Lw13_dh_built:
+    test r8, r8
+    jnz .Lw13_dh_poll
+    mov rax, [rsp + 1160]
+    cmp rax, [rsp + 1152]
+    jae .Lw13_dh_all_failed
+    # nothing connecting but more to start: sleep to
+    # next_start (or deadline) via poll with no fds
+    mov rdx, [rsp + 1176]
+    sub rdx, [rsp + 1192]
+    cmp rdx, 0
+    jle .Lw13_dh_loop
+    cmp qword ptr [rsp + 1168], 0
+    je .Lw13_dh_sleep
+    mov rax, [rsp + 1168]
+    sub rax, [rsp + 1192]
+    cmp rdx, rax
+    jbe .Lw13_dh_sleep
+    mov rdx, rax
+.Lw13_dh_sleep:
+    mov rax, 7
+    xor edi, edi
+    xor esi, esi
+    syscall
+    jmp .Lw13_dh_loop
+.Lw13_dh_poll:
+    mov [rsp + 1200], r8
+    # poll slice: until next stagger or deadline
+    mov rdx, -1
+    mov rax, [rsp + 1160]
+    cmp rax, [rsp + 1152]
+    jae .Lw13_dh_slice_deadline
+    mov rdx, [rsp + 1176]
+    sub rdx, [rsp + 1192]
+    cmp rdx, 0
+    jge .Lw13_dh_slice_deadline
+    xor edx, edx
+.Lw13_dh_slice_deadline:
+    cmp qword ptr [rsp + 1168], 0
+    je .Lw13_dh_do_poll
+    mov rax, [rsp + 1168]
+    sub rax, [rsp + 1192]
+    cmp rdx, -1
+    je .Lw13_dh_slice_set
+    cmp rdx, rax
+    jbe .Lw13_dh_do_poll
+.Lw13_dh_slice_set:
+    mov rdx, rax
+.Lw13_dh_do_poll:
+    cmp rdx, 0
+    jge .Lw13_dh_poll_call
+    xor edx, edx
+.Lw13_dh_poll_call:
+    mov rax, 7
+    lea rdi, [rsp + 768]
+    mov rsi, [rsp + 1200]
+    syscall
+    cmp rax, -4
+    je .Lw13_dh_loop
+    test rax, rax
+    jz .Lw13_dh_loop
+    js .Lw13_dh_poll_err
+    xor ecx, ecx
+.Lw13_dh_revents:
+    cmp rcx, [rsp + 1200]
+    jae .Lw13_dh_loop
+    mov eax, [rsp + rcx * 8 + 774]
+    and eax, 65535
+    test rax, rax
+    jz .Lw13_dh_revents_next
+    mov r8, [rsp + rcx * 8 + 1024]
+    mov [rsp + 1208], rcx
+    mov [rsp + 1192], r8
+    # SO_ERROR
+    mov qword ptr [rsp + 1184], 0
+    mov rax, 55
+    mov rdi, [rsp + r8 * 8 + 640]
+    mov rsi, 1
+    mov rdx, 4
+    lea r10, [rsp + 1184]
+    lea r8, [rsp + 1192]
+    mov qword ptr [r8], 4
+    syscall
+    mov rcx, [rsp + 1208]
+    mov r8, [rsp + rcx * 8 + 1024]
+    test rax, rax
+    jz .Lw13_dh_so_check
+    neg rax
+    mov [rsp + 1184], rax
+    jmp .Lw13_dh_attempt_failed
+.Lw13_dh_so_check:
+    cmp dword ptr [rsp + 1184], 0
+    je .Lw13_dh_attempt_success
+    mov eax, [rsp + 1184]
+    mov [rsp + 1184], rax
+.Lw13_dh_attempt_failed:
+    mov rax, 3
+    mov rdi, [rsp + r8 * 8 + 640]
+    syscall
+    mov qword ptr [rsp + r8 * 8 + 640], -1
+    mov qword ptr [rsp + r8 * 8 + 896], 2
+    jmp .Lw13_dh_revents_next
+.Lw13_dh_attempt_success:
+    mov rcx, r8
+    jmp .Lw13_dh_success
+.Lw13_dh_revents_next:
+    inc rcx
+    jmp .Lw13_dh_revents
+.Lw13_dh_success:
+    # rcx = winning attempt slot
+    mov r15, [rsp + rcx * 8 + 640]
+    mov qword ptr [rsp + rcx * 8 + 640], -1
+    xor ecx, ecx
+.Lw13_dh_close_others:
+    cmp rcx, [rsp + 1152]
+    jae .Lw13_dh_restore
+    cmp qword ptr [rsp + rcx * 8 + 640], -1
+    je .Lw13_dh_close_next
+    mov rax, 3
+    mov rdi, [rsp + rcx * 8 + 640]
+    syscall
+.Lw13_dh_close_next:
+    inc rcx
+    jmp .Lw13_dh_close_others
+.Lw13_dh_restore:
+    mov rdi, r15
+    xor esi, esi
+    call yev_w13_set_nonblocking
+    mov rax, r15
+    jmp .Lw13_dh_ret
+.Lw13_dh_deadline:
+    mov qword ptr [rsp + 1184], 110
+    jmp .Lw13_dh_fail_close
+.Lw13_dh_poll_err:
+    call yev_w12_set_err
+    mov rax, [rip + yev_w12_last_error]
+    mov [rsp + 1184], rax
+    jmp .Lw13_dh_fail_close
+.Lw13_dh_all_failed:
+    cmp qword ptr [rsp + 1184], 0
+    jne .Lw13_dh_fail_close
+    mov qword ptr [rsp + 1184], 111
+.Lw13_dh_fail_close:
+    xor ecx, ecx
+.Lw13_dh_fail_loop:
+    cmp rcx, [rsp + 1152]
+    jae .Lw13_dh_fail_done
+    cmp qword ptr [rsp + rcx * 8 + 640], -1
+    je .Lw13_dh_fail_next
+    mov rax, 3
+    mov rdi, [rsp + rcx * 8 + 640]
+    syscall
+.Lw13_dh_fail_next:
+    inc rcx
+    jmp .Lw13_dh_fail_loop
+.Lw13_dh_fail_done:
+    mov rax, [rsp + 1184]
+    mov [rip + yev_w12_last_error], rax
+    mov rax, -1
+    jmp .Lw13_dh_ret
+.Lw13_dh_noaddr:
+    mov qword ptr [rip + yev_w12_last_error], 2
+    mov rax, -1
+    jmp .Lw13_dh_ret
+.Lw13_dh_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    mov rax, -1
+.Lw13_dh_ret:
+    add rsp, 1216
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_tcp_connect_happy
+yev_rt_tcp_connect_happy:
+    jmp yev_w13_dial_happy
+
+# tcp_connect_start: nonblocking connect to the first
+# resolved address -> fd (still connecting or connected)
+# or -1. Pair with sock_poll(fd, 2, ...) +
+# sock_connect_result.
+    .globl yev_rt_tcp_connect_start
+yev_rt_tcp_connect_start:
+    push rbx
+    push r12
+    sub rsp, 552
+    mov rbx, rdi
+    mov r12, rsi
+    cmp r12, 0
+    jl .Lw13_cst_bad
+    cmp r12, 65535
+    jg .Lw13_cst_bad
+    call yev_w12_clear_err
+    mov rdi, rbx
+    lea rsi, [rsp + 8]
+    xor edx, edx
+    call yev_w12_resolve
+    test rax, rax
+    jz .Lw13_cst_noaddr
+    lea rdi, [rsp + 8]
+    mov rsi, r12
+    call yev_w13_start_attempt
+    cmp rax, -1
+    jne .Lw13_cst_ret
+    mov [rip + yev_w12_last_error], rdx
+    mov rax, -1
+    jmp .Lw13_cst_ret
+.Lw13_cst_noaddr:
+    mov qword ptr [rip + yev_w12_last_error], 2
+    mov rax, -1
+    jmp .Lw13_cst_ret
+.Lw13_cst_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    mov rax, -1
+.Lw13_cst_ret:
+    add rsp, 552
+    pop r12
+    pop rbx
+    ret
+
+# sock_connect_result: 0 = connected (blocking mode
+# restored), 1 = still connecting, negative = -errno.
+    .globl yev_rt_sock_connect_result
+yev_rt_sock_connect_result:
+    push rbx
+    sub rsp, 24
+    mov rbx, rdi
+    mov rsi, 2
+    mov rdx, -1
+    xor ecx, ecx
+    call yev_w13_poll2
+    cmp rax, -1
+    je .Lw13_cr_poll_err
+    test rax, rax
+    jz .Lw13_cr_progress
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 4
+    mov rax, 55
+    mov rdi, rbx
+    mov rsi, 1
+    mov rdx, 4
+    mov r10, rsp
+    lea r8, [rsp + 8]
+    syscall
+    test rax, rax
+    jnz .Lw13_cr_err
+    cmp dword ptr [rsp], 0
+    jne .Lw13_cr_so_err
+    mov rdi, rbx
+    xor esi, esi
+    call yev_w13_set_nonblocking
+    xor eax, eax
+    jmp .Lw13_cr_ret
+.Lw13_cr_progress:
+    mov rax, 1
+    jmp .Lw13_cr_ret
+.Lw13_cr_so_err:
+    mov eax, [rsp]
+    mov [rip + yev_w12_last_error], rax
+    neg rax
+    jmp .Lw13_cr_ret
+.Lw13_cr_err:
+    call yev_w12_set_err
+.Lw13_cr_poll_err:
+    mov rax, [rip + yev_w12_last_error]
+    neg rax
+.Lw13_cr_ret:
+    add rsp, 24
+    pop rbx
+    ret
+
+# tcp_connect_deadline: absolute deadline (time_ms epoch);
+# overall bound via Happy Eyeballs with 250 ms stagger.
+    .globl yev_rt_tcp_connect_deadline
+yev_rt_tcp_connect_deadline:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, rdx
+    call yev_w13_remaining
+    test rax, rax
+    jz .Lw13_cd_expired
+    mov rdx, rax
+    mov rdi, rbx
+    mov rsi, r12
+    mov rcx, 250
+    call yev_w13_dial_happy
+    jmp .Lw13_cd_ret
+.Lw13_cd_expired:
+    mov qword ptr [rip + yev_w12_last_error], 110
+    mov rax, -1
+.Lw13_cd_ret:
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_tcp_accept_deadline
+yev_rt_tcp_accept_deadline:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov rdi, rsi
+    call yev_w13_remaining
+    mov r12, rax
+    mov rsi, rax
+    mov rdi, rbx
+    call yev_rt_tcp_accept_timeout
+    cmp rax, -1
+    jne .Lw13_adl_ret
+    cmp qword ptr [rip + yev_w12_last_error], 110
+    je .Lw13_adl_ret
+    test r12, r12
+    jnz .Lw13_adl_ret
+    mov qword ptr [rip + yev_w12_last_error], 110
+.Lw13_adl_ret:
+    pop r12
+    pop rbx
+    ret
+
+# ---- datagram truncation, scatter/gather, batching ----
+
+# udp_recv_trunc: rdi = fd, rsi = max_bytes -> String of
+# at most max_bytes; udp_last_datagram_len() then holds
+# the datagram's true length (MSG_TRUNC), so truncation
+# is detectable. Records the sender like udp_recv_from.
+    .globl yev_rt_udp_recv_trunc
+yev_rt_udp_recv_trunc:
+    cmp rdi, 0
+    jl .Lw13_ut_empty
+    cmp rsi, 1
+    jl .Lw13_ut_bad
+    cmp rsi, 65536
+    jg .Lw13_ut_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 48
+    mov rbx, rdi
+    mov r13, rsi
+    mov rdi, rsi
+    call yev_rt_alloc_zero
+    mov r12, rax
+.Lw13_ut_again:
+    mov qword ptr [rsp + 32], 28
+    mov rax, 45
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov r10, 32
+    mov r8, rsp
+    lea r9, [rsp + 32]
+    syscall
+    cmp rax, -4
+    je .Lw13_ut_again
+    test rax, rax
+    js .Lw13_ut_err
+    mov [rip + yev_w13_last_dgram], rax
+    mov r14, rax
+    cmp r14, r13
+    jbe .Lw13_ut_len_ok
+    mov r14, r13
+.Lw13_ut_len_ok:
+    mov rdi, rbx
+    mov rsi, rsp
+    call yev_w12_peer_record
+    mov rdi, r12
+    mov rsi, r14
+    call yev_rt_string_from
+    mov r14, rax
+    mov rdi, r12
+    call yev_rt_free
+    mov rax, r14
+    jmp .Lw13_ut_ret
+.Lw13_ut_err:
+    call yev_w12_set_err
+    mov rdi, r12
+    call yev_rt_free
+    call yev_w11_empty_string
+.Lw13_ut_ret:
+    add rsp, 48
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw13_ut_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+.Lw13_ut_empty:
+    jmp yev_w11_empty_string
+
+    .globl yev_rt_udp_last_datagram_len
+yev_rt_udp_last_datagram_len:
+    mov rax, [rip + yev_w13_last_dgram]
+    ret
+
+# build_iovecs: rdi = List<String>, rsi = out iovecs
+# (16 bytes each, cap 64) -> rax = count or -1,
+# rdx = total bytes.
+yev_w13_build_iovecs:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    call yev_w13_list_len
+    cmp rax, 64
+    ja .Lw13_bi_fail
+    mov r13, rax
+    xor r14d, r14d
+    xor ecx, ecx
+.Lw13_bi_loop:
+    cmp rcx, r13
+    jae .Lw13_bi_done
+    mov rdi, rbx
+    mov rsi, rcx
+    push rcx
+    call yev_w13_list_get
+    mov rdi, rax
+    call yev_w13_str
+    pop rcx
+    lea r8, [rcx * 2]
+    shl r8, 3
+    mov [r12 + r8], rax
+    mov [r12 + r8 + 8], rdx
+    add r14, rdx
+    inc rcx
+    jmp .Lw13_bi_loop
+.Lw13_bi_done:
+    mov rax, r13
+    mov rdx, r14
+    jmp .Lw13_bi_ret
+.Lw13_bi_fail:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    mov rax, -1
+    xor edx, edx
+.Lw13_bi_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# tcp_send_parts: writev over up to 64 parts; returns
+# total bytes written, or -1 when nothing was written
+# and an error occurred (errno recorded).
+    .globl yev_rt_tcp_send_parts
+yev_rt_tcp_send_parts:
+    cmp rdi, 0
+    jl .Lw13_tsp_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1048
+    mov rbx, rdi
+    mov rdi, rsi
+    lea rsi, [rsp + 8]
+    call yev_w13_build_iovecs
+    cmp rax, -1
+    je .Lw13_tsp_fail
+    mov r12, rax
+    mov r13, rdx
+    xor r14d, r14d
+    xor r15d, r15d
+.Lw13_tsp_loop:
+    cmp r14, r13
+    jae .Lw13_tsp_done
+    cmp r15, r12
+    jae .Lw13_tsp_done
+    mov rax, 20
+    mov rdi, rbx
+    lea rsi, [rsp + r15 * 8 + 8]
+    lea rsi, [rsi + r15 * 8]
+    mov rdx, r12
+    sub rdx, r15
+    syscall
+    cmp rax, -4
+    je .Lw13_tsp_loop
+    test rax, rax
+    js .Lw13_tsp_err
+    jz .Lw13_tsp_done
+    add r14, rax
+    # consume rax bytes from the iovec array
+    mov rcx, rax
+.Lw13_tsp_consume:
+    test rcx, rcx
+    jz .Lw13_tsp_loop
+    lea r8, [r15 * 2]
+    shl r8, 3
+    mov rax, [rsp + r8 + 16]
+    cmp rcx, rax
+    jb .Lw13_tsp_partial
+    sub rcx, rax
+    inc r15
+    jmp .Lw13_tsp_consume
+.Lw13_tsp_partial:
+    add [rsp + r8 + 8], rcx
+    sub [rsp + r8 + 16], rcx
+    jmp .Lw13_tsp_loop
+.Lw13_tsp_err:
+    call yev_w12_set_err
+    test r14, r14
+    jnz .Lw13_tsp_done
+    mov rax, -1
+    jmp .Lw13_tsp_ret
+.Lw13_tsp_done:
+    mov rax, r14
+    jmp .Lw13_tsp_ret
+.Lw13_tsp_fail:
+    mov rax, -1
+.Lw13_tsp_ret:
+    add rsp, 1048
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw13_tsp_bad:
+    mov rax, -1
+    ret
+
+# udp_send_parts: one datagram from up to 64 parts
+# (sendmsg on a connected socket) -> Bool.
+    .globl yev_rt_udp_send_parts
+yev_rt_udp_send_parts:
+    cmp rdi, 0
+    jl .Lw13_usp_fail
+    push rbx
+    push r12
+    push r13
+    sub rsp, 1128
+    mov rbx, rdi
+    mov rdi, rsi
+    lea rsi, [rsp + 64]
+    call yev_w13_build_iovecs
+    cmp rax, -1
+    je .Lw13_usp_no
+    mov r12, rax
+    mov r13, rdx
+    mov rdi, rsp
+    mov rsi, 56
+    call yev_w12_memzero
+    lea rax, [rsp + 64]
+    mov [rsp + 16], rax
+    mov [rsp + 24], r12
+.Lw13_usp_again:
+    mov rax, 46
+    mov rdi, rbx
+    mov rsi, rsp
+    xor edx, edx
+    syscall
+    cmp rax, -4
+    je .Lw13_usp_again
+    cmp rax, r13
+    jne .Lw13_usp_err
+    mov rax, 1
+    jmp .Lw13_usp_ret
+.Lw13_usp_err:
+    test rax, rax
+    jns .Lw13_usp_no
+    call yev_w12_set_err
+.Lw13_usp_no:
+    xor eax, eax
+.Lw13_usp_ret:
+    add rsp, 1128
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw13_usp_fail:
+    xor eax, eax
+    ret
+
+# udp_send_batch: sendmmsg of up to 64 datagrams on a
+# connected socket -> count sent or -1.
+    .globl yev_rt_udp_send_batch
+yev_rt_udp_send_batch:
+    cmp rdi, 0
+    jl .Lw13_usb_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, r12
+    call yev_w13_list_len
+    cmp rax, 64
+    ja .Lw13_usb_bad2
+    test rax, rax
+    jz .Lw13_usb_zero
+    mov r13, rax
+    mov edi, 8192
+    call yev_rt_alloc_zero
+    mov r14, rax
+    xor ecx, ecx
+.Lw13_usb_build:
+    cmp rcx, r13
+    jae .Lw13_usb_call
+    mov rdi, r12
+    mov rsi, rcx
+    push rcx
+    call yev_w13_list_get
+    mov rdi, rax
+    call yev_w13_str
+    pop rcx
+    lea r8, [rcx * 8]
+    shl r8, 3
+    lea r9, [r14 + r8]
+    lea r10, [r14 + 4096]
+    lea r10, [r10 + rcx * 8]
+    lea r10, [r10 + rcx * 8]
+    mov [r10], rax
+    mov [r10 + 8], rdx
+    mov [r9 + 16], r10
+    mov qword ptr [r9 + 24], 1
+    inc rcx
+    jmp .Lw13_usb_build
+.Lw13_usb_call:
+    mov rax, 307
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, r13
+    xor r10d, r10d
+    syscall
+    cmp rax, -4
+    je .Lw13_usb_call
+    mov r15, rax
+    test rax, rax
+    jns .Lw13_usb_free
+    call yev_w12_set_err
+    mov r15, -1
+.Lw13_usb_free:
+    mov rdi, r14
+    call yev_rt_free
+    mov rax, r15
+    jmp .Lw13_usb_ret
+.Lw13_usb_zero:
+    xor eax, eax
+    jmp .Lw13_usb_ret
+.Lw13_usb_bad2:
+    mov qword ptr [rip + yev_w12_last_error], 22
+    mov rax, -1
+.Lw13_usb_ret:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw13_usb_bad:
+    mov rax, -1
+    ret
+
+# udp_recv_batch: recvmmsg up to count (1..16) datagrams
+# of at most max_bytes each, waiting for the first
+# (MSG_WAITFORONE) then draining what is available.
+# Returns "len:data;len:data;" (binary-safe; std decodes
+# to List<String>). "" on error/timeout. The recorded
+# peer is the last datagram's sender.
+    .globl yev_rt_udp_recv_batch
+yev_rt_udp_recv_batch:
+    cmp rdi, 0
+    jl .Lw13_urb_empty
+    cmp rsi, 1
+    jl .Lw13_urb_bad
+    cmp rsi, 16
+    jg .Lw13_urb_bad
+    cmp rdx, 1
+    jl .Lw13_urb_bad
+    cmp rdx, 65536
+    jg .Lw13_urb_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    # alloc: msgs 1024 + iovecs 256 + addrs 512 + data
+    mov rax, r12
+    imul rax, r13
+    lea rdi, [rax + 2048]
+    mov [rsp + 40], rdi
+    call yev_rt_alloc_zero
+    mov r14, rax
+    lea r15, [r14 + 2048]
+    xor ecx, ecx
+.Lw13_urb_build:
+    cmp rcx, r12
+    jae .Lw13_urb_call
+    lea r8, [rcx * 8]
+    shl r8, 3
+    lea r9, [r14 + r8]
+    lea r10, [r14 + 1024]
+    lea r10, [r10 + rcx * 8]
+    lea r10, [r10 + rcx * 8]
+    mov rax, rcx
+    imul rax, r13
+    lea rax, [r15 + rax]
+    mov [r10], rax
+    mov [r10 + 8], r13
+    lea rax, [r14 + 1280]
+    lea rax, [rax + rcx * 8]
+    lea rax, [rax + rcx * 8]
+    lea rax, [rax + rcx * 8]
+    lea rax, [rax + rcx * 8]
+    mov [r9], rax
+    mov dword ptr [r9 + 8], 28
+    mov [r9 + 16], r10
+    mov qword ptr [r9 + 24], 1
+    inc rcx
+    jmp .Lw13_urb_build
+.Lw13_urb_call:
+    mov rax, 299
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, r12
+    mov r10, 65536
+    xor r8d, r8d
+    syscall
+    cmp rax, -4
+    je .Lw13_urb_call
+    test rax, rax
+    js .Lw13_urb_err
+    mov [rsp + 48], rax
+    # record last sender
+    dec rax
+    lea r8, [rax * 8]
+    shl r8, 2
+    lea rsi, [r14 + 1280]
+    add rsi, r8
+    mov rdi, rbx
+    call yev_w12_peer_record
+    # output buffer: count * (max + 16)
+    mov rax, r13
+    add rax, 16
+    imul rax, r12
+    mov rdi, rax
+    call yev_rt_alloc_zero
+    mov [rsp + 56], rax
+    mov r15, rax
+    xor ecx, ecx
+.Lw13_urb_encode:
+    cmp rcx, [rsp + 48]
+    jae .Lw13_urb_make
+    lea r8, [rcx * 8]
+    shl r8, 3
+    mov eax, [r14 + r8 + 56]
+    mov [rsp + 32], rcx
+    mov [rsp + 24], rax
+    mov rdi, r15
+    mov rsi, rax
+    call yev_w12_append_dec
+    mov r15, rax
+    mov byte ptr [r15], 58
+    inc r15
+    mov rcx, [rsp + 32]
+    mov rax, rcx
+    imul rax, r13
+    lea rsi, [r14 + 2048]
+    add rsi, rax
+    mov rdi, r15
+    mov rdx, [rsp + 24]
+    cmp rdx, r13
+    jbe .Lw13_urb_copy
+    mov rdx, r13
+.Lw13_urb_copy:
+    push rcx
+    push rdx
+    call yev_w12_memcpy
+    pop rdx
+    pop rcx
+    add r15, rdx
+    mov byte ptr [r15], 59
+    inc r15
+    inc rcx
+    jmp .Lw13_urb_encode
+.Lw13_urb_make:
+    mov rdi, [rsp + 56]
+    mov rsi, r15
+    sub rsi, rdi
+    call yev_rt_string_from
+    mov r15, rax
+    mov rdi, [rsp + 56]
+    call yev_rt_free
+    mov rdi, r14
+    call yev_rt_free
+    mov rax, r15
+    jmp .Lw13_urb_ret
+.Lw13_urb_err:
+    call yev_w12_set_err
+    mov rdi, r14
+    call yev_rt_free
+    call yev_w11_empty_string
+.Lw13_urb_ret:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw13_urb_bad:
+    mov qword ptr [rip + yev_w12_last_error], 22
+.Lw13_urb_empty:
+    jmp yev_w11_empty_string
+
+# ---- tcp_info ----
+
+# append_field: rdi = cursor, rsi = label, rdx = label
+# len, rcx = value -> rax = new cursor ("label=value",
+# caller adds separators).
+yev_w13_append_field:
+    push rbx
+    push r12
+    mov rbx, rcx
+    mov r12, rdx
+    call yev_w12_memcpy
+    lea rdi, [rdi + r12]
+    mov byte ptr [rdi], 61
+    inc rdi
+    mov rsi, rbx
+    call yev_w12_append_dec
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_tcp_info
+yev_rt_tcp_info:
+    cmp rdi, 0
+    jl .Lw13_ti_empty
+    push rbx
+    push r12
+    sub rsp, 776
+    mov rbx, rdi
+    mov qword ptr [rsp + 256], 232
+    mov rax, 55
+    mov rsi, 6
+    mov rdx, 11
+    mov r10, rsp
+    lea r8, [rsp + 256]
+    syscall
+    test rax, rax
+    jnz .Lw13_ti_err
+    lea r12, [rsp + 264]
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_state]
+    mov rdx, 5
+    movzx ecx, byte ptr [rsp]
+    call yev_w13_append_field
+    mov r12, rax
+    # macro-like sequence per field via table walk:
+    # offsets/labels are unrolled for clarity.
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_rtt]
+    mov rdx, 6
+    mov ecx, [rsp + 68]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_rttvar]
+    mov rdx, 9
+    mov ecx, [rsp + 72]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_snd_mss]
+    mov rdx, 7
+    mov ecx, [rsp + 16]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_rcv_mss]
+    mov rdx, 7
+    mov ecx, [rsp + 20]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_cwnd]
+    mov rdx, 8
+    mov ecx, [rsp + 80]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_unacked]
+    mov rdx, 7
+    mov ecx, [rsp + 24]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_retrans]
+    mov rdx, 7
+    mov ecx, [rsp + 36]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_total_retrans]
+    mov rdx, 13
+    mov ecx, [rsp + 100]
+    call yev_w13_append_field
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_bytes_acked]
+    mov rdx, 11
+    mov rcx, [rsp + 120]
+    call yev_w13_append_field64
+    mov r12, rax
+    mov byte ptr [r12], 32
+    inc r12
+    mov rdi, r12
+    lea rsi, [rip + .Lw13_ti_bytes_received]
+    mov rdx, 14
+    mov rcx, [rsp + 128]
+    call yev_w13_append_field64
+    mov r12, rax
+    lea rdi, [rsp + 264]
+    mov rsi, r12
+    sub rsi, rdi
+    call yev_rt_string_from
+    jmp .Lw13_ti_ret
+.Lw13_ti_err:
+    call yev_w12_set_err
+    call yev_w11_empty_string
+.Lw13_ti_ret:
+    add rsp, 776
+    pop r12
+    pop rbx
+    ret
+.Lw13_ti_empty:
+    jmp yev_w11_empty_string
+
+    .section .rodata
+.Lw13_ti_state: .asciz "state"
+.Lw13_ti_rtt: .asciz "rtt_us"
+.Lw13_ti_rttvar: .asciz "rttvar_us"
+.Lw13_ti_snd_mss: .asciz "snd_mss"
+.Lw13_ti_rcv_mss: .asciz "rcv_mss"
+.Lw13_ti_cwnd: .asciz "snd_cwnd"
+.Lw13_ti_unacked: .asciz "unacked"
+.Lw13_ti_retrans: .asciz "retrans"
+.Lw13_ti_total_retrans: .asciz "total_retrans"
+.Lw13_ti_bytes_acked: .asciz "bytes_acked"
+.Lw13_ti_bytes_received: .asciz "bytes_received"
+    .text
+
+# append_dec64: rdi = cursor, rsi = u64 -> rax = cursor.
+yev_w13_append_dec64:
+    push rbx
+    push r12
+    sub rsp, 32
+    mov rbx, rdi
+    mov rax, rsi
+    lea r12, [rsp + 32]
+.Lw13_ad64_loop:
+    xor edx, edx
+    mov rcx, 10
+    div rcx
+    add dl, 48
+    dec r12
+    mov [r12], dl
+    test rax, rax
+    jnz .Lw13_ad64_loop
+    lea rcx, [rsp + 32]
+    sub rcx, r12
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, rcx
+    push rcx
+    call yev_w12_memcpy
+    pop rcx
+    lea rax, [rbx + rcx]
+    add rsp, 32
+    pop r12
+    pop rbx
+    ret
+
+# append_field64: like append_field with a u64 value.
+yev_w13_append_field64:
+    push rbx
+    push r12
+    mov rbx, rcx
+    mov r12, rdx
+    call yev_w12_memcpy
+    lea rdi, [rdi + r12]
+    mov byte ptr [rdi], 61
+    inc rdi
+    mov rsi, rbx
+    call yev_w13_append_dec64
+    pop r12
+    pop rbx
+    ret
+
+# ---- multicast interface / source selection ----
+
+# iface_addr4: rdi = &String iface ("" = any, IPv4
+# literal, hostname, or interface name), rsi = out 4
+# bytes -> rax = 1 ok / 0 fail.
+yev_w13_iface_addr4:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 584
+    mov rbx, rdi
+    mov r12, rsi
+    mov dword ptr [r12], 0
+    call yev_w13_str
+    test rdx, rdx
+    jz .Lw13_ia4_ok
+    mov r13, rax
+    mov [rsp + 560], rdx
+    mov rdi, rax
+    mov rsi, rdx
+    lea rdx, [rsp + 8]
+    call yev_w12_parse_ip
+    cmp rax, 2
+    je .Lw13_ia4_copy_entry
+    test rax, rax
+    jnz .Lw13_ia4_fail
+    mov rdi, rbx
+    lea rsi, [rsp + 48]
+    mov rdx, 2
+    call yev_w12_resolve
+    test rax, rax
+    jnz .Lw13_ia4_copy_list
+    # interface name via SIOCGIFADDR
+    cmp qword ptr [rsp + 560], 15
+    ja .Lw13_ia4_fail
+    mov rax, 41
+    mov rdi, 2
+    mov rsi, 2
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw13_ia4_fail
+    mov [rsp + 568], rax
+    lea rdi, [rsp + 48]
+    mov rsi, 40
+    call yev_w12_memzero
+    lea rdi, [rsp + 48]
+    mov rsi, r13
+    mov rdx, [rsp + 560]
+    call yev_w12_memcpy
+    mov rax, 16
+    mov rdi, [rsp + 568]
+    mov rsi, 35093
+    lea rdx, [rsp + 48]
+    syscall
+    mov r13, rax
+    mov rax, 3
+    mov rdi, [rsp + 568]
+    syscall
+    test r13, r13
+    jnz .Lw13_ia4_fail
+    mov eax, [rsp + 68]
+    mov [r12], eax
+    jmp .Lw13_ia4_ok
+.Lw13_ia4_copy_entry:
+    mov eax, [rsp + 16]
+    mov [r12], eax
+    jmp .Lw13_ia4_ok
+.Lw13_ia4_copy_list:
+    mov eax, [rsp + 56]
+    mov [r12], eax
+.Lw13_ia4_ok:
+    mov rax, 1
+    jmp .Lw13_ia4_ret
+.Lw13_ia4_fail:
+    xor eax, eax
+.Lw13_ia4_ret:
+    add rsp, 584
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# mcast4: rdi = fd, rsi = &String group, rdx = &String
+# iface, rcx = &String source (0 = plain join/leave),
+# r8 = join (1) / leave (0) -> Bool.
+yev_w13_mcast4:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 104
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    cmp rbx, 0
+    jl .Lw13_m4_fail
+    mov rdi, r12
+    call yev_w13_str
+    mov rsi, rdx
+    mov rdi, rax
+    lea rdx, [rsp + 8]
+    call yev_w12_parse_ip
+    cmp rax, 2
+    jne .Lw13_m4_fail
+    movzx eax, byte ptr [rsp + 16]
+    cmp rax, 224
+    jb .Lw13_m4_fail
+    cmp rax, 239
+    ja .Lw13_m4_fail
+    mov eax, [rsp + 16]
+    mov [rsp + 48], eax
+    test r14, r14
+    jz .Lw13_m4_plain_iface
+    mov rdi, r14
+    lea rsi, [rsp + 52]
+    call yev_w13_iface_addr4
+    test rax, rax
+    jz .Lw13_m4_fail
+    mov rdi, r13
+    lea rsi, [rsp + 56]
+    call yev_w13_iface_addr4
+    test rax, rax
+    jz .Lw13_m4_fail
+    cmp dword ptr [rsp + 56], 0
+    je .Lw13_m4_fail
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 39
+    test r15, r15
+    jnz .Lw13_m4_call12
+    mov rdx, 40
+.Lw13_m4_call12:
+    mov rax, 54
+    lea r10, [rsp + 48]
+    mov r8, 12
+    syscall
+    jmp .Lw13_m4_result
+.Lw13_m4_plain_iface:
+    mov rdi, r13
+    lea rsi, [rsp + 52]
+    call yev_w13_iface_addr4
+    test rax, rax
+    jz .Lw13_m4_fail
+.Lw13_m4_plain:
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 35
+    test r15, r15
+    jnz .Lw13_m4_call8
+    mov rdx, 36
+.Lw13_m4_call8:
+    mov rax, 54
+    lea r10, [rsp + 48]
+    mov r8, 8
+    syscall
+.Lw13_m4_result:
+    test rax, rax
+    jnz .Lw13_m4_err
+    mov rax, 1
+    jmp .Lw13_m4_ret
+.Lw13_m4_err:
+    call yev_w12_set_err
+.Lw13_m4_fail:
+    xor eax, eax
+.Lw13_m4_ret:
+    add rsp, 104
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_udp_join_multicast_if
+yev_rt_udp_join_multicast_if:
+    xor ecx, ecx
+    mov r8, 1
+    jmp yev_w13_mcast4
+    .globl yev_rt_udp_leave_multicast_if
+yev_rt_udp_leave_multicast_if:
+    xor ecx, ecx
+    xor r8d, r8d
+    jmp yev_w13_mcast4
+    .globl yev_rt_udp_join_source_multicast
+yev_rt_udp_join_source_multicast:
+    mov r8, 1
+    jmp yev_w13_mcast4
+    .globl yev_rt_udp_leave_source_multicast
+yev_rt_udp_leave_source_multicast:
+    xor r8d, r8d
+    jmp yev_w13_mcast4
+
+# udp_set_multicast_if: IPv4 socket: iface address/name
+# ("" = kernel default). IPv6 socket: iface is a decimal
+# interface index ("" = 0, kernel default).
+    .globl yev_rt_udp_set_multicast_if
+yev_rt_udp_set_multicast_if:
+    push rbx
+    push r12
+    sub rsp, 40
+    mov rbx, rdi
+    mov r12, rsi
+    cmp rbx, 0
+    jl .Lw13_smi_fail
+    mov rdi, rbx
+    call yev_w12_sock_family
+    cmp rax, 10
+    je .Lw13_smi_v6
+    cmp rax, 2
+    jne .Lw13_smi_fail
+    mov rdi, r12
+    lea rsi, [rsp + 8]
+    call yev_w13_iface_addr4
+    test rax, rax
+    jz .Lw13_smi_fail
+    mov rax, 54
+    mov rdi, rbx
+    xor esi, esi
+    mov rdx, 32
+    lea r10, [rsp + 8]
+    mov r8, 4
+    syscall
+    jmp .Lw13_smi_result
+.Lw13_smi_v6:
+    mov rdi, r12
+    call yev_w13_str
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw13_smi_digits:
+    cmp rcx, rdx
+    jae .Lw13_smi_v6_set
+    movzx r9, byte ptr [rax + rcx]
+    cmp r9, 48
+    jb .Lw13_smi_fail
+    cmp r9, 57
+    ja .Lw13_smi_fail
+    sub r9, 48
+    mov r10, 10
+    imul r8, r10
+    add r8, r9
+    inc rcx
+    jmp .Lw13_smi_digits
+.Lw13_smi_v6_set:
+    mov [rsp + 8], r8d
+    mov rax, 54
+    mov rdi, rbx
+    mov rsi, 41
+    mov rdx, 17
+    lea r10, [rsp + 8]
+    mov r8, 4
+    syscall
+.Lw13_smi_result:
+    test rax, rax
+    jnz .Lw13_smi_err
+    mov rax, 1
+    jmp .Lw13_smi_ret
+.Lw13_smi_err:
+    call yev_w12_set_err
+.Lw13_smi_fail:
+    xor eax, eax
+.Lw13_smi_ret:
+    add rsp, 40
+    pop r12
+    pop rbx
+    ret
+
+# mcast6: rdi = fd, rsi = &String group, rdx = ifindex,
+# rcx = join -> Bool.
+yev_w13_mcast6:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 88
+    mov rbx, rdi
+    mov r12, rdx
+    mov r13, rcx
+    cmp rbx, 0
+    jl .Lw13_m6_fail
+    cmp r12, 0
+    jl .Lw13_m6_fail
+    mov rdi, rsi
+    call yev_w13_str
+    mov rsi, rdx
+    mov rdi, rax
+    lea rdx, [rsp + 8]
+    call yev_w12_parse_ip
+    cmp rax, 10
+    jne .Lw13_m6_fail
+    cmp byte ptr [rsp + 16], 255
+    jne .Lw13_m6_fail
+    lea rdi, [rsp + 48]
+    lea rsi, [rsp + 16]
+    mov rdx, 16
+    call yev_w12_memcpy
+    mov [rsp + 64], r12d
+    mov rdi, rbx
+    mov rsi, 41
+    mov rdx, 20
+    test r13, r13
+    jnz .Lw13_m6_call
+    mov rdx, 21
+.Lw13_m6_call:
+    mov rax, 54
+    lea r10, [rsp + 48]
+    mov r8, 20
+    syscall
+    test rax, rax
+    jnz .Lw13_m6_err
+    mov rax, 1
+    jmp .Lw13_m6_ret
+.Lw13_m6_err:
+    call yev_w12_set_err
+.Lw13_m6_fail:
+    xor eax, eax
+.Lw13_m6_ret:
+    add rsp, 88
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_udp_join_multicast6
+yev_rt_udp_join_multicast6:
+    mov rcx, 1
+    jmp yev_w13_mcast6
+    .globl yev_rt_udp_leave_multicast6
+yev_rt_udp_leave_multicast6:
+    xor ecx, ecx
+    jmp yev_w13_mcast6
+
+    .section .bss
+yev_w13_last_dgram: .zero 8
+    .text
+
 # list_dir: rdi=&String path -> Result<List<String>, String>.
 # Entry names only (no "." or ".."), in OS order; Err when the
 # path cannot be opened as a directory or a read fails.

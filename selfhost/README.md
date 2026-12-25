@@ -206,7 +206,10 @@ cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
   البرامج الخاطئة تمر. حدود trait تُفحص وجودًا لا تحققًا،
   واستدلال generics من أشكال مباشرة فقط.
 - أجسام الملفات المستوردة لا يعاد فحصها (تعريفاتها فقط)؛
-  `import "pkg:..."` لا يُحل هنا فأسماؤه مجهولة تدريجيًا.
+  `import "pkg:..."` يُحل هنا كالـcompiler منذ الموجة 13
+  (مسار/workspace/سجل/vendor/HTTP/HTTPS مع تحقق Ed25519)،
+  فالحزمة المفقودة أو المعطوبة أو المزورة خطأ E101، لكن
+  جسم ملف الحزمة نفسه لا يعاد فحصه.
 - الاستعارة بالشكل البسيط أعلاه لا أعمار كاملة؛ الإغلاقات ترى
   نطاقها المحيط ولا تُتتبع نقلات الالتقاط بدقة؛ لا تقييم
   const ولا حدود حجم/تخصيص؛ أول خطأ فقط.
@@ -311,7 +314,8 @@ cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
   `write_file`/`append_file`/`file_exists`/`remove_file`،
   `list_dir`/`is_dir`/`is_symlink`/`make_dir`/`remove_dir`
   (الموجة 12)، `time_ms`/`sleep_ms`،
-  `char_string`/`byte_string`.
+  `char_string`/`byte_string`، و`os_random`/
+  `tcp_connect_timeout` (الموجة 13).
 - الـAssembly المولّد فيه `_start` وruntime خاص به (syscall
   فقط، بلا libc، مخصّص bump على mmap بحجم 1GiB افتراضيًا لا يحرّر؛ رُفع من 256MiB لأن فحص/ترجمة مصادر selfhost نفسها (~260KB) تجاوزها، والصفحات المقيمة هي الملموسة فقط).
   تمثيل القيم خاص بهذا المترجم وليس ABI 0: كل قيمة خانة 8
@@ -358,10 +362,16 @@ imports نسبية عبر الملفات، والعائلة الرقمية كا�
 12، `docs/deepen12-selfhost.md`): imports من نوع
 `import "pkg:name"` تُحل كـStage 0 (تبعيات مسار،
 workspace، سجل محلي/vendor مع yanked وقفل وhashes،
-وHTTP مع cache موثّق؛ HTTPS من cache فقط والحزم
-الموقعة Ed25519 تُرفض برسالة واضحة)، وإصدار AArch64
+وHTTP مع cache موثّق)، وإصدار AArch64
 بـ`compiler --aarch64 file.yev [out.s]` (يُجمَّع بـclang
-ولم يُنفَّذ على عتاد AArch64 هنا).
+ولم يُنفَّذ على عتاد AArch64 هنا). ويدعم (الموجة 13،
+`docs/deepen13-selfhost.md`): جلب HTTPS من السجلات في
+الـcompiler والـchecker عبر `std/https.yev` بتحقق شهادة
+واسم مضيف إلزامي (لا وضع تخطي)، والتحقق من توقيعات
+الحزم Ed25519 (RFC 8032 صارم) مع سياسة
+`YEV_REQUIRE_SIGNATURE`/`YEV_TRUSTED_PUBLIC_KEYS`، وحل
+`pkg:` في الـchecker نفسه (لم يعد تدريجيًا)، وفحص
+شمولية match (E103) داخل الـcompiler.
 
 ما لا يدعمه، بصراحة: generics للـclasses/traits/الطرق
 (الtraits والطرق العامة يرفضها Stage 0 أيضًا) — تُرفض
@@ -385,6 +395,43 @@ workspace، سجل محلي/vendor مع yanked وقفل وhashes،
   (Unit مقابل Int)؛ تساهل معروف.
 - لا تحسينات؛ كل متغير خانة مكدس وتُعاد الخانات بين الكتل
   الشقيقة. الذاكرة لا تُحرّر أبدًا (arena).
+
+## نتائج الموجة الثالثة عشرة: HTTPS وEd25519 وحل pkg في الـchecker وشمولية match (2026-12-25)
+
+المعيار المعلن في `docs/deepen13-selfhost.md`: الـcompiler
+والـchecker الذاتيان يجلبان الحزم من سجلات HTTPS عبر
+`std/https.yev` بتحقق شهادة واسم مضيف إلزامي (ثقة من
+`YEV_REGISTRY_CA_FILE` أو حزمة CA النظام، ورفض إعادة
+التوجيه https→http)، ويتحققان من توقيعات Ed25519 للحزم
+المنشورة (RFC 8032 صارم: ترميز قانوني ورفض المفاتيح صغيرة
+الرتبة وS<L) بتشخيصات Stage 0 وسياسة التوقيع، والـchecker
+يحل `import "pkg:name"` بنفس محلّل الـcompiler (منسوخ
+ومتزامن يدويًا) فالأخطاء E101 عنده أيضًا، والـcompiler
+يفحص شمولية match (E103: variants وBool وتغطية فترات
+Int/Char عبر فجوة surrogates وstruct/tuple catchall،
+والأذرع المحروسة لا تغطي). إصلاحات مُمكِّنة: `meta_join`
+زوجي (كان تربيعيًا وOOM مع رسم https)، ثقوب f-string تحت
+إعادة تسمية النظافة (أي import كان يكسر `f"{x}"`)،
+وbuiltins `os_random`/`tcp_connect_timeout` مع ترجمة
+AArch64 (getrandom وpoll→ppoll). الاختبار التفاضلي
+`scripts/check_deepen13_selfhost.py` ضد سجل HTTPS محلي
+(Python+openssl، بلا شبكة عامة) وحزم موقعة بموقّع RFC
+8032: **174/174 فحصًا ناجحًا** — HTTPS صحيح/CA غير موثوق/
+اسم مضيف خاطئ/تخفيض redirect/cache دون اتصال، توقيع
+صحيح/مزور/جزئي/خوارزمية غير مدعومة/مفتاح صغير الرتبة/
+S≥L، حل pkg في الـchecker، شمولية صحيحة وخاطئة، ونقطة
+ثابتة byte-identical ‏(7,998,106 بايت، أكبر لأن رسم
+https مضمّن) مع جيل ثانٍ يجلب حزمة موقعة عبر HTTPS
+ويرفض match غير شامل ويصدر AArch64. انحدار: موجات 8
+‏(476/476) و9 ‏(428/428) و10 ‏(279/279) و11 ‏(187/187)
+و12 ‏(171/171 دون نقطة ثابتة، مغطاة بالموجة 13)،
+و`cargo test` ‏(78/78). التصنيف صريح: جزئي — لا فصل
+مواصفة مكتمل والعدد يبقى 0/31؛ الباقي القابل للإغلاق:
+حل أسماء مضيفين أعمق من `/etc/hosts`، عناوين IPv6
+للسجلات، فجوات checker التدريجية وأجسام المستوردات،
+فيض parser عند حدود أنماط u64 فوق i64 الأقصى، تنفيذ
+AArch64 على عتاد/محاكاة، ومجموعات تفاضلية أوسع.
+المحظور: classes عامة وتوابعها وYAML/Markdown/Template.
 
 ## نتائج الموجة الثانية عشرة: pkg imports وAArch64 وأنماط مدى Char (2026-12-25)
 

@@ -1300,6 +1300,7 @@ yev_rt_tcp_recv:
     bl recv
     cmp x0, 0
     b.ge .La64_tr_ok
+    bl yev_a64_record_errno
     mov x0, 0
 .La64_tr_ok:
     mov x1, x0
@@ -4309,6 +4310,2333 @@ yev_a64_udp_close_impl:
     ldr x19, [sp, 16]
     ldp x29, x30, [sp], 32
     ret
+
+
+# ---- wave 13 networking remainders (AArch64, over libc;
+# ---- same symbols/semantics as the x86-64 block in
+# ---- docs/deepen13-net.md). Execution proof needs a
+# ---- device/emulator (externally blocked); this is
+# ---- emission + clang assembly verified.
+
+# now_ms: x0 = clock id -> x0 ms
+yev_a64_now_ms:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    add x1, sp, 16
+    bl clock_gettime
+    ldr x0, [sp, 16]
+    mov x1, 1000
+    mul x0, x0, x1
+    ldr x1, [sp, 24]
+    ldr x2, =1000000
+    udiv x1, x1, x2
+    add x0, x0, x1
+    ldp x29, x30, [sp], 48
+    ret
+
+# remaining: x0 = deadline ms -> x0 ms remaining (>=0)
+yev_a64_remaining:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    mov x0, 0
+    bl yev_a64_now_ms
+    sub x0, x19, x0
+    cmp x0, 0
+    b.gt .La64_rem_ok
+    mov x0, 0
+.La64_rem_ok:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_net_clear_error
+yev_rt_net_clear_error:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    bl yev_a64_clear_err
+    mov x0, 0
+    ldp x29, x30, [sp], 16
+    ret
+
+# poll2: x0 fd, x1 events (1 read, 2 write), x2 cancel fd,
+# x3 timeout_ms (-1 forever) -> mask/0/-1 (see x86-64).
+yev_a64_poll2:
+    stp x29, x30, [sp, -96]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov x22, x3
+    cmp x19, 0
+    b.lt .La64_p2_bad
+    cmp x22, -1
+    b.lt .La64_p2_bad
+    mov x0, 1
+    bl yev_a64_now_ms
+    mov x23, x0
+.La64_p2_again:
+    str w19, [sp, 56]
+    and w0, w20, 1
+    and w1, w20, 2
+    lsl w1, w1, 1
+    orr w0, w0, w1
+    strh w0, [sp, 60]
+    strh wzr, [sp, 62]
+    str w21, [sp, 64]
+    mov w0, 1
+    strh w0, [sp, 68]
+    strh wzr, [sp, 70]
+    mov x2, x22
+    cmp x22, 0
+    b.lt .La64_p2_call
+    mov x0, 1
+    bl yev_a64_now_ms
+    sub x0, x0, x23
+    sub x2, x22, x0
+    cmp x2, 0
+    b.ge .La64_p2_call
+    mov x2, 0
+.La64_p2_call:
+    add x0, sp, 56
+    mov x1, 1
+    cmp x21, 0
+    b.lt .La64_p2_nfds
+    mov x1, 2
+.La64_p2_nfds:
+    bl poll
+    cmp x0, 0
+    b.gt .La64_p2_ready
+    b.eq .La64_p2_timeout
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64_p2_again
+    mov x0, -1
+    b .La64_p2_ret
+.La64_p2_timeout:
+    mov x0, 0
+    b .La64_p2_ret
+.La64_p2_ready:
+    mov x0, 0
+    ldrh w1, [sp, 62]
+    tst w1, 1
+    b.eq .La64_p2_w
+    orr x0, x0, 1
+.La64_p2_w:
+    tst w1, 4
+    b.eq .La64_p2_e
+    orr x0, x0, 2
+.La64_p2_e:
+    tst w1, 24
+    b.eq .La64_p2_c
+    orr x0, x0, 4
+.La64_p2_c:
+    cmp x21, 0
+    b.lt .La64_p2_ret
+    ldrh w1, [sp, 70]
+    mov w2, 25
+    tst w1, w2
+    b.eq .La64_p2_ret
+    orr x0, x0, 8
+    b .La64_p2_ret
+.La64_p2_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, -1
+.La64_p2_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 96
+    ret
+
+    .globl yev_rt_sock_poll
+yev_rt_sock_poll:
+    mov x3, x2
+    mov x2, -1
+    b yev_a64_poll2
+    .globl yev_rt_sock_poll_cancel
+yev_rt_sock_poll_cancel:
+    b yev_a64_poll2
+
+    .globl yev_rt_net_cancel_new
+yev_rt_net_cancel_new:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    mov x0, 0
+    mov x1, 2048
+    bl eventfd
+    cmp x0, 0
+    b.ge .La64_cn_ret
+    bl yev_a64_record_errno
+    mov x0, -1
+.La64_cn_ret:
+    ldp x29, x30, [sp], 16
+    ret
+
+    .globl yev_rt_net_cancel_signal
+yev_rt_net_cancel_signal:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_cs_fail
+    mov x1, 1
+    str x1, [sp, 16]
+    add x1, sp, 16
+    mov x2, 8
+    bl write
+    cmp x0, 8
+    b.eq .La64_cs_ok
+    bl yev_a64_record_errno
+    cmp x0, 11
+    b.eq .La64_cs_ok
+.La64_cs_fail:
+    mov x0, 0
+    b .La64_cs_ret
+.La64_cs_ok:
+    mov x0, 1
+.La64_cs_ret:
+    ldp x29, x30, [sp], 32
+    ret
+
+yev_a64_set_nonblocking:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    cmp x19, 0
+    b.lt .La64_nb_fail
+    mov x1, 3
+    mov x2, 0
+    bl fcntl
+    cmp x0, 0
+    b.lt .La64_nb_err
+    cbz x20, .La64_nb_clear
+    orr x0, x0, 2048
+    b .La64_nb_set
+.La64_nb_clear:
+    mov x1, 2048
+    bic x0, x0, x1
+.La64_nb_set:
+    mov x2, x0
+    mov x0, x19
+    mov x1, 4
+    bl fcntl
+    cmp x0, 0
+    b.lt .La64_nb_err
+    mov x0, 1
+    b .La64_nb_ret
+.La64_nb_err:
+    bl yev_a64_record_errno
+.La64_nb_fail:
+    mov x0, 0
+.La64_nb_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_sock_set_nonblocking
+yev_rt_sock_set_nonblocking:
+    b yev_a64_set_nonblocking
+
+    .globl yev_rt_sock_get_nonblocking
+yev_rt_sock_get_nonblocking:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_gnb_fail
+    mov x1, 3
+    mov x2, 0
+    bl fcntl
+    cmp x0, 0
+    b.lt .La64_gnb_err
+    tst x0, 2048
+    cset x0, ne
+    b .La64_gnb_ret
+.La64_gnb_err:
+    bl yev_a64_record_errno
+.La64_gnb_fail:
+    mov x0, -1
+.La64_gnb_ret:
+    ldp x29, x30, [sp], 16
+    ret
+
+# set_deadline_opt: x0 fd, x1 opt, x2 deadline -> Bool
+yev_a64_set_deadline_opt:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    cmp x2, 0
+    b.lt .La64_sdo_fail
+    b.eq .La64_sdo_clear
+    mov x0, x2
+    bl yev_a64_remaining
+    cbnz x0, .La64_sdo_set
+    mov x0, 1
+.La64_sdo_set:
+    mov x2, x0
+    mov x0, x19
+    mov x1, x20
+    bl yev_a64_set_timeout_opt
+    b .La64_sdo_ret
+.La64_sdo_clear:
+    mov x0, x19
+    mov x1, x20
+    mov x2, 0
+    bl yev_a64_set_timeout_opt
+    b .La64_sdo_ret
+.La64_sdo_fail:
+    mov x0, 0
+.La64_sdo_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_sock_set_read_deadline
+yev_rt_sock_set_read_deadline:
+    mov x2, x1
+    mov x1, 20
+    b yev_a64_set_deadline_opt
+    .globl yev_rt_sock_set_write_deadline
+yev_rt_sock_set_write_deadline:
+    mov x2, x1
+    mov x1, 21
+    b yev_a64_set_deadline_opt
+    .globl yev_rt_sock_family
+yev_rt_sock_family:
+    b yev_a64_sock_family
+    .globl yev_rt_sock_set_reuseport
+yev_rt_sock_set_reuseport:
+    mov x3, x1
+    mov x1, 1
+    mov x2, 15
+    b yev_a64_bool_opt
+    .globl yev_rt_sock_get_reuseport
+yev_rt_sock_get_reuseport:
+    mov x1, 1
+    mov x2, 15
+    b yev_a64_get_opt
+    .globl yev_rt_sock_set_v6only
+yev_rt_sock_set_v6only:
+    mov x3, x1
+    mov x1, 41
+    mov x2, 26
+    b yev_a64_bool_opt
+    .globl yev_rt_sock_get_v6only
+yev_rt_sock_get_v6only:
+    mov x1, 41
+    mov x2, 26
+    b yev_a64_get_opt
+    .globl yev_rt_tcp_set_quickack
+yev_rt_tcp_set_quickack:
+    mov x3, x1
+    mov x1, 6
+    mov x2, 12
+    b yev_a64_bool_opt
+    .globl yev_rt_tcp_get_quickack
+yev_rt_tcp_get_quickack:
+    mov x1, 6
+    mov x2, 12
+    b yev_a64_get_opt
+    .globl yev_rt_tcp_set_cork
+yev_rt_tcp_set_cork:
+    mov x3, x1
+    mov x1, 6
+    mov x2, 3
+    b yev_a64_bool_opt
+
+    .globl yev_rt_sock_set_linger
+yev_rt_sock_set_linger:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_lg_fail
+    cmp x1, 0
+    b.lt .La64_lg_fail
+    cmp x1, 1
+    b.gt .La64_lg_fail
+    cmp x2, 0
+    b.lt .La64_lg_fail
+    str w1, [sp, 16]
+    str w2, [sp, 20]
+    mov x1, 1
+    mov x2, 13
+    add x3, sp, 16
+    mov x4, 8
+    bl setsockopt
+    cbnz w0, .La64_lg_err
+    mov x0, 1
+    b .La64_lg_ret
+.La64_lg_err:
+    bl yev_a64_record_errno
+.La64_lg_fail:
+    mov x0, 0
+.La64_lg_ret:
+    ldp x29, x30, [sp], 32
+    ret
+
+    .globl yev_rt_sock_get_linger
+yev_rt_sock_get_linger:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_gl_fail
+    str xzr, [sp, 16]
+    mov x1, 8
+    str x1, [sp, 24]
+    mov x1, 1
+    mov x2, 13
+    add x3, sp, 16
+    add x4, sp, 24
+    bl getsockopt
+    cbnz w0, .La64_gl_err
+    ldr w0, [sp, 16]
+    cbz w0, .La64_gl_off
+    ldr w0, [sp, 20]
+    b .La64_gl_ret
+.La64_gl_off:
+    mov x0, -2
+    b .La64_gl_ret
+.La64_gl_err:
+    bl yev_a64_record_errno
+.La64_gl_fail:
+    mov x0, -1
+.La64_gl_ret:
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_udp_shutdown
+yev_rt_udp_shutdown:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_us_fail
+    cmp x1, 0
+    b.lt .La64_us_fail
+    cmp x1, 2
+    b.gt .La64_us_fail
+    bl shutdown
+    cbnz w0, .La64_us_err
+    mov x0, 1
+    b .La64_us_ret
+.La64_us_err:
+    bl yev_a64_record_errno
+.La64_us_fail:
+    mov x0, 0
+.La64_us_ret:
+    ldp x29, x30, [sp], 16
+    ret
+
+# start_attempt: x0 addrinfo node -> x0 fd or -1,
+# x1 = 1 connected / 0 in progress / errno on failure.
+yev_a64_start_attempt:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    ldr w0, [x19, 4]
+    ldr w1, [x19, 8]
+    ldr w2, [x19, 12]
+    bl socket
+    cmp x0, 0
+    b.lt .La64_sa_err
+    mov x20, x0
+    mov x1, 1
+    bl yev_a64_set_nonblocking
+    cbz x0, .La64_sa_close_err
+    mov x0, x20
+    ldr x1, [x19, 24]
+    ldr w2, [x19, 16]
+    bl connect
+    cbz w0, .La64_sa_connected
+    bl yev_a64_record_errno
+    cmp x0, 115
+    b.eq .La64_sa_progress
+    mov x1, x0
+    mov x0, x20
+    bl close
+    mov x0, -1
+    b .La64_sa_ret
+.La64_sa_connected:
+    mov x0, x20
+    mov x1, 1
+    b .La64_sa_ret
+.La64_sa_progress:
+    mov x0, x20
+    mov x1, 0
+    b .La64_sa_ret
+.La64_sa_close_err:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    ldr x1, [x0]
+    mov x0, x20
+    bl close
+    mov x0, -1
+    b .La64_sa_ret
+.La64_sa_err:
+    bl yev_a64_record_errno
+    mov x1, x0
+    mov x0, -1
+.La64_sa_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 64
+    ret
+
+# dial_happy: x0 &String host, x1 port, x2 timeout_ms,
+# x3 delay_ms -> fd or -1 (see x86-64 semantics).
+yev_a64_dial_happy:
+    sub sp, sp, 912
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 864]
+    str x20, [sp, 872]
+    str x21, [sp, 880]
+    str x22, [sp, 888]
+    str x23, [sp, 896]
+    mov x19, x0
+    str x1, [sp, 856]
+    str x2, [sp, 840]
+    str x3, [sp, 848]
+    cmp x1, 0
+    b.lt .La64_dh_bad
+    mov x0, 65535
+    cmp x1, x0
+    b.gt .La64_dh_bad
+    cmp x2, 0
+    b.lt .La64_dh_bad
+    cmp x3, 0
+    b.lt .La64_dh_bad
+    bl yev_a64_clear_err
+    mov x0, x19
+    ldr x1, [sp, 856]
+    mov x2, 0
+    mov x3, 1
+    mov x4, 0
+    bl yev_a64_resolve
+    cbz x0, .La64_dh_noaddr
+    mov x22, x0
+    mov x20, 0
+    mov x21, x0
+.La64_dh_collect:
+    cbz x21, .La64_dh_collected
+    cmp x20, 16
+    b.hs .La64_dh_collected
+    add x0, sp, 16
+    str x21, [x0, x20, lsl 3]
+    add x20, x20, 1
+    ldr x21, [x21, 40]
+    b .La64_dh_collect
+.La64_dh_collected:
+    str x20, [sp, 784]
+    // interleave order by family
+    mov x21, 0
+.La64_dh_order:
+    cmp x21, x20
+    b.hs .La64_dh_order_done
+    add x0, sp, 16
+    ldr x0, [x0]
+    ldr w0, [x0, 4]
+    tst x21, 1
+    b.eq .La64_dh_want
+    mov x1, 12
+    sub x0, x1, x0
+.La64_dh_want:
+    str x0, [sp, 816]
+    mov x22, 0
+    mov x23, -1
+.La64_dh_scan:
+    cmp x22, x20
+    b.hs .La64_dh_scanned
+    add x0, sp, 16
+    ldr x0, [x0, x22, lsl 3]
+    ldr w0, [x0, 4]
+    ldr x1, [sp, 816]
+    cmp x0, x1
+    b.ne .La64_dh_scan_next
+    mov x1, 0
+.La64_dh_used:
+    cmp x1, x21
+    b.hs .La64_dh_free
+    add x2, sp, 144
+    ldr x2, [x2, x1, lsl 3]
+    cmp x2, x22
+    b.eq .La64_dh_scan_next
+    add x1, x1, 1
+    b .La64_dh_used
+.La64_dh_free:
+    mov x23, x22
+    b .La64_dh_scanned
+.La64_dh_scan_next:
+    add x22, x22, 1
+    b .La64_dh_scan
+.La64_dh_scanned:
+    cmp x23, -1
+    b.ne .La64_dh_store
+    mov x22, 0
+.La64_dh_any:
+    cmp x22, x20
+    b.hs .La64_dh_order_done
+    mov x1, 0
+.La64_dh_any_used:
+    cmp x1, x21
+    b.hs .La64_dh_any_free
+    add x2, sp, 144
+    ldr x2, [x2, x1, lsl 3]
+    cmp x2, x22
+    b.eq .La64_dh_any_next
+    add x1, x1, 1
+    b .La64_dh_any_used
+.La64_dh_any_free:
+    mov x23, x22
+    b .La64_dh_store
+.La64_dh_any_next:
+    add x22, x22, 1
+    b .La64_dh_any
+.La64_dh_store:
+    add x0, sp, 144
+    str x23, [x0, x21, lsl 3]
+    add x0, sp, 272
+    mov x1, -1
+    str x1, [x0, x21, lsl 3]
+    add x0, sp, 400
+    str xzr, [x0, x21, lsl 3]
+    add x21, x21, 1
+    b .La64_dh_order
+.La64_dh_order_done:
+    str xzr, [sp, 792]
+    str xzr, [sp, 816]
+    mov x0, 1
+    bl yev_a64_now_ms
+    str x0, [sp, 808]
+    str xzr, [sp, 800]
+    ldr x1, [sp, 840]
+    cbz x1, .La64_dh_loop
+    add x0, x0, x1
+    str x0, [sp, 800]
+.La64_dh_loop:
+    mov x0, 1
+    bl yev_a64_now_ms
+    str x0, [sp, 824]
+    ldr x1, [sp, 800]
+    cbz x1, .La64_dh_start_due
+    cmp x0, x1
+    b.hs .La64_dh_deadline
+.La64_dh_start_due:
+    ldr x21, [sp, 792]
+    ldr x0, [sp, 784]
+    cmp x21, x0
+    b.hs .La64_dh_poll_setup
+    ldr x0, [sp, 824]
+    ldr x1, [sp, 808]
+    cmp x0, x1
+    b.lo .La64_dh_poll_setup
+    add x0, sp, 144
+    ldr x0, [x0, x21, lsl 3]
+    add x1, sp, 16
+    ldr x0, [x1, x0, lsl 3]
+    bl yev_a64_start_attempt
+    add x2, sp, 792
+    ldr x3, [x2]
+    add x3, x3, 1
+    str x3, [x2]
+    cmp x0, -1
+    b.eq .La64_dh_start_failed
+    add x2, sp, 272
+    str x0, [x2, x21, lsl 3]
+    cbnz x1, .La64_dh_success
+    add x2, sp, 400
+    mov x3, 1
+    str x3, [x2, x21, lsl 3]
+    b .La64_dh_after_start
+.La64_dh_start_failed:
+    str x1, [sp, 816]
+    add x2, sp, 400
+    mov x3, 2
+    str x3, [x2, x21, lsl 3]
+.La64_dh_after_start:
+    ldr x0, [sp, 824]
+    ldr x1, [sp, 848]
+    add x0, x0, x1
+    str x0, [sp, 808]
+    b .La64_dh_start_due
+.La64_dh_poll_setup:
+    mov x21, 0
+    mov x22, 0
+.La64_dh_build:
+    ldr x0, [sp, 792]
+    cmp x21, x0
+    b.hs .La64_dh_built
+    add x0, sp, 400
+    ldr x0, [x0, x21, lsl 3]
+    cmp x0, 1
+    b.ne .La64_dh_build_next
+    add x0, sp, 272
+    ldr x0, [x0, x21, lsl 3]
+    add x1, sp, 528
+    add x1, x1, x22, lsl 3
+    str w0, [x1]
+    mov w0, 4
+    strh w0, [x1, 4]
+    strh wzr, [x1, 6]
+    add x1, sp, 656
+    str x21, [x1, x22, lsl 3]
+    add x22, x22, 1
+.La64_dh_build_next:
+    add x21, x21, 1
+    b .La64_dh_build
+.La64_dh_built:
+    cbnz x22, .La64_dh_poll
+    ldr x0, [sp, 792]
+    ldr x1, [sp, 784]
+    cmp x0, x1
+    b.hs .La64_dh_all_failed
+    ldr x2, [sp, 808]
+    ldr x0, [sp, 824]
+    sub x2, x2, x0
+    cmp x2, 0
+    b.le .La64_dh_loop
+    ldr x1, [sp, 800]
+    cbz x1, .La64_dh_sleep
+    sub x1, x1, x0
+    cmp x2, x1
+    b.ls .La64_dh_sleep
+    mov x2, x1
+.La64_dh_sleep:
+    mov x0, 0
+    mov x1, 0
+    bl poll
+    b .La64_dh_loop
+.La64_dh_poll:
+    str x22, [sp, 832]
+    mov x2, -1
+    ldr x0, [sp, 792]
+    ldr x1, [sp, 784]
+    cmp x0, x1
+    b.hs .La64_dh_slice_deadline
+    ldr x2, [sp, 808]
+    ldr x0, [sp, 824]
+    sub x2, x2, x0
+    cmp x2, 0
+    b.ge .La64_dh_slice_deadline
+    mov x2, 0
+.La64_dh_slice_deadline:
+    ldr x1, [sp, 800]
+    cbz x1, .La64_dh_do_poll
+    ldr x0, [sp, 824]
+    sub x1, x1, x0
+    cmp x2, -1
+    b.eq .La64_dh_slice_set
+    cmp x2, x1
+    b.ls .La64_dh_do_poll
+.La64_dh_slice_set:
+    mov x2, x1
+.La64_dh_do_poll:
+    cmp x2, 0
+    b.ge .La64_dh_poll_call
+    mov x2, 0
+.La64_dh_poll_call:
+    add x0, sp, 528
+    ldr x1, [sp, 832]
+    bl poll
+    cmp x0, 0
+    b.gt .La64_dh_revents_init
+    b.eq .La64_dh_loop
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64_dh_loop
+    str x0, [sp, 816]
+    b .La64_dh_fail_close
+.La64_dh_revents_init:
+    mov x21, 0
+.La64_dh_revents:
+    ldr x0, [sp, 832]
+    cmp x21, x0
+    b.hs .La64_dh_loop
+    add x0, sp, 528
+    add x0, x0, x21, lsl 3
+    ldrh w0, [x0, 6]
+    cbz w0, .La64_dh_revents_next
+    add x0, sp, 656
+    ldr x22, [x0, x21, lsl 3]
+    str xzr, [sp, 816]
+    mov x0, 4
+    str x0, [sp, 824]
+    add x0, sp, 272
+    ldr x0, [x0, x22, lsl 3]
+    mov x1, 1
+    mov x2, 4
+    add x3, sp, 816
+    add x4, sp, 824
+    bl getsockopt
+    cbnz w0, .La64_dh_attempt_err
+    ldr w0, [sp, 816]
+    cbz w0, .La64_dh_attempt_success
+    str x0, [sp, 816]
+    b .La64_dh_attempt_failed
+.La64_dh_attempt_err:
+    bl yev_a64_record_errno
+    str x0, [sp, 816]
+.La64_dh_attempt_failed:
+    add x0, sp, 272
+    ldr x0, [x0, x22, lsl 3]
+    bl close
+    add x0, sp, 272
+    mov x1, -1
+    str x1, [x0, x22, lsl 3]
+    add x0, sp, 400
+    mov x1, 2
+    str x1, [x0, x22, lsl 3]
+    b .La64_dh_revents_next
+.La64_dh_attempt_success:
+    mov x21, x22
+    b .La64_dh_success
+.La64_dh_revents_next:
+    add x21, x21, 1
+    b .La64_dh_revents
+.La64_dh_success:
+    add x0, sp, 272
+    ldr x23, [x0, x21, lsl 3]
+    mov x1, -1
+    str x1, [x0, x21, lsl 3]
+    mov x21, 0
+.La64_dh_close_others:
+    ldr x0, [sp, 784]
+    cmp x21, x0
+    b.hs .La64_dh_restore
+    add x0, sp, 272
+    ldr x0, [x0, x21, lsl 3]
+    cmp x0, -1
+    b.eq .La64_dh_close_next
+    bl close
+.La64_dh_close_next:
+    add x21, x21, 1
+    b .La64_dh_close_others
+.La64_dh_restore:
+    // freeaddrinfo needs the head pointer; it was kept
+    // in the first collected node slot order array base
+    // is not the head, so resolve head is nodes[0].
+    add x0, sp, 16
+    ldr x0, [x0]
+    bl freeaddrinfo
+    mov x0, x23
+    mov x1, 0
+    bl yev_a64_set_nonblocking
+    mov x0, x23
+    b .La64_dh_ret
+.La64_dh_deadline:
+    mov x0, 110
+    str x0, [sp, 816]
+    b .La64_dh_fail_close
+.La64_dh_all_failed:
+    ldr x0, [sp, 816]
+    cbnz x0, .La64_dh_fail_close
+    mov x0, 111
+    str x0, [sp, 816]
+.La64_dh_fail_close:
+    mov x21, 0
+.La64_dh_fail_loop:
+    ldr x0, [sp, 784]
+    cmp x21, x0
+    b.hs .La64_dh_fail_done
+    add x0, sp, 272
+    ldr x0, [x0, x21, lsl 3]
+    cmp x0, -1
+    b.eq .La64_dh_fail_next
+    bl close
+.La64_dh_fail_next:
+    add x21, x21, 1
+    b .La64_dh_fail_loop
+.La64_dh_fail_done:
+    add x0, sp, 16
+    ldr x0, [x0]
+    bl freeaddrinfo
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    ldr x1, [sp, 816]
+    str x1, [x0]
+    mov x0, -1
+    b .La64_dh_ret
+.La64_dh_noaddr:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 2
+    str x1, [x0]
+    mov x0, -1
+    b .La64_dh_ret
+.La64_dh_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, -1
+.La64_dh_ret:
+    ldr x19, [sp, 864]
+    ldr x20, [sp, 872]
+    ldr x21, [sp, 880]
+    ldr x22, [sp, 888]
+    ldr x23, [sp, 896]
+    ldp x29, x30, [sp]
+    add sp, sp, 912
+    ret
+
+    .globl yev_rt_tcp_connect_happy
+yev_rt_tcp_connect_happy:
+    b yev_a64_dial_happy
+
+    .globl yev_rt_tcp_connect_start
+yev_rt_tcp_connect_start:
+    stp x29, x30, [sp, -80]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    cmp x20, 0
+    b.lt .La64_cst_bad
+    mov x0, 65535
+    cmp x20, x0
+    b.gt .La64_cst_bad
+    bl yev_a64_clear_err
+    mov x0, x19
+    mov x1, x20
+    mov x2, 0
+    mov x3, 1
+    mov x4, 0
+    bl yev_a64_resolve
+    cbz x0, .La64_cst_noaddr
+    str x0, [sp, 32]
+    bl yev_a64_start_attempt
+    str x0, [sp, 40]
+    str x1, [sp, 48]
+    ldr x0, [sp, 32]
+    bl freeaddrinfo
+    ldr x0, [sp, 40]
+    cmp x0, -1
+    b.ne .La64_cst_ret
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    ldr x1, [sp, 48]
+    str x1, [x0]
+    mov x0, -1
+    b .La64_cst_ret
+.La64_cst_noaddr:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 2
+    str x1, [x0]
+    mov x0, -1
+    b .La64_cst_ret
+.La64_cst_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, -1
+.La64_cst_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 80
+    ret
+
+    .globl yev_rt_sock_connect_result
+yev_rt_sock_connect_result:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    mov x1, 2
+    mov x2, -1
+    mov x3, 0
+    bl yev_a64_poll2
+    cmp x0, -1
+    b.eq .La64_cr_poll_err
+    cbz x0, .La64_cr_progress
+    str xzr, [sp, 24]
+    mov x0, 4
+    str x0, [sp, 32]
+    mov x0, x19
+    mov x1, 1
+    mov x2, 4
+    add x3, sp, 24
+    add x4, sp, 32
+    bl getsockopt
+    cbnz w0, .La64_cr_err
+    ldr w0, [sp, 24]
+    cbnz w0, .La64_cr_so_err
+    mov x0, x19
+    mov x1, 0
+    bl yev_a64_set_nonblocking
+    mov x0, 0
+    b .La64_cr_ret
+.La64_cr_progress:
+    mov x0, 1
+    b .La64_cr_ret
+.La64_cr_so_err:
+    adrp x1, yev_w12_last_error
+    add x1, x1, :lo12:yev_w12_last_error
+    str x0, [x1]
+    neg x0, x0
+    b .La64_cr_ret
+.La64_cr_err:
+    bl yev_a64_record_errno
+.La64_cr_poll_err:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    ldr x0, [x0]
+    neg x0, x0
+.La64_cr_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 64
+    ret
+
+    .globl yev_rt_tcp_connect_deadline
+yev_rt_tcp_connect_deadline:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    mov x0, x2
+    bl yev_a64_remaining
+    cbz x0, .La64_cd_expired
+    mov x2, x0
+    mov x0, x19
+    mov x1, x20
+    mov x3, 250
+    bl yev_a64_dial_happy
+    b .La64_cd_ret
+.La64_cd_expired:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 110
+    str x1, [x0]
+    mov x0, -1
+.La64_cd_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_tcp_accept_deadline
+yev_rt_tcp_accept_deadline:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x0, x1
+    bl yev_a64_remaining
+    mov x20, x0
+    mov x1, x0
+    mov x0, x19
+    bl yev_rt_tcp_accept_timeout
+    cmp x0, -1
+    b.ne .La64_adl_ret
+    adrp x1, yev_w12_last_error
+    add x1, x1, :lo12:yev_w12_last_error
+    ldr x2, [x1]
+    cmp x2, 110
+    b.eq .La64_adl_ret
+    cbnz x20, .La64_adl_ret
+    mov x2, 110
+    str x2, [x1]
+.La64_adl_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+# ---- datagram truncation, scatter/gather, batching ----
+
+    .globl yev_rt_udp_recv_trunc
+yev_rt_udp_recv_trunc:
+    stp x29, x30, [sp, -96]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    mov x19, x0
+    mov x20, x1
+    cmp x19, 0
+    b.lt .La64_ut_empty
+    cmp x20, 1
+    b.lt .La64_ut_bad
+    mov x0, 65536
+    cmp x20, x0
+    b.gt .La64_ut_bad
+    mov x0, x20
+    bl malloc
+    cbz x0, .La64_ut_empty
+    mov x21, x0
+.La64_ut_again:
+    mov x0, 28
+    str x0, [sp, 80]
+    mov x0, x19
+    mov x1, x21
+    mov x2, x20
+    mov x3, 32
+    add x4, sp, 48
+    add x5, sp, 80
+    bl recvfrom
+    cmp x0, 0
+    b.ge .La64_ut_got
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64_ut_again
+    mov x0, x21
+    bl free
+    bl yev_w11_empty_string
+    b .La64_ut_ret
+.La64_ut_got:
+    adrp x1, yev_a64_last_dgram
+    add x1, x1, :lo12:yev_a64_last_dgram
+    str x0, [x1]
+    mov x22, x0
+    cmp x22, x20
+    b.ls .La64_ut_len_ok
+    mov x22, x20
+.La64_ut_len_ok:
+    mov x0, x19
+    add x1, sp, 48
+    bl yev_a64_peer_record
+    mov x0, x21
+    mov x1, x22
+    bl yev_rt_string_from
+    mov x22, x0
+    mov x0, x21
+    bl free
+    mov x0, x22
+    b .La64_ut_ret
+.La64_ut_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+.La64_ut_empty:
+    bl yev_w11_empty_string
+.La64_ut_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 96
+    ret
+
+    .globl yev_rt_udp_last_datagram_len
+yev_rt_udp_last_datagram_len:
+    adrp x0, yev_a64_last_dgram
+    add x0, x0, :lo12:yev_a64_last_dgram
+    ldr x0, [x0]
+    ret
+
+# build_iovecs: x0 List<String>, x1 out (cap 64)
+# -> x0 count or -1, x1 total bytes
+yev_a64_build_iovecs:
+    ldr x2, [x0, 8]
+    cmp x2, 64
+    b.hi .La64_bi_fail
+    ldr x3, [x0]
+    mov x4, 0
+    mov x5, 0
+.La64_bi_loop:
+    cmp x4, x2
+    b.hs .La64_bi_done
+    ldr x6, [x3, x4, lsl 3]
+    ldr x7, [x6]
+    ldr x8, [x6, 8]
+    add x9, x1, x4, lsl 4
+    str x7, [x9]
+    str x8, [x9, 8]
+    add x5, x5, x8
+    add x4, x4, 1
+    b .La64_bi_loop
+.La64_bi_done:
+    mov x0, x2
+    mov x1, x5
+    ret
+.La64_bi_fail:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    mov x0, -1
+    mov x1, 0
+    ret
+
+    .globl yev_rt_tcp_send_parts
+yev_rt_tcp_send_parts:
+    sub sp, sp, 1120
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_tsp_bad
+    mov x0, x1
+    add x1, sp, 64
+    bl yev_a64_build_iovecs
+    cmp x0, -1
+    b.eq .La64_tsp_fail
+    mov x20, x0
+    mov x21, x1
+    mov x22, 0
+    mov x23, 0
+.La64_tsp_loop:
+    cmp x22, x21
+    b.hs .La64_tsp_done
+    cmp x23, x20
+    b.hs .La64_tsp_done
+    mov x0, x19
+    add x1, sp, 64
+    add x1, x1, x23, lsl 4
+    sub x2, x20, x23
+    bl writev
+    cmp x0, 0
+    b.gt .La64_tsp_wrote
+    b.eq .La64_tsp_done
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64_tsp_loop
+    cbnz x22, .La64_tsp_done
+    mov x0, -1
+    b .La64_tsp_ret
+.La64_tsp_wrote:
+    add x22, x22, x0
+    mov x3, x0
+.La64_tsp_consume:
+    cbz x3, .La64_tsp_loop
+    add x4, sp, 64
+    add x4, x4, x23, lsl 4
+    ldr x5, [x4, 8]
+    cmp x3, x5
+    b.lo .La64_tsp_partial
+    sub x3, x3, x5
+    add x23, x23, 1
+    b .La64_tsp_consume
+.La64_tsp_partial:
+    ldr x5, [x4]
+    add x5, x5, x3
+    str x5, [x4]
+    ldr x5, [x4, 8]
+    sub x5, x5, x3
+    str x5, [x4, 8]
+    b .La64_tsp_loop
+.La64_tsp_done:
+    mov x0, x22
+    b .La64_tsp_ret
+.La64_tsp_fail:
+    mov x0, -1
+    b .La64_tsp_ret
+.La64_tsp_bad:
+    mov x0, -1
+.La64_tsp_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp]
+    add sp, sp, 1120
+    ret
+
+    .globl yev_rt_udp_send_parts
+yev_rt_udp_send_parts:
+    sub sp, sp, 1152
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_usp_fail
+    mov x0, x1
+    add x1, sp, 128
+    bl yev_a64_build_iovecs
+    cmp x0, -1
+    b.eq .La64_usp_fail
+    mov x20, x0
+    mov x21, x1
+    str xzr, [sp, 64]
+    str xzr, [sp, 72]
+    add x0, sp, 128
+    str x0, [sp, 80]
+    str x20, [sp, 88]
+    str xzr, [sp, 96]
+    str xzr, [sp, 104]
+    str wzr, [sp, 112]
+.La64_usp_again:
+    mov x0, x19
+    add x1, sp, 64
+    mov x2, 0
+    bl sendmsg
+    cmp x0, x21
+    b.eq .La64_usp_ok
+    cmp x0, 0
+    b.ge .La64_usp_fail
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64_usp_again
+    b .La64_usp_fail
+.La64_usp_ok:
+    mov x0, 1
+    b .La64_usp_ret
+.La64_usp_fail:
+    mov x0, 0
+.La64_usp_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp]
+    add sp, sp, 1152
+    ret
+
+    .globl yev_rt_udp_send_batch
+yev_rt_udp_send_batch:
+    stp x29, x30, [sp, -80]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    mov x19, x0
+    mov x20, x1
+    cmp x19, 0
+    b.lt .La64_usb_bad
+    ldr x21, [x20, 8]
+    cmp x21, 64
+    b.hi .La64_usb_bad2
+    cbz x21, .La64_usb_zero
+    mov x0, 8192
+    mov x1, 1
+    bl calloc
+    cbz x0, .La64_usb_bad
+    mov x22, x0
+    mov x23, 0
+.La64_usb_build:
+    cmp x23, x21
+    b.hs .La64_usb_call
+    ldr x0, [x20]
+    ldr x0, [x0, x23, lsl 3]
+    ldr x1, [x0]
+    ldr x2, [x0, 8]
+    add x3, x22, 4096
+    add x3, x3, x23, lsl 4
+    str x1, [x3]
+    str x2, [x3, 8]
+    add x4, x22, x23, lsl 6
+    str x3, [x4, 16]
+    mov x5, 1
+    str x5, [x4, 24]
+    add x23, x23, 1
+    b .La64_usb_build
+.La64_usb_call:
+    mov x0, x19
+    mov x1, x22
+    mov x2, x21
+    mov x3, 0
+    bl sendmmsg
+    cmp x0, 0
+    b.ge .La64_usb_sent
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64_usb_call
+    mov x23, -1
+    b .La64_usb_free
+.La64_usb_sent:
+    mov x23, x0
+.La64_usb_free:
+    mov x0, x22
+    bl free
+    mov x0, x23
+    b .La64_usb_ret
+.La64_usb_zero:
+    mov x0, 0
+    b .La64_usb_ret
+.La64_usb_bad2:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+.La64_usb_bad:
+    mov x0, -1
+.La64_usb_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 80
+    ret
+
+    .globl yev_rt_udp_recv_batch
+yev_rt_udp_recv_batch:
+    stp x29, x30, [sp, -96]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    str x24, [sp, 56]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cmp x19, 0
+    b.lt .La64_urb_empty
+    cmp x20, 1
+    b.lt .La64_urb_bad
+    cmp x20, 16
+    b.gt .La64_urb_bad
+    cmp x21, 1
+    b.lt .La64_urb_bad
+    mov x0, 65536
+    cmp x21, x0
+    b.gt .La64_urb_bad
+    mul x0, x20, x21
+    add x0, x0, 2048
+    mov x1, 1
+    bl calloc
+    cbz x0, .La64_urb_empty
+    mov x22, x0
+    mov x23, 0
+.La64_urb_build:
+    cmp x23, x20
+    b.hs .La64_urb_call
+    add x3, x22, 1024
+    add x3, x3, x23, lsl 4
+    mul x4, x23, x21
+    add x4, x4, 2048
+    add x4, x22, x4
+    str x4, [x3]
+    str x21, [x3, 8]
+    add x4, x22, 1280
+    add x4, x4, x23, lsl 5
+    add x5, x22, x23, lsl 6
+    str x4, [x5]
+    mov w4, 28
+    str w4, [x5, 8]
+    str x3, [x5, 16]
+    mov x4, 1
+    str x4, [x5, 24]
+    add x23, x23, 1
+    b .La64_urb_build
+.La64_urb_call:
+    mov x0, x19
+    mov x1, x22
+    mov x2, x20
+    mov x3, 65536
+    mov x4, 0
+    bl recvmmsg
+    cmp x0, 0
+    b.ge .La64_urb_got
+    bl yev_a64_record_errno
+    cmp x0, 4
+    b.eq .La64_urb_call
+    mov x0, x22
+    bl free
+    bl yev_w11_empty_string
+    b .La64_urb_ret
+.La64_urb_got:
+    str x0, [sp, 64]
+    sub x0, x0, 1
+    add x1, x22, 1280
+    add x1, x1, x0, lsl 5
+    mov x0, x19
+    bl yev_a64_peer_record
+    add x0, x21, 16
+    mul x0, x0, x20
+    bl malloc
+    cbz x0, .La64_urb_free_empty
+    mov x23, x0
+    mov x24, x0
+    str x0, [sp, 72]
+    mov x20, 0
+.La64_urb_encode:
+    ldr x0, [sp, 64]
+    cmp x20, x0
+    b.hs .La64_urb_make
+    add x0, x22, x20, lsl 6
+    ldr w0, [x0, 56]
+    str x0, [sp, 80]
+    mov x0, x24
+    mov x1, 32
+    adrp x2, .La64_urb_fmt
+    add x2, x2, :lo12:.La64_urb_fmt
+    ldr x3, [sp, 80]
+    bl snprintf
+    add x24, x24, x0
+    ldr x2, [sp, 80]
+    cmp x2, x21
+    b.ls .La64_urb_copy_len
+    mov x2, x21
+.La64_urb_copy_len:
+    mul x1, x20, x21
+    add x1, x1, 2048
+    add x1, x22, x1
+    mov x0, x24
+    str x2, [sp, 80]
+    bl memcpy
+    ldr x2, [sp, 80]
+    add x24, x24, x2
+    mov w0, 59
+    strb w0, [x24], 1
+    add x20, x20, 1
+    b .La64_urb_encode
+.La64_urb_make:
+    ldr x0, [sp, 72]
+    sub x1, x24, x0
+    bl yev_rt_string_from
+    mov x23, x0
+    ldr x0, [sp, 72]
+    bl free
+    mov x0, x22
+    bl free
+    mov x0, x23
+    b .La64_urb_ret
+.La64_urb_free_empty:
+    mov x0, x22
+    bl free
+    bl yev_w11_empty_string
+    b .La64_urb_ret
+.La64_urb_bad:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+.La64_urb_empty:
+    bl yev_w11_empty_string
+.La64_urb_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldr x24, [sp, 56]
+    ldp x29, x30, [sp], 96
+    ret
+
+    .section .rodata
+.La64_urb_fmt: .asciz "%lld:"
+    .text
+
+# tcp_info via snprintf fields (same keys as x86-64)
+    .globl yev_rt_tcp_info
+yev_rt_tcp_info:
+    sub sp, sp, 832
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_ti_empty
+    mov x0, 232
+    str x0, [sp, 288]
+    mov x0, x19
+    mov x1, 6
+    mov x2, 11
+    add x3, sp, 48
+    add x4, sp, 288
+    bl getsockopt
+    cbnz w0, .La64_ti_err
+    add x20, sp, 304
+    mov x0, x20
+    mov x1, 512
+    adrp x2, .La64_ti_fmt0
+    add x2, x2, :lo12:.La64_ti_fmt0
+    ldrb w3, [sp, 48]
+    bl snprintf
+    add x20, x20, x0
+    // field macro pattern: label offset in .rodata table
+    // is unrolled through a small loop over (off,label)
+    // pairs stored as immediates via adr table below.
+    adrp x19, .La64_ti_fields
+    add x19, x19, :lo12:.La64_ti_fields
+.La64_ti_loop:
+    ldr w0, [x19]
+    cmp w0, -1
+    b.eq .La64_ti_make
+    ldr x2, [x19, 8]
+    adrp x9, .La64_ti_fields
+    add x9, x9, :lo12:.La64_ti_fields
+    add x2, x2, x9
+    add x3, sp, 48
+    add x3, x3, x0
+    ldr w3, [x3]
+    mov x0, x20
+    mov x1, 512
+    bl snprintf
+    add x20, x20, x0
+    add x19, x19, 16
+    b .La64_ti_loop
+.La64_ti_make:
+    // bytes_acked / bytes_received are u64 at 120/128
+    mov x0, x20
+    mov x1, 512
+    adrp x2, .La64_ti_fmt_ba
+    add x2, x2, :lo12:.La64_ti_fmt_ba
+    ldr x3, [sp, 168]
+    bl snprintf
+    add x20, x20, x0
+    mov x0, x20
+    mov x1, 512
+    adrp x2, .La64_ti_fmt_br
+    add x2, x2, :lo12:.La64_ti_fmt_br
+    ldr x3, [sp, 176]
+    bl snprintf
+    add x20, x20, x0
+    add x0, sp, 304
+    sub x1, x20, x0
+    bl yev_rt_string_from
+    b .La64_ti_ret
+.La64_ti_err:
+    bl yev_a64_record_errno
+.La64_ti_empty:
+    bl yev_w11_empty_string
+.La64_ti_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp]
+    add sp, sp, 832
+    ret
+
+    .section .rodata
+.La64_ti_fmt0: .asciz "state=%lld"
+.La64_ti_fmt_ba: .asciz " bytes_acked=%lld"
+.La64_ti_fmt_br: .asciz " bytes_received=%lld"
+.La64_ti_f_rtt: .asciz " rtt_us=%lld"
+.La64_ti_f_rttvar: .asciz " rttvar_us=%lld"
+.La64_ti_f_snd_mss: .asciz " snd_mss=%lld"
+.La64_ti_f_rcv_mss: .asciz " rcv_mss=%lld"
+.La64_ti_f_cwnd: .asciz " snd_cwnd=%lld"
+.La64_ti_f_unacked: .asciz " unacked=%lld"
+.La64_ti_f_retrans: .asciz " retrans=%lld"
+.La64_ti_f_total: .asciz " total_retrans=%lld"
+    .balign 8
+.La64_ti_fields:
+    .word 68, 0
+    .quad .La64_ti_f_rtt - .La64_ti_fields
+    .word 72, 0
+    .quad .La64_ti_f_rttvar - .La64_ti_fields
+    .word 16, 0
+    .quad .La64_ti_f_snd_mss - .La64_ti_fields
+    .word 20, 0
+    .quad .La64_ti_f_rcv_mss - .La64_ti_fields
+    .word 80, 0
+    .quad .La64_ti_f_cwnd - .La64_ti_fields
+    .word 24, 0
+    .quad .La64_ti_f_unacked - .La64_ti_fields
+    .word 36, 0
+    .quad .La64_ti_f_retrans - .La64_ti_fields
+    .word 100, 0
+    .quad .La64_ti_f_total - .La64_ti_fields
+    .word -1, 0
+    .quad 0
+    .text
+
+# iface_addr4: x0 &String iface, x1 out 4 bytes -> 1/0
+yev_a64_iface_addr4:
+    sub sp, sp, 640
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    str wzr, [x20]
+    ldr x0, [x19, 8]
+    cbz x0, .La64_ia4_ok
+    mov x0, x19
+    add x1, sp, 48
+    mov x2, 0
+    bl yev_a64_host_cstr
+    cbz x0, .La64_ia4_fail
+    str x0, [sp, 32]
+    mov x0, 2
+    ldr x1, [sp, 32]
+    mov x2, x20
+    bl inet_pton
+    cmp w0, 1
+    b.eq .La64_ia4_ok
+    mov x0, x19
+    mov x1, 0
+    mov x2, 2
+    mov x3, 2
+    mov x4, 0
+    bl yev_a64_resolve
+    cbz x0, .La64_ia4_name
+    str x0, [sp, 40]
+    ldr x1, [x0, 24]
+    ldr w1, [x1, 4]
+    str w1, [x20]
+    ldr x0, [sp, 40]
+    bl freeaddrinfo
+    b .La64_ia4_ok
+.La64_ia4_name:
+    ldr x0, [x19, 8]
+    cmp x0, 15
+    b.hi .La64_ia4_fail
+    mov x0, 2
+    mov x1, 2
+    mov x2, 0
+    bl socket
+    cmp x0, 0
+    b.lt .La64_ia4_fail
+    str x0, [sp, 40]
+    add x0, sp, 320
+    mov x1, 0
+    mov x2, 40
+    bl memset
+    add x0, sp, 320
+    ldr x1, [sp, 32]
+    bl strcpy
+    ldr x0, [sp, 40]
+    mov x1, 35093
+    add x2, sp, 320
+    bl ioctl
+    str x0, [sp, 32]
+    ldr x0, [sp, 40]
+    bl close
+    ldr x0, [sp, 32]
+    cbnz w0, .La64_ia4_fail
+    ldr w0, [sp, 340]
+    str w0, [x20]
+.La64_ia4_ok:
+    mov x0, 1
+    b .La64_ia4_ret
+.La64_ia4_fail:
+    mov x0, 0
+.La64_ia4_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp]
+    add sp, sp, 640
+    ret
+
+# mcast4: x0 fd, x1 &String group, x2 &String iface,
+# x3 &String source or 0, x4 join -> Bool
+yev_a64_mcast4:
+    stp x29, x30, [sp, -384]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    mov x19, x0
+    mov x20, x2
+    mov x21, x3
+    mov x22, x4
+    cmp x19, 0
+    b.lt .La64_m4_fail
+    add x1, sp, 64
+    mov x2, 0
+    bl yev_a64_host_cstr
+    cbz x0, .La64_m4_fail
+    str x0, [sp, 48]
+    mov x0, 2
+    ldr x1, [sp, 48]
+    add x2, sp, 320
+    bl inet_pton
+    cmp w0, 1
+    b.ne .La64_m4_fail
+    ldrb w0, [sp, 320]
+    cmp w0, 224
+    b.lo .La64_m4_fail
+    cmp w0, 239
+    b.hi .La64_m4_fail
+    mov x0, x20
+    add x1, sp, 324
+    bl yev_a64_iface_addr4
+    cbz x0, .La64_m4_fail
+    cbz x21, .La64_m4_plain
+    mov x0, x21
+    add x1, sp, 328
+    bl yev_a64_iface_addr4
+    cbz x0, .La64_m4_fail
+    ldr w0, [sp, 328]
+    cbz w0, .La64_m4_fail
+    mov x0, x19
+    mov x1, 0
+    mov x2, 39
+    cbnz x22, .La64_m4_call12
+    mov x2, 40
+.La64_m4_call12:
+    add x3, sp, 320
+    mov x4, 12
+    bl setsockopt
+    b .La64_m4_result
+.La64_m4_plain:
+    mov x0, x19
+    mov x1, 0
+    mov x2, 35
+    cbnz x22, .La64_m4_call8
+    mov x2, 36
+.La64_m4_call8:
+    add x3, sp, 320
+    mov x4, 8
+    bl setsockopt
+.La64_m4_result:
+    cbnz w0, .La64_m4_err
+    mov x0, 1
+    b .La64_m4_ret
+.La64_m4_err:
+    bl yev_a64_record_errno
+.La64_m4_fail:
+    mov x0, 0
+.La64_m4_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 384
+    ret
+
+    .globl yev_rt_udp_join_multicast_if
+yev_rt_udp_join_multicast_if:
+    mov x3, 0
+    mov x4, 1
+    b yev_a64_mcast4
+    .globl yev_rt_udp_leave_multicast_if
+yev_rt_udp_leave_multicast_if:
+    mov x3, 0
+    mov x4, 0
+    b yev_a64_mcast4
+    .globl yev_rt_udp_join_source_multicast
+yev_rt_udp_join_source_multicast:
+    mov x4, 1
+    b yev_a64_mcast4
+    .globl yev_rt_udp_leave_source_multicast
+yev_rt_udp_leave_source_multicast:
+    mov x4, 0
+    b yev_a64_mcast4
+
+    .globl yev_rt_udp_set_multicast_if
+yev_rt_udp_set_multicast_if:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    cmp x19, 0
+    b.lt .La64_smi_fail
+    bl yev_a64_sock_family
+    cmp x0, 10
+    b.eq .La64_smi_v6
+    cmp x0, 2
+    b.ne .La64_smi_fail
+    mov x0, x20
+    add x1, sp, 32
+    bl yev_a64_iface_addr4
+    cbz x0, .La64_smi_fail
+    mov x0, x19
+    mov x1, 0
+    mov x2, 32
+    add x3, sp, 32
+    mov x4, 4
+    bl setsockopt
+    b .La64_smi_result
+.La64_smi_v6:
+    ldr x0, [x20]
+    ldr x1, [x20, 8]
+    mov x2, 0
+    mov x3, 0
+.La64_smi_digits:
+    cmp x3, x1
+    b.hs .La64_smi_v6_set
+    ldrb w4, [x0, x3]
+    cmp w4, 48
+    b.lo .La64_smi_fail
+    cmp w4, 57
+    b.hi .La64_smi_fail
+    sub w4, w4, 48
+    mov x5, 10
+    mul x2, x2, x5
+    add x2, x2, x4
+    add x3, x3, 1
+    b .La64_smi_digits
+.La64_smi_v6_set:
+    str w2, [sp, 32]
+    mov x0, x19
+    mov x1, 41
+    mov x2, 17
+    add x3, sp, 32
+    mov x4, 4
+    bl setsockopt
+.La64_smi_result:
+    cbnz w0, .La64_smi_err
+    mov x0, 1
+    b .La64_smi_ret
+.La64_smi_err:
+    bl yev_a64_record_errno
+.La64_smi_fail:
+    mov x0, 0
+.La64_smi_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 64
+    ret
+
+yev_a64_mcast6:
+    stp x29, x30, [sp, -384]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x2
+    mov x21, x3
+    cmp x19, 0
+    b.lt .La64_m6_fail
+    cmp x20, 0
+    b.lt .La64_m6_fail
+    add x1, sp, 64
+    mov x2, 0
+    bl yev_a64_host_cstr
+    cbz x0, .La64_m6_fail
+    str x0, [sp, 48]
+    mov x0, 10
+    ldr x1, [sp, 48]
+    add x2, sp, 320
+    bl inet_pton
+    cmp w0, 1
+    b.ne .La64_m6_fail
+    ldrb w0, [sp, 320]
+    cmp w0, 255
+    b.ne .La64_m6_fail
+    str w20, [sp, 336]
+    mov x0, x19
+    mov x1, 41
+    mov x2, 20
+    cbnz x21, .La64_m6_call
+    mov x2, 21
+.La64_m6_call:
+    add x3, sp, 320
+    mov x4, 20
+    bl setsockopt
+    cbnz w0, .La64_m6_err
+    mov x0, 1
+    b .La64_m6_ret
+.La64_m6_err:
+    bl yev_a64_record_errno
+.La64_m6_fail:
+    mov x0, 0
+.La64_m6_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 384
+    ret
+
+    .globl yev_rt_udp_join_multicast6
+yev_rt_udp_join_multicast6:
+    mov x3, 1
+    b yev_a64_mcast6
+    .globl yev_rt_udp_leave_multicast6
+yev_rt_udp_leave_multicast6:
+    mov x3, 0
+    b yev_a64_mcast6
+
+# net_idna_to_ascii (AArch64): ASCII labels validated and
+# lowercased exactly as x86-64. Non-ASCII labels are a
+# declared remaining gap on this runtime (the platform
+# resolver still receives the UTF-8 name; getaddrinfo on
+# glibc/bionic does not IDNA-encode without AI_IDN, so
+# international names need std/net.yev's encoder or the
+# x86-64/self-host runtimes today).
+    .globl yev_rt_net_idna_to_ascii
+yev_rt_net_idna_to_ascii:
+    sub sp, sp, 640
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    ldr x19, [x0]
+    ldr x20, [x0, 8]
+    cbz x20, .La64_ia_fail
+    mov x0, 1024
+    cmp x20, x0
+    b.hi .La64_ia_fail
+    mov x1, 0
+    mov x2, 0
+.La64_ia_loop:
+    cmp x1, x20
+    b.hs .La64_ia_done
+    ldrb w3, [x19, x1]
+    cmp w3, 128
+    b.hs .La64_ia_fail
+    cmp w3, 46
+    b.eq .La64_ia_dot
+    cmp w3, 65
+    b.lo .La64_ia_check
+    cmp w3, 90
+    b.hi .La64_ia_check
+    add w3, w3, 32
+.La64_ia_check:
+    cmp w3, 97
+    b.lo .La64_ia_num
+    cmp w3, 122
+    b.ls .La64_ia_store
+    b .La64_ia_fail
+.La64_ia_num:
+    cmp w3, 48
+    b.lo .La64_ia_punct
+    cmp w3, 57
+    b.ls .La64_ia_store
+    b .La64_ia_fail
+.La64_ia_punct:
+    cmp w3, 45
+    b.eq .La64_ia_store
+    cmp w3, 95
+    b.eq .La64_ia_store
+    b .La64_ia_fail
+.La64_ia_dot:
+    cbz x2, .La64_ia_fail
+    mov x2, 0
+    b .La64_ia_store2
+.La64_ia_store:
+    add x2, x2, 1
+    cmp x2, 63
+    b.hi .La64_ia_fail
+.La64_ia_store2:
+    add x4, sp, 48
+    strb w3, [x4, x1]
+    add x1, x1, 1
+    b .La64_ia_loop
+.La64_ia_done:
+    add x0, sp, 48
+    mov x1, x20
+    bl yev_rt_string_from
+    b .La64_ia_ret
+.La64_ia_fail:
+    adrp x0, yev_w12_last_error
+    add x0, x0, :lo12:yev_w12_last_error
+    mov x1, 22
+    str x1, [x0]
+    bl yev_w11_empty_string
+.La64_ia_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp]
+    add sp, sp, 640
+    ret
+
+# net_search_domains (AArch64): parse /etc/resolv.conf
+# search/domain/options ndots, same output format as
+# x86-64. (getaddrinfo applies them internally here.)
+    .globl yev_rt_net_search_domains
+yev_rt_net_search_domains:
+    sub sp, sp, 4096
+    sub sp, sp, 4096
+    sub sp, sp, 752
+    stp x29, x30, [sp]
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    str x24, [sp, 56]
+    str x25, [sp, 64]
+    add x19, sp, 128
+    add x22, sp, 4096
+    add x22, x22, 4096
+    add x22, x22, 128
+    mov x23, 0
+    mov x24, 0
+    mov x25, 1
+    adrp x0, .La64_sd_path
+    add x0, x0, :lo12:.La64_sd_path
+    mov x1, 0
+    bl open
+    cmp x0, 0
+    b.lt .La64_sd_make
+    str x0, [sp, 72]
+    mov x1, x19
+    mov x2, 8191
+    bl read
+    mov x20, x0
+    ldr x0, [sp, 72]
+    bl close
+    cmp x20, 0
+    b.le .La64_sd_make
+    mov x21, 0
+.La64_sd_line:
+    cmp x21, x20
+    b.hs .La64_sd_make
+    ldrb w0, [x19, x21]
+    cmp w0, 32
+    b.eq .La64_sd_ws
+    cmp w0, 9
+    b.eq .La64_sd_ws
+    cmp w0, 13
+    b.eq .La64_sd_ws
+    cmp w0, 10
+    b.eq .La64_sd_ws
+    cmp w0, 35
+    b.eq .La64_sd_skip_line
+    cmp w0, 59
+    b.eq .La64_sd_skip_line
+    str x21, [sp, 80]
+.La64_sd_tok1:
+    cmp x21, x20
+    b.hs .La64_sd_tok1_done
+    ldrb w0, [x19, x21]
+    cmp w0, 32
+    b.eq .La64_sd_tok1_done
+    cmp w0, 9
+    b.eq .La64_sd_tok1_done
+    cmp w0, 10
+    b.eq .La64_sd_tok1_done
+    cmp w0, 13
+    b.eq .La64_sd_tok1_done
+    add x21, x21, 1
+    b .La64_sd_tok1
+.La64_sd_tok1_done:
+    ldr x0, [sp, 80]
+    sub x0, x21, x0
+    str x0, [sp, 88]
+    cmp x0, 6
+    b.ne .La64_sd_try_options
+    add x0, x19, x21
+    ldr x1, [sp, 88]
+    sub x0, x0, x1
+    adrp x1, .La64_sd_search
+    add x1, x1, :lo12:.La64_sd_search
+    mov x2, 6
+    bl strncasecmp
+    cbz w0, .La64_sd_search_line
+    add x0, x19, x21
+    mov x1, 6
+    sub x0, x0, x1
+    adrp x1, .La64_sd_domain
+    add x1, x1, :lo12:.La64_sd_domain
+    mov x2, 6
+    bl strncasecmp
+    cbz w0, .La64_sd_domain_line
+    b .La64_sd_skip_line
+.La64_sd_try_options:
+    cmp x0, 7
+    b.ne .La64_sd_skip_line
+    add x0, x19, x21
+    sub x0, x0, 7
+    adrp x1, .La64_sd_options
+    add x1, x1, :lo12:.La64_sd_options
+    mov x2, 7
+    bl strncasecmp
+    cbnz w0, .La64_sd_skip_line
+    mov x26, 0
+    b .La64_sd_tokens
+.La64_sd_search_line:
+    mov x23, 0
+    mov x24, 0
+    mov x26, -1
+    b .La64_sd_tokens
+.La64_sd_domain_line:
+    mov x23, 0
+    mov x24, 0
+    mov x26, 1
+.La64_sd_tokens:
+    cmp x21, x20
+    b.hs .La64_sd_make
+    ldrb w0, [x19, x21]
+    cmp w0, 10
+    b.eq .La64_sd_line_next
+    cmp w0, 35
+    b.eq .La64_sd_skip_line
+    cmp w0, 59
+    b.eq .La64_sd_skip_line
+    cmp w0, 32
+    b.eq .La64_sd_tok_ws
+    cmp w0, 9
+    b.eq .La64_sd_tok_ws
+    cmp w0, 13
+    b.eq .La64_sd_tok_ws
+    str x21, [sp, 80]
+.La64_sd_tok:
+    cmp x21, x20
+    b.hs .La64_sd_tok_done
+    ldrb w0, [x19, x21]
+    cmp w0, 32
+    b.eq .La64_sd_tok_done
+    cmp w0, 9
+    b.eq .La64_sd_tok_done
+    cmp w0, 10
+    b.eq .La64_sd_tok_done
+    cmp w0, 13
+    b.eq .La64_sd_tok_done
+    cmp w0, 35
+    b.eq .La64_sd_tok_done
+    cmp w0, 59
+    b.eq .La64_sd_tok_done
+    add x21, x21, 1
+    b .La64_sd_tok
+.La64_sd_tok_done:
+    ldr x0, [sp, 80]
+    sub x0, x21, x0
+    str x0, [sp, 88]
+    cbz x26, .La64_sd_option_tok
+    cmp x24, 6
+    b.hs .La64_sd_after_tok
+    cmp x0, 253
+    b.hi .La64_sd_after_tok
+    add x1, x23, x0
+    add x1, x1, 1
+    cmp x1, 512
+    b.hi .La64_sd_after_tok
+    cbz x23, .La64_sd_copy
+    mov w1, 32
+    strb w1, [x22, x23]
+    add x23, x23, 1
+.La64_sd_copy:
+    add x0, x22, x23
+    ldr x1, [sp, 80]
+    add x1, x19, x1
+    ldr x2, [sp, 88]
+    bl memcpy
+    ldr x0, [sp, 88]
+    add x23, x23, x0
+    add x24, x24, 1
+.La64_sd_after_tok:
+    cmp x26, 1
+    b.eq .La64_sd_skip_line
+    b .La64_sd_tokens
+.La64_sd_option_tok:
+    ldr x0, [sp, 88]
+    cmp x0, 7
+    b.lo .La64_sd_tokens
+    ldr x0, [sp, 80]
+    add x0, x19, x0
+    adrp x1, .La64_sd_ndots
+    add x1, x1, :lo12:.La64_sd_ndots
+    mov x2, 6
+    bl strncasecmp
+    cbnz w0, .La64_sd_tokens
+    ldr x0, [sp, 80]
+    add x0, x0, 6
+    mov x1, 0
+    mov x2, 0
+.La64_sd_ndots_digit:
+    cmp x0, x21
+    b.hs .La64_sd_ndots_done
+    ldrb w3, [x19, x0]
+    cmp w3, 48
+    b.lo .La64_sd_ndots_done
+    cmp w3, 57
+    b.hi .La64_sd_ndots_done
+    sub w3, w3, 48
+    mov x4, 10
+    mul x1, x1, x4
+    add x1, x1, x3
+    mov x2, 1
+    add x0, x0, 1
+    b .La64_sd_ndots_digit
+.La64_sd_ndots_done:
+    cbz x2, .La64_sd_tokens
+    cmp x1, 15
+    b.ls .La64_sd_ndots_store
+    mov x1, 15
+.La64_sd_ndots_store:
+    mov x25, x1
+    b .La64_sd_tokens
+.La64_sd_tok_ws:
+    add x21, x21, 1
+    b .La64_sd_tokens
+.La64_sd_ws:
+    add x21, x21, 1
+    b .La64_sd_line
+.La64_sd_skip_line:
+    cmp x21, x20
+    b.hs .La64_sd_make
+    ldrb w0, [x19, x21]
+    cmp w0, 10
+    b.eq .La64_sd_line_next
+    add x21, x21, 1
+    b .La64_sd_skip_line
+.La64_sd_line_next:
+    add x21, x21, 1
+    b .La64_sd_line
+.La64_sd_make:
+    add x0, sp, 4096
+    add x0, x0, 4096
+    add x0, x0, 640
+    mov x1, 64
+    adrp x2, .La64_sd_fmt
+    add x2, x2, :lo12:.La64_sd_fmt
+    mov x3, x25
+    bl snprintf
+    str x0, [sp, 72]
+    cbz x23, .La64_sd_string
+    add x0, sp, 4096
+    add x0, x0, 4096
+    add x0, x0, 640
+    ldr x1, [sp, 72]
+    add x0, x0, x1
+    mov w1, 32
+    strb w1, [x0], 1
+    mov x1, x22
+    mov x2, x23
+    bl memcpy
+    ldr x0, [sp, 72]
+    add x0, x0, x23
+    add x0, x0, 1
+    str x0, [sp, 72]
+.La64_sd_string:
+    add x0, sp, 4096
+    add x0, x0, 4096
+    add x0, x0, 640
+    ldr x1, [sp, 72]
+    bl yev_rt_string_from
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldr x24, [sp, 56]
+    ldr x25, [sp, 64]
+    ldp x29, x30, [sp]
+    add sp, sp, 4096
+    add sp, sp, 4096
+    add sp, sp, 752
+    ret
+
+    .section .rodata
+.La64_sd_path: .asciz "/etc/resolv.conf"
+.La64_sd_search: .asciz "search"
+.La64_sd_domain: .asciz "domain"
+.La64_sd_options: .asciz "options"
+.La64_sd_ndots: .asciz "ndots:"
+.La64_sd_fmt: .asciz "ndots=%lld"
+    .section .bss
+yev_a64_last_dgram: .zero 8
+    .text
 
     .section .rodata
 .La64_es_fmt: .asciz "errno %lld: %s"
