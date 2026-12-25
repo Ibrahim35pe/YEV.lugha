@@ -2161,6 +2161,16 @@ fn main() -> Int {
     check(&mut c, &"no adapter permission bit implied",
           (app4.adapter_facts & (2 | 16 | 32 | 128)) == 0);
 
+    // Wave 13: bluetooth/NFC hardware facts join the probe;
+    // still recorded only -- the app opts into no session and
+    // declares no bluetooth/NFC permission either.
+    let _facts13 = yev_android_adapter_facts(
+        &mut app4, 2048 | 4096, 3200, 34);
+    check(&mut c, &"bluetooth nfc facts recorded",
+          app4.adapter_facts == (2048 | 4096));
+    check(&mut c, &"no bluetooth permission bit implied",
+          (app4.adapter_facts & (8192 | 16384)) == 0);
+
     print("CHECKS passed=");
     print(c.passed);
     print(" failed=");

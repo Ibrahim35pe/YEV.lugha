@@ -900,6 +900,15 @@ static void push_adapter_facts(void) {
         facts |= YEV_FACT_FACE_HW;
     if (has_system_feature(env, "android.hardware.vulkan.level"))
         facts |= YEV_FACT_VULKAN_HW;
+    /* Wave 13: bluetooth/NFC hardware facts join the probe.
+     * Facts only -- probing starts no scan, connection, tag
+     * session or prompt, and requests no permission. */
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_BLUETOOTH, 0)))
+        facts |= YEV_FACT_BLUETOOTH_HW;
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_NFC, 0)))
+        facts |= YEV_FACT_NFC_HW;
     if (check_permission(env, yev_adapter_permission(
             YEV_ADAPTER_CAMERA, 0)) == 0)
         facts |= YEV_FACT_CAMERA_PERM;
@@ -912,6 +921,14 @@ static void push_adapter_facts(void) {
     if (check_permission(env, yev_adapter_permission(
             YEV_ADAPTER_AUDIO_RECORD, 0)) == 0)
         facts |= YEV_FACT_MIC_PERM;
+    if (check_permission(env, yev_hs_permission(
+            YEV_ADAPTER_BLUETOOTH, YEV_BT_SCAN,
+            g.activity->sdkVersion)) == 0)
+        facts |= YEV_FACT_BT_SCAN_PERM;
+    if (check_permission(env, yev_hs_permission(
+            YEV_ADAPTER_BLUETOOTH, YEV_BT_CONNECT,
+            g.activity->sdkVersion)) == 0)
+        facts |= YEV_FACT_BT_CONNECT_PERM;
     int gles = gles_version_milli(env);
     int tier = yev_gpu_tier_from_facts(gles,
                     (facts & YEV_FACT_VULKAN_HW) ? 11 : 0,

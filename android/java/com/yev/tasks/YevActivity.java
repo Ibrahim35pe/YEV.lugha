@@ -139,15 +139,22 @@ public class YevActivity extends NativeActivity {
         super.onRequestPermissionsResult(requestCode,
                                          permissions,
                                          grantResults);
-        if (grantResults.length == 0) {
-            return;
-        }
-        boolean granted = grantResults[0]
+        // Classification is the hardware-session policy
+        // mirror (YevSessionPolicy, host-tested): granted /
+        // denied-with-rationale / denied-forever; an empty
+        // grant array means the request was interrupted and
+        // nothing is forwarded (not a denial).
+        boolean present = grantResults.length > 0;
+        boolean granted = present && grantResults[0]
             == PackageManager.PERMISSION_GRANTED;
         boolean rationale = permissions.length > 0
             && shouldShowRequestPermissionRationale(
                 permissions[0]);
-        nativePermissionResult(granted ? 1 : (rationale ? 0 : 2));
+        int code = YevSessionPolicy.permissionResultCode(
+            granted, rationale, present);
+        if (code >= 0) {
+            nativePermissionResult(code);
+        }
     }
 
     @Override

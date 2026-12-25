@@ -391,7 +391,14 @@ enum {
     YEV_ADAPTER_LOCATION = 2,
     YEV_ADAPTER_AUDIO_RECORD = 3,
     YEV_ADAPTER_BIOMETRIC = 4,
-    YEV_ADAPTER_AUDIO_PLAYBACK = 5 /* no permission, ever */
+    YEV_ADAPTER_AUDIO_PLAYBACK = 5, /* no permission, ever */
+    YEV_ADAPTER_BLUETOOTH = 6,      /* wave 13 */
+    YEV_ADAPTER_NFC = 7             /* wave 13 */
+};
+enum {
+    YEV_BT_SCAN = 0,
+    YEV_BT_CONNECT = 1,
+    YEV_BT_ADVERTISE = 2
 };
 /* Location variants; other adapters use variant 0. */
 enum {
@@ -441,6 +448,16 @@ static inline const char* yev_adapter_permission(int adapter,
          * the OS prompt returns a verdict (+ optional
          * CryptoObject), nothing else. */
         return "android.permission.USE_BIOMETRIC";
+    case YEV_ADAPTER_BLUETOOTH:
+        /* Modern (API 31+) names; per-SDK choice incl.
+         * legacy names is yev_hs_permission below. */
+        if (variant == YEV_BT_CONNECT)
+            return "android.permission.BLUETOOTH_CONNECT";
+        if (variant == YEV_BT_ADVERTISE)
+            return "android.permission.BLUETOOTH_ADVERTISE";
+        return "android.permission.BLUETOOTH_SCAN";
+    case YEV_ADAPTER_NFC:
+        return "android.permission.NFC"; /* normal */
     default:
         return NULL; /* playback and unknown adapters */
     }
@@ -461,6 +478,11 @@ static inline const char* yev_adapter_feature(int adapter,
     case YEV_ADAPTER_BIOMETRIC:
         return variant == 1 ? "android.hardware.biometrics.face"
                             : "android.hardware.fingerprint";
+    case YEV_ADAPTER_BLUETOOTH:
+        return variant == 1 ? "android.hardware.bluetooth"
+                            : "android.hardware.bluetooth_le";
+    case YEV_ADAPTER_NFC:
+        return "android.hardware.nfc";
     default:
         return NULL;
     }
@@ -474,6 +496,8 @@ static inline int yev_adapter_min_sdk(int adapter) {
     case YEV_ADAPTER_LOCATION: return 21;
     case YEV_ADAPTER_AUDIO_RECORD: return 21;
     case YEV_ADAPTER_AUDIO_PLAYBACK: return 21;
+    case YEV_ADAPTER_BLUETOOTH: return 21;
+    case YEV_ADAPTER_NFC: return 21;
     default: return 0;
     }
 }
@@ -483,9 +507,11 @@ static inline int yev_adapter_min_sdk(int adapter) {
 static inline int yev_adapter_permission_is_runtime(int adapter,
                                                     int sdk) {
     if (adapter == YEV_ADAPTER_BIOMETRIC ||
-        adapter == YEV_ADAPTER_AUDIO_PLAYBACK) {
+        adapter == YEV_ADAPTER_AUDIO_PLAYBACK ||
+        adapter == YEV_ADAPTER_NFC) {
         return 0; /* normal / none */
     }
+    if (adapter == YEV_ADAPTER_BLUETOOTH) return sdk >= 31;
     if (!yev_adapter_permission(adapter, 0)) return 0;
     return sdk >= 23;
 }
@@ -555,7 +581,8 @@ static inline int yev_adapter_capability(int adapter, int sdk,
     if (!has_hardware) return YEV_CAP_NO_HARDWARE;
     if (!os_enabled) return YEV_CAP_OS_DISABLED;
     if (adapter == YEV_ADAPTER_BIOMETRIC ||
-        adapter == YEV_ADAPTER_AUDIO_PLAYBACK) {
+        adapter == YEV_ADAPTER_AUDIO_PLAYBACK ||
+        adapter == YEV_ADAPTER_NFC) {
         return YEV_CAP_READY; /* no runtime permission */
     }
     switch (perm_state) {
@@ -777,7 +804,11 @@ enum {
     YEV_FACT_MIC_PERM = 128,
     YEV_FACT_FINGERPRINT_HW = 256,
     YEV_FACT_FACE_HW = 512,
-    YEV_FACT_VULKAN_HW = 1024
+    YEV_FACT_VULKAN_HW = 1024,
+    YEV_FACT_BLUETOOTH_HW = 2048,
+    YEV_FACT_NFC_HW = 4096,
+    YEV_FACT_BT_SCAN_PERM = 8192,
+    YEV_FACT_BT_CONNECT_PERM = 16384
 };
 
 /* ---- wave 12: hot reload decision layer ---- */
@@ -945,5 +976,570 @@ static inline int yev_gpu_texture_bytes(int width, int height,
     return width * height * 4; /* RGBA8 */
 }
 
+
+/* ---- wave 13: hardware-session decision/state layer ---- */
+/* Mirrors std/hardware_sessions.yev (same codes): camera,
+ * location, audio record/playback, biometric, bluetooth and
+ * NFC sessions -- lifecycle interruption/recovery, stale
+ * callback generations, resource arbitration, permission
+ * sequencing per SDK, and one error taxonomy. Decision
+ * only: the bridge supplies facts/outcomes and acts on
+ * verdicts; no hardware session is started by this header.
+ * No raw biometric data exists on this side of the boundary. */
+enum {
+    YEV_HS_IDLE = 0, YEV_HS_OPENING = 1, YEV_HS_ACTIVE = 2,
+    YEV_HS_PAUSED = 3, YEV_HS_CLOSING = 4, YEV_HS_ERROR = 5,
+    YEV_HS_INTERRUPTED = 6, YEV_HS_RECOVERING = 7
+};
+enum {
+    YEV_HS_EV_OPEN = 1, YEV_HS_EV_OPENED = 2,
+    YEV_HS_EV_PAUSE = 3, YEV_HS_EV_RESUME = 4,
+    YEV_HS_EV_CLOSE = 5, YEV_HS_EV_CLOSED = 6,
+    YEV_HS_EV_ERROR = 7, YEV_HS_EV_RESET = 8,
+    YEV_HS_EV_INTERRUPT = 9, YEV_HS_EV_RECOVER = 10,
+    YEV_HS_EV_RECOVERED = 11, YEV_HS_EV_CONFIGURE = 12,
+    YEV_HS_EV_START_WORK = 13, YEV_HS_EV_WORK_DONE = 14
+};
+enum {
+    YEV_HS_STALE_CALLBACK = 11,
+    YEV_HS_INTERRUPTED_OUT = 12,
+    YEV_HS_CONFLICT = 14
+};
+enum {
+    YEV_HS_LC_RESUME = 1, YEV_HS_LC_PAUSE = 2,
+    YEV_HS_LC_STOP = 3, YEV_HS_LC_DESTROY = 4,
+    YEV_HS_LC_CONFIG_CHANGE = 5, YEV_HS_LC_PROCESS_DEATH = 6,
+    YEV_HS_LC_FOCUS_GAIN = 7, YEV_HS_LC_FOCUS_LOSS = 8
+};
+enum {
+    YEV_HS_ACT_CONTINUE = 0, YEV_HS_ACT_PAUSE = 1,
+    YEV_HS_ACT_STOP = 2, YEV_HS_ACT_CANCEL = 3,
+    YEV_HS_ACT_KEEP_FGS = 4, YEV_HS_ACT_RESTART = 5,
+    YEV_HS_ACT_RECONFIGURE = 6, YEV_HS_ACT_USER_ACTION = 7
+};
+enum {
+    YEV_HS_CAT_NONE = 0, YEV_HS_CAT_USER = 1,
+    YEV_HS_CAT_PERMISSION = 2, YEV_HS_CAT_HARDWARE = 3,
+    YEV_HS_CAT_OS_SERVICE = 4, YEV_HS_CAT_CONFIG = 5,
+    YEV_HS_CAT_TRANSIENT = 6, YEV_HS_CAT_FATAL = 7,
+    YEV_HS_CAT_SECURITY = 8
+};
+enum {
+    YEV_HS_REC_NONE = 0, YEV_HS_REC_RETRY_NOW = 1,
+    YEV_HS_REC_RETRY_BACKOFF = 2, YEV_HS_REC_USER_ACTION = 3,
+    YEV_HS_REC_SETTINGS = 4, YEV_HS_REC_RECONFIGURE = 5,
+    YEV_HS_REC_GIVE_UP = 6
+};
+enum { YEV_HS_MAX_RECOVERIES = 5 };
+
+static inline int yev_hs_is_capture(int kind) {
+    return kind == YEV_ADAPTER_CAMERA ||
+           kind == YEV_ADAPTER_AUDIO_RECORD;
+}
+static inline int yev_hs_requires_foreground(
+        int kind, int background_granted, int fgs_running) {
+    if (yev_hs_is_capture(kind)) return !fgs_running;
+    if (kind == YEV_ADAPTER_LOCATION)
+        return !background_granted && !fgs_running;
+    if (kind == YEV_ADAPTER_BIOMETRIC ||
+        kind == YEV_ADAPTER_NFC) return 1;
+    return 0;
+}
+static inline int yev_hs_conflicts(int a, int b) {
+    if (a < 1 || a > 7 || b < 1 || b > 7) return 1;
+    if (a == b) return a != YEV_ADAPTER_LOCATION;
+    if (a == YEV_ADAPTER_BIOMETRIC ||
+        b == YEV_ADAPTER_BIOMETRIC) {
+        int other = a == YEV_ADAPTER_BIOMETRIC ? b : a;
+        return yev_hs_is_capture(other);
+    }
+    return 0;
+}
+enum {
+    YEV_HS_ARB_ALLOW = 0, YEV_HS_ARB_DENY_BUSY = 1,
+    YEV_HS_ARB_PREEMPT = 2, YEV_HS_ARB_MERGE = 3
+};
+static inline int yev_hs_arbitrate(int existing_kind,
+                                   int existing_state,
+                                   int new_kind,
+                                   int existing_priority,
+                                   int new_priority) {
+    if (existing_state == YEV_HS_IDLE ||
+        existing_state == YEV_HS_CLOSING ||
+        existing_state == YEV_HS_ERROR)
+        return YEV_HS_ARB_ALLOW;
+    if (existing_kind == YEV_ADAPTER_LOCATION &&
+        new_kind == YEV_ADAPTER_LOCATION)
+        return YEV_HS_ARB_MERGE;
+    if (!yev_hs_conflicts(existing_kind, new_kind))
+        return YEV_HS_ARB_ALLOW;
+    if (existing_kind == YEV_ADAPTER_BIOMETRIC ||
+        existing_kind == YEV_ADAPTER_NFC)
+        return YEV_HS_ARB_DENY_BUSY;
+    if (new_priority > existing_priority)
+        return YEV_HS_ARB_PREEMPT;
+    return YEV_HS_ARB_DENY_BUSY;
+}
+
+/* Unified session machine. A biometric prompt cannot pause
+ * or sit interrupted: interruption cancels it into ERROR. */
+static inline int yev_hs_transition(int kind, int state,
+                                    int event) {
+    switch (state) {
+    case YEV_HS_IDLE:
+        if (event == YEV_HS_EV_OPEN) return YEV_HS_OPENING;
+        if (event == YEV_HS_EV_CONFIGURE) return YEV_HS_IDLE;
+        return -1;
+    case YEV_HS_OPENING:
+        if (event == YEV_HS_EV_OPENED) return YEV_HS_ACTIVE;
+        if (event == YEV_HS_EV_CLOSE) return YEV_HS_CLOSING;
+        if (event == YEV_HS_EV_INTERRUPT)
+            return kind == YEV_ADAPTER_BIOMETRIC
+                       ? YEV_HS_ERROR : YEV_HS_INTERRUPTED;
+        if (event == YEV_HS_EV_ERROR) return YEV_HS_ERROR;
+        return -1;
+    case YEV_HS_ACTIVE:
+        if (event == YEV_HS_EV_PAUSE)
+            return kind == YEV_ADAPTER_BIOMETRIC
+                       ? -1 : YEV_HS_PAUSED;
+        if (event == YEV_HS_EV_INTERRUPT)
+            return kind == YEV_ADAPTER_BIOMETRIC
+                       ? YEV_HS_ERROR : YEV_HS_INTERRUPTED;
+        if (event == YEV_HS_EV_START_WORK ||
+            event == YEV_HS_EV_WORK_DONE) return YEV_HS_ACTIVE;
+        if (event == YEV_HS_EV_CLOSE) return YEV_HS_CLOSING;
+        if (event == YEV_HS_EV_ERROR) return YEV_HS_ERROR;
+        return -1;
+    case YEV_HS_PAUSED:
+        if (event == YEV_HS_EV_RESUME) return YEV_HS_ACTIVE;
+        if (event == YEV_HS_EV_CONFIGURE) return YEV_HS_PAUSED;
+        if (event == YEV_HS_EV_INTERRUPT)
+            return YEV_HS_INTERRUPTED;
+        if (event == YEV_HS_EV_CLOSE) return YEV_HS_CLOSING;
+        if (event == YEV_HS_EV_ERROR) return YEV_HS_ERROR;
+        return -1;
+    case YEV_HS_INTERRUPTED:
+        if (event == YEV_HS_EV_RECOVER ||
+            event == YEV_HS_EV_RESUME) return YEV_HS_RECOVERING;
+        if (event == YEV_HS_EV_CLOSE) return YEV_HS_CLOSING;
+        if (event == YEV_HS_EV_ERROR) return YEV_HS_ERROR;
+        return -1;
+    case YEV_HS_RECOVERING:
+        if (event == YEV_HS_EV_RECOVERED) return YEV_HS_ACTIVE;
+        if (event == YEV_HS_EV_INTERRUPT)
+            return YEV_HS_INTERRUPTED;
+        if (event == YEV_HS_EV_CLOSE) return YEV_HS_CLOSING;
+        if (event == YEV_HS_EV_ERROR) return YEV_HS_ERROR;
+        return -1;
+    case YEV_HS_CLOSING:
+        if (event == YEV_HS_EV_CLOSED) return YEV_HS_IDLE;
+        if (event == YEV_HS_EV_ERROR) return YEV_HS_ERROR;
+        return -1;
+    case YEV_HS_ERROR:
+        if (event == YEV_HS_EV_RESET) return YEV_HS_IDLE;
+        if (event == YEV_HS_EV_CLOSE) return YEV_HS_CLOSING;
+        return -1;
+    default:
+        return -1;
+    }
+}
+static inline int yev_hs_is_callback_event(int event) {
+    return event == YEV_HS_EV_OPENED ||
+           event == YEV_HS_EV_CLOSED ||
+           event == YEV_HS_EV_WORK_DONE ||
+           event == YEV_HS_EV_RECOVERED ||
+           event == YEV_HS_EV_ERROR;
+}
+/* Stale-generation callback gate: generation 0 is a local
+ * command, not a callback. */
+static inline int yev_hs_callback_is_stale(int event,
+                                           int generation,
+                                           int current) {
+    return yev_hs_is_callback_event(event) &&
+           generation != 0 && generation != current;
+}
+static inline int yev_hs_backoff_ms(int consecutive_failures) {
+    int attempt = consecutive_failures;
+    if (attempt < 1) attempt = 1;
+    if (attempt > 6) attempt = 6;
+    int delay = 250;
+    for (int i = 1; i < attempt; i++) delay *= 2;
+    if (delay > 8000) delay = 8000;
+    return delay + (attempt * 137) % 250;
+}
+static inline int yev_hs_may_recover(int kind, int reason,
+                                     int perm_state,
+                                     int in_foreground,
+                                     int fgs_running,
+                                     int adapter_on) {
+    if (reason == 7) return 0; /* PERM_REVOKED */
+    if (kind == YEV_ADAPTER_BIOMETRIC) return 0;
+    if (yev_hs_is_capture(kind))
+        return perm_state == YEV_PERM_GRANTED &&
+               (in_foreground || fgs_running);
+    if (kind == YEV_ADAPTER_LOCATION)
+        return adapter_on &&
+               (perm_state == YEV_PERM_GRANTED ||
+                perm_state == YEV_PERM_LIMITED);
+    if (kind == YEV_ADAPTER_BLUETOOTH)
+        return adapter_on && perm_state == YEV_PERM_GRANTED;
+    if (kind == YEV_ADAPTER_NFC)
+        return adapter_on && in_foreground;
+    return 1;
+}
+static inline int yev_hs_recovery_decision(int category,
+                                           int outcome,
+                                           int failures) {
+    if (category == YEV_HS_CAT_PERMISSION)
+        return outcome == YEV_AD_DENIED
+                   ? YEV_HS_REC_SETTINGS
+                   : YEV_HS_REC_USER_ACTION;
+    if (category == YEV_HS_CAT_USER ||
+        category == YEV_HS_CAT_SECURITY)
+        return YEV_HS_REC_USER_ACTION;
+    if (category == YEV_HS_CAT_CONFIG)
+        return YEV_HS_REC_RECONFIGURE;
+    if (category == YEV_HS_CAT_FATAL) return YEV_HS_REC_GIVE_UP;
+    if (failures >= YEV_HS_MAX_RECOVERIES)
+        return YEV_HS_REC_GIVE_UP;
+    if (category == YEV_HS_CAT_TRANSIENT ||
+        outcome == YEV_AD_BUSY || outcome == YEV_AD_TIMEOUT)
+        return failures <= 1 ? YEV_HS_REC_RETRY_NOW
+                             : YEV_HS_REC_RETRY_BACKOFF;
+    if (category == YEV_HS_CAT_HARDWARE ||
+        category == YEV_HS_CAT_OS_SERVICE)
+        return YEV_HS_REC_RETRY_BACKOFF;
+    return YEV_HS_REC_GIVE_UP;
+}
+static inline int yev_hs_lifecycle_action(int kind, int lc,
+                                          int state,
+                                          int fgs_running,
+                                          int bg_granted) {
+    if (state == YEV_HS_IDLE || state == YEV_HS_CLOSING)
+        return YEV_HS_ACT_CONTINUE;
+    if (lc == YEV_HS_LC_DESTROY) return YEV_HS_ACT_STOP;
+    if (lc == YEV_HS_LC_RESUME || lc == YEV_HS_LC_FOCUS_GAIN)
+        return (state == YEV_HS_INTERRUPTED ||
+                state == YEV_HS_PAUSED)
+                   ? YEV_HS_ACT_RESTART : YEV_HS_ACT_CONTINUE;
+    if (lc == YEV_HS_LC_CONFIG_CHANGE)
+        return kind == YEV_ADAPTER_CAMERA
+                   ? YEV_HS_ACT_RECONFIGURE
+                   : YEV_HS_ACT_CONTINUE;
+    if (lc == YEV_HS_LC_PROCESS_DEATH) return YEV_HS_ACT_STOP;
+    if (kind == YEV_ADAPTER_BIOMETRIC) return YEV_HS_ACT_CANCEL;
+    if (kind == YEV_ADAPTER_NFC) return YEV_HS_ACT_STOP;
+    if (yev_hs_is_capture(kind))
+        return fgs_running ? YEV_HS_ACT_KEEP_FGS
+                           : YEV_HS_ACT_STOP;
+    if (kind == YEV_ADAPTER_LOCATION)
+        return (bg_granted || fgs_running)
+                   ? YEV_HS_ACT_CONTINUE : YEV_HS_ACT_PAUSE;
+    return YEV_HS_ACT_CONTINUE;
+}
+static inline int yev_hs_restore_action(int kind, int was_active,
+                                        int perm_state,
+                                        int focus_regranted) {
+    if (!was_active) return YEV_HS_ACT_CONTINUE;
+    if (kind == YEV_ADAPTER_LOCATION)
+        return (perm_state == YEV_PERM_GRANTED ||
+                perm_state == YEV_PERM_LIMITED)
+                   ? YEV_HS_ACT_RESTART
+                   : YEV_HS_ACT_USER_ACTION;
+    if (kind == YEV_ADAPTER_BLUETOOTH)
+        return perm_state == YEV_PERM_GRANTED
+                   ? YEV_HS_ACT_RESTART
+                   : YEV_HS_ACT_USER_ACTION;
+    if (kind == YEV_ADAPTER_AUDIO_PLAYBACK)
+        return focus_regranted ? YEV_HS_ACT_RESTART
+                               : YEV_HS_ACT_USER_ACTION;
+    return YEV_HS_ACT_USER_ACTION;
+}
+
+/* Permission per kind/variant/SDK. Bluetooth scan/connect/
+ * advertise are runtime from API 31; legacy names are
+ * normal and legacy scan needed location (sequence gate).
+ * NFC is normal. INTERNET is never returned. */
+static inline const char* yev_hs_permission(int kind,
+                                            int variant,
+                                            int sdk) {
+    if (kind == YEV_ADAPTER_BLUETOOTH) {
+        if (sdk >= 31) {
+            if (variant == YEV_BT_CONNECT)
+                return "android.permission.BLUETOOTH_CONNECT";
+            if (variant == YEV_BT_ADVERTISE)
+                return "android.permission.BLUETOOTH_ADVERTISE";
+            return "android.permission.BLUETOOTH_SCAN";
+        }
+        return variant == YEV_BT_SCAN
+                   ? "android.permission.BLUETOOTH"
+                   : "android.permission.BLUETOOTH_ADMIN";
+    }
+    if (kind == YEV_ADAPTER_NFC)
+        return "android.permission.NFC";
+    return yev_adapter_permission(kind, variant);
+}
+static inline int yev_hs_permission_is_runtime(int kind,
+                                               int variant,
+                                               int sdk) {
+    (void)variant;
+    if (kind == YEV_ADAPTER_NFC ||
+        kind == YEV_ADAPTER_BIOMETRIC ||
+        kind == YEV_ADAPTER_AUDIO_PLAYBACK) return 0;
+    if (kind == YEV_ADAPTER_BLUETOOTH) return sdk >= 31;
+    return yev_adapter_permission_is_runtime(kind, sdk);
+}
+static inline int yev_hs_permission_sequence_ok(
+        int kind, int variant, int sdk, int foreground_state,
+        int second_state) {
+    if (kind == YEV_ADAPTER_LOCATION &&
+        variant == YEV_LOC_VARIANT_BACKGROUND)
+        return yev_background_location_may_request(
+            sdk, foreground_state, second_state);
+    if (kind == YEV_ADAPTER_BLUETOOTH &&
+        variant == YEV_BT_SCAN && sdk < 31)
+        return foreground_state == YEV_PERM_GRANTED ||
+               foreground_state == YEV_PERM_LIMITED;
+    if (kind == YEV_ADAPTER_CAMERA && variant == 1)
+        return foreground_state == YEV_PERM_GRANTED &&
+               second_state == YEV_PERM_GRANTED;
+    return 1;
+}
+static inline int yev_hs_perm_result_state(int granted,
+                                           int rationale,
+                                           int present) {
+    if (!present) return YEV_PERM_CANCELLED;
+    if (granted) return YEV_PERM_GRANTED;
+    return rationale ? YEV_PERM_DENIED
+                     : YEV_PERM_DENIED_FOREVER;
+}
+static inline int yev_hs_capability_from_facts(int kind,
+                                               int sdk,
+                                               int facts,
+                                               int os_enabled) {
+    int has_hw = 0;
+    int perm = YEV_PERM_UNKNOWN;
+    switch (kind) {
+    case YEV_ADAPTER_CAMERA:
+        has_hw = (facts & YEV_FACT_CAMERA_HW) != 0;
+        if (facts & YEV_FACT_CAMERA_PERM)
+            perm = YEV_PERM_GRANTED;
+        break;
+    case YEV_ADAPTER_LOCATION:
+        has_hw = (facts & YEV_FACT_LOCATION_HW) != 0;
+        if (facts & YEV_FACT_FINE_PERM) perm = YEV_PERM_GRANTED;
+        else if (facts & YEV_FACT_COARSE_PERM)
+            perm = YEV_PERM_LIMITED;
+        break;
+    case YEV_ADAPTER_AUDIO_RECORD:
+        has_hw = (facts & YEV_FACT_MIC_HW) != 0;
+        if (facts & YEV_FACT_MIC_PERM) perm = YEV_PERM_GRANTED;
+        break;
+    case YEV_ADAPTER_BIOMETRIC:
+        has_hw = (facts & (YEV_FACT_FINGERPRINT_HW |
+                           YEV_FACT_FACE_HW)) != 0;
+        perm = YEV_PERM_GRANTED;
+        break;
+    case YEV_ADAPTER_AUDIO_PLAYBACK:
+        has_hw = 1; perm = YEV_PERM_GRANTED; break;
+    case YEV_ADAPTER_BLUETOOTH:
+        has_hw = (facts & YEV_FACT_BLUETOOTH_HW) != 0;
+        if (facts & (YEV_FACT_BT_SCAN_PERM |
+                     YEV_FACT_BT_CONNECT_PERM))
+            perm = YEV_PERM_GRANTED;
+        break;
+    case YEV_ADAPTER_NFC:
+        has_hw = (facts & YEV_FACT_NFC_HW) != 0;
+        perm = YEV_PERM_GRANTED;
+        break;
+    default: break;
+    }
+    return yev_adapter_capability(kind, sdk, has_hw, os_enabled,
+                                  perm);
+}
+
+/* Per-kind config / event gates (mirror the YEV unit). */
+static inline int yev_hs_camera_config_outcome(
+        int width, int height, int fps, int max_width,
+        int max_height, int max_fps, int format, int flash_on,
+        int has_flash) {
+    if (width <= 0 || height <= 0 || fps <= 0)
+        return YEV_AD_INVALID;
+    if (width > max_width || height > max_height ||
+        fps > max_fps) return YEV_AD_INVALID;
+    if (format < 1 || format > 3) return YEV_AD_INVALID;
+    if (flash_on && !has_flash) return YEV_AD_INVALID;
+    return YEV_AD_OK;
+}
+static inline int yev_hs_camera_capture_failure(int reason) {
+    return reason == 1 ? YEV_AD_CANCELLED : YEV_AD_ERROR;
+}
+enum {
+    YEV_HS_FIX_ACCEPT = 0, YEV_HS_FIX_STALE = 1,
+    YEV_HS_FIX_INACCURATE = 2, YEV_HS_FIX_MOCK = 3,
+    YEV_HS_FIX_OUT_OF_ORDER = 4, YEV_HS_FIX_THROTTLED = 5,
+    YEV_HS_FIX_TOO_CLOSE = 6, YEV_HS_FIX_NO_PRECISION = 7
+};
+static inline int yev_hs_location_fix_decision(
+        int64_t now_ms, int64_t fix_ms, int accuracy_m,
+        int max_accuracy_m, int precision, int is_mock,
+        int allow_mock, int64_t last_fix_ms,
+        int min_interval_ms, int moved_milli,
+        int min_distance_milli) {
+    if (precision <= 0) return YEV_HS_FIX_NO_PRECISION;
+    if (is_mock && !allow_mock) return YEV_HS_FIX_MOCK;
+    if (fix_ms > now_ms) return YEV_HS_FIX_OUT_OF_ORDER;
+    if (last_fix_ms > 0 && fix_ms <= last_fix_ms)
+        return YEV_HS_FIX_OUT_OF_ORDER;
+    if (now_ms - fix_ms > 30000) return YEV_HS_FIX_STALE;
+    if (accuracy_m <= 0 || accuracy_m > max_accuracy_m)
+        return YEV_HS_FIX_INACCURATE;
+    if (last_fix_ms > 0 &&
+        fix_ms - last_fix_ms < min_interval_ms)
+        return YEV_HS_FIX_THROTTLED;
+    if (min_distance_milli > 0 && last_fix_ms > 0 &&
+        moved_milli < min_distance_milli)
+        return YEV_HS_FIX_TOO_CLOSE;
+    return YEV_HS_FIX_ACCEPT;
+}
+static inline int yev_hs_location_provider_status(int status) {
+    if (status == 2) return YEV_AD_OK;
+    if (status == 1) return YEV_AD_NOT_READY;
+    if (status == 0) return YEV_AD_UNAVAILABLE;
+    return YEV_AD_ERROR;
+}
+static inline int yev_hs_audio_config_outcome(
+        int rate, int channels, int bits, int buffer_frames,
+        int min_buffer_frames) {
+    if (!(rate == 8000 || rate == 11025 || rate == 16000 ||
+          rate == 22050 || rate == 32000 || rate == 44100 ||
+          rate == 48000)) return YEV_AD_INVALID;
+    if (channels < 1 || channels > 2) return YEV_AD_INVALID;
+    if (bits != 8 && bits != 16 && bits != 32)
+        return YEV_AD_INVALID;
+    if (buffer_frames < min_buffer_frames ||
+        min_buffer_frames <= 0) return YEV_AD_INVALID;
+    return YEV_AD_OK;
+}
+enum {
+    YEV_HS_PLAY_CONTINUE = 0, YEV_HS_PLAY_PAUSE = 1,
+    YEV_HS_PLAY_DUCK = 2, YEV_HS_PLAY_RESUME = 3,
+    YEV_HS_PLAY_STOP = 4
+};
+static inline int yev_hs_playback_focus_action(int focus_event,
+                                               int duckable,
+                                               int was_playing) {
+    switch (focus_event) {
+    case 1: return was_playing ? YEV_HS_PLAY_RESUME
+                               : YEV_HS_PLAY_CONTINUE;
+    case 2: return YEV_HS_PLAY_STOP;
+    case 3: return YEV_HS_PLAY_PAUSE;
+    case 4: return duckable ? YEV_HS_PLAY_DUCK
+                            : YEV_HS_PLAY_PAUSE;
+    default: return YEV_HS_PLAY_PAUSE;
+    }
+}
+static inline int yev_hs_biometric_config_outcome(
+        int strength, int required_strength, int crypto_bound,
+        int sensitive, int negative_button,
+        int device_credential) {
+    if (negative_button && device_credential)
+        return YEV_AD_INVALID;
+    if (strength <= 0 || strength < required_strength)
+        return YEV_AD_NOT_READY;
+    if (!yev_biometric_binding_ok(strength, crypto_bound,
+                                  sensitive))
+        return YEV_AD_DENIED;
+    return YEV_AD_OK;
+}
+static inline int yev_hs_bt_scan_may_start(
+        int adapter_on, int perm_state, int scans_in_window,
+        int window_ms, int requested_duration_ms) {
+    if (!adapter_on) return YEV_AD_UNAVAILABLE;
+    if (perm_state != YEV_PERM_GRANTED) return YEV_AD_DENIED;
+    if (requested_duration_ms <= 0 ||
+        requested_duration_ms > 30000) return YEV_AD_INVALID;
+    if (scans_in_window >= 5 && window_ms < 30000)
+        return YEV_AD_BUSY;
+    return YEV_AD_OK;
+}
+static inline int yev_hs_bt_mtu_clamp(int requested) {
+    if (requested < 23) return 23;
+    if (requested > 517) return 517;
+    return requested;
+}
+static inline int yev_hs_bt_gatt_may(int connected,
+                                     int properties, int op) {
+    if (!connected) return YEV_AD_NOT_READY;
+    if (op != 2 && op != 4 && op != 8 && op != 16 && op != 32)
+        return YEV_AD_INVALID;
+    if ((properties & op) == 0) return YEV_AD_DENIED;
+    return YEV_AD_OK;
+}
+static inline int yev_hs_bt_scan_failure(int error_code) {
+    if (error_code == 1 || error_code == 5 || error_code == 6)
+        return YEV_AD_BUSY;
+    if (error_code == 4) return YEV_AD_UNAVAILABLE;
+    return YEV_AD_ERROR;
+}
+static inline int yev_hs_bt_gatt_status(int status) {
+    if (status == 0) return YEV_AD_OK;
+    if (status == 8) return YEV_AD_TIMEOUT;
+    if (status == 19 || status == 22) return YEV_AD_CANCELLED;
+    return YEV_AD_ERROR;
+}
+static inline int yev_hs_nfc_may_start(int adapter_on,
+                                       int in_foreground,
+                                       int reader_mode) {
+    if (!adapter_on) return YEV_AD_UNAVAILABLE;
+    if (reader_mode && !in_foreground) return YEV_AD_DENIED;
+    return YEV_AD_OK;
+}
+static inline int yev_hs_nfc_tag_decision(int tag_present,
+                                          int write,
+                                          int writable,
+                                          int capacity_bytes,
+                                          int payload_bytes) {
+    if (!tag_present) return YEV_AD_NOT_READY;
+    if (payload_bytes < 0) return YEV_AD_INVALID;
+    if (write) {
+        if (!writable) return YEV_AD_DENIED;
+        if (capacity_bytes <= 0 ||
+            payload_bytes > capacity_bytes)
+            return YEV_AD_INVALID;
+    }
+    return YEV_AD_OK;
+}
+static inline int yev_hs_nfc_error(int family) {
+    if (family == 1) return YEV_HS_INTERRUPTED_OUT;
+    if (family == 3 || family == 5) return YEV_AD_INVALID;
+    if (family == 4) return YEV_AD_DENIED;
+    return YEV_AD_ERROR;
+}
+static inline int yev_hs_outcome_category(int outcome) {
+    switch (outcome) {
+    case YEV_AD_OK: return YEV_HS_CAT_NONE;
+    case YEV_AD_CANCELLED: return YEV_HS_CAT_USER;
+    case YEV_AD_DENIED: return YEV_HS_CAT_PERMISSION;
+    case YEV_AD_UNAVAILABLE:
+    case YEV_HS_INTERRUPTED_OUT: return YEV_HS_CAT_HARDWARE;
+    case YEV_AD_INVALID: return YEV_HS_CAT_CONFIG;
+    case YEV_AD_BUSY:
+    case YEV_AD_TIMEOUT:
+    case YEV_AD_NOT_READY:
+    case YEV_HS_STALE_CALLBACK:
+    case YEV_HS_CONFLICT: return YEV_HS_CAT_TRANSIENT;
+    case YEV_AD_LOCKED_OUT: return YEV_HS_CAT_SECURITY;
+    default: return YEV_HS_CAT_FATAL;
+    }
+}
+static inline int yev_hs_error_retryable(int category,
+                                         int outcome) {
+    if (category == YEV_HS_CAT_TRANSIENT) return 1;
+    if (category == YEV_HS_CAT_HARDWARE &&
+        outcome == YEV_HS_INTERRUPTED_OUT) return 1;
+    if (category == YEV_HS_CAT_OS_SERVICE) return 1;
+    return 0;
+}
 
 #endif /* YEV_ANDROID_LOGIC_H */

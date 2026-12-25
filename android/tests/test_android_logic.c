@@ -339,6 +339,195 @@ int main(void) {
               == 2048 * 2048 * 4 &&
           yev_gpu_texture_bytes(0, 10, YEV_GPU_VULKAN) == 0);
 
+
+    /* ---- wave 13: hardware-session layer ---- */
+    CHECK("hs bluetooth/nfc permission per sdk",
+          strcmp(yev_hs_permission(YEV_ADAPTER_BLUETOOTH,
+                                   YEV_BT_SCAN, 34),
+                 "android.permission.BLUETOOTH_SCAN") == 0 &&
+          strcmp(yev_hs_permission(YEV_ADAPTER_BLUETOOTH,
+                                   YEV_BT_CONNECT, 30),
+                 "android.permission.BLUETOOTH_ADMIN") == 0 &&
+          strcmp(yev_hs_permission(YEV_ADAPTER_NFC, 0, 34),
+                 "android.permission.NFC") == 0 &&
+          yev_hs_permission_is_runtime(YEV_ADAPTER_BLUETOOTH,
+                                       YEV_BT_SCAN, 34) == 1 &&
+          yev_hs_permission_is_runtime(YEV_ADAPTER_BLUETOOTH,
+                                       YEV_BT_SCAN, 30) == 0 &&
+          yev_hs_permission_is_runtime(YEV_ADAPTER_NFC, 0, 34)
+              == 0);
+    CHECK("hs permission sequencing",
+          yev_hs_permission_sequence_ok(
+              YEV_ADAPTER_BLUETOOTH, YEV_BT_SCAN, 30,
+              YEV_PERM_UNKNOWN, 0) == 0 &&
+          yev_hs_permission_sequence_ok(
+              YEV_ADAPTER_BLUETOOTH, YEV_BT_SCAN, 30,
+              YEV_PERM_LIMITED, 0) == 1 &&
+          yev_hs_permission_sequence_ok(
+              YEV_ADAPTER_CAMERA, 1, 34, YEV_PERM_GRANTED,
+              YEV_PERM_DENIED) == 0 &&
+          yev_hs_permission_sequence_ok(
+              YEV_ADAPTER_CAMERA, 1, 34, YEV_PERM_GRANTED,
+              YEV_PERM_GRANTED) == 1);
+    CHECK("hs perm result classification",
+          yev_hs_perm_result_state(1, 0, 1) == YEV_PERM_GRANTED &&
+          yev_hs_perm_result_state(0, 1, 1) == YEV_PERM_DENIED &&
+          yev_hs_perm_result_state(0, 0, 1) ==
+              YEV_PERM_DENIED_FOREVER &&
+          yev_hs_perm_result_state(0, 0, 0) ==
+              YEV_PERM_CANCELLED);
+    CHECK("hs session interrupt/recover path",
+          yev_hs_transition(YEV_ADAPTER_CAMERA, YEV_HS_ACTIVE,
+                            YEV_HS_EV_INTERRUPT) ==
+              YEV_HS_INTERRUPTED &&
+          yev_hs_transition(YEV_ADAPTER_CAMERA,
+                            YEV_HS_INTERRUPTED,
+                            YEV_HS_EV_RECOVER) ==
+              YEV_HS_RECOVERING &&
+          yev_hs_transition(YEV_ADAPTER_CAMERA,
+                            YEV_HS_RECOVERING,
+                            YEV_HS_EV_RECOVERED) ==
+              YEV_HS_ACTIVE &&
+          yev_hs_transition(YEV_ADAPTER_BIOMETRIC, YEV_HS_ACTIVE,
+                            YEV_HS_EV_INTERRUPT) == YEV_HS_ERROR &&
+          yev_hs_transition(YEV_ADAPTER_BIOMETRIC, YEV_HS_ACTIVE,
+                            YEV_HS_EV_PAUSE) == -1);
+    CHECK("hs stale callback gate",
+          yev_hs_callback_is_stale(YEV_HS_EV_OPENED, 1, 2) == 1 &&
+          yev_hs_callback_is_stale(YEV_HS_EV_OPENED, 2, 2) == 0 &&
+          yev_hs_callback_is_stale(YEV_HS_EV_PAUSE, 1, 2) == 0);
+    CHECK("hs arbitration merge/preempt/deny",
+          yev_hs_arbitrate(YEV_ADAPTER_LOCATION, YEV_HS_ACTIVE,
+                           YEV_ADAPTER_LOCATION, 1, 1) ==
+              YEV_HS_ARB_MERGE &&
+          yev_hs_arbitrate(YEV_ADAPTER_CAMERA, YEV_HS_ACTIVE,
+                           YEV_ADAPTER_CAMERA, 1, 2) ==
+              YEV_HS_ARB_PREEMPT &&
+          yev_hs_arbitrate(YEV_ADAPTER_BIOMETRIC, YEV_HS_ACTIVE,
+                           YEV_ADAPTER_CAMERA, 1, 9) ==
+              YEV_HS_ARB_DENY_BUSY &&
+          yev_hs_arbitrate(YEV_ADAPTER_CAMERA, YEV_HS_ACTIVE,
+                           YEV_ADAPTER_AUDIO_RECORD, 1, 1) ==
+              YEV_HS_ARB_ALLOW);
+    CHECK("hs lifecycle matrix",
+          yev_hs_lifecycle_action(YEV_ADAPTER_CAMERA,
+                                  YEV_HS_LC_PAUSE,
+                                  YEV_HS_ACTIVE, 0, 0) ==
+              YEV_HS_ACT_STOP &&
+          yev_hs_lifecycle_action(YEV_ADAPTER_CAMERA,
+                                  YEV_HS_LC_PAUSE,
+                                  YEV_HS_ACTIVE, 1, 0) ==
+              YEV_HS_ACT_KEEP_FGS &&
+          yev_hs_lifecycle_action(YEV_ADAPTER_BIOMETRIC,
+                                  YEV_HS_LC_PAUSE,
+                                  YEV_HS_ACTIVE, 0, 0) ==
+              YEV_HS_ACT_CANCEL &&
+          yev_hs_lifecycle_action(YEV_ADAPTER_LOCATION,
+                                  YEV_HS_LC_STOP,
+                                  YEV_HS_ACTIVE, 0, 1) ==
+              YEV_HS_ACT_CONTINUE &&
+          yev_hs_lifecycle_action(YEV_ADAPTER_NFC,
+                                  YEV_HS_LC_PAUSE,
+                                  YEV_HS_ACTIVE, 0, 0) ==
+              YEV_HS_ACT_STOP);
+    CHECK("hs restore never auto-restarts capture",
+          yev_hs_restore_action(YEV_ADAPTER_CAMERA, 1,
+                                YEV_PERM_GRANTED, 1) ==
+              YEV_HS_ACT_USER_ACTION &&
+          yev_hs_restore_action(YEV_ADAPTER_LOCATION, 1,
+                                YEV_PERM_LIMITED, 0) ==
+              YEV_HS_ACT_RESTART &&
+          yev_hs_restore_action(YEV_ADAPTER_AUDIO_PLAYBACK, 1,
+                                YEV_PERM_GRANTED, 0) ==
+              YEV_HS_ACT_USER_ACTION);
+    CHECK("hs capability from facts incl bluetooth/nfc",
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_NFC, 34, YEV_FACT_NFC_HW, 1) ==
+              YEV_CAP_READY &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BLUETOOTH, 34, YEV_FACT_BLUETOOTH_HW,
+              1) == YEV_CAP_NEEDS_PERMISSION &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_BLUETOOTH, 34,
+              YEV_FACT_BLUETOOTH_HW | YEV_FACT_BT_SCAN_PERM, 1) ==
+              YEV_CAP_READY &&
+          yev_hs_capability_from_facts(
+              YEV_ADAPTER_LOCATION, 34,
+              YEV_FACT_LOCATION_HW | YEV_FACT_COARSE_PERM, 1) ==
+              YEV_CAP_LIMITED_READY);
+    CHECK("hs camera/location/audio gates",
+          yev_hs_camera_config_outcome(1920, 1080, 30, 3840,
+                                       2160, 60, 1, 0, 0) ==
+              YEV_AD_OK &&
+          yev_hs_camera_config_outcome(9999, 1080, 30, 3840,
+                                       2160, 60, 1, 0, 0) ==
+              YEV_AD_INVALID &&
+          yev_hs_camera_capture_failure(1) ==
+              YEV_AD_CANCELLED &&
+          yev_hs_location_fix_decision(100000, 99000, 5, 50, 2,
+                                       0, 0, 90000, 1000, 5000,
+                                       1000) ==
+              YEV_HS_FIX_ACCEPT &&
+          yev_hs_location_fix_decision(100000, 99000, 5, 50, 0,
+                                       0, 0, 90000, 1000, 5000,
+                                       1000) ==
+              YEV_HS_FIX_NO_PRECISION &&
+          yev_hs_audio_config_outcome(44100, 2, 16, 4096,
+                                      2048) == YEV_AD_OK &&
+          yev_hs_audio_config_outcome(12345, 2, 16, 4096,
+                                      2048) == YEV_AD_INVALID &&
+          yev_hs_playback_focus_action(4, 1, 1) ==
+              YEV_HS_PLAY_DUCK &&
+          yev_hs_playback_focus_action(2, 1, 1) ==
+              YEV_HS_PLAY_STOP);
+    CHECK("hs biometric config exclusivity",
+          yev_hs_biometric_config_outcome(2, 2, 1, 1, 1, 1) ==
+              YEV_AD_INVALID &&
+          yev_hs_biometric_config_outcome(2, 2, 1, 1, 1, 0) ==
+              YEV_AD_OK &&
+          yev_hs_biometric_config_outcome(1, 2, 1, 1, 1, 0) ==
+              YEV_AD_NOT_READY);
+    CHECK("hs bluetooth/nfc gates",
+          yev_hs_bt_scan_may_start(1, YEV_PERM_GRANTED, 5,
+                                   10000, 10000) == YEV_AD_BUSY &&
+          yev_hs_bt_scan_may_start(0, YEV_PERM_GRANTED, 0, 0,
+                                   10000) == YEV_AD_UNAVAILABLE &&
+          yev_hs_bt_mtu_clamp(9999) == 517 &&
+          yev_hs_bt_gatt_may(1, 2, 8) == YEV_AD_DENIED &&
+          yev_hs_bt_scan_failure(6) == YEV_AD_BUSY &&
+          yev_hs_bt_gatt_status(133) == YEV_AD_ERROR &&
+          yev_hs_nfc_may_start(1, 0, 1) == YEV_AD_DENIED &&
+          yev_hs_nfc_tag_decision(1, 1, 1, 100, 101) ==
+              YEV_AD_INVALID &&
+          yev_hs_nfc_error(1) == YEV_HS_INTERRUPTED_OUT);
+    CHECK("hs error taxonomy + recovery",
+          yev_hs_outcome_category(YEV_AD_DENIED) ==
+              YEV_HS_CAT_PERMISSION &&
+          yev_hs_outcome_category(YEV_AD_LOCKED_OUT) ==
+              YEV_HS_CAT_SECURITY &&
+          yev_hs_outcome_category(99) == YEV_HS_CAT_FATAL &&
+          yev_hs_error_retryable(YEV_HS_CAT_TRANSIENT,
+                                 YEV_AD_BUSY) == 1 &&
+          yev_hs_error_retryable(YEV_HS_CAT_FATAL,
+                                 YEV_AD_ERROR) == 0 &&
+          yev_hs_recovery_decision(YEV_HS_CAT_PERMISSION,
+                                   YEV_AD_DENIED, 1) ==
+              YEV_HS_REC_SETTINGS &&
+          yev_hs_recovery_decision(YEV_HS_CAT_TRANSIENT,
+                                   YEV_AD_BUSY, 99) ==
+              YEV_HS_REC_GIVE_UP &&
+          yev_hs_backoff_ms(1) == 387 &&
+          yev_hs_backoff_ms(99) <= 8250);
+    CHECK("hs may-recover gates",
+          yev_hs_may_recover(YEV_ADAPTER_CAMERA, 1,
+                             YEV_PERM_GRANTED, 1, 0, 1) == 1 &&
+          yev_hs_may_recover(YEV_ADAPTER_CAMERA, 7,
+                             YEV_PERM_GRANTED, 1, 0, 1) == 0 &&
+          yev_hs_may_recover(YEV_ADAPTER_BIOMETRIC, 1,
+                             YEV_PERM_GRANTED, 1, 0, 1) == 0 &&
+          yev_hs_may_recover(YEV_ADAPTER_NFC, 1,
+                             YEV_PERM_GRANTED, 0, 0, 1) == 0);
+
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {
         printf("ANDROID LOGIC HOST TEST PASSED\n");

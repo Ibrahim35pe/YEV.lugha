@@ -97,6 +97,17 @@ Android بطبقات قرار محوّلات/hot reload/GPU بلا إثبات
 بانتظار تأكيد إبراهيم: الفئات العامة وتوابعها،
 YAML/Markdown/Template، التوثيق والأمثلة.
 
+تحديث موجة التعميق الثالثة عشرة (2026-12-25): 86 وحدة
+`std/`؛ video وsensors بتعداد كامل عند طبقة القرار،
+شبكات Happy Eyeballs/deadlines/IDNA وتكافؤ مترجم ذاتي
+لـ103 builtins، QUIC/DoQ/mDNS وIXFR/UPDATE، مترجم
+ذاتي HTTPS/Ed25519 وشمولية match بنقطة ثبات حرفية،
+Android بطبقة جلسات عتاد بلا إثبات جهاز
+(`docs/DEEPEN13_WAVE.md`). العدّاد لم يتغير: 0 فصل و0
+محرك/مكتبة مكتمل بمعنى الوثيقتين الكامل. المحظور
+بانتظار تأكيد إبراهيم: الفئات العامة وتوابعها،
+YAML/Markdown/Template، التوثيق والأمثلة.
+
 ## ملخص الفصول
 
 31 فصلًا: **منفذ 3** (فصول وثائقية بطبيعتها)، **جزئي 28**،
@@ -163,7 +174,7 @@ YAML/Markdown/Template، التوثيق والأمثلة.
 | Input | جزئي | إدخال محقون برمجيًا في UI؛ `input()` نصي |
 | Accessibility | جزئي | `std/accessibility.yev` موجة الوثيقة، متحقق في الدمج |
 | Localization | جزئي | `std/localization.yev`؛ خط gfx ما زال ASCII |
-| Network | جزئي | TCP بدائيات، `std/http.yev` HTTP/1.1؛ DNS localhost/IPv4، chunked يرجع 501 صريحًا |
+| Network | جزئي | TCP/UDP IPv4+IPv6، حل أسماء (hosts/DNS/search domains/IDNA)، Happy Eyeballs، deadlines، أخطاء مكتوبة النوع، async/actors، `std/net.yev` + `std/http.yev`؛ حدود متبقية في docs/deepen13-net.md |
 | Storage | جزئي | ملفات + `std/kv.yev`؛ لا محرك DB |
 | Security | جزئي | SHA-256 في `std/hash.yev`؛ توقيع حزم بالتوازي |
 | Media | جزئي | `std/media.yev` WAV/BMP برمجيًا |
@@ -194,7 +205,7 @@ YAML/Markdown/Template، التوثيق والأمثلة.
 | 20.4 `yev.math` | جزئي | `std/math.yev`، `std/random.yev` xorshift64 غير تشفيري |
 | 20.5 `yev.time` | جزئي | `std/datetime.yev` UTC/ISO بلا قاعدة مناطق زمنية |
 | 20.6 `yev.io` | جزئي | ملفات builtins، `std/csv.yev` |
-| 20.7 `yev.net` | جزئي | TCP + `std/http.yev`؛ حدود DNS/chunked أعلاه |
+| 20.7 `yev.net` | جزئي | TCP/UDP + `std/net.yev` (typed errors/deadlines/Happy Eyeballs/IDNA/policy)؛ حدود متبقية في docs/deepen13-net.md |
 | 20.8 `yev.data`/`yev.json` | جزئي | `std/json.yev` |
 | 20.9 `yev.security`/`yev.crypto` | جزئي | `std/hash.yev` SHA-256/FNV/CRC32 فقط |
 | 20.10 `yev.concurrent` | جزئي | spawn/Channel لغةً، لا مكتبة كاملة |

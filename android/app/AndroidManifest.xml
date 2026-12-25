@@ -22,7 +22,13 @@
      The hardware features below are required=false so the app
      installs everywhere and reports capability honestly; an
      app that opts into an adapter declares exactly that
-     adapter's permission (adp_manifest_permissions). -->
+     adapter's permission (adp_manifest_permissions).
+     Wave 13: the hardware-session layer
+     (std/hardware_sessions.yev) also covers bluetooth and
+     NFC sessions; this app opts into neither, so it declares
+     none of BLUETOOTH_SCAN / BLUETOOTH_CONNECT /
+     BLUETOOTH_ADVERTISE / BLUETOOTH / BLUETOOTH_ADMIN / NFC.
+     Their features are required=false like the rest. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.yev.tasks"
     android:versionCode="1"
@@ -51,6 +57,12 @@
     <uses-feature android:name="android.hardware.fingerprint"
         android:required="false" />
     <uses-feature android:name="android.hardware.biometrics.face"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.nfc"
         android:required="false" />
     <application
         android:label="@string/app_name"
