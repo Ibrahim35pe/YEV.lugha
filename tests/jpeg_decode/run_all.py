@@ -402,12 +402,15 @@ def main():
             ("sof3 lossless mutated",
              good[:sof_at + 1] + b"\xc3" + good[sof_at + 2:],
              "lossless"),
-            ("sof9 arithmetic mutated",
-             good[:sof_at + 1] + b"\xc9" + good[sof_at + 2:],
-             "arithmetic"),
-            ("12-bit precision mutated",
-             good[:sof_at + 4] + b"\x0c" + good[sof_at + 5:],
-             "8-bit"),
+            # SOF9 arithmetic and 12-bit are supported now
+            # (tests/jpeg_arith12); lossless arithmetic and
+            # other precisions stay rejected.
+            ("sof11 lossless arithmetic mutated",
+             good[:sof_at + 1] + b"\xcb" + good[sof_at + 2:],
+             "lossless"),
+            ("13-bit precision mutated",
+             good[:sof_at + 4] + b"\x0d" + good[sof_at + 5:],
+             "precision"),
             ("bad huffman counts", bytes(bad_dht), None),
             ("huge dimensions", bytes(huge), "out of range"),
             ("scan before frame",

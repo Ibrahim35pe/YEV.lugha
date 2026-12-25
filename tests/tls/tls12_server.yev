@@ -1,0 +1,171 @@
+// Flexible TLS server probe for run_tls12.py.
+// Usage: tls12_server <port> <chain_pem|-> <key_pem|-> [key=value ...]
+//   alpn=<name> min=771|772 max=771|772 suite=<int>
+//   client_ca=<path> require_client=1
+//   ticket_key=<text> psk_identity=<id> psk_key_hex=<hex>
+//   count=<n>  (accept n connections sequentially, echo each)
+// Prints one CONNECTED line per connection with version,
+// suite, alpn, resumed and the authenticated peer identity.
+import "../../std/tls.yev";
+
+fn parse_int(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn opt_value(name: &String) -> String {
+    var i = 4;
+    while i < arg_count() {
+        let item = arg(i);
+        var eq = 0 - 1;
+        var j = 0;
+        while j < item.len() {
+            if item.byte_at(j) == 61 && eq < 0 {
+                eq = j;
+            }
+            j = j + 1;
+        }
+        if eq > 0 && &item.slice(0, eq) == name {
+            return item.slice(eq + 1, item.len());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn read_or_empty(path: &String) -> String {
+    if path.len() == 0 || path == "-" {
+        return "";
+    }
+    return match read_file(path) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+}
+fn accepted_placeholder() -> TlsClient {
+    return TlsClient {
+        fd: 0 - 1, raw_buffer: [],
+        client_keys: TlsKeys { key: [], iv: [], suite: 0 },
+        server_keys: TlsKeys { key: [], iv: [], suite: 0 },
+        client_secret: [], server_secret: [],
+        client_seq: 0, server_seq: 0, closed: true, error: "",
+        negotiated_alpn: "", suite: 0, is_server: true,
+        pending_handshake: [], version: 771, resumed: false,
+        peer_identity: "", session_ticket: [],
+        session_secret: [], session_nonce: [],
+        session_age_add: 0, session_lifetime: 0,
+        session_issued: 0, session_server_name: "", ems: false
+    };
+}
+fn main() -> Int {
+    if arg_count() < 4 {
+        println("usage: tls12_server <port> <chain|-> <key|-> [k=v]");
+        return 2;
+    }
+    let port = parse_int(&arg(1));
+    let chain_pem = read_or_empty(&arg(2));
+    let key_pem = read_or_empty(&arg(3));
+    var config = tls_server_config(&chain_pem, &key_pem,
+        &opt_value(&"alpn"));
+    let min_text = opt_value(&"min");
+    if min_text.len() > 0 {
+        config.min_version = parse_int(&min_text);
+    }
+    let max_text = opt_value(&"max");
+    if max_text.len() > 0 {
+        config.max_version = parse_int(&max_text);
+    }
+    let suite_text = opt_value(&"suite");
+    if suite_text.len() > 0 {
+        config.cipher_suites = [parse_int(&suite_text)];
+    }
+    config.client_ca_pem =
+        read_or_empty(&opt_value(&"client_ca"));
+    config.require_client_cert =
+        opt_value(&"require_client") == "1";
+    config.ticket_key = opt_value(&"ticket_key");
+    config.psk_identity = opt_value(&"psk_identity");
+    config.psk_key_hex = opt_value(&"psk_key_hex");
+    var count = 1;
+    let count_text = opt_value(&"count");
+    if count_text.len() > 0 {
+        count = parse_int(&count_text);
+    }
+    let config_problem = tls_validate_server_config(&config);
+    if config_problem.len() > 0 {
+        println("TLS SERVER FAILED: " + config_problem);
+        return 1;
+    }
+    let listener = tcp_listen(port);
+    if listener < 0 {
+        println("TLS SERVER FAILED: listen");
+        return 1;
+    }
+    println("TLS SERVER LISTENING");
+    var served = 0;
+    var failures = 0;
+    while served + failures < count {
+        let fd = tcp_accept(listener);
+        if fd < 0 {
+            println("TLS SERVER FAILED: accept");
+            tcp_close(listener);
+            return 1;
+        }
+        var result = tls_accept_config(fd, &config);
+        var conn = match result {
+            Ok(accepted) => accepted,
+            Err(reason) => {
+                println("TLS SERVER FAILED: " + reason);
+                failures = failures + 1;
+                accepted_placeholder()
+            }
+        };
+        if tls_is_closed(&conn) && tls_negotiated_suite(&conn) == 0 {
+            continue;
+        }
+        println("TLS SERVER CONNECTED version="
+            + tls_version_name(&conn)
+            + " suite=" + tls_negotiated_suite_name(&conn)
+            + " alpn=" + tls_negotiated_alpn(&conn)
+            + " resumed=" + to_string(tls_resumed(&conn))
+            + " identity=" + tls_peer_identity(&conn));
+        var echoed = 0;
+        var rounds = 0;
+        while rounds < 10000 {
+            let chunk = tls_recv(&mut conn);
+            if chunk.len() == 0 {
+                break;
+            }
+            echoed = echoed + chunk.len();
+            if !tls_send(&mut conn, &chunk) {
+                break;
+            }
+            rounds = rounds + 1;
+        }
+        let problem = tls_last_error(&conn);
+        tls_close(&mut conn);
+        if problem.len() > 0
+            && &problem != &"connection closed by peer" {
+            println("TLS SERVER FAILED: " + problem);
+            failures = failures + 1;
+        } else {
+            println("TLS SERVER OK echoed="
+                + to_string(echoed));
+            served = served + 1;
+        }
+    }
+    tcp_close(listener);
+    println("TLS SERVER DONE served=" + to_string(served)
+        + " failures=" + to_string(failures));
+    if failures > 0 {
+        return 1;
+    }
+    return 0;
+}

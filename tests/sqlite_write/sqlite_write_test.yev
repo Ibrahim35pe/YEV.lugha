@@ -460,19 +460,29 @@ fn scenario_modify(st: &mut TestState, path: &String) -> Int {
     expect(st, sqlitew_create_index(&mut db, &"idx_yev_v",
         &"yev_table", [sqlitew_index_col(&"v")], false),
         &"create index in python db");
-    // Tables with semantics we do not implement: DML refused,
-    // objects preserved.
+    // Trigger / FK / CHECK tables written by Python: DML is
+    // enforced, not refused.
     r = sqlitew_insert(&mut db, &"with_trigger",
         [sqlitew_int(1), sqlitew_text(&"x")]);
-    expect(st, !r.ok, &"trigger table DML refused");
-    println("trigger_error " + r.error);
+    expect(st, r.ok, &"trigger table insert fires trigger");
+    if !r.ok { println(r.error); }
+    r = sqlitew_insert(&mut db, &"parent", [sqlitew_int(1)]);
+    expect(st, r.ok, &"insert parent row");
+    expect(st, sqlitew_set_foreign_keys(&mut db, true),
+        &"foreign_keys on for modify");
     r = sqlitew_insert(&mut db, &"with_fk",
         [sqlitew_int(1), sqlitew_int(1)]);
-    expect(st, !r.ok, &"fk table DML refused");
+    expect(st, r.ok, &"fk table valid insert");
+    r = sqlitew_insert(&mut db, &"with_fk",
+        [sqlitew_int(2), sqlitew_int(99)]);
+    expect(st, !r.ok, &"fk table violation rejected");
     println("fk_error " + r.error);
     r = sqlitew_insert(&mut db, &"with_check",
         [sqlitew_int(5)]);
-    expect(st, !r.ok, &"check table DML refused");
+    expect(st, r.ok, &"check table valid insert");
+    r = sqlitew_insert(&mut db, &"with_check",
+        [sqlitew_int(0 - 5)]);
+    expect(st, !r.ok, &"check table violation rejected");
     println("check_error " + r.error);
     r = sqlitew_insert(&mut db, &"without_rowid_t",
         [sqlitew_text(&"a"), sqlitew_int(1)]);
@@ -749,10 +759,24 @@ fn scenario_reader_back(st: &mut TestState,
 
 fn scenario_wal_refusal(st: &mut TestState,
                          path: &String) -> Int {
+    // Formerly the WAL-refusal scenario; WAL databases now
+    // open, replay and accept writes.
     var db = sqlitew_open(path);
-    expect(st, !db.ok, &"WAL database refused");
-    println("wal_error " + db.error);
-    return finish(st, &"WAL_REFUSAL");
+    expect_ok(st, &db, &"WAL database opens");
+    if !db.ok {
+        println(db.error);
+        return finish(st, &"WAL_OPEN");
+    }
+    expect(st, &sqlitew_journal_mode(&db) == &"wal",
+        &"wal mode reported");
+    print("wal_open_rows ");
+    println(sqlitew_count(&mut db, &"t"));
+    var r = sqlitew_insert_cols(&mut db, &"t",
+        ["v"], [sqlitew_text(&"yev-row")]);
+    expect(st, r.ok, &"insert into wal db");
+    if !r.ok { println(r.error); }
+    expect(st, sqlitew_close(&mut db), &"wal close");
+    return finish(st, &"WAL_OPEN");
 }
 
 fn scenario_unit(st: &mut TestState) -> Int {
@@ -910,6 +934,643 @@ fn scenario_unit(st: &mut TestState) -> Int {
     return finish(st, &"UNIT");
 }
 
+fn scenario_wal_create(st: &mut TestState,
+                       path: &String) -> Int {
+    var db = sqlitew_create(path, 512);
+    expect_ok(st, &db, &"wal create");
+    var id = sqlitew_column(&"id", &"INTEGER");
+    id.primary_key = true;
+    expect(st, sqlitew_create_table(&mut db, &"t",
+        [id, sqlitew_column(&"v", &"TEXT")], []),
+        &"wal create table");
+    var r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"before-wal")]);
+    expect(st, r.ok, &"insert before wal");
+    expect(st, &sqlitew_journal_mode(&db) == &"delete",
+        &"starts in delete mode");
+    expect(st, sqlitew_set_journal_mode(&mut db, &"wal"),
+        &"switch to wal");
+    if db.error.len() > 0 { println(db.error); }
+    expect(st, &sqlitew_journal_mode(&db) == &"wal",
+        &"now in wal mode");
+    r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"in-wal-1")]);
+    expect(st, r.ok, &"insert in wal 1");
+    r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"in-wal-2")]);
+    expect(st, r.ok, &"insert in wal 2");
+    let frames = sqlitew_wal_frame_count(&db);
+    print("wal_frames_before_checkpoint ");
+    println(frames);
+    expect(st, frames > 0, &"wal has frames");
+    // Transaction in WAL: uncommitted invisible to a second
+    // handle, rollback leaves WAL untouched.
+    expect(st, sqlitew_begin(&mut db), &"wal begin");
+    r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"ghost")]);
+    expect(st, r.ok, &"wal txn insert");
+    expect(st, sqlitew_rollback(&mut db), &"wal rollback");
+    expect(st, sqlitew_count(&mut db, &"t") == 3,
+        &"wal rollback count");
+    expect(st, sqlitew_wal_frame_count(&db) == frames,
+        &"wal rollback adds no frames");
+    let checkpointed = sqlitew_wal_checkpoint(&mut db);
+    print("wal_checkpointed ");
+    println(checkpointed);
+    expect(st, checkpointed == frames,
+        &"checkpoint returns frame count");
+    expect(st, sqlitew_wal_frame_count(&db) == 0,
+        &"wal empty after checkpoint");
+    // Auto-checkpoint at a small threshold.
+    expect(st, sqlitew_set_wal_autocheckpoint(&mut db, 2),
+        &"set autocheckpoint");
+    r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"auto-ckpt")]);
+    expect(st, r.ok, &"insert triggering autocheckpoint");
+    expect(st, sqlitew_wal_frame_count(&db) == 0,
+        &"autocheckpoint emptied wal");
+    expect(st, sqlitew_set_wal_autocheckpoint(&mut db, 1000),
+        &"restore autocheckpoint");
+    r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"tail")]);
+    expect(st, r.ok, &"insert tail row");
+    expect(st, sqlitew_wal_frame_count(&db) > 0,
+        &"wal has tail frames before close");
+    // Close checkpoints (last-connection semantics).
+    expect(st, sqlitew_close(&mut db), &"wal close");
+    return finish(st, &"WAL_CREATE");
+}
+fn scenario_wal_no_close(st: &mut TestState,
+                         path: &String) -> Int {
+    // Open a WAL database, commit one row, and exit WITHOUT
+    // closing: the -wal file keeps the uncheckpointed frames
+    // for the next reader (SQLite or YEV) to replay.
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"wal_no_close open");
+    if !db.ok {
+        println(db.error);
+        return finish(st, &"WAL_NO_CLOSE");
+    }
+    expect(st, &sqlitew_journal_mode(&db) == &"wal",
+        &"wal_no_close sees wal mode");
+    print("wal_count_before ");
+    println(sqlitew_count(&mut db, &"t"));
+    var r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"yev-wal-row")]);
+    expect(st, r.ok, &"wal_no_close insert");
+    if !r.ok { println(r.error); }
+    print("wal_frames ");
+    println(sqlitew_wal_frame_count(&db));
+    return finish(st, &"WAL_NO_CLOSE");
+}
+fn scenario_wal_open_write(st: &mut TestState,
+                           path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"wal open python db");
+    if !db.ok {
+        println(db.error);
+        return finish(st, &"WAL_OPEN_WRITE");
+    }
+    expect(st, &sqlitew_journal_mode(&db) == &"wal",
+        &"python db is wal");
+    print("wal_open_count ");
+    println(sqlitew_count(&mut db, &"t"));
+    print("wal_open_frames ");
+    println(sqlitew_wal_frame_count(&db));
+    var r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"yev-added")]);
+    expect(st, r.ok, &"insert into python wal db");
+    if !r.ok { println(r.error); }
+    let checkpointed = sqlitew_wal_checkpoint(&mut db);
+    print("wal_open_checkpointed ");
+    println(checkpointed);
+    expect(st, checkpointed > 0, &"checkpoint python wal");
+    expect(st, sqlitew_close(&mut db), &"wal close");
+    return finish(st, &"WAL_OPEN_WRITE");
+}
+fn scenario_wal_snapshot(st: &mut TestState,
+                         path: &String) -> Int {
+    // Reader snapshot isolation: a handle opened before the
+    // writer commits keeps seeing the old state and never
+    // blocks the writer; a stale handle writing is refused.
+    var reader = sqlitew_open(path);
+    expect_ok(st, &reader, &"snapshot reader open");
+    var writer = sqlitew_open(path);
+    expect_ok(st, &writer, &"snapshot writer open");
+    let before = sqlitew_count(&mut reader, &"t");
+    print("snapshot_before ");
+    println(before);
+    var r = sqlitew_insert(&mut writer, &"t",
+        [sqlitew_null(), sqlitew_text(&"writer-row")]);
+    expect(st, r.ok, &"writer commits while reader open");
+    expect(st, sqlitew_count(&mut reader, &"t") == before,
+        &"reader still sees snapshot");
+    var fresh = sqlitew_open(path);
+    expect(st, sqlitew_count(&mut fresh, &"t") == before + 1,
+        &"fresh reader sees committed row");
+    // The stale reader must not write over the new WAL.
+    r = sqlitew_insert(&mut reader, &"t",
+        [sqlitew_null(), sqlitew_text(&"stale-row")]);
+    expect(st, !r.ok, &"stale writer refused");
+    println("stale_error " + r.error);
+    expect(st, sqlitew_close(&mut writer), &"writer close");
+    expect(st, sqlitew_count(&mut reader, &"t") == before,
+        &"reader snapshot survives checkpoint");
+    sqlitew_close(&mut reader);
+    sqlitew_close(&mut fresh);
+    return finish(st, &"WAL_SNAPSHOT");
+}
+fn scenario_wal_to_delete(st: &mut TestState,
+                          path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"to_delete open");
+    expect(st, &sqlitew_journal_mode(&db) == &"wal",
+        &"starts wal");
+    expect(st, sqlitew_set_journal_mode(&mut db, &"delete"),
+        &"switch to delete");
+    if db.error.len() > 0 { println(db.error); }
+    expect(st, &sqlitew_journal_mode(&db) == &"delete",
+        &"now delete mode");
+    var r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"delete-mode-row")]);
+    expect(st, r.ok, &"insert in delete mode");
+    expect(st, sqlitew_close(&mut db), &"close");
+    return finish(st, &"WAL_TO_DELETE");
+}
+fn scenario_check_fk(st: &mut TestState,
+                     path: &String) -> Int {
+    var db = sqlitew_create(path, 512);
+    expect_ok(st, &db, &"check_fk create");
+    expect(st, sqlitew_set_foreign_keys(&mut db, true),
+        &"foreign_keys on");
+    expect(st, sqlitew_foreign_keys(&db), &"fk getter");
+    var pid = sqlitew_column(&"id", &"INTEGER");
+    pid.primary_key = true;
+    expect(st, sqlitew_create_table(&mut db, &"parent",
+        [pid, sqlitew_column(&"name", &"TEXT")], []),
+        &"create parent");
+    // Child with column CHECK, named table CHECK, FK cascade.
+    var amount = sqlitew_column_check(
+        &sqlitew_column(&"amount", &"INTEGER"), &"",
+        &"amount > 0");
+    var parent_ref = sqlitew_column_references(
+        &sqlitew_column(&"pid", &"INTEGER"), &"parent",
+        &"id", &"CASCADE", &"SET NULL", false);
+    var cid = sqlitew_column(&"id", &"INTEGER");
+    cid.primary_key = true;
+    expect(st, sqlitew_create_table_ex(&mut db, &"child",
+        [cid, parent_ref, amount,
+         sqlitew_column(&"note", &"TEXT")], [],
+        ["CONSTRAINT note_len CHECK (note IS NULL OR length(note) >= 2)"]),
+        &"create child with check+fk");
+    if db.error.len() > 0 { println(db.error); }
+    var r = sqlitew_insert(&mut db, &"parent",
+        [sqlitew_int(1), sqlitew_text(&"p1")]);
+    expect(st, r.ok, &"insert parent");
+    r = sqlitew_insert(&mut db, &"child",
+        [sqlitew_int(1), sqlitew_int(1), sqlitew_int(10),
+         sqlitew_text(&"ok")]);
+    expect(st, r.ok, &"insert valid child");
+    // CHECK violations (column and named table constraint).
+    r = sqlitew_insert(&mut db, &"child",
+        [sqlitew_int(2), sqlitew_int(1), sqlitew_int(0),
+         sqlitew_text(&"ok")]);
+    expect(st, !r.ok, &"column check rejected");
+    println("check_error " + r.error);
+    r = sqlitew_insert(&mut db, &"child",
+        [sqlitew_int(2), sqlitew_int(1), sqlitew_int(5),
+         sqlitew_text(&"x")]);
+    expect(st, !r.ok, &"named check rejected");
+    println("named_check_error " + r.error);
+    // CHECK passes on NULL.
+    r = sqlitew_insert(&mut db, &"child",
+        [sqlitew_int(2), sqlitew_null(), sqlitew_null(),
+         sqlitew_null()]);
+    expect(st, r.ok, &"check null passes, fk null passes");
+    // FK violation.
+    r = sqlitew_insert(&mut db, &"child",
+        [sqlitew_int(3), sqlitew_int(99), sqlitew_int(5),
+         sqlitew_text(&"ok")]);
+    expect(st, !r.ok, &"fk violation rejected");
+    println("fk_error " + r.error);
+    expect(st, sqlitew_count(&mut db, &"child") == 2,
+        &"child count after rejections");
+    // Update violating CHECK / FK.
+    var u = sqlitew_update_rowid(&mut db, &"child", 1,
+        ["amount"], [sqlitew_int(0 - 5)]);
+    expect(st, !u.ok, &"update check rejected");
+    u = sqlitew_update_rowid(&mut db, &"child", 1,
+        ["pid"], [sqlitew_int(42)]);
+    expect(st, !u.ok, &"update fk rejected");
+    // ON UPDATE SET NULL: renumber parent 1 -> 7.
+    u = sqlitew_update_rowid(&mut db, &"parent", 1,
+        ["id"], [sqlitew_int(7)]);
+    expect(st, u.ok && u.changes == 1, &"parent renumber");
+    let rows = sqlitew_rows(&mut db, &"child");
+    expect(st, rows.len() == 2
+        && &rows[0].record.values[1].kind == &"null",
+        &"on update set null applied");
+    // ON DELETE CASCADE.
+    r = sqlitew_insert(&mut db, &"parent",
+        [sqlitew_int(8), sqlitew_text(&"p8")]);
+    expect(st, r.ok, &"insert parent 8");
+    r = sqlitew_insert(&mut db, &"child",
+        [sqlitew_int(4), sqlitew_int(8), sqlitew_int(3),
+         sqlitew_text(&"ok")]);
+    expect(st, r.ok, &"insert child of 8");
+    var d = sqlitew_delete_rowid(&mut db, &"parent", 8);
+    expect(st, d.ok && d.changes == 1, &"delete parent 8");
+    expect(st, sqlitew_count(&mut db, &"child") == 2,
+        &"cascade deleted child");
+    // RESTRICT / NO ACTION parent delete.
+    expect(st, sqlitew_create_table_ex(&mut db, &"guard",
+        [sqlitew_column(&"pid", &"INTEGER")], [],
+        ["FOREIGN KEY (pid) REFERENCES parent (id) ON DELETE RESTRICT"]),
+        &"create guard");
+    r = sqlitew_insert(&mut db, &"guard", [sqlitew_int(7)]);
+    expect(st, r.ok, &"insert guard");
+    d = sqlitew_delete_rowid(&mut db, &"parent", 7);
+    expect(st, !d.ok, &"restrict delete rejected");
+    println("restrict_error " + d.error);
+    // SET DEFAULT.
+    var def_col = sqlitew_column(&"pid", &"INTEGER");
+    def_col.has_default = true;
+    def_col.default_value = sqlitew_int(7);
+    expect(st, sqlitew_create_table_ex(&mut db, &"defchild",
+        [def_col], [],
+        ["FOREIGN KEY (pid) REFERENCES parent (id) ON DELETE SET DEFAULT"]),
+        &"create defchild");
+    r = sqlitew_insert(&mut db, &"parent",
+        [sqlitew_int(9), sqlitew_text(&"p9")]);
+    expect(st, r.ok, &"insert parent 9");
+    r = sqlitew_insert(&mut db, &"defchild",
+        [sqlitew_int(9)]);
+    expect(st, r.ok, &"insert defchild");
+    d = sqlitew_delete_rowid(&mut db, &"parent", 9);
+    expect(st, d.ok, &"delete parent 9");
+    let def_rows = sqlitew_rows(&mut db, &"defchild");
+    expect(st, def_rows.len() == 1
+        && def_rows[0].record.values[0].i == 7,
+        &"set default applied");
+    // Self-referencing FK, incl. reference to itself.
+    var sid = sqlitew_column(&"id", &"INTEGER");
+    sid.primary_key = true;
+    var self_ref = sqlitew_column_references(
+        &sqlitew_column(&"pid", &"INTEGER"), &"node",
+        &"id", &"CASCADE", &"", false);
+    expect(st, sqlitew_create_table(&mut db, &"node",
+        [sid, self_ref], []), &"create node");
+    r = sqlitew_insert(&mut db, &"node",
+        [sqlitew_int(1), sqlitew_int(1)]);
+    expect(st, r.ok, &"self reference insert");
+    r = sqlitew_insert(&mut db, &"node",
+        [sqlitew_int(2), sqlitew_int(1)]);
+    expect(st, r.ok, &"child node insert");
+    r = sqlitew_insert(&mut db, &"node",
+        [sqlitew_int(3), sqlitew_int(2)]);
+    expect(st, r.ok, &"grandchild node insert");
+    d = sqlitew_delete_rowid(&mut db, &"node", 1);
+    expect(st, d.ok, &"delete root node");
+    expect(st, sqlitew_count(&mut db, &"node") == 0,
+        &"cascade chain deleted all nodes");
+    // Composite FK.
+    expect(st, sqlitew_create_table(&mut db, &"cp",
+        [sqlitew_column(&"a", &"INTEGER"),
+         sqlitew_column(&"b", &"TEXT")], ["a", "b"]),
+        &"create composite parent");
+    expect(st, sqlitew_create_table_ex(&mut db, &"cc",
+        [sqlitew_column(&"x", &"INTEGER"),
+         sqlitew_column(&"y", &"TEXT")], [],
+        ["FOREIGN KEY (x, y) REFERENCES cp (a, b) ON DELETE CASCADE"]),
+        &"create composite child");
+    r = sqlitew_insert(&mut db, &"cp",
+        [sqlitew_int(1), sqlitew_text(&"one")]);
+    expect(st, r.ok, &"insert composite parent");
+    r = sqlitew_insert(&mut db, &"cc",
+        [sqlitew_int(1), sqlitew_text(&"one")]);
+    expect(st, r.ok, &"insert composite child");
+    r = sqlitew_insert(&mut db, &"cc",
+        [sqlitew_int(1), sqlitew_text(&"two")]);
+    expect(st, !r.ok, &"composite fk violation rejected");
+    // Deferred FK: violation surfaces at COMMIT, txn stays.
+    expect(st, sqlitew_create_table_ex(&mut db, &"deferred_t",
+        [sqlitew_column(&"pid", &"INTEGER")], [],
+        ["FOREIGN KEY (pid) REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED"]),
+        &"create deferred table");
+    expect(st, sqlitew_begin(&mut db), &"begin deferred");
+    r = sqlitew_insert(&mut db, &"deferred_t",
+        [sqlitew_int(12345)]);
+    expect(st, r.ok, &"deferred insert ok in txn");
+    expect(st, !sqlitew_commit(&mut db),
+        &"deferred commit rejected");
+    println("deferred_error " + db.error);
+    expect(st, db.in_transaction,
+        &"txn still active after deferred failure");
+    r = sqlitew_insert(&mut db, &"parent",
+        [sqlitew_int(12345), sqlitew_text(&"late")]);
+    expect(st, r.ok, &"insert missing parent in txn");
+    expect(st, sqlitew_commit(&mut db),
+        &"commit after fixing deferred fk");
+    // foreign_keys off: violations allowed (SQLite default).
+    expect(st, sqlitew_set_foreign_keys(&mut db, false),
+        &"foreign_keys off");
+    r = sqlitew_insert(&mut db, &"child",
+        [sqlitew_int(50), sqlitew_int(777),
+         sqlitew_int(1), sqlitew_text(&"ok")]);
+    expect(st, r.ok, &"fk off allows orphan");
+    d = sqlitew_delete_rowid(&mut db, &"child", 50);
+    expect(st, d.ok, &"clean orphan");
+    // DROP TABLE parent with referenced rows fails (FK on).
+    expect(st, sqlitew_set_foreign_keys(&mut db, true),
+        &"foreign_keys back on");
+    expect(st, !sqlitew_drop_table(&mut db, &"parent"),
+        &"drop referenced parent rejected");
+    println("drop_parent_error " + db.error);
+    expect(st, sqlitew_close(&mut db), &"close check_fk");
+    return finish(st, &"CHECK_FK");
+}
+fn scenario_triggers(st: &mut TestState,
+                     path: &String) -> Int {
+    var db = sqlitew_create(path, 512);
+    expect_ok(st, &db, &"triggers create");
+    var aid = sqlitew_column(&"id", &"INTEGER");
+    aid.primary_key = true;
+    expect(st, sqlitew_create_table(&mut db, &"acct",
+        [aid, sqlitew_column(&"balance", &"INTEGER")], []),
+        &"create acct");
+    expect(st, sqlitew_create_table(&mut db, &"audit",
+        [sqlitew_column(&"msg", &"TEXT"),
+         sqlitew_column(&"amount", &"INTEGER")], []),
+        &"create audit");
+    // AFTER INSERT audit + BEFORE INSERT guard.
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER acct_audit AFTER INSERT ON acct BEGIN INSERT INTO audit VALUES ('insert', NEW.balance); END"),
+        &"create audit trigger");
+    if db.error.len() > 0 { println(db.error); }
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER acct_guard BEFORE INSERT ON acct WHEN NEW.balance < 0 BEGIN SELECT RAISE(ABORT, 'negative balance'); END"),
+        &"create guard trigger");
+    var r = sqlitew_insert(&mut db, &"acct",
+        [sqlitew_int(1), sqlitew_int(100)]);
+    expect(st, r.ok, &"insert acct 1");
+    expect(st, sqlitew_count(&mut db, &"audit") == 1,
+        &"after insert trigger fired");
+    r = sqlitew_insert(&mut db, &"acct",
+        [sqlitew_int(2), sqlitew_int(0 - 5)]);
+    expect(st, !r.ok, &"guard trigger aborted insert");
+    println("raise_error " + r.error);
+    expect(st, sqlitew_count(&mut db, &"acct") == 1,
+        &"aborted insert left no row");
+    expect(st, sqlitew_count(&mut db, &"audit") == 1,
+        &"aborted insert left no audit");
+    // RAISE(IGNORE) skips the row, statement succeeds.
+    expect(st, sqlitew_create_table(&mut db, &"nums",
+        [sqlitew_column(&"x", &"INTEGER")], []),
+        &"create nums");
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER nums_skip BEFORE INSERT ON nums BEGIN SELECT RAISE(IGNORE) WHERE NEW.x < 0; END"),
+        &"create ignore trigger");
+    r = sqlitew_insert_many(&mut db, &"nums", [
+        [sqlitew_int(0 - 1)], [sqlitew_int(5)],
+        [sqlitew_int(0 - 2)], [sqlitew_int(7)]]);
+    expect(st, r.ok && r.changes == 2,
+        &"ignore skips rows in insert_many");
+    expect(st, sqlitew_count(&mut db, &"nums") == 2,
+        &"nums count after ignore");
+    // UPDATE OF column + WHEN + body UPDATE/DELETE.
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER acct_balance_audit AFTER UPDATE OF balance ON acct BEGIN INSERT INTO audit VALUES ('balance', NEW.balance - OLD.balance); END"),
+        &"create update-of trigger");
+    var u = sqlitew_update_rowid(&mut db, &"acct", 1,
+        ["balance"], [sqlitew_int(130)]);
+    expect(st, u.ok && u.changes == 1, &"update balance");
+    let audit_rows = sqlitew_rows(&mut db, &"audit");
+    expect(st, audit_rows.len() == 2
+        && audit_rows[1].record.values[1].i == 30,
+        &"update-of trigger logged delta");
+    // BEFORE DELETE trigger maintaining a counter table.
+    expect(st, sqlitew_create_table(&mut db, &"counter",
+        [sqlitew_column(&"n", &"INTEGER")], []),
+        &"create counter");
+    r = sqlitew_insert(&mut db, &"counter",
+        [sqlitew_int(0)]);
+    expect(st, r.ok, &"seed counter");
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER acct_del BEFORE DELETE ON acct BEGIN UPDATE counter SET n = n + 1; INSERT INTO audit VALUES ('delete', OLD.balance); END"),
+        &"create delete trigger");
+    var d = sqlitew_delete_rowid(&mut db, &"acct", 1);
+    expect(st, d.ok && d.changes == 1, &"delete acct");
+    let counter_rows = sqlitew_rows(&mut db, &"counter");
+    expect(st, counter_rows.len() == 1
+        && counter_rows[0].record.values[0].i == 1,
+        &"delete trigger updated counter");
+    expect(st, sqlitew_count(&mut db, &"audit") == 3,
+        &"delete trigger audited");
+    // RAISE(FAIL) keeps earlier statement changes.
+    expect(st, sqlitew_create_table(&mut db, &"failt",
+        [sqlitew_column(&"x", &"INTEGER")], []),
+        &"create failt");
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER fail_trg BEFORE INSERT ON failt WHEN NEW.x = 99 BEGIN SELECT RAISE(FAIL, 'fail at 99'); END"),
+        &"create fail trigger");
+    r = sqlitew_insert_many(&mut db, &"failt", [
+        [sqlitew_int(1)], [sqlitew_int(99)],
+        [sqlitew_int(2)]]);
+    expect(st, !r.ok, &"raise fail reported");
+    println("fail_error " + r.error);
+    expect(st, sqlitew_count(&mut db, &"failt") == 1,
+        &"raise fail kept first row only");
+    // RAISE(ROLLBACK) rolls back the transaction.
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER rb_trg BEFORE INSERT ON failt WHEN NEW.x = 77 BEGIN SELECT RAISE(ROLLBACK, 'rollback now'); END"),
+        &"create rollback trigger");
+    expect(st, sqlitew_begin(&mut db), &"begin rollback test");
+    r = sqlitew_insert(&mut db, &"failt", [sqlitew_int(10)]);
+    expect(st, r.ok, &"insert in txn before rollback");
+    r = sqlitew_insert(&mut db, &"failt", [sqlitew_int(77)]);
+    expect(st, !r.ok, &"raise rollback reported");
+    println("rollback_error " + r.error);
+    expect(st, !db.in_transaction,
+        &"raise rollback ended transaction");
+    expect(st, sqlitew_count(&mut db, &"failt") == 1,
+        &"raise rollback undid txn insert");
+    // Recursive triggers: off by default, on when enabled.
+    expect(st, sqlitew_create_table(&mut db, &"chain",
+        [sqlitew_column(&"x", &"INTEGER")], []),
+        &"create chain");
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER chain_trg AFTER INSERT ON chain WHEN NEW.x < 5 BEGIN INSERT INTO chain VALUES (NEW.x + 1); END"),
+        &"create chain trigger");
+    r = sqlitew_insert(&mut db, &"chain", [sqlitew_int(0)]);
+    expect(st, r.ok, &"chain insert recursive off");
+    expect(st, sqlitew_count(&mut db, &"chain") == 2,
+        &"recursive off stops at one level");
+    expect(st, sqlitew_set_recursive_triggers(&mut db, true),
+        &"recursive triggers on");
+    r = sqlitew_insert(&mut db, &"chain", [sqlitew_int(0)]);
+    expect(st, r.ok, &"chain insert recursive on");
+    expect(st, sqlitew_count(&mut db, &"chain") == 8,
+        &"recursive on chains to limit");
+    expect(st, sqlitew_set_recursive_triggers(
+        &mut db, false), &"recursive triggers off again");
+    // Body DELETE with WHERE referencing OLD.
+    expect(st, sqlitew_create_table(&mut db, &"parent_t",
+        [sqlitew_column(&"id", &"INTEGER")], []),
+        &"create parent_t");
+    expect(st, sqlitew_create_table(&mut db, &"child_t",
+        [sqlitew_column(&"pid", &"INTEGER")], []),
+        &"create child_t");
+    expect(st, sqlitew_create_trigger(&mut db,
+        &"CREATE TRIGGER parent_del AFTER DELETE ON parent_t BEGIN DELETE FROM child_t WHERE pid = OLD.id; END"),
+        &"create cascade-by-trigger");
+    r = sqlitew_insert(&mut db, &"parent_t",
+        [sqlitew_int(1)]);
+    expect(st, r.ok, &"insert parent_t");
+    r = sqlitew_insert_many(&mut db, &"child_t", [
+        [sqlitew_int(1)], [sqlitew_int(1)],
+        [sqlitew_int(2)]]);
+    expect(st, r.ok, &"insert child_t rows");
+    d = sqlitew_delete_where(&mut db, &"parent_t",
+        &"id", DB_OP_EQ, sqlitew_int(1));
+    expect(st, d.ok && d.changes == 1, &"delete parent_t");
+    expect(st, sqlitew_count(&mut db, &"child_t") == 1,
+        &"trigger body delete removed children");
+    // Drop trigger stops firing.
+    expect(st, sqlitew_drop_trigger(&mut db, &"acct_audit"),
+        &"drop audit trigger");
+    let audit_before = sqlitew_count(&mut db, &"audit");
+    r = sqlitew_insert(&mut db, &"acct",
+        [sqlitew_int(5), sqlitew_int(10)]);
+    expect(st, r.ok, &"insert after drop trigger");
+    expect(st, sqlitew_count(&mut db, &"audit")
+        == audit_before, &"dropped trigger did not fire");
+    expect(st, !sqlitew_drop_trigger(&mut db, &"acct_audit"),
+        &"drop missing trigger rejected");
+    expect(st, sqlitew_close(&mut db), &"close triggers");
+    return finish(st, &"TRIGGERS");
+}
+fn scenario_expr(st: &mut TestState) -> Int {
+    var table = sqlitew_table_error(&"", &"");
+    var values: List<SqliteValue> = [];
+    let ctx = sqlitew_expr_ctx(&table, &values, 0);
+    let cases = [
+        "1 + 2 * 3", "1 + 2 || 3", "10 / 3", "10.0 / 3",
+        "5 % 2", "1 / 0", "'a' || 1 || NULL",
+        "NULL AND 0", "NULL OR 1", "NOT NULL",
+        "2 BETWEEN 1 AND 3", "5 NOT BETWEEN 1 AND 3",
+        "'abc' LIKE 'A%'", "'abc' GLOB 'a*'",
+        "CASE WHEN 1 > 2 THEN 'a' ELSE 'b' END",
+        "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' END",
+        "CAST('12x' AS INTEGER)", "CAST(1.9 AS INTEGER)",
+        "CAST('1.5' AS REAL)", "abs(-3)",
+        "coalesce(NULL, NULL, 7)", "length('héllo')",
+        "lower('AbC')", "upper('aBc')",
+        "substr('hello', 2, 3)", "substr('hello', -2)",
+        "typeof(1 + 1.0)", "round(2.567, 2)",
+        "min(3, 1, 2)", "max('a', 'b')", "hex('ab')",
+        "trim('  x  ')", "replace('aaa', 'a', 'b')",
+        "instr('hello', 'll')", "sign(-2.5)",
+        "unicode('A')", "char(65, 66)",
+        "1 IN (1, 2, 3)", "'2' IN (2)", "NULL IN (1)",
+        "1 IS NULL", "NULL IS NULL", "1 IS NOT NULL",
+        "9223372036854775807 + 1", "-'3x'", "~1",
+        "1 << 4", "256 >> 4", "5 & 3", "5 | 3",
+        "x'00ff' = x'00ff'", "'10' < '9'", "10 < '9'",
+        "0x10 + 1", "ifnull(NULL, 'x')", "nullif(1, 1)"
+    ];
+    var i = 0;
+    while i < cases.len() {
+        let result = sqlitew_eval_expr(&cases[i], &ctx);
+        expect(st, result.ok,
+            &("expr evaluates: " + cases[i]));
+        if result.ok {
+            print("expr ");
+            print(cases[i]);
+            print(" = ");
+            if &result.value.kind == &"null" {
+                println("NULL");
+            } else if &result.value.kind == &"int" {
+                println(result.value.i);
+            } else if &result.value.kind == &"float" {
+                println(sqlitew_float_to_text(
+                    result.value.f));
+            } else {
+                println(result.value.s);
+            }
+        } else {
+            println(result.error);
+        }
+        i = i + 1;
+    }
+    let bad = sqlitew_eval_expr(&"nope + 1", &ctx);
+    expect(st, !bad.ok, &"unknown column rejected");
+    println("expr_bad_error " + bad.error);
+    let bad_fn = sqlitew_eval_expr(&"nosuchfn(1)", &ctx);
+    expect(st, !bad_fn.ok, &"unknown function rejected");
+    println("expr_bad_fn_error " + bad_fn.error);
+    return finish(st, &"EXPR");
+}
+
+fn scenario_py_fk_cascade(st: &mut TestState,
+                          path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"py_fk open");
+    expect(st, sqlitew_set_foreign_keys(&mut db, true),
+        &"py_fk foreign_keys on");
+    var d = sqlitew_delete_rowid(&mut db, &"p", 1);
+    expect(st, d.ok && d.changes == 1, &"py_fk delete parent");
+    if !d.ok { println(d.error); }
+    expect(st, sqlitew_count(&mut db, &"c") == 0,
+        &"py_fk cascade emptied child");
+    expect(st, sqlitew_count(&mut db, &"log") == 2,
+        &"py_fk trigger logged both children");
+    expect(st, sqlitew_close(&mut db), &"py_fk close");
+    return finish(st, &"PY_FK_CASCADE");
+}
+fn scenario_wal_try_write(st: &mut TestState,
+                          path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"wal_try_write open");
+    var r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_null(), sqlitew_text(&"yev-wal-row")]);
+    if r.ok {
+        println("wal_try_write ok");
+    } else {
+        println("wal_try_write_error " + r.error);
+    }
+    return finish(st, &"WAL_TRY_WRITE");
+}
+fn scenario_reader_wal(st: &mut TestState,
+                       path: &String) -> Int {
+    // std/db.yev reader replaying the -wal sidecar.
+    let replay = sqlite_read_wal_image(path);
+    expect(st, replay.ok, &"reader wal replay ok");
+    expect(st, replay.header_valid,
+        &"reader wal header valid");
+    print("reader_wal_frames ");
+    println(replay.valid_frames);
+    let root = sqlite_root_page(&replay.image, &"t");
+    expect(st, root > 0, &"reader wal finds t");
+    let rows = sqlite_table_rows(&replay.image, root);
+    print("reader_wal_rows ");
+    println(rows.len());
+    return finish(st, &"READER_WAL");
+}
+fn scenario_vacuum_only(st: &mut TestState,
+                        path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"vacuum_only open");
+    if !db.ok {
+        println(db.error);
+        return finish(st, &"VACUUM_ONLY");
+    }
+    print("vacuum_mode ");
+    println(sqlitew_journal_mode(&db));
+    expect(st, sqlitew_vacuum(&mut db), &"vacuum runs");
+    if db.error.len() > 0 { println(db.error); }
+    expect(st, sqlitew_close(&mut db), &"vacuum_only close");
+    return finish(st, &"VACUUM_ONLY");
+}
 fn main() -> Int {
     if arg_count() < 2 {
         println("usage: sqlite_write_test <scenario> [path]");
@@ -962,6 +1623,42 @@ fn main() -> Int {
     }
     if scenario == "unit" {
         return scenario_unit(&mut st);
+    }
+    if scenario == "wal_create" {
+        return scenario_wal_create(&mut st, &path);
+    }
+    if scenario == "wal_no_close" {
+        return scenario_wal_no_close(&mut st, &path);
+    }
+    if scenario == "wal_open_write" {
+        return scenario_wal_open_write(&mut st, &path);
+    }
+    if scenario == "wal_snapshot" {
+        return scenario_wal_snapshot(&mut st, &path);
+    }
+    if scenario == "wal_to_delete" {
+        return scenario_wal_to_delete(&mut st, &path);
+    }
+    if scenario == "check_fk" {
+        return scenario_check_fk(&mut st, &path);
+    }
+    if scenario == "triggers" {
+        return scenario_triggers(&mut st, &path);
+    }
+    if scenario == "expr" {
+        return scenario_expr(&mut st);
+    }
+    if scenario == "reader_wal" {
+        return scenario_reader_wal(&mut st, &path);
+    }
+    if scenario == "vacuum_only" {
+        return scenario_vacuum_only(&mut st, &path);
+    }
+    if scenario == "wal_try_write" {
+        return scenario_wal_try_write(&mut st, &path);
+    }
+    if scenario == "py_fk_cascade" {
+        return scenario_py_fk_cascade(&mut st, &path);
     }
     println("unknown scenario: " + scenario);
     return 2;

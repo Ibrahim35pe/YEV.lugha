@@ -1,0 +1,1062 @@
+// YEV standard library: supervision trees and generic actors
+// (written in YEV; criteria and honest limits in
+// docs/SUPERVISION.md).
+//
+// A supervisor owns child specs and restarts children that exit,
+// Erlang/OTP style:
+//
+//   let config = supervisor_config(RestartStrategy::OneForOne, 3, 5000);
+//   let spec = child_spec("worker", |token: CancelToken| -> ChildExit {
+//       // ... work until done, failed, or token.is_cancelled() ...
+//       return ChildExit::Normal;
+//   }, RestartType::Permanent, 1000);
+//   match supervisor_start(config, [spec]) {
+//       Ok(sup) => { let report = supervisor_shutdown(sup); },
+//       Err(reason) => println(reason)
+//   };
+//
+// Semantics that matter:
+//   * A child reports failure by returning ChildExit::Failed.
+//     A YEV panic exits the whole process and cannot be
+//     supervised; there is no exception unwinding to catch.
+//   * Shutdown is cooperative: the child's CancelToken is
+//     cancelled and the supervisor waits shutdown_ms. A child
+//     that ignores its token is reported timed out and
+//     abandoned (its late exit is ignored); threads cannot be
+//     killed in YEV, so there is no brutal_kill.
+//   * Restart intensity: more than max_restarts child restarts
+//     within period_ms escalates -- all children are terminated
+//     and the supervisor itself terminates with outcome
+//     SUP_INTENSITY_EXCEEDED, ready for a parent to restart it
+//     (supervisor_run_as_child builds the tree).
+//   * GenActor<S, M> is a generic actor whose mailbox survives
+//     restart: queued messages are handled after restart with
+//     fresh state; the message being handled when the handler
+//     returns Crash is consumed and lost (at-most-once), so
+//     asks take a timeout and return Option<R>.
+//
+// The supervisor loop polls its control/exit channels with
+// sleep_ms(1), like the latch/barrier in std/concurrent.yev:
+// that costs up to a millisecond of latency, never correctness.
+
+import "concurrent.yev";
+
+// ---------- public types ----------
+
+enum RestartStrategy {
+    OneForOne,
+    OneForAll,
+    RestForOne
+}
+
+enum RestartType {
+    Permanent,
+    Transient,
+    Temporary
+}
+
+enum ChildExit {
+    Normal,
+    Failed(String)
+}
+
+// SupReport.outcome_code values.
+const SUP_SHUTDOWN: Int = 0;
+const SUP_INTENSITY_EXCEEDED: Int = 1;
+
+// Internal codes (enums are move-only, so records carry codes).
+const SUP_STRATEGY_ONE_FOR_ONE: Int = 0;
+const SUP_STRATEGY_ONE_FOR_ALL: Int = 1;
+const SUP_STRATEGY_REST_FOR_ONE: Int = 2;
+const SUP_RESTART_PERMANENT: Int = 0;
+const SUP_RESTART_TRANSIENT: Int = 1;
+const SUP_RESTART_TEMPORARY: Int = 2;
+
+struct ChildSpec {
+    id: String,
+    // The start factory, held in a capacity-1 channel because fn
+    // values are move-only: the running child takes it out and
+    // returns it before reporting its exit, so every restart
+    // finds it. After a shutdown timeout the next incarnation
+    // waits for the abandoned one to return the factory.
+    factory: Channel<fn(CancelToken) -> ChildExit>,
+    restart_code: Int,
+    shutdown_ms: Int,
+}
+
+struct SupervisorConfig {
+    strategy_code: Int,
+    max_restarts: Int,
+    period_ms: Int,
+    backoff_ms: Int,
+    backoff_max_ms: Int,
+}
+
+struct ChildInfo {
+    id: String,
+    running: Bool,
+    restarts: Int,
+    generation: Int,
+}
+
+struct SupReport {
+    outcome_code: Int,
+    total_restarts: Int,
+    // Children that ignored their shutdown token past their
+    // grace period during the final termination.
+    timed_out: Int,
+    children: List<ChildInfo>,
+}
+
+enum SupControl {
+    AddChild(ChildSpec, Channel<Bool>),
+    RemoveChild(String, Channel<Bool>),
+    WhichChildren(Channel<List<ChildInfo>>),
+    Shutdown
+}
+
+struct Supervisor {
+    control: Channel<SupControl>,
+    report: Mutex<Option<SupReport>>,
+}
+
+fn child_spec(id: String, start: fn(CancelToken) -> ChildExit,
+              restart: RestartType, shutdown_ms: Int) -> ChildSpec {
+    let factory: Channel<fn(CancelToken) -> ChildExit> = channel(1);
+    factory.send(start);
+    var code: Int = SUP_RESTART_PERMANENT;
+    match restart {
+        Permanent => {
+            code = SUP_RESTART_PERMANENT;
+        },
+        Transient => {
+            code = SUP_RESTART_TRANSIENT;
+        },
+        Temporary => {
+            code = SUP_RESTART_TEMPORARY;
+        },
+    };
+    return ChildSpec {
+        id: id,
+        factory: factory,
+        restart_code: code,
+        shutdown_ms: shutdown_ms
+    };
+}
+
+fn supervisor_config(strategy: RestartStrategy, max_restarts: Int,
+                     period_ms: Int) -> SupervisorConfig {
+    return supervisor_config_backoff(strategy, max_restarts, period_ms, 0, 0);
+}
+
+// backoff_ms: delay before the first restart after a failure;
+// each consecutive failure doubles it, capped at
+// backoff_max_ms (0 = no cap beyond the doubling). A normal
+// exit resets the consecutive-failure count.
+fn supervisor_config_backoff(strategy: RestartStrategy, max_restarts: Int,
+                             period_ms: Int, backoff_ms: Int,
+                             backoff_max_ms: Int) -> SupervisorConfig {
+    var code: Int = SUP_STRATEGY_ONE_FOR_ONE;
+    match strategy {
+        OneForOne => {
+            code = SUP_STRATEGY_ONE_FOR_ONE;
+        },
+        OneForAll => {
+            code = SUP_STRATEGY_ONE_FOR_ALL;
+        },
+        RestForOne => {
+            code = SUP_STRATEGY_REST_FOR_ONE;
+        },
+    };
+    return SupervisorConfig {
+        strategy_code: code,
+        max_restarts: max_restarts,
+        period_ms: period_ms,
+        backoff_ms: backoff_ms,
+        backoff_max_ms: backoff_max_ms
+    };
+}
+
+// ---------- internal state ----------
+
+struct SupExit {
+    id: String,
+    generation: Int,
+    failed: Bool,
+    reason: String,
+}
+
+struct SupChild {
+    spec: ChildSpec,
+    running: Bool,
+    generation: Int,
+    restarts: Int,
+    consecutive_failures: Int,
+    token: CancelToken,
+    restart_due_ms: Int,
+}
+
+struct SupState {
+    config: SupervisorConfig,
+    children: List<SupChild>,
+    exits: Channel<SupExit>,
+    pending_exits: List<SupExit>,
+    restart_times: List<Int>,
+    total_restarts: Int,
+    timed_out: Int,
+}
+
+fn sup_clone_string(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn sup_child_index(state: &SupState, id: &String) -> Int {
+    var i: Int = 0;
+    while i < state.children.len() {
+        if state.children[i].spec.id == id {
+            return i;
+        }
+        i += 1;
+    }
+    return 0 - 1;
+}
+
+fn sup_info(state: &SupState) -> List<ChildInfo> {
+    var out: List<ChildInfo> = [];
+    var i: Int = 0;
+    while i < state.children.len() {
+        out.push(ChildInfo {
+            id: sup_clone_string(&state.children[i].spec.id),
+            running: state.children[i].running,
+            restarts: state.children[i].restarts,
+            generation: state.children[i].generation
+        });
+        i += 1;
+    }
+    return out;
+}
+
+fn sup_clone_info(infos: &List<ChildInfo>) -> List<ChildInfo> {
+    var out: List<ChildInfo> = [];
+    var i: Int = 0;
+    while i < infos.len() {
+        out.push(ChildInfo {
+            id: sup_clone_string(&infos[i].id),
+            running: infos[i].running,
+            restarts: infos[i].restarts,
+            generation: infos[i].generation
+        });
+        i += 1;
+    }
+    return out;
+}
+
+fn sup_clone_report(report: &SupReport) -> SupReport {
+    return SupReport {
+        outcome_code: report.outcome_code,
+        total_restarts: report.total_restarts,
+        timed_out: report.timed_out,
+        children: sup_clone_info(&report.children)
+    };
+}
+
+// Start child i now (fresh token, next generation). The wrapper
+// thread returns the factory before reporting the exit, so the
+// supervisor can restart the child as soon as it sees the exit.
+fn sup_start_child(state: &mut SupState, i: Int) -> Unit {
+    state.children[i].generation += 1;
+    state.children[i].restart_due_ms = 0;
+    state.children[i].running = true;
+    let token = cancel_token();
+    state.children[i].token = token;
+    let factory = state.children[i].spec.factory;
+    let id = sup_clone_string(&state.children[i].spec.id);
+    let generation = state.children[i].generation;
+    let exits = state.exits;
+    spawn(|| -> Int {
+        match factory.recv() {
+            Some(start) => {
+                let exit = start(token);
+                factory.send(start);
+                match exit {
+                    Normal => {
+                        exits.send(SupExit {
+                            id: id,
+                            generation: generation,
+                            failed: false,
+                            reason: ""
+                        });
+                    },
+                    Failed(reason) => {
+                        exits.send(SupExit {
+                            id: id,
+                            generation: generation,
+                            failed: true,
+                            reason: reason
+                        });
+                    },
+                };
+            },
+            None => {
+                exits.send(SupExit {
+                    id: id,
+                    generation: generation,
+                    failed: true,
+                    reason: "child factory channel closed"
+                });
+            },
+        };
+        return 0;
+    });
+}
+
+// Terminate child i: cancel its token and wait up to its grace
+// period for the exit report. Exits of other children arriving
+// meanwhile are stashed in pending_exits, never lost. Returns
+// true when the child exited in time (or was not running); on
+// timeout the child is marked not running and its late exit
+// will be ignored by generation.
+fn sup_terminate_child(state: &mut SupState, i: Int) -> Bool {
+    state.children[i].restart_due_ms = 0;
+    if !state.children[i].running {
+        return true;
+    }
+    state.children[i].token.cancel();
+    let deadline = time_ms() + state.children[i].spec.shutdown_ms;
+    var exited: Bool = false;
+    var waiting: Bool = true;
+    while waiting {
+        match state.exits.try_recv() {
+            Some(exit) => {
+                if exit.id == &state.children[i].spec.id
+                    && exit.generation == state.children[i].generation {
+                    exited = true;
+                    waiting = false;
+                } else {
+                    state.pending_exits.push(exit);
+                }
+            },
+            None => {
+                if time_ms() >= deadline {
+                    waiting = false;
+                } else {
+                    sleep_ms(1);
+                }
+            },
+        };
+    }
+    state.children[i].running = false;
+    if !exited {
+        state.timed_out += 1;
+    }
+    return exited;
+}
+
+// Terminate children in [from, to) in reverse start order.
+fn sup_terminate_range(state: &mut SupState, from: Int, to: Int) -> Unit {
+    var i: Int = to - 1;
+    while i >= from {
+        sup_terminate_child(state, i);
+        i -= 1;
+    }
+}
+
+// Record `count` restarts at `now`; false when that exceeds the
+// intensity (more than max_restarts within the sliding window),
+// in which case nothing is recorded and the caller escalates.
+fn sup_record_restarts(state: &mut SupState, count: Int, now: Int) -> Bool {
+    var kept: List<Int> = [];
+    var i: Int = 0;
+    while i < state.restart_times.len() {
+        if now - state.restart_times[i] < state.config.period_ms {
+            kept.push(state.restart_times[i]);
+        }
+        i += 1;
+    }
+    state.restart_times = kept;
+    if state.restart_times.len() + count > state.config.max_restarts {
+        return false;
+    }
+    var j: Int = 0;
+    while j < count {
+        state.restart_times.push(now);
+        j += 1;
+    }
+    return true;
+}
+
+fn sup_backoff_delay(state: &SupState, i: Int) -> Int {
+    var delay: Int = state.config.backoff_ms;
+    if delay <= 0 {
+        return 0;
+    }
+    var doublings: Int = state.children[i].consecutive_failures - 1;
+    while doublings > 0 {
+        delay = delay * 2;
+        if state.config.backoff_max_ms > 0 && delay >= state.config.backoff_max_ms {
+            return state.config.backoff_max_ms;
+        }
+        doublings -= 1;
+    }
+    if state.config.backoff_max_ms > 0 && delay > state.config.backoff_max_ms {
+        return state.config.backoff_max_ms;
+    }
+    return delay;
+}
+
+// Schedule (or immediately start) restarts for children in
+// [from, to). Intensity was already recorded by the caller.
+fn sup_schedule_restarts(state: &mut SupState, from: Int, to: Int) -> Unit {
+    let now = time_ms();
+    var i: Int = from;
+    while i < to {
+        state.children[i].restarts += 1;
+        state.total_restarts += 1;
+        let delay = sup_backoff_delay(state, i);
+        if delay <= 0 {
+            sup_start_child(state, i);
+        } else {
+            state.children[i].restart_due_ms = now + delay;
+        }
+        i += 1;
+    }
+}
+
+// Handle one child exit. Returns an outcome code >= 0 when the
+// supervisor must terminate (intensity exceeded; children are
+// already terminated), or -1 to keep running.
+fn sup_handle_exit(state: &mut SupState, exit: SupExit) -> Int {
+    let idx = sup_child_index(state, &exit.id);
+    if idx < 0 {
+        return 0 - 1;
+    }
+    if state.children[idx].generation != exit.generation
+        || !state.children[idx].running {
+        // Stale exit from an abandoned incarnation.
+        return 0 - 1;
+    }
+    state.children[idx].running = false;
+    if exit.failed {
+        state.children[idx].consecutive_failures += 1;
+    } else {
+        state.children[idx].consecutive_failures = 0;
+    }
+    let restart_code = state.children[idx].spec.restart_code;
+    var should_restart: Bool = false;
+    if restart_code == SUP_RESTART_PERMANENT {
+        should_restart = true;
+    } else if restart_code == SUP_RESTART_TRANSIENT && exit.failed {
+        should_restart = true;
+    }
+    if !should_restart {
+        state.children.remove(idx);
+        return 0 - 1;
+    }
+    var from: Int = idx;
+    var to: Int = idx + 1;
+    if state.config.strategy_code == SUP_STRATEGY_ONE_FOR_ALL {
+        from = 0;
+        to = state.children.len();
+    } else if state.config.strategy_code == SUP_STRATEGY_REST_FOR_ONE {
+        to = state.children.len();
+    }
+    if !sup_record_restarts(state, to - from, time_ms()) {
+        // Intensity exceeded: escalate. Terminate everything in
+        // reverse start order and let the caller finish.
+        sup_terminate_range(state, 0, state.children.len());
+        return SUP_INTENSITY_EXCEEDED;
+    }
+    // Terminate the siblings the strategy restarts (reverse
+    // order), then restart the whole range in start order. The
+    // failed child itself is already down.
+    var i: Int = to - 1;
+    while i >= from {
+        if i != idx {
+            sup_terminate_child(state, i);
+        }
+        i -= 1;
+    }
+    sup_schedule_restarts(state, from, to);
+    return 0 - 1;
+}
+
+fn sup_finish(state: &SupState, outcome_code: Int,
+              report: Mutex<Option<SupReport>>) -> Unit {
+    let final_report = SupReport {
+        outcome_code: outcome_code,
+        total_restarts: state.total_restarts,
+        timed_out: state.timed_out,
+        children: sup_info(state)
+    };
+    let old = mutex_lock(report);
+    mutex_unlock(report, Option::Some(final_report));
+}
+
+// The supervisor loop: start initial children in spec order,
+// then poll control and exit channels. Terminates only via
+// Shutdown control or intensity escalation, storing the report
+// for waiters either way.
+fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>,
+            control: Channel<SupControl>,
+            report: Mutex<Option<SupReport>>) -> Unit {
+    var state = SupState {
+        config: config,
+        children: [],
+        exits: channel(4096),
+        pending_exits: [],
+        restart_times: [],
+        total_restarts: 0,
+        timed_out: 0
+    };
+    var rest: List<ChildSpec> = specs;
+    while rest.len() > 0 {
+        match rest.remove(0) {
+            Some(spec) => {
+                state.children.push(SupChild {
+                    spec: spec,
+                    running: false,
+                    generation: 0,
+                    restarts: 0,
+                    consecutive_failures: 0,
+                    token: cancel_token(),
+                    restart_due_ms: 0
+                });
+            },
+            None => {},
+        };
+    }
+    var i: Int = 0;
+    while i < state.children.len() {
+        sup_start_child(&mut state, i);
+        i += 1;
+    }
+    var done: Bool = false;
+    while !done {
+        var progressed: Bool = false;
+        // Stashed exits first, then fresh ones.
+        while state.pending_exits.len() > 0 && !done {
+            progressed = true;
+            match state.pending_exits.remove(0) {
+                Some(exit) => {
+                    let outcome = sup_handle_exit(&mut state, exit);
+                    if outcome >= 0 {
+                        sup_finish(&state, outcome, report);
+                        done = true;
+                    }
+                },
+                None => {},
+            };
+        }
+        match state.exits.try_recv() {
+            Some(exit) => {
+                progressed = true;
+                if !done {
+                    let outcome = sup_handle_exit(&mut state, exit);
+                    if outcome >= 0 {
+                        sup_finish(&state, outcome, report);
+                        done = true;
+                    }
+                }
+            },
+            None => {},
+        };
+        if !done {
+            match control.try_recv() {
+                Some(msg) => {
+                    progressed = true;
+                    match msg {
+                        AddChild(spec, reply) => {
+                            var ok: Bool = true;
+                            if sup_child_index(&state, &spec.id) >= 0
+                                || spec.shutdown_ms < 0 {
+                                ok = false;
+                            }
+                            if ok {
+                                state.children.push(SupChild {
+                                    spec: spec,
+                                    running: false,
+                                    generation: 0,
+                                    restarts: 0,
+                                    consecutive_failures: 0,
+                                    token: cancel_token(),
+                                    restart_due_ms: 0
+                                });
+                                sup_start_child(&mut state,
+                                                state.children.len() - 1);
+                            }
+                            reply.send(ok);
+                        },
+                        RemoveChild(id, reply) => {
+                            let idx = sup_child_index(&state, &id);
+                            if idx < 0 {
+                                reply.send(false);
+                            } else {
+                                sup_terminate_child(&mut state, idx);
+                                state.children.remove(idx);
+                                reply.send(true);
+                            }
+                        },
+                        WhichChildren(reply) => {
+                            reply.send(sup_info(&state));
+                        },
+                        Shutdown => {
+                            sup_terminate_range(&mut state, 0,
+                                                state.children.len());
+                            sup_finish(&state, SUP_SHUTDOWN, report);
+                            done = true;
+                        },
+                    };
+                },
+                None => {},
+            };
+        }
+        if !done {
+            // Due restarts (backoff elapsed), in start order.
+            let now = time_ms();
+            var j: Int = 0;
+            while j < state.children.len() {
+                if state.children[j].restart_due_ms > 0
+                    && now >= state.children[j].restart_due_ms
+                    && !state.children[j].running {
+                    progressed = true;
+                    sup_start_child(&mut state, j);
+                }
+                j += 1;
+            }
+        }
+        if !done && !progressed {
+            sleep_ms(1);
+        }
+    }
+}
+
+// ---------- public supervisor API ----------
+
+fn sup_validate_config(config: &SupervisorConfig) -> String {
+    if config.max_restarts < 0 {
+        return "max_restarts must be >= 0";
+    }
+    if config.period_ms <= 0 {
+        return "period_ms must be > 0";
+    }
+    if config.backoff_ms < 0 || config.backoff_max_ms < 0 {
+        return "backoff values must be >= 0";
+    }
+    return "";
+}
+
+// Start a supervisor over `specs` (started in list order on the
+// supervisor thread). Err(reason) for invalid configuration,
+// duplicate child ids, or a negative shutdown grace; nothing is
+// started in that case.
+fn supervisor_start(config: SupervisorConfig,
+                    specs: List<ChildSpec>) -> Result<Supervisor, String> {
+    let problem = sup_validate_config(&config);
+    if problem.len() > 0 {
+        return Result::Err(problem);
+    }
+    var i: Int = 0;
+    while i < specs.len() {
+        if specs[i].shutdown_ms < 0 {
+            return Result::Err("child shutdown_ms must be >= 0");
+        }
+        var j: Int = i + 1;
+        while j < specs.len() {
+            if specs[i].id == &specs[j].id {
+                var msg: String = "duplicate child id: ";
+                msg = msg + &specs[i].id;
+                return Result::Err(msg);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let control: Channel<SupControl> = channel(256);
+    let empty: Option<SupReport> = Option::None;
+    let report: Mutex<Option<SupReport>> = mutex_new(empty);
+    spawn(|| -> Int {
+        sup_loop(config, specs, control, report);
+        return 0;
+    });
+    return Result::Ok(Supervisor { control: control, report: report });
+}
+
+// The final report if the supervisor has terminated.
+fn supervisor_try_wait(sup: Supervisor) -> Option<SupReport> {
+    return mutex_with(sup.report, |old: Option<SupReport>| -> (Option<SupReport>, Option<SupReport>) {
+        match old {
+            Some(rep) => {
+                return (Option::Some(sup_clone_report(&rep)),
+                        Option::Some(sup_clone_report(&rep)));
+            },
+            None => {
+                return (Option::None, Option::None);
+            },
+        };
+    });
+}
+
+// Block until the supervisor terminates; any number of waiters,
+// before or after termination, get the same report.
+fn supervisor_wait(sup: Supervisor) -> SupReport {
+    var waiting: Bool = true;
+    var result: Option<SupReport> = Option::None;
+    while waiting {
+        match supervisor_try_wait(sup) {
+            Some(rep) => {
+                result = Option::Some(rep);
+                waiting = false;
+            },
+            None => {
+                sleep_ms(1);
+            },
+        };
+    }
+    match result {
+        Some(rep) => {
+            return rep;
+        },
+        None => {
+            // Unreachable: the loop only exits with a report.
+            return SupReport {
+                outcome_code: SUP_SHUTDOWN,
+                total_restarts: 0,
+                timed_out: 0,
+                children: []
+            };
+        },
+    };
+}
+
+// Terminate all children (reverse start order, each with its
+// grace period) and return the final report. On an already
+// terminated supervisor this just returns its report.
+fn supervisor_shutdown(sup: Supervisor) -> SupReport {
+    match supervisor_try_wait(sup) {
+        Some(rep) => {
+            return rep;
+        },
+        None => {},
+    };
+    sup.control.try_send(SupControl::Shutdown);
+    return supervisor_wait(sup);
+}
+
+// Wait for a Bool reply, giving up (false) if the supervisor
+// terminates first -- operations never hang on a dead supervisor.
+fn sup_wait_bool_reply(sup: Supervisor, reply: Channel<Bool>) -> Bool {
+    var waiting: Bool = true;
+    var answer: Bool = false;
+    while waiting {
+        match reply.try_recv() {
+            Some(v) => {
+                answer = v;
+                waiting = false;
+            },
+            None => {
+                match supervisor_try_wait(sup) {
+                    Some(rep) => {
+                        waiting = false;
+                    },
+                    None => {
+                        sleep_ms(1);
+                    },
+                };
+            },
+        };
+    }
+    return answer;
+}
+
+// Add and immediately start a child. False for a duplicate id,
+// a negative shutdown grace, or a terminated supervisor.
+fn supervisor_add_child(sup: Supervisor, spec: ChildSpec) -> Bool {
+    match supervisor_try_wait(sup) {
+        Some(rep) => {
+            return false;
+        },
+        None => {},
+    };
+    let reply: Channel<Bool> = channel(1);
+    match sup.control.try_send(SupControl::AddChild(spec, reply)) {
+        Ok(u) => {
+            return sup_wait_bool_reply(sup, reply);
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+// Terminate (with its grace period) and forget a child. False
+// when there is no such child or the supervisor has terminated.
+fn supervisor_remove_child(sup: Supervisor, id: String) -> Bool {
+    match supervisor_try_wait(sup) {
+        Some(rep) => {
+            return false;
+        },
+        None => {},
+    };
+    let reply: Channel<Bool> = channel(1);
+    match sup.control.try_send(SupControl::RemoveChild(id, reply)) {
+        Ok(u) => {
+            return sup_wait_bool_reply(sup, reply);
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+// Current children in start order; after termination, the final
+// report's children.
+fn supervisor_which_children(sup: Supervisor) -> List<ChildInfo> {
+    match supervisor_try_wait(sup) {
+        Some(rep) => {
+            return rep.children;
+        },
+        None => {},
+    };
+    let reply: Channel<List<ChildInfo>> = channel(1);
+    match sup.control.try_send(SupControl::WhichChildren(reply)) {
+        Ok(u) => {},
+        Err(v) => {
+            return [];
+        },
+    };
+    var waiting: Bool = true;
+    var answer: List<ChildInfo> = [];
+    while waiting {
+        match reply.try_recv() {
+            Some(infos) => {
+                answer = infos;
+                waiting = false;
+            },
+            None => {
+                match supervisor_try_wait(sup) {
+                    Some(rep) => {
+                        answer = rep.children;
+                        waiting = false;
+                    },
+                    None => {
+                        sleep_ms(1);
+                    },
+                };
+            },
+        };
+    }
+    return answer;
+}
+
+// Run a supervisor as a child of another supervisor: intensity
+// escalation inside becomes Failed to the parent; the parent
+// cancelling `token` shuts the nested supervisor (and its
+// children, reverse order) down and returns Normal.
+fn supervisor_run_as_child(config: SupervisorConfig,
+                           specs: List<ChildSpec>,
+                           token: CancelToken) -> ChildExit {
+    match supervisor_start(config, specs) {
+        Ok(sup) => {
+            var running: Bool = true;
+            var exit: ChildExit = ChildExit::Normal;
+            while running {
+                match supervisor_try_wait(sup) {
+                    Some(rep) => {
+                        if rep.outcome_code == SUP_INTENSITY_EXCEEDED {
+                            exit = ChildExit::Failed(
+                                "supervisor restart intensity exceeded");
+                        }
+                        running = false;
+                    },
+                    None => {
+                        if token.is_cancelled() {
+                            supervisor_shutdown(sup);
+                            running = false;
+                        } else {
+                            sleep_ms(1);
+                        }
+                    },
+                };
+            }
+            return exit;
+        },
+        Err(reason) => {
+            return ChildExit::Failed(reason);
+        },
+    };
+}
+
+// ---------- GenActor<S, M>: generic supervised actor ----------
+
+enum ActorFlow {
+    Continue,
+    Stop,
+    Crash(String)
+}
+
+struct GenActor<M> {
+    mailbox: Channel<M>,
+}
+
+fn gen_actor_new<M>(capacity: Int) -> GenActor<M> {
+    var cap: Int = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    return GenActor { mailbox: channel(cap) };
+}
+
+// Enqueue a message, blocking while the mailbox is full
+// (backpressure). False when the mailbox is closed.
+fn gen_actor_tell<M>(actor: GenActor<M>, msg: M) -> Bool {
+    match actor.mailbox.send(msg) {
+        Ok(u) => {
+            return true;
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+// Close the mailbox: queued messages are still handled, then
+// the actor loop returns Normal. Further tells return false.
+fn gen_actor_close<M>(actor: GenActor<M>) -> Bool {
+    return actor.mailbox.close();
+}
+
+fn gen_actor_mailbox_len<M>(actor: GenActor<M>) -> Int {
+    return actor.mailbox.len();
+}
+
+// Ask: `make` builds the message carrying the reply channel.
+// Returns None on timeout (timeout_ms < 0 waits forever) or
+// when the mailbox is closed. Under supervision, the ask whose
+// message was being handled at a crash times out; queued asks
+// are answered after restart.
+fn gen_actor_ask<M, R>(actor: GenActor<M>,
+                       make: fn(Channel<R>) -> M,
+                       timeout_ms: Int) -> Option<R> {
+    let reply: Channel<R> = channel(1);
+    if !gen_actor_tell(actor, make(reply)) {
+        return Option::None;
+    }
+    let deadline = time_ms() + timeout_ms;
+    var waiting: Bool = true;
+    var answer: Option<R> = Option::None;
+    while waiting {
+        match reply.try_recv() {
+            Some(v) => {
+                answer = Option::Some(v);
+                waiting = false;
+            },
+            None => {
+                if timeout_ms >= 0 && time_ms() >= deadline {
+                    waiting = false;
+                } else {
+                    sleep_ms(1);
+                }
+            },
+        };
+    }
+    return answer;
+}
+
+// The actor loop: fresh state from init(), messages one at a
+// time in mailbox order. Stop -> Normal, Crash(r) -> Failed(r),
+// token cancelled -> Normal (shutdown), mailbox closed and
+// drained -> Normal.
+fn gen_actor_loop<S, M>(mailbox: Channel<M>, token: CancelToken,
+                        init: fn() -> S,
+                        handler: fn(&mut S, M) -> ActorFlow) -> ChildExit {
+    var state: S = init();
+    var running: Bool = true;
+    var exit: ChildExit = ChildExit::Normal;
+    while running {
+        if token.is_cancelled() {
+            running = false;
+        } else {
+            match mailbox.try_recv() {
+                Some(msg) => {
+                    match handler(&mut state, msg) {
+                        Continue => {},
+                        Stop => {
+                            running = false;
+                        },
+                        Crash(reason) => {
+                            exit = ChildExit::Failed(reason);
+                            running = false;
+                        },
+                    };
+                },
+                None => {
+                    if mailbox.is_closed() {
+                        running = false;
+                    } else {
+                        sleep_ms(1);
+                    }
+                },
+            };
+        }
+    }
+    return exit;
+}
+
+// A supervised child running this actor: the mailbox survives
+// restart, state is re-initialized on every incarnation.
+fn gen_actor_child<S, M>(actor: GenActor<M>, init: fn() -> S,
+                         handler: fn(&mut S, M) -> ActorFlow)
+    -> fn(CancelToken) -> ChildExit {
+    let mailbox = actor.mailbox;
+    // The loop is inlined here rather than calling
+    // gen_actor_loop: init/handler are captured fn values, which
+    // may be called on every incarnation but cannot be moved
+    // out of the closure into another call.
+    return |token: CancelToken| -> ChildExit {
+        var state: S = init();
+        var running: Bool = true;
+        var exit: ChildExit = ChildExit::Normal;
+        while running {
+            if token.is_cancelled() {
+                running = false;
+            } else {
+                match mailbox.try_recv() {
+                    Some(msg) => {
+                        match handler(&mut state, msg) {
+                            Continue => {},
+                            Stop => {
+                                running = false;
+                            },
+                            Crash(reason) => {
+                                exit = ChildExit::Failed(reason);
+                                running = false;
+                            },
+                        };
+                    },
+                    None => {
+                        if mailbox.is_closed() {
+                            running = false;
+                        } else {
+                            sleep_ms(1);
+                        }
+                    },
+                };
+            }
+        }
+        return exit;
+    };
+}
+
+// Unsupervised spawn: close the mailbox to stop the actor
+// gracefully; join yields its exit.
+fn gen_actor_spawn<S, M>(capacity: Int, init: fn() -> S,
+                         handler: fn(&mut S, M) -> ActorFlow)
+    -> (GenActor<M>, Task<ChildExit>) {
+    let actor: GenActor<M> = gen_actor_new(capacity);
+    let mailbox = actor.mailbox;
+    let token = cancel_token();
+    let task = spawn(|| -> ChildExit {
+        return gen_actor_loop(mailbox, token, init, handler);
+    });
+    return (actor, task);
+}

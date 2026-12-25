@@ -1,0 +1,168 @@
+// Wave-6 vectors: TLS 1.2 PRF (SHA-256 and SHA-384 forms,
+// re-derived independently in run_tls12.py), P-256 ECDH,
+// PSK binder (RFC 8446 4.2.11.2, re-derived in the runner),
+// and ticket/session encode-decode round-trips including
+// tamper rejection.
+import "../../std/tls.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn range_bytes(n: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < n {
+        out.push(i);
+        i = i + 1;
+    }
+    return out;
+}
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    // PRF: secret 0..47, seed 0..63.
+    let prf256 = tls12_prf(TLS12_ECDHE_RSA_AES128_GCM,
+        &range_bytes(48), &"master secret", &range_bytes(64),
+        48);
+    check(&mut c, &"prf sha256",
+        &crypto_hex(&prf256)
+            == &"2b7cccb6d48adb8692df640b9252502fb000fd68fb2dc4b6a8cd67d870492f38e4c5dd509ba7c4863c003c07d23f9a3b");
+    let prf384 = tls12_prf(TLS12_ECDHE_RSA_AES256_GCM,
+        &range_bytes(48), &"key expansion", &range_bytes(64),
+        40);
+    check(&mut c, &"prf sha384",
+        &crypto_hex(&prf384)
+            == &"724152abe2fd4f3af374fb9420892f7f596f6d7ca573a31a50fb435dfd0c431ed62e5d92aa135958");
+    // P-256: private 1 -> generator; private 2 shared with
+    // generator -> x(2G); off-curve point rejected.
+    // Build scalar 1 explicitly.
+    var one_bytes = crypto_zeros(32);
+    one_bytes[31] = 1;
+    let scalar_one = match p256_private_from_bytes(&one_bytes) {
+        Some(v) => v,
+        None => crypto_zeros(0)
+    };
+    let pub_one = match p256_public_key(&scalar_one) {
+        Some(v) => v,
+        None => crypto_zeros(0)
+    };
+    check(&mut c, &"p256 pub(1) is generator",
+        &crypto_hex(&pub_one)
+            == &"046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+    var two_bytes = crypto_zeros(32);
+    two_bytes[31] = 2;
+    let scalar_two = match p256_private_from_bytes(&two_bytes) {
+        Some(v) => v,
+        None => crypto_zeros(0)
+    };
+    let shared = match p256_shared(&scalar_two, &pub_one) {
+        Some(v) => v,
+        None => crypto_zeros(0)
+    };
+    check(&mut c, &"p256 shared(2,G) is x(2G)",
+        &crypto_hex(&shared)
+            == &"7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978");
+    var bad_point = crypto_slice(&pub_one, 0, 65);
+    bad_point[64] = bad_point[64] ^ 1;
+    let bad_shared = p256_shared(&scalar_two, &bad_point);
+    check(&mut c, &"p256 off-curve rejected",
+        match bad_shared {
+            Some(v) => false,
+            None => true
+        });
+    check(&mut c, &"p256 scalar 0 rejected",
+        match p256_private_from_bytes(&crypto_zeros(32)) {
+            Some(v) => false,
+            None => true
+        });
+    // PSK binder over a fixed partial ClientHello.
+    let partial = crypto_const_hex(
+        &"0100002c03031111111111111111111111111111111111111111111111111111111111111111000002130101000000");
+    let binder = tls_psk_binder(&range_bytes(32),
+        TLS_SUITE_AES128_GCM, true, &crypto_zeros(0),
+        &partial);
+    check(&mut c, &"psk res binder",
+        &crypto_hex(&binder)
+            == &"dcd5b9ef707fd791d6c4e04bfdd2e3e98627f3ad0c759bd306276a54130bf225");
+    // Ticket seal/open round-trip, wrong key, tamper.
+    let ticket = TlsTicket {
+        version: 771,
+        suite: 49199,
+        secret: range_bytes(48),
+        identity: "3014abcd",
+        alpn: "yev-echo",
+        ems: true,
+        age_add: 12345,
+        expiry: 2000000000,
+        error: ""
+    };
+    let sealed = match tls_ticket_seal(
+            &"ticket-key-for-vectors-0123", &ticket) {
+        Some(v) => v,
+        None => crypto_zeros(0)
+    };
+    check(&mut c, &"ticket sealed", sealed.len() > 40);
+    let opened = tls_ticket_open(
+        &"ticket-key-for-vectors-0123", &sealed);
+    check(&mut c, &"ticket roundtrip",
+        opened.error.len() == 0 && opened.version == 771
+            && opened.suite == 49199 && opened.ems
+            && &opened.identity == &"3014abcd"
+            && &opened.alpn == &"yev-echo"
+            && crypto_ct_equal(&opened.secret,
+                &range_bytes(48)));
+    let wrong_key = tls_ticket_open(
+        &"ticket-key-for-vectors-9999", &sealed);
+    check(&mut c, &"ticket wrong key rejected",
+        wrong_key.error.len() > 0);
+    var tampered = crypto_slice(&sealed, 0, sealed.len());
+    tampered[20] = tampered[20] ^ 1;
+    let tamper_open = tls_ticket_open(
+        &"ticket-key-for-vectors-0123", &tampered);
+    check(&mut c, &"ticket tamper rejected",
+        tamper_open.error.len() > 0);
+    // Session encode/decode round-trip + garbage rejection.
+    let session = TlsSession {
+        version: 772,
+        suite: 4865,
+        secret: range_bytes(32),
+        ticket: range_bytes(20),
+        nonce: range_bytes(8),
+        age_add: 777,
+        lifetime: 7200,
+        issued: 1900000000,
+        server_name: "localhost",
+        alpn: "",
+        identity: "3014abcd",
+        ems: false,
+        error: ""
+    };
+    let encoded = tls_session_encode(&session);
+    let decoded = tls_session_decode(&encoded);
+    check(&mut c, &"session roundtrip",
+        decoded.error.len() == 0 && decoded.version == 772
+            && decoded.age_add == 777
+            && &decoded.server_name == &"localhost"
+            && crypto_ct_equal(&decoded.ticket,
+                &range_bytes(20)));
+    check(&mut c, &"session garbage rejected",
+        tls_session_decode(&"zzzz").error.len() > 0);
+    check(&mut c, &"session truncated rejected",
+        tls_session_decode(
+            &encoded.slice(0, encoded.len() - 4))
+            .error.len() > 0);
+    println("TLS12 VECTORS passed=" + to_string(c.passed)
+        + " failed=" + to_string(c.failed));
+    if c.failed > 0 {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,474 @@
+// HTTP/2 + HPACK unit checks: prints encoded blocks as
+// hex for scripts/check_http2.py to compare against the
+// RFC 7541 Appendix C examples byte for byte, and asserts
+// decode / validation / malformed-input behaviour in YEV.
+import "../../std/http2.yev";
+
+fn hex_of(data: &String) -> String {
+    let digits = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < data.len() {
+        let b = data.byte_at(i);
+        pieces.push(digits.slice(b >> 4, (b >> 4) + 1));
+        pieces.push(digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return http2_join(&pieces);
+}
+fn bytes_of_hex(hex: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i + 1 < hex.len() {
+        var hi = hex.byte_at(i) - 48;
+        if hi > 9 { hi = hi - 39; }
+        var lo = hex.byte_at(i + 1) - 48;
+        if lo > 9 { lo = lo - 39; }
+        pieces.push(byte_string(hi * 16 + lo));
+        i = i + 2;
+    }
+    return http2_join(&pieces);
+}
+fn show(name: &String, data: &String) -> Unit {
+    println(name + " " + hex_of(data));
+}
+fn headers_of(pairs: &List<String>) -> List<Http2Header> {
+    // pairs is [name, value, name, value, ...]
+    var out: List<Http2Header> = [];
+    var i = 0;
+    while i + 1 < pairs.len() {
+        out.push(http2_header(&pairs[i], &pairs[i + 1]));
+        i = i + 2;
+    }
+    return out;
+}
+fn same_headers(a: &List<Http2Header>,
+        b: &List<Http2Header>) -> Bool {
+    if a.len() != b.len() { return false; }
+    var i = 0;
+    while i < a.len() {
+        if &a[i].name != &b[i].name
+            || &a[i].value != &b[i].value {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn main() -> Int {
+    var failures = 0;
+    var checks = 0;
+
+    // ---- RFC 7541 C.2 representation examples (decode) ----
+    var ctx = http2_hpack_new(4096);
+    var decoded = http2_hpack_decode(&mut ctx,
+        &bytes_of_hex(
+            &"400a637573746f6d2d6b65790d637573746f6d2d686561646572"));
+    checks += 1;
+    if !decoded.ok || decoded.headers.len() != 1
+        || &decoded.headers[0].name != &"custom-key"
+        || &decoded.headers[0].value != &"custom-header"
+        || ctx.size != 55 {
+        failures += 1;
+        println("FAIL c2.1 decode");
+    }
+    ctx = http2_hpack_new(4096);
+    decoded = http2_hpack_decode(&mut ctx,
+        &bytes_of_hex(&"040c2f73616d706c652f70617468"));
+    checks += 1;
+    if !decoded.ok || decoded.headers.len() != 1
+        || &decoded.headers[0].name != &":path"
+        || &decoded.headers[0].value != &"/sample/path"
+        || ctx.size != 0 {
+        failures += 1;
+        println("FAIL c2.2 decode");
+    }
+    ctx = http2_hpack_new(4096);
+    decoded = http2_hpack_decode(&mut ctx,
+        &bytes_of_hex(&"100870617373776f726406736563726574"));
+    checks += 1;
+    if !decoded.ok || decoded.headers.len() != 1
+        || &decoded.headers[0].name != &"password"
+        || &decoded.headers[0].value != &"secret"
+        || !decoded.headers[0].never_indexed
+        || ctx.size != 0 {
+        failures += 1;
+        println("FAIL c2.3 decode");
+    }
+    ctx = http2_hpack_new(4096);
+    decoded = http2_hpack_decode(&mut ctx,
+        &bytes_of_hex(&"82"));
+    checks += 1;
+    if !decoded.ok || decoded.headers.len() != 1
+        || &decoded.headers[0].name != &":method"
+        || &decoded.headers[0].value != &"GET" {
+        failures += 1;
+        println("FAIL c2.4 decode");
+    }
+    // C.2.3 encode with never_indexed set explicitly.
+    ctx = http2_hpack_new(4096);
+    var secret: List<Http2Header> = [];
+    secret.push(http2_header_never_indexed(&"password",
+        &"secret"));
+    ctx.use_huffman = false;
+    show(&"c2_3_encode",
+        &http2_hpack_encode(&mut ctx, &secret));
+
+    // ---- RFC 7541 C.3 / C.4 request sequences ----
+    // Encode (Huffman off = C.3, on = C.4) and decode the
+    // RFC bytes with a fresh decoder, checking the dynamic
+    // table size after each block (57 / 110 / 164).
+    let req1 = headers_of(&[":method", "GET", ":scheme",
+        "http", ":path", "/", ":authority",
+        "www.example.com"]);
+    let req2 = headers_of(&[":method", "GET", ":scheme",
+        "http", ":path", "/", ":authority",
+        "www.example.com", "cache-control", "no-cache"]);
+    let req3 = headers_of(&[":method", "GET", ":scheme",
+        "https", ":path", "/index.html", ":authority",
+        "www.example.com", "custom-key", "custom-value"]);
+    var enc = http2_hpack_new(4096);
+    enc.use_huffman = false;
+    show(&"c3_1", &http2_hpack_encode(&mut enc, &req1));
+    show(&"c3_2", &http2_hpack_encode(&mut enc, &req2));
+    show(&"c3_3", &http2_hpack_encode(&mut enc, &req3));
+    checks += 1;
+    if enc.size != 164 {
+        failures += 1;
+        println("FAIL c3 encoder table size");
+    }
+    enc = http2_hpack_new(4096);
+    show(&"c4_1", &http2_hpack_encode(&mut enc, &req1));
+    show(&"c4_2", &http2_hpack_encode(&mut enc, &req2));
+    show(&"c4_3", &http2_hpack_encode(&mut enc, &req3));
+
+    var dec = http2_hpack_new(4096);
+    let c3_blocks = ["828684410f7777772e6578616d706c652e636f6d",
+        "828684be58086e6f2d6361636865",
+        "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"];
+    let c3_sizes = [57, 110, 164];
+    let requests = [req1, req2, req3];
+    var step = 0;
+    while step < 3 {
+        let got = http2_hpack_decode(&mut dec,
+            &bytes_of_hex(&c3_blocks[step]));
+        checks += 1;
+        if !got.ok
+            || !same_headers(&got.headers,
+                &requests[step])
+            || dec.size != c3_sizes[step] {
+            failures += 1;
+            println("FAIL c3 decode step "
+                + to_string(step));
+        }
+        step = step + 1;
+    }
+    dec = http2_hpack_new(4096);
+    let c4_blocks = ["828684418cf1e3c2e5f23a6ba0ab90f4ff",
+        "828684be5886a8eb10649cbf",
+        "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"];
+    step = 0;
+    while step < 3 {
+        let got = http2_hpack_decode(&mut dec,
+            &bytes_of_hex(&c4_blocks[step]));
+        checks += 1;
+        if !got.ok
+            || !same_headers(&got.headers,
+                &requests[step])
+            || dec.size != c3_sizes[step] {
+            failures += 1;
+            println("FAIL c4 decode step "
+                + to_string(step));
+        }
+        step = step + 1;
+    }
+
+    // ---- RFC 7541 C.5 / C.6 response sequences ----
+    // Dynamic table capped at 256, so evictions happen;
+    // sizes after each block are 222 / 222 / 215.
+    let resp1 = headers_of(&[":status", "302",
+        "cache-control", "private", "date",
+        "Mon, 21 Oct 2013 20:13:21 GMT", "location",
+        "https://www.example.com"]);
+    let resp2 = headers_of(&[":status", "307",
+        "cache-control", "private", "date",
+        "Mon, 21 Oct 2013 20:13:21 GMT", "location",
+        "https://www.example.com"]);
+    let resp3 = headers_of(&[":status", "200",
+        "cache-control", "private", "date",
+        "Mon, 21 Oct 2013 20:13:22 GMT", "location",
+        "https://www.example.com", "content-encoding",
+        "gzip", "set-cookie",
+        "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"]);
+    // set-cookie is sensitive in this implementation, so
+    // the encoder uses never-indexed for it and the C.5.3 /
+    // C.6.3 encodings differ from the RFC at that field;
+    // the first two blocks must match exactly. Decoding
+    // the RFC blocks must still work and evict identically.
+    enc = http2_hpack_new(256);
+    enc.use_huffman = false;
+    show(&"c5_1", &http2_hpack_encode(&mut enc, &resp1));
+    show(&"c5_2", &http2_hpack_encode(&mut enc, &resp2));
+    enc = http2_hpack_new(256);
+    show(&"c6_1", &http2_hpack_encode(&mut enc, &resp1));
+    show(&"c6_2", &http2_hpack_encode(&mut enc, &resp2));
+
+    let responses = [resp1, resp2, resp3];
+    let resp_sizes = [222, 222, 215];
+    dec = http2_hpack_new(256);
+    let c5_blocks = [
+        "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d",
+        "4803333037c1c0bf",
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31"];
+    step = 0;
+    while step < 3 {
+        let got = http2_hpack_decode(&mut dec,
+            &bytes_of_hex(&c5_blocks[step]));
+        checks += 1;
+        if !got.ok
+            || !same_headers(&got.headers,
+                &responses[step])
+            || dec.size != resp_sizes[step] {
+            failures += 1;
+            println("FAIL c5 decode step "
+                + to_string(step) + " size "
+                + to_string(dec.size));
+        }
+        step = step + 1;
+    }
+    dec = http2_hpack_new(256);
+    let c6_blocks = [
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+        "4883640effc1c0bf",
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007"];
+    step = 0;
+    while step < 3 {
+        let got = http2_hpack_decode(&mut dec,
+            &bytes_of_hex(&c6_blocks[step]));
+        checks += 1;
+        if !got.ok
+            || !same_headers(&got.headers,
+                &responses[step])
+            || dec.size != resp_sizes[step] {
+            failures += 1;
+            println("FAIL c6 decode step "
+                + to_string(step) + " size "
+                + to_string(dec.size));
+        }
+        step = step + 1;
+    }
+
+    // ---- Huffman: every byte value round-trips ----
+    var all_bytes = "";
+    var b = 0;
+    while b < 256 {
+        all_bytes += byte_string(b);
+        b = b + 1;
+    }
+    let huff = http2_huffman_encode(&all_bytes);
+    let unhuff = http2_huffman_decode(&huff);
+    checks += 1;
+    if !unhuff.ok || &unhuff.data != &all_bytes {
+        failures += 1;
+        println("FAIL huffman all-bytes round trip");
+    }
+    show(&"huffman_all_bytes", &huff);
+    // EOS inside a string, bad padding, long padding.
+    checks += 3;
+    if http2_huffman_decode(
+            &bytes_of_hex(&"ffffffff")).ok {
+        failures += 1;
+        println("FAIL huffman EOS accepted");
+    }
+    if http2_huffman_decode(&bytes_of_hex(&"00")).ok {
+        // 0x00 is "00000" ('0') + "000" padding: not ones.
+        failures += 1;
+        println("FAIL huffman bad padding accepted");
+    }
+    if http2_huffman_decode(&bytes_of_hex(&"ffff")).ok {
+        failures += 1;
+        println("FAIL huffman EOS padding accepted");
+    }
+
+    // ---- HPACK integers (RFC 7541 C.1) ----
+    show(&"int_10_prefix5",
+        &http2_hpack_encode_int(10, 5, 0));
+    show(&"int_1337_prefix5",
+        &http2_hpack_encode_int(1337, 5, 0));
+    show(&"int_42_prefix8",
+        &http2_hpack_encode_int(42, 8, 0));
+    let parsed_int = http2_hpack_decode_int(
+        &bytes_of_hex(&"1f9a0a"), 0, 5);
+    checks += 1;
+    if !parsed_int.ok || parsed_int.value != 1337
+        || parsed_int.consumed != 3 {
+        failures += 1;
+        println("FAIL hpack int decode 1337");
+    }
+
+    // ---- malformed HPACK is rejected ----
+    let bad_blocks = [
+        "80",               // index 0
+        "ff",               // index 127, empty dynamic table
+        "40",               // truncated literal name
+        "400a6375",         // truncated name string
+        "3f",               // size update 31+... truncated
+        "82" + "3fe11f",    // size update not at start
+        "2000",             // size update 0 then index 0
+        "ffffffffff7f",     // integer overflow-ish index
+        "418cffffffffffffffffffff"  // Huffman EOS value
+    ];
+    var bad = 0;
+    while bad < bad_blocks.len() {
+        var bad_ctx = http2_hpack_new(4096);
+        let got = http2_hpack_decode(&mut bad_ctx,
+            &bytes_of_hex(&bad_blocks[bad]));
+        checks += 1;
+        if got.ok {
+            failures += 1;
+            println("FAIL malformed HPACK accepted: "
+                + bad_blocks[bad]);
+        }
+        bad = bad + 1;
+    }
+    // Size update above the advertised limit.
+    var small_ctx = http2_hpack_new(256);
+    checks += 1;
+    if http2_hpack_decode(&mut small_ctx,
+            &bytes_of_hex(&"3fe11f")).ok {
+        failures += 1;
+        println("FAIL oversized table size update accepted");
+    }
+    // Size update down then back up within the limit.
+    var resize_ctx = http2_hpack_new(4096);
+    let resized = http2_hpack_decode(&mut resize_ctx,
+        &bytes_of_hex(&"2082"));
+    checks += 1;
+    if !resized.ok || resize_ctx.max_size != 0 {
+        failures += 1;
+        println("FAIL table size update to 0");
+    }
+    let regrown = http2_hpack_decode(&mut resize_ctx,
+        &bytes_of_hex(&"3fe11f82"));
+    checks += 1;
+    if !regrown.ok || resize_ctx.max_size != 4096 {
+        failures += 1;
+        println("FAIL table size update back to 4096");
+    }
+
+    // ---- frame layer vectors ----
+    show(&"frame_settings_ack", &http2_frame_encode(
+        HTTP2_FRAME_SETTINGS, HTTP2_FLAG_ACK, 0, &""));
+    show(&"frame_ping", &http2_frame_encode(
+        HTTP2_FRAME_PING, 0, 0, &"12345678"));
+    show(&"frame_goaway", &http2_frame_encode(
+        HTTP2_FRAME_GOAWAY, 0, 0,
+        &http2_goaway_payload(5, HTTP2_NO_ERROR, &"bye")));
+    show(&"frame_window_update", &http2_frame_encode(
+        HTTP2_FRAME_WINDOW_UPDATE, 0, 3,
+        &http2_window_update_payload(1024)));
+    show(&"frame_priority", &http2_frame_encode(
+        HTTP2_FRAME_PRIORITY, 0, 5,
+        &http2_priority_payload(3, 16, true)));
+    show(&"frame_rst", &http2_frame_encode(
+        HTTP2_FRAME_RST_STREAM, 0, 7,
+        &http2_rst_payload(HTTP2_CANCEL)));
+    let frame = http2_frame_decode(
+        &bytes_of_hex(&"0000080600000000003132333435363738"),
+        16384);
+    checks += 1;
+    if !frame.complete || !frame.ok
+        || frame.frame_type != HTTP2_FRAME_PING
+        || &frame.payload != &"12345678" {
+        failures += 1;
+        println("FAIL frame decode ping");
+    }
+    checks += 1;
+    if http2_frame_decode(&bytes_of_hex(&"00000806"),
+            16384).complete {
+        failures += 1;
+        println("FAIL truncated frame reported complete");
+    }
+    let oversized = http2_frame_decode(
+        &bytes_of_hex(&"004001000000000000"), 16384);
+    checks += 1;
+    if !oversized.complete || oversized.ok
+        || oversized.error_code
+            != HTTP2_FRAME_SIZE_ERROR {
+        failures += 1;
+        println("FAIL oversized frame not rejected");
+    }
+
+    // ---- header validation ----
+    let valid_req = headers_of(&[":method", "GET",
+        ":scheme", "https", ":path", "/x",
+        ":authority", "example.com", "accept", "*/*"]);
+    checks += 1;
+    if http2_validate_headers(&valid_req, &"request")
+            .len() != 0 {
+        failures += 1;
+        println("FAIL valid request rejected");
+    }
+    let invalid = [
+        headers_of(&[":method", "GET", ":path", "/"]),
+        headers_of(&[":method", "GET", ":scheme", "http",
+            ":path", ""]),
+        headers_of(&[":method", "GET", ":scheme", "http",
+            ":path", "/", "X-Upper", "1"]),
+        headers_of(&[":method", "GET", ":scheme", "http",
+            ":path", "/", "connection", "close"]),
+        headers_of(&[":method", "GET", ":scheme", "http",
+            ":path", "/", "te", "gzip"]),
+        headers_of(&["accept", "*/*", ":method", "GET",
+            ":scheme", "http", ":path", "/"]),
+        headers_of(&[":method", "GET", ":method", "POST",
+            ":scheme", "http", ":path", "/"]),
+        headers_of(&[":status", "200", ":path", "/"]),
+        headers_of(&[":status", "99"]),
+        headers_of(&[":status", "101"]),
+        headers_of(&[":method", "CONNECT", ":scheme",
+            "http", ":path", "/", ":authority", "x:443"]),
+        headers_of(&[":method", "CONNECT"])
+    ];
+    var inv = 0;
+    while inv < invalid.len() {
+        let kind = if inv >= 7 && inv <= 9 {
+            "response"
+        } else {
+            "request"
+        };
+        checks += 1;
+        if http2_validate_headers(&invalid[inv], &kind)
+                .len() == 0 {
+            failures += 1;
+            println("FAIL invalid headers accepted #"
+                + to_string(inv));
+        }
+        inv = inv + 1;
+    }
+    let connect_req = headers_of(&[":method", "CONNECT",
+        ":authority", "example.com:443"]);
+    checks += 1;
+    if http2_validate_headers(&connect_req, &"request")
+            .len() != 0 {
+        failures += 1;
+        println("FAIL valid CONNECT rejected");
+    }
+    let bad_trailers = headers_of(&[":status", "200"]);
+    checks += 1;
+    if http2_validate_headers(&bad_trailers, &"trailers")
+            .len() == 0 {
+        failures += 1;
+        println("FAIL pseudo-header trailers accepted");
+    }
+
+    println("checks " + to_string(checks)
+        + " failures " + to_string(failures));
+    if failures == 0 {
+        println("UNIT OK");
+        return 0;
+    }
+    println("UNIT FAILED");
+    return 1;
+}

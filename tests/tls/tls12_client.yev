@@ -1,0 +1,144 @@
+// Flexible TLS client probe for run_tls12.py.
+// Usage: tls12_client <port> <server_name> <ca_pem|-> [key=value ...]
+//   alpn=<name> min=771|772 max=771|772 suite=<int>
+//   client_cert=<path> client_key=<path>
+//   session_in=<path> session_out=<path>
+//   psk_identity=<id> psk_key_hex=<hex>
+// Connects to 127.0.0.1 with full verification (no skip-verify
+// exists), sends one line, expects the echo, prints
+// negotiated version/suite/alpn/resumed/identity and the
+// exported session (when a ticket was captured).
+import "../../std/tls.yev";
+
+fn parse_int(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn opt_value(name: &String) -> String {
+    var i = 4;
+    while i < arg_count() {
+        let item = arg(i);
+        var eq = 0 - 1;
+        var j = 0;
+        while j < item.len() {
+            if item.byte_at(j) == 61 && eq < 0 {
+                eq = j;
+            }
+            j = j + 1;
+        }
+        if eq > 0 && &item.slice(0, eq) == name {
+            return item.slice(eq + 1, item.len());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn read_or_empty(path: &String) -> String {
+    if path.len() == 0 || path == "-" {
+        return "";
+    }
+    return match read_file(path) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+}
+fn main() -> Int {
+    if arg_count() < 4 {
+        println("usage: tls12_client <port> <name> <ca|-> [k=v]");
+        return 2;
+    }
+    let port = parse_int(&arg(1));
+    let server_name = arg(2);
+    let ca_pem = read_or_empty(&arg(3));
+    var config = tls_client_config(&ca_pem, &opt_value(&"alpn"));
+    let min_text = opt_value(&"min");
+    if min_text.len() > 0 {
+        config.min_version = parse_int(&min_text);
+    }
+    let max_text = opt_value(&"max");
+    if max_text.len() > 0 {
+        config.max_version = parse_int(&max_text);
+    }
+    let suite_text = opt_value(&"suite");
+    if suite_text.len() > 0 {
+        config.cipher_suites = [parse_int(&suite_text)];
+    }
+    config.client_cert_pem =
+        read_or_empty(&opt_value(&"client_cert"));
+    config.client_key_pem =
+        read_or_empty(&opt_value(&"client_key"));
+    let session_in = opt_value(&"session_in");
+    if session_in.len() > 0 {
+        var text = read_or_empty(&session_in);
+        // Trim trailing newline.
+        while text.len() > 0
+            && (text.byte_at(text.len() - 1) == 10
+                || text.byte_at(text.len() - 1) == 13) {
+            text = text.slice(0, text.len() - 1);
+        }
+        config.session = text;
+    }
+    config.psk_identity = opt_value(&"psk_identity");
+    config.psk_key_hex = opt_value(&"psk_key_hex");
+    var result = tls_connect_config(&"127.0.0.1", port,
+        &server_name, &config);
+    var client = match result {
+        Ok(connected) => connected,
+        Err(reason) => {
+            println("TLS FAILED: " + reason);
+            return 1;
+        }
+    };
+    println("TLS CONNECTED version=" + tls_version_name(&client)
+        + " suite=" + tls_negotiated_suite_name(&client)
+        + " alpn=" + tls_negotiated_alpn(&client)
+        + " resumed=" + to_string(tls_resumed(&client))
+        + " identity=" + tls_peer_identity(&client));
+    if !tls_send(&mut client, &"ping-from-yev\n") {
+        println("TLS FAILED: send: " + tls_last_error(&client));
+        tls_close(&mut client);
+        return 1;
+    }
+    var received = "";
+    var rounds = 0;
+    while rounds < 20 && received.len() < 14 {
+        let chunk = tls_recv(&mut client);
+        if chunk.len() == 0 {
+            break;
+        }
+        received = received + chunk;
+        rounds = rounds + 1;
+    }
+    print("TLS ECHO: ");
+    print(received);
+    let session = tls_export_session(&client);
+    if session.len() > 0 {
+        println("TLS SESSION " + session);
+        let session_out = opt_value(&"session_out");
+        if session_out.len() > 0 {
+            write_file(&session_out, &session);
+        }
+    }
+    tls_close(&mut client);
+    if opt_value(&"expect_reverse") == "1"
+        && &received == &"vey-morf-gnip\n" {
+        println("TLS CLIENT OK");
+        return 0;
+    }
+    if &received == &"ping-from-yev\n" {
+        println("TLS CLIENT OK");
+        return 0;
+    }
+    println("TLS FAILED: unexpected echo err="
+        + tls_last_error(&client));
+    return 1;
+}

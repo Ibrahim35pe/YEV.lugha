@@ -719,10 +719,11 @@ def main():
         PASS += 1
         print("[ok] run examples/inheritance.yev (outside-developer trial)")
 
-        # Self-host awareness: the YEV-written parser produces a
-        # structured form for inheritance; the self-hosted
-        # checker/compiler reject it with a clear subset
-        # diagnostic instead of miscompiling (named gap).
+        # Self-host inheritance (wave 5): the YEV-written parser
+        # produces a structured form, the self-hosted checker
+        # accepts the example, and the self-hosted compiler
+        # compiles it to a program with identical output.
+        # Full differential corpus: tests/selfhost5/.
         example = os.path.join(ROOT, "examples", "inheritance.yev")
         r = subprocess.run(
             [YEVC, "run", os.path.join(ROOT, "selfhost", "parser.yev"),
@@ -733,16 +734,39 @@ def main():
         assert "(abstract-fn area" in r.stdout, r.stdout[:2000]
         PASS += 1
         print("[ok] selfhost parser structured inheritance form")
-        for tool in ("checker.yev", "compiler.yev"):
-            r = subprocess.run(
-                [YEVC, "run", os.path.join(ROOT, "selfhost", tool),
-                 "--", example],
-                capture_output=True, text=True, timeout=120)
-            out = r.stdout + r.stderr
-            assert r.returncode != 0, out
-            assert "class inheritance" in out and "subset" in out, out
-            PASS += 1
-            print(f"[ok] selfhost {tool} rejects inheritance subset")
+        r = subprocess.run(
+            [YEVC, "run", os.path.join(ROOT, "selfhost", "checker.yev"),
+             "--", example],
+            capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+        PASS += 1
+        print("[ok] selfhost checker accepts inheritance example")
+        asm = os.path.join(td, "inheritance_self.s")
+        r = subprocess.run(
+            [YEVC, "run", os.path.join(ROOT, "selfhost", "compiler.yev"),
+             "--", example, asm],
+            capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+        exe = os.path.join(td, "inheritance_self")
+        r = subprocess.run(
+            ["cc", "-nostdlib", "-static", asm, "-o", exe],
+            capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+        r = subprocess.run([exe], capture_output=True, text=True,
+                           timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert r.stdout.splitlines() == [
+            "sq#1 area=16 [square]",
+            "ci#1 area=12 (circle)",
+            "total area 28",
+            "Mona: 1500",
+            "Omar: 300",
+            "Circle",
+            "true",
+            "big#1 area=48 (circle)",
+        ], r.stdout
+        PASS += 1
+        print("[ok] selfhost compiler runs inheritance example")
     print(f"INHERITANCE CHECKS PASSED: {PASS}")
 
 

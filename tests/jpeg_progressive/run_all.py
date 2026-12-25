@@ -1145,16 +1145,18 @@ def main():
         mutated[first_sos[1] + 7] = mutated[first_sos[1] + 5]
         cases.append(("component twice in scan",
                       bytes(mutated), "twice in one scan"))
-        # Arithmetic progressive SOF10.
+        # Lossless arithmetic SOF11 (SOF10 arithmetic
+        # progressive and 12-bit are supported now; see
+        # tests/jpeg_arith12).
         mutated = bytearray(good)
-        mutated[sof[1] + 1] = 0xCA
-        cases.append(("sof10 progressive arithmetic",
-                      bytes(mutated), "arithmetic"))
-        # 12-bit progressive.
+        mutated[sof[1] + 1] = 0xCB
+        cases.append(("sof11 lossless arithmetic",
+                      bytes(mutated), "lossless"))
+        # Unsupported precision.
         mutated = bytearray(good)
-        mutated[sof[1] + 4] = 12
-        cases.append(("12-bit progressive", bytes(mutated),
-                      "8-bit"))
+        mutated[sof[1] + 4] = 13
+        cases.append(("13-bit progressive", bytes(mutated),
+                      "precision"))
         # Huge dimensions.
         mutated = bytearray(good)
         mutated[sof[1] + 5:sof[1] + 9] = struct.pack(

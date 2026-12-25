@@ -908,10 +908,6 @@ fn main() -> Int {
     return 0;
 }
 """),
-    ("contract in trait signature", """
-trait T { fn a(self: &Self) -> Int requires true; }
-fn main() -> Int { return 0; }
-"""),
     ("generic method", """
 struct S { x: Int }
 impl S { fn id<T>(self: &Self, v: T) -> T { return v; } }
@@ -949,6 +945,10 @@ fn main() -> Int {
 ]
 
 SUBSET = [
+    ("contract in trait signature", """
+trait T { fn a(self: &Self) -> Int requires true; }
+fn main() -> Int { return 0; }
+""", "expected `;`"),
     ("async method", """
 struct S { x: Int }
 impl S { async fn get(self: Self) -> Int { return self.x; } }
@@ -979,15 +979,6 @@ fn main() -> Int {
     return 0;
 }
 """, "compiler subset: builtin numeric method `abs`"),
-    ("generic struct impl", """
-struct B<T> { v: T }
-impl B { fn get(self: &Self) -> Int { return 1; } }
-fn main() -> Int {
-    let b: B<Int> = B { v: 3 };
-    println(b.get());
-    return 0;
-}
-""", "compiler subset: generic structs"),
 ]
 
 

@@ -660,9 +660,9 @@ REJECT = [
      "actor A { x: Int, fn stop(self: &Self) -> Unit { } }\n"
      "fn main() -> Int { return 0; }",
      "E002", "generated for every actor handle"),
-    ("actor_generic",
-     "actor A<T> { x: Int }\nfn main() -> Int { return 0; }",
-     "E002", "generic actors are not supported"),
+    ("actor_generic_bound",
+     "actor A<T: Foo> { x: T }\nfn main() -> Int { return 0; }",
+     "E002", "trait bounds on actor type parameters are not supported"),
     ("actor_borrow_param",
      "actor A { x: Int, fn put(self: &mut Self, v: &Int) -> Unit { } }\n"
      "fn main() -> Int { return 0; }",

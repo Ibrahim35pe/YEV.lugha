@@ -16,6 +16,7 @@ import "../../std/gfx.yev";
 import "../../std/graphics3d.yev";
 import "../../std/hash.yev";
 import "../../std/http.yev";
+import "../../std/http2.yev";
 import "../../std/json.yev";
 import "../../std/kv.yev";
 import "../../std/localization.yev";

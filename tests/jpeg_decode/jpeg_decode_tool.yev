@@ -91,7 +91,9 @@ fn main() -> Int {
                         print(" ");
                         print(image.height);
                         print(" ");
-                        println(image.components);
+                        print(image.components);
+                        print(" ");
+                        println(image.precision);
                         println("JPEG DECODE OK");
                         return 0;
                     },

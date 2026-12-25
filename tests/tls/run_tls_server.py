@@ -8,7 +8,7 @@ peer allows it:
   * YEV server <- openssl s_client (ChaCha20-Poly1305,
     AES-128-GCM, AES-256-GCM-SHA384; EC and RSA leaves)
   * YEV server <- Python ssl (default suite, ALPN, 200 KiB
-    echo, ALPN mismatch and TLS 1.2-only rejections)
+    echo, ALPN mismatch and TLS 1.2 negotiation)
   * YEV client -> openssl s_server in each suite
   * YEV client -> Python ssl (AES-256-GCM-SHA384 negotiated)
   * YEV client rejections: wrong CA, wrong hostname, expired
@@ -1135,9 +1135,12 @@ def main():
         python_client_case(server, tmp, "yev server 200KiB echo",
                            "ec-leaf",
                            payload=b"x" * 200000 + b"\n")
+        # Wave 6: default range negotiates down to TLS 1.2;
+        # rejection when pinned to 1.3 is covered in
+        # run_tls12.py.
         python_client_case(server, tmp,
-                           "yev server rejects TLS 1.2-only client",
-                           "ec-leaf", expect_ok=False, tls12=True)
+                           "yev server accepts TLS 1.2-only client",
+                           "ec-leaf", expect_ok=True, tls12=True)
 
         # ALPN mismatch: server configured for yev-echo, client
         # offers something else.

@@ -212,6 +212,7 @@ struct X509Certificate {
     key_usage_cert_sign: Bool,
     has_ext_key_usage: Bool,
     ext_key_usage_server_auth: Bool,
+    ext_key_usage_client_auth: Bool,
     sig_alg: Int,
     signature: List<Int>
 }
@@ -238,6 +239,7 @@ fn x509_empty_cert() -> X509Certificate {
         key_usage_cert_sign: false,
         has_ext_key_usage: false,
         ext_key_usage_server_auth: false,
+        ext_key_usage_client_auth: false,
         sig_alg: 0,
         signature: []
     };
@@ -768,12 +770,16 @@ fn x509_parse_extension(der: &List<Int>, element: &DerElement,
         };
         cert.has_ext_key_usage = true;
         cert.ext_key_usage_server_auth = false;
+        cert.ext_key_usage_client_auth = false;
         var i = 0;
         while i < usages.len() {
             let usage = x509_oid_string(
                 &x509_der_content(&value, &usages[i]));
             if usage == "1.3.6.1.5.5.7.3.1" || usage == "2.5.29.37.0" {
                 cert.ext_key_usage_server_auth = true;
+            }
+            if usage == "1.3.6.1.5.5.7.3.2" || usage == "2.5.29.37.0" {
+                cert.ext_key_usage_client_auth = true;
             }
             i = i + 1;
         }
@@ -1031,6 +1037,22 @@ fn x509_check_link(cert: &X509Certificate,
 fn x509_verify_chain(chain: &List<X509Certificate>,
         roots: &List<X509Certificate>, hostname: &String,
         now_epoch: Int) -> Result<Int, String> {
+    return x509_verify_chain_purpose(chain, roots, hostname,
+        now_epoch, 0);
+}
+// Client-certificate path validation: same chain, validity
+// and usage rules, but no hostname (a client certificate
+// names a person/service, not a host) and the leaf must
+// allow clientAuth (or anyEKU) instead of serverAuth.
+fn x509_verify_client_chain(chain: &List<X509Certificate>,
+        roots: &List<X509Certificate>,
+        now_epoch: Int) -> Result<Int, String> {
+    return x509_verify_chain_purpose(chain, roots, &"",
+        now_epoch, 1);
+}
+fn x509_verify_chain_purpose(chain: &List<X509Certificate>,
+        roots: &List<X509Certificate>, hostname: &String,
+        now_epoch: Int, purpose: Int) -> Result<Int, String> {
     if chain.len() == 0 {
         return Result::Err("empty certificate chain");
     }
@@ -1044,16 +1066,21 @@ fn x509_verify_chain(chain: &List<X509Certificate>,
         || now_epoch > chain[0].not_after {
         return Result::Err("leaf certificate expired or not yet valid");
     }
-    if !x509_hostname_matches(&chain[0], hostname) {
+    if purpose == 0
+        && !x509_hostname_matches(&chain[0], hostname) {
         return Result::Err("hostname does not match certificate");
     }
     if chain[0].has_key_usage
         && !chain[0].key_usage_digital_signature {
         return Result::Err("leaf keyUsage lacks digitalSignature");
     }
-    if chain[0].has_ext_key_usage
+    if purpose == 0 && chain[0].has_ext_key_usage
         && !chain[0].ext_key_usage_server_auth {
         return Result::Err("leaf extendedKeyUsage lacks serverAuth");
+    }
+    if purpose == 1 && chain[0].has_ext_key_usage
+        && !chain[0].ext_key_usage_client_auth {
+        return Result::Err("leaf extendedKeyUsage lacks clientAuth");
     }
     if chain[0].has_basic_constraints && chain[0].is_ca {
         return Result::Err("leaf certificate is a CA certificate");

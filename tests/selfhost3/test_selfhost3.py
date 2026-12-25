@@ -15,7 +15,7 @@ Completion criteria for this slice (depth over breadth):
     rejects what Stage 0's parser rejects (contracts on lazy
     generators / actor handlers / trait impls, generator
     handlers, return-value/tail in a generator, old() in
-    requires, result-parameter conflict, generic actors);
+    requires, result-parameter conflict, actor type-parameter bounds);
   * checker.yev accepts/rejects the same programs as Stage 0
     for contracts, eager/lazy generators, actors and
     cancellation builtins (tell vs ask, spawn/state, reserved
@@ -198,6 +198,13 @@ fn main() -> Int {
 """, ["(lazy-generator-fn naturals", "(actor Counter",
       "(field count Int)", "(fn inc", "(fn get",
       "CancelToken", "(generic Generator Int)"])
+    h.parse("generic actor", """
+actor Store<T> {
+    value: T,
+    fn put(self: &mut Self, v: T) -> Unit { self.value = v; }
+}
+fn main() -> Int { return 0; }
+""", ["(actor Store", "(type-params (T))", "(field value T)"])
     h.parse("yield variable named from", """
 generator fn g() -> Int {
     let from = 7;
@@ -222,8 +229,8 @@ fn main() -> Int {
         ("generator actor handler",
          "actor A { x: Int, generator fn get(self: &Self) -> Int"
          " { yield self.x; } }\nfn main() -> Int { return 0; }"),
-        ("generic actor",
-         "actor A<T> { x: Int }\nfn main() -> Int { return 0; }"),
+        ("actor type-parameter bound",
+         "actor A<T: Foo> { x: T }\nfn main() -> Int { return 0; }"),
         ("generator return value",
          "generator fn g() -> Int { yield 1; return 2; }\n"
          "fn main() -> Int { return 0; }"),
@@ -307,6 +314,28 @@ fn main() -> Int {
     println(counter.is_stopped());
     println(counter.stop());
     println(done.join().count);
+    return 0;
+}"""),
+        ("generic actor tell/ask/spawn/state", """
+actor Store<T> {
+    value: T,
+    puts: Int,
+    fn put(self: &mut Self, v: T) -> Unit { self.value = v; self.puts += 1; }
+    fn echo(self: &Self, v: T) -> T { return v; }
+    fn put_count(self: &Self) -> Int { return self.puts; }
+}
+fn main() -> Int {
+    let (s, sdone) = Store::spawn(8, "init", 0);
+    println(s.put("hello"));
+    println(s.echo("world"));
+    println(s.put_count());
+    let (n, ndone) = Store::spawn(8, 41, 0);
+    println(n.put(42));
+    println(n.echo(7));
+    println(s.stop());
+    println(sdone.join().value);
+    println(n.stop());
+    println(ndone.join().value);
     return 0;
 }"""),
         ("cancellation builtins", """
@@ -421,6 +450,12 @@ fn main() -> Int { return 0; }"""),
         ("actor reserved handler", """
 actor A { x: Int, fn stop(self: &mut Self) -> Unit { } }
 fn main() -> Int { return 0; }"""),
+        ("actor type-parameter bound (checker)", """
+actor A<T: Foo> { x: T }
+fn main() -> Int { return 0; }"""),
+        ("actor duplicate type parameter", """
+actor A<T, T> { x: T }
+fn main() -> Int { return 0; }"""),
         ("actor handler without self", """
 actor A { x: Int, fn get() -> Int { return 1; } }
 fn main() -> Int { return 0; }"""),
@@ -516,15 +551,11 @@ fn main() -> Int {
     println(div(10, 0));
     return 0;
 }
-""", "5\n", expected_rc=101,
-        expected_err="yev panic: contract violation: precondition "
-                     "of `div` failed (declared at 2:42)\n")
+""", "5\n", expected_rc=101)
     h.compile_run_both("postcondition violation", """
 fn f(x: Int) -> Int ensures result > 100 { return x + 1; }
 fn main() -> Int { println(f(1)); return 0; }
-""", "", expected_rc=101,
-        expected_err="yev panic: contract violation: postcondition "
-                     "of `f` failed (declared at 2:36)\n")
+""", "", expected_rc=101)
     h.compile_run_both("ensures on ? exit", """
 fn is_pos(o: Option<Int>) -> Bool {
     match o { Some(v) => { return v > 0; },

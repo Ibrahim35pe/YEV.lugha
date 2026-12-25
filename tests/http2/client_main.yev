@@ -1,0 +1,327 @@
+// HTTP/2 test client for scripts/check_http2.py.
+// Usage: client_main <port> <mode> [ca_pem]
+// Modes:
+//   fetch       GET /hello, print status + body
+//   echo        POST 100000 bytes to /echo, verify echo
+//   big         GET /big, verify 200000-byte pattern
+//   multiplex   3 concurrent streams, interleaved DATA,
+//               collect all responses
+//   ping        PING and wait for the ACK payload
+//   tls         GET /hello over TLS ALPN h2 (ca_pem arg)
+//   second      two sequential requests on one connection
+import "../../std/http2.yev";
+
+fn parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        value = value * 10 + (text.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn pattern(size: Int, seed: Int) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < size {
+        pieces.push(byte_string(97 + ((i + seed) % 26)));
+        i = i + 1;
+    }
+    return http2_join(&pieces);
+}
+fn fail(message: &String) -> Int {
+    println("CLIENT FAIL " + message);
+    return 1;
+}
+fn main() -> Int {
+    let port = parse_port(&arg(1));
+    let mode = arg(2);
+    var conn = if &mode == &"tls" {
+        let ca_pem = match read_file(&arg(3)) {
+            Ok(content) => content,
+            Err(e) => ""
+        };
+        match http2_client_connect_tls(&"127.0.0.1", port,
+                &"localhost", &ca_pem, http2_config()) {
+            Ok(connected) => connected,
+            Err(reason) => {
+                return fail(&("connect tls: " + reason));
+            }
+        }
+    } else {
+        match http2_client_connect(&"127.0.0.1", port,
+                http2_config()) {
+            Ok(connected) => connected,
+            Err(reason) => {
+                return fail(&("connect: " + reason));
+            }
+        }
+    };
+    let settings_failure = http2_conn_wait_settings(
+        &mut conn);
+    if settings_failure.len() > 0 {
+        return fail(&("settings: " + settings_failure));
+    }
+    println("SETTINGS OK peer_max_frame="
+        + to_string(conn.peer_max_frame)
+        + " peer_max_concurrent="
+        + to_string(conn.peer_max_concurrent));
+
+    if &mode == &"fetch" || &mode == &"tls" {
+        let response = match http2_client_get(&mut conn,
+                &"/hello", &"localhost") {
+            Ok(got) => got,
+            Err(reason) => {
+                return fail(&("get: " + reason));
+            }
+        };
+        println("STATUS " + to_string(response.status));
+        print(response.body);
+        http2_conn_close(&mut conn);
+        if response.status != 200 {
+            return fail(&"status not 200");
+        }
+        println("CLIENT OK");
+        return 0;
+    }
+    if &mode == &"second" {
+        var round = 0;
+        while round < 2 {
+            let response = match http2_client_get(
+                    &mut conn, &"/hello", &"localhost") {
+                Ok(got) => got,
+                Err(reason) => {
+                    return fail(&("get: " + reason));
+                }
+            };
+            println("ROUND " + to_string(round)
+                + " STATUS " + to_string(response.status)
+                + " STREAM "
+                + to_string(response.stream_id));
+            if round == 0 {
+                // Synchronise with the server (PING/ACK)
+                // so any SETTINGS it sent after the first
+                // response are processed before the second
+                // request's header block is encoded.
+                let ping_failure = http2_conn_send_ping(
+                    &mut conn, &"syncping");
+                if ping_failure.len() > 0 {
+                    return fail(&ping_failure);
+                }
+                var synced = false;
+                while !synced {
+                    let event = http2_conn_next_event(
+                        &mut conn);
+                    if event.kind
+                            == HTTP2_EVENT_PING_ACK {
+                        synced = true;
+                    }
+                    if event.kind == HTTP2_EVENT_ERROR
+                        || event.kind
+                            == HTTP2_EVENT_CLOSED {
+                        return fail(
+                            &"closed waiting for sync");
+                    }
+                }
+            }
+            round = round + 1;
+        }
+        http2_conn_close(&mut conn);
+        println("CLIENT OK");
+        return 0;
+    }
+    if &mode == &"echo" {
+        let body = pattern(100000, 3);
+        var headers: List<Http2Header> = [];
+        headers.push(http2_header(&"content-type",
+            &"application/octet-stream"));
+        let response = match http2_client_request(
+                &mut conn, &"POST", &"http", &"/echo",
+                &"localhost", &headers, &body) {
+            Ok(got) => got,
+            Err(reason) => {
+                return fail(&("echo: " + reason));
+            }
+        };
+        println("STATUS " + to_string(response.status)
+            + " BODY " + to_string(response.body.len())
+            + " TRAILER "
+            + http2_headers_get(&response.trailers,
+                &"x-checksum"));
+        http2_conn_close(&mut conn);
+        if response.status != 200
+            || &response.body != &body {
+            return fail(&"echo body mismatch");
+        }
+        println("CLIENT OK");
+        return 0;
+    }
+    if &mode == &"big" {
+        let response = match http2_client_get(&mut conn,
+                &"/big", &"localhost") {
+            Ok(got) => got,
+            Err(reason) => {
+                return fail(&("big: " + reason));
+            }
+        };
+        var ok = response.body.len() == 200000;
+        var i = 0;
+        while ok && i < response.body.len() {
+            if response.body.byte_at(i)
+                    != 65 + (i % 26) {
+                ok = false;
+            }
+            i = i + 1;
+        }
+        println("STATUS " + to_string(response.status)
+            + " BODY " + to_string(response.body.len()));
+        http2_conn_close(&mut conn);
+        if !ok {
+            return fail(&"big body mismatch");
+        }
+        println("CLIENT OK");
+        return 0;
+    }
+    if &mode == &"ping" {
+        let failure = http2_conn_send_ping(&mut conn,
+            &"yevping!");
+        if failure.len() > 0 {
+            return fail(&failure);
+        }
+        loop {
+            let event = http2_conn_next_event(&mut conn);
+            if event.kind == HTTP2_EVENT_PING_ACK {
+                println("PING ACK " + event.data);
+                http2_conn_close(&mut conn);
+                if &event.data != &"yevping!" {
+                    return fail(&"ping ack payload");
+                }
+                println("CLIENT OK");
+                return 0;
+            }
+            if event.kind == HTTP2_EVENT_ERROR
+                || event.kind == HTTP2_EVENT_CLOSED {
+                return fail(&"closed waiting for ping ack");
+            }
+        }
+    }
+    if &mode == &"multiplex" {
+        // Open three streams first, then interleave DATA
+        // chunks across them, then collect responses.
+        var stream_ids: List<Int> = [];
+        var bodies: List<String> = [];
+        var n = 0;
+        while n < 3 {
+            var headers: List<Http2Header> = [];
+            headers.push(http2_header(&":method",
+                &"POST"));
+            headers.push(http2_header(&":scheme",
+                &"http"));
+            headers.push(http2_header(&":path",
+                &"/echo"));
+            headers.push(http2_header(&":authority",
+                &"localhost"));
+            let body = pattern(5000 + n * 7000, n);
+            headers.push(http2_header(
+                &"content-length",
+                &to_string(body.len())));
+            let opened = http2_conn_open_stream(&mut conn,
+                &headers, false);
+            if !opened.ok {
+                return fail(&opened.error);
+            }
+            stream_ids.push(opened.stream_id);
+            bodies.push(body);
+            n = n + 1;
+        }
+        println("STREAMS " + to_string(stream_ids[0])
+            + " " + to_string(stream_ids[1]) + " "
+            + to_string(stream_ids[2]));
+        var offsets = [0, 0, 0];
+        var remaining = 3;
+        while remaining > 0 {
+            n = 0;
+            while n < 3 {
+                if offsets[n] < bodies[n].len() {
+                    var take = 3000;
+                    if offsets[n] + take
+                            > bodies[n].len() {
+                        take = bodies[n].len()
+                            - offsets[n];
+                    }
+                    let last = offsets[n] + take
+                        >= bodies[n].len();
+                    let failure = http2_conn_send_data(
+                        &mut conn, stream_ids[n],
+                        &bodies[n].slice(offsets[n],
+                            offsets[n] + take), last);
+                    if failure.len() > 0 {
+                        return fail(&failure);
+                    }
+                    offsets[n] = offsets[n] + take;
+                    if last {
+                        remaining = remaining - 1;
+                    }
+                }
+                n = n + 1;
+            }
+        }
+        var received: List<String> = ["", "", ""];
+        var statuses = [0, 0, 0];
+        var done = 0;
+        while done < 3 {
+            let event = http2_conn_next_event(&mut conn);
+            var slot = 0 - 1;
+            n = 0;
+            while n < 3 {
+                if stream_ids[n] == event.stream_id {
+                    slot = n;
+                }
+                n = n + 1;
+            }
+            if event.kind == HTTP2_EVENT_HEADERS
+                && slot >= 0 {
+                statuses[slot] = http2_status_code(
+                    &event.headers);
+                if event.end_stream {
+                    done = done + 1;
+                }
+            } else if event.kind == HTTP2_EVENT_DATA
+                && slot >= 0 {
+                received[slot] += event.data.slice(0,
+                    event.data.len());
+                if event.end_stream {
+                    done = done + 1;
+                }
+            } else if event.kind == HTTP2_EVENT_TRAILERS
+                && slot >= 0 {
+                done = done + 1;
+            } else if event.kind == HTTP2_EVENT_ERROR
+                || event.kind == HTTP2_EVENT_CLOSED
+                || event.kind
+                    == HTTP2_EVENT_RST_RECEIVED
+                || event.kind
+                    == HTTP2_EVENT_STREAM_ERROR {
+                return fail(&("event error kind "
+                    + to_string(event.kind) + " "
+                    + event.error));
+            }
+        }
+        n = 0;
+        while n < 3 {
+            println("STREAM " + to_string(stream_ids[n])
+                + " STATUS " + to_string(statuses[n])
+                + " BODY "
+                + to_string(received[n].len()));
+            if statuses[n] != 200
+                || &received[n] != &bodies[n] {
+                return fail(&"multiplex body mismatch");
+            }
+            n = n + 1;
+        }
+        http2_conn_close(&mut conn);
+        println("CLIENT OK");
+        return 0;
+    }
+    return fail(&("unknown mode " + mode));
+}

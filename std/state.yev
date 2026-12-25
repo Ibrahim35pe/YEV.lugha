@@ -34,6 +34,15 @@
 // Cycles: a computed that (transitively) reads itself returns its
 // previous value (0 before the first evaluation) and increments
 // state_cycle_errors instead of recursing forever.
+//
+// Wave 6 (declared criteria in docs/WAVE6_ENGINES.md): three-state
+// staleness (clean / check / dirty) with per-node versions gives an
+// equality cutoff -- a computed that recomputes to the same value
+// does not re-evaluate downstream computeds or re-run effects, the
+// behaviour Solid/Vue/Preact signals guarantee. Effects flush in
+// subscription order, cleanups run before a re-run and on dispose,
+// and a flush limit bounds self-triggering effects instead of
+// looping silently.
 
 const STATE_SIGNAL: Int = 0;
 const STATE_COMPUTED: Int = 1;
@@ -52,10 +61,18 @@ struct StateGraph {
     effect_runs: List<Int>,
     observer_stack: List<Int>,
     collecting: List<List<Int>>,
+    collecting_versions: List<List<Int>>,
     pending_effects: List<Int>,
     batch_depth: Int,
     flushing: Bool,
-    cycle_errors: Int
+    cycle_errors: Int,
+    versions: List<Int>,
+    dep_versions: List<List<Int>>,
+    stale: List<Int>,
+    runs: List<Int>,
+    cleanups: List<List<fn(&mut StateGraph) -> Int>>,
+    flush_limit: Int,
+    flush_errors: Int
 }
 
 fn state_new() -> StateGraph {
@@ -71,10 +88,18 @@ fn state_new() -> StateGraph {
         effect_runs: [],
         observer_stack: [],
         collecting: [],
+        collecting_versions: [],
         pending_effects: [],
         batch_depth: 0,
         flushing: false,
-        cycle_errors: 0
+        cycle_errors: 0,
+        versions: [],
+        dep_versions: [],
+        stale: [],
+        runs: [],
+        cleanups: [],
+        flush_limit: 10000,
+        flush_errors: 0
     };
 }
 fn state_dummy_fn(g: &mut StateGraph) -> Int {
@@ -94,6 +119,14 @@ fn state_add_node(g: &mut StateGraph, kind: Int, initial: Int,
     var no_dependents: List<Int> = [];
     g.dependents.push(no_dependents);
     g.effect_runs.push(0);
+    g.versions.push(0);
+    var no_dep_versions: List<Int> = [];
+    g.dep_versions.push(no_dep_versions);
+    // Signals start clean; observers start dirty (never evaluated).
+    g.stale.push(if kind == STATE_SIGNAL { 0 } else { 2 });
+    g.runs.push(0);
+    var no_cleanups: List<fn(&mut StateGraph) -> Int> = [];
+    g.cleanups.push(no_cleanups);
     return id;
 }
 // A writable cell holding `initial`.
@@ -115,6 +148,9 @@ fn state_effect(g: &mut StateGraph,
                 f: fn(&mut StateGraph) -> Int) -> Int {
     let id = state_add_node(g, STATE_EFFECT, 0, f);
     state_run_observer(g, id);
+    if g.batch_depth == 0 && g.pending_effects.len() > 0 {
+        state_flush(g);
+    }
     return id;
 }
 
@@ -187,11 +223,34 @@ fn state_track(g: &mut StateGraph, id: Int) -> Unit {
     let top = g.collecting.len() - 1;
     if !state_list_contains(&g.collecting[top], id) {
         g.collecting[top].push(id);
+        g.collecting_versions[top].push(g.versions[id]);
     }
 }
 // Run a computed/effect function with dependency collection and
 // rewire its edges to exactly what this run read.
 fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
+    // Cleanups from the previous run fire before re-running (not
+    // before the first run: nothing to clean up yet, and a cleanup
+    // registered at creation must survive to the second run).
+    if g.has_value[id] && g.cleanups[id].len() > 0 {
+        var pending_cleanups: List<fn(&mut StateGraph) -> Int> = [];
+        while g.cleanups[id].len() > 0 {
+            match g.cleanups[id].remove(0) {
+                Some(f) => {
+                    pending_cleanups.push(f);
+                },
+                None => {
+                },
+            };
+        }
+        var ci = 0;
+        while ci < pending_cleanups.len() {
+            pending_cleanups[ci](g);
+            ci = ci + 1;
+        }
+    }
+    let had_value = g.has_value[id];
+    let old_value = g.values[id];
     // Detach old edges first; the run re-adds the ones still read.
     var i = 0;
     while i < g.deps[id].len() {
@@ -200,16 +259,28 @@ fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
         i = i + 1;
     }
     g.deps[id].clear();
+    // Clear staleness at the start, not the end: a write during
+    // the run (an effect writing a signal it reads) must leave
+    // the node scheduled for another run, not be overwritten.
+    g.stale[id] = 0;
+    g.dirty[id] = false;
     g.evaluating[id] = true;
     g.observer_stack.push(id);
     var fresh: List<Int> = [];
     g.collecting.push(fresh);
+    var fresh_versions: List<Int> = [];
+    g.collecting_versions.push(fresh_versions);
     let result = g.fns[id](g);
     g.observer_stack.pop();
     var empty_collected: List<Int> = [];
     let collected = match g.collecting.pop() {
         Some(v) => v,
         None => empty_collected,
+    };
+    var empty_versions: List<Int> = [];
+    let collected_versions = match g.collecting_versions.pop() {
+        Some(v) => v,
+        None => empty_versions,
     };
     g.evaluating[id] = false;
     // Install the collected edges (skip self-edges from cycles).
@@ -226,11 +297,106 @@ fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
     }
     g.values[id] = result;
     g.has_value[id] = true;
-    g.dirty[id] = false;
+    // Snapshot the versions as read, for the check-state cutoff.
+    // A dependency whose version moved after it was read (the
+    // observer wrote a signal it depends on) leaves this node
+    // stale again, so an effect re-runs and a computed
+    // recomputes on next read instead of serving a stale value.
+    g.dep_versions[id].clear();
+    var changed_during_run = false;
+    var dv = 0;
+    while dv < collected.len() {
+        let dep = collected[dv];
+        if dep != id && state_valid(g, dep) {
+            g.dep_versions[id].push(collected_versions[dv]);
+            if g.versions[dep] != collected_versions[dv] {
+                changed_during_run = true;
+            }
+        }
+        dv = dv + 1;
+    }
+    if changed_during_run {
+        g.stale[id] = 2;
+        g.dirty[id] = true;
+        if g.kinds[id] == STATE_EFFECT
+            && !state_list_contains(&g.pending_effects, id) {
+            g.pending_effects.push(id);
+        }
+    }
+    // The version (what downstream observers compare) only moves
+    // when the value actually changed: the equality cutoff.
+    if !had_value || result != old_value {
+        g.versions[id] = g.versions[id] + 1;
+    }
+    g.runs[id] = g.runs[id] + 1;
     if g.kinds[id] == STATE_EFFECT {
         g.effect_runs[id] = g.effect_runs[id] + 1;
     }
     return result;
+}
+// Bring a computed up to date. In check state (a transitive
+// dependency changed) each dependency is refreshed first and the
+// computed only re-evaluates when one of their versions moved --
+// so an unchanged intermediate value stops propagation here.
+// Returns true when the node's version moved.
+fn state_refresh(g: &mut StateGraph, id: Int) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] != STATE_COMPUTED {
+        return false;
+    }
+    if g.stale[id] == 0 {
+        return false;
+    }
+    if g.evaluating[id] {
+        return false;
+    }
+    if g.stale[id] == 1 {
+        var changed = false;
+        var i = 0;
+        while i < g.deps[id].len() {
+            let dep = g.deps[id][i];
+            if state_valid(g, dep)
+                && g.kinds[dep] == STATE_COMPUTED {
+                state_refresh(g, dep);
+            }
+            if i < g.dep_versions[id].len()
+                && g.versions[dep] != g.dep_versions[id][i] {
+                changed = true;
+            }
+            i = i + 1;
+        }
+        if !changed {
+            g.stale[id] = 0;
+            g.dirty[id] = false;
+            return false;
+        }
+        g.stale[id] = 2;
+    }
+    let before = g.versions[id];
+    state_run_observer(g, id);
+    return g.versions[id] != before;
+}
+// Would this effect observe a changed value if flushed now?
+// Refreshes computed dependencies (check state) to decide.
+fn state_effect_needs_run(g: &mut StateGraph, id: Int) -> Bool {
+    if g.stale[id] == 0 {
+        return false;
+    }
+    if g.stale[id] == 2 {
+        return true;
+    }
+    var i = 0;
+    while i < g.deps[id].len() {
+        let dep = g.deps[id][i];
+        if state_valid(g, dep) && g.kinds[dep] == STATE_COMPUTED {
+            state_refresh(g, dep);
+        }
+        if i < g.dep_versions[id].len()
+            && g.versions[dep] != g.dep_versions[id][i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
 }
 // Read a node, recomputing it first if it is a dirty computed, and
 // recording a dependency for the current observer. Invalid or
@@ -239,17 +405,20 @@ fn state_get(g: &mut StateGraph, id: Int) -> Int {
     if !state_valid(g, id) {
         return 0;
     }
-    state_track(g, id);
-    if g.kinds[id] == STATE_COMPUTED && g.dirty[id] {
-        if g.evaluating[id] {
-            g.cycle_errors = g.cycle_errors + 1;
-            if g.has_value[id] {
-                return g.values[id];
-            }
-            return 0;
+    if g.kinds[id] == STATE_COMPUTED && g.evaluating[id] {
+        // Self-read (direct or transitive): previous value,
+        // counted, never infinite recursion.
+        g.cycle_errors = g.cycle_errors + 1;
+        state_track(g, id);
+        if g.has_value[id] {
+            return g.values[id];
         }
-        return state_run_observer(g, id);
+        return 0;
     }
+    if g.kinds[id] == STATE_COMPUTED && g.stale[id] > 0 {
+        state_refresh(g, id);
+    }
+    state_track(g, id);
     if g.has_value[id] {
         return g.values[id];
     }
@@ -261,9 +430,9 @@ fn state_peek(g: &mut StateGraph, id: Int) -> Int {
     if !state_valid(g, id) {
         return 0;
     }
-    if g.kinds[id] == STATE_COMPUTED && g.dirty[id]
+    if g.kinds[id] == STATE_COMPUTED && g.stale[id] > 0
         && !g.evaluating[id] {
-        return state_run_observer(g, id);
+        state_refresh(g, id);
     }
     if g.has_value[id] {
         return g.values[id];
@@ -273,35 +442,43 @@ fn state_peek(g: &mut StateGraph, id: Int) -> Int {
 fn state_get_bool(g: &mut StateGraph, id: Int) -> Bool {
     return state_get(g, id) != 0;
 }
-// Mark everything downstream of `id`: computeds become dirty
-// (transitively), effects are scheduled once each.
+// Mark everything downstream of `id`: direct dependents become
+// dirty (level 2), transitive dependents of a computed become
+// check (level 1: re-evaluate only if a dependency version moved),
+// effects are scheduled once each. Breadth-first in subscription
+// order, so effects flush in the order they subscribed.
 fn state_propagate(g: &mut StateGraph, id: Int) -> Unit {
-    var stack: List<Int> = [];
+    var queue: List<Int> = [];
+    var levels: List<Int> = [];
     var i = 0;
     while i < g.dependents[id].len() {
-        stack.push(g.dependents[id][i]);
+        queue.push(g.dependents[id][i]);
+        levels.push(2);
         i = i + 1;
     }
-    while stack.len() > 0 {
-        let node = match stack.pop() {
-            Some(v) => v,
-            None => 0 - 1,
-        };
-        if node < 0 || !state_valid(g, node) {
+    var head = 0;
+    while head < queue.len() {
+        let node = queue[head];
+        let level = levels[head];
+        head = head + 1;
+        if !state_valid(g, node) {
             continue;
         }
-        if g.kinds[node] == STATE_EFFECT {
-            if !state_list_contains(&g.pending_effects, node) {
-                g.pending_effects.push(node);
-            }
-        } else if g.kinds[node] == STATE_COMPUTED
-            && !g.dirty[node] {
+        if g.stale[node] < level {
+            g.stale[node] = level;
             g.dirty[node] = true;
-            var j = 0;
-            while j < g.dependents[node].len() {
-                stack.push(g.dependents[node][j]);
-                j = j + 1;
+            if g.kinds[node] == STATE_COMPUTED {
+                var j = 0;
+                while j < g.dependents[node].len() {
+                    queue.push(g.dependents[node][j]);
+                    levels.push(1);
+                    j = j + 1;
+                }
             }
+        }
+        if g.kinds[node] == STATE_EFFECT
+            && !state_list_contains(&g.pending_effects, node) {
+            g.pending_effects.push(node);
         }
     }
 }
@@ -317,8 +494,19 @@ fn state_set(g: &mut StateGraph, id: Int, value: Int) -> Bool {
     if g.has_value[id] && g.values[id] == value {
         return true;
     }
+    // Writing a signal from inside a computed would make its value
+    // depend on evaluation order; every signals library forbids or
+    // warns on this. Refuse and count it. Effects may write.
+    if g.observer_stack.len() > 0 {
+        let top = g.observer_stack[g.observer_stack.len() - 1];
+        if g.kinds[top] == STATE_COMPUTED {
+            g.cycle_errors = g.cycle_errors + 1;
+            return false;
+        }
+    }
     g.values[id] = value;
     g.has_value[id] = true;
+    g.versions[id] = g.versions[id] + 1;
     state_propagate(g, id);
     if g.batch_depth == 0 {
         state_flush(g);
@@ -350,16 +538,32 @@ fn state_flush(g: &mut StateGraph) -> Int {
     g.flushing = true;
     var ran = 0;
     var iterations = 0;
-    while g.pending_effects.len() > 0 && iterations < 100000 {
+    while g.pending_effects.len() > 0 {
+        iterations = iterations + 1;
+        if iterations > g.flush_limit {
+            // A self-triggering effect (writes a signal it reads)
+            // would loop forever; stop, drop the queue, and count
+            // it instead of hanging or silently truncating.
+            g.flush_errors = g.flush_errors + 1;
+            g.cycle_errors = g.cycle_errors + 1;
+            g.pending_effects.clear();
+            break;
+        }
         let id = match g.pending_effects.remove(0) {
             Some(v) => v,
             None => 0 - 1,
         };
-        iterations = iterations + 1;
         if id >= 0 && state_valid(g, id)
             && g.kinds[id] == STATE_EFFECT {
-            state_run_observer(g, id);
-            ran = ran + 1;
+            if state_effect_needs_run(g, id) {
+                state_run_observer(g, id);
+                ran = ran + 1;
+            } else {
+                // Equality cutoff: nothing it read actually
+                // changed, so the effect does not re-run.
+                g.stale[id] = 0;
+                g.dirty[id] = false;
+            }
         }
     }
     g.flushing = false;
@@ -392,6 +596,23 @@ fn state_dispose(g: &mut StateGraph, id: Int) -> Bool {
         || g.kinds[id] == STATE_DISPOSED {
         return false;
     }
+    if g.cleanups[id].len() > 0 {
+        var pending_cleanups: List<fn(&mut StateGraph) -> Int> = [];
+        while g.cleanups[id].len() > 0 {
+            match g.cleanups[id].remove(0) {
+                Some(f) => {
+                    pending_cleanups.push(f);
+                },
+                None => {
+                },
+            };
+        }
+        var ci = 0;
+        while ci < pending_cleanups.len() {
+            pending_cleanups[ci](g);
+            ci = ci + 1;
+        }
+    }
     var i = 0;
     while i < g.deps[id].len() {
         let dep = g.deps[id][i];
@@ -399,6 +620,7 @@ fn state_dispose(g: &mut StateGraph, id: Int) -> Bool {
         i = i + 1;
     }
     g.deps[id].clear();
+    g.versions[id] = g.versions[id] + 1;
     var downstream: List<Int> = [];
     var j = 0;
     while j < g.dependents[id].len() {
@@ -408,6 +630,7 @@ fn state_dispose(g: &mut StateGraph, id: Int) -> Bool {
     g.dependents[id].clear();
     g.kinds[id] = STATE_DISPOSED;
     g.dirty[id] = false;
+    g.stale[id] = 0;
     state_list_remove_value(&mut g.pending_effects, id);
     // Notify downstream as if the value changed.
     var k = 0;
@@ -415,10 +638,13 @@ fn state_dispose(g: &mut StateGraph, id: Int) -> Bool {
         let node = downstream[k];
         if state_valid(g, node) {
             if g.kinds[node] == STATE_EFFECT {
+                g.stale[node] = 2;
+                g.dirty[node] = true;
                 if !state_list_contains(&g.pending_effects, node) {
                     g.pending_effects.push(node);
                 }
             } else if g.kinds[node] == STATE_COMPUTED {
+                g.stale[node] = 2;
                 g.dirty[node] = true;
                 state_propagate(g, node);
             }
@@ -442,7 +668,10 @@ struct StateHistory {
     signal_id: Int,
     undo_stack: List<Int>,
     redo_stack: List<Int>,
-    limit: Int
+    limit: Int,
+    coalesce_ms: Int,
+    last_set_ms: Int,
+    has_last_set: Bool
 }
 
 fn state_history_new(signal_id: Int, limit: Int) -> StateHistory {
@@ -454,7 +683,10 @@ fn state_history_new(signal_id: Int, limit: Int) -> StateHistory {
         signal_id: signal_id,
         undo_stack: [],
         redo_stack: [],
-        limit: lim
+        limit: lim,
+        coalesce_ms: 0,
+        last_set_ms: 0,
+        has_last_set: false
     };
 }
 fn state_history_push(stack: &mut List<Int>, value: Int,
@@ -525,4 +757,333 @@ fn state_history_redo(g: &mut StateGraph,
 fn state_history_clear(h: &mut StateHistory) -> Unit {
     h.undo_stack.clear();
     h.redo_stack.clear();
+}
+
+// --- Wave 6: cleanup, untracked, batch(fn), watch, selector,
+// --- scopes, introspection, history coalescing ---
+
+// Register a cleanup for an observer: it runs once, before the
+// observer's next re-run or when the observer is disposed,
+// whichever comes first (Solid onCleanup / Vue watch cleanup).
+// Several may be registered; they run in registration order.
+fn state_on_cleanup(g: &mut StateGraph, id: Int,
+                    f: fn(&mut StateGraph) -> Int) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] == STATE_SIGNAL {
+        return false;
+    }
+    g.cleanups[id].push(f);
+    return true;
+}
+fn state_cleanup_count(g: &StateGraph, id: Int) -> Int {
+    if id < 0 || id >= g.kinds.len() {
+        return 0;
+    }
+    return g.cleanups[id].len();
+}
+// Effect whose cleanup is registered before its first run, so it
+// fires before the second run and on dispose.
+fn state_effect_with_cleanup(g: &mut StateGraph,
+        f: fn(&mut StateGraph) -> Int,
+        cleanup: fn(&mut StateGraph) -> Int) -> Int {
+    let id = state_add_node(g, STATE_EFFECT, 0, f);
+    g.cleanups[id].push(cleanup);
+    state_run_observer(g, id);
+    if g.batch_depth == 0 && g.pending_effects.len() > 0 {
+        state_flush(g);
+    }
+    return id;
+}
+// Run f with dependency tracking suspended: reads inside do not
+// subscribe the enclosing observer (Solid untrack). Returns f's
+// value. Nesting is allowed.
+fn state_untracked(g: &mut StateGraph,
+                   f: fn(&mut StateGraph) -> Int) -> Int {
+    var saved_stack: List<Int> = [];
+    var saved_collecting: List<List<Int>> = [];
+    var saved_versions: List<List<Int>> = [];
+    while g.observer_stack.len() > 0 {
+        match g.observer_stack.remove(0) {
+            Some(v) => {
+                saved_stack.push(v);
+            },
+            None => {
+            },
+        };
+    }
+    while g.collecting.len() > 0 {
+        match g.collecting.remove(0) {
+            Some(v) => {
+                saved_collecting.push(v);
+            },
+            None => {
+            },
+        };
+    }
+    while g.collecting_versions.len() > 0 {
+        match g.collecting_versions.remove(0) {
+            Some(v) => {
+                saved_versions.push(v);
+            },
+            None => {
+            },
+        };
+    }
+    let result = f(g);
+    var i = 0;
+    while i < saved_stack.len() {
+        g.observer_stack.push(saved_stack[i]);
+        i = i + 1;
+    }
+    var j = 0;
+    while j < saved_collecting.len() {
+        var inner: List<Int> = [];
+        var k = 0;
+        while k < saved_collecting[j].len() {
+            inner.push(saved_collecting[j][k]);
+            k = k + 1;
+        }
+        g.collecting.push(inner);
+        var inner_versions: List<Int> = [];
+        var kv = 0;
+        while kv < saved_versions[j].len() {
+            inner_versions.push(saved_versions[j][kv]);
+            kv = kv + 1;
+        }
+        g.collecting_versions.push(inner_versions);
+        j = j + 1;
+    }
+    return result;
+}
+// Scoped batch: writes inside f flush once when f returns, even
+// when nested inside an outer batch (only the outermost flushes).
+fn state_batch(g: &mut StateGraph,
+               f: fn(&mut StateGraph) -> Int) -> Int {
+    state_batch_begin(g);
+    let result = f(g);
+    state_batch_end(g);
+    return result;
+}
+// Watch a source node: f(g, old, new) runs when the source's value
+// actually changes (not on creation, and not when a computed
+// source recomputes to the same value -- the equality cutoff).
+// Returns the backing effect id; dispose it to stop watching.
+fn state_watch(g: &mut StateGraph, source: Int,
+               f: fn(&mut StateGraph, Int, Int) -> Int) -> Int {
+    var last = state_peek(g, source);
+    var first = true;
+    let id = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get(gg, source);
+            if first {
+                first = false;
+                last = v;
+                return v;
+            }
+            if v != last {
+                let old = last;
+                last = v;
+                f(gg, old, v);
+            }
+            return v;
+        });
+    return id;
+}
+// Selector: a computed that is 1 exactly when source == key.
+// With the equality cutoff, effects on a selector only re-run
+// when the selection flips, however often the source changes
+// (the Zustand/MobX selector pattern, e.g. one row of a list).
+fn state_selector(g: &mut StateGraph, source: Int,
+                  key: Int) -> Int {
+    return state_computed(g,
+        |gg: &mut StateGraph| -> Int {
+            if state_get(gg, source) == key {
+                return 1;
+            }
+            return 0;
+        });
+}
+// Ownership scope (Solid createRoot): nodes created through the
+// scope are disposed together, newest first. Disposing twice is
+// a no-op. Nodes added after disposal are disposed immediately.
+struct StateScope {
+    ids: List<Int>,
+    disposed: Bool
+}
+fn state_scope_new() -> StateScope {
+    return StateScope { ids: [], disposed: false };
+}
+fn state_scope_add(g: &mut StateGraph, scope: &mut StateScope,
+                   id: Int) -> Int {
+    if scope.disposed {
+        state_dispose(g, id);
+        return id;
+    }
+    scope.ids.push(id);
+    return id;
+}
+fn state_scope_signal(g: &mut StateGraph, scope: &mut StateScope,
+                      initial: Int) -> Int {
+    return state_scope_add(g, scope, state_signal(g, initial));
+}
+fn state_scope_computed(g: &mut StateGraph, scope: &mut StateScope,
+                        f: fn(&mut StateGraph) -> Int) -> Int {
+    return state_scope_add(g, scope, state_computed(g, f));
+}
+fn state_scope_effect(g: &mut StateGraph, scope: &mut StateScope,
+                      f: fn(&mut StateGraph) -> Int) -> Int {
+    return state_scope_add(g, scope, state_effect(g, f));
+}
+fn state_scope_count(scope: &StateScope) -> Int {
+    return scope.ids.len();
+}
+fn state_scope_dispose(g: &mut StateGraph,
+                       scope: &mut StateScope) -> Int {
+    if scope.disposed {
+        return 0;
+    }
+    scope.disposed = true;
+    var disposed_count = 0;
+    var i = scope.ids.len() - 1;
+    while i >= 0 {
+        if state_dispose(g, scope.ids[i]) {
+            disposed_count = disposed_count + 1;
+        }
+        i = i - 1;
+    }
+    scope.ids.clear();
+    return disposed_count;
+}
+// Introspection for tooling/tests.
+fn state_version(g: &StateGraph, id: Int) -> Int {
+    if id < 0 || id >= g.kinds.len() {
+        return 0 - 1;
+    }
+    return g.versions[id];
+}
+fn state_runs(g: &StateGraph, id: Int) -> Int {
+    if id < 0 || id >= g.kinds.len() {
+        return 0;
+    }
+    return g.runs[id];
+}
+// 0 clean, 1 check (transitive change), 2 dirty, -1 invalid.
+fn state_stale_level(g: &StateGraph, id: Int) -> Int {
+    if !state_valid(g, id) {
+        return 0 - 1;
+    }
+    return g.stale[id];
+}
+fn state_dep_ids(g: &StateGraph, id: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if state_valid(g, id) {
+        var i = 0;
+        while i < g.deps[id].len() {
+            out.push(g.deps[id][i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+fn state_dependent_ids(g: &StateGraph, id: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if state_valid(g, id) {
+        var i = 0;
+        while i < g.dependents[id].len() {
+            out.push(g.dependents[id][i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+// [signals, computeds, effects, disposed]
+fn state_stats(g: &StateGraph) -> List<Int> {
+    var out: List<Int> = [0, 0, 0, 0];
+    var i = 0;
+    while i < g.kinds.len() {
+        if g.kinds[i] == STATE_SIGNAL {
+            out[0] = out[0] + 1;
+        } else if g.kinds[i] == STATE_COMPUTED {
+            out[1] = out[1] + 1;
+        } else if g.kinds[i] == STATE_EFFECT {
+            out[2] = out[2] + 1;
+        } else {
+            out[3] = out[3] + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn state_set_flush_limit(g: &mut StateGraph, limit: Int) -> Unit {
+    if limit > 0 {
+        g.flush_limit = limit;
+    }
+}
+fn state_flush_limit(g: &StateGraph) -> Int {
+    return g.flush_limit;
+}
+fn state_flush_errors(g: &StateGraph) -> Int {
+    return g.flush_errors;
+}
+// History with edit coalescing: rapid edits (typing) inside the
+// window collapse into one undo step, like text-editor undo.
+fn state_history_new_coalescing(signal_id: Int, limit: Int,
+                                coalesce_ms: Int) -> StateHistory {
+    var h = state_history_new(signal_id, limit);
+    if coalesce_ms > 0 {
+        h.coalesce_ms = coalesce_ms;
+    }
+    return h;
+}
+fn state_history_set_at(g: &mut StateGraph, h: &mut StateHistory,
+                        value: Int, ts_ms: Int) -> Bool {
+    if !state_valid(g, h.signal_id)
+        || state_kind(g, h.signal_id) != STATE_SIGNAL {
+        return false;
+    }
+    let old = state_peek(g, h.signal_id);
+    if old == value {
+        return true;
+    }
+    let coalesce = h.coalesce_ms > 0 && h.has_last_set
+        && ts_ms >= h.last_set_ms
+        && ts_ms - h.last_set_ms <= h.coalesce_ms
+        && h.undo_stack.len() > 0 && h.redo_stack.len() == 0;
+    if !coalesce {
+        state_history_push(&mut h.undo_stack, old, h.limit);
+    }
+    h.redo_stack.clear();
+    h.last_set_ms = ts_ms;
+    h.has_last_set = true;
+    return state_set(g, h.signal_id, value);
+}
+// Undo/redo up to n steps; returns how many actually happened.
+fn state_history_undo_n(g: &mut StateGraph, h: &mut StateHistory,
+                        n: Int) -> Int {
+    var done = 0;
+    while done < n {
+        match state_history_undo(g, h) {
+            Some(v) => {
+                done = done + 1;
+            },
+            None => {
+                return done;
+            },
+        };
+    }
+    return done;
+}
+fn state_history_redo_n(g: &mut StateGraph, h: &mut StateHistory,
+                        n: Int) -> Int {
+    var done = 0;
+    while done < n {
+        match state_history_redo(g, h) {
+            Some(v) => {
+                done = done + 1;
+            },
+            None => {
+                return done;
+            },
+        };
+    }
+    return done;
 }

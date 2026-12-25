@@ -1,0 +1,965 @@
+// Wave-5 engines completion test: std/animation.yev,
+// std/accessibility.yev, std/localization.yev against the
+// criteria in docs/WAVE5_ENGINES.md. Prints per-unit check
+// counts and REF lines that scripts/check_engines5.py verifies
+// against independent references (Penner/CSS formulas, OKLab,
+// WCAG math in Python; CLDR via Node Intl).
+import "../../std/animation.yev";
+import "../../std/accessibility.yev";
+import "../../std/localization.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn near(got: Float, want: Float, tol: Float) -> Bool {
+    var diff = got - want;
+    if diff < 0.0 {
+        diff = 0.0 - diff;
+    }
+    return diff <= tol;
+}
+fn check_near(c: &mut Checks, name: &String, got: Float,
+              want: Float, tol: Float) -> Unit {
+    if near(got, want, tol) {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+            + want + "]");
+    }
+}
+fn ref_float(name: &String, value: Float) -> Unit {
+    print("REF " + name + "=");
+    println(value);
+}
+fn ref_int(name: &String, value: Int) -> Unit {
+    print("REF " + name + "=");
+    println(value);
+}
+fn ref_str(name: &String, value: String) -> Unit {
+    println("REF " + name + "=" + value);
+}
+
+// ---------------- animation ----------------
+
+fn test_animation(c: &mut Checks) -> Unit {
+    // New Penner curves: endpoints and known midpoints.
+    var kind = ANIM_EASE_IN_QUART;
+    while kind <= ANIM_EASE_INOUT_ELASTIC {
+        check_near(c, &"new ease at 0", anim_ease(kind, 0.0),
+                   0.0, 0.000001);
+        check_near(c, &"new ease at 1", anim_ease(kind, 1.0),
+                   1.0, 0.000001);
+        ref_float(&("ease_" + anim_ease_name(kind) + "_25"),
+                  anim_ease(kind, 0.25));
+        ref_float(&("ease_" + anim_ease_name(kind) + "_50"),
+                  anim_ease(kind, 0.5));
+        ref_float(&("ease_" + anim_ease_name(kind) + "_75"),
+                  anim_ease(kind, 0.75));
+        kind = kind + 1;
+    }
+    check_str(c, &"ease name quart",
+              anim_ease_name(ANIM_EASE_OUT_QUART), &"out-quart");
+    check_str(c, &"ease name elastic",
+              anim_ease_name(ANIM_EASE_INOUT_ELASTIC),
+              &"inout-elastic");
+    // NaN progress is 0, not NaN.
+    check_near(c, &"ease NaN", anim_ease(ANIM_EASE_IN_QUAD,
+               0.0 / 0.0), 0.0, 0.000001);
+    check_near(c, &"clamp NaN", anim_clamp01(0.0 / 0.0), 0.0,
+               0.000001);
+
+    // CSS steps(): all four jump terms.
+    check_near(c, &"steps end 0", anim_steps(4, ANIM_JUMP_END,
+               0.0), 0.0, 0.000001);
+    check_near(c, &"steps end .24", anim_steps(4, ANIM_JUMP_END,
+               0.24), 0.0, 0.000001);
+    check_near(c, &"steps end .25", anim_steps(4, ANIM_JUMP_END,
+               0.25), 0.25, 0.000001);
+    check_near(c, &"steps end .99", anim_steps(4, ANIM_JUMP_END,
+               0.99), 0.75, 0.000001);
+    check_near(c, &"steps end 1", anim_steps(4, ANIM_JUMP_END,
+               1.0), 1.0, 0.000001);
+    check_near(c, &"steps start 0", anim_steps(4,
+               ANIM_JUMP_START, 0.0), 0.25, 0.000001);
+    check_near(c, &"steps start .99", anim_steps(4,
+               ANIM_JUMP_START, 0.99), 1.0, 0.000001);
+    check_near(c, &"steps none 0", anim_steps(4, ANIM_JUMP_NONE,
+               0.0), 0.0, 0.000001);
+    check_near(c, &"steps none .5", anim_steps(4, ANIM_JUMP_NONE,
+               0.5), 2.0 / 3.0, 0.000001);
+    check_near(c, &"steps none .99", anim_steps(4,
+               ANIM_JUMP_NONE, 0.99), 1.0, 0.000001);
+    check_near(c, &"steps both 0", anim_steps(4, ANIM_JUMP_BOTH,
+               0.0), 0.2, 0.000001);
+    check_near(c, &"steps both .99", anim_steps(4, ANIM_JUMP_BOTH,
+               0.99), 0.8, 0.000001);
+    check_near(c, &"steps both 1", anim_steps(4, ANIM_JUMP_BOTH,
+               1.0), 1.0, 0.000001);
+    check_near(c, &"steps invalid n", anim_steps(0,
+               ANIM_JUMP_END, 0.5), 0.0, 0.000001);
+    check_near(c, &"steps none n=1 clamped", anim_steps(1,
+               ANIM_JUMP_NONE, 0.5), 1.0, 0.000001);
+    check_near(c, &"steps NaN", anim_steps(4, ANIM_JUMP_END,
+               0.0 / 0.0), 0.0, 0.000001);
+    ref_float(&"steps_none_37", anim_steps(7, ANIM_JUMP_NONE,
+              0.37));
+    ref_float(&"steps_both_37", anim_steps(7, ANIM_JUMP_BOTH,
+              0.37));
+
+    // CSS linear() stops, added out of order, overshoot allowed.
+    var lin = anim_linear_new();
+    check_near(c, &"linear empty identity",
+               anim_linear_value(&lin, 0.3), 0.3, 0.000001);
+    anim_linear_add(&mut lin, 1.0, 1.0);
+    anim_linear_add(&mut lin, 0.0, 0.0);
+    anim_linear_add(&mut lin, 0.25, 0.8);
+    anim_linear_add(&mut lin, 0.5, 1.1);
+    check_int(c, &"linear count", anim_linear_count(&lin), 4);
+    check_near(c, &"linear at stop", anim_linear_value(&lin,
+               0.25), 0.8, 0.000001);
+    check_near(c, &"linear between", anim_linear_value(&lin,
+               0.375), 0.95, 0.000001);
+    check_near(c, &"linear overshoot", anim_linear_value(&lin,
+               0.5), 1.1, 0.000001);
+    anim_linear_add(&mut lin, 0.25, 0.4);
+    check_near(c, &"linear replace stop",
+               anim_linear_value(&lin, 0.25), 0.4, 0.000001);
+    check_int(c, &"linear count after replace",
+              anim_linear_count(&lin), 4);
+
+    // Interpolation parity.
+    check_near(c, &"inverse lerp", anim_inverse_lerp(10.0, 20.0,
+               15.0), 0.5, 0.000001);
+    check_near(c, &"inverse lerp outside",
+               anim_inverse_lerp(10.0, 20.0, 25.0), 1.5,
+               0.000001);
+    check_near(c, &"inverse lerp degenerate",
+               anim_inverse_lerp(5.0, 5.0, 5.0), 0.0, 0.000001);
+    check_near(c, &"angle wrap mid",
+               anim_lerp_angle_deg(350.0, 10.0, 0.5), 0.0,
+               0.000001);
+    check_near(c, &"angle wrap quarter",
+               anim_lerp_angle_deg(350.0, 10.0, 0.25), 355.0,
+               0.000001);
+    check_near(c, &"angle reverse wrap",
+               anim_lerp_angle_deg(10.0, 350.0, 0.5), 0.0,
+               0.000001);
+    check_near(c, &"angle plain",
+               anim_lerp_angle_deg(0.0, 90.0, 0.5), 45.0,
+               0.000001);
+    // damp: two half steps == one full step (frame-rate proof).
+    let one_step = anim_damp(0.0, 100.0, 4.0, 500);
+    let half = anim_damp(0.0, 100.0, 4.0, 250);
+    let two_steps = anim_damp(half, 100.0, 4.0, 250);
+    check_near(c, &"damp frame independent", two_steps, one_step,
+               0.001);
+    ref_float(&"damp_500", one_step);
+    check_near(c, &"damp zero dt", anim_damp(3.0, 100.0, 4.0, 0),
+               3.0, 0.000001);
+    check_near(c, &"damp zero lambda",
+               anim_damp(3.0, 100.0, 0.0, 500), 3.0, 0.000001);
+
+    // OKLab: published coordinates and midpoint colour.
+    ref_int(&"oklab_red_l", anim_oklab_milli(16711680, 0));
+    ref_int(&"oklab_red_a", anim_oklab_milli(16711680, 1));
+    ref_int(&"oklab_red_b", anim_oklab_milli(16711680, 2));
+    ref_int(&"oklab_blue_l", anim_oklab_milli(255, 0));
+    ref_int(&"oklab_blue_a", anim_oklab_milli(255, 1));
+    ref_int(&"oklab_blue_b", anim_oklab_milli(255, 2));
+    ref_int(&"oklab_white_l", anim_oklab_milli(16777215, 0));
+    ref_int(&"oklab_mid_red_blue",
+            anim_lerp_color_oklab(16711680, 255, 0.5));
+    check_int(c, &"oklab lerp t0",
+              anim_lerp_color_oklab(16711680, 255, 0.0),
+              16711680);
+    check_int(c, &"oklab lerp t1",
+              anim_lerp_color_oklab(16711680, 255, 1.0), 255);
+    check(c, &"oklab midpoint not muddy grey",
+          anim_lerp_color_oklab(16711680, 255, 0.5)
+              != anim_lerp_color(16711680, 255, 0.5));
+
+    // Tween transport.
+    var tw = anim_tween_new(0.0, 100.0, 1000, ANIM_EASE_LINEAR);
+    anim_tween_set_delay(&mut tw, 200);
+    check_int(c, &"tween total", anim_tween_total_ms(&tw), 1200);
+    anim_tween_play(&mut tw);
+    anim_tween_update(&mut tw, 700);
+    check_near(c, &"tween fraction", anim_tween_fraction(&tw),
+               700.0 / 1200.0, 0.000001);
+    check_int(c, &"tween elapsed", anim_tween_elapsed_ms(&tw),
+              700);
+    check_near(c, &"tween finish value", anim_tween_finish(&mut tw),
+               100.0, 0.000001);
+    check(c, &"tween finished after finish",
+          anim_tween_is_finished(&tw));
+    check_near(c, &"tween cancel value", anim_tween_cancel(&mut tw),
+               0.0, 0.000001);
+    check(c, &"tween not finished after cancel",
+          !anim_tween_is_finished(&tw));
+    check_near(c, &"seek fraction half",
+               anim_tween_seek_fraction(&mut tw, 0.5), 40.0,
+               0.000001);
+    var inf = anim_tween_new(0.0, 10.0, 100, ANIM_EASE_LINEAR);
+    anim_tween_set_repeat(&mut inf, ANIM_LOOP, 0);
+    check_int(c, &"infinite total -1", anim_tween_total_ms(&inf),
+              0 - 1);
+    anim_tween_play(&mut inf);
+    anim_tween_update(&mut inf, 250);
+    check_near(c, &"infinite finish ends play",
+               anim_tween_finish(&mut inf), 10.0, 0.000001);
+    check(c, &"infinite finished", anim_tween_is_finished(&inf));
+
+    // Timeline loop/pingpong/remove/clear.
+    var tl = anim_timeline_new();
+    anim_timeline_add(&mut tl, 0, 0.0, ANIM_EASE_LINEAR);
+    anim_timeline_add(&mut tl, 1000, 100.0, ANIM_EASE_LINEAR);
+    check_near(c, &"timeline loop wraps",
+               anim_timeline_value_loop(&tl, 1250), 25.0,
+               0.000001);
+    check_near(c, &"timeline loop negative",
+               anim_timeline_value_loop(&tl, 0 - 250), 75.0,
+               0.000001);
+    check_near(c, &"timeline pingpong",
+               anim_timeline_value_pingpong(&tl, 1250), 75.0,
+               0.000001);
+    check_near(c, &"timeline pingpong full period",
+               anim_timeline_value_pingpong(&tl, 2000), 0.0,
+               0.000001);
+    check(c, &"timeline remove hit",
+          anim_timeline_remove(&mut tl, 1000));
+    check(c, &"timeline remove miss",
+          !anim_timeline_remove(&mut tl, 1000));
+    anim_timeline_clear(&mut tl);
+    check_int(c, &"timeline cleared", anim_timeline_count(&tl), 0);
+
+    // Sequence/group totals and restart.
+    var seq = anim_sequence_new();
+    anim_sequence_add(&mut seq,
+        anim_tween_new(0.0, 10.0, 100, ANIM_EASE_LINEAR));
+    anim_sequence_add(&mut seq,
+        anim_tween_new(10.0, 20.0, 300, ANIM_EASE_LINEAR));
+    check_int(c, &"sequence total", anim_sequence_total_ms(&seq),
+              400);
+    anim_sequence_play(&mut seq);
+    anim_sequence_update(&mut seq, 400);
+    check(c, &"sequence finished", anim_sequence_is_finished(&seq));
+    anim_sequence_restart(&mut seq);
+    check_int(c, &"sequence restart index",
+              anim_sequence_index(&seq), 0);
+    check(c, &"sequence restart not finished",
+          !anim_sequence_is_finished(&seq));
+    var group = anim_group_new();
+    anim_group_add(&mut group,
+        anim_tween_new(0.0, 10.0, 100, ANIM_EASE_LINEAR));
+    anim_group_add(&mut group,
+        anim_tween_new(0.0, 20.0, 250, ANIM_EASE_LINEAR));
+    check_int(c, &"group total is max", anim_group_total_ms(&group),
+              250);
+    anim_group_play_all(&mut group);
+    anim_group_update(&mut group, 250);
+    check(c, &"group all finished", anim_group_all_finished(&group));
+    anim_group_restart(&mut group);
+    check(c, &"group restart", !anim_group_all_finished(&group));
+
+    // Stagger centre is symmetric for even counts.
+    check_int(c, &"stagger centre even 0",
+              anim_stagger_delay(0, 4, 0, 100, 2), 150);
+    check_int(c, &"stagger centre even 1",
+              anim_stagger_delay(1, 4, 0, 100, 2), 50);
+    check_int(c, &"stagger centre even 2",
+              anim_stagger_delay(2, 4, 0, 100, 2), 50);
+    check_int(c, &"stagger centre even 3",
+              anim_stagger_delay(3, 4, 0, 100, 2), 150);
+
+    // Spring characterisation and validation.
+    var spring = anim_spring_new(0.0, 100.0, 170.0, 20.0, 1.0);
+    ref_int(&"spring_millihz", anim_spring_natural_millihz(&spring));
+    ref_int(&"spring_ratio_milli",
+            anim_spring_damping_ratio_milli(&spring));
+    var critical = anim_spring_new(0.0, 1.0, 100.0, 20.0, 1.0);
+    check_int(c, &"critical ratio 1000",
+              anim_spring_damping_ratio_milli(&critical), 1000);
+    var bad = anim_spring_new(0.0, 100.0, 0.0 - 50.0, 0.0 - 5.0,
+                              0.0);
+    check_int(c, &"negative stiffness clamped",
+              anim_spring_natural_millihz(&bad), 0);
+    // A 60s update simulates 60s (no silent 10s truncation):
+    // a slow spring is much closer after 60s than after 10s.
+    var slow = anim_spring_new(0.0, 100.0, 0.05, 0.4, 1.0);
+    let after_60s = anim_spring_update(&mut slow, 60000);
+    var slow2 = anim_spring_new(0.0, 100.0, 0.05, 0.4, 1.0);
+    let after_10s = anim_spring_update(&mut slow2, 10000);
+    check(c, &"spring long dt not truncated",
+          after_60s > after_10s + 5.0);
+}
+
+// ---------------- accessibility ----------------
+
+fn test_accessibility(c: &mut Checks) -> Unit {
+    // New roles: names and interactivity.
+    check_str(c, &"role menuitem", a11y_role_name(A11Y_ROLE_MENUITEM),
+              &"menu item");
+    check_str(c, &"role combobox", a11y_role_name(A11Y_ROLE_COMBOBOX),
+              &"combo box");
+    check_str(c, &"role banner", a11y_role_name(A11Y_ROLE_BANNER),
+              &"banner");
+    check(c, &"option interactive",
+          a11y_role_is_interactive(A11Y_ROLE_OPTION));
+    check(c, &"separator not interactive",
+          !a11y_role_is_interactive(A11Y_ROLE_SEPARATOR));
+    check(c, &"toolbar not interactive",
+          !a11y_role_is_interactive(A11Y_ROLE_TOOLBAR));
+
+    // Mixed checkbox and selected tab descriptions.
+    var tree = a11y_new();
+    let root = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let all = a11y_add(&mut tree, root, A11Y_ROLE_CHECKBOX,
+                       &"Select all");
+    a11y_set_checked(&mut tree, all, 2);
+    check_str(c, &"describe mixed", a11y_describe(&tree, all),
+              &"Select all, checkbox, partially checked");
+    let tablist = a11y_add(&mut tree, root, A11Y_ROLE_GROUP,
+                           &"Tabs");
+    let tab1 = a11y_add(&mut tree, tablist, A11Y_ROLE_TAB, &"One");
+    let tab2 = a11y_add(&mut tree, tablist, A11Y_ROLE_TAB, &"Two");
+    let tab3 = a11y_add(&mut tree, tablist, A11Y_ROLE_TAB,
+                        &"Three");
+    a11y_set_checked(&mut tree, tab2, 1);
+    a11y_set_checked(&mut tree, tab1, 0);
+    check_str(c, &"describe selected tab",
+              a11y_describe(&tree, tab2), &"Two, tab, selected");
+    check_str(c, &"describe unselected tab",
+              a11y_describe(&tree, tab1), &"One, tab");
+    check_str(c, &"describe full position",
+              a11y_describe_full(&tree, tab2),
+              &"Two, tab, selected, 2 of 3");
+    a11y_set_hint(&mut tree, tab2, &"Shows panel two");
+    check_str(c, &"describe full hint",
+              a11y_describe_full(&tree, tab2),
+              &"Two, tab, selected, 2 of 3. Shows panel two");
+
+    // Bogus parent becomes a root; focus integrity on disable /
+    // hide-ancestor / unfocusable.
+    var t2 = a11y_new();
+    let orphan = a11y_add(&mut t2, 99, A11Y_ROLE_BUTTON, &"Save");
+    check_int(c, &"bogus parent is root", a11y_parent(&t2, orphan),
+              0 - 1);
+    let self_parent = a11y_add(&mut t2, 1, A11Y_ROLE_BUTTON,
+                               &"Self");
+    check_int(c, &"self parent is root",
+              a11y_parent(&t2, self_parent), 0 - 1);
+    a11y_set_focus(&mut t2, orphan);
+    a11y_set_enabled(&mut t2, orphan, false);
+    check_int(c, &"focus cleared on disable", a11y_focused(&t2),
+              0 - 1);
+    a11y_set_enabled(&mut t2, orphan, true);
+    a11y_set_focus(&mut t2, orphan);
+    a11y_set_focusable(&mut t2, orphan, false);
+    check_int(c, &"focus cleared on unfocusable",
+              a11y_focused(&t2), 0 - 1);
+    var t3 = a11y_new();
+    let panel = a11y_add(&mut t3, 0 - 1, A11Y_ROLE_GROUP, &"P");
+    let inner = a11y_add(&mut t3, panel, A11Y_ROLE_BUTTON, &"In");
+    a11y_set_focus(&mut t3, inner);
+    a11y_set_visible(&mut t3, panel, false);
+    check_int(c, &"focus cleared on hide ancestor",
+              a11y_focused(&t3), 0 - 1);
+
+    // Modal focus trap wraps inside the dialog only.
+    var modal = a11y_new();
+    let page_btn = a11y_add(&mut modal, 0 - 1, A11Y_ROLE_BUTTON,
+                            &"Page");
+    let dialog = a11y_add(&mut modal, 0 - 1,
+                          A11Y_ROLE_ALERTDIALOG, &"Confirm");
+    let ok_btn = a11y_add(&mut modal, dialog, A11Y_ROLE_BUTTON,
+                          &"OK");
+    let cancel_btn = a11y_add(&mut modal, dialog,
+                              A11Y_ROLE_BUTTON, &"Cancel");
+    check_int(c, &"trap order size",
+              a11y_focus_order_in(&modal, dialog).len(), 2);
+    check_int(c, &"trap next enters",
+              a11y_focus_trap_next(&mut modal, dialog), ok_btn);
+    check_int(c, &"trap next second",
+              a11y_focus_trap_next(&mut modal, dialog), cancel_btn);
+    check_int(c, &"trap wraps",
+              a11y_focus_trap_next(&mut modal, dialog), ok_btn);
+    check_int(c, &"trap prev wraps",
+              a11y_focus_trap_prev(&mut modal, dialog), cancel_btn);
+    check_int(c, &"focus first", a11y_focus_first(&mut modal),
+              page_btn);
+    check_int(c, &"focus last", a11y_focus_last(&mut modal),
+              cancel_btn);
+
+    // Remove subtree (ids stable) and reparent with cycle check.
+    var t4 = a11y_new();
+    let r4 = a11y_add(&mut t4, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let branch = a11y_add(&mut t4, r4, A11Y_ROLE_GROUP, &"B");
+    let leaf = a11y_add(&mut t4, branch, A11Y_ROLE_BUTTON, &"L");
+    let keep = a11y_add(&mut t4, r4, A11Y_ROLE_BUTTON, &"Keep");
+    a11y_set_focus(&mut t4, leaf);
+    check_int(c, &"remove count", a11y_remove(&mut t4, branch), 2);
+    check(c, &"removed flagged", a11y_is_removed(&t4, leaf));
+    check_int(c, &"focus cleared on remove", a11y_focused(&t4),
+              0 - 1);
+    check_int(c, &"traversal after remove",
+              a11y_traversal(&t4).len(), 2);
+    check_int(c, &"remove again is 0", a11y_remove(&mut t4, branch),
+              0);
+    check(c, &"reparent cycle rejected",
+          !a11y_reparent(&mut t4, r4, keep));
+    check(c, &"reparent to removed rejected",
+          !a11y_reparent(&mut t4, keep, branch));
+    check(c, &"reparent to root ok",
+          a11y_reparent(&mut t4, keep, 0 - 1));
+    check_int(c, &"reparented parent", a11y_parent(&t4, keep),
+              0 - 1);
+
+    // Landmarks and headings navigation.
+    var page = a11y_new();
+    let banner = a11y_add(&mut page, 0 - 1, A11Y_ROLE_BANNER, &"");
+    let nav = a11y_add(&mut page, 0 - 1, A11Y_ROLE_NAVIGATION,
+                       &"Main");
+    let main = a11y_add(&mut page, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let h1 = a11y_add(&mut page, main, A11Y_ROLE_HEADING, &"Title");
+    a11y_set_level(&mut page, h1, 1);
+    let h2 = a11y_add(&mut page, main, A11Y_ROLE_HEADING, &"Sub");
+    a11y_set_level(&mut page, h2, 2);
+    let footer = a11y_add(&mut page, 0 - 1,
+                          A11Y_ROLE_CONTENTINFO, &"");
+    check_int(c, &"landmarks count", a11y_landmarks(&page).len(), 4);
+    check_int(c, &"headings count", a11y_headings(&page).len(), 2);
+    a11y_announce(&mut page, &"hi", false);
+    a11y_clear_announcements(&mut page);
+    check_int(c, &"announcements cleared",
+              a11y_announcement_count(&page), 0);
+
+    // Contrast tooling against WCAG reference values.
+    check(c, &"large text 18pt", a11y_is_large_text(18000, false));
+    check(c, &"large text 14pt bold",
+          a11y_is_large_text(14000, true));
+    check(c, &"not large 14pt", !a11y_is_large_text(14000, false));
+    check(c, &"not large 17.9pt",
+          !a11y_is_large_text(17900, false));
+    check(c, &"non-text 3:1 passes for 949494",
+          a11y_meets_non_text(0x949494, 16777215));
+    check(c, &"non-text fails for cccccc",
+          !a11y_meets_non_text(0xCCCCCC, 16777215));
+    ref_int(&"contrast_949494_white",
+            a11y_contrast_milli(0x949494, 16777215));
+    ref_int(&"contrast_336699_ffcc00",
+            a11y_contrast_milli(0x336699, 0xFFCC00));
+    ref_int(&"composite_half_black_white",
+            a11y_composite_over(0, 500, 16777215));
+    check_int(c, &"composite opaque",
+              a11y_composite_over(0x123456, 1000, 16777215),
+              0x123456);
+    check_int(c, &"composite transparent",
+              a11y_composite_over(0x123456, 0, 16777215),
+              16777215);
+    // The classic fix: #777777 on white -> #767676 for AA.
+    check_int(c, &"suggest fg 777 to 767676",
+              a11y_contrast_suggest_fg(0x777777, 16777215, 4500),
+              0x767676);
+    check_int(c, &"suggest fg already ok",
+              a11y_contrast_suggest_fg(0, 16777215, 4500), 0);
+    let suggested = a11y_contrast_suggest_fg(0x999999, 0x333333,
+                                             4500);
+    check(c, &"suggest fg lightens on dark",
+          a11y_contrast_milli(suggested, 0x333333) >= 4500);
+    ref_int(&"suggest_999999_on_333333", suggested);
+    // Unreachable target returns the better extreme.
+    let best = a11y_contrast_suggest_fg(0x808080, 0x808080, 21000);
+    check(c, &"suggest unreachable is black or white",
+          best == 0 || best == 16777215);
+
+    // Audit wave-5 codes.
+    var audit = a11y_new();
+    let m1 = a11y_add(&mut audit, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let m2 = a11y_add(&mut audit, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let blank = a11y_add(&mut audit, m1, A11Y_ROLE_BUTTON, &"   ");
+    let dup1 = a11y_add(&mut audit, m1, A11Y_ROLE_BUTTON, &"Save");
+    let dup2 = a11y_add(&mut audit, m1, A11Y_ROLE_BUTTON, &"Save");
+    let heading = a11y_add(&mut audit, m1, A11Y_ROLE_HEADING,
+                           &"No level");
+    let slider = a11y_add(&mut audit, m1, A11Y_ROLE_SLIDER,
+                          &"Volume");
+    let tabs = a11y_add(&mut audit, m1, A11Y_ROLE_GROUP, &"T");
+    let tab_a = a11y_add(&mut audit, tabs, A11Y_ROLE_TAB, &"A");
+    let tab_b = a11y_add(&mut audit, tabs, A11Y_ROLE_TAB, &"B");
+    let issues = a11y_audit(&audit);
+    var codes: List<Int> = [];
+    var i = 0;
+    while i < issues.len() {
+        codes.push(a11y_issue_at(&issues, i, true));
+        i = i + 1;
+    }
+    check(c, &"audit whitespace label",
+          contains_code(&codes, A11Y_ISSUE_MISSING_LABEL));
+    check(c, &"audit duplicate label",
+          contains_code(&codes, A11Y_ISSUE_DUPLICATE_LABEL));
+    check(c, &"audit multiple main",
+          contains_code(&codes, A11Y_ISSUE_MULTIPLE_MAIN));
+    check(c, &"audit heading no level",
+          contains_code(&codes, A11Y_ISSUE_HEADING_NO_LEVEL));
+    check(c, &"audit missing value",
+          contains_code(&codes, A11Y_ISSUE_MISSING_VALUE));
+    check(c, &"audit tab no selected",
+          contains_code(&codes, A11Y_ISSUE_TAB_NO_SELECTED));
+    check_str(c, &"issue name duplicate",
+              a11y_issue_name(A11Y_ISSUE_DUPLICATE_LABEL),
+              &"duplicate-label");
+}
+fn contains_code(codes: &List<Int>, code: Int) -> Bool {
+    var i = 0;
+    while i < codes.len() {
+        if codes[i] == code {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------------- localization ----------------
+
+fn test_localization(c: &mut Checks) -> Unit {
+    // BCP-47 parsing/normalisation/fallback.
+    check_str(c, &"normalize script region",
+              loc_normalize_tag(&"ZH_hans_cn"), &"zh-Hans-CN");
+    check_str(c, &"normalize variant",
+              loc_normalize_tag(&"de-ch-1901"), &"de-CH-1901");
+    check_str(c, &"normalize numeric region",
+              loc_normalize_tag(&"ES-419"), &"es-419");
+    check_str(c, &"script of", loc_script_of(&"sr-Latn-RS"),
+              &"Latn");
+    check_str(c, &"region after script",
+              loc_region_of(&"zh-Hans-CN"), &"CN");
+    check_str(c, &"region numeric", loc_region_of(&"es-419"),
+              &"419");
+    check(c, &"valid tag", loc_is_valid_tag(&"ar-EG"));
+    check(c, &"valid tag script", loc_is_valid_tag(&"zh-Hans-CN"));
+    check(c, &"invalid tag empty", !loc_is_valid_tag(&""));
+    check(c, &"invalid tag digit lang", !loc_is_valid_tag(&"1a"));
+    check(c, &"invalid tag long subtag",
+          !loc_is_valid_tag(&"en-123456789"));
+    let chain = loc_fallback_chain(&"zh-Hans-CN", &"en-US");
+    check_int(c, &"fallback chain len", chain.len(), 5);
+    check_str(c, &"fallback chain 1",
+              chain[1].slice(0, chain[1].len()), &"zh-Hans");
+    check_str(c, &"fallback chain 2",
+              chain[2].slice(0, chain[2].len()), &"zh");
+
+    // CLDR plurals: REF lines verified against ICU for every
+    // language YEV ships rules for.
+    let langs: List<String> = [
+        "ar", "en", "fr", "es", "de", "it", "pt", "nl", "ru",
+        "uk", "be", "pl", "cs", "sk", "ja", "zh", "ko", "hi",
+        "tr", "fa", "ur", "he", "ro", "lt", "lv", "sl", "ga",
+        "cy", "sr", "hr", "bs", "bg", "mk", "el", "sv", "da",
+        "fi", "nb", "hu", "id", "ms", "th", "vi", "bn", "ta",
+        "te", "mr", "pa", "gu", "kn", "ml", "am", "sw", "yo",
+        "ig", "ha", "az", "kk", "uz", "ka", "hy", "eu", "ca",
+        "gl", "mt", "is", "et", "sq", "fil"
+    ];
+    let counts: List<Int> = [0, 1, 2, 3, 5, 6, 7, 10, 11, 14,
+        19, 21, 22, 25, 100, 101, 102, 103, 111, 1000000];
+    var li = 0;
+    while li < langs.len() {
+        var line = "";
+        var ci = 0;
+        while ci < counts.len() {
+            if ci > 0 {
+                line += ",";
+            }
+            line += loc_plural_category_name(
+                loc_plural_category(&langs[li], counts[ci]));
+            ci = ci + 1;
+        }
+        ref_str(&("plural_" + &langs[li]), line);
+        li = li + 1;
+    }
+    // Ordinals.
+    check_int(c, &"ordinal en 1", loc_ordinal_category(&"en", 1),
+              LOC_PLURAL_ONE);
+    check_int(c, &"ordinal en 2", loc_ordinal_category(&"en", 2),
+              LOC_PLURAL_TWO);
+    check_int(c, &"ordinal en 3", loc_ordinal_category(&"en", 3),
+              LOC_PLURAL_FEW);
+    check_int(c, &"ordinal en 11", loc_ordinal_category(&"en", 11),
+              LOC_PLURAL_OTHER);
+    check_int(c, &"ordinal en 23", loc_ordinal_category(&"en", 23),
+              LOC_PLURAL_FEW);
+    check_int(c, &"ordinal fr 1", loc_ordinal_category(&"fr", 1),
+              LOC_PLURAL_ONE);
+    check_int(c, &"ordinal ar 1", loc_ordinal_category(&"ar", 1),
+              LOC_PLURAL_OTHER);
+
+    // Number formats: REF lines verified against ICU.
+    let locales: List<String> = [
+        "en-US", "de-DE", "fr-FR", "es-ES", "it-IT", "pt-BR",
+        "pt-PT", "nl-NL", "ru-RU", "uk-UA", "pl-PL", "cs-CZ",
+        "sv-SE", "da-DK", "fi-FI", "nb-NO", "tr-TR", "el-GR",
+        "ro-RO", "id-ID", "vi-VN", "hu-HU", "bg-BG", "hr-HR",
+        "sk-SK", "sl-SI", "lt-LT", "lv-LV", "et-EE", "ca-ES",
+        "eu-ES", "gl-ES", "sq-AL", "az-AZ", "kk-KZ", "ka-GE",
+        "hy-AM", "be-BY", "sr-RS", "mk-MK", "is-IS", "ga-IE",
+        "cy-GB", "mt-MT", "fil-PH", "sw-KE", "ha-NG", "am-ET",
+        "bn-BD", "hi-IN", "en-IN", "ta-IN", "kn-IN", "mr-IN",
+        "ja-JP", "zh-CN", "ko-KR", "he-IL", "fa-IR", "ar-EG",
+        "ps-AF"
+    ];
+    var ni = 0;
+    while ni < locales.len() {
+        ref_str(&("numfmt_" + &locales[ni]),
+                loc_format_decimal(&locales[ni], 1234567.89, 2));
+        ref_str(&("pctfmt_" + &locales[ni]),
+                loc_format_percent(&locales[ni], 755));
+        ni = ni + 1;
+    }
+    check_str(c, &"indian grouping", loc_format_int(&"hi-IN",
+              12345678), &"1,23,45,678");
+    check_str(c, &"kannada western grouping",
+              loc_format_int(&"kn-IN", 1234567), &"1,234,567");
+    check_str(c, &"bengali digits", loc_format_int(&"bn", 123),
+              &"১২৩");
+
+    // Currency by code.
+    check_int(c, &"exponent JPY", loc_currency_exponent(&"JPY"), 0);
+    check_int(c, &"exponent KWD", loc_currency_exponent(&"KWD"), 3);
+    check_int(c, &"exponent USD", loc_currency_exponent(&"USD"), 2);
+    ref_str(&"cur_en_usd",
+            loc_format_currency_code(&"en-US", 123456, &"USD"));
+    ref_str(&"cur_de_eur",
+            loc_format_currency_code(&"de-DE", 123456, &"EUR"));
+    ref_str(&"cur_ja_jpy",
+            loc_format_currency_code(&"ja-JP", 1235, &"JPY"));
+    ref_str(&"cur_ar_egp",
+            loc_format_currency_code(&"ar-EG", 123456, &"EGP"));
+    ref_str(&"cur_en_kwd",
+            loc_format_currency_code(&"en-US", 1234560, &"KWD"));
+    ref_str(&"cur_hi_inr",
+            loc_format_currency_code(&"hi-IN", 123456, &"INR"));
+    ref_str(&"cur_tr_try",
+            loc_format_currency_code(&"tr-TR", 123456, &"TRY"));
+    ref_str(&"cur_gb_gbp",
+            loc_format_currency_code(&"en-GB", 123456, &"GBP"));
+    check_str(c, &"currency negative en",
+              loc_format_currency_code(&"en-US", 0 - 123456,
+                                       &"USD"),
+              &"-$1,234.56");
+    check_str(c, &"currency unknown code",
+              loc_format_currency_code(&"en-US", 100, &"XYZ"),
+              &"XYZ1.00");
+
+    // Compact numbers.
+    check_str(c, &"compact small", loc_format_compact(&"en", 999),
+              &"999");
+    check_str(c, &"compact 1.2K", loc_format_compact(&"en", 1200),
+              &"1.2K");
+    check_str(c, &"compact 12K", loc_format_compact(&"en", 12345),
+              &"12K");
+    check_str(c, &"compact 1.2M",
+              loc_format_compact(&"en", 1234567), &"1.2M");
+    check_str(c, &"compact promotes",
+              loc_format_compact(&"en", 999950), &"1M");
+    check_str(c, &"compact negative",
+              loc_format_compact(&"en", 0 - 2500000), &"-2.5M");
+    ref_str(&"compact_ar_1200", loc_format_compact(&"ar-EG", 1200));
+    ref_str(&"compact_ar_1234567",
+            loc_format_compact(&"ar-EG", 1234567));
+    ref_str(&"compact_en_2500000000",
+            loc_format_compact(&"en", 2500000000));
+
+    // Parsing: round-trips and rejection.
+    check_parse(c, &"parse en", &"en-US", "1,234,567.89",
+                1234567.89);
+    check_parse(c, &"parse de", &"de-DE", "1.234.567,89",
+                1234567.89);
+    check_parse(c, &"parse ar", &"ar-EG",
+                loc_format_decimal(&"ar-EG", 1234.5, 2), 1234.5);
+    check_parse(c, &"parse fr", &"fr-FR",
+                loc_format_decimal(&"fr-FR", 1234567.89, 2),
+                1234567.89);
+    check_parse(c, &"parse negative", &"en", "-42.5", 0.0 - 42.5);
+    check_parse(c, &"parse plain int de group", &"de", "1.234",
+                1234.0);
+    check(c, &"parse rejects letters",
+          parse_is_none(&"en", &"12a34"));
+    check(c, &"parse rejects empty",
+          parse_is_none(&"en", &""));
+    check(c, &"parse rejects two decimals",
+          parse_is_none(&"en", &"1.2.3"));
+    check(c, &"parse rejects trailing group",
+          parse_is_none(&"en", &"1,234,"));
+    check(c, &"parse int ok",
+          opt_int(loc_parse_int(&"de-DE", &"1.234")) == 1234);
+    check(c, &"parse int rejects fraction",
+          parse_int_is_none(&"en", &"1.5"));
+
+    // Negotiation.
+    var avail: List<String> = ["en", "ar-EG", "fr"];
+    check_str(c, &"negotiate q order",
+              loc_negotiate(&avail, &"fr;q=0.5, ar;q=0.9", &"en"),
+              &"ar-EG");
+    check_str(c, &"negotiate exact",
+              loc_negotiate(&avail, &"ar-EG", &"en"), &"ar-EG");
+    check_str(c, &"negotiate lookup strip",
+              loc_negotiate(&avail, &"fr-CA", &"en"), &"fr");
+    check_str(c, &"negotiate q0 skipped",
+              loc_negotiate(&avail, &"fr;q=0, en;q=0.5", &"ar-EG"),
+              &"en");
+    check_str(c, &"negotiate wildcard",
+              loc_negotiate(&avail, &"de, *;q=0.1", &"fr"), &"fr");
+    check_str(c, &"negotiate fallback default",
+              loc_negotiate(&avail, &"de", &"en"), &"en");
+    check_str(c, &"negotiate empty header",
+              loc_negotiate(&avail, &"", &"fr"), &"fr");
+    var avail2: List<String> = ["zh-Hans", "zh-Hant", "en"];
+    check_str(c, &"negotiate script",
+              loc_negotiate(&avail2, &"zh-Hant-TW", &"en"),
+              &"zh-Hant");
+
+    // Catalog tools.
+    var cat = loc_new(&"en");
+    loc_add(&mut cat, &"en", &"hello", &"Hello");
+    loc_add(&mut cat, &"en", &"bye", &"Bye");
+    loc_add(&mut cat, &"ar", &"hello", &"مرحبا");
+    check_int(c, &"catalog locales", loc_catalog_locales(&cat).len(),
+              2);
+    check_int(c, &"catalog keys en",
+              loc_catalog_keys(&cat, &"en").len(), 2);
+    let missing = loc_missing_keys(&cat, &"ar", &"en");
+    check_int(c, &"missing keys count", missing.len(), 1);
+    check_str(c, &"missing key name",
+              missing[0].slice(0, missing[0].len()), &"bye");
+    check_int(c, &"coverage half",
+              loc_coverage_milli(&cat, &"ar", &"en"), 500);
+    check(c, &"remove entry", loc_remove(&mut cat, &"ar", &"hello"));
+    check(c, &"remove again false",
+          !loc_remove(&mut cat, &"ar", &"hello"));
+    check_int(c, &"coverage after remove",
+              loc_coverage_milli(&cat, &"ar", &"en"), 0);
+
+    // MessageFormat.
+    var names: List<String> = ["count", "gender", "name"];
+    var values: List<String> = ["0", "female", "Layla"];
+    let plural_tpl = "{count, plural, =0 {no files} "
+        + "one {# file} other {# files}}";
+    check_str(c, &"mf plural =0",
+              loc_message_format(&"en", &plural_tpl, &names,
+                                 &values),
+              &"no files");
+    values[0] = "1";
+    check_str(c, &"mf plural one",
+              loc_message_format(&"en", &plural_tpl, &names,
+                                 &values),
+              &"1 file");
+    values[0] = "5";
+    check_str(c, &"mf plural other",
+              loc_message_format(&"en", &plural_tpl, &names,
+                                 &values),
+              &"5 files");
+    let ar_tpl = "{count, plural, zero {لا ملفات} "
+        + "one {ملف واحد} two {ملفان} few {# ملفات} "
+        + "many {# ملفًا} other {# ملف}}";
+    values[0] = "5";
+    check_str(c, &"mf plural ar few",
+              loc_message_format(&"ar", &ar_tpl, &names, &values),
+              &"٥ ملفات");
+    values[0] = "100";
+    check_str(c, &"mf plural ar other",
+              loc_message_format(&"ar", &ar_tpl, &names, &values),
+              &"١٠٠ ملف");
+    let select_tpl = "{gender, select, female {She} "
+        + "male {He} other {They}} replied";
+    check_str(c, &"mf select",
+              loc_message_format(&"en", &select_tpl, &names,
+                                 &values),
+              &"She replied");
+    values[1] = "x";
+    check_str(c, &"mf select other",
+              loc_message_format(&"en", &select_tpl, &names,
+                                 &values),
+              &"They replied");
+    let ord_tpl = "{count, selectordinal, one {#st} two {#nd} "
+        + "few {#rd} other {#th}}";
+    values[0] = "23";
+    check_str(c, &"mf ordinal 23",
+              loc_message_format(&"en", &ord_tpl, &names, &values),
+              &"23rd");
+    values[0] = "11";
+    check_str(c, &"mf ordinal 11",
+              loc_message_format(&"en", &ord_tpl, &names, &values),
+              &"11th");
+    check_str(c, &"mf simple + apostrophe",
+              loc_message_format(&"en", &"It''s {name}",
+                                 &names, &values),
+              &"It's Layla");
+    check_str(c, &"mf quoted braces",
+              loc_message_format(&"en", &"'{count}' files",
+                                 &names, &values),
+              &"{count} files");
+    check_str(c, &"mf unknown arg kept",
+              loc_message_format(&"en", &"hi {who}", &names,
+                                 &values),
+              &"hi {who}");
+    // Nested: select inside plural branch.
+    values[0] = "2";
+    values[1] = "female";
+    let nested = "{count, plural, other {{gender, select, "
+        + "female {Her} other {Their}} # files}}";
+    check_str(c, &"mf nested",
+              loc_message_format(&"en", &nested, &names, &values),
+              &"Her 2 files");
+    loc_add(&mut cat, &"en", &"files", &plural_tpl);
+    values[0] = "3";
+    check_str(c, &"mf via catalog",
+              loc_tr_message(&cat, &"en", &"files", &names,
+                             &values),
+              &"3 files");
+
+    // Dates.
+    check(c, &"leap 2024", loc_is_leap_year(2024));
+    check(c, &"not leap 1900", !loc_is_leap_year(1900));
+    check(c, &"leap 2000", loc_is_leap_year(2000));
+    check(c, &"valid feb29 leap", loc_is_valid_date(2024, 2, 29));
+    check(c, &"invalid feb29", !loc_is_valid_date(2023, 2, 29));
+    check(c, &"invalid month", !loc_is_valid_date(2026, 13, 1));
+    ref_int(&"weekday_2026_12_25", loc_weekday_of_date(2026, 12, 25));
+    ref_int(&"weekday_1970_01_01", loc_weekday_of_date(1970, 1, 1));
+    ref_int(&"weekday_2000_02_29", loc_weekday_of_date(2000, 2, 29));
+    ref_int(&"weekday_1900_03_01", loc_weekday_of_date(1900, 3, 1));
+    check_int(c, &"weekday invalid", loc_weekday_of_date(2023, 2, 29),
+              0 - 1);
+    check_str(c, &"date iso",
+              loc_format_date(&"en", 2026, 12, 5, LOC_DATE_ISO),
+              &"2026-12-05");
+    check_str(c, &"date long en",
+              loc_format_date(&"en", 2026, 12, 25, LOC_DATE_LONG),
+              &"25 December 2026");
+    check_str(c, &"date medium en",
+              loc_format_date(&"en-US", 2026, 12, 25,
+                              LOC_DATE_MEDIUM),
+              &"Dec 25, 2026");
+    check_str(c, &"date short us",
+              loc_format_date(&"en-US", 2026, 12, 5,
+                              LOC_DATE_SHORT),
+              &"12/5/2026");
+    check_str(c, &"date short gb",
+              loc_format_date(&"en-GB", 2026, 12, 5,
+                              LOC_DATE_SHORT),
+              &"05/12/2026");
+    check_str(c, &"date long ar",
+              loc_format_date(&"ar-EG", 2026, 12, 25,
+                              LOC_DATE_LONG),
+              &"٢٥ ديسمبر ٢٠٢٦");
+    check_str(c, &"date invalid empty",
+              loc_format_date(&"en", 2023, 2, 29, LOC_DATE_LONG),
+              &"");
+}
+fn check_parse(c: &mut Checks, name: &String, locale: &String,
+               text: String, want: Float) -> Unit {
+    match loc_parse_decimal(locale, &text) {
+        Some(v) => {
+            check_near(c, name, v, want, 0.000001);
+        },
+        None => {
+            check(c, name, false);
+        },
+    };
+}
+fn parse_is_none(locale: &String, text: &String) -> Bool {
+    match loc_parse_decimal(locale, text) {
+        Some(v) => {
+            return false;
+        },
+        None => {
+            return true;
+        },
+    };
+}
+fn parse_int_is_none(locale: &String, text: &String) -> Bool {
+    match loc_parse_int(locale, text) {
+        Some(v) => {
+            return false;
+        },
+        None => {
+            return true;
+        },
+    };
+}
+fn opt_int(value: Option<Int>) -> Int {
+    match value {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return 0 - 999999;
+        },
+    };
+}
+
+fn main() -> Int {
+    var anim = Checks { passed: 0, failed: 0 };
+    test_animation(&mut anim);
+    print("animation checks: ");
+    print(anim.passed);
+    print(" passed, ");
+    print(anim.failed);
+    println(" failed");
+    var a11y = Checks { passed: 0, failed: 0 };
+    test_accessibility(&mut a11y);
+    print("accessibility checks: ");
+    print(a11y.passed);
+    print(" passed, ");
+    print(a11y.failed);
+    println(" failed");
+    var loc = Checks { passed: 0, failed: 0 };
+    test_localization(&mut loc);
+    print("localization checks: ");
+    print(loc.passed);
+    print(" passed, ");
+    print(loc.failed);
+    println(" failed");
+    let failed = anim.failed + a11y.failed + loc.failed;
+    if failed > 0 {
+        println("ENGINES5 TEST FAILED");
+        return 1;
+    }
+    println("ENGINES5 TEST PASSED");
+    return 0;
+}

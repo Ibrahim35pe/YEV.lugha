@@ -1,0 +1,139 @@
+// HTTP/2 test server for scripts/check_http2.py.
+// Usage: server_main <port> <profile> [cert_pem key_pem]
+// Profiles: default | smallwindow | maxstreams1 | tls
+// Routes:
+//   /hello    -> text greeting
+//   /echo     -> request body back, x-echo-method header,
+//                trailer x-checksum: ok
+//   /big      -> 200000-byte patterned body
+//   /headers  -> echoes x-test request header
+//   /status404, /status204
+//   anything else -> 404
+import "../../std/http2.yev";
+
+fn parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        value = value * 10 + (text.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn big_body() -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < 200000 {
+        pieces.push(byte_string(65 + (i % 26)));
+        i = i + 1;
+    }
+    return http2_join(&pieces);
+}
+fn handler(request: Http2Request)
+    -> Http2ServerResponse {
+    if &request.path == &"/hello" {
+        return http2_text_response(200,
+            &"hello from yev http2\n");
+    }
+    if &request.path == &"/echo" {
+        var headers: List<Http2Header> = [];
+        headers.push(http2_header(&"content-type",
+            &"application/octet-stream"));
+        headers.push(http2_header(&"x-echo-method",
+            &request.method));
+        var trailers: List<Http2Header> = [];
+        trailers.push(http2_header(&"x-checksum", &"ok"));
+        return Http2ServerResponse {
+            status: 200, headers: headers,
+            body: http2_clone_string(&request.body),
+            trailers: trailers
+        };
+    }
+    if &request.path == &"/big" {
+        return http2_server_response(200, &big_body());
+    }
+    if &request.path == &"/headers" {
+        var headers: List<Http2Header> = [];
+        headers.push(http2_header(&"x-test-echo",
+            &http2_headers_get(&request.headers,
+                &"x-test")));
+        headers.push(http2_header(&"x-authority",
+            &request.authority));
+        return Http2ServerResponse {
+            status: 200, headers: headers,
+            body: "headers", trailers: []
+        };
+    }
+    if &request.path == &"/status404" {
+        return http2_text_response(404, &"not here\n");
+    }
+    if &request.path == &"/status204" {
+        return http2_server_response(204, &"");
+    }
+    return http2_text_response(404, &"unknown route\n");
+}
+fn main() -> Int {
+    let port = parse_port(&arg(1));
+    let profile = arg(2);
+    var config = http2_config();
+    if &profile == &"smallwindow" {
+        config.initial_window_size = 1024;
+        config.connection_window_size = 65535;
+    }
+    if &profile == &"maxstreams1" {
+        config.max_concurrent_streams = 1;
+    }
+    // Listen before printing READY so the driver never
+    // races the listen socket.
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        println("SERVER ERROR listen failed");
+        return 1;
+    }
+    println("READY");
+    let fd: Int = tcp_accept(listener);
+    tcp_close(listener);
+    if fd < 0 {
+        println("SERVER ERROR accept failed");
+        return 1;
+    }
+    var failure = "";
+    if &profile == &"tls" {
+        let cert_pem = match read_file(&arg(3)) {
+            Ok(content) => content,
+            Err(e) => ""
+        };
+        let key_pem = match read_file(&arg(4)) {
+            Ok(content) => content,
+            Err(e) => ""
+        };
+        var conn = match http2_server_accept_tls(fd,
+                &cert_pem, &key_pem, config) {
+            Ok(connected) => connected,
+            Err(reason) => {
+                println("SERVER ERROR " + reason);
+                return 1;
+            }
+        };
+        failure = http2_serve_connection(&mut conn,
+            handler);
+        http2_conn_close(&mut conn);
+    } else {
+        var conn = match http2_server_accept(fd, config) {
+            Ok(connected) => connected,
+            Err(reason) => {
+                println("SERVER ERROR " + reason);
+                return 1;
+            }
+        };
+        failure = http2_serve_connection(&mut conn,
+            handler);
+        http2_conn_close(&mut conn);
+    }
+    if failure.len() > 0 {
+        println("SERVER ERROR " + failure);
+        return 1;
+    }
+    println("SERVER OK");
+    return 0;
+}

@@ -1,0 +1,1202 @@
+// Wave-6 engines completion test: std/state.yev,
+// std/navigation.yev, std/observability.yev against the criteria
+// in docs/WAVE6_ENGINES.md. Prints per-unit check counts and REF
+// lines that scripts/check_engines6.py verifies against
+// independent references (Python models/urllib/re/datetime/
+// statistics, numpy percentiles, Node encodeURIComponent).
+import "../../std/state.yev";
+import "../../std/navigation.yev";
+import "../../std/observability.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+            + want + "]");
+    }
+}
+fn ref_int(name: &String, value: Int) -> Unit {
+    print("REF " + name + "=");
+    println(value);
+}
+fn ref_str(name: &String, value: String) -> Unit {
+    println("REF " + name + "=" + value);
+}
+fn opt_str(value: Option<String>) -> String {
+    match value {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return "<none>";
+        },
+    };
+}
+fn replace_newlines(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 10 {
+            out += ";";
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn contains(haystack: &String, needle: &String) -> Bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= haystack.len() {
+        if haystack.slice(i, i + needle.len()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------------- state ----------------
+
+fn test_state(c: &mut Checks) -> Unit {
+    // Equality cutoff: parity unchanged -> downstream computed
+    // not re-evaluated, effect not re-run.
+    var g = state_new();
+    let a = state_signal(&mut g, 1);
+    let parity = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, a) % 2;
+        });
+    let label = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, parity) * 10;
+        });
+    let fx = state_effect(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, label);
+        });
+    check_int(c, &"cutoff initial fx", state_peek(&mut g, fx), 10);
+    check_int(c, &"cutoff parity runs", state_runs(&g, parity), 1);
+    state_set(&mut g, a, 3);
+    check_int(c, &"cutoff fx not rerun",
+              state_effect_runs(&g, fx), 1);
+    check_int(c, &"cutoff label not re-evaluated",
+              state_runs(&g, label), 1);
+    check_int(c, &"cutoff parity re-evaluated",
+              state_runs(&g, parity), 2);
+    check_int(c, &"cutoff parity version stable",
+              state_version(&g, parity), 1);
+    state_set(&mut g, a, 4);
+    check_int(c, &"cutoff fx reruns on change",
+              state_effect_runs(&g, fx), 2);
+    check_int(c, &"cutoff fx value", state_peek(&mut g, fx), 0);
+    // Stale levels inside a batch: direct dirty, transitive check.
+    state_batch_begin(&mut g);
+    state_set(&mut g, a, 5);
+    check_int(c, &"stale direct dirty",
+              state_stale_level(&g, parity), 2);
+    check_int(c, &"stale transitive check",
+              state_stale_level(&g, label), 1);
+    check_int(c, &"stale effect check",
+              state_stale_level(&g, fx), 1);
+    check(c, &"is_dirty in check state",
+          state_is_dirty(&g, label));
+    state_batch_end(&mut g);
+    check_int(c, &"stale clean after flush",
+              state_stale_level(&g, fx), 0);
+
+    // Diamond: one run, consistent generation.
+    var g2 = state_new();
+    let src = state_signal(&mut g2, 1);
+    let b = state_computed(&mut g2,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, src) + 1;
+        });
+    let cc = state_computed(&mut g2,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, src) * 10;
+        });
+    let dfx = state_effect(&mut g2,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, b) * 1000 + state_get(gg, cc);
+        });
+    state_set(&mut g2, src, 2);
+    check_int(c, &"diamond one run",
+              state_effect_runs(&g2, dfx), 2);
+    check_int(c, &"diamond consistent",
+              state_peek(&mut g2, dfx), 3020);
+
+    // Effect order = subscription order.
+    var g3 = state_new();
+    let log = state_signal(&mut g3, 0);
+    let s = state_signal(&mut g3, 0);
+    let e1 = state_effect(&mut g3,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get(gg, s);
+            if v > 0 {
+                state_set(gg, log, state_peek(gg, log) * 10 + 1);
+            }
+            return v;
+        });
+    let e2 = state_effect(&mut g3,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get(gg, s);
+            if v > 0 {
+                state_set(gg, log, state_peek(gg, log) * 10 + 2);
+            }
+            return v;
+        });
+    state_set(&mut g3, s, 1);
+    check_int(c, &"effect subscription order",
+              state_peek(&mut g3, log), 12);
+    check_int(c, &"e1 runs", state_effect_runs(&g3, e1), 2);
+    check_int(c, &"e2 runs", state_effect_runs(&g3, e2), 2);
+
+    // Cleanup before re-run and on dispose, registration order.
+    var g4 = state_new();
+    let clog = state_signal(&mut g4, 0);
+    let cs = state_signal(&mut g4, 0);
+    let cfx = state_effect_with_cleanup(&mut g4,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, cs);
+        },
+        |gg: &mut StateGraph| -> Int {
+            state_set(gg, clog, state_peek(gg, clog) * 10 + 1);
+            return 0;
+        });
+    check_int(c, &"cleanup not before first run",
+              state_peek(&mut g4, clog), 0);
+    state_on_cleanup(&mut g4, cfx,
+        |gg: &mut StateGraph| -> Int {
+            state_set(gg, clog, state_peek(gg, clog) * 10 + 2);
+            return 0;
+        });
+    check_int(c, &"cleanup count", state_cleanup_count(&g4, cfx),
+              2);
+    state_set(&mut g4, cs, 1);
+    check_int(c, &"cleanups ran in order before rerun",
+              state_peek(&mut g4, clog), 12);
+    check_int(c, &"cleanups consumed",
+              state_cleanup_count(&g4, cfx), 0);
+    state_on_cleanup(&mut g4, cfx,
+        |gg: &mut StateGraph| -> Int {
+            state_set(gg, clog, state_peek(gg, clog) * 10 + 3);
+            return 0;
+        });
+    state_dispose(&mut g4, cfx);
+    check_int(c, &"cleanup on dispose",
+              state_peek(&mut g4, clog), 123);
+    check(c, &"cleanup on signal rejected",
+          !state_on_cleanup(&mut g4, cs,
+              |gg: &mut StateGraph| -> Int { return 0; }));
+
+    // Untracked reads do not subscribe.
+    var g5 = state_new();
+    let ua = state_signal(&mut g5, 1);
+    let ub = state_signal(&mut g5, 10);
+    let ufx = state_effect(&mut g5,
+        |gg: &mut StateGraph| -> Int {
+            let x = state_get(gg, ua);
+            let y = state_untracked(gg,
+                |ggg: &mut StateGraph| -> Int {
+                    return state_get(ggg, ub);
+                });
+            return x + y;
+        });
+    state_set(&mut g5, ub, 20);
+    check_int(c, &"untracked no rerun",
+              state_effect_runs(&g5, ufx), 1);
+    state_set(&mut g5, ua, 2);
+    check_int(c, &"untracked sees fresh value",
+              state_peek(&mut g5, ufx), 22);
+
+    // Scoped batch(fn), nested.
+    var g6 = state_new();
+    let ba = state_signal(&mut g6, 0);
+    let bfx = state_effect(&mut g6,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, ba);
+        });
+    let batch_result = state_batch(&mut g6,
+        |gg: &mut StateGraph| -> Int {
+            state_set(gg, ba, 1);
+            state_batch(gg,
+                |ggg: &mut StateGraph| -> Int {
+                    state_set(ggg, ba, 2);
+                    return 0;
+                });
+            state_set(gg, ba, 3);
+            return 99;
+        });
+    check_int(c, &"batch fn result", batch_result, 99);
+    check_int(c, &"batch fn one flush",
+              state_effect_runs(&g6, bfx), 2);
+    check_int(c, &"batch fn final value",
+              state_peek(&mut g6, bfx), 3);
+
+    // Watch: old/new, cutoff, dispose stops.
+    var g7 = state_new();
+    let wa = state_signal(&mut g7, 1);
+    let wparity = state_computed(&mut g7,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, wa) % 2;
+        });
+    let wlog = state_signal(&mut g7, 0);
+    let watch_id = state_watch(&mut g7, wparity,
+        |gg: &mut StateGraph, old: Int, new: Int| -> Int {
+            state_set(gg, wlog,
+                      state_peek(gg, wlog) * 100 + old * 10 + new);
+            return 0;
+        });
+    state_set(&mut g7, wa, 3);
+    check_int(c, &"watch silent on cutoff",
+              state_peek(&mut g7, wlog), 0);
+    state_set(&mut g7, wa, 4);
+    check_int(c, &"watch old/new", state_peek(&mut g7, wlog), 10);
+    state_set(&mut g7, wa, 5);
+    check_int(c, &"watch second change",
+              state_peek(&mut g7, wlog), 1001);
+    state_dispose(&mut g7, watch_id);
+    state_set(&mut g7, wa, 6);
+    check_int(c, &"watch disposed",
+              state_peek(&mut g7, wlog), 1001);
+
+    // Selector flips only.
+    var g8 = state_new();
+    let selected = state_signal(&mut g8, 1);
+    let row2 = state_selector(&mut g8, selected, 2);
+    let sfx = state_effect(&mut g8,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, row2);
+        });
+    state_set(&mut g8, selected, 3);
+    state_set(&mut g8, selected, 4);
+    check_int(c, &"selector no flip no rerun",
+              state_effect_runs(&g8, sfx), 1);
+    state_set(&mut g8, selected, 2);
+    check_int(c, &"selector flip reruns",
+              state_effect_runs(&g8, sfx), 2);
+    check_int(c, &"selector value", state_peek(&mut g8, sfx), 1);
+
+    // Scope disposal, reverse order, add-after-dispose.
+    var g9 = state_new();
+    let slog = state_signal(&mut g9, 0);
+    var scope = state_scope_new();
+    let sc1 = state_scope_signal(&mut g9, &mut scope, 5);
+    let scfx = state_scope_effect(&mut g9, &mut scope,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, sc1);
+        });
+    state_on_cleanup(&mut g9, scfx,
+        |gg: &mut StateGraph| -> Int {
+            state_set(gg, slog, state_peek(gg, slog) * 10 + 1);
+            return 0;
+        });
+    check_int(c, &"scope count", state_scope_count(&scope), 2);
+    check_int(c, &"scope dispose count",
+              state_scope_dispose(&mut g9, &mut scope), 2);
+    check_int(c, &"scope cleanup ran",
+              state_peek(&mut g9, slog), 1);
+    check_int(c, &"scope dispose twice",
+              state_scope_dispose(&mut g9, &mut scope), 0);
+    let late = state_scope_signal(&mut g9, &mut scope, 7);
+    check_int(c, &"scope late node disposed",
+              state_kind(&g9, late), STATE_DISPOSED);
+
+    // Self-triggering effect bounded by flush limit.
+    var g10 = state_new();
+    state_set_flush_limit(&mut g10, 5);
+    check_int(c, &"flush limit get", state_flush_limit(&g10), 5);
+    let self_sig = state_signal(&mut g10, 0);
+    let self_fx = state_effect(&mut g10,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get(gg, self_sig);
+            state_set(gg, self_sig, v + 1);
+            return v;
+        });
+    // The self-trigger loop starts at creation; the flush limit
+    // bounds it instead of hanging.
+    check_int(c, &"self-trigger runs bounded",
+              state_effect_runs(&g10, self_fx), 6);
+    check_int(c, &"self-trigger flush errors",
+              state_flush_errors(&g10), 1);
+    state_set(&mut g10, self_sig, 100);
+    check_int(c, &"self-trigger bounded again",
+              state_effect_runs(&g10, self_fx), 11);
+    check_int(c, &"self-trigger flush errors again",
+              state_flush_errors(&g10), 2);
+    check_int(c, &"self-trigger pending cleared",
+              state_pending_effects(&g10), 0);
+
+    // Writes inside a computed are refused.
+    var g11 = state_new();
+    let target = state_signal(&mut g11, 0);
+    let bad = state_computed(&mut g11,
+        |gg: &mut StateGraph| -> Int {
+            state_set(gg, target, 42);
+            return 7;
+        });
+    check_int(c, &"computed value despite write attempt",
+              state_peek(&mut g11, bad), 7);
+    check_int(c, &"computed write refused",
+              state_peek(&mut g11, target), 0);
+    check(c, &"computed write counted",
+          state_cycle_errors(&g11) >= 1);
+
+    // Introspection.
+    let stats = state_stats(&g);
+    check_int(c, &"stats signals", stats[0], 1);
+    check_int(c, &"stats computeds", stats[1], 2);
+    check_int(c, &"stats effects", stats[2], 1);
+    let deps = state_dep_ids(&g, label);
+    check_int(c, &"dep ids count", deps.len(), 1);
+    check_int(c, &"dep ids value", deps[0], parity);
+    let dependents = state_dependent_ids(&g, parity);
+    check_int(c, &"dependent ids", dependents[0], label);
+
+    // History coalescing + undo_n/redo_n.
+    var g12 = state_new();
+    let hs = state_signal(&mut g12, 0);
+    var hist = state_history_new_coalescing(hs, 10, 500);
+    state_history_set_at(&mut g12, &mut hist, 1, 1000);
+    state_history_set_at(&mut g12, &mut hist, 2, 1200);
+    state_history_set_at(&mut g12, &mut hist, 3, 1400);
+    check_int(c, &"history coalesced depth",
+              state_history_undo_depth(&hist), 1);
+    state_history_set_at(&mut g12, &mut hist, 4, 5000);
+    check_int(c, &"history new step after window",
+              state_history_undo_depth(&hist), 2);
+    check_int(c, &"history undo_n",
+              state_history_undo_n(&mut g12, &mut hist, 5), 2);
+    check_int(c, &"history back to start",
+              state_peek(&mut g12, hs), 0);
+    check_int(c, &"history redo_n",
+              state_history_redo_n(&mut g12, &mut hist, 1), 1);
+    check_int(c, &"history redo value",
+              state_peek(&mut g12, hs), 3);
+
+    // REF: LCG-driven sequence, Python model recomputes counts.
+    var g13 = state_new();
+    let ra = state_signal(&mut g13, 0);
+    let rb = state_signal(&mut g13, 0);
+    let rparity = state_computed(&mut g13,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, ra) % 2;
+        });
+    let rsum = state_computed(&mut g13,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, rparity) * 100
+                + state_get(gg, rb);
+        });
+    let rfx = state_effect(&mut g13,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, rsum);
+        });
+    var x = 123456789;
+    var i = 0;
+    while i < 200 {
+        x = (x * 1103515245 + 12345) % 2147483648;
+        if i % 3 == 0 {
+            state_batch_begin(&mut g13);
+            state_set(&mut g13, ra, x % 10);
+            state_set(&mut g13, rb, x % 7);
+            state_batch_end(&mut g13);
+        } else {
+            state_set(&mut g13, ra, x % 10);
+        }
+        i = i + 1;
+    }
+    ref_int(&"state_fx_runs", state_effect_runs(&g13, rfx));
+    ref_int(&"state_parity_runs", state_runs(&g13, rparity));
+    ref_int(&"state_sum_runs", state_runs(&g13, rsum));
+    ref_int(&"state_final", state_peek(&mut g13, rfx));
+    ref_int(&"state_a", state_peek(&mut g13, ra));
+    ref_int(&"state_b", state_peek(&mut g13, rb));
+}
+
+// ---------------- navigation ----------------
+
+fn test_navigation(c: &mut Checks) -> Unit {
+    // Canonicalisation: encoded paths cannot bypass guards.
+    var nav = nav_new();
+    nav_add_route(&mut nav, &"/", &"home");
+    nav_add_route(&mut nav, &"/users/:id", &"user");
+    nav_add_route(&mut nav, &"/admin/*", &"admin");
+    nav_add_route(&mut nav, &"/*", &"wild");
+    nav_block_prefix(&mut nav, &"/admin");
+    check(c, &"encoded admin blocked",
+          !nav_push(&mut nav, &"/%61dmin/secret"));
+    check(c, &"encoded dotdot blocked",
+          !nav_push(&mut nav, &"/users/%2e%2e/admin/secret"));
+    check_str(c, &"normalize encoded",
+              nav_normalize_path(&"/%61dmin//x/"),
+              &"/admin/x");
+    check_str(c, &"normalize dotdot encoded",
+              nav_normalize_path(&"/a/b/%2E%2E/c"), &"/a/c");
+    let m_enc = nav_match(&nav, &"/users/a%2Fb");
+    check_str(c, &"encoded slash stays in segment",
+              opt_str(nav_match_param(&m_enc, &"id")), &"a/b");
+    check_str(c, &"encoded slash canonical path",
+              m_enc.path.slice(0, m_enc.path.len()),
+              &"/users/a%2Fb");
+    // Arabic static segment: raw and encoded spellings match.
+    nav_add_route(&mut nav, &"/متجر/:id", &"store");
+    let m_ar1 = nav_match(&nav, &"/متجر/5");
+    check_str(c, &"arabic route raw",
+              m_ar1.name.slice(0, m_ar1.name.len()), &"store");
+    let m_ar2 = nav_match(
+        &nav, &"/%D9%85%D8%AA%D8%AC%D8%B1/5");
+    check_str(c, &"arabic route encoded",
+              m_ar2.name.slice(0, m_ar2.name.len()), &"store");
+
+    // Optional + constrained + named wildcard.
+    var nav2 = nav_new();
+    nav_add_route(&mut nav2, &"/opt/:id?", &"opt");
+    nav_add_route(&mut nav2, &"/a/:x?/b", &"mid");
+    nav_add_route(&mut nav2, &"/n/:id([0-9]+)", &"num");
+    nav_add_route(&mut nav2, &"/n/:slug", &"slug");
+    nav_add_route(&mut nav2, &"/files/*rest", &"files");
+    nav_add_route(&mut nav2, &"/files", &"files-root");
+    let m_opt0 = nav_match(&nav2, &"/opt");
+    check_str(c, &"optional absent matches",
+              m_opt0.name.slice(0, m_opt0.name.len()), &"opt");
+    check_str(c, &"optional absent param none",
+              opt_str(nav_match_param(&m_opt0, &"id")),
+              &"<none>");
+    let m_opt1 = nav_match(&nav2, &"/opt/9");
+    check_str(c, &"optional present param",
+              opt_str(nav_match_param(&m_opt1, &"id")), &"9");
+    check_str(c, &"optional middle absent",
+              nav_match(&nav2, &"/a/b").name.slice(0, 3),
+              &"mid");
+    let m_mid = nav_match(&nav2, &"/a/7/b");
+    check_str(c, &"optional middle present",
+              opt_str(nav_match_param(&m_mid, &"x")), &"7");
+    check_str(c, &"constrained matches digits",
+              nav_match(&nav2, &"/n/123").name.slice(0, 3),
+              &"num");
+    check_str(c, &"constrained rejects letters",
+              nav_match(&nav2, &"/n/abc").name.slice(0, 4),
+              &"slug");
+    let m_wild = nav_match(&nav2, &"/files/a/b.txt");
+    check_str(c, &"named wildcard value",
+              opt_str(nav_match_param(&m_wild, &"rest")),
+              &"a/b.txt");
+    check_str(c, &"exact beats empty wildcard",
+              nav_match(&nav2, &"/files").name.slice(0, 10),
+              &"files-root");
+    check(c, &"duplicate param rejected",
+          !nav_add_route(&mut nav2, &"/x/:id/:id", &"dup"));
+    check(c, &"bad param name rejected",
+          !nav_add_route(&mut nav2, &"/x/:1id", &"bad"));
+    check(c, &"bad constraint rejected",
+          !nav_add_route(&mut nav2, &"/x/:id([0-9)", &"bad2"));
+    check(c, &"wildcard not final rejected",
+          !nav_add_route(&mut nav2, &"/x/*/y", &"bad3"));
+    check(c, &"constraint valid check",
+          nav_constraint_valid(&"[a-z0-9-]+"));
+    check(c, &"constraint invalid check",
+          !nav_constraint_valid(&"[z-a]"));
+    // Constraint matcher REF cases vs Python re.
+    ref_str(&"constraint_0",
+            if nav_constraint_match(&"[0-9]{2,4}", &"123") {
+                "1"
+            } else {
+                "0"
+            });
+    ref_str(&"constraint_1",
+            if nav_constraint_match(&"[0-9]{2,4}", &"12345") {
+                "1"
+            } else {
+                "0"
+            });
+    ref_str(&"constraint_2",
+            if nav_constraint_match(&"\\w+@\\w+\\.com",
+                                    &"a_b@x.com") {
+                "1"
+            } else {
+                "0"
+            });
+    ref_str(&"constraint_3",
+            if nav_constraint_match(&"[^0-9]*", &"abc") {
+                "1"
+            } else {
+                "0"
+            });
+    ref_str(&"constraint_4",
+            if nav_constraint_match(&"a.c", &"abc") {
+                "1"
+            } else {
+                "0"
+            });
+    ref_str(&"constraint_5",
+            if nav_constraint_match(&"ab*c", &"ac") {
+                "1"
+            } else {
+                "0"
+            });
+
+    // build_path: optional/constraint/named wildcard.
+    var names: List<String> = ["id"];
+    var values: List<String> = ["42"];
+    check_str(c, &"build constrained ok",
+              nav_build_path(&"/n/:id([0-9]+)", &names, &values),
+              &"/n/42");
+    values[0] = "abc";
+    check_str(c, &"build constrained rejects",
+              nav_build_path(&"/n/:id([0-9]+)", &names, &values),
+              &"");
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    check_str(c, &"build optional omitted",
+              nav_build_path(&"/opt/:id?", &no_names, &no_values),
+              &"/opt");
+    var rest_names: List<String> = ["rest"];
+    var rest_values: List<String> = ["a b/c"];
+    check_str(c, &"build named wildcard",
+              nav_build_path(&"/files/*rest", &rest_names,
+                             &rest_values),
+              &"/files/a%20b/c");
+
+    // Redirects: chain, query carry, loop.
+    var nav3 = nav_new();
+    nav_add_route(&mut nav3, &"/users/:id", &"user");
+    nav_add_route(&mut nav3, &"/home", &"home");
+    check(c, &"add redirect",
+          nav_add_redirect(&mut nav3, &"/old/:id",
+                           &"/users/:id"));
+    nav_add_redirect(&mut nav3, &"/older/:id", &"/old/:id");
+    nav_add_redirect(&mut nav3, &"/loop-a", &"/loop-b");
+    nav_add_redirect(&mut nav3, &"/loop-b", &"/loop-a");
+    let m_red = nav_match(&nav3, &"/older/7?tab=posts");
+    check_str(c, &"redirect chain name",
+              m_red.name.slice(0, m_red.name.len()), &"user");
+    check_int(c, &"redirect count", m_red.redirect_count, 2);
+    check_str(c, &"redirect original",
+              m_red.original_path.slice(
+                  0, m_red.original_path.len()),
+              &"/older/7");
+    check_str(c, &"redirect query carried",
+              opt_str(nav_match_query(&m_red, &"tab")),
+              &"posts");
+    check(c, &"redirect loop not found",
+          !nav_match(&nav3, &"/loop-a").found);
+    check_int(c, &"redirect table count",
+              nav_redirect_count(&nav3), 4);
+    check(c, &"remove redirect",
+          nav_remove_redirect(&mut nav3, &"/loop-a"));
+
+    // Guards: block, redirect, per-route, loop.
+    var nav4 = nav_new();
+    nav_add_route(&mut nav4, &"/home", &"home");
+    nav_add_route(&mut nav4, &"/login", &"login");
+    nav_add_route(&mut nav4, &"/settings", &"settings");
+    nav_add_route(&mut nav4, &"/vault", &"vault");
+    nav_push(&mut nav4, &"/home");
+    nav_set_route_guard(&mut nav4, &"settings",
+        |from_path: &String, to_path: &String| -> String {
+            return "/login";
+        });
+    check(c, &"route guard redirect push",
+          nav_push(&mut nav4, &"/settings"));
+    check_str(c, &"route guard landed on login",
+              nav_current_path(&nav4), &"/login");
+    nav_set_guard(&mut nav4,
+        |from_path: &String, to_path: &String| -> String {
+            if to_path == "/vault" {
+                return "!";
+            }
+            return "";
+        });
+    check(c, &"global guard blocks",
+          !nav_push(&mut nav4, &"/vault"));
+    check_str(c, &"guard block keeps stack",
+              nav_current_path(&nav4), &"/login");
+    nav_set_guard(&mut nav4,
+        |from_path: &String, to_path: &String| -> String {
+            return "/home";
+        });
+    check(c, &"guard loop blocked",
+          !nav_push(&mut nav4, &"/vault"));
+    nav_clear_guard(&mut nav4);
+    check(c, &"clear route guard",
+          nav_clear_route_guard(&mut nav4, &"settings"));
+
+    // Forward history + full URL entries + snapshot v2.
+    var nav5 = nav_new();
+    nav_add_route(&mut nav5, &"/a", &"a");
+    nav_add_route(&mut nav5, &"/b", &"b");
+    nav_add_route(&mut nav5, &"/c", &"c");
+    nav_add_route(&mut nav5, &"/users/:id", &"user");
+    nav_push(&mut nav5, &"/a");
+    nav_push(&mut nav5, &"/users/7?tab=posts#top");
+    check_str(c, &"current url keeps query/fragment",
+              nav_current_url(&nav5),
+              &"/users/7?tab=posts#top");
+    nav_push(&mut nav5, &"/c");
+    check_str(c, &"back returns popped",
+              opt_str(nav_back(&mut nav5)), &"/c");
+    check(c, &"can go forward", nav_can_go_forward(&nav5));
+    check_str(c, &"forward path", nav_forward_path(&nav5),
+              &"/c");
+    check_str(c, &"forward returns path",
+              opt_str(nav_forward(&mut nav5)), &"/c");
+    nav_back(&mut nav5);
+    nav_back(&mut nav5);
+    check_int(c, &"forward depth after two backs",
+              nav_forward_depth(&nav5), 2);
+    check_int(c, &"go forward 5 clamped",
+              nav_go(&mut nav5, 5), 2);
+    check_str(c, &"go landed", nav_current_path(&nav5), &"/c");
+    check_int(c, &"go back 1", nav_go(&mut nav5, 0 - 1), 0 - 1);
+    nav_push(&mut nav5, &"/b");
+    check(c, &"push clears forward",
+          !nav_can_go_forward(&nav5));
+    nav_back(&mut nav5);
+    nav_replace(&mut nav5, &"/a");
+    check(c, &"replace keeps forward",
+          nav_can_go_forward(&nav5));
+    let snapshot = nav_stack_snapshot(&nav5);
+    var nav6 = nav_new();
+    check(c, &"snapshot v2 restore",
+          nav_stack_restore(&mut nav6, &snapshot));
+    check_int(c, &"snapshot depth", nav_depth(&nav6),
+              nav_depth(&nav5));
+    check_int(c, &"snapshot forward depth",
+              nav_forward_depth(&nav6),
+              nav_forward_depth(&nav5));
+    let snapshot_url = nav_current_url(&nav5);
+    check_str(c, &"snapshot current url",
+              nav_current_url(&nav6), &snapshot_url);
+    check(c, &"snapshot NAV1 restore",
+          nav_stack_restore(&mut nav6, &"NAV12:/a1:a"));
+    check_str(c, &"NAV1 current", nav_current_path(&nav6),
+              &"/a");
+    check(c, &"snapshot malformed rejected",
+          !nav_stack_restore(&mut nav6, &"NAV2x:/bad"));
+    check_str(c, &"malformed keeps stack",
+              nav_current_path(&nav6), &"/a");
+
+    // Query multi-values + parse/build roundtrip.
+    let m_q = nav_match(&nav5, &"/a?x=1&x=2&y=hello+world&flag");
+    let all_x = nav_match_query_all(&m_q, &"x");
+    check_int(c, &"query all count", all_x.len(), 2);
+    check_str(c, &"query all second", all_x[1].slice(0, 1), &"2");
+    check_int(c, &"query count fn",
+              nav_match_query_count(&m_q, &"x"), 2);
+    check(c, &"query has", nav_match_query_has(&m_q, &"flag"));
+    check(c, &"query has missing",
+          !nav_match_query_has(&m_q, &"zz"));
+    let parsed = nav_parse_query(&"a=1&b=hello+world&c=%D9%85");
+    check_int(c, &"parse query count", parsed.names.len(), 3);
+    check_str(c, &"parse query plus",
+              parsed.values[1].slice(0, parsed.values[1].len()),
+              &"hello world");
+    check_str(c, &"query string plus",
+              nav_query_string(&parsed.names, &parsed.values,
+                               true),
+              &"a=1&b=hello+world&c=%D9%85");
+    check_str(c, &"query string pct20",
+              nav_query_string(&parsed.names, &parsed.values,
+                               false),
+              &"a=1&b=hello%20world&c=%D9%85");
+
+    // Strict decoding + encodeURIComponent.
+    check_str(c, &"strict decode arabic",
+              opt_str(nav_url_decode_strict(
+                  &"%D9%85%D8%AA%D8%AC%D8%B1", false)),
+              &"متجر");
+    check_str(c, &"strict decode bad escape",
+              opt_str(nav_url_decode_strict(&"%zz", false)),
+              &"<none>");
+    check_str(c, &"strict decode truncated utf8",
+              opt_str(nav_url_decode_strict(&"%D9", false)),
+              &"<none>");
+    check_str(c, &"strict decode overlong",
+              opt_str(nav_url_decode_strict(&"%C0%AF", false)),
+              &"<none>");
+    check_str(c, &"strict decode surrogate",
+              opt_str(nav_url_decode_strict(&"%ED%A0%80", false)),
+              &"<none>");
+    check_str(c, &"strict decode plus",
+              opt_str(nav_url_decode_strict(&"a+b", true)),
+              &"a b");
+    ref_str(&"encode_component_0",
+            nav_encode_component(&"a b/c?d=e&f"));
+    ref_str(&"encode_component_1",
+            nav_encode_component(&"متجر!~*'()"));
+    ref_str(&"encode_component_2",
+            nav_encode_component(&"100% + VAT"));
+
+    // RFC 3986 resolution REF cases vs urllib urljoin.
+    let base = "http://a/b/c/d;p?q";
+    var refs: List<String> = ["g", "./g", "g/", "/g", "?y",
+        "g?y", "#s", "g#s", ";x", "", ".", "./", "..", "../",
+        "../g", "../..", "../../g", "../../../g", "/./g",
+        "/../g", "g.", ".g", "./../g", "./g/.", "g/./h",
+        "g/../h", "g;x=1/./y", "g;x=1/../y"];
+    var ri = 0;
+    while ri < refs.len() {
+        ref_str(&("resolve_" + nav_int_to_string(ri)),
+                nav_resolve_url(&base, &refs[ri]));
+        ri = ri + 1;
+    }
+    // Strict RFC behaviour where urljoin differs (documented).
+    check_str(c, &"resolve strict scheme",
+              nav_resolve_url(&base, &"http:g"), &"http:g");
+    check_str(c, &"resolve authority empty path",
+              nav_resolve_url(&base, &"//g"), &"http://g/");
+    check_str(c, &"resolve app deep link",
+              nav_resolve_url(&"yev://store/home",
+                              &"../cart?x=1"),
+              &"yev://store/cart?x=1");
+
+    // Deep-link authority.
+    let link = nav_parse_deep_link(
+        &"YEV://User@Store.Example.COM:8443/cart?x=1#top");
+    check(c, &"deep link valid", link.valid);
+    check_str(c, &"deep link scheme lower",
+              link.scheme.slice(0, link.scheme.len()), &"yev");
+    check_str(c, &"deep link host lower",
+              link.host.slice(0, link.host.len()),
+              &"store.example.com");
+    check_int(c, &"deep link port", link.port, 8443);
+    check_str(c, &"deep link userinfo",
+              link.userinfo.slice(0, link.userinfo.len()),
+              &"User");
+    check_str(c, &"deep link rebuild",
+              nav_deep_link_url(&link),
+              &"yev://User@store.example.com:8443/cart?x=1#top");
+    let link_default = nav_parse_deep_link(
+        &"https://example.com:443/a");
+    check_str(c, &"deep link default port omitted",
+              nav_deep_link_url(&link_default),
+              &"https://example.com/a");
+    let link_v6 = nav_parse_deep_link(&"http://[::1]:8080/a");
+    check_str(c, &"deep link ipv6 host",
+              link_v6.host.slice(0, link_v6.host.len()),
+              &"[::1]");
+    check_int(c, &"deep link ipv6 port", link_v6.port, 8080);
+    check(c, &"deep link bad port invalid",
+          !nav_parse_deep_link(&"http://example.com:99999/a")
+              .valid);
+    check(c, &"deep link nonnumeric port invalid",
+          !nav_parse_deep_link(&"http://example.com:abc/a")
+              .valid);
+
+    // Tabs reselect + route table tools.
+    var tab_names: List<String> = ["home", "cart"];
+    var tabs = nav_tabs_new(&tab_names);
+    nav_tabs_push(&mut tabs, &"/home");
+    nav_tabs_push(&mut tabs, &"/home/item");
+    check(c, &"tab reselect pops to root",
+          nav_tabs_reselect(&mut tabs, 0));
+    check_int(c, &"tab depth after reselect",
+              nav_tabs_depth(&tabs, 0), 1);
+    check(c, &"tab select other not reselect",
+          !nav_tabs_reselect(&mut tabs, 1));
+    check_int(c, &"tab selected", nav_tabs_selected(&tabs), 1);
+    check(c, &"tab clear", nav_tabs_clear(&mut tabs, 0));
+    check_int(c, &"tab cleared depth",
+              nav_tabs_depth(&tabs, 0), 0);
+    check(c, &"has route", nav_has_route(&nav5, &"user"));
+    check(c, &"has route missing", !nav_has_route(&nav5, &"zz"));
+    let route_names = nav_route_names(&nav5);
+    check_int(c, &"route names count", route_names.len(), 4);
+    check(c, &"remove route",
+          nav_remove_route(&mut nav5, &"/b"));
+    check(c, &"removed route gone", !nav_has_route(&nav5, &"b"));
+}
+
+// ---------------- observability ----------------
+
+fn test_observability(c: &mut Checks) -> Unit {
+    // Labelled series identity, exposition grouping, validation.
+    var m = obs_metrics_new();
+    var ln1: List<String> = ["method", "status"];
+    var lv1: List<String> = ["GET", "200"];
+    var ln2: List<String> = ["status", "method"];
+    var lv2: List<String> = ["200", "GET"];
+    var ln3: List<String> = ["method", "status"];
+    var lv3: List<String> = ["POST", "500"];
+    obs_counter_add_labels(&mut m, &"http_requests_total", 3,
+                           &ln1, &lv1);
+    obs_counter_add_labels(&mut m, &"http_requests_total", 2,
+                           &ln2, &lv2);
+    obs_counter_add_labels(&mut m, &"http_requests_total", 1,
+                           &ln3, &lv3);
+    check_int(c, &"label order-insensitive identity",
+              obs_metric_value_labels(
+                  &m, &"http_requests_total", &ln2, &lv2), 5);
+    check_int(c, &"labelled series count",
+              obs_metric_series_count(&m), 2);
+    obs_metric_help(&mut m, &"http_requests_total",
+                    &"Total HTTP requests");
+    let prom = obs_metrics_prometheus(&m);
+    check(c, &"prom HELP once",
+          contains(&prom,
+                   &"# HELP http_requests_total Total HTTP requests\n"));
+    check(c, &"prom TYPE once",
+          contains(&prom, &"# TYPE http_requests_total counter\n"));
+    check(c, &"prom labelled line sorted",
+          contains(&prom,
+                   &"http_requests_total{method=\"GET\",status=\"200\"} 5\n"));
+    check(c, &"prom second series",
+          contains(&prom,
+                   &"http_requests_total{method=\"POST\",status=\"500\"} 1\n"));
+    ref_str(&"prom_counter", replace_newlines(&prom));
+    check(c, &"metric name valid",
+          obs_metric_name_valid(&"http_requests_total"));
+    check(c, &"metric name invalid digit",
+          !obs_metric_name_valid(&"9lives"));
+    check(c, &"metric name invalid dash",
+          !obs_metric_name_valid(&"a-b"));
+    check(c, &"label name reserved invalid",
+          !obs_label_name_valid(&"__name"));
+    var bad_ln: List<String> = ["bad-label"];
+    var bad_lv: List<String> = ["x"];
+    check_int(c, &"invalid label rejected",
+              obs_counter_add_labels(&mut m, &"ok_total", 1,
+                                     &bad_ln, &bad_lv), 0 - 1);
+    var dup_ln: List<String> = ["a", "a"];
+    var dup_lv: List<String> = ["1", "2"];
+    check_int(c, &"duplicate label rejected",
+              obs_counter_add_labels(&mut m, &"ok_total", 1,
+                                     &dup_ln, &dup_lv), 0 - 1);
+    check_int(c, &"kind clash rejected",
+              obs_gauge_set(&mut m, &"http_requests_total", 9),
+              0 - 1);
+    // Label value escaping.
+    var esc_ln: List<String> = ["path"];
+    var esc_lv: List<String> = ["/a\"b\\c"];
+    obs_gauge_set_labels(&mut m, &"queue_depth", 4,
+                         &esc_ln, &esc_lv);
+    let prom2 = obs_metrics_prometheus(&m);
+    check(c, &"prom label escaping",
+          contains(&prom2,
+                   &"queue_depth{path=\"/a\\\"b\\\\c\"} 4\n"));
+
+    // Histogram quantile interpolation + summary exact quantiles.
+    var hm = obs_metrics_new();
+    var bounds: List<Int> = [10, 20, 40];
+    obs_histogram_new(&mut hm, &"lat_ms", &bounds);
+    var observations: List<Int> = [5, 12, 15, 18, 25, 35, 90,
+                                   8, 14, 16];
+    var oi = 0;
+    while oi < observations.len() {
+        obs_histogram_observe(&mut hm, &"lat_ms",
+                              observations[oi]);
+        oi = oi + 1;
+    }
+    ref_int(&"hist_quantile_500",
+            obs_histogram_quantile_milli(&hm, &"lat_ms", 500));
+    ref_int(&"hist_quantile_900",
+            obs_histogram_quantile_milli(&hm, &"lat_ms", 900));
+    ref_int(&"hist_quantile_990",
+            obs_histogram_quantile_milli(&hm, &"lat_ms", 990));
+    check_int(c, &"hist quantile empty",
+              obs_histogram_quantile_milli(&hm, &"nope", 500),
+              0 - 1);
+    var quantiles: List<Int> = [500, 900, 990];
+    obs_summary_new(&mut hm, &"rpc_ms", &quantiles);
+    var si = 0;
+    while si < observations.len() {
+        obs_summary_observe(&mut hm, &"rpc_ms",
+                            observations[si]);
+        si = si + 1;
+    }
+    ref_int(&"summary_quantile_500",
+            obs_summary_quantile_milli(&hm, &"rpc_ms", 500));
+    ref_int(&"summary_quantile_900",
+            obs_summary_quantile_milli(&hm, &"rpc_ms", 900));
+    ref_int(&"summary_quantile_990",
+            obs_summary_quantile_milli(&hm, &"rpc_ms", 990));
+    let prom3 = obs_metrics_prometheus(&hm);
+    check(c, &"prom summary quantile line",
+          contains(&prom3, &"rpc_ms{quantile=\"0.5\"}"));
+    check(c, &"prom histogram le line",
+          contains(&prom3, &"lat_ms_bucket{le=\"20\"}"));
+    check(c, &"prom histogram inf line",
+          contains(&prom3, &"lat_ms_bucket{le=\"+Inf\"} 10\n"));
+
+    // Counter rate with reset, rolling window, EWMA.
+    var rate = obs_rate_new();
+    obs_rate_push(&mut rate, 0, 100);
+    obs_rate_push(&mut rate, 10000, 160);
+    obs_rate_push(&mut rate, 20000, 20);
+    obs_rate_push(&mut rate, 30000, 50);
+    check(c, &"rate rejects non-increasing ts",
+          !obs_rate_push(&mut rate, 30000, 60));
+    ref_int(&"rate_increase",
+            obs_rate_increase(&rate, 30000, 60000));
+    ref_int(&"rate_per_sec_milli",
+            obs_rate_per_sec_milli(&rate, 30000, 60000));
+    check_int(c, &"rate window too small",
+              obs_rate_increase(&rate, 30000, 5000), 0 - 1);
+    var window = obs_window_new();
+    var wvals: List<Int> = [10, 20, 30, 40, 50];
+    var wi = 0;
+    while wi < wvals.len() {
+        obs_window_push(&mut window, wi * 1000, wvals[wi]);
+        wi = wi + 1;
+    }
+    ref_int(&"window_mean_milli", obs_window_mean_milli(&window));
+    ref_int(&"window_stddev_milli",
+            obs_window_stddev_milli(&window));
+    check_int(c, &"window min", obs_window_min(&window), 10);
+    check_int(c, &"window max", obs_window_max(&window), 50);
+    check_int(c, &"window p50", obs_window_percentile(&window, 50),
+              30);
+    check_int(c, &"window prune",
+              obs_window_prune(&mut window, 4000, 2500), 2);
+    check_int(c, &"window count after prune",
+              obs_window_count(&window), 3);
+    var ewma = obs_ewma_new(500);
+    obs_ewma_update(&mut ewma, 100);
+    obs_ewma_update(&mut ewma, 200);
+    ref_int(&"ewma_after_2", obs_ewma_value_milli(&ewma));
+    obs_ewma_update(&mut ewma, 200);
+    ref_int(&"ewma_after_3", obs_ewma_value_milli(&ewma));
+
+    // Structured logging: context, override, redaction, tag level.
+    var logger = obs_logger_new(OBS_DEBUG, 100);
+    var ctx_n: List<String> = ["service", "request_id"];
+    var ctx_v: List<String> = ["store", "req-1"];
+    obs_logger_set_context(&mut logger, &ctx_n, &ctx_v);
+    obs_logger_redact(&mut logger, &"password");
+    var f_n: List<String> = ["request_id", "password", "items"];
+    var f_v: List<String> = ["req-2", "hunter2", "3"];
+    obs_log_fields_at(&mut logger, 1766700000123, OBS_INFO,
+                      &"cart", &"checkout done", &f_n, &f_v);
+    check_str(c, &"log field override context",
+              opt_str(obs_log_field(&logger, 0, &"request_id")),
+              &"req-2");
+    check_str(c, &"log field context kept",
+              opt_str(obs_log_field(&logger, 0, &"service")),
+              &"store");
+    check_str(c, &"log field redacted",
+              opt_str(obs_log_field(&logger, 0, &"password")),
+              &"***");
+    ref_str(&"log_json", obs_log_json(&logger, 0));
+    ref_str(&"log_logfmt", obs_log_logfmt(&logger, 0));
+    check(c, &"logfmt no secret",
+          !contains(&obs_log_logfmt(&logger, 0), &"hunter2"));
+    obs_logger_set_tag_level(&mut logger, &"noisy", OBS_ERROR);
+    check(c, &"per-tag level filters",
+          !obs_log_at(&mut logger, 1, OBS_INFO, &"noisy",
+                      &"spam"));
+    check(c, &"per-tag level allows error",
+          obs_log_at(&mut logger, 2, OBS_ERROR, &"noisy",
+                     &"boom"));
+    check(c, &"other tag unaffected",
+          obs_log_at(&mut logger, 3, OBS_INFO, &"cart",
+                     &"hello world"));
+    check_int(c, &"log count tag",
+              obs_log_count_tag(&logger, &"cart"), 2);
+    check_int(c, &"log search",
+              obs_log_search(&logger, &"checkout"), 1);
+    let dump = obs_log_dump_json(&logger);
+    check(c, &"log dump json lines",
+          contains(&dump, &"\"level\":\"error\""));
+    check_int(c, &"severity info", obs_severity_number(OBS_INFO),
+              9);
+    check_int(c, &"severity fatal",
+              obs_severity_number(OBS_FATAL), 21);
+    ref_str(&"iso_0", obs_format_ts_iso(1766700000123));
+    ref_str(&"iso_1", obs_format_ts_iso(0));
+    ref_str(&"iso_2", obs_format_ts_iso(0 - 1));
+    ref_str(&"iso_3", obs_format_ts_iso(951782400000));
+
+    // W3C traceparent, remote parent, baggage, OTLP.
+    let tp = obs_traceparent_parse(
+        &"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    check(c, &"traceparent valid", tp.valid);
+    check(c, &"traceparent sampled", tp.sampled);
+    check_str(c, &"traceparent trace id",
+              tp.trace_id.slice(0, tp.trace_id.len()),
+              &"4bf92f3577b34da6a3ce929d0e0e4736");
+    check(c, &"traceparent ff invalid",
+          !obs_traceparent_parse(
+              &"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+              .valid);
+    check(c, &"traceparent zero trace invalid",
+          !obs_traceparent_parse(
+              &"00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+              .valid);
+    check(c, &"traceparent zero span invalid",
+          !obs_traceparent_parse(
+              &"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+              .valid);
+    let tp_upper = obs_traceparent_parse(
+        &"00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-00");
+    check(c, &"traceparent uppercase accepted", tp_upper.valid);
+    check(c, &"traceparent unsampled", !tp_upper.sampled);
+    check_str(c, &"traceparent normalised",
+              tp_upper.trace_id.slice(0, tp_upper.trace_id.len()),
+              &"4bf92f3577b34da6a3ce929d0e0e4736");
+    var tracer = obs_tracer_new_seeded(42);
+    let root = obs_span_start_remote_at(
+        &mut tracer, &"GET /cart", 1000,
+        &"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    check(c, &"remote span created", root >= 0);
+    check_str(c, &"remote trace id adopted",
+              obs_tracer_trace_id(&tracer),
+              &"4bf92f3577b34da6a3ce929d0e0e4736");
+    let child = obs_span_start_at(&mut tracer, &"db.query", 1010);
+    obs_span_set_kind(&mut tracer, child, OBS_SPAN_KIND_CLIENT);
+    obs_span_set_attr(&mut tracer, child, &"db.system",
+                      &"yevdb");
+    obs_span_add_event_at(&mut tracer, child, &"exception",
+                          1050, &"exception.type", &"Timeout");
+    check_int(c, &"span event count",
+              obs_span_event_count(&tracer, child), 1);
+    obs_span_set_status(&mut tracer, child, OBS_SPAN_ERROR,
+                        &"timed out");
+    obs_span_end_at(&mut tracer, child, 1100, OBS_SPAN_ERROR);
+    obs_span_end_at(&mut tracer, root, 1200, OBS_SPAN_OK);
+    let header = obs_span_traceparent(&tracer, child);
+    let reparsed = obs_traceparent_parse(&header);
+    check(c, &"span traceparent roundtrip", reparsed.valid);
+    let child_span_id = obs_span_id_hex(&tracer, child);
+    check_str(c, &"span traceparent id",
+              reparsed.span_id.slice(0, reparsed.span_id.len()),
+              &child_span_id);
+    check_int(c, &"remote bad header rejected",
+              obs_span_start_remote_at(&mut tracer, &"x", 0,
+                                       &"garbage"), 0 - 1);
+    ref_str(&"otlp_json", obs_trace_otlp_json(&tracer, &"store"));
+    // Deterministic IDs from the same seed.
+    var tracer2 = obs_tracer_new_seeded(42);
+    var tracer3 = obs_tracer_new_seeded(42);
+    let trace_id_3 = obs_tracer_trace_id(&tracer3);
+    check_str(c, &"deterministic trace id",
+              obs_tracer_trace_id(&tracer2), &trace_id_3);
+    check(c, &"sampler parent sampled",
+          obs_sampler_decision(1, &"trace-x", 0));
+    check(c, &"sampler parent unsampled",
+          !obs_sampler_decision(0, &"trace-x", 1000));
+    let baggage = obs_baggage_parse(
+        &"userId=alice,serverNode=DF%2028,isProduction=false");
+    check_int(c, &"baggage count", baggage.names.len(), 3);
+    check_str(c, &"baggage decoded",
+              baggage.values[1].slice(0, baggage.values[1].len()),
+              &"DF 28");
+    check_str(c, &"baggage roundtrip",
+              obs_baggage_format(&baggage.names, &baggage.values),
+              &"userId=alice,serverNode=DF%2028,isProduction=false");
+
+    // Health staleness + kinds.
+    var health = obs_health_new();
+    obs_health_set_at(&mut health, &"db", true, &"connected",
+                      OBS_HEALTH_READINESS, 1000, 5000);
+    obs_health_set_at(&mut health, &"self", true, &"",
+                      OBS_HEALTH_LIVENESS, 1000, 0);
+    check_str(c, &"health ok fresh",
+              obs_health_status_at(&health, 2000), &"ok");
+    check_str(c, &"health degraded when stale",
+              obs_health_status_at(&health, 7000), &"degraded");
+    check_str(c, &"health liveness still ok",
+              obs_health_status_kind(&health,
+                                     OBS_HEALTH_LIVENESS, 7000),
+              &"ok");
+    check_str(c, &"health readiness down when stale",
+              obs_health_status_kind(&health,
+                                     OBS_HEALTH_READINESS, 7000),
+              &"down");
+    check_int(c, &"health http 200",
+              obs_health_http_status(&health, 2000), 200);
+    check_int(c, &"health http 503",
+              obs_health_http_status(&health, 7000), 503);
+    ref_str(&"health_json", obs_health_json(&health, 7000));
+
+    // Alert hysteresis + for-duration.
+    var alert = obs_alert_new(100, 10, 5000);
+    check_int(c, &"alert inactive",
+              obs_alert_evaluate(&mut alert, 0, 50),
+              OBS_ALERT_INACTIVE);
+    check_int(c, &"alert pending",
+              obs_alert_evaluate(&mut alert, 1000, 150),
+              OBS_ALERT_PENDING);
+    check_int(c, &"alert still pending",
+              obs_alert_evaluate(&mut alert, 4000, 150),
+              OBS_ALERT_PENDING);
+    check_int(c, &"alert firing after for",
+              obs_alert_evaluate(&mut alert, 6000, 150),
+              OBS_ALERT_FIRING);
+    check_int(c, &"alert holds in hysteresis band",
+              obs_alert_evaluate(&mut alert, 7000, 95),
+              OBS_ALERT_FIRING);
+    check_int(c, &"alert resolves below band",
+              obs_alert_evaluate(&mut alert, 8000, 90),
+              OBS_ALERT_INACTIVE);
+    check_int(c, &"alert fire count", alert.fire_count, 1);
+    check_int(c, &"alert resolve count", alert.resolve_count, 1);
+    check_str(c, &"alert state name",
+              obs_alert_state_name(OBS_ALERT_FIRING), &"firing");
+    var alert2 = obs_alert_new(100, 0, 0);
+    check_int(c, &"alert immediate firing",
+              obs_alert_evaluate(&mut alert2, 0, 101),
+              OBS_ALERT_FIRING);
+}
+
+fn main() -> Int {
+    var state_checks = Checks { passed: 0, failed: 0 };
+    test_state(&mut state_checks);
+    print("state checks: ");
+    print(state_checks.passed);
+    print(" passed, ");
+    print(state_checks.failed);
+    println(" failed");
+    var nav_checks = Checks { passed: 0, failed: 0 };
+    test_navigation(&mut nav_checks);
+    print("navigation checks: ");
+    print(nav_checks.passed);
+    print(" passed, ");
+    print(nav_checks.failed);
+    println(" failed");
+    var obs_checks = Checks { passed: 0, failed: 0 };
+    test_observability(&mut obs_checks);
+    print("observability checks: ");
+    print(obs_checks.passed);
+    print(" passed, ");
+    print(obs_checks.failed);
+    println(" failed");
+    let failed = state_checks.failed + nav_checks.failed
+        + obs_checks.failed;
+    if failed > 0 {
+        println("ENGINES6 TEST FAILED");
+        return 1;
+    }
+    println("ENGINES6 TEST PASSED");
+    return 0;
+}

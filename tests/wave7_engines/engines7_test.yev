@@ -1,0 +1,881 @@
+// Wave-7 engines completion test: std/graphics3d.yev,
+// std/resource.yev, std/plugin.yev against the criteria in
+// docs/WAVE7_ENGINES.md. Prints per-unit check counts and REF
+// lines that scripts/check_engines7.py verifies against
+// independent references (Python math/numpy, hashlib/base64/
+// fnmatch, semver.org precedence + npm range examples).
+import "../../std/graphics3d.yev";
+import "../../std/resource.yev";
+import "../../std/plugin.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+            + want + "]");
+    }
+}
+fn milli(v: Float) -> Int {
+    return g3_round_to_int(v * 1000.0);
+}
+fn check_near(c: &mut Checks, name: &String, got: Float,
+              want_milli: Int, tol_milli: Int) -> Unit {
+    let diff = milli(got) - want_milli;
+    check(c, name, diff <= tol_milli && diff >= 0 - tol_milli);
+}
+fn ref_int(name: &String, value: Int) -> Unit {
+    print("REF " + name + "=");
+    println(value);
+}
+fn ref_str(name: &String, value: String) -> Unit {
+    println("REF " + name + "=" + value);
+}
+fn bit(cond: Bool) -> String {
+    if cond {
+        return "1";
+    }
+    return "0";
+}
+fn replace_newlines(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 10 {
+            out += ";";
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn opt_str(value: Option<String>) -> String {
+    match value {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return "<none>";
+        },
+    };
+}
+
+// ---------------- graphics3d ----------------
+
+fn test_graphics(c: &mut Checks) -> Unit {
+    // Defect: look_at with up parallel to +X gave a zero row.
+    let m = g3_mat_look_at(&g3_vec(0.0, 0.0, 0.0),
+                           &g3_vec(1.0, 0.0, 0.0),
+                           &g3_vec(1.0, 0.0, 0.0));
+    check_near(c, &"lookat parallel up row norm",
+               g3_vec_length(&g3_vec(m.m10, m.m11, m.m12)),
+               1000, 2);
+    let ahead = g3_mat_transform_point(&m, &g3_vec(5.0, 0.0, 0.0));
+    check_near(c, &"lookat ahead is -z", ahead.z, 0 - 5000, 2);
+    // Defect: cylinder wound inward.
+    check(c, &"cylinder volume positive",
+          g3_mesh_signed_volume(
+              &g3_cylinder(1.0, 2.0, 16, true, 255)) > 0.0);
+    check(c, &"cone volume positive",
+          g3_mesh_signed_volume(&g3_cone(1.0, 2.0, 32, 255))
+              > 0.0);
+    check(c, &"torus volume positive",
+          g3_mesh_signed_volume(
+              &g3_torus(2.0, 0.5, 32, 16, 255)) > 0.0);
+    ref_int(&"vol_sphere", milli(g3_mesh_signed_volume(
+        &g3_sphere(1.0, 32, 16, 255))));
+    ref_int(&"vol_cylinder", milli(g3_mesh_signed_volume(
+        &g3_cylinder(1.0, 2.0, 64, true, 255))));
+    ref_int(&"vol_cone", milli(g3_mesh_signed_volume(
+        &g3_cone(1.0, 2.0, 64, 255))));
+    ref_int(&"vol_torus", milli(g3_mesh_signed_volume(
+        &g3_torus(2.0, 0.5, 64, 32, 255))));
+    ref_int(&"vol_cube", milli(g3_mesh_signed_volume(
+        &g3_cube(2.0))));
+    ref_int(&"area_cube", milli(g3_mesh_surface_area(
+        &g3_cube(2.0))));
+    ref_int(&"area_sphere", milli(g3_mesh_surface_area(
+        &g3_sphere(1.0, 32, 16, 255))));
+    // Flip winding negates volume.
+    let flipped = g3_mesh_flip_winding(&g3_cube(2.0));
+    check_near(c, &"flipped volume",
+               g3_mesh_signed_volume(&flipped), 0 - 8000, 2);
+    // Centroid of a translated cube.
+    let moved = g3_mesh_transform(&g3_cube(2.0),
+        &g3_mat_translation(3.0, 0.0 - 1.0, 0.5));
+    let centroid = g3_mesh_centroid(&moved);
+    check_near(c, &"centroid x", centroid.x, 3000, 2);
+    check_near(c, &"centroid y", centroid.y, 0 - 1000, 2);
+    check_near(c, &"centroid z", centroid.z, 500, 2);
+    // Vertex normals on a sphere point outward.
+    let sphere = g3_sphere(1.0, 16, 8, 255);
+    let normals = g3_mesh_vertex_normals(&sphere);
+    check_int(c, &"normals count", normals.len(),
+              sphere.vertices.len());
+    var outward = 0;
+    var i = 0;
+    while i < normals.len() {
+        if g3_vec_dot(&normals[i], &sphere.vertices[i]) > 0.9 {
+            outward = outward + 1;
+        }
+        i = i + 1;
+    }
+    check(c, &"sphere normals outward", outward > 100);
+    // Merge + validity guards (hand-built corrupt mesh).
+    let merged = g3_mesh_merge(&g3_cube(1.0), &g3_cube(1.0));
+    check_int(c, &"merged triangles",
+              g3_mesh_triangle_count(&merged), 24);
+    var corrupt = g3_mesh_new();
+    corrupt.vertices.push(g3_vec(0.0, 0.0, 0.0));
+    corrupt.indices.push(0);
+    corrupt.indices.push(1);
+    corrupt.indices.push(99);
+    corrupt.colors.push(255);
+    check(c, &"corrupt mesh invalid", !g3_mesh_valid(&corrupt));
+    check_near(c, &"corrupt volume zero",
+               g3_mesh_signed_volume(&corrupt), 0, 0);
+    let no_hit = g3_ray_pick(&corrupt, &g3_vec(0.0, 0.0, 5.0),
+                             &g3_vec(0.0, 0.0, 0.0 - 1.0));
+    check(c, &"corrupt pick no hit", !no_hit.hit);
+    // Trig: large-argument reduction + inverse functions.
+    ref_int(&"sin_big", milli(g3_sin(1000000.0)));
+    ref_int(&"sin_nan", milli(g3_sin(0.0 / 0.0)));
+    ref_int(&"atan2_q2", milli(g3_atan2(1.0, 0.0 - 1.0)));
+    ref_int(&"acos_half", milli(g3_acos(0.5)));
+    ref_int(&"asin_half", milli(g3_asin(0.5)));
+    ref_int(&"angle_90", milli(g3_vec_angle_deg(
+        &g3_vec(1.0, 0.0, 0.0), &g3_vec(0.0, 1.0, 0.0))));
+    // Vector algebra.
+    let proj = g3_vec_project(&g3_vec(2.0, 2.0, 0.0),
+                              &g3_vec(1.0, 0.0, 0.0));
+    check_near(c, &"project x", proj.x, 2000, 1);
+    let rej = g3_vec_reject(&g3_vec(2.0, 2.0, 0.0),
+                            &g3_vec(1.0, 0.0, 0.0));
+    check_near(c, &"reject y", rej.y, 2000, 1);
+    check_near(c, &"clamp length",
+               g3_vec_length(&g3_vec_clamp_length(
+                   &g3_vec(3.0, 4.0, 0.0), 2.5)), 2500, 2);
+    let towards = g3_vec_move_towards(&g3_vec(0.0, 0.0, 0.0),
+                                       &g3_vec(10.0, 0.0, 0.0),
+                                       3.0);
+    check_near(c, &"move towards", towards.x, 3000, 1);
+    let slerped = g3_vec_slerp(&g3_vec(1.0, 0.0, 0.0),
+                               &g3_vec(0.0, 1.0, 0.0), 0.5);
+    ref_int(&"vec_slerp_x", milli(slerped.x));
+    ref_int(&"vec_slerp_y", milli(slerped.y));
+    let rotated = g3_vec_rotate_axis(&g3_vec(1.0, 0.0, 0.0),
+                                     &g3_vec(0.0, 0.0, 1.0),
+                                     90.0);
+    check_near(c, &"rodrigues y", rotated.y, 1000, 2);
+    // Refraction air -> glass at 45 degrees; TIR glass -> air.
+    let s45 = 0.7071067811865476;
+    let refr = g3_vec_refract(&g3_vec(s45, 0.0 - s45, 0.0),
+                              &g3_vec(0.0, 1.0, 0.0),
+                              1.0 / 1.5);
+    ref_int(&"refract_x", milli(refr.x));
+    ref_int(&"refract_y", milli(refr.y));
+    let tir = g3_vec_refract(&g3_vec(s45, 0.0 - s45, 0.0),
+                             &g3_vec(0.0, 1.0, 0.0), 1.5);
+    check_near(c, &"tir zero", g3_vec_length(&tir), 0, 0);
+    // Quaternions.
+    let qz90 = g3_quat_axis_angle(&g3_vec(0.0, 0.0, 1.0), 90.0);
+    let qr = g3_quat_rotate(&qz90, &g3_vec(1.0, 0.0, 0.0));
+    check_near(c, &"quat rotate y", qr.y, 1000, 2);
+    let qhalf = g3_quat_slerp(&g3_quat_identity(), &qz90, 0.5);
+    let qhr = g3_quat_rotate(&qhalf, &g3_vec(1.0, 0.0, 0.0));
+    ref_int(&"quat_slerp_x", milli(qhr.x));
+    ref_int(&"quat_slerp_y", milli(qhr.y));
+    let qinv = g3_quat_multiply(&qz90, &g3_quat_inverse(&qz90));
+    check_near(c, &"quat inverse w", qinv.w, 1000, 2);
+    // quat -> mat4 -> quat roundtrip (sign-insensitive).
+    let qe = g3_quat_from_euler_deg(10.0, 20.0, 30.0);
+    let qback = g3_quat_from_mat4(&g3_quat_to_mat4(&qe));
+    check_near(c, &"quat mat roundtrip",
+               g3_abs_float(g3_quat_dot(&qe, &qback)), 1000, 2);
+    // Compose order: scale, then Z/Y/X rotation, then translate.
+    let composed = g3_mat_compose(&g3_vec(1.0, 2.0, 3.0),
+                                  &g3_vec(10.0, 20.0, 30.0),
+                                  &g3_vec(2.0, 1.0, 0.5));
+    ref_int(&"compose_m00", milli(composed.m00));
+    ref_int(&"compose_m01", milli(composed.m01));
+    ref_int(&"compose_m10", milli(composed.m10));
+    ref_int(&"compose_m22", milli(composed.m22));
+    ref_int(&"compose_det", milli(
+        g3_mat_determinant(&composed)));
+    let inv = g3_mat_inverse(&composed);
+    check(c, &"inverse ok", inv.ok);
+    ref_int(&"inverse_m00", milli(inv.mat.m00));
+    ref_int(&"inverse_m03", milli(inv.mat.m03));
+    ref_int(&"inverse_m12", milli(inv.mat.m12));
+    let prod = g3_mat_multiply(&composed, &inv.mat);
+    check_near(c, &"inverse product diag", prod.m11, 1000, 2);
+    check_near(c, &"inverse product off", prod.m03, 0, 2);
+    let singular = g3_mat_inverse(&g3_mat_scaling(1.0, 0.0, 1.0));
+    check(c, &"singular inverse refused", !singular.ok);
+    let decomp = g3_mat_decompose(&composed);
+    check_near(c, &"decompose tx", decomp.translation.x,
+               1000, 1);
+    check_near(c, &"decompose sx", decomp.scale.x, 2000, 2);
+    check_near(c, &"decompose sz", decomp.scale.z, 500, 2);
+    check(c, &"decompose not mirrored", !decomp.mirrored);
+    let mirrored = g3_mat_decompose(
+        &g3_mat_scaling(0.0 - 1.0, 1.0, 1.0));
+    check(c, &"decompose mirrored", mirrored.mirrored);
+    // Normal matrix under non-uniform scale: normal (1,1,0)/sqrt2
+    // scaled x2 in x must tilt toward y (inverse-transpose).
+    let nm = g3_mat_normal_matrix(
+        &g3_mat_scaling(2.0, 1.0, 1.0));
+    let nn = g3_vec_normalize(&g3_mat_transform_direction(
+        &nm, &g3_vec(s45, s45, 0.0)));
+    ref_int(&"normal_matrix_x", milli(nn.x));
+    ref_int(&"normal_matrix_y", milli(nn.y));
+    // Ortho + frustum projections.
+    let ortho = g3_mat_ortho(0.0 - 2.0, 2.0, 0.0 - 1.0, 1.0,
+                             0.1, 10.0);
+    let op = g3_mat_transform_point(&ortho,
+                                    &g3_vec(2.0, 1.0, 0.0 - 0.1));
+    check_near(c, &"ortho corner x", op.x, 1000, 1);
+    check_near(c, &"ortho corner y", op.y, 1000, 1);
+    check_near(c, &"ortho near z", op.z, 0 - 1000, 1);
+    let frustum_m = g3_mat_frustum(0.0 - 1.0, 1.0, 0.0 - 1.0,
+                                   1.0, 1.0, 11.0);
+    let fp = g3_mat_transform_point(&frustum_m,
+                                    &g3_vec(1.0, 1.0, 0.0 - 1.0));
+    check_near(c, &"frustum corner x", fp.x, 1000, 1);
+    let fp_far = g3_mat_transform_point(
+        &frustum_m, &g3_vec(0.0, 0.0, 0.0 - 11.0));
+    check_near(c, &"frustum far z", fp_far.z, 1000, 1);
+    // AABB algebra.
+    let bounds = g3_mesh_bounds(&g3_cube(2.0));
+    check(c, &"bounds contains origin",
+          g3_bounds_contains_point(&bounds, &g3_vec_zero()));
+    check(c, &"bounds intersects sphere",
+          g3_bounds_intersects_sphere(
+              &bounds, &g3_vec(1.5, 0.0, 0.0), 0.6));
+    check(c, &"bounds misses sphere",
+          !g3_bounds_intersects_sphere(
+              &bounds, &g3_vec(3.0, 0.0, 0.0), 0.6));
+    let rotated_bounds = g3_bounds_transform(&bounds,
+        &g3_mat_rotation_z(45.0));
+    ref_int(&"bounds_rot_max_x", milli(rotated_bounds.max.x));
+    let union_b = g3_bounds_union(&bounds,
+        &g3_bounds_from_point(&g3_vec(5.0, 0.0, 0.0)));
+    check_near(c, &"bounds union max", union_b.max.x, 5000, 1);
+    // Frustum culling.
+    let camera = g3_camera_new(g3_vec(0.0, 0.0, 5.0),
+                               g3_vec(0.0, 0.0, 0.0));
+    let frustum = g3_frustum_from_vp(
+        &g3_view_projection(&camera, 1.0));
+    check(c, &"frustum contains origin",
+          g3_frustum_contains_point(&frustum, &g3_vec_zero()));
+    check(c, &"frustum excludes behind",
+          !g3_frustum_contains_point(
+              &frustum, &g3_vec(0.0, 0.0, 10.0)));
+    check(c, &"frustum excludes far side",
+          !g3_frustum_contains_point(
+              &frustum, &g3_vec(100.0, 0.0, 0.0)));
+    check(c, &"frustum sphere partial",
+          g3_frustum_intersects_sphere(
+              &frustum, &g3_vec(3.2, 0.0, 0.0), 0.5));
+    check(c, &"frustum bounds cube",
+          g3_frustum_intersects_bounds(&frustum, &bounds));
+    check(c, &"frustum bounds away",
+          !g3_frustum_intersects_bounds(&frustum,
+              &g3_bounds_from_point(&g3_vec(0.0, 0.0, 50.0))));
+    // Ray queries.
+    ref_int(&"ray_sphere_t", milli(g3_ray_sphere(
+        &g3_vec(0.0, 0.0, 5.0), &g3_vec(0.0, 0.0, 0.0 - 1.0),
+        &g3_vec_zero(), 1.0)));
+    check_near(c, &"ray sphere miss", g3_ray_sphere(
+        &g3_vec(0.0, 5.0, 5.0), &g3_vec(0.0, 0.0, 0.0 - 1.0),
+        &g3_vec_zero(), 1.0), 0 - 1000, 0);
+    ref_int(&"ray_bounds_t", milli(g3_ray_bounds(
+        &g3_vec(0.0, 0.0, 5.0), &g3_vec(0.0, 0.0, 0.0 - 1.0),
+        &bounds)));
+    check_near(c, &"ray bounds inside", g3_ray_bounds(
+        &g3_vec_zero(), &g3_vec(1.0, 0.0, 0.0), &bounds), 0, 0);
+    let ground = G3Plane {
+        normal: g3_vec(0.0, 1.0, 0.0), d: 0.0
+    };
+    ref_int(&"ray_plane_t", milli(g3_ray_plane(
+        &g3_vec(0.0, 3.0, 0.0), &g3_vec(0.0, 0.0 - 1.0, 0.0),
+        &ground)));
+    let bary = g3_barycentric(&g3_vec(0.25, 0.25, 0.0),
+                              &g3_vec(0.0, 0.0, 0.0),
+                              &g3_vec(1.0, 0.0, 0.0),
+                              &g3_vec(0.0, 1.0, 0.0));
+    ref_int(&"bary_u", milli(bary.u));
+    ref_int(&"bary_v", milli(bary.v));
+    ref_int(&"bary_w", milli(bary.w));
+    check(c, &"bary inside", bary.inside);
+    // Z-buffer renderer: intersecting triangles. Triangle A is
+    // flat at z=0 (red); triangle B tilts through it (green),
+    // nearer on the left, farther on the right. Painter order
+    // cannot get both halves right; depth buffer must.
+    var cross_mesh = g3_mesh_new();
+    g3_mesh_add_face(&mut cross_mesh, g3_vec(0.0 - 1.5, 0.0 - 1.5, 0.0),
+                     g3_vec(1.5, 0.0 - 1.5, 0.0),
+                     g3_vec(0.0, 1.5, 0.0), GFX_RED);
+    g3_mesh_add_face(&mut cross_mesh, g3_vec(0.0 - 1.5, 0.0 - 1.5, 1.0),
+                     g3_vec(1.5, 0.0 - 1.5, 0.0 - 1.0),
+                     g3_vec(0.0, 1.5, 0.0), GFX_GREEN);
+    var canvas = gfx_canvas_new(64, 64, GFX_BLACK);
+    let drawn = g3_render_depth(&mut canvas, &cross_mesh,
+                                &camera, &g3_vec(0.0, 0.0, 1.0),
+                                false);
+    check_int(c, &"depth drawn", drawn, 2);
+    ref_int(&"depth_px_left", canvas.get_pixel(24, 40));
+    ref_int(&"depth_px_right", canvas.get_pixel(40, 40));
+    check(c, &"depth left is green-ish",
+          gfx_green_of(canvas.get_pixel(24, 40)) > 0);
+    check(c, &"depth right is red-ish",
+          gfx_red_of(canvas.get_pixel(40, 40)) > 0
+              && gfx_green_of(canvas.get_pixel(40, 40)) == 0);
+    // Near-plane clipping: a big triangle with one vertex
+    // behind the camera still draws its visible part (painter
+    // renderer drops it whole).
+    var near_mesh = g3_mesh_new();
+    g3_mesh_add_face(&mut near_mesh, g3_vec(0.0 - 2.0, 0.0 - 2.0, 6.0),
+                     g3_vec(2.0, 0.0 - 2.0, 0.0),
+                     g3_vec(0.0, 2.0, 0.0), GFX_BLUE);
+    var canvas2 = gfx_canvas_new(64, 64, GFX_BLACK);
+    let drawn2 = g3_render_depth(&mut canvas2, &near_mesh,
+                                 &camera, &g3_vec(0.0, 0.0, 1.0),
+                                 false);
+    check(c, &"near clip draws", drawn2 >= 1);
+    var lit = 0;
+    i = 0;
+    while i < 64 * 64 {
+        if canvas2.get_pixel(i % 64, i / 64) != GFX_BLACK {
+            lit = lit + 1;
+        }
+        i = i + 1;
+    }
+    ref_int(&"near_clip_lit", lit);
+    check(c, &"near clip lit pixels", lit > 200);
+    // Backface culling in depth renderer: cube shows 2 tris.
+    var canvas3 = gfx_canvas_new(64, 64, GFX_BLACK);
+    let cube_drawn = g3_render_depth(&mut canvas3, &g3_cube(2.0),
+                                     &camera,
+                                     &g3_vec(0.0, 0.0, 1.0),
+                                     true);
+    check_int(c, &"depth cube front only", cube_drawn, 2);
+    check_int(c, &"depth cube centre red",
+              canvas3.get_pixel(32, 32), GFX_RED);
+}
+
+// ---------------- resource ----------------
+
+fn test_resource(c: &mut Checks) -> Unit {
+    var bundle = resource_new();
+    check(c, &"add text", resource_add_text(
+        &mut bundle, &"ui/title", &"Hello"));
+    check(c, &"add variant ar", resource_add_text(
+        &mut bundle, &"ui/title@ar", &"مرحبا"));
+    check(c, &"add variant ar-eg", resource_add_text(
+        &mut bundle, &"ui/title@ar-EG", &"أهلا"));
+    check(c, &"add binary", resource_add_bytes(
+        &mut bundle, &"img/logo.bin", &[0, 1, 2, 255, 10]));
+    check(c, &"add empty", resource_add_text(
+        &mut bundle, &"empty.txt", &""));
+    // Locale variant fallback chain.
+    check_str(c, &"variant ar-EG",
+              opt_str(resource_get_variant(
+                  &bundle, &"ui/title", &"ar-EG")), &"أهلا");
+    check_str(c, &"variant ar-SA falls to ar",
+              opt_str(resource_get_variant(
+                  &bundle, &"ui/title", &"ar-SA")), &"مرحبا");
+    check_str(c, &"variant fr falls to base",
+              opt_str(resource_get_variant(
+                  &bundle, &"ui/title", &"fr")), &"Hello");
+    check_str(c, &"variant underscore/case normalised",
+              opt_str(resource_get_variant(
+                  &bundle, &"ui/title", &"AR_eg")), &"أهلا");
+    check_str(c, &"variant missing",
+              opt_str(resource_get_variant(
+                  &bundle, &"nope", &"ar")), &"<none>");
+    ref_str(&"variant_name", resource_variant_name(
+        &bundle, &"ui/title", &"ar-SA"));
+    // Serialise: REF whole text for Python format oracle.
+    var small = resource_new();
+    resource_add_text(&mut small, &"a.txt", &"hello");
+    resource_add_bytes(&mut small, &"b.bin", &[0, 255, 10]);
+    resource_add_text(&mut small, &"empty", &"");
+    let serialised = resource_serialize(&small);
+    ref_str(&"bundle_text", replace_newlines(&serialised));
+    ref_str(&"manifest", replace_newlines(
+        &resource_manifest(&small)));
+    ref_str(&"bundle_fingerprint",
+            resource_fingerprint_bundle(&small));
+    // Fingerprint is insertion-order independent.
+    var reordered = resource_new();
+    resource_add_text(&mut reordered, &"empty", &"");
+    resource_add_bytes(&mut reordered, &"b.bin", &[0, 255, 10]);
+    resource_add_text(&mut reordered, &"a.txt", &"hello");
+    check_str(c, &"fingerprint order independent",
+              resource_fingerprint_bundle(&reordered),
+              &resource_fingerprint_bundle(&small));
+    // CRLF-converted bundle still parses (defect fix).
+    var crlf = "";
+    var i = 0;
+    while i < serialised.len() {
+        if serialised.byte_at(i) == 10 {
+            crlf += "\r";
+        }
+        crlf += serialised.slice(i, i + 1);
+        i = i + 1;
+    }
+    check(c, &"crlf bundle parses", resource_parse(&crlf).ok);
+    // Tampered payload rejected.
+    var tampered = resource_copy(&serialised);
+    tampered = tampered.slice(0, 20) + "X"
+        + tampered.slice(21, tampered.len());
+    check(c, &"tampered rejected", !resource_parse(&tampered).ok);
+    // Leading-zero count rejected (canonical form). Rebuild a
+    // bundle whose count line is "03" with a fixed trailer hash
+    // would need the hash; instead check parse_count via a
+    // hand-made header: checksum fails first only if count
+    // parses -- count is checked before the trailer, so a bad
+    // count reports before checksum. Either way: rejected.
+    let leading = "YEVRES1\n03\nEND 03 abc\n";
+    check(c, &"leading zero rejected",
+          !resource_parse(&leading).ok);
+    // Merge atomicity (defect fix): invalid overlay entry must
+    // not delete the base entry.
+    var base = resource_new();
+    resource_add_text(&mut base, &"a.txt", &"original");
+    var overlay = resource_new();
+    overlay.entries.push(ResourceEntry {
+        name: "a.txt", kind: "bogus", data: "evil",
+        sha256: "x"
+    });
+    check_int(c, &"merge invalid changed",
+              resource_merge(&mut base, &overlay), 0);
+    check_str(c, &"merge invalid keeps base",
+              opt_str(resource_get(&base, &"a.txt")),
+              &"original");
+    // Valid merge replaces + adds.
+    var overlay2 = resource_new();
+    resource_add_text(&mut overlay2, &"a.txt", &"updated");
+    resource_add_text(&mut overlay2, &"c.txt", &"new");
+    check_int(c, &"merge valid changed",
+              resource_merge(&mut base, &overlay2), 2);
+    check_str(c, &"merge replaced",
+              opt_str(resource_get(&base, &"a.txt")),
+              &"updated");
+    // Diff with stale fingerprint (defect fix).
+    var older = resource_new();
+    resource_add_text(&mut older, &"f", &"v1");
+    var newer = resource_clone(&older);
+    newer.entries[0].data = "v2-mutated";
+    check_int(c, &"diff changed stale sha",
+              resource_diff_changed(&older, &newer).len(), 1);
+    check(c, &"validate stale sha",
+          resource_validate(&newer).len() > 0);
+    check_str(c, &"serialize invalid is empty",
+              resource_serialize(&newer), &"");
+    check(c, &"serialize_checked none",
+          opt_str(resource_serialize_checked(&newer))
+              == "<none>");
+    check(c, &"validate ok bundle",
+          resource_validate(&small).len() == 0);
+    // Upsert codes + no-loss on rejected replace.
+    var up = resource_new();
+    check_int(c, &"upsert add", resource_upsert(
+        &mut up, &"x", &"text", &"1"), 1);
+    check_int(c, &"upsert replace", resource_upsert(
+        &mut up, &"x", &"binary", &"22"), 2);
+    check_int(c, &"upsert reject", resource_upsert(
+        &mut up, &"x", &"bogus", &"333"), 0);
+    check_str(c, &"upsert kept after reject",
+              opt_str(resource_get(&up, &"x")), &"22");
+    check_str(c, &"upsert kind", resource_kind(&up, &"x"),
+              &"binary");
+    // Rename + clone independence.
+    check(c, &"rename ok",
+          resource_rename(&mut up, &"x", &"y"));
+    check(c, &"rename to existing refused",
+          !resource_rename(&mut up, &"y", &"y"));
+    var cloned = resource_clone(&up);
+    resource_upsert(&mut cloned, &"y", &"text", &"changed");
+    check_str(c, &"clone independent",
+              opt_str(resource_get(&up, &"y")), &"22");
+    // Sorted / prefix / glob / largest / size.
+    var names_bundle = resource_new();
+    resource_add_text(&mut names_bundle, &"img/b.png", &"12345");
+    resource_add_text(&mut names_bundle, &"img/a.png", &"12");
+    resource_add_text(&mut names_bundle, &"doc/readme.md",
+                      &"123");
+    resource_add_text(&mut names_bundle, &"doc/guide.md",
+                      &"1234");
+    let sorted = resource_sorted_names(&names_bundle);
+    check_str(c, &"sorted first", resource_copy(&sorted[0]),
+              &"doc/guide.md");
+    check_str(c, &"sorted last", resource_copy(&sorted[3]),
+              &"img/b.png");
+    check_int(c, &"prefix count", resource_names_with_prefix(
+        &names_bundle, &"img/").len(), 2);
+    check_int(c, &"glob png", resource_names_matching(
+        &names_bundle, &"*.png").len(), 2);
+    check_int(c, &"glob doc md", resource_names_matching(
+        &names_bundle, &"doc/*.md").len(), 2);
+    check_int(c, &"glob question", resource_names_matching(
+        &names_bundle, &"img/?.png").len(), 2);
+    check_str(c, &"largest", resource_largest(&names_bundle),
+              &"img/b.png");
+    check_int(c, &"size_of", resource_size_of(
+        &names_bundle, &"doc/guide.md"), 4);
+    check_int(c, &"size_of missing", resource_size_of(
+        &names_bundle, &"nope"), 0 - 1);
+    // Glob REF bitstring vs Python fnmatch.
+    var glob_bits = "";
+    glob_bits += bit(resource_glob_match(&"*.png", &"a/b.png"));
+    glob_bits += bit(resource_glob_match(&"a?c", &"abc"));
+    glob_bits += bit(resource_glob_match(&"a?c", &"ac"));
+    glob_bits += bit(resource_glob_match(&"a*c", &"abbbc"));
+    glob_bits += bit(resource_glob_match(&"*", &""));
+    glob_bits += bit(resource_glob_match(&"a**b", &"ab"));
+    glob_bits += bit(resource_glob_match(&"*.md", &"x.md.bak"));
+    glob_bits += bit(resource_glob_match(
+        &"img/*.png", &"img/sub/a.png"));
+    ref_str(&"glob_bits", glob_bits);
+    // Safe-path predicate + extract_all.
+    check(c, &"safe flat", resource_name_safe_path(&"a.txt"));
+    check(c, &"safe nested",
+          resource_name_safe_path(&"dir/a.txt"));
+    check(c, &"unsafe dotdot",
+          !resource_name_safe_path(&"../evil"));
+    check(c, &"unsafe nested dotdot",
+          !resource_name_safe_path(&"dir/../../evil"));
+    check(c, &"unsafe absolute",
+          !resource_name_safe_path(&"/etc/passwd"));
+    check(c, &"unsafe backslash",
+          !resource_name_safe_path(&"dir\\evil"));
+    check(c, &"unsafe empty component",
+          !resource_name_safe_path(&"dir//a.txt"));
+    var extract_bundle = resource_new();
+    resource_add_text(&mut extract_bundle, &"w7_a.txt",
+                      &"alpha");
+    resource_add_bytes(&mut extract_bundle, &"w7_b.bin",
+                       &[0, 1, 255]);
+    let extracted = resource_extract_all(&extract_bundle,
+                                         &"target");
+    check_int(c, &"extract written", extracted.written, 2);
+    check_str(c, &"extract no error", extracted.error, &"");
+    // Unsafe bundle writes nothing (validated up front).
+    var evil = resource_new();
+    resource_add_text(&mut evil, &"w7_c.txt", &"should not land");
+    evil.entries.push(ResourceEntry {
+        name: "../w7_evil.txt", kind: "text", data: "x",
+        sha256: sha256_hex(&"x")
+    });
+    let evil_result = resource_extract_all(&evil, &"target");
+    check_int(c, &"evil extract written", evil_result.written,
+              0);
+    check(c, &"evil extract error", evil_result.error.len() > 0);
+    // NUL in name rejected on add.
+    var nul_name = "a";
+    nul_name += resource_byte_string(0);
+    nul_name += "b";
+    var nul_bundle = resource_new();
+    check(c, &"nul name rejected", !resource_add_text(
+        &mut nul_bundle, &nul_name, &"x"));
+}
+
+// ---------------- plugin ----------------
+
+fn greet_handler(argument: String) -> String {
+    return "hello " + argument;
+}
+fn shout_handler(argument: String) -> String {
+    return argument + "!";
+}
+fn plugin_source(name: &String, version: &String,
+                 extra: String) -> String {
+    var src = "// @plugin name=";
+    src += name;
+    src += " version=";
+    src += version;
+    src += "\n";
+    src += &extra;
+    return src;
+}
+
+fn test_plugin(c: &mut Checks) -> Unit {
+    // Semver validity REF vs official semver.org regex.
+    var valid_bits = "";
+    valid_bits += bit(plugin_version_valid(&"1.2.3"));
+    valid_bits += bit(plugin_version_valid(&"0.0.0"));
+    valid_bits += bit(plugin_version_valid(&"1.0.0-alpha"));
+    valid_bits += bit(plugin_version_valid(
+        &"1.0.0-alpha.1+build.5"));
+    valid_bits += bit(plugin_version_valid(&"01.2.3"));
+    valid_bits += bit(plugin_version_valid(&"1.02.3"));
+    valid_bits += bit(plugin_version_valid(&"1.2"));
+    valid_bits += bit(plugin_version_valid(&"1.2.3.4"));
+    valid_bits += bit(plugin_version_valid(&"1.2.3-01"));
+    valid_bits += bit(plugin_version_valid(&"1.2.3-"));
+    valid_bits += bit(plugin_version_valid(&"1.2.3+"));
+    valid_bits += bit(plugin_version_valid(&"v1.2.3"));
+    valid_bits += bit(plugin_version_valid(
+        &"99999999999999999999.0.0"));
+    valid_bits += bit(plugin_version_valid(&"1.2.3-rc.1+build"));
+    ref_str(&"semver_valid_bits", valid_bits);
+    // semver.org section 11 precedence chain.
+    let chain: List<String> = [
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta",
+        "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+        "1.0.0-rc.1", "1.0.0"
+    ];
+    var chain_ok = true;
+    var i = 0;
+    while i + 1 < chain.len() {
+        if plugin_version_compare(&chain[i], &chain[i + 1])
+            != 0 - 1 {
+            chain_ok = false;
+        }
+        if plugin_version_compare(&chain[i + 1], &chain[i]) != 1 {
+            chain_ok = false;
+        }
+        i = i + 1;
+    }
+    check(c, &"semver precedence chain", chain_ok);
+    check_int(c, &"build metadata ignored",
+              plugin_version_compare(&"1.2.3+build1",
+                                     &"1.2.3+build2"), 0);
+    check_int(c, &"compare malformed",
+              plugin_version_compare(&"1.2", &"1.2.3"), 2);
+    // npm range satisfaction table (expected values in the
+    // check script, from npm's documented range semantics).
+    let cases: List<String> = [
+        "1.2.3|^1.2.3", "1.9.9|^1.2.3", "2.0.0|^1.2.3",
+        "1.2.2|^1.2.3", "0.2.5|^0.2.3", "0.3.0|^0.2.3",
+        "0.0.3|^0.0.3", "0.0.4|^0.0.3", "1.2.9|~1.2.3",
+        "1.3.0|~1.2.3", "1.2.0|~1.2", "1.3.0|~1.2",
+        "1.9.0|~1", "2.0.0|~1", "1.2.3|1.2.x", "1.3.0|1.2.x",
+        "1.5.0|1.x", "2.0.0|1.x", "3.4.5|*", "1.2.3|>=1.2.1",
+        "1.2.0|>=1.2.1", "1.2.3|<2.0.0", "2.0.0|<2.0.0",
+        "1.5.0|>=1.2.3 <2.0.0", "2.5.0|>=1.2.3 <2.0.0",
+        "1.5.0|1.2.3 - 2.3.4", "2.3.4|1.2.3 - 2.3.4",
+        "2.3.5|1.2.3 - 2.3.4", "1.2.0|1.2 - 2.3",
+        "2.3.9|1.2 - 2.3", "2.4.0|1.2 - 2.3",
+        "1.5.0|^1.0.0 || ^2.0.0", "2.5.0|^1.0.0 || ^2.0.0",
+        "3.0.0|^1.0.0 || ^2.0.0", "1.2.3|=1.2.3",
+        "1.2.4|=1.2.3", "1.3.0|>1.2", "1.2.9|>1.2",
+        "1.2.9|<=1.2", "1.3.0|<=1.2", "1.1.9|<1.2",
+        "1.2.0|<1.2", "2.0.0-alpha|^1.2.3",
+        "1.5.0-beta|^1.2.3", "1.2.3-beta|^1.2.3-alpha",
+        "1.2.4-beta|^1.2.3-alpha", "1.0.0-alpha|*",
+        "1.0.0-alpha|>=1.0.0-alpha", "0.2.3|^0.2",
+        "0.3.0|^0.2", "0.0.5|^0.0", "0.1.0|^0.0",
+        "1.2.3|", "1.2.3|1.2.3 - 1.2.3"
+    ];
+    var sat_bits = "";
+    i = 0;
+    while i < cases.len() {
+        let at = plugin_index_of_byte(&cases[i], 124);
+        let version = cases[i].slice(0, at);
+        let range = cases[i].slice(at + 1, cases[i].len());
+        sat_bits += bit(plugin_version_satisfies(&version,
+                                                 &range));
+        i = i + 1;
+    }
+    ref_str(&"range_sat_bits", sat_bits);
+    var range_valid_bits = "";
+    range_valid_bits += bit(plugin_range_valid(&"^1.2.3"));
+    range_valid_bits += bit(plugin_range_valid(&">=1.2.3 <2.0.0"));
+    range_valid_bits += bit(plugin_range_valid(&"1.2.3 - 2.3.4"));
+    range_valid_bits += bit(plugin_range_valid(&""));
+    range_valid_bits += bit(plugin_range_valid(&">*"));
+    range_valid_bits += bit(plugin_range_valid(&"banana"));
+    range_valid_bits += bit(plugin_range_valid(&"^01.2.3"));
+    range_valid_bits += bit(plugin_range_valid(&"1.2.3 ||"));
+    range_valid_bits += bit(plugin_range_valid(&"~1.2.3-beta.2"));
+    ref_str(&"range_valid_bits", range_valid_bits);
+    // Manifest defect fixes.
+    let dup_field = "// @plugin name=aaa name=bbb version=1.0.0\n"
+        + "// @capability cap1\n// @entry main1\n"
+        + "fn main1(x: String) -> String { return x; }\n";
+    check(c, &"duplicate name field refused",
+          !plugin_parse_manifest(&dup_field).valid);
+    let comment_entry = "// @plugin name=aaa version=1.0.0\n"
+        + "// @capability cap1\n// @entry main1\n"
+        + "// fn main1( only in a comment\n";
+    check(c, &"comment-only entry refused",
+          !plugin_parse_manifest(&comment_entry).valid);
+    let longer_entry = "// @plugin name=aaa version=1.0.0\n"
+        + "// @capability cap1\n// @entry main1\n"
+        + "fn main1_extra(x: String) -> String { return x; }\n";
+    check(c, &"longer identifier entry refused",
+          !plugin_parse_manifest(&longer_entry).valid);
+    let leading_zero = "// @plugin name=aaa version=01.0.0\n"
+        + "// @capability cap1\n// @entry main1\n"
+        + "fn main1(x: String) -> String { return x; }\n";
+    check(c, &"leading zero version refused",
+          !plugin_parse_manifest(&leading_zero).valid);
+    // Registry with dependencies, permissions, quota.
+    var reg = plugin_registry_new(
+        &["log", "storage-read", "storage-write"], 3);
+    let greeter = plugin_source(&"greeter", &"1.2.0",
+        "// @capability greet\n// @permission log\n"
+        + "// @permission storage-write\n// @entry greet_main\n"
+        + "fn greet_main(x: String) -> String { return x; }\n");
+    check(c, &"load greeter", plugin_load(&mut reg, &greeter).ok);
+    let app = plugin_source(&"app", &"0.1.0",
+        "// @capability run-app\n// @depends greet@^1.0.0\n"
+        + "// @entry app_main\n"
+        + "fn app_main(x: String) -> String { return x; }\n");
+    check(c, &"load app", plugin_load(&mut reg, &app).ok);
+    check(c, &"app dependencies met",
+          plugin_dependencies_met(&reg, &"app"));
+    check_int(c, &"dependents of greeter",
+              plugin_dependents(&reg, &"greeter").len(), 1);
+    let order = plugin_load_order(&reg);
+    check_int(c, &"load order len", order.len(), 2);
+    check_str(c, &"load order first",
+              resource_copy(&order[0]), &"greeter");
+    // Permission implication + grant/revoke bounds.
+    check(c, &"storage-write implies read",
+          plugin_has_permission(&reg, &"greeter",
+                                &"storage-read"));
+    check(c, &"revoke write",
+          plugin_revoke_permission(&mut reg, &"greeter",
+                                   &"storage-write"));
+    check(c, &"read gone after revoke",
+          !plugin_has_permission(&reg, &"greeter",
+                                 &"storage-read"));
+    check(c, &"grant back requested",
+          plugin_grant_permission(&mut reg, &"greeter",
+                                  &"storage-write"));
+    check(c, &"grant unrequested refused",
+          !plugin_grant_permission(&mut reg, &"greeter",
+                                   &"network"));
+    // Calls + per-capability accounting + quota.
+    check(c, &"register handler",
+          plugin_register_handler(&mut reg, &"greet"));
+    let call1 = plugin_call(&mut reg, &"greet", &"world",
+                            greet_handler);
+    check(c, &"call ok", call1.ok);
+    check_str(c, &"call output", call1.output, &"hello world");
+    check_int(c, &"capability calls",
+              plugin_capability_calls(&reg, &"greet"), 1);
+    check_int(c, &"calls remaining",
+              plugin_calls_remaining(&reg, &"greeter"), 2);
+    plugin_call(&mut reg, &"greet", &"a", greet_handler);
+    plugin_call(&mut reg, &"greet", &"b", greet_handler);
+    let call4 = plugin_call(&mut reg, &"greet", &"c",
+                            greet_handler);
+    check(c, &"quota exhausted", !call4.ok);
+    check(c, &"reset calls",
+          plugin_reset_calls(&mut reg, &"greeter"));
+    check_int(c, &"remaining after reset",
+              plugin_calls_remaining(&reg, &"greeter"), 3);
+    // Upgrade: newer version, dropped capability loses handler,
+    // kept capability keeps it; downgrade refused.
+    let greeter2 = plugin_source(&"greeter", &"1.3.0",
+        "// @capability greet\n// @capability shout\n"
+        + "// @permission log\n// @entry greet_main\n"
+        + "fn greet_main(x: String) -> String { return x; }\n");
+    check(c, &"upgrade ok",
+          plugin_upgrade(&mut reg, &greeter2).ok);
+    check_str(c, &"version after upgrade",
+              plugin_version_of(&reg, &"greeter"), &"1.3.0");
+    check(c, &"app still satisfied after upgrade",
+          plugin_dependencies_met(&reg, &"app"));
+    check(c, &"register shout",
+          plugin_register_handler(&mut reg, &"shout"));
+    let greeter3 = plugin_source(&"greeter", &"2.0.0",
+        "// @capability greet\n// @permission log\n"
+        + "// @entry greet_main\n"
+        + "fn greet_main(x: String) -> String { return x; }\n");
+    check(c, &"upgrade 2.0 ok",
+          plugin_upgrade(&mut reg, &greeter3).ok);
+    check(c, &"app broken by major upgrade",
+          !plugin_dependencies_met(&reg, &"app"));
+    check_int(c, &"unmet count",
+              plugin_unmet_dependencies(&reg, &"app").len(), 1);
+    let shout_call = plugin_call(&mut reg, &"shout", &"hi",
+                                 shout_handler);
+    check(c, &"dropped capability call refused",
+          !shout_call.ok);
+    check(c, &"downgrade refused",
+          !plugin_upgrade(&mut reg, &greeter2).ok);
+    check_str(c, &"version unchanged after refused downgrade",
+              plugin_version_of(&reg, &"greeter"), &"2.0.0");
+    // Cycle detection.
+    var reg2 = plugin_registry_new(&["log"], 0);
+    let cyc_a = plugin_source(&"cyc-a", &"1.0.0",
+        "// @capability cap-a\n// @depends cap-b@^1.0.0\n"
+        + "// @entry a_main\n"
+        + "fn a_main(x: String) -> String { return x; }\n");
+    let cyc_b = plugin_source(&"cyc-b", &"1.0.0",
+        "// @capability cap-b\n// @depends cap-a@^1.0.0\n"
+        + "// @entry b_main\n"
+        + "fn b_main(x: String) -> String { return x; }\n");
+    plugin_load(&mut reg2, &cyc_a);
+    plugin_load(&mut reg2, &cyc_b);
+    check_int(c, &"cycle load order empty",
+              plugin_load_order(&reg2).len(), 0);
+    check_int(c, &"cycle members",
+              plugin_cycle_members(&reg2).len(), 2);
+    // Snapshot REF for exact-text oracle.
+    ref_str(&"snapshot", replace_newlines(
+        &plugin_snapshot(&reg)));
+}
+
+fn main() -> Int {
+    var g = Checks { passed: 0, failed: 0 };
+    test_graphics(&mut g);
+    print("graphics3d checks: ");
+    print(g.passed);
+    print(" passed, ");
+    print(g.failed);
+    println(" failed");
+    var r = Checks { passed: 0, failed: 0 };
+    test_resource(&mut r);
+    print("resource checks: ");
+    print(r.passed);
+    print(" passed, ");
+    print(r.failed);
+    println(" failed");
+    var p = Checks { passed: 0, failed: 0 };
+    test_plugin(&mut p);
+    print("plugin checks: ");
+    print(p.passed);
+    print(" passed, ");
+    print(p.failed);
+    println(" failed");
+    if g.failed + r.failed + p.failed == 0 {
+        println("ENGINES7 TEST PASSED");
+        return 0;
+    }
+    println("ENGINES7 TEST FAILED");
+    return 1;
+}
