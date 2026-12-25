@@ -1,0 +1,31 @@
+// Localization + time, as an outside developer would use them:
+// Arabic (ar-EG) and English (en-US) number/currency/date
+// formatting from embedded CLDR data (105 locales), CLDR plural
+// categories, RTL detection, and the embedded IANA time-zone
+// database (498 zones) resolving Africa/Cairo's offset.
+//
+// Build: yevc build examples/localization_time.yev -o lt && ./lt
+import "../std/localization.yev";
+import "../std/time.yev";
+
+fn main() -> Int {
+    let ar = "ar-EG";
+    let en = "en-US";
+    println(loc_format_int(&ar, 1234567));
+    println(loc_format_int(&en, 1234567));
+    println(loc_format_currency(&ar, 125050, &"ج.م."));
+    println(loc_format_date(&ar, 2026, 12, 25, 1));
+    println(loc_plural_category_name(loc_plural_category(&ar, 3)));
+    println(loc_supported_locales().len());
+    println(loc_is_rtl_locale(&ar));
+    println(time_zone_names().len());
+    println(time_tzdata_version());
+    match time_zone_iana(&"Africa/Cairo") {
+        Some(zone) => {
+            let info = time_zone_offset_at_seconds(&zone, 1767225600);
+            println(time_format_offset(info.offset_seconds));
+        },
+        None => println("unknown zone")
+    };
+    return 0;
+}

@@ -537,13 +537,36 @@ yev_rt_exit:
     jmp exit@PLT
     .globl yev_rt_arg_count
 yev_rt_arg_count:
-    xor eax, eax
+    mov rax, [rip + yev_argc]
     ret
     .globl yev_rt_arg
 yev_rt_arg:
+    push rbx
+    cmp rdi, 0
+    jl .Larg_empty
+    cmp rdi, [rip + yev_argc]
+    jge .Larg_empty
+    mov rax, [rip + yev_argv]
+    test rax, rax
+    jz .Larg_empty
+    mov rbx, [rax + rdi * 8]
+    xor esi, esi
+.Larg_len:
+    cmp byte ptr [rbx + rsi], 0
+    je .Larg_make
+    inc rsi
+    jmp .Larg_len
+.Larg_make:
+    mov rdi, rbx
+    call yev_rt_string_from
+    pop rbx
+    ret
+.Larg_empty:
     lea rdi, [rip + .Lstr_empty2]
     xor esi, esi
-    jmp yev_rt_string_from
+    call yev_rt_string_from
+    pop rbx
+    ret
     .globl yev_rt_string_byte_at
 yev_rt_string_byte_at:
     cmp rsi, 0
@@ -1303,6 +1326,27 @@ yev_rt_time_ms:
     add rsp, 24
     ret
 
+    .globl yev_rt_monotonic_ms
+yev_rt_monotonic_ms:
+    # CLOCK_MONOTONIC (1): never jumps with wall-clock changes;
+    # only differences are meaningful (yev.time separation).
+    sub rsp, 24
+    mov rax, 228
+    mov edi, 1
+    mov rsi, rsp
+    syscall
+    mov rax, [rsp]
+    mov rcx, 1000
+    imul rax, rcx
+    mov rcx, rax
+    mov rax, [rsp + 8]
+    xor edx, edx
+    mov r8, 1000000
+    div r8
+    add rax, rcx
+    add rsp, 24
+    ret
+
     .globl yev_rt_os_random
 yev_rt_os_random:
     # rdi = n -> String of n bytes from the OS CSPRNG
@@ -1360,7 +1404,7 @@ yev_rt_os_random:
 yev_rt_sleep_ms:
     test rdi, rdi
     jle .Lw4_sleep_done
-    sub rsp, 24
+    sub rsp, 40
     mov rax, rdi
     xor edx, edx
     mov rcx, 1000
@@ -1370,11 +1414,20 @@ yev_rt_sleep_ms:
     mov rcx, 1000
     imul rdx, rcx
     mov [rsp + 8], rdx
+    lea rsi, [rsp + 16]
+.Lw4_sleep_again:
     mov rax, 35
     mov rdi, rsp
-    xor esi, esi
     syscall
-    add rsp, 24
+    cmp rax, -4
+    jne .Lw4_sleep_out
+    mov rax, [rsp + 16]
+    mov [rsp], rax
+    mov rax, [rsp + 24]
+    mov [rsp + 8], rax
+    jmp .Lw4_sleep_again
+.Lw4_sleep_out:
+    add rsp, 40
 .Lw4_sleep_done:
     xor eax, eax
     ret
@@ -10013,4 +10066,816 @@ yev_rt_remove_dir:
     test rax, rax
     sete al
     movzx eax, al
+    ret
+
+# ---- yev.io (spec 20.6) errno-typed file operations ----
+# Unlike the legacy Bool file builtins above, these report the
+# positive OS errno (0 on success) so std/io.yev can build a
+# typed IoError. Shared verbatim by the syscall and libc x86-64
+# runtimes (same pattern as the wave-11/12 blocks).
+
+# io_read_file: rdi=&String path -> Result<String, Int errno>.
+# Reads until EOF (works for /proc); a directory fails EISDIR.
+    .globl yev_rt_io_read_file
+yev_rt_io_read_file:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rax, 2
+    mov rdi, [rdi]
+    mov rsi, 524288
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lio_rf_err
+    mov r12, rax
+    mov edi, 4096
+    call yev_rt_alloc_zero
+    mov r13, rax
+    xor r14d, r14d
+    mov r15, 4096
+.Lio_rf_loop:
+    cmp r14, r15
+    jb .Lio_rf_read
+    mov rdi, r15
+    shl rdi, 1
+    call yev_rt_alloc_zero
+    mov rdi, rax
+    mov rsi, r13
+    mov rdx, r14
+    push rax
+    call yev_rt_memcpy
+    pop rax
+    mov rdi, r13
+    mov r13, rax
+    shl r15, 1
+    call yev_rt_free
+.Lio_rf_read:
+    mov rax, 0
+    mov rdi, r12
+    lea rsi, [r13 + r14]
+    mov rdx, r15
+    sub rdx, r14
+    syscall
+    cmp rax, -4
+    je .Lio_rf_read
+    test rax, rax
+    js .Lio_rf_close_err
+    jz .Lio_rf_eof
+    add r14, rax
+    jmp .Lio_rf_loop
+.Lio_rf_eof:
+    mov rax, 3
+    mov rdi, r12
+    syscall
+    mov edi, 24
+    call yev_rt_alloc_zero
+    mov [rax], r13
+    mov [rax + 8], r14
+    mov [rax + 16], r15
+    mov rbx, rax
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 0
+    mov [rax + 8], rbx
+    jmp .Lio_rf_ret
+.Lio_rf_close_err:
+    mov rbx, rax
+    mov rax, 3
+    mov rdi, r12
+    syscall
+    mov rax, rbx
+.Lio_rf_err:
+    neg rax
+    mov rbx, rax
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 1
+    mov [rax + 8], rbx
+.Lio_rf_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# io_write_file / io_append_file: rdi=&String path,
+# rsi=&String contents -> Int errno (0 on success). Create mode
+# 0644 & umask; write and close errors are reported, never a
+# silent short write.
+    .globl yev_rt_io_write_file
+yev_rt_io_write_file:
+    mov edx, 577
+    jmp yev_io_write_common
+    .globl yev_rt_io_append_file
+yev_rt_io_append_file:
+    mov edx, 1089
+    jmp yev_io_write_common
+yev_io_write_common:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rsi
+    mov rsi, rdx
+    or rsi, 524288
+    mov rdi, [rdi]
+    mov rdx, 420
+    mov rax, 2
+    syscall
+    test rax, rax
+    js .Lio_wf_open_err
+    mov r12, rax
+    mov r14, [rbx]
+    mov r15, [rbx + 8]
+    xor r13d, r13d
+.Lio_wf_loop:
+    test r15, r15
+    jz .Lio_wf_close
+    mov rax, 1
+    mov rdi, r12
+    mov rsi, r14
+    mov rdx, r15
+    syscall
+    cmp rax, -4
+    je .Lio_wf_loop
+    test rax, rax
+    jg .Lio_wf_advance
+    test rax, rax
+    jz .Lio_wf_eio
+    neg rax
+    mov r13, rax
+    jmp .Lio_wf_close
+.Lio_wf_eio:
+    mov r13, 5
+    jmp .Lio_wf_close
+.Lio_wf_advance:
+    add r14, rax
+    sub r15, rax
+    jmp .Lio_wf_loop
+.Lio_wf_close:
+    mov rax, 3
+    mov rdi, r12
+    syscall
+    test r13, r13
+    jnz .Lio_wf_ret_errno
+    test rax, rax
+    jz .Lio_wf_ret_errno
+    neg rax
+    mov r13, rax
+.Lio_wf_ret_errno:
+    mov rax, r13
+    jmp .Lio_wf_ret
+.Lio_wf_open_err:
+    neg rax
+.Lio_wf_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# io_copy_file: rdi=&String source, rsi=&String target -> Int
+# errno. Follows a source symlink; a directory source or target
+# is EISDIR; copying a file onto itself (same device+inode,
+# checked before truncating) is EINVAL and leaves it intact.
+# The target gets the source permission bits (shutil.copy
+# semantics); timestamps are not preserved. A failed copy may
+# leave a partial target, as with shutil.copy.
+    .globl yev_rt_io_copy_file
+yev_rt_io_copy_file:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 320
+    mov rbx, rdi
+    mov r12, rsi
+    xor r15d, r15d
+    mov rax, 4
+    mov rdi, [rbx]
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .Lio_cp_err_ret
+    mov eax, [rsp + 24]
+    and eax, 61440
+    cmp eax, 16384
+    je .Lio_cp_eisdir
+    mov rax, 2
+    mov rdi, [rbx]
+    mov rsi, 524288
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lio_cp_err_ret
+    mov r13, rax
+    mov rax, 5
+    mov rdi, r13
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .Lio_cp_src_err
+    mov eax, [rsp + 24]
+    and eax, 4095
+    mov [rsp + 296], rax
+    mov rax, 2
+    mov rdi, [r12]
+    mov rsi, 524353
+    mov rdx, 438
+    syscall
+    test rax, rax
+    js .Lio_cp_src_err
+    mov r14, rax
+    mov rax, 5
+    mov rdi, r14
+    lea rsi, [rsp + 144]
+    syscall
+    test rax, rax
+    js .Lio_cp_both_err
+    mov rax, [rsp]
+    cmp rax, [rsp + 144]
+    jne .Lio_cp_truncate
+    mov rax, [rsp + 8]
+    cmp rax, [rsp + 152]
+    je .Lio_cp_same
+.Lio_cp_truncate:
+    mov rax, 77
+    mov rdi, r14
+    xor esi, esi
+    syscall
+    test rax, rax
+    js .Lio_cp_both_err
+    mov edi, 32768
+    call yev_rt_alloc_zero
+    mov [rsp + 288], rax
+.Lio_cp_loop:
+    mov rax, 0
+    mov rdi, r13
+    mov rsi, [rsp + 288]
+    mov rdx, 32768
+    syscall
+    cmp rax, -4
+    je .Lio_cp_loop
+    test rax, rax
+    js .Lio_cp_loop_err
+    jz .Lio_cp_chmod
+    mov [rsp + 304], rax
+    mov qword ptr [rsp + 312], 0
+.Lio_cp_write:
+    mov rax, [rsp + 312]
+    cmp rax, [rsp + 304]
+    jae .Lio_cp_loop
+    mov rax, 1
+    mov rdi, r14
+    mov rsi, [rsp + 288]
+    add rsi, [rsp + 312]
+    mov rdx, [rsp + 304]
+    sub rdx, [rsp + 312]
+    syscall
+    cmp rax, -4
+    je .Lio_cp_write
+    test rax, rax
+    jg .Lio_cp_wrote
+    test rax, rax
+    jz .Lio_cp_weio
+    neg rax
+    mov r15, rax
+    jmp .Lio_cp_close
+.Lio_cp_weio:
+    mov r15, 5
+    jmp .Lio_cp_close
+.Lio_cp_wrote:
+    add [rsp + 312], rax
+    jmp .Lio_cp_write
+.Lio_cp_loop_err:
+    neg rax
+    mov r15, rax
+    jmp .Lio_cp_close
+.Lio_cp_chmod:
+    mov rax, 91
+    mov rdi, r14
+    mov rsi, [rsp + 296]
+    syscall
+    test rax, rax
+    jz .Lio_cp_close
+    neg rax
+    mov r15, rax
+.Lio_cp_close:
+    mov rax, 3
+    mov rdi, r14
+    syscall
+    test r15, r15
+    jnz .Lio_cp_close_src
+    test rax, rax
+    jz .Lio_cp_close_src
+    neg rax
+    mov r15, rax
+.Lio_cp_close_src:
+    mov rax, 3
+    mov rdi, r13
+    syscall
+    mov rax, r15
+    jmp .Lio_cp_ret
+.Lio_cp_same:
+    mov r15, 22
+    jmp .Lio_cp_close
+.Lio_cp_both_err:
+    neg rax
+    mov r15, rax
+    jmp .Lio_cp_close
+.Lio_cp_src_err:
+    neg rax
+    mov r15, rax
+    mov rax, 3
+    mov rdi, r13
+    syscall
+    mov rax, r15
+    jmp .Lio_cp_ret
+.Lio_cp_eisdir:
+    mov rax, 21
+    jmp .Lio_cp_ret
+.Lio_cp_err_ret:
+    neg rax
+.Lio_cp_ret:
+    add rsp, 320
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# io_rename: rdi=&String old, rsi=&String new -> Int errno.
+# rename(2): atomic replace within one filesystem; EXDEV across
+# filesystems (std/io.yev move falls back to copy+delete).
+    .globl yev_rt_io_rename
+yev_rt_io_rename:
+    mov rax, 82
+    mov rdi, [rdi]
+    mov rsi, [rsi]
+    syscall
+    test rax, rax
+    jz .Lio_zero
+    neg rax
+    ret
+# io_remove: rdi=&String path -> Int errno (unlink; a directory
+# is EISDIR, a symlink itself is removed, never its target).
+    .globl yev_rt_io_remove
+yev_rt_io_remove:
+    mov rax, 87
+    mov rdi, [rdi]
+    syscall
+    test rax, rax
+    jz .Lio_zero
+    neg rax
+    ret
+# io_mkdir: rdi=&String path -> Int errno. One level, mode
+# 0777 & umask; EEXIST when anything is already there (unlike
+# legacy make_dir, which reports success for an existing dir).
+    .globl yev_rt_io_mkdir
+yev_rt_io_mkdir:
+    mov rax, 83
+    mov rdi, [rdi]
+    mov rsi, 511
+    syscall
+    test rax, rax
+    jz .Lio_zero
+    neg rax
+    ret
+# io_rmdir: rdi=&String path -> Int errno (one empty directory;
+# ENOTEMPTY when it still has entries).
+    .globl yev_rt_io_rmdir
+yev_rt_io_rmdir:
+    mov rax, 84
+    mov rdi, [rdi]
+    syscall
+    test rax, rax
+    jz .Lio_zero
+    neg rax
+    ret
+.Lio_zero:
+    xor eax, eax
+    ret
+
+# io_list_dir: rdi=&String path -> Result<List<String>, Int
+# errno>. Entry names only (no "." or ".."), in OS order;
+# std/io.yev list sorts and attaches FileInfo metadata.
+    .globl yev_rt_io_list_dir
+yev_rt_io_list_dir:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32
+    mov rax, 2
+    mov rdi, [rdi]
+    mov rsi, 589824
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lio_ld_err
+    mov rbx, rax
+    call yev_rt_list_new
+    mov r12, rax
+    mov edi, 32768
+    call yev_rt_alloc_zero
+    mov r13, rax
+.Lio_ld_read:
+    mov rax, 217
+    mov rdi, rbx
+    mov rsi, r13
+    mov rdx, 32768
+    syscall
+    cmp rax, -4
+    je .Lio_ld_read
+    test rax, rax
+    js .Lio_ld_close_err
+    jz .Lio_ld_done
+    mov [rsp], rax
+    mov qword ptr [rsp + 8], 0
+.Lio_ld_entry:
+    mov rax, [rsp + 8]
+    cmp rax, [rsp]
+    jae .Lio_ld_read
+    lea rax, [r13 + rax]
+    movzx ecx, byte ptr [rax + 16]
+    movzx edx, byte ptr [rax + 17]
+    shl edx, 8
+    or ecx, edx
+    test ecx, ecx
+    jz .Lio_ld_close_eio
+    add [rsp + 8], rcx
+    lea rdi, [rax + 19]
+    cmp byte ptr [rdi], 46
+    jne .Lio_ld_name
+    cmp byte ptr [rdi + 1], 0
+    je .Lio_ld_entry
+    cmp byte ptr [rdi + 1], 46
+    jne .Lio_ld_name
+    cmp byte ptr [rdi + 2], 0
+    je .Lio_ld_entry
+.Lio_ld_name:
+    xor esi, esi
+.Lio_ld_len:
+    cmp byte ptr [rdi + rsi], 0
+    je .Lio_ld_push
+    inc rsi
+    jmp .Lio_ld_len
+.Lio_ld_push:
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, r12
+    call yev_rt_list_push
+    jmp .Lio_ld_entry
+.Lio_ld_done:
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 0
+    mov [rax + 8], r12
+    jmp .Lio_ld_ret
+.Lio_ld_close_eio:
+    mov rax, -5
+.Lio_ld_close_err:
+    mov r12, rax
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+    mov rax, r12
+.Lio_ld_err:
+    neg rax
+    mov rbx, rax
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 1
+    mov [rax + 8], rbx
+.Lio_ld_ret:
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# io_stat: rdi=&String path, rsi=follow Bool -> List<Int>
+# [errno, kind, size, modified_ms, permissions, device, inode].
+# kind: 0=file, 1=directory, 2=symlink, 3=other. On error the
+# remaining fields are 0. modified_ms is Unix epoch millis
+# (may be negative for pre-1970 timestamps).
+    .globl yev_rt_io_stat
+yev_rt_io_stat:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 160
+    mov rbx, rdi
+    mov r12, rsi
+    call yev_rt_list_new
+    mov [rsp + 144], rax
+    mov rax, 6
+    test r12, r12
+    jz .Lio_st_call
+    mov rax, 4
+.Lio_st_call:
+    mov rdi, [rbx]
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .Lio_st_err
+    mov rdi, [rsp + 144]
+    xor esi, esi
+    call yev_rt_list_push
+    mov eax, [rsp + 24]
+    and eax, 61440
+    cmp eax, 32768
+    je .Lio_st_file
+    cmp eax, 16384
+    je .Lio_st_dir
+    cmp eax, 40960
+    je .Lio_st_link
+    mov r13, 3
+    jmp .Lio_st_kind
+.Lio_st_file:
+    xor r13d, r13d
+    jmp .Lio_st_kind
+.Lio_st_dir:
+    mov r13, 1
+    jmp .Lio_st_kind
+.Lio_st_link:
+    mov r13, 2
+.Lio_st_kind:
+    mov rdi, [rsp + 144]
+    mov rsi, r13
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 48]
+    call yev_rt_list_push
+    mov rax, [rsp + 88]
+    mov rcx, 1000
+    imul rax, rcx
+    mov r13, rax
+    mov rax, [rsp + 96]
+    xor edx, edx
+    mov rcx, 1000000
+    div rcx
+    add r13, rax
+    mov rdi, [rsp + 144]
+    mov rsi, r13
+    call yev_rt_list_push
+    mov eax, [rsp + 24]
+    and eax, 4095
+    mov r13, rax
+    mov rdi, [rsp + 144]
+    mov rsi, r13
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 8]
+    call yev_rt_list_push
+    jmp .Lio_st_ret
+.Lio_st_err:
+    neg rax
+    mov r13, rax
+    mov rdi, [rsp + 144]
+    mov rsi, r13
+    call yev_rt_list_push
+    mov r13, 6
+.Lio_st_zeros:
+    mov rdi, [rsp + 144]
+    xor esi, esi
+    call yev_rt_list_push
+    dec r13
+    jnz .Lio_st_zeros
+.Lio_st_ret:
+    mov rax, [rsp + 144]
+    add rsp, 160
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# io_watch_open: rdi=&String path -> Int handle (>= 0) or the
+# negative errno. inotify on the path (following symlinks):
+# modify/attrib/close-write/move/create/delete events for a
+# directory's entries, and the same plus delete-self/move-self
+# for the path itself. The kernel queues events; a full queue
+# yields an IN_Q_OVERFLOW (mask 16384) record.
+    .globl yev_rt_io_watch_open
+yev_rt_io_watch_open:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov rax, 294
+    mov rdi, 526336
+    syscall
+    test rax, rax
+    js .Lio_wo_ret
+    mov r12, rax
+    mov rax, 254
+    mov rdi, r12
+    mov rsi, [rbx]
+    mov rdx, 4046
+    syscall
+    test rax, rax
+    jns .Lio_wo_ok
+    mov rbx, rax
+    mov rax, 3
+    mov rdi, r12
+    syscall
+    mov rax, rbx
+    jmp .Lio_wo_ret
+.Lio_wo_ok:
+    mov rax, r12
+.Lio_wo_ret:
+    pop r12
+    pop rbx
+    ret
+
+# io_watch_close: rdi=handle -> Bool.
+    .globl yev_rt_io_watch_close
+yev_rt_io_watch_close:
+    cmp rdi, 0
+    jl .Lio_wc_no
+    mov rax, 3
+    syscall
+    test rax, rax
+    jnz .Lio_wc_no
+    mov rax, 1
+    ret
+.Lio_wc_no:
+    xor eax, eax
+    ret
+
+# io_watch_next: rdi=handle, rsi=timeout_ms -> String.
+# "" on timeout, "E<errno>" on error, otherwise one
+# "<mask> <name-len> <name>\n" record per pending event
+# (name "" for the watched path itself).
+    .globl yev_rt_io_watch_next
+yev_rt_io_watch_next:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    cmp rbx, 0
+    jl .Lio_wn_einval
+.Lio_wn_poll:
+    mov [rsp + 32], ebx
+    mov dword ptr [rsp + 36], 1
+    mov rax, 7
+    lea rdi, [rsp + 32]
+    mov rsi, 1
+    mov rdx, r12
+    syscall
+    cmp rax, -4
+    je .Lio_wn_empty
+    test rax, rax
+    jz .Lio_wn_empty
+    js .Lio_wn_err
+    mov edi, 65536
+    call yev_rt_alloc_zero
+    mov r13, rax
+.Lio_wn_read:
+    mov rax, 0
+    mov rdi, rbx
+    mov rsi, r13
+    mov rdx, 65536
+    syscall
+    cmp rax, -4
+    je .Lio_wn_read
+    cmp rax, -11
+    je .Lio_wn_empty
+    test rax, rax
+    jz .Lio_wn_empty
+    js .Lio_wn_err
+    mov r14, rax
+    xor r15d, r15d
+    lea rdi, [rip + .Lio_empty]
+    xor esi, esi
+    call yev_rt_string_from
+    mov [rsp], rax
+.Lio_wn_event:
+    lea rax, [r15 + 16]
+    cmp rax, r14
+    ja .Lio_wn_done
+    lea rax, [r13 + r15]
+    mov ecx, [rax + 4]
+    mov [rsp + 8], rcx
+    mov ecx, [rax + 12]
+    lea rdx, [rax + 16]
+    mov [rsp + 24], rdx
+    xor esi, esi
+.Lio_wn_namelen:
+    cmp rsi, rcx
+    jae .Lio_wn_have_len
+    cmp byte ptr [rdx + rsi], 0
+    je .Lio_wn_have_len
+    inc rsi
+    jmp .Lio_wn_namelen
+.Lio_wn_have_len:
+    mov [rsp + 16], rsi
+    lea rax, [rcx + 16]
+    add r15, rax
+    mov rdi, [rsp + 8]
+    call yev_rt_int_to_string
+    mov rsi, rax
+    mov rdi, [rsp]
+    call yev_rt_string_concat
+    mov [rsp], rax
+    lea rdi, [rip + .Lio_space]
+    mov rsi, 1
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp]
+    call yev_rt_string_concat
+    mov [rsp], rax
+    mov rdi, [rsp + 16]
+    call yev_rt_int_to_string
+    mov rsi, rax
+    mov rdi, [rsp]
+    call yev_rt_string_concat
+    mov [rsp], rax
+    lea rdi, [rip + .Lio_space]
+    mov rsi, 1
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp]
+    call yev_rt_string_concat
+    mov [rsp], rax
+    mov rdi, [rsp + 24]
+    mov rsi, [rsp + 16]
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp]
+    call yev_rt_string_concat
+    mov [rsp], rax
+    lea rdi, [rip + .Lio_nl]
+    mov rsi, 1
+    call yev_rt_string_from
+    mov rsi, rax
+    mov rdi, [rsp]
+    call yev_rt_string_concat
+    mov [rsp], rax
+    jmp .Lio_wn_event
+.Lio_wn_done:
+    mov rax, [rsp]
+    jmp .Lio_wn_ret
+.Lio_wn_empty:
+    lea rdi, [rip + .Lio_empty]
+    xor esi, esi
+    call yev_rt_string_from
+    jmp .Lio_wn_ret
+.Lio_wn_einval:
+    mov rax, -22
+.Lio_wn_err:
+    neg rax
+    mov rbx, rax
+    lea rdi, [rip + .Lio_e]
+    mov rsi, 1
+    call yev_rt_string_from
+    mov r12, rax
+    mov rdi, rbx
+    call yev_rt_int_to_string
+    mov rsi, rax
+    mov rdi, r12
+    call yev_rt_string_concat
+.Lio_wn_ret:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .section .rodata
+.Lio_empty: .asciz ""
+.Lio_space: .asciz " "
+.Lio_nl: .asciz "\n"
+.Lio_e: .asciz "E"
+    .text
+
+# libc entry: capture argc/argv for arg()/arg_count()/env().
+# glibc calls .init_array functions with (argc, argv, envp);
+# without this the globals stayed zero and every argument
+# read as "" under --linker=cc (found by the yev.io closure
+# probe, which passes its scratch root as an argument).
+    .section .init_array
+    .quad yev_libc_capture_args
+    .text
+yev_libc_capture_args:
+    mov [rip + yev_argc], rdi
+    mov [rip + yev_argv], rsi
     ret

@@ -1,0 +1,49 @@
+// YEV graphics demo: a software-canvas scene rendered by
+// std/gfx.yev (gradient, starfield, the Y mark, bitmap text
+// and Arabic shaping) and saved as a PPM image.
+//
+// Build: yevc build examples/gfx_demo.yev -o gfx_demo && ./gfx_demo
+import "../std/gfx.yev";
+fn main() -> Int {
+    var canvas = gfx_canvas_new(960, 540, gfx_rgb(11, 16, 38));
+    // Vertical gradient: deep navy -> violet.
+    var y = 0;
+    while y < 540 {
+        let t = y * 255 / 540;
+        let c = gfx_lerp_color(gfx_rgb(9, 14, 36),
+                               gfx_rgb(38, 20, 74), t);
+        canvas.fill_rect(0, y, 960, 1, c);
+        y += 1;
+    }
+    // Deterministic starfield.
+    var seed = 1234567;
+    var i = 0;
+    while i < 260 {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        let sx = seed % 960;
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        let sy = seed % 430;
+        let bright = 90 + (seed % 140);
+        canvas.fill_circle(sx, sy, 1 + (seed % 2),
+                           gfx_rgb(bright, bright, 255));
+        i += 1;
+    }
+    // Horizon glow band.
+    canvas.fill_rect(0, 452, 960, 3, gfx_rgb(0, 194, 168));
+    canvas.fill_rect(0, 455, 960, 85, gfx_rgb(8, 12, 30));
+    // The Y: two branches converging into one stem.
+    canvas.draw_line(330, 90, 480, 250, gfx_rgb(0, 194, 168), 34);
+    canvas.draw_line(630, 90, 480, 250, gfx_rgb(139, 92, 246), 34);
+    canvas.draw_line(480, 250, 480, 420, gfx_rgb(96, 120, 246), 34);
+    canvas.fill_circle(480, 250, 20, gfx_rgb(230, 234, 246));
+    // Caption drawn by the gfx bitmap font + Arabic shaper.
+    canvas.draw_text(330, 472, &"YEV", gfx_rgb(230, 234, 246), 6);
+    gfx_draw_arabic(&mut canvas, 470, 474,
+                    &"لغة مستقلة", gfx_rgb(0, 194, 168), 4);
+    if gfx_save_ppm(&canvas, &"yev-gfx-demo.ppm") {
+        println("saved yev-gfx-demo.ppm");
+        return 0;
+    }
+    println("save failed");
+    return 1;
+}

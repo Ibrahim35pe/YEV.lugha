@@ -108,6 +108,15 @@ Android بطبقة جلسات عتاد بلا إثبات جهاز
 بانتظار تأكيد إبراهيم: الفئات العامة وتوابعها،
 YAML/Markdown/Template، التوثيق والأمثلة.
 
+تحديث مراجعة الإغلاق (2026-12-25): بطريقة إبراهيم الجديدة —
+إغلاق كل مكوّن كاملًا واحدًا واحدًا، وتجربة الهاتف في الآخر —
+أُقفلت 6 مكتبات من الفصل 20: collections وtime وdata/json
+وlocalization مكتملة هنا بالكامل (1)، وmath وcore مكتملتان
+عدا إثبات الجهاز المؤجل (2)، و9 محركات طبقة قرار بلا بقايا
+منطقية في (2) أيضًا. العداد: (1) 4 مكتبات، (2) 11، فصول
+مكتملة 0 من 31 بعد. القائمة والترتيب في `docs/CLOSURE_PASS.md`.
+محظور بفحص مخاطر التنفيذ: log/test وState/Animation.
+
 ## ملخص الفصول
 
 31 فصلًا: **منفذ 3** (فصول وثائقية بطبيعتها)، **جزئي 28**،
@@ -173,7 +182,7 @@ YAML/Markdown/Template، التوثيق والأمثلة.
 | Resource | جزئي | لا نظام موارد `.yres` |
 | Input | جزئي | إدخال محقون برمجيًا في UI؛ `input()` نصي |
 | Accessibility | جزئي | `std/accessibility.yev` موجة الوثيقة، متحقق في الدمج |
-| Localization | جزئي | `std/localization.yev`؛ خط gfx ما زال ASCII |
+| Localization | مكتمل هنا | `std/localization.yev` + `std/locdata.yev` (105 لغة)؛ العرض الخطي الطباعي حدّ محرك الرسوميات — `docs/closure-localization.md` |
 | Network | جزئي | TCP/UDP IPv4+IPv6، حل أسماء (hosts/DNS/search domains/IDNA)، Happy Eyeballs، deadlines، أخطاء مكتوبة النوع، async/actors، `std/net.yev` + `std/http.yev`؛ حدود متبقية في docs/deepen13-net.md |
 | Storage | جزئي | ملفات + `std/kv.yev`؛ لا محرك DB |
 | Security | جزئي | SHA-256 في `std/hash.yev`؛ توقيع حزم بالتوازي |
@@ -199,14 +208,14 @@ YAML/Markdown/Template، التوثيق والأمثلة.
 
 | القسم | الحالة | الموجود |
 |---|---|---|
-| 20.1 `yev.core` | جزئي | builtins طباعة/إدخال/بيئة/وسائط/وقت/ملفات |
+| 20.1 `yev.core` | مكتمل هنا (كتالوج) | `std/core.yev`: الدوال الـ8 (`typeOf`/`clone`/`drop`/`assert`/`panic`/`identity`/`swap`/`default`) + `Any`/`Dynamic`/`TypeInfo`/`Ref`/`Owned` وسمتا `Clone`/`Default`؛ إثبات الجهاز مؤجل — `docs/closure-core.md` |
 | 20.2 `yev.text` | جزئي | `std/text.yev`، `std/regex.yev` Thompson NFA خطي، `std/encoding.yev` base64/hex/url |
-| 20.3 `yev.collections` | جزئي | `std/collections.yev` maps/sets/stacks/queues لـInt/String، `std/sort.yev` |
-| 20.4 `yev.math` | جزئي | `std/math.yev`، `std/random.yev` xorshift64 غير تشفيري |
-| 20.5 `yev.time` | جزئي | `std/datetime.yev` UTC/ISO بلا قاعدة مناطق زمنية |
-| 20.6 `yev.io` | جزئي | ملفات builtins، `std/csv.yev` |
+| 20.3 `yev.collections` | مكتمل هنا (كتالوج) | `std/collections.yev`: الدوال الـ13 العامة + Ordering/Map/SortedList/SearchResult + Seq كسول؛ الأدلة والحدود في `docs/closure-collections.md` |
+| 20.4 `yev.math` | مكتمل عدا إثبات الجهاز | الدوال الـ27 كلها في `std/math.yev`؛ random/randomInt من إنتروبيا النظام، إثباتها على الجهاز مؤجل — `docs/closure-math.md` |
+| 20.5 `yev.time` | مكتمل | `std/time.yev` (169 دالة) + قاعدة IANA كاملة مضمّنة (498 منطقة، tzdata 2026e) + ساعة رتيبة `monotonic_ms`؛ إثبات الجهاز مؤجل — `docs/closure-time.md` |
+| 20.6 `yev.io` | مكتمل عدا إثبات الجهاز | `std/io.yev`: الدوال الـ11 كلها (`readText`…`watch` عبر inotify حقيقي) + `Path`/`Bytes`/`FileInfo`/`FileEvent` وأخطاء مكتوبة `IoError`؛ الأدلة والحدود في `docs/closure-io.md` |
 | 20.7 `yev.net` | جزئي | TCP/UDP + `std/net.yev` (typed errors/deadlines/Happy Eyeballs/IDNA/policy)؛ حدود متبقية في docs/deepen13-net.md |
-| 20.8 `yev.data`/`yev.json` | جزئي | `std/json.yev` |
+| 20.8 `yev.data`/`yev.json` | منفذ | `std/data.yev` + `json/csv/xml.yev`، إغلاق كامل (`docs/closure-data.md`) |
 | 20.9 `yev.security`/`yev.crypto` | جزئي | `std/hash.yev` SHA-256/FNV/CRC32 فقط |
 | 20.10 `yev.concurrent` | جزئي | spawn/Channel لغةً، لا مكتبة كاملة |
 | 20.11 `yev.storage`/`yev.db` | جزئي | `std/kv.yev` + ملفات؛ لا DB |
@@ -214,7 +223,7 @@ YAML/Markdown/Template، التوثيق والأمثلة.
 | 20.13 `yev.graphics` | جزئي | gfx برمجي؛ 3D بالتوازي |
 | 20.14 `yev.device`/`yev.media` | جزئي | `std/media.yev`؛ لا device |
 | 20.15 `yev.log`/`yev.test` | جزئي | observability بالتوازي؛ لا std test |
-| 20.16 `yev.localization` | جزئي | `std/localization.yev` |
+| 20.16 `yev.localization` | مكتمل | `std/localization.yev` (184 دالة) + بيانات CLDR مضمّنة لـ105 لغة (`std/locdata.yev`) + إتاحة عربية وتشكيل عربي موسّع؛ إثبات الجهاز مؤجل — `docs/closure-localization.md` |
 | 20.17 حزم مستقبلية ai/ml/game/audio/video/geo/vision/server/cloud | جزئي | `std/db/geo/game/audio/vision/server/ml/cloud.yev` موجة الإكمال + `std/ai.yev` و`std/video.yev` موجة المحركات (`docs/ENGINES_WAVE.md`) | — |
 
 ## ما تبقى باختصار (إجابة سؤال «باقي الوثيقة»)

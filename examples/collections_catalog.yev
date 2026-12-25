@@ -1,0 +1,77 @@
+// yev.collections catalog (spec ch20.3) as an outside
+// developer would use it: group orders by city, sort by
+// total, binary-search the sorted totals, and run a lazy
+// pipeline over an infinite sequence without building
+// intermediate lists.
+//
+// Build: yevc build examples/collections_catalog.yev -o /tmp/cc
+import "../std/collections.yev";
+
+struct Order {
+    city: String,
+    total: Int
+}
+
+fn main() -> Int {
+    let orders: List<Order> = [
+        Order { city: "Cairo", total: 300 },
+        Order { city: "Giza", total: 950 },
+        Order { city: "Cairo", total: 120 },
+        Order { city: "Alex", total: 450 },
+        Order { city: "Giza", total: 80 },
+        Order { city: "Cairo", total: 640 }
+    ];
+
+    // groupBy: keys in first-appearance order.
+    let by_city = groupBy(&orders,
+        |o: &Order| -> String { return o.city.slice(0, o.city.len()); });
+    let cairo = "Cairo";
+    let giza = "Giza";
+    var cairo_count = 0;
+    var giza_count = 0;
+    match gmap_get(&by_city, &cairo) {
+        Some(group) => { cairo_count = group.len(); },
+        None => {}
+    };
+    match gmap_get(&by_city, &giza) {
+        Some(group) => { giza_count = group.len(); },
+        None => {}
+    };
+    println(f"orders by city: Cairo={cairo_count} Giza={giza_count}");
+
+    // sorted with an Ordering comparator (stable, input kept).
+    let by_total = sorted(&orders,
+        |a: &Order, b: &Order| -> Ordering {
+            return ordering_from_int(a.total - b.total);
+        });
+    println(f"top order total: {by_total[by_total.len() - 1].total}");
+
+    // binarySearch over a SortedList of totals.
+    let totals = map(&orders,
+        |o: &Order| -> Int { return o.total; });
+    let sorted_totals = sorted_list_new(&totals);
+    let needle = 950;
+    let result = binarySearch(&sorted_totals, &needle);
+    println(f"search 950: found={result.found} index={result.index}");
+
+    // Lazy pipeline: infinite iterate -> filter -> map -> take.
+    // Nothing runs until seq_collect pulls, and only the
+    // elements needed for the first 3 results are produced.
+    let doubled_evens = seq_collect(seq_take(
+        seq_map(
+            seq_filter(
+                seq_iterate(1,
+                    |v: &Int| -> Int { return v + 1; }),
+                |v: &Int| -> Bool { return v % 2 == 0; }),
+            |v: &Int| -> Int { return v * 2; }),
+        3));
+    println(f"lazy first 3 doubled evens: {doubled_evens[0]},"
+        + f"{doubled_evens[1]},{doubled_evens[2]}");
+
+    // distinct keeps first occurrences in order.
+    let cities = distinct(&map(&orders,
+        |o: &Order| -> String { return o.city.slice(0, o.city.len()); }));
+    println("distinct cities: " + cities[0] + "," + cities[1]
+        + "," + cities[2]);
+    return 0;
+}
