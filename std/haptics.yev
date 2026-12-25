@@ -92,10 +92,16 @@ fn hap_pattern_add_pause(pattern: &mut HapPattern,
     return hap_pattern_add(pattern, duration_ms, 0, 0);
 }
 fn hap_pattern_total_ms(pattern: &HapPattern) -> Int {
+    // Saturating: a hand-built pattern with absurd durations
+    // must not overflow-panic a mere query.
     var total = 0;
     var i = 0;
     while i < pattern.segments.len() {
-        total = total + pattern.segments[i].duration_ms;
+        let d = pattern.segments[i].duration_ms;
+        if d > 0 && total > 9223372036854775807 - d {
+            return 9223372036854775807;
+        }
+        total = total + d;
         i = i + 1;
     }
     return total;
@@ -161,6 +167,9 @@ fn hap_pattern_valid(pattern: &HapPattern) -> Bool {
 // "full-power milliseconds". For comparing patterns, not a
 // battery measurement.
 fn hap_pattern_energy(pattern: &HapPattern) -> Int {
+    if !hap_pattern_valid(pattern) {
+        return 0 - 1;
+    }
     var total = 0;
     var i = 0;
     while i < pattern.segments.len() {
@@ -199,6 +208,17 @@ fn hap_preset(name: &String) -> HapPattern {
         hap_pattern_add(&mut pattern, 120, 100, 30);
     } else if name == "long-press" {
         hap_pattern_add(&mut pattern, 120, 70, 50);
+    } else if name == "tick" {
+        // Android EFFECT_TICK / iOS selection tick.
+        hap_pattern_add(&mut pattern, 10, 35, 100);
+    } else if name == "click" {
+        // Android EFFECT_CLICK.
+        hap_pattern_add(&mut pattern, 20, 80, 90);
+    } else if name == "heavy-click" {
+        // Android EFFECT_HEAVY_CLICK.
+        hap_pattern_add(&mut pattern, 35, 100, 70);
+    } else if name == "thud" {
+        hap_pattern_add(&mut pattern, 60, 90, 10);
     } else {
         // Unknown preset: empty pattern, which validation
         // rejects -- never a silent substitute buzz.
@@ -210,7 +230,8 @@ fn hap_preset(name: &String) -> HapPattern {
 fn hap_preset_names() -> List<String> {
     var names: List<String> = [
         "tap", "selection", "double-tap", "success",
-        "warning", "error", "long-press"
+        "warning", "error", "long-press", "tick", "click",
+        "heavy-click", "thud"
     ];
     return names;
 }
@@ -249,10 +270,16 @@ fn hap_compile(pattern: &HapPattern, user_percent: Int,
         if !amplitude_control && intensity > 0 {
             intensity = 100;
         }
+        // A pause has no sharpness; normalising it lets equal
+        // pauses merge and keeps the timeline honest.
+        var sharpness = seg.sharpness;
+        if intensity == 0 {
+            sharpness = 0;
+        }
         let last = events.len() - 1;
         if last >= 0
             && events[last].intensity == intensity
-            && events[last].sharpness == seg.sharpness
+            && events[last].sharpness == sharpness
             && events[last].start_ms
                 + events[last].duration_ms == cursor {
             events[last].duration_ms
@@ -262,7 +289,7 @@ fn hap_compile(pattern: &HapPattern, user_percent: Int,
                 start_ms: cursor,
                 duration_ms: seg.duration_ms,
                 intensity: intensity,
-                sharpness: seg.sharpness
+                sharpness: sharpness
             });
         }
         cursor = cursor + seg.duration_ms;
@@ -306,12 +333,21 @@ fn hap_engine_new() -> HapEngine {
         total_suppressed: 0
     };
 }
+fn hap_stop_current(engine: &mut HapEngine) -> Unit {
+    engine.playing_until_ms = engine.last_play_ms;
+    engine.playing_category = 0 - 1;
+    engine.playing_name = "";
+}
 fn hap_report_hardware(engine: &mut HapEngine,
                        has_vibrator: Bool,
                        amplitude_control: Bool) -> Unit {
     engine.has_vibrator = has_vibrator;
     engine.amplitude_control = amplitude_control
         && has_vibrator;
+    if !has_vibrator {
+        // The motor is gone; claiming still-playing was a lie.
+        hap_stop_current(engine);
+    }
 }
 fn hap_set_user(engine: &mut HapEngine, enabled: Bool,
                 percent: Int) -> Bool {
@@ -320,15 +356,29 @@ fn hap_set_user(engine: &mut HapEngine, enabled: Bool,
     }
     engine.user_enabled = enabled;
     engine.user_percent = percent;
+    if !enabled || percent == 0 {
+        hap_stop_current(engine);
+    }
     return true;
 }
 fn hap_set_silent(engine: &mut HapEngine, silent: Bool,
                   alarm_through_silent: Bool) -> Unit {
     engine.silent_mode = silent;
     engine.alarm_through_silent = alarm_through_silent;
+    if silent && engine.playing_category >= 0
+        && !(engine.playing_category == HAP_CATEGORY_ALARM
+             && alarm_through_silent) {
+        hap_stop_current(engine);
+    }
 }
 fn hap_is_playing(engine: &HapEngine, now_ms: Int) -> Bool {
-    return now_ms < engine.playing_until_ms;
+    // A pattern plays in [last_play, playing_until). Before
+    // its start (regressed clock) it is not playing; the old
+    // check also claimed a fresh engine was playing at
+    // negative times.
+    return engine.playing_category >= 0
+        && now_ms >= engine.last_play_ms
+        && now_ms < engine.playing_until_ms;
 }
 fn hap_cancel(engine: &mut HapEngine, now_ms: Int) -> Bool {
     if !hap_is_playing(engine, now_ms) {
@@ -345,7 +395,8 @@ fn hap_plays_in_window(engine: &HapEngine,
     var count = 0;
     var i = 0;
     while i < engine.play_times.len() {
-        if now_ms - engine.play_times[i] < 60000 {
+        let age = now_ms - engine.play_times[i];
+        if age >= 0 && age < 60000 {
             count = count + 1;
         }
         i = i + 1;
@@ -375,11 +426,21 @@ fn hap_decide(engine: &HapEngine, pattern: &HapPattern,
             return HAP_SUPPRESS_SILENT;
         }
     }
-    if hap_is_playing(engine, now_ms)
-        && category <= engine.playing_category {
+    if now_ms < engine.last_play_ms {
+        // Regressed clock: never play into the past.
+        return HAP_SUPPRESS_RATE_LIMITED;
+    }
+    let preempting = hap_is_playing(engine, now_ms)
+        && category > engine.playing_category;
+    if hap_is_playing(engine, now_ms) && !preempting {
         return HAP_SUPPRESS_BUSY;
     }
-    if now_ms - engine.last_play_ms < HAP_MIN_INTERVAL_MS {
+    // A higher-category pattern preempting a playing one is
+    // exempt from the minimum interval (an alarm 10 ms after a
+    // tap was rate-limited, defeating preemption); the
+    // per-minute cap below still applies to everything.
+    if !preempting
+        && now_ms - engine.last_play_ms < HAP_MIN_INTERVAL_MS {
         return HAP_SUPPRESS_RATE_LIMITED;
     }
     if hap_plays_in_window(engine, now_ms)
@@ -412,7 +473,8 @@ fn hap_play(engine: &mut HapEngine, pattern: &HapPattern,
     var kept: List<Int> = [];
     var i = 0;
     while i < engine.play_times.len() {
-        if now_ms - engine.play_times[i] < 60000 {
+        let age = now_ms - engine.play_times[i];
+        if age >= 0 && age < 60000 {
             kept.push(engine.play_times[i]);
         }
         i = i + 1;
@@ -461,6 +523,9 @@ fn hap_verdict_name(code: Int) -> String {
 // (0..200), clamped to 0..100; pauses stay pauses.
 fn hap_pattern_scale(pattern: &HapPattern,
                      percent: Int) -> HapPattern {
+    if !hap_pattern_valid(pattern) {
+        return hap_pattern_new(&"");
+    }
     var pct = percent;
     if pct < 0 { pct = 0; }
     if pct > 200 { pct = 200; }
@@ -470,6 +535,12 @@ fn hap_pattern_scale(pattern: &HapPattern,
         let seg = &pattern.segments[i];
         var intensity = seg.intensity * pct / 100;
         if intensity > 100 { intensity = 100; }
+        // Same rule as hap_compile: scaling quieter must not
+        // silently delete a segment (tap at 1% became a pure
+        // pause and invalid). Percent 0 is the explicit off.
+        if seg.intensity > 0 && pct > 0 && intensity == 0 {
+            intensity = 1;
+        }
         hap_pattern_add(&mut out, seg.duration_ms, intensity,
                         seg.sharpness);
         i = i + 1;
@@ -479,6 +550,17 @@ fn hap_pattern_scale(pattern: &HapPattern,
 // Concatenation with an optional silent gap between patterns.
 fn hap_pattern_concat(a: &HapPattern, b: &HapPattern,
                       gap_ms: Int) -> HapPattern {
+    // Refused whole (empty, invalid) when the result cannot
+    // fit the segment bound -- it used to truncate silently
+    // at 64 segments and report a valid shorter pattern.
+    var needed = a.segments.len() + b.segments.len();
+    if gap_ms > 0 {
+        needed = needed + 1;
+    }
+    if !hap_pattern_valid(a) || !hap_pattern_valid(b)
+        || gap_ms < 0 || needed > HAP_MAX_SEGMENTS {
+        return hap_pattern_new(&"");
+    }
     var out = hap_pattern_new(&a.name);
     var i = 0;
     while i < a.segments.len() {
@@ -502,7 +584,7 @@ fn hap_pattern_concat(a: &HapPattern, b: &HapPattern,
 // Intensity at time t_ms into the pattern (0 during pauses and
 // outside the pattern). Lets a UI preview the waveform.
 fn hap_amplitude_at(pattern: &HapPattern, t_ms: Int) -> Int {
-    if t_ms < 0 { return 0; }
+    if t_ms < 0 || !hap_pattern_valid(pattern) { return 0; }
     var cursor = 0;
     var i = 0;
     while i < pattern.segments.len() {
@@ -514,4 +596,274 @@ fn hap_amplitude_at(pattern: &HapPattern, t_ms: Int) -> Int {
         i = i + 1;
     }
     return 0;
+}
+
+// ---- wave 10: waveform form, repeat, pacing queries ----
+// Mobile Extensions ch.6: vibrations, haptic feedback and
+// system patterns respecting user settings and hardware.
+// Competitor parity: Android VibrationEffect waveform
+// (timings + amplitudes + repeat index) and predefined
+// effects; iOS CHHaptics transient/continuous events with
+// intensity/sharpness (the segment model above) and
+// UIFeedbackGenerator styles (presets above).
+
+struct HapWaveform {
+    timings_ms: List<Int>,
+    amplitudes: List<Int>
+}
+// Pattern -> Android waveform form. Amplitudes are 0..255
+// (Android scale); pauses are amplitude 0. Invalid pattern
+// gives empty lists.
+fn hap_pattern_to_waveform(pattern: &HapPattern) -> HapWaveform {
+    var timings: List<Int> = [];
+    var amplitudes: List<Int> = [];
+    if hap_pattern_valid(pattern) {
+        var i = 0;
+        while i < pattern.segments.len() {
+            let seg = &pattern.segments[i];
+            timings.push(seg.duration_ms);
+            amplitudes.push(seg.intensity * 255 / 100);
+            i = i + 1;
+        }
+    }
+    return HapWaveform { timings_ms: timings,
+                         amplitudes: amplitudes };
+}
+// Android waveform -> pattern. Amplitudes 0..255 map to
+// intensity 0..100 (rounded); sharpness defaults to 50
+// (Android waveform carries none). Mismatched lengths,
+// non-positive timings or out-of-range amplitudes give an
+// empty invalid pattern, never a partial one.
+fn hap_waveform_to_pattern(name: &String,
+                            waveform: &HapWaveform) -> HapPattern {
+    if waveform.timings_ms.len() != waveform.amplitudes.len()
+        || waveform.timings_ms.len() == 0
+        || waveform.timings_ms.len() > HAP_MAX_SEGMENTS {
+        return hap_pattern_new(&"");
+    }
+    var out = hap_pattern_new(name);
+    var i = 0;
+    while i < waveform.timings_ms.len() {
+        let amp = waveform.amplitudes[i];
+        if waveform.timings_ms[i] <= 0 || amp < 0 || amp > 255 {
+            return hap_pattern_new(&"");
+        }
+        var intensity = (amp * 100 + 127) / 255;
+        if amp > 0 && intensity == 0 {
+            intensity = 1;
+        }
+        hap_pattern_add(&mut out, waveform.timings_ms[i],
+                        intensity, 50);
+        i = i + 1;
+    }
+    if !hap_pattern_valid(&out) {
+        return hap_pattern_new(&"");
+    }
+    return out;
+}
+// Repeat a pattern `times` times with a gap between repeats.
+// Refused whole (empty) when the result would exceed the
+// segment or total-duration bounds.
+fn hap_pattern_repeat(pattern: &HapPattern, times: Int,
+                        gap_ms: Int) -> HapPattern {
+    if !hap_pattern_valid(pattern) || times <= 0 || gap_ms < 0 {
+        return hap_pattern_new(&"");
+    }
+    var needed = pattern.segments.len() * times;
+    if gap_ms > 0 {
+        needed = needed + times - 1;
+    }
+    if needed > HAP_MAX_SEGMENTS {
+        return hap_pattern_new(&"");
+    }
+    var out = hap_pattern_new(&pattern.name);
+    var round = 0;
+    while round < times {
+        if round > 0 && gap_ms > 0 {
+            hap_pattern_add_pause(&mut out, gap_ms);
+        }
+        var i = 0;
+        while i < pattern.segments.len() {
+            let seg = &pattern.segments[i];
+            hap_pattern_add(&mut out, seg.duration_ms,
+                            seg.intensity, seg.sharpness);
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    if !hap_pattern_valid(&out) {
+        return hap_pattern_new(&"");
+    }
+    return out;
+}
+// Android waveform repeat index validity: -1 = play once,
+// otherwise an index into the waveform to loop from.
+fn hap_repeat_index_valid(segment_count: Int,
+                            repeat_index: Int) -> Bool {
+    if repeat_index == 0 - 1 {
+        return segment_count > 0;
+    }
+    return repeat_index >= 0 && repeat_index < segment_count;
+}
+fn hap_category_name(category: Int) -> String {
+    if category == HAP_CATEGORY_FEEDBACK {
+        return "feedback";
+    }
+    if category == HAP_CATEGORY_NOTIFICATION {
+        return "notification";
+    }
+    if category == HAP_CATEGORY_ALARM {
+        return "alarm";
+    }
+    return "invalid";
+}
+// Plays still allowed inside the current rolling minute.
+fn hap_plays_remaining(engine: &HapEngine, now_ms: Int) -> Int {
+    let used = hap_plays_in_window(engine, now_ms);
+    if used >= HAP_MAX_PLAYS_PER_MINUTE {
+        return 0;
+    }
+    return HAP_MAX_PLAYS_PER_MINUTE - used;
+}
+// Earliest time a same-or-lower category play could pass the
+// pacing rules (busy + minimum interval), ignoring the
+// per-minute cap which depends on the whole window. Returns
+// now_ms when already allowed by pacing.
+fn hap_next_allowed_ms(engine: &HapEngine, now_ms: Int) -> Int {
+    var earliest = now_ms;
+    if engine.last_play_ms + HAP_MIN_INTERVAL_MS > earliest {
+        earliest = engine.last_play_ms + HAP_MIN_INTERVAL_MS;
+    }
+    if hap_is_playing(engine, now_ms)
+        && engine.playing_until_ms > earliest {
+        earliest = engine.playing_until_ms;
+    }
+    return earliest;
+}
+// Waveform preview samples: intensity every step_ms from 0
+// to total (exclusive), for a UI envelope. Bounded output.
+fn hap_envelope_samples(pattern: &HapPattern,
+                          step_ms: Int) -> List<Int> {
+    if !hap_pattern_valid(pattern) || step_ms <= 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    var out: List<Int> = [];
+    var t = 0;
+    while t < hap_pattern_total_ms(pattern)
+        && out.len() < 1000 {
+        out.push(hap_amplitude_at(pattern, t));
+        t = t + step_ms;
+    }
+    return out;
+}
+// Structural equality (name ignored): same segments.
+fn hap_pattern_same_shape(a: &HapPattern,
+                            b: &HapPattern) -> Bool {
+    if a.segments.len() != b.segments.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.segments.len() {
+        if a.segments[i].duration_ms != b.segments[i].duration_ms
+            || a.segments[i].intensity != b.segments[i].intensity
+            || a.segments[i].sharpness != b.segments[i].sharpness {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Pattern serialisation (own text form, for storage/sharing):
+// "name|dur,int,sharp;dur,int,sharp". Parsing validates the
+// whole pattern; any malformed field gives an empty invalid
+// pattern. Names may not contain '|' or ';'.
+fn hap_pattern_serialize(pattern: &HapPattern) -> String {
+    if !hap_pattern_valid(pattern) {
+        return "";
+    }
+    var out = pattern.name + "|";
+    var i = 0;
+    while i < pattern.segments.len() {
+        let seg = &pattern.segments[i];
+        if i > 0 {
+            out = out + ";";
+        }
+        out = out + to_string(seg.duration_ms) + ","
+            + to_string(seg.intensity) + ","
+            + to_string(seg.sharpness);
+        i = i + 1;
+    }
+    return out;
+}
+fn hap_parse_int(s: &String, start: Int, stop: Int) -> Int {
+    if start >= stop {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = start;
+    while i < stop {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        if value > 1000000 {
+            return 0 - 1;
+        }
+        i = i + 1;
+    }
+    return value;
+}
+fn hap_pattern_parse(text: &String) -> HapPattern {
+    var bar = 0 - 1;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 124 {
+            bar = i;
+            i = text.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if bar <= 0 || bar + 1 >= text.len() {
+        return hap_pattern_new(&"");
+    }
+    let name = text.slice(0, bar);
+    var out = hap_pattern_new(&name);
+    var seg_start = bar + 1;
+    var pos = bar + 1;
+    while pos <= text.len() {
+        if pos == text.len() || text.byte_at(pos) == 59 {
+            // one segment: dur,int,sharp inside [seg_start,pos)
+            var commas: List<Int> = [];
+            var k = seg_start;
+            while k < pos {
+                if text.byte_at(k) == 44 {
+                    commas.push(k);
+                }
+                k = k + 1;
+            }
+            if commas.len() != 2 {
+                return hap_pattern_new(&"");
+            }
+            let dur = hap_parse_int(text, seg_start, commas[0]);
+            let inten = hap_parse_int(text, commas[0] + 1,
+                                      commas[1]);
+            let sharp = hap_parse_int(text, commas[1] + 1, pos);
+            if dur < 0 || inten < 0 || sharp < 0 {
+                return hap_pattern_new(&"");
+            }
+            if !hap_pattern_add(&mut out, dur, inten, sharp) {
+                return hap_pattern_new(&"");
+            }
+            seg_start = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if !hap_pattern_valid(&out) {
+        return hap_pattern_new(&"");
+    }
+    return out;
 }

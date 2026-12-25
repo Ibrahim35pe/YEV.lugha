@@ -10,6 +10,19 @@
 // CRLF line endings are accepted on read. Blank lines and lines
 // without an unescaped '=' are ignored on read and preserved
 // verbatim by kv_delete.
+//
+// This is the yev.storage KeyValueStore / preferences surface
+// (spec 20.11, mobile 7.2 ordinary settings storage -- NOT the
+// secure store: values are plaintext, never put secrets here).
+// The Cache type from spec 20.11 is KvCache at the bottom of
+// this file (in-memory, TTL + LRU). Honest limits: single
+// writer (no inter-process locking primitive exists), and
+// kv_delete/kv_compact rewrite in place because the runtime
+// has no rename/fsync builtin, so a crash mid-rewrite can lose
+// the file -- appends (kv_put) are the crash-safer path, and a
+// torn final line without '=' is ignored on read.
+
+import "text.yev";
 
 fn kv_join_pieces(parts: List<String>) -> String {
     var cur: List<String> = parts;
@@ -365,37 +378,127 @@ fn kv_int_strict_ok(s: &String) -> Bool {
     }
     return true;
 }
+// Checked strict parse: None for non-integers AND for values
+// outside the Int range (the unchecked parser above aborts the
+// program on overflow in a checked build -- wave-10 defect).
+fn kv_parse_int_checked(s: &String) -> Option<Int> {
+    if !kv_int_strict_ok(s) {
+        return Option::None;
+    }
+    var i = 0;
+    var neg = false;
+    if s.byte_at(0) == 45 {
+        neg = true;
+        i = 1;
+    }
+    // Accumulate negatively so INT_MIN is representable.
+    var v = 0;
+    while i < s.len() {
+        let digit = s.byte_at(i) - 48;
+        // v * 10 - digit must stay >= INT_MIN.
+        if v < (0 - 9223372036854775807 - 1 + digit) / 10 {
+            return Option::None;
+        }
+        v = v * 10 - digit;
+        i = i + 1;
+    }
+    if neg {
+        return Option::Some(v);
+    }
+    if v == 0 - 9223372036854775807 - 1 {
+        return Option::None;
+    }
+    return Option::Some(0 - v);
+}
 // Read-modify-write counter. Missing key starts at 0. A present
-// non-integer value is refused (returns false, file untouched for
-// that key). NOT atomic across processes: single-writer only.
+// non-integer value, an out-of-range stored value, or a result
+// that would overflow Int is refused (returns false, file
+// untouched for that key) -- never an abort, never a wrap.
+// NOT atomic across processes: single-writer only.
 fn kv_increment(path: &String, key: &String, delta: Int) -> Bool {
+    match kv_increment_value(path, key, delta) {
+        Some(v) => { return true; },
+        None => { return false; }
+    };
+}
+// Like kv_increment but returns the new value (None = refused,
+// see above; also None when the write itself fails).
+fn kv_increment_value(path: &String, key: &String,
+                      delta: Int) -> Option<Int> {
     var current = 0;
     match kv_get_opt(path, key) {
         Some(v) => {
-            if !kv_int_strict_ok(&v) { return false; }
-            current = kv_parse_int_strict(&v);
+            match kv_parse_int_checked(&v) {
+                Some(parsed) => { current = parsed; },
+                None => { return Option::None; }
+            };
         },
         None => {
         }
     };
-    return kv_put(path, key, &to_string(current + delta));
+    if delta > 0 && current > 9223372036854775807 - delta {
+        return Option::None;
+    }
+    if delta < 0
+        && current < (0 - 9223372036854775807 - 1) - delta {
+        return Option::None;
+    }
+    let next = current + delta;
+    if !kv_put(path, key, &to_string(next)) {
+        return Option::None;
+    }
+    return Option::Some(next);
 }
 // Rewrite the file keeping only the latest value per key (plus
 // nothing else: blank/junk lines are dropped, unlike kv_delete
 // which preserves them). Returns live key count, or -1 on I/O
-// failure. Reclaims space from append-only overwrites.
+// failure (including a missing file: compact does not create
+// one). Single pass over the file. Reclaims space from
+// append-only overwrites. Not crash-atomic: see header.
 fn kv_compact(path: &String) -> Int {
-    let keys = kv_keys(path);
+    var keys: List<String> = [];
+    var values: List<String> = [];
+    var read_ok = false;
+    match read_file(path) {
+        Ok(content) => {
+            read_ok = true;
+            let lines = kv_lines(&content);
+            var i = 0;
+            while i < lines.len() {
+                let entry = kv_parse_line(&lines[i]);
+                if entry.valid {
+                    var at = 0 - 1;
+                    var j = 0;
+                    while j < keys.len() {
+                        if &keys[j] == &entry.key {
+                            at = j;
+                        }
+                        j = j + 1;
+                    }
+                    if at >= 0 {
+                        values[at] = entry.value.slice(
+                            0, entry.value.len());
+                    } else {
+                        keys.push(entry.key.slice(
+                            0, entry.key.len()));
+                        values.push(entry.value.slice(
+                            0, entry.value.len()));
+                    }
+                }
+                i = i + 1;
+            }
+        },
+        Err(e) => {
+        }
+    };
+    if !read_ok {
+        return 0 - 1;
+    }
     var pieces: List<String> = [];
     var i = 0;
     while i < keys.len() {
-        match kv_get_opt(path, &keys[i]) {
-            Some(v) => {
-                pieces.push(kv_escape(&keys[i]) + "="
-                    + kv_escape(&v) + "\n");
-            },
-            None => { return 0 - 1; }
-        };
+        pieces.push(kv_escape(&keys[i]) + "="
+            + kv_escape(&values[i]) + "\n");
         i = i + 1;
     }
     if !write_file(path, &kv_join_pieces(pieces)) {
@@ -409,4 +512,366 @@ fn kv_file_bytes(path: &String) -> Int {
         Ok(content) => { return content.len(); },
         Err(e) => { return 0; }
     };
+}
+
+// ---------- Wave 10: full KeyValueStore parity ----------
+// Competitor surface: Python dict/dbm, Go bbolt, Android
+// SharedPreferences (typed preferences), spec 20.11 Cache.
+
+struct KvPair {
+    key: String,
+    value: String
+}
+// All live entries, first-seen key order, latest value per key
+// (one pass; kv_keys + kv_get per key would be O(n^2) reads).
+fn kv_entries(path: &String) -> List<KvPair> {
+    var out: List<KvPair> = [];
+    match read_file(path) {
+        Ok(content) => {
+            let lines = kv_lines(&content);
+            var i = 0;
+            while i < lines.len() {
+                let entry = kv_parse_line(&lines[i]);
+                if entry.valid {
+                    var at = 0 - 1;
+                    var j = 0;
+                    while j < out.len() {
+                        if &out[j].key == &entry.key {
+                            at = j;
+                        }
+                        j = j + 1;
+                    }
+                    if at >= 0 {
+                        out[at].value = entry.value.slice(
+                            0, entry.value.len());
+                    } else {
+                        out.push(KvPair {
+                            key: entry.key.slice(0, entry.key.len()),
+                            value: entry.value.slice(
+                                0, entry.value.len())
+                        });
+                    }
+                }
+                i = i + 1;
+            }
+        },
+        Err(e) => {
+        }
+    };
+    return out;
+}
+fn kv_values(path: &String) -> List<String> {
+    let entries = kv_entries(path);
+    var out: List<String> = [];
+    var i = 0;
+    while i < entries.len() {
+        out.push(entries[i].value.slice(0, entries[i].value.len()));
+        i = i + 1;
+    }
+    return out;
+}
+// Live keys in byte-sorted order (bbolt iterates sorted).
+fn kv_sorted_keys(path: &String) -> List<String> {
+    var keys = kv_keys(path);
+    var i = 1;
+    while i < keys.len() {
+        let value = keys[i].slice(0, keys[i].len());
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= 0 {
+            var greater = false;
+            var a = 0;
+            var decided = false;
+            while !decided && a < keys[j].len()
+                && a < value.len() {
+                if keys[j].byte_at(a) != value.byte_at(a) {
+                    greater = keys[j].byte_at(a) > value.byte_at(a);
+                    decided = true;
+                }
+                a = a + 1;
+            }
+            if !decided {
+                greater = keys[j].len() > value.len();
+            }
+            if greater {
+                keys[j + 1] = keys[j].slice(0, keys[j].len());
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        keys[j + 1] = value;
+        i = i + 1;
+    }
+    return keys;
+}
+fn kv_get_or_default(path: &String, key: &String,
+                     fallback: &String) -> String {
+    return match kv_get_opt(path, key) {
+        Some(value) => value,
+        None => fallback.slice(0, fallback.len())
+    };
+}
+// Insert only when absent (dict.setdefault / putIfAbsent).
+// Returns true when this call wrote the value.
+fn kv_put_if_absent(path: &String, key: &String,
+                    value: &String) -> Bool {
+    if kv_has(path, key) {
+        return false;
+    }
+    return kv_put(path, key, value);
+}
+// Get and delete (dict.pop). None when absent.
+fn kv_pop(path: &String, key: &String) -> Option<String> {
+    let current = kv_get_opt(path, key);
+    match current {
+        Some(value) => {
+            if kv_delete(path, key) {
+                return Option::Some(value.slice(0, value.len()));
+            }
+            return Option::None;
+        },
+        None => {
+            return Option::None;
+        }
+    };
+}
+// Batch append: all entries in one append write. Later entries
+// in the batch win over earlier ones for the same key. This is
+// one write syscall sequence, not a transaction: a crash can
+// leave a prefix of the batch (torn final line is ignored on
+// read). Returns false without writing when the batch is empty
+// is NOT an error: empty batch returns true.
+fn kv_put_many(path: &String, entries: &List<KvPair>) -> Bool {
+    if entries.len() == 0 {
+        return true;
+    }
+    var prefix = "";
+    match read_file(path) {
+        Ok(content) => {
+            if content.len() > 0
+                && content.byte_at(content.len() - 1) != 10 {
+                prefix = "\n";
+            }
+        },
+        Err(e) => {
+            prefix = "";
+        }
+    };
+    var pieces: List<String> = [prefix];
+    var i = 0;
+    while i < entries.len() {
+        pieces.push(kv_escape(&entries[i].key) + "="
+            + kv_escape(&entries[i].value) + "\n");
+        i = i + 1;
+    }
+    return append_file(path, &kv_join_pieces(pieces));
+}
+// Remove every entry (dict.clear). The file is truncated to
+// empty; a missing file is created empty. Returns write success.
+fn kv_clear(path: &String) -> Bool {
+    return write_file(path, &"");
+}
+
+// Typed preferences (SharedPreferences-style). Getters return
+// None when absent or when the stored text is not that type.
+fn kv_put_int(path: &String, key: &String, value: Int) -> Bool {
+    return kv_put(path, key, &to_string(value));
+}
+fn kv_get_int(path: &String, key: &String) -> Option<Int> {
+    match kv_get_opt(path, key) {
+        Some(value) => {
+            return kv_parse_int_checked(&value);
+        },
+        None => {
+            return Option::None;
+        }
+    };
+}
+fn kv_put_bool(path: &String, key: &String, value: Bool) -> Bool {
+    if value {
+        return kv_put(path, key, &"true");
+    }
+    return kv_put(path, key, &"false");
+}
+fn kv_get_bool(path: &String, key: &String) -> Option<Bool> {
+    match kv_get_opt(path, key) {
+        Some(value) => {
+            if &value == &"true" {
+                return Option::Some(true);
+            }
+            if &value == &"false" {
+                return Option::Some(false);
+            }
+            return Option::None;
+        },
+        None => {
+            return Option::None;
+        }
+    };
+}
+fn kv_put_float(path: &String, key: &String,
+                value: Float) -> Bool {
+    return kv_put(path, key, &float_to_string_exact(value));
+}
+fn kv_get_float(path: &String, key: &String) -> Option<Float> {
+    match kv_get_opt(path, key) {
+        Some(value) => {
+            if &value == &"NaN" {
+                return Option::Some(0.0 / 0.0);
+            }
+            if &value == &"Infinity" {
+                return Option::Some(1.0 / 0.0);
+            }
+            if &value == &"-Infinity" {
+                return Option::Some(0.0 - 1.0 / 0.0);
+            }
+            return parse_float(&value);
+        },
+        None => {
+            return Option::None;
+        }
+    };
+}
+
+// ---- KvCache: spec 20.11 Cache (cache.get / cache.set(ttl)) ----
+// In-memory LRU cache with per-entry TTL. Time is explicit
+// (now_ms arguments) so behaviour is deterministic and testable;
+// pass time_ms() in real programs. Capacity <= 0 means
+// unbounded. Expired entries count as misses and are dropped
+// on access. Stats mirror functools.lru_cache cache_info.
+struct KvCacheEntry {
+    key: String,
+    value: String,
+    expires_at: Int,
+    has_expiry: Bool,
+    last_used: Int
+}
+struct KvCache {
+    entries: List<KvCacheEntry>,
+    capacity: Int,
+    clock: Int,
+    hits: Int,
+    misses: Int,
+    evictions: Int
+}
+fn kv_cache_new(capacity: Int) -> KvCache {
+    return KvCache {
+        entries: [], capacity: capacity, clock: 0,
+        hits: 0, misses: 0, evictions: 0
+    };
+}
+fn kv_cache_find(cache: &KvCache, key: &String) -> Int {
+    var i = 0;
+    while i < cache.entries.len() {
+        if &cache.entries[i].key == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn kv_cache_remove_at(cache: &mut KvCache, at: Int) -> Unit {
+    var kept: List<KvCacheEntry> = [];
+    var i = 0;
+    while i < cache.entries.len() {
+        if i != at {
+            kept.push(KvCacheEntry {
+                key: cache.entries[i].key.slice(
+                    0, cache.entries[i].key.len()),
+                value: cache.entries[i].value.slice(
+                    0, cache.entries[i].value.len()),
+                expires_at: cache.entries[i].expires_at,
+                has_expiry: cache.entries[i].has_expiry,
+                last_used: cache.entries[i].last_used
+            });
+        }
+        i = i + 1;
+    }
+    cache.entries = kept;
+}
+fn kv_cache_expiry(ttl_ms: Int, now_ms: Int) -> Int {
+    if ttl_ms > 0 && now_ms > 9223372036854775807 - ttl_ms {
+        return 9223372036854775807;
+    }
+    return now_ms + ttl_ms;
+}
+// ttl_ms <= 0 means no expiry.
+fn kv_cache_set(cache: &mut KvCache, key: &String,
+                value: &String, ttl_ms: Int,
+                now_ms: Int) -> Unit {
+    cache.clock = cache.clock + 1;
+    let at = kv_cache_find(cache, key);
+    if at >= 0 {
+        cache.entries[at].value = value.slice(0, value.len());
+        cache.entries[at].has_expiry = ttl_ms > 0;
+        cache.entries[at].expires_at = kv_cache_expiry(ttl_ms, now_ms);
+        cache.entries[at].last_used = cache.clock;
+        return;
+    }
+    if cache.capacity > 0 {
+        while cache.entries.len() >= cache.capacity {
+            var lru = 0;
+            var i = 1;
+            while i < cache.entries.len() {
+                if cache.entries[i].last_used
+                    < cache.entries[lru].last_used {
+                    lru = i;
+                }
+                i = i + 1;
+            }
+            kv_cache_remove_at(cache, lru);
+            cache.evictions = cache.evictions + 1;
+        }
+    }
+    cache.entries.push(KvCacheEntry {
+        key: key.slice(0, key.len()),
+        value: value.slice(0, value.len()),
+        expires_at: kv_cache_expiry(ttl_ms, now_ms),
+        has_expiry: ttl_ms > 0,
+        last_used: cache.clock
+    });
+}
+fn kv_cache_get(cache: &mut KvCache, key: &String,
+                now_ms: Int) -> Option<String> {
+    let at = kv_cache_find(cache, key);
+    if at < 0 {
+        cache.misses = cache.misses + 1;
+        return Option::None;
+    }
+    if cache.entries[at].has_expiry
+        && now_ms >= cache.entries[at].expires_at {
+        kv_cache_remove_at(cache, at);
+        cache.misses = cache.misses + 1;
+        return Option::None;
+    }
+    cache.clock = cache.clock + 1;
+    cache.entries[at].last_used = cache.clock;
+    cache.hits = cache.hits + 1;
+    return Option::Some(cache.entries[at].value.slice(
+        0, cache.entries[at].value.len()));
+}
+fn kv_cache_delete(cache: &mut KvCache, key: &String) -> Bool {
+    let at = kv_cache_find(cache, key);
+    if at < 0 {
+        return false;
+    }
+    kv_cache_remove_at(cache, at);
+    return true;
+}
+fn kv_cache_clear(cache: &mut KvCache) -> Unit {
+    cache.entries = [];
+}
+// Live (unexpired at now_ms) entry count; does not mutate.
+fn kv_cache_len(cache: &KvCache, now_ms: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < cache.entries.len() {
+        if !cache.entries[i].has_expiry
+            || now_ms < cache.entries[i].expires_at {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
 }

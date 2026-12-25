@@ -176,6 +176,9 @@ fn loc_provider_name(provider: Int) -> String {
 fn loc_is_nan(x: Float) -> Bool {
     return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
 }
+fn loc_is_finite(x: Float) -> Bool {
+    return !loc_is_nan(x) && !(x * 2.0 == x && x != 0.0);
+}
 fn loc_abs(x: Float) -> Float {
     if x < 0.0 {
         return 0.0 - x;
@@ -218,6 +221,12 @@ fn loc_sqrt(x: Float) -> Float {
 fn loc_sin(x: Float) -> Float {
     if loc_is_nan(x) {
         return x;
+    }
+    // Range reduction converts turns to Int, which panicked
+    // (conversion overflow) for |x| beyond i64, and f64 has no
+    // meaningful phase left there anyway: honest NaN.
+    if !loc_is_finite(x) || loc_abs(x) > 1000000000000000.0 {
+        return 0.0 / 0.0;
     }
     let two_pi = 2.0 * LOC_PI;
     var r = x;
@@ -321,6 +330,9 @@ fn loc_normalize_lon(lon: Float) -> Float {
     if loc_is_nan(lon) {
         return lon;
     }
+    if !loc_is_finite(lon) || loc_abs(lon) > 1000000000000000.0 {
+        return 0.0 / 0.0;
+    }
     var v = lon;
     if loc_abs(v) >= 360.0 {
         v = v - toFloat(toInt(v / 360.0)) * 360.0;
@@ -358,8 +370,17 @@ fn loc_fix_new(lat: Float, lon: Float, accuracy_m: Float,
 // range), a known provider, a non-negative timestamp, and
 // speed/bearing either unknown (< 0) or physically sane.
 fn loc_fix_is_valid(f: &LocFix) -> Bool {
-    if loc_is_nan(f.lat) || loc_is_nan(f.lon)
-        || loc_is_nan(f.accuracy_m) {
+    // Every float field: NaN speed/bearing/altitude used to
+    // pass (NaN comparisons are false) and poison downstream
+    // math. Unknown is the documented negative sentinel, and
+    // a sentinel must still be finite.
+    if !loc_is_finite(f.lat) || !loc_is_finite(f.lon)
+        || !loc_is_finite(f.accuracy_m)
+        || !loc_is_finite(f.speed_mps)
+        || !loc_is_finite(f.bearing_deg) {
+        return false;
+    }
+    if f.has_altitude && !loc_is_finite(f.altitude_m) {
         return false;
     }
     if f.lat < 0.0 - 90.0 || f.lat > 90.0
@@ -374,6 +395,18 @@ fn loc_fix_is_valid(f: &LocFix) -> Bool {
         return false;
     }
     if f.bearing_deg >= 360.0 {
+        return false;
+    }
+    // Physical bounds: accuracy larger than Earth's
+    // circumference, speed beyond any surface/aircraft fix,
+    // altitude outside Dead-Sea-to-stratosphere are adapter
+    // corruption, not measurements.
+    if f.accuracy_m > 40000000.0 || f.speed_mps > 10000.0 {
+        return false;
+    }
+    if f.has_altitude
+        && (f.altitude_m < 0.0 - 1000.0
+            || f.altitude_m > 30000.0) {
         return false;
     }
     return true;
@@ -516,6 +549,23 @@ fn loc_fuzz_coarse(f: &LocFix) -> LocFix {
 // cannot read real coordinates); coarse returns the fuzzed fix;
 // fine/background return it unchanged.
 fn loc_apply_permission(f: &LocFix, perm: Int) -> LocPermResult {
+    // Privacy first: no/unknown permission is a denial with a
+    // zeroed fix whatever the raw fix contains. With a real
+    // permission an invalid raw fix is LOC_INVALID (also
+    // zeroed) -- it used to come back LOC_OK with lat 999.
+    if perm != LOC_PERM_COARSE && perm != LOC_PERM_FINE
+        && perm != LOC_PERM_BACKGROUND {
+        return LocPermResult { outcome: LOC_DENIED,
+            fix: loc_fix_new(0.0, 0.0, 0.0, 0.0, false,
+                             0.0 - 1.0, 0.0 - 1.0, 0,
+                             LOC_PROVIDER_PASSIVE, false) };
+    }
+    if !loc_fix_is_valid(f) {
+        return LocPermResult { outcome: LOC_INVALID,
+            fix: loc_fix_new(0.0, 0.0, 0.0, 0.0, false,
+                             0.0 - 1.0, 0.0 - 1.0, 0,
+                             LOC_PROVIDER_PASSIVE, false) };
+    }
     if perm == LOC_PERM_COARSE {
         return LocPermResult { outcome: LOC_OK,
                                fix: loc_fuzz_coarse(f) };
@@ -538,10 +588,13 @@ fn loc_apply_permission(f: &LocFix, perm: Int) -> LocPermResult {
 // the caller rejects mock locations), and stale fixes never win;
 // with no current fix any surviving candidate wins; a candidate
 // more than two minutes newer wins outright and one more than two
-// minutes older never does; otherwise accuracy decides -- more
-// accurate wins, newer wins unless it is over 200 m worse, and a
-// same-provider newer fix wins unless over 50 m worse. The losing
-// outcomes are named so the UI can explain a frozen position.
+// minutes older never does; otherwise (the Android
+// isBetterLocation policy this mirrors) more accurate wins,
+// newer-and-not-less-accurate wins, and newer same-provider
+// wins unless over 200 m worse. Unknown accuracy never beats
+// a known accuracy inside the window, and a known accuracy
+// beats an unknown current. The losing outcomes are named so
+// the UI can explain a frozen position.
 fn loc_fix_decision(candidate: &LocFix, current: &LocFix,
                      has_current: Bool, now_ms: Int,
                      max_age_ms: Int,
@@ -565,13 +618,18 @@ fn loc_fix_decision(candidate: &LocFix, current: &LocFix,
     if dt < 0 - 120000 {
         return LOC_STALE;
     }
+    if candidate.accuracy_m <= 0.0 && current.accuracy_m > 0.0 {
+        // Unknown accuracy never replaces a known one inside
+        // the two-minute window (it used to report the
+        // misleading LOC_INACCURATE via a fake 1e6 delta).
+        return LOC_NOT_BETTER;
+    }
+    if candidate.accuracy_m > 0.0 && current.accuracy_m <= 0.0 {
+        return LOC_OK;
+    }
     var acc_delta = 0.0;
     if candidate.accuracy_m > 0.0 && current.accuracy_m > 0.0 {
         acc_delta = candidate.accuracy_m - current.accuracy_m;
-    } else if candidate.accuracy_m <= 0.0
-        && current.accuracy_m > 0.0 {
-        // Unknown accuracy never beats a known one on accuracy.
-        acc_delta = 1000000.0;
     }
     if acc_delta < 0.0 {
         return LOC_OK;
@@ -632,6 +690,9 @@ fn loc_request_check(req: &LocRequest, perm: Int,
     if !loc_request_is_valid(req) {
         return LOC_INVALID;
     }
+    if perm < LOC_PERM_NONE || perm > LOC_PERM_BACKGROUND {
+        return LOC_INVALID;
+    }
     if perm == LOC_PERM_NONE {
         return LOC_DENIED;
     }
@@ -649,6 +710,12 @@ fn loc_request_check(req: &LocRequest, perm: Int,
 // The first fix is always due.
 fn loc_should_deliver(req: &LocRequest, last: &LocFix,
                        has_last: Bool, candidate: &LocFix) -> Bool {
+    if !loc_request_is_valid(req) || !loc_fix_is_valid(candidate) {
+        return false;
+    }
+    if has_last && !loc_fix_is_valid(last) {
+        return false;
+    }
     if !has_last {
         return true;
     }
@@ -704,21 +771,52 @@ fn loc_geofence_is_valid(g: &LocGeofence) -> Bool {
     }
     return true;
 }
-// Feed a fix; returns the event it caused. Enter fires at
-// distance <= radius; exit only beyond radius + hysteresis, so a
-// device jittering on the boundary does not flap. Dwell fires
-// once per entry after dwell_ms continuously inside. An invalid
-// fix or geofence changes nothing and reports no event.
-fn loc_geofence_update(g: &mut LocGeofence, fix: &LocFix,
-                        now_ms: Int) -> Int {
-    if !loc_geofence_is_valid(g) || !loc_fix_is_valid(fix) {
-        return LOC_GEO_NONE;
+// Certainty of a fix relative to a fence, honouring the
+// fix's own accuracy radius: certainly inside only when the
+// whole accuracy circle is inside, certainly outside only
+// when the whole circle is beyond radius + hysteresis.
+// Unknown accuracy (<= 0) is always uncertain. A 5 km-accuracy
+// fix used to ENTER a 100 m fence; that was a real defect.
+const LOC_GEO_UNCERTAIN: Int = 0;
+const LOC_GEO_CERTAIN_IN: Int = 1;
+const LOC_GEO_CERTAIN_OUT: Int = 2;
+fn loc_geofence_certainty(g: &LocGeofence,
+                           fix: &LocFix) -> Int {
+    if !loc_geofence_is_valid(g) || !loc_fix_is_valid(fix)
+        || fix.accuracy_m <= 0.0 {
+        return LOC_GEO_UNCERTAIN;
     }
     let distance = loc_distance_to_m(fix, g.lat, g.lon);
     if loc_is_nan(distance) {
+        return LOC_GEO_UNCERTAIN;
+    }
+    if distance + fix.accuracy_m <= g.radius_m {
+        return LOC_GEO_CERTAIN_IN;
+    }
+    if distance - fix.accuracy_m
+        > g.radius_m + g.hysteresis_m {
+        return LOC_GEO_CERTAIN_OUT;
+    }
+    return LOC_GEO_UNCERTAIN;
+}
+// Feed a fix; returns the event it caused. Enter fires only
+// on certain-inside, exit only on certain-outside (beyond
+// radius + hysteresis), so boundary jitter and sloppy fixes
+// do not flap the fence. Uncertain fixes change nothing and
+// do not mark the state known. Dwell fires once per entry
+// after dwell_ms, on a certain-inside fix. An invalid fix or
+// geofence, or a regressed clock, changes nothing.
+fn loc_geofence_update(g: &mut LocGeofence, fix: &LocFix,
+                        now_ms: Int) -> Int {
+    if !loc_geofence_is_valid(g) || !loc_fix_is_valid(fix)
+        || now_ms < 0 {
         return LOC_GEO_NONE;
     }
-    if !g.inside && distance <= g.radius_m {
+    let certainty = loc_geofence_certainty(g, fix);
+    if certainty == LOC_GEO_UNCERTAIN {
+        return LOC_GEO_NONE;
+    }
+    if !g.inside && certainty == LOC_GEO_CERTAIN_IN {
         g.inside = true;
         g.known = true;
         g.entered_at_ms = now_ms;
@@ -726,7 +824,7 @@ fn loc_geofence_update(g: &mut LocGeofence, fix: &LocFix,
         g.transitions = g.transitions + 1;
         return LOC_GEO_ENTER;
     }
-    if g.inside && distance > g.radius_m + g.hysteresis_m {
+    if g.inside && certainty == LOC_GEO_CERTAIN_OUT {
         g.inside = false;
         g.known = true;
         g.transitions = g.transitions + 1;
@@ -735,7 +833,9 @@ fn loc_geofence_update(g: &mut LocGeofence, fix: &LocFix,
     if !g.known {
         g.known = true;
     }
-    if g.inside && g.dwell_ms > 0 && !g.dwell_reported
+    if g.inside && certainty == LOC_GEO_CERTAIN_IN
+        && g.dwell_ms > 0 && !g.dwell_reported
+        && now_ms >= g.entered_at_ms
         && now_ms - g.entered_at_ms >= g.dwell_ms {
         g.dwell_reported = true;
         return LOC_GEO_DWELL;
@@ -760,6 +860,20 @@ fn loc_geofence_event_name(event: Int) -> String {
 // unknown accuracy <= 0 gets a large default variance). The
 // result keeps the newer timestamp/provider of `b`.
 fn loc_smooth_fix(a: &LocFix, b: &LocFix) -> LocFix {
+    // An invalid input contributes nothing: return the other
+    // fix unchanged rather than a NaN blend.
+    if !loc_fix_is_valid(a) {
+        return loc_fix_new(b.lat, b.lon, b.accuracy_m,
+                           b.altitude_m, b.has_altitude,
+                           b.speed_mps, b.bearing_deg, b.time_ms,
+                           b.provider, b.is_mock);
+    }
+    if !loc_fix_is_valid(b) {
+        return loc_fix_new(a.lat, a.lon, a.accuracy_m,
+                           a.altitude_m, a.has_altitude,
+                           a.speed_mps, a.bearing_deg, a.time_ms,
+                           a.provider, a.is_mock);
+    }
     var acc_a = a.accuracy_m;
     var acc_b = b.accuracy_m;
     if acc_a <= 0.0 { acc_a = 1000.0; }
@@ -767,7 +881,12 @@ fn loc_smooth_fix(a: &LocFix, b: &LocFix) -> LocFix {
     let wa = 1.0 / (acc_a * acc_a);
     let wb = 1.0 / (acc_b * acc_b);
     let lat = (a.lat * wa + b.lat * wb) / (wa + wb);
-    let lon = (a.lon * wa + b.lon * wb) / (wa + wb);
+    // Unwrap b's longitude next to a's before blending:
+    // 179.9 and -179.9 average to 180, not to 0 (the old
+    // blend teleported the result to the other side of Earth).
+    let b_lon = a.lon + loc_normalize_lon(b.lon - a.lon);
+    let lon = loc_normalize_lon(
+        (a.lon * wa + b_lon * wb) / (wa + wb));
     let acc = loc_sqrt(1.0 / (wa + wb));
     return loc_fix_new(lat, lon, acc, b.altitude_m,
                        b.has_altitude, b.speed_mps, b.bearing_deg,
@@ -778,8 +897,9 @@ fn loc_smooth_fix(a: &LocFix, b: &LocFix) -> LocFix {
 // Fixes without speed/bearing, or negative elapsed, return the
 // input unchanged.
 fn loc_dead_reckon(fix: &LocFix, elapsed_ms: Int) -> LocFix {
-    if elapsed_ms <= 0 || fix.speed_mps < 0.0
-        || fix.bearing_deg < 0.0 {
+    if elapsed_ms <= 0 || !loc_fix_is_valid(fix)
+        || fix.speed_mps < 0.0 || fix.bearing_deg < 0.0
+        || elapsed_ms > 9223372036854775807 - fix.time_ms {
         return loc_fix_new(fix.lat, fix.lon, fix.accuracy_m,
                            fix.altitude_m, fix.has_altitude,
                            fix.speed_mps, fix.bearing_deg,
@@ -792,14 +912,23 @@ fn loc_dead_reckon(fix: &LocFix, elapsed_ms: Int) -> LocFix {
     let lam1 = loc_deg_to_rad(fix.lon);
     let sin_phi2 = loc_sin(phi1) * loc_cos(delta)
         + loc_cos(phi1) * loc_sin(delta) * loc_cos(theta);
-    var phi2 = loc_atan2(sin_phi2,
-        loc_sqrt(1.0 - sin_phi2 * sin_phi2));
+    var clamped = sin_phi2;
+    if clamped > 1.0 { clamped = 1.0; }
+    if clamped < 0.0 - 1.0 { clamped = 0.0 - 1.0; }
+    var phi2 = loc_atan2(clamped,
+        loc_sqrt(1.0 - clamped * clamped));
     let lam2 = lam1 + loc_atan2(
         loc_sin(theta) * loc_sin(delta) * loc_cos(phi1),
         loc_cos(delta) - loc_sin(phi1) * sin_phi2);
+    // Uncertainty grows with reckoned distance (5%): a dead-
+    // reckoned fix must not claim the original accuracy.
+    var accuracy = fix.accuracy_m;
+    if accuracy > 0.0 {
+        accuracy = accuracy + dist * 0.05;
+    }
     return loc_fix_new(loc_rad_to_deg(phi2),
                        loc_normalize_lon(loc_rad_to_deg(lam2)),
-                       fix.accuracy_m, fix.altitude_m,
+                       accuracy, fix.altitude_m,
                        fix.has_altitude, fix.speed_mps,
                        fix.bearing_deg,
                        fix.time_ms + elapsed_ms, fix.provider,
@@ -808,7 +937,14 @@ fn loc_dead_reckon(fix: &LocFix, elapsed_ms: Int) -> LocFix {
 // Total path length in metres over consecutive fixes.
 fn loc_track_length_m(fixes: &List<LocFix>) -> Float {
     var total: Float = 0.0;
-    var i = 1;
+    var i = 0;
+    while i < fixes.len() {
+        if !loc_fix_is_valid(&fixes[i]) {
+            return 0.0 / 0.0;
+        }
+        i = i + 1;
+    }
+    i = 1;
     while i < fixes.len() {
         total = total + loc_distance_m(&fixes[i - 1], &fixes[i]);
         i = i + 1;
@@ -823,5 +959,445 @@ fn loc_track_mean_speed_milli(fixes: &List<LocFix>) -> Int {
         - fixes[0].time_ms;
     if elapsed <= 0 { return 0 - 1; }
     let dist = loc_track_length_m(fixes);
-    return toInt(dist * 1000000.0 / toFloat(elapsed) + 0.5);
+    if loc_is_nan(dist) || !loc_is_finite(dist) {
+        return 0 - 1;
+    }
+    let milli = dist * 1000000.0 / toFloat(elapsed) + 0.5;
+    if milli > 9000000000000000000.0 {
+        return 0 - 1;
+    }
+    return toInt(milli);
+}
+
+// ---- wave 10: delivery state, current-fix selection ----
+// Mobile Extensions ch.6: current location, updates, required
+// accuracy, geofences, foreground/background permissions
+// separate and requested when needed. max_updates and the
+// desired interval were dead fields before this wave: nothing
+// enforced them. Competitor parity: Android
+// LocationRequest (interval / minUpdateInterval /
+// minUpdateDistance / maxUpdates / priority) and iOS
+// CLLocationManager (desiredAccuracy / distanceFilter).
+
+fn loc_accuracy_class_name(class_code: Int) -> String {
+    if class_code == LOC_ACC_EXCELLENT {
+        return "excellent";
+    }
+    if class_code == LOC_ACC_GOOD {
+        return "good";
+    }
+    if class_code == LOC_ACC_FAIR {
+        return "fair";
+    }
+    if class_code == LOC_ACC_COARSE {
+        return "coarse";
+    }
+    if class_code == LOC_ACC_POOR {
+        return "poor";
+    }
+    return "unknown";
+}
+fn loc_priority_name(priority: Int) -> String {
+    if priority == LOC_PRIORITY_HIGH {
+        return "high";
+    }
+    if priority == LOC_PRIORITY_BALANCED {
+        return "balanced";
+    }
+    if priority == LOC_PRIORITY_LOW {
+        return "low";
+    }
+    if priority == LOC_PRIORITY_PASSIVE {
+        return "passive";
+    }
+    return "unknown";
+}
+// Minimum permission a priority can honestly run under.
+fn loc_priority_min_permission(priority: Int) -> Int {
+    if priority == LOC_PRIORITY_HIGH {
+        return LOC_PERM_FINE;
+    }
+    if priority == LOC_PRIORITY_BALANCED
+        || priority == LOC_PRIORITY_LOW
+        || priority == LOC_PRIORITY_PASSIVE {
+        return LOC_PERM_COARSE;
+    }
+    return 0 - 1;
+}
+// Foreground/background separation (ch.6 note): a background
+// request needs the background permission specifically; fine
+// foreground permission does not silently cover it.
+fn loc_request_check_background(req: &LocRequest, perm: Int,
+                                 provider_available: Bool,
+                                 needs_background: Bool) -> Int {
+    let base = loc_request_check(req, perm, provider_available);
+    if base != LOC_OK {
+        return base;
+    }
+    if needs_background && perm != LOC_PERM_BACKGROUND {
+        return LOC_DENIED;
+    }
+    return LOC_OK;
+}
+// Provider the adapter should prefer for a priority, given
+// what is actually available (gps/network availability are
+// adapter facts). -1 when nothing can serve the priority.
+fn loc_recommended_provider(priority: Int, gps_available: Bool,
+                             network_available: Bool) -> Int {
+    if priority == LOC_PRIORITY_HIGH {
+        if gps_available {
+            return LOC_PROVIDER_GPS;
+        }
+        if network_available {
+            return LOC_PROVIDER_FUSED;
+        }
+        return 0 - 1;
+    }
+    if priority == LOC_PRIORITY_BALANCED {
+        if gps_available && network_available {
+            return LOC_PROVIDER_FUSED;
+        }
+        if network_available {
+            return LOC_PROVIDER_NETWORK;
+        }
+        if gps_available {
+            return LOC_PROVIDER_GPS;
+        }
+        return 0 - 1;
+    }
+    if priority == LOC_PRIORITY_LOW {
+        if network_available {
+            return LOC_PROVIDER_NETWORK;
+        }
+        if gps_available {
+            return LOC_PROVIDER_PASSIVE;
+        }
+        return 0 - 1;
+    }
+    if priority == LOC_PRIORITY_PASSIVE {
+        return LOC_PROVIDER_PASSIVE;
+    }
+    return 0 - 1;
+}
+
+// Stateful delivery: enforces desired interval, fastest
+// interval, displacement AND max_updates together, and knows
+// when the request is exhausted (adapter must stop updates).
+struct LocDelivery {
+    delivered: Int,
+    last_time_ms: Int,
+    last_lat: Float,
+    last_lon: Float,
+    has_last: Bool,
+    exhausted: Bool
+}
+fn loc_delivery_new() -> LocDelivery {
+    return LocDelivery {
+        delivered: 0, last_time_ms: 0, last_lat: 0.0,
+        last_lon: 0.0, has_last: false, exhausted: false
+    };
+}
+fn loc_delivery_due(req: &LocRequest, state: &LocDelivery,
+                     candidate: &LocFix) -> Bool {
+    if state.exhausted || !loc_request_is_valid(req)
+        || !loc_fix_is_valid(candidate) {
+        return false;
+    }
+    if req.max_updates > 0
+        && state.delivered >= req.max_updates {
+        return false;
+    }
+    if !state.has_last {
+        return true;
+    }
+    if candidate.time_ms < state.last_time_ms {
+        return false;
+    }
+    let elapsed = candidate.time_ms - state.last_time_ms;
+    if req.min_interval_ms > 0 && elapsed < req.min_interval_ms {
+        return false;
+    }
+    if req.interval_ms > 0 && elapsed < req.interval_ms {
+        // Desired interval not reached: due only if the device
+        // moved at least twice the displacement threshold
+        // (a real move should not wait for the cadence), and
+        // never before the fastest interval above.
+        if req.min_displacement_m <= 0.0 {
+            return false;
+        }
+        let last = loc_fix_new(state.last_lat, state.last_lon,
+                               0.0, 0.0, false, 0.0 - 1.0,
+                               0.0 - 1.0, state.last_time_ms,
+                               LOC_PROVIDER_FUSED, false);
+        if loc_distance_m(&last, candidate)
+            < 2.0 * req.min_displacement_m {
+            return false;
+        }
+    }
+    if req.min_displacement_m > 0.0 {
+        let last = loc_fix_new(state.last_lat, state.last_lon,
+                               0.0, 0.0, false, 0.0 - 1.0,
+                               0.0 - 1.0, state.last_time_ms,
+                               LOC_PROVIDER_FUSED, false);
+        if loc_distance_m(&last, candidate)
+            < req.min_displacement_m {
+            return false;
+        }
+    }
+    return true;
+}
+// Record a delivered fix; returns false when it was not due
+// (nothing recorded). Exhaustion flips exactly at max_updates.
+fn loc_delivery_record(req: &LocRequest,
+                        state: &mut LocDelivery,
+                        candidate: &LocFix) -> Bool {
+    if !loc_delivery_due(req, state, candidate) {
+        return false;
+    }
+    state.delivered = state.delivered + 1;
+    state.last_time_ms = candidate.time_ms;
+    state.last_lat = candidate.lat;
+    state.last_lon = candidate.lon;
+    state.has_last = true;
+    if req.max_updates > 0
+        && state.delivered >= req.max_updates {
+        state.exhausted = true;
+    }
+    return true;
+}
+fn loc_delivery_remaining(req: &LocRequest,
+                           state: &LocDelivery) -> Int {
+    if req.max_updates <= 0 {
+        return 0 - 1;
+    }
+    let left = req.max_updates - state.delivered;
+    if left < 0 {
+        return 0;
+    }
+    return left;
+}
+// Earliest time the next fix could be due on cadence alone
+// (displacement can only be judged with a candidate fix).
+fn loc_next_due_ms(req: &LocRequest,
+                     state: &LocDelivery) -> Int {
+    if state.exhausted {
+        return 0 - 1;
+    }
+    if !state.has_last {
+        return 0;
+    }
+    var wait = req.interval_ms;
+    if req.min_interval_ms > wait {
+        wait = req.min_interval_ms;
+    }
+    return state.last_time_ms + wait;
+}
+
+// Location.current: pick the best fix from what providers
+// reported, under permission + freshness + accuracy ceiling.
+// Returns index or -1. Mock fixes are skipped when rejected;
+// accuracy ceiling 0 means no ceiling, unknown accuracy never
+// satisfies a ceiling.
+fn loc_pick_current(fixes: &List<LocFix>, perm: Int,
+                      now_ms: Int, max_age_ms: Int,
+                      max_accuracy_m: Float,
+                      reject_mock: Bool) -> Int {
+    if perm < LOC_PERM_COARSE || perm > LOC_PERM_BACKGROUND {
+        return 0 - 1;
+    }
+    var best = 0 - 1;
+    var i = 0;
+    while i < fixes.len() {
+        let f = &fixes[i];
+        var usable = loc_fix_is_valid(f)
+            && !loc_is_stale(f, now_ms, max_age_ms)
+            && !(reject_mock && f.is_mock);
+        if usable && max_accuracy_m > 0.0 {
+            usable = f.accuracy_m > 0.0
+                && f.accuracy_m <= max_accuracy_m;
+        }
+        if usable {
+            if best < 0 {
+                best = i;
+            } else if loc_fix_decision(f, &fixes[best], true,
+                                         now_ms, max_age_ms,
+                                         reject_mock) == LOC_OK {
+                best = i;
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+// Great-circle midpoint (antimeridian-safe).
+fn loc_midpoint(a: &LocFix, b: &LocFix) -> LocFix {
+    if !loc_fix_is_valid(a) || !loc_fix_is_valid(b) {
+        return loc_fix_new(0.0, 0.0, 0.0, 0.0, false, 0.0 - 1.0,
+                           0.0 - 1.0, 0, LOC_PROVIDER_PASSIVE,
+                           false);
+    }
+    let lat1 = loc_deg_to_rad(a.lat);
+    let lat2 = loc_deg_to_rad(b.lat);
+    let dlon = loc_deg_to_rad(loc_normalize_lon(b.lon - a.lon));
+    let bx = loc_cos(lat2) * loc_cos(dlon);
+    let by = loc_cos(lat2) * loc_sin(dlon);
+    let lat = loc_atan2(loc_sin(lat1) + loc_sin(lat2),
+        loc_sqrt((loc_cos(lat1) + bx) * (loc_cos(lat1) + bx)
+                 + by * by));
+    let lon = loc_deg_to_rad(a.lon)
+        + loc_atan2(by, loc_cos(lat1) + bx);
+    var time_ms = a.time_ms;
+    if b.time_ms > time_ms {
+        time_ms = b.time_ms;
+    }
+    return loc_fix_new(loc_rad_to_deg(lat),
+                       loc_normalize_lon(loc_rad_to_deg(lon)),
+                       0.0, 0.0, false, 0.0 - 1.0, 0.0 - 1.0,
+                       time_ms, LOC_PROVIDER_FUSED, false);
+}
+// Track bounds as [min_lat, min_lon, max_lat, max_lon] in
+// micro-degrees. Longitude bounds use the shortest covering
+// arc (antimeridian tracks do not span the whole planet);
+// empty/invalid track returns an empty list.
+fn loc_track_bounds_micro(fixes: &List<LocFix>) -> List<Int> {
+    if fixes.len() == 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    var min_lat = 90.0;
+    var max_lat = 0.0 - 90.0;
+    var lons: List<Float> = [];
+    var i = 0;
+    while i < fixes.len() {
+        if !loc_fix_is_valid(&fixes[i]) {
+            var empty: List<Int> = [];
+            return empty;
+        }
+        if fixes[i].lat < min_lat {
+            min_lat = fixes[i].lat;
+        }
+        if fixes[i].lat > max_lat {
+            max_lat = fixes[i].lat;
+        }
+        lons.push(fixes[i].lon);
+        i = i + 1;
+    }
+    // Insertion sort of longitudes, then largest empty gap.
+    var a = 1;
+    while a < lons.len() {
+        var b = a;
+        while b > 0 && lons[b] < lons[b - 1] {
+            let tmp = lons[b];
+            lons[b] = lons[b - 1];
+            lons[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var best_gap = 0.0 - 1.0;
+    var arc_start = lons[0];
+    var arc_end = lons[lons.len() - 1];
+    var k = 0;
+    while k < lons.len() {
+        var next = 0.0;
+        var gap = 0.0;
+        if k + 1 < lons.len() {
+            next = lons[k + 1];
+            gap = next - lons[k];
+        } else {
+            next = lons[0] + 360.0;
+            gap = next - lons[k];
+        }
+        if gap > best_gap {
+            best_gap = gap;
+            arc_start = next;
+            arc_end = lons[k];
+        }
+        k = k + 1;
+    }
+    var out: List<Int> = [];
+    out.push(toInt(min_lat * 1000000.0));
+    out.push(toInt(loc_normalize_lon(arc_start) * 1000000.0));
+    out.push(toInt(max_lat * 1000000.0));
+    out.push(toInt(loc_normalize_lon(arc_end) * 1000000.0));
+    return out;
+}
+// Evaluate many fences against one fix: returns the event per
+// fence in order (Android allows up to 100 fences per app;
+// the caller owns the list, this layer evaluates honestly).
+fn loc_geofences_update(fences: &mut List<LocGeofence>,
+                         fix: &LocFix,
+                         now_ms: Int) -> List<Int> {
+    var events: List<Int> = [];
+    var i = 0;
+    while i < fences.len() {
+        events.push(loc_geofence_update(&mut fences[i], fix,
+                                        now_ms));
+        i = i + 1;
+    }
+    return events;
+}
+
+// GPX 1.1 track export (the interchange form every mapping
+// tool reads). Coordinates at micro-degree precision from
+// integer math, so formatting is exact and locale-free.
+// Invalid/empty tracks export as "".
+fn loc_format_micro_deg(micro: Int) -> String {
+    var sign = "";
+    var v = micro;
+    if v < 0 {
+        sign = "-";
+        v = 0 - v;
+    }
+    let whole = v / 1000000;
+    var frac = to_string(v % 1000000);
+    while frac.len() < 6 {
+        frac = "0" + frac;
+    }
+    return sign + to_string(whole) + "." + frac;
+}
+fn loc_track_to_gpx(fixes: &List<LocFix>,
+                     name: &String) -> String {
+    if fixes.len() == 0 || loc_is_blank(name) {
+        return "";
+    }
+    // No XML escaping in this layer: a name that would break
+    // the document is refused, not emitted raw.
+    var n = 0;
+    while n < name.len() {
+        let b = name.byte_at(n);
+        if b == 60 || b == 62 || b == 38 || b == 34 {
+            return "";
+        }
+        n = n + 1;
+    }
+    var i = 0;
+    while i < fixes.len() {
+        if !loc_fix_is_valid(&fixes[i]) {
+            return "";
+        }
+        i = i + 1;
+    }
+    var out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        + "<gpx version=\"1.1\" creator=\"YEV\">"
+        + "<trk><name>" + name + "</name><trkseg>";
+    i = 0;
+    while i < fixes.len() {
+        let f = &fixes[i];
+        out = out + "<trkpt lat=\""
+            + loc_format_micro_deg(toInt(f.lat * 1000000.0))
+            + "\" lon=\""
+            + loc_format_micro_deg(toInt(f.lon * 1000000.0))
+            + "\">";
+        if f.has_altitude {
+            out = out + "<ele>"
+                + loc_format_micro_deg(
+                    toInt(f.altitude_m * 1000000.0))
+                + "</ele>";
+        }
+        out = out + "</trkpt>";
+        i = i + 1;
+    }
+    out = out + "</trkseg></trk></gpx>";
+    return out;
 }

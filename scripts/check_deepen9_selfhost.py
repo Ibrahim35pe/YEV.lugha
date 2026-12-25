@@ -726,40 +726,42 @@ def main():
                   "fn main() -> Int { return 0; }", None)
 
         # ---- subset limits ----
-        h.subset("lazy-generator",
+        h.valid("lazy-generator-wave10",
                  "lazy generator fn g() -> Int { yield 1; } "
-                 "fn main() -> Int { return 0; }",
-                 "lazy generator")
-        h.subset("cancel-token",
+                 "fn main() -> Int {"
+                 " for x in g() { println(x); }"
+                 " return 0; }", "1\n")
+        h.valid("cancel-token-wave10",
                  "fn main() -> Int { let t = cancel_token(); "
                  "println(t.is_cancelled()); return 0; }",
-                 "cancel_token")
-        h.subset("channel",
+                 "false\n")
+        h.valid("channel-wave10",
                  "async fn prod(ch: Channel<Int>) -> Unit { "
                  "ch.send(1); } fn main() -> Int { "
                  "let ch: Channel<Int> = channel(1); "
                  "let t = prod(ch); "
                  "match ch.recv() { Some(v) => println(v), "
                  "None => println(0), }; t.join(); "
-                 "return 0; }", "channel")
+                 "return 0; }", "1\n")
         h.subset("float",
                  "fn main() -> Int { let x = 1.5; "
                  "return 0; }", "Float")
-        h.subset("type-alias",
+        h.valid("type-alias-wave10",
                  "type X = Int; fn main() -> Int { "
                  "let x: X = 1; println(x); return 0; }",
-                 "alias")
-        h.subset_all("defer",
+                 "1\n")
+        h.valid("defer-wave10",
                      "fn main() -> Int { defer println(1); "
-                     "println(2); return 0; }")
-        h.subset_all("default-arg",
+                     "println(2); return 0; }", "2\n1\n")
+        h.valid("default-arg-wave10",
                      "fn f(x: Int = 5) -> Int { return x; } "
                      "fn main() -> Int { println(f()); "
-                     "return 0; }")
-        h.subset_all("named-arg",
+                     "return 0; }", "5\n")
+        h.valid("named-arg-wave10",
                      "fn f(x: Int, y: Int) -> Int { "
                      "return x - y; } fn main() -> Int { "
-                     "println(f(y: 1, x: 10)); return 0; }")
+                     "println(f(y: 1, x: 10)); return 0; }",
+                     "9\n")
 
         # ---- Stage 0 defects, not copied ----
         h.stage0_defect(

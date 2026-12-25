@@ -10,12 +10,24 @@
 // and the reason this unit exists: resolve a name here, then
 // connect to the A record it returns.
 //
-// Parsed records: A (dotted quad), AAAA (RFC 5952-style text
-// with :: compression), CNAME/NS/PTR (name), MX (preference +
-// name), TXT (character-strings concatenated), SOA (mname,
-// rname and the five counters as text), SRV (priority, weight,
-// port, target as text). Any other type is returned as hex of
-// its raw RDATA so nothing is silently dropped.
+// Parsed records: A (dotted quad), AAAA (RFC 5952 text with ::
+// compression and dotted IPv4-mapped form), CNAME/NS/PTR
+// (name), MX (preference + name), TXT (character-strings
+// concatenated), SOA (mname, rname and the five counters as
+// text), SRV (priority, weight, port, target as text), CAA,
+// DS, DNSKEY, RRSIG, NSEC, SVCB/HTTPS (priority + target +
+// parameter hex), and EDNS OPT (surfaced on DnsMessage). Any
+// other type is returned as hex of its raw RDATA so nothing is
+// silently dropped. Names use RFC 1035 presentation escaping
+// (\. \\ \DDD) like dnspython, so a label containing a dot
+// or non-printable bytes cannot masquerade as more labels.
+//
+// This is the yev.net resolveHost surface (spec 20.7) plus the
+// wire codec under it. Honest limits: DNS-over-TCP only (the
+// runtime has no UDP syscall), no DNSSEC validation (records
+// parse, signatures are not verified), no DoT/DoH, and no
+// receive timeout (tcp_recv blocks; the runtime has no
+// non-blocking or deadline primitive).
 
 const DNS_TYPE_A: Int = 1;
 const DNS_TYPE_NS: Int = 2;
@@ -26,6 +38,14 @@ const DNS_TYPE_MX: Int = 15;
 const DNS_TYPE_TXT: Int = 16;
 const DNS_TYPE_AAAA: Int = 28;
 const DNS_TYPE_SRV: Int = 33;
+const DNS_TYPE_OPT: Int = 41;
+const DNS_TYPE_DS: Int = 43;
+const DNS_TYPE_RRSIG: Int = 46;
+const DNS_TYPE_NSEC: Int = 47;
+const DNS_TYPE_DNSKEY: Int = 48;
+const DNS_TYPE_SVCB: Int = 64;
+const DNS_TYPE_HTTPS: Int = 65;
+const DNS_TYPE_CAA: Int = 257;
 
 const DNS_CLASS_IN: Int = 1;
 const DNS_MAX_MESSAGE: Int = 65535;
@@ -170,6 +190,31 @@ fn dns_name_error(message: &String) -> DnsNameResult {
         error: message.slice(0, message.len())
     };
 }
+// RFC 1035 presentation escaping for one label: '.', '\\',
+// ';', '(', ')', '"', '@', '$' and space get a backslash;
+// bytes outside printable ASCII become \DDD (three digits).
+fn dns_escape_label(label: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < label.len() {
+        let b = label.byte_at(i);
+        if b == 46 || b == 92 || b == 59 || b == 40 || b == 41
+            || b == 34 || b == 64 || b == 36 || b == 32 {
+            pieces.push("\\");
+            pieces.push(label.slice(i, i + 1));
+        } else if b < 33 || b > 126 {
+            var digits = to_string(b);
+            while digits.len() < 3 {
+                digits = "0" + digits;
+            }
+            pieces.push("\\" + digits);
+        } else {
+            pieces.push(label.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
 // Decode a possibly-compressed name at `offset`. next_offset is
 // where the field after the name starts in the original stream
 // (after the first pointer, when one was followed). Pointer
@@ -233,10 +278,13 @@ fn dns_parse_name(msg: &String, offset: Int) -> DnsNameResult {
                 return dns_name_error(&"label runs past end of message");
             }
             total = total + len + 1;
-            if total > 255 {
+            // Wire form is total + 1 root byte and must be
+            // <= 255, so total itself is capped at 254.
+            if total > 254 {
                 return dns_name_error(&"name too long");
             }
-            labels.push(msg.slice(pos + 1, pos + 1 + len));
+            labels.push(dns_escape_label(
+                &msg.slice(pos + 1, pos + 1 + len)));
             pos = pos + 1 + len;
         }
     }
@@ -262,8 +310,16 @@ struct DnsMessage {
     recursion_desired: Bool,
     recursion_available: Bool,
     rcode: Int,
+    authenticated_data: Bool,
+    checking_disabled: Bool,
+    // EDNS (RFC 6891): -1 / false when no OPT record present.
+    // rcode already includes the extended rcode bits.
+    edns_udp_size: Int,
+    edns_version: Int,
+    edns_do: Bool,
     question_name: String,
     question_type: Int,
+    question_class: Int,
     answers: List<DnsRecord>,
     authorities: List<DnsRecord>,
     additionals: List<DnsRecord>
@@ -274,7 +330,10 @@ fn dns_message_error(message: &String) -> DnsMessage {
         id: 0, is_response: false, opcode: 0,
         authoritative: false, truncated: false,
         recursion_desired: false, recursion_available: false,
-        rcode: 0, question_name: "", question_type: 0,
+        rcode: 0, authenticated_data: false,
+        checking_disabled: false, edns_udp_size: 0 - 1,
+        edns_version: 0 - 1, edns_do: false,
+        question_name: "", question_type: 0, question_class: 0,
         answers: [], authorities: [], additionals: []
     };
 }
@@ -306,6 +365,23 @@ fn dns_hex_group(value: Int) -> String {
 // IPv6 text with the longest run of >= 2 zero groups folded to
 // "::" (RFC 5952 section 4.2; a single zero group is not).
 fn dns_format_aaaa(rdata: &String) -> String {
+    // IPv4-mapped ::ffff:a.b.c.d (RFC 5952 section 5, matching
+    // inet_ntop).
+    var mapped = true;
+    var m = 0;
+    while m < 10 {
+        if rdata.byte_at(m) != 0 {
+            mapped = false;
+        }
+        m = m + 1;
+    }
+    if mapped && rdata.byte_at(10) == 255
+        && rdata.byte_at(11) == 255 {
+        return "::ffff:" + to_string(rdata.byte_at(12)) + "."
+            + to_string(rdata.byte_at(13)) + "."
+            + to_string(rdata.byte_at(14)) + "."
+            + to_string(rdata.byte_at(15));
+    }
     var groups: List<Int> = [];
     var i = 0;
     while i < 8 {
@@ -358,10 +434,39 @@ fn dns_format_aaaa(rdata: &String) -> String {
     }
     return out;
 }
+// True when the label sequence at offset is uncompressed and
+// ends exactly at `end` (SRV target, RFC 2782: compression is
+// forbidden there).
+fn dns_uncompressed_name_end(msg: &String, offset: Int,
+                             end: Int) -> Int {
+    var pos = offset;
+    loop {
+        if pos >= end {
+            return 0 - 1;
+        }
+        let len = msg.byte_at(pos);
+        if len == 0 {
+            return pos + 1;
+        }
+        if len > 63 || pos + 1 + len > end {
+            return 0 - 1;
+        }
+        pos = pos + 1 + len;
+    }
+    return 0 - 1;
+}
+fn dns_uncompressed_name_exact(msg: &String, offset: Int,
+                               end: Int) -> Bool {
+    return dns_uncompressed_name_end(msg, offset, end) == end;
+}
 // Format one record's RDATA. Returns ok=false via the record's
 // rdata being "" only when the caller checks `valid` -- YEV has
 // no tuple returns, so this packs into DnsNameResult: name is
 // the formatted rdata, next_offset carries the MX preference.
+// Names inside RDATA must end exactly at the RDATA boundary
+// (a compression pointer counts as its two bytes); a name that
+// runs past rdlen into the next record is malformed, never
+// silently accepted.
 fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
                     rdlen: Int) -> DnsNameResult {
     let end = offset + rdlen;
@@ -394,6 +499,9 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         if !parsed.ok {
             return dns_name_error(&parsed.error);
         }
+        if parsed.next_offset != end {
+            return dns_name_error(&"name does not fill rdata");
+        }
         return DnsNameResult {
             ok: true, name: parsed.name.slice(0, parsed.name.len()), next_offset: 0 - 1,
             error: ""
@@ -406,6 +514,9 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         let parsed = dns_parse_name(msg, offset + 2);
         if !parsed.ok {
             return dns_name_error(&parsed.error);
+        }
+        if parsed.next_offset != end {
+            return dns_name_error(&"MX name does not fill rdata");
         }
         return DnsNameResult {
             ok: true, name: parsed.name.slice(0, parsed.name.len()),
@@ -433,12 +544,15 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         if !mname.ok {
             return dns_name_error(&mname.error);
         }
+        if mname.next_offset > end {
+            return dns_name_error(&"SOA mname overruns rdata");
+        }
         let rname = dns_parse_name(msg, mname.next_offset);
         if !rname.ok {
             return dns_name_error(&rname.error);
         }
         let nums = rname.next_offset;
-        if nums + 20 > end {
+        if nums + 20 != end {
             return dns_name_error(&"bad SOA record length");
         }
         return DnsNameResult {
@@ -457,6 +571,10 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         if rdlen < 7 {
             return dns_name_error(&"bad SRV record length");
         }
+        if !dns_uncompressed_name_exact(msg, offset + 6, end) {
+            return dns_name_error(
+                &"SRV target compressed or overruns rdata");
+        }
         let parsed = dns_parse_name(msg, offset + 6);
         if !parsed.ok {
             return dns_name_error(&parsed.error);
@@ -467,6 +585,125 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
                 + to_string(dns_read_u16(msg, offset + 2)) + " "
                 + to_string(dns_read_u16(msg, offset + 4)) + " "
                 + parsed.name.slice(0, parsed.name.len()),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_CAA {
+        // flags(1) tag-length(1) tag value(rest, no length).
+        if rdlen < 2 {
+            return dns_name_error(&"bad CAA record length");
+        }
+        let tag_len = msg.byte_at(offset + 1);
+        if tag_len == 0 || offset + 2 + tag_len > end {
+            return dns_name_error(&"bad CAA tag length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(msg.byte_at(offset)) + " "
+                + msg.slice(offset + 2, offset + 2 + tag_len)
+                + " \""
+                + msg.slice(offset + 2 + tag_len, end) + "\"",
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_DS {
+        if rdlen < 4 {
+            return dns_name_error(&"bad DS record length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(dns_read_u16(msg, offset)) + " "
+                + to_string(msg.byte_at(offset + 2)) + " "
+                + to_string(msg.byte_at(offset + 3)) + " "
+                + dns_hex(&msg.slice(offset + 4, end)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_DNSKEY {
+        if rdlen < 4 {
+            return dns_name_error(&"bad DNSKEY record length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(dns_read_u16(msg, offset)) + " "
+                + to_string(msg.byte_at(offset + 2)) + " "
+                + to_string(msg.byte_at(offset + 3)) + " "
+                + dns_hex(&msg.slice(offset + 4, end)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_RRSIG {
+        // covered(2) alg(1) labels(1) orig-ttl(4) expiry(4)
+        // inception(4) key-tag(2) signer-name signature(rest).
+        if rdlen < 19 {
+            return dns_name_error(&"bad RRSIG record length");
+        }
+        let signer = dns_parse_name(msg, offset + 18);
+        if !signer.ok {
+            return dns_name_error(&signer.error);
+        }
+        if signer.next_offset > end {
+            return dns_name_error(&"RRSIG signer overruns rdata");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: dns_type_name(dns_read_u16(msg, offset)) + " "
+                + to_string(msg.byte_at(offset + 2)) + " "
+                + to_string(msg.byte_at(offset + 3)) + " "
+                + to_string(dns_read_u32(msg, offset + 4)) + " "
+                + to_string(dns_read_u32(msg, offset + 8)) + " "
+                + to_string(dns_read_u32(msg, offset + 12)) + " "
+                + to_string(dns_read_u16(msg, offset + 16)) + " "
+                + signer.name.slice(0, signer.name.len()) + " "
+                + dns_hex(&msg.slice(signer.next_offset, end)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_NSEC {
+        let next_name = dns_parse_name(msg, offset);
+        if !next_name.ok {
+            return dns_name_error(&next_name.error);
+        }
+        if next_name.next_offset > end {
+            return dns_name_error(&"NSEC name overruns rdata");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: next_name.name.slice(0, next_name.name.len())
+                + " " + dns_hex(&msg.slice(
+                    next_name.next_offset, end)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_SVCB || rtype == DNS_TYPE_HTTPS {
+        if rdlen < 3 {
+            return dns_name_error(&"bad SVCB record length");
+        }
+        // TargetName must not be compressed (RFC 9460); the
+        // SvcParams follow it inside the same RDATA.
+        if dns_uncompressed_name_end(msg, offset + 2, end) < 0 {
+            return dns_name_error(
+                &"SVCB target compressed or overruns rdata");
+        }
+        let target = dns_parse_name(msg, offset + 2);
+        if !target.ok {
+            return dns_name_error(&target.error);
+        }
+        var text = to_string(dns_read_u16(msg, offset)) + " "
+            + target.name.slice(0, target.name.len());
+        if target.next_offset < end {
+            text += " params="
+                + dns_hex(&msg.slice(target.next_offset, end));
+        }
+        return DnsNameResult {
+            ok: true, name: text, next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == DNS_TYPE_OPT {
+        // Pseudo-record: formatted by dns_parse_message from
+        // class/ttl; here just expose option bytes as hex.
+        return DnsNameResult {
+            ok: true, name: dns_hex(&msg.slice(offset, end)),
             next_offset: 0 - 1, error: ""
         };
     }
@@ -549,6 +786,7 @@ fn dns_parse_message(msg: &String) -> DnsMessage {
     var pos = 12;
     var question_name = "";
     var question_type = 0;
+    var question_class = 0;
     var q = 0;
     while q < qd {
         let parsed = dns_parse_name(msg, pos);
@@ -562,6 +800,7 @@ fn dns_parse_message(msg: &String) -> DnsMessage {
         if q == 0 {
             question_name = parsed.name;
             question_type = dns_read_u16(msg, pos);
+            question_class = dns_read_u16(msg, pos + 2);
         }
         pos = pos + 4;
         q = q + 1;
@@ -580,6 +819,23 @@ fn dns_parse_message(msg: &String) -> DnsMessage {
     if !additionals.ok {
         return dns_message_error(&additionals.error);
     }
+    // EDNS OPT pseudo-record (RFC 6891): class is the UDP
+    // payload size, TTL packs extended rcode / version / flags.
+    var edns_udp_size = 0 - 1;
+    var edns_version = 0 - 1;
+    var edns_do = false;
+    var rcode = flags & 15;
+    var ai = 0;
+    while ai < additionals.records.len() {
+        if additionals.records[ai].rtype == DNS_TYPE_OPT {
+            edns_udp_size = additionals.records[ai].rclass;
+            let opt_ttl = additionals.records[ai].ttl;
+            rcode = rcode | (((opt_ttl >> 24) & 255) << 4);
+            edns_version = (opt_ttl >> 16) & 255;
+            edns_do = (opt_ttl & 32768) != 0;
+        }
+        ai = ai + 1;
+    }
     return DnsMessage {
         ok: true, error: "",
         id: dns_read_u16(msg, 0),
@@ -589,9 +845,15 @@ fn dns_parse_message(msg: &String) -> DnsMessage {
         truncated: (flags & 512) != 0,
         recursion_desired: (flags & 256) != 0,
         recursion_available: (flags & 128) != 0,
-        rcode: flags & 15,
+        rcode: rcode,
+        authenticated_data: (flags & 32) != 0,
+        checking_disabled: (flags & 16) != 0,
+        edns_udp_size: edns_udp_size,
+        edns_version: edns_version,
+        edns_do: edns_do,
         question_name: question_name,
         question_type: question_type,
+        question_class: question_class,
         answers: answers.records,
         authorities: authorities.records,
         additionals: additionals.records
@@ -604,6 +866,12 @@ fn dns_rcode_name(rcode: Int) -> String {
     if rcode == 3 { return "NXDOMAIN"; }
     if rcode == 4 { return "NOTIMP"; }
     if rcode == 5 { return "REFUSED"; }
+    if rcode == 6 { return "YXDOMAIN"; }
+    if rcode == 7 { return "YXRRSET"; }
+    if rcode == 8 { return "NXRRSET"; }
+    if rcode == 9 { return "NOTAUTH"; }
+    if rcode == 10 { return "NOTZONE"; }
+    if rcode == 16 { return "BADVERS"; }
     return "RCODE" + to_string(rcode);
 }
 fn dns_type_name(rtype: Int) -> String {
@@ -616,6 +884,14 @@ fn dns_type_name(rtype: Int) -> String {
     if rtype == DNS_TYPE_TXT { return "TXT"; }
     if rtype == DNS_TYPE_AAAA { return "AAAA"; }
     if rtype == DNS_TYPE_SRV { return "SRV"; }
+    if rtype == DNS_TYPE_OPT { return "OPT"; }
+    if rtype == DNS_TYPE_DS { return "DS"; }
+    if rtype == DNS_TYPE_RRSIG { return "RRSIG"; }
+    if rtype == DNS_TYPE_NSEC { return "NSEC"; }
+    if rtype == DNS_TYPE_DNSKEY { return "DNSKEY"; }
+    if rtype == DNS_TYPE_SVCB { return "SVCB"; }
+    if rtype == DNS_TYPE_HTTPS { return "HTTPS"; }
+    if rtype == DNS_TYPE_CAA { return "CAA"; }
     return "TYPE" + to_string(rtype);
 }
 // First A answer as a dotted quad, "" when there is none.
@@ -688,6 +964,12 @@ fn dns_resolve(server: &String, port: Int, name: &String,
     if !message.is_response {
         return dns_message_error(&"message is not a response");
     }
+    // The question must echo ours (name case-insensitively,
+    // trailing dot ignored): a mismatched answer is not ours.
+    if message.question_type != qtype
+        || !dns_names_equal(&message.question_name, name) {
+        return dns_message_error(&"response question mismatch");
+    }
     return message;
 }
 // All A answers for a name from a server on the standard port,
@@ -709,4 +991,323 @@ fn dns_resolve_a(server: &String, name: &String) -> List<String> {
         i = i + 1;
     }
     return out;
+}
+
+// ---------- Wave 10 additions ----------
+// Case-insensitive name equality, trailing dot ignored.
+fn dns_names_equal(a: &String, b: &String) -> Bool {
+    var a_end = a.len();
+    var b_end = b.len();
+    if a_end > 1 && a.byte_at(a_end - 1) == 46 {
+        a_end = a_end - 1;
+    }
+    if b_end > 1 && b.byte_at(b_end - 1) == 46 {
+        b_end = b_end - 1;
+    }
+    if a_end != b_end {
+        return false;
+    }
+    var i = 0;
+    while i < a_end {
+        var ca = a.byte_at(i);
+        var cb = b.byte_at(i);
+        if ca >= 65 && ca <= 90 {
+            ca = ca + 32;
+        }
+        if cb >= 65 && cb <= 90 {
+            cb = cb + 32;
+        }
+        if ca != cb {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Query with CD flag and an EDNS OPT record (RFC 6891):
+// edns_bufsize <= 0 omits OPT (classic query); do_bit requests
+// DNSSEC records. "" when name/type invalid.
+fn dns_build_query_ex(id: Int, name: &String, qtype: Int,
+                      rd: Bool, cd: Bool, edns_bufsize: Int,
+                      do_bit: Bool) -> String {
+    let wire_name = dns_encode_name(name);
+    if wire_name.len() == 0 || qtype < 1 || qtype > 65535 {
+        return "";
+    }
+    var flags = 0;
+    if rd {
+        flags = flags | 256;
+    }
+    if cd {
+        flags = flags | 16;
+    }
+    var arcount = 0;
+    var opt = "";
+    if edns_bufsize > 0 {
+        arcount = 1;
+        var bufsize = edns_bufsize;
+        if bufsize < 512 {
+            bufsize = 512;
+        }
+        if bufsize > 65535 {
+            bufsize = 65535;
+        }
+        var opt_ttl = 0;
+        if do_bit {
+            opt_ttl = 32768;
+        }
+        opt = byte_string(0) + dns_u16be(DNS_TYPE_OPT)
+            + dns_u16be(bufsize)
+            + dns_u16be((opt_ttl >> 16) & 65535)
+            + dns_u16be(opt_ttl & 65535) + dns_u16be(0);
+    }
+    return dns_u16be(id & 65535) + dns_u16be(flags)
+        + dns_u16be(1) + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(arcount) + wire_name + dns_u16be(qtype)
+        + dns_u16be(DNS_CLASS_IN) + opt;
+}
+// PTR owner name for an IPv4 dotted quad, "" when invalid.
+fn dns_reverse_name_ipv4(ip: &String) -> String {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= ip.len() {
+        if i == ip.len() || ip.byte_at(i) == 46 {
+            if i == start || i - start > 3 {
+                return "";
+            }
+            var value = 0;
+            var j = start;
+            while j < i {
+                let b = ip.byte_at(j);
+                if b < 48 || b > 57 {
+                    return "";
+                }
+                value = value * 10 + (b - 48);
+                j = j + 1;
+            }
+            if value > 255 {
+                return "";
+            }
+            parts.push(ip.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if parts.len() != 4 {
+        return "";
+    }
+    return parts[3].slice(0, parts[3].len()) + "."
+        + parts[2].slice(0, parts[2].len()) + "."
+        + parts[1].slice(0, parts[1].len()) + "."
+        + parts[0].slice(0, parts[0].len()) + ".in-addr.arpa";
+}
+// All answer rdata of one type, in wire order.
+fn dns_answers_of_type(message: &DnsMessage,
+                       rtype: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < message.answers.len() {
+        if message.answers[i].rtype == rtype {
+            out.push(message.answers[i].rdata.slice(
+                0, message.answers[i].rdata.len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Resolve A records following CNAME chains (up to 8 hops,
+// loop-safe): each hop is a fresh query unless the same
+// response already carries the target's A records. Empty on
+// any failure; use dns_resolve when the reason matters.
+fn dns_resolve_a_chase(server: &String, port: Int,
+                       name: &String) -> List<String> {
+    var current = name.slice(0, name.len());
+    var visited: List<String> = [];
+    var hop = 0;
+    while hop < 8 {
+        var seen = false;
+        var v = 0;
+        while v < visited.len() {
+            if dns_names_equal(&visited[v], &current) {
+                seen = true;
+            }
+            v = v + 1;
+        }
+        if seen {
+            return [];
+        }
+        visited.push(current.slice(0, current.len()));
+        let id = (time_ms() + hop * 7919) & 65535;
+        let message = dns_resolve(server, port, &current,
+                                  DNS_TYPE_A, id);
+        if !message.ok || message.rcode != 0 {
+            return [];
+        }
+        let addrs = dns_answers_of_type(&message, DNS_TYPE_A);
+        if addrs.len() > 0 {
+            return addrs;
+        }
+        let cnames = dns_answers_of_type(&message,
+                                         DNS_TYPE_CNAME);
+        if cnames.len() == 0 {
+            return [];
+        }
+        current = cnames[0].slice(0, cnames[0].len());
+        hop = hop + 1;
+    }
+    return [];
+}
+// Parse resolv.conf content: nameserver addresses in order.
+fn dns_parse_resolv_conf(content: &String) -> List<String> {
+    return dns_resolv_conf_values(content, &"nameserver");
+}
+// Parse resolv.conf content: search domains (search line, or
+// the single domain line when no search line exists).
+fn dns_parse_resolv_search(content: &String) -> List<String> {
+    let search = dns_resolv_conf_values(content, &"search");
+    if search.len() > 0 {
+        return search;
+    }
+    return dns_resolv_conf_values(content, &"domain");
+}
+fn dns_resolv_conf_values(content: &String,
+                          keyword: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= content.len() {
+        if i == content.len() || content.byte_at(i) == 10 {
+            var line = content.slice(start, i);
+            // Strip comments (# or ;) and trailing CR.
+            var cut = line.len();
+            var j = 0;
+            while j < line.len() {
+                let b = line.byte_at(j);
+                if b == 35 || b == 59 {
+                    cut = j;
+                    j = line.len();
+                } else {
+                    j = j + 1;
+                }
+            }
+            line = line.slice(0, cut);
+            // Tokenize on space/tab/CR.
+            var tokens: List<String> = [];
+            var tstart = 0 - 1;
+            var k = 0;
+            while k <= line.len() {
+                let at_end = k == line.len();
+                var is_space = at_end;
+                if !at_end {
+                    let b = line.byte_at(k);
+                    is_space = b == 32 || b == 9 || b == 13;
+                }
+                if is_space {
+                    if tstart >= 0 {
+                        tokens.push(line.slice(tstart, k));
+                        tstart = 0 - 1;
+                    }
+                } else if tstart < 0 {
+                    tstart = k;
+                }
+                k = k + 1;
+            }
+            if tokens.len() > 1 && &tokens[0] == keyword {
+                var t = 1;
+                while t < tokens.len() {
+                    out.push(tokens[t].slice(0, tokens[t].len()));
+                    t = t + 1;
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// System nameservers from /etc/resolv.conf (empty when the
+// file is unreadable -- e.g. on a platform without one).
+fn dns_system_servers() -> List<String> {
+    match read_file(&"/etc/resolv.conf") {
+        Ok(content) => {
+            return dns_parse_resolv_conf(&content);
+        },
+        Err(e) => {
+            return [];
+        }
+    };
+}
+
+// ---- TTL answer cache (explicit time, deterministic) ----
+struct DnsCacheEntry {
+    name: String,
+    rtype: Int,
+    answers: List<String>,
+    expires_at: Int
+}
+struct DnsCache {
+    entries: List<DnsCacheEntry>
+}
+fn dns_cache_new() -> DnsCache {
+    return DnsCache { entries: [] };
+}
+// Store answers until now_ms + ttl_seconds (the minimum TTL of
+// the answer set is the caller's to compute; ttl <= 0 stores
+// nothing, matching "do not cache").
+fn dns_cache_put(cache: &mut DnsCache, name: &String,
+                 rtype: Int, answers: &List<String>,
+                 ttl_seconds: Int, now_ms: Int) -> Unit {
+    if ttl_seconds <= 0 {
+        return;
+    }
+    var stored: List<String> = [];
+    var i = 0;
+    while i < answers.len() {
+        stored.push(answers[i].slice(0, answers[i].len()));
+        i = i + 1;
+    }
+    var at = 0 - 1;
+    i = 0;
+    while i < cache.entries.len() {
+        if cache.entries[i].rtype == rtype
+            && dns_names_equal(&cache.entries[i].name, name) {
+            at = i;
+        }
+        i = i + 1;
+    }
+    let entry = DnsCacheEntry {
+        name: name.slice(0, name.len()),
+        rtype: rtype,
+        answers: stored,
+        expires_at: now_ms + ttl_seconds * 1000
+    };
+    if at >= 0 {
+        cache.entries[at] = entry;
+    } else {
+        cache.entries.push(entry);
+    }
+}
+// Cached answers, or None when absent/expired at now_ms.
+fn dns_cache_get(cache: &DnsCache, name: &String, rtype: Int,
+                 now_ms: Int) -> Option<List<String>> {
+    var i = 0;
+    while i < cache.entries.len() {
+        if cache.entries[i].rtype == rtype
+            && dns_names_equal(&cache.entries[i].name, name) {
+            if now_ms >= cache.entries[i].expires_at {
+                return Option::None;
+            }
+            var out: List<String> = [];
+            var j = 0;
+            while j < cache.entries[i].answers.len() {
+                out.push(cache.entries[i].answers[j].slice(
+                    0, cache.entries[i].answers[j].len()));
+                j = j + 1;
+            }
+            return Option::Some(out);
+        }
+        i = i + 1;
+    }
+    return Option::None;
 }

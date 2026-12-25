@@ -431,8 +431,12 @@ fn main() -> Int {
         },
     };
     // Invalid patterns compile to None, never crash.
+    // (\\b and (?x) became valid in wave 10; a{2}{3} and [\\d-z]
+    // became invalid there — both directions are covered here.)
     let invalid: List<String> = ["(a", "a)", "[a", "a**", "*a",
-        "[z-a]", "a\\", "\\b", "a{2,1}", "a{1001}", "(?x)a"];
+        "[z-a]", "a\\", "a{2,1}", "a{1001}", "a{2}{3}", "[\\d-z]"];
+    check(&mut c, &"word boundary valid", regex_is_valid(&"\\b"));
+    check(&mut c, &"verbose flag valid", regex_is_valid(&"(?x)a"));
     var vi = 0;
     while vi < invalid.len() {
         check(&mut c, &"invalid pattern",

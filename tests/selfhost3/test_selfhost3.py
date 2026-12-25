@@ -694,14 +694,15 @@ fn main() -> Int {
          " { return result; }\nfn main() -> Int { return 0; }"),
     ]:
         h.compile_reject(name, text)
-    h.compile_subset_reject("lazy generator", """
+    # Wave 10 made lazy generators valid.
+    h.compile_run_both("lazy generator", """
 lazy generator fn g() -> Int { yield 1; }
 fn main() -> Int {
     var a = g();
     match a.next() { Some(v) => println(v), None => println(0) };
     return 0;
 }
-""", "lazy generator fn")
+""", "1\n")
     # Wave 9 made actors valid; this was the wave-3
     # subset case, now asserted as a valid program.
     h.compile_run_both("actor", """
@@ -717,18 +718,18 @@ fn main() -> Int {
     return 0;
 }
 """, "0\ntrue\n0\n")
-    h.compile_subset_reject("cancellation builtin", """
+    h.compile_run_both("cancellation builtin", """
 fn main() -> Int {
     let token = cancel_token();
     println(token.is_cancelled());
     return 0;
 }
-""", "cancel_token")
-    h.compile_subset_reject("Generator type", """
+""", "false\n")
+    h.compile_run_both("Generator type", """
 lazy generator fn g() -> Int { yield 1; }
 fn first(gen: Generator<Int>) -> Int { return 0; }
-fn main() -> Int { return first(g()); }
-""", "lazy generator")
+fn main() -> Int { println(first(g())); return 0; }
+""", "0\n")
 
 
 def regression_tests(h):

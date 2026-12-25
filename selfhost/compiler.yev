@@ -14,9 +14,10 @@
 // Supported subset (anything else is a compile error here, even if
 // full YEV accepts it). The subset deliberately includes everything
 // this file itself uses, so the compiler compiles its own source:
-//   - Top level: fn (up to 12 parameters, mutual recursion allowed:
-//     signatures are collected in a first pass), struct, enum with
-//     payloads, const with an Int/Bool/String literal value,
+//   - Top level: fn (any parameter count, mutual recursion
+//     allowed: signatures are collected in a first pass),
+//     struct, enum with payloads, const with a constant
+//     expression value (inlined at each use site, as Stage 0),
 //     impl blocks (inherent and `impl Trait for Type`),
 //     trait/interface signature blocks, and class declarations
 //     (fields and methods in any order), including inheritance:
@@ -143,15 +144,35 @@
 //   - Builtins: print/println/eprint/eprintln (Int/Bool/String),
 //     to_string, panic, exit, arg_count, arg, env, input,
 //     read_file, write_file, append_file, file_exists,
-//     remove_file, time_ms, sleep_ms, char_string, byte_string.
+//     remove_file, time_ms, sleep_ms, char_string, byte_string,
+//     and the TCP builtins tcp_listen/tcp_accept/tcp_connect
+//     (localhost or dotted IPv4 only)/tcp_send/tcp_recv/
+//     tcp_close with Stage 0's syscall semantics.
+//   - Lazy generators, channels, select, cancellation,
+//     defer/guard, type aliases, named/default arguments,
+//     pipeline `|>`, properties and const expressions
+//     (wave 10): `lazy generator fn` runs the producer on
+//     its own OS thread feeding a capacity-1 channel;
+//     Generator<T> next/take/collect/close/is_closed and
+//     for-each, with scope-exit close+join of named locals
+//     and parameters (defers first, then generator drops,
+//     both LIFO, as Stage 0); Channel<T> bounded MPMC
+//     send/try_send/recv/try_recv/close/is_closed/len/
+//     capacity plus cancellable variants; `select` polls
+//     arms in written order with timeout/default;
+//     CancelToken with sleep_cancellable/spawn_cancellable;
+//     `defer`/`guard`; `type Name = Type;` aliases;
+//     named/default arguments on free functions (arguments
+//     evaluate in parameter order); pipeline desugaring;
+//     class/impl properties `get`/`set` with virtual
+//     dispatch. See docs/deepen10-selfhost.md.
 // Not supported (each a clear subset error, never silent):
-// Float (including `impl Float` and the other numeric-type
-// owners), generic classes/traits/methods (generic traits and
-// methods are rejected by Stage 0 too), import, channels,
-// TCP builtins, type aliases, and the remaining
-// thread-backed language-wave features: `lazy generator fn`
-// (Generator<T>), CancelToken and the cancellation
-// builtins. parser.yev/checker.yev do understand them.
+// Float and the other numeric types (including `impl Float`
+// and the other numeric-type owners), generic
+// classes/traits/methods (generic traits and methods are
+// rejected by Stage 0 too), import, @derive/annotations,
+// macros and reflection. parser.yev/checker.yev reject
+// those too.
 //   - Async/await (wave 8): `async fn` and the specification
 //     form `fn f(...) async -> T` for free functions (generic
 //     included), methods, associated functions, trait
@@ -225,7 +246,11 @@ struct Tok {
 // 6 Self placeholder, 7 fn type, 8 generic type parameter,
 // 9 Task, 10 tuple (elements in ptys like fn parameters),
 // 11 actor handle (fields segment mirrors the state type in
-// aux1; the value is the mailbox pointer).
+// aux1; the value is the mailbox pointer), 12 Channel<T>
+// (aux1 element; the value is the mailbox pointer, Copy),
+// 13 Generator<T> (aux1 element; the value is a box
+// [channel][producer task][closed flag]), 14 CancelToken
+// (the value is a mailbox pointer only ever closed).
 // aux1/aux2: element / payload / Ok / Err type ids; for kind 7
 // aux1 is the return type and aux2 is 1 for `async fn` types. off/cnt: struct fields in fld_*,
 // enum variants in varnt_*, fn parameters in ptys (shared with
@@ -283,6 +308,29 @@ struct Ctx {
     fn_async: List<Int>,
     cur_async: Int,
     cur_gen_elem: Int,
+    cur_gen_lazy: Int,
+    postfix_stop: Int,
+    skip_no_pipe: Int,
+    block_depth: Int,
+    clean_kind: List<Int>,
+    clean_slot: List<Int>,
+    clean_depth: List<Int>,
+    clean_var: List<Int>,
+    clean_active: List<Int>,
+    clean_code: List<String>,
+    loop_body_depth: List<Int>,
+    in_defer: Int,
+    last_moved_clean: Int,
+    alias_names: List<String>,
+    alias_pos: List<Int>,
+    alias_ty: List<Int>,
+    alias_busy: List<Int>,
+    fn_pname: List<String>,
+    fn_pdefault: List<Int>,
+    fn_pdefault_text: List<String>,
+    map_texts: List<String>,
+    scan_names: List<String>,
+    scan_pos: List<Int>,
     gen_slot: Int,
     result_slot: Int,
     result_idx: Int,
@@ -380,6 +428,8 @@ struct Ctx {
     cl_sub_ty: List<Int>,
     cl_done: List<Int>,
     cl_async: List<Int>,
+    cl_src: List<String>,
+    src_synthetic: Int,
     thunk_names: List<String>,
     tys_tmpl: List<Int>,
     tys_arg_off: List<Int>,
@@ -603,6 +653,44 @@ fn lex_string(src: &String, start: Int) -> Tok {
                 value = value + "\r";
             } else if e == 48 {
                 value = value + "\0";
+            } else if e == 117 {
+                if i + 2 >= n || src.byte_at(i + 2) != 123 {
+                    return Tok { kind: K_EOF, text: "",
+                                 start: start,
+                                 end: die_int(src, i, &"invalid escape sequence") };
+                }
+                var cp: Int = 0;
+                var digits: Int = 0;
+                var j: Int = i + 3;
+                var hexing: Bool = true;
+                while hexing && j < n {
+                    let hb: Int = src.byte_at(j);
+                    var hv: Int = 0 - 1;
+                    if hb >= 48 && hb <= 57 {
+                        hv = hb - 48;
+                    } else if hb >= 97 && hb <= 102 {
+                        hv = hb - 87;
+                    } else if hb >= 65 && hb <= 70 {
+                        hv = hb - 55;
+                    }
+                    if hv < 0 {
+                        hexing = false;
+                    } else {
+                        cp = cp * 16 + hv;
+                        digits = digits + 1;
+                        j = j + 1;
+                    }
+                }
+                if digits == 0 || digits > 6 || j >= n
+                    || src.byte_at(j) != 125
+                    || cp > 1114111
+                    || (cp >= 55296 && cp <= 57343) {
+                    return Tok { kind: K_EOF, text: "",
+                                 start: start,
+                                 end: die_int(src, i, &"invalid unicode escape") };
+                }
+                value = value + char_string(cp);
+                i = j - 1;
             } else {
                 return Tok { kind: K_EOF, text: "", start: start,
                              end: die_int(src, i, &"invalid escape sequence") };
@@ -671,6 +759,7 @@ fn lex_at(src: &String, pos: Int) -> Tok {
             || str_eq(&two, &"!=") || str_eq(&two, &"<=") || str_eq(&two, &">=")
             || str_eq(&two, &"&&") || str_eq(&two, &"||")
             || str_eq(&two, &"::") || str_eq(&two, &"..")
+            || str_eq(&two, &"|>")
             || str_eq(&two, &"+=") || str_eq(&two, &"-=")
             || str_eq(&two, &"*=") || str_eq(&two, &"/=")
             || str_eq(&two, &"%=") || str_eq(&two, &"<<")
@@ -965,6 +1054,77 @@ fn task_ty(ctx: &mut Ctx, elem: Int) -> Int {
     return composite_ty(ctx, 9, elem, 0);
 }
 
+// Template index for the builtin generic owners Channel /
+// Generator, created on first use: one type parameter `T`,
+// a placeholder type (kind 12/13, aux1 = TY_SELF, flag 128)
+// that owns `impl Channel` / `impl Generator` methods, and
+// instantiations carrying the template index and argument
+// segment so method monomorphisation (register_method_inst)
+// works exactly as for `impl Box`. The template is never
+// "defined" (gt_defined stays 0), so fill_instantiation
+// leaves these types alone.
+fn builtin_template(ctx: &mut Ctx, kind: Int,
+                    name: &String) -> Int {
+    let gt: Int = find_template(ctx, name);
+    if gt >= 0 {
+        return gt;
+    }
+    let placeholder: Int = add_type(ctx, kind, TY_SELF, 0, name);
+    let idx: Int = ctx.gt_name.len();
+    ctx.gt_name.push(dup(name));
+    ctx.gt_kind.push(kind);
+    ctx.gt_pos.push(0);
+    ctx.gt_tp_off.push(ctx.gt_tp_name.len());
+    ctx.gt_tp_cnt.push(1);
+    ctx.gt_tp_name.push("T");
+    ctx.gt_off.push(0);
+    ctx.gt_cnt.push(0);
+    ctx.gt_defined.push(0);
+    ctx.gt_placeholder.push(placeholder);
+    ctx.tys_tmpl[placeholder] = idx;
+    ctx.tys_flags[placeholder] = 128;
+    return idx;
+}
+
+fn channel_ty(ctx: &mut Ctx, elem: Int) -> Int {
+    let gt: Int = builtin_template(ctx, 12, &"Channel");
+    var args: List<Int> = [];
+    args.push(elem);
+    let ty: Int = instantiate_ty(ctx, gt, &args);
+    ctx.tys_aux1[ty] = elem;
+    return ty;
+}
+
+fn generator_ty(ctx: &mut Ctx, elem: Int) -> Int {
+    let gt: Int = builtin_template(ctx, 13, &"Generator");
+    var args: List<Int> = [];
+    args.push(elem);
+    let ty: Int = instantiate_ty(ctx, gt, &args);
+    ctx.tys_aux1[ty] = elem;
+    return ty;
+}
+
+fn cancel_token_ty(ctx: &mut Ctx) -> Int {
+    var i: Int = 0;
+    while i < ctx.tys_kind.len() {
+        if ctx.tys_kind[i] == 14 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return add_type(ctx, 14, 0, 0, &"CancelToken");
+}
+
+fn channel_placeholder_ty(ctx: &mut Ctx) -> Int {
+    let gt: Int = builtin_template(ctx, 12, &"Channel");
+    return ctx.gt_placeholder[gt];
+}
+
+fn generator_placeholder_ty(ctx: &mut Ctx) -> Int {
+    let gt: Int = builtin_template(ctx, 13, &"Generator");
+    return ctx.gt_placeholder[gt];
+}
+
 // Tuple type `(A, B)` / `(A,)` / `()`, deduplicated by
 // element list (stored in ptys like fn parameters). `()` is
 // its own type, distinct from `Unit`, as in Stage 0.
@@ -994,6 +1154,9 @@ fn tuple_ty(ctx: &mut Ctx, elems: &List<Int>) -> Int {
     while k < elems.len() {
         ctx.ptys.push(elems[k]);
         ctx.fn_pborrow.push(0);
+        ctx.fn_pname.push("");
+        ctx.fn_pdefault.push(0 - 1);
+        ctx.fn_pdefault_text.push("");
         k = k + 1;
     }
     return id;
@@ -1039,6 +1202,9 @@ fn fn_ty(ctx: &mut Ctx, params: &List<Int>, ret: Int,
     while k < params.len() {
         ctx.ptys.push(params[k]);
         ctx.fn_pborrow.push(0);
+        ctx.fn_pname.push("");
+        ctx.fn_pdefault.push(0 - 1);
+        ctx.fn_pdefault_text.push("");
         k = k + 1;
     }
     return id;
@@ -1086,7 +1252,16 @@ fn subst_ty(ctx: &mut Ctx, ty: Int, names: &List<String>,
         }
         return ty;
     }
-    if kind == 1 || kind == 2 || kind == 9 {
+    if kind == 12 && ctx.tys_aux1[ty] != TY_SELF {
+        return channel_ty(ctx, subst_ty(ctx, ctx.tys_aux1[ty],
+                                        names, tys));
+    }
+    if kind == 13 && ctx.tys_aux1[ty] != TY_SELF {
+        return generator_ty(ctx, subst_ty(ctx, ctx.tys_aux1[ty],
+                                          names, tys));
+    }
+    if kind == 1 || kind == 2 || kind == 9 || kind == 12
+        || kind == 13 {
         return composite_ty(ctx, kind,
                             subst_ty(ctx, ctx.tys_aux1[ty],
                                      names, tys), 0);
@@ -1141,7 +1316,16 @@ fn subst_self(ctx: &mut Ctx, ty: Int, owner: Int) -> Int {
         return owner;
     }
     let kind: Int = ctx.tys_kind[ty];
-    if kind == 1 || kind == 2 || kind == 9 {
+    if kind == 12 && ctx.tys_aux1[ty] != TY_SELF {
+        return channel_ty(ctx,
+                          subst_self(ctx, ctx.tys_aux1[ty], owner));
+    }
+    if kind == 13 && ctx.tys_aux1[ty] != TY_SELF {
+        return generator_ty(ctx,
+                            subst_self(ctx, ctx.tys_aux1[ty], owner));
+    }
+    if kind == 1 || kind == 2 || kind == 9 || kind == 12
+        || kind == 13 {
         return composite_ty(ctx, kind,
                             subst_self(ctx, ctx.tys_aux1[ty], owner), 0);
     }
@@ -1198,7 +1382,16 @@ fn subst_owner(ctx: &mut Ctx, ty: Int, placeholder: Int,
         return recv;
     }
     let kind: Int = ctx.tys_kind[ty];
-    if kind == 1 || kind == 2 || kind == 9 {
+    if kind == 12 && ctx.tys_aux1[ty] != TY_SELF {
+        return channel_ty(ctx, subst_owner(
+            ctx, ctx.tys_aux1[ty], placeholder, recv));
+    }
+    if kind == 13 && ctx.tys_aux1[ty] != TY_SELF {
+        return generator_ty(ctx, subst_owner(
+            ctx, ctx.tys_aux1[ty], placeholder, recv));
+    }
+    if kind == 1 || kind == 2 || kind == 9 || kind == 12
+        || kind == 13 {
         return composite_ty(ctx, kind,
                             subst_owner(ctx, ctx.tys_aux1[ty],
                                         placeholder, recv), 0);
@@ -1268,8 +1461,21 @@ fn type_name(ctx: &mut Ctx, ty: Int) -> String {
     }
     let kind: Int = ctx.tys_kind[ty];
     if kind == 0 || kind == 4 || kind == 5 || kind == 6
-        || kind == 8 || kind == 11 {
+        || kind == 8 || kind == 11 || kind == 14 {
         return dup(&ctx.tys_name[ty]);
+    }
+    if kind == 12 || kind == 13 {
+        if ctx.tys_aux1[ty] == TY_SELF {
+            return dup(&ctx.tys_name[ty]);
+        }
+        var out: String = if kind == 12 {
+            "Channel<"
+        } else {
+            "Generator<"
+        };
+        out = out + type_name(ctx, ctx.tys_aux1[ty]);
+        out = out + ">";
+        return out;
     }
     if kind == 10 {
         var out: String = "(";
@@ -1670,13 +1876,35 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         what = what + "` (numeric types other than Int)";
         return subset_die(src, pos, &what);
     }
-    if str_eq(&name, &"Generator") {
-        return subset_die(src, pos,
-            &"`Generator<T>` (lazy generators run on a producer thread)");
-    }
-    if str_eq(&name, &"Channel") {
-        return subset_die(src, pos,
-            &"`Channel<T>` (channels run on OS threads)");
+    if str_eq(&name, &"Generator") || str_eq(&name, &"Channel") {
+        if !at_text(ctx, src, p, &"<") {
+            if str_eq(&name, &"Generator") {
+                return die_res(src, pos,
+                    &"`Generator` needs a type argument, e.g. `Generator<Int>`");
+            }
+            return die_res(src, pos, &"unknown type `Channel`");
+        }
+        p = expect(ctx, src, p, &"<");
+        if at_text(ctx, src, p, &"&") {
+            var bmsg: String = "`";
+            bmsg = bmsg + &name;
+            bmsg = bmsg + "<&...>` cannot carry a borrowed value; values move between threads";
+            return die_res(src, pos, &bmsg);
+        }
+        var elem: Res = parse_type(ctx, src, p);
+        if at_text(ctx, src, elem.pos, &",") {
+            var amsg: String = "`";
+            amsg = amsg + &name;
+            amsg = amsg + "` takes 1 type argument, found 2";
+            return die_res(src, pos, &amsg);
+        }
+        p = expect_gt(ctx, src, elem.pos);
+        let ty: Int = if str_eq(&name, &"Channel") {
+            channel_ty(ctx, elem.ty)
+        } else {
+            generator_ty(ctx, elem.ty)
+        };
+        return Res { text: "", pos: p, ty: ty };
     }
     if str_eq(&name, &"Task") {
         if !at_text(ctx, src, p, &"<") {
@@ -1693,8 +1921,11 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                      ty: task_ty(ctx, elem.ty) };
     }
     if str_eq(&name, &"CancelToken") {
-        return subset_die(src, pos,
-            &"`CancelToken` (cooperative cancellation needs threads)");
+        if at_text(ctx, src, p, &"<") {
+            return die_res(src, pos,
+                &"`CancelToken` takes no type arguments");
+        }
+        return Res { text: "", pos: p, ty: cancel_token_ty(ctx) };
     }
     if str_eq(&name, &"List") || str_eq(&name, &"Option") {
         p = expect(ctx, src, p, &"<");
@@ -1758,6 +1989,34 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         return Res { text: "", pos: p,
                      ty: instantiate_ty(ctx, gt, &args) };
     }
+    var ai: Int = 0;
+    while ai < ctx.alias_names.len() {
+        if str_eq(&ctx.alias_names[ai], &name) {
+            if at_text(ctx, src, p, &"<") {
+                var gmsg: String = "unknown generic type `";
+                gmsg = gmsg + &name;
+                gmsg = gmsg + "`";
+                return die_res(src, pos, &gmsg);
+            }
+            if ctx.alias_ty[ai] >= 0 {
+                return Res { text: "", pos: p,
+                             ty: ctx.alias_ty[ai] };
+            }
+            if ctx.alias_busy[ai] == 1 {
+                var rmsg: String = "type alias `";
+                rmsg = rmsg + &name;
+                rmsg = rmsg + "` is recursive";
+                return die_res(src, pos, &rmsg);
+            }
+            ctx.alias_busy[ai] = 1;
+            var rhs_r: Res = parse_type(ctx, src,
+                                        ctx.alias_pos[ai]);
+            ctx.alias_busy[ai] = 0;
+            ctx.alias_ty[ai] = rhs_r.ty;
+            return Res { text: "", pos: p, ty: rhs_r.ty };
+        }
+        ai = ai + 1;
+    }
     let named: Int = find_named_type(ctx, &name);
     if named < 0 {
         if at_text(ctx, src, p, &"<") {
@@ -1806,12 +2065,147 @@ fn add_var(ctx: &mut Ctx, name: &String, mutable: Int, ty: Int) -> Int {
         ctx.muts.push(mutable);
         ctx.var_tys.push(ty);
     }
+    let var_idx: Int = ctx.count;
     ctx.count = ctx.count + 1;
     ctx.next_slot = ctx.next_slot + 1;
     if slot > ctx.max_slot {
         ctx.max_slot = slot;
     }
+    if name.len() > 0 && name.byte_at(0) != 36
+        && ctx.tys_kind[ty] == 13 {
+        clean_push(ctx, 1, slot, var_idx, &"");
+    }
     return slot;
+}
+
+// Scope cleanup stack: defers and Generator drops. Stage 0
+// runs a scope's defers (LIFO) before closing its generator
+// locals (also LIFO), on every exit path: fallthrough,
+// return, break/continue, and `?` propagation. A generator
+// local moved into an owned position deactivates its entry
+// (see compile_primary); borrowing method calls reactivate.
+fn clean_push(ctx: &mut Ctx, kind: Int, slot: Int,
+              var_idx: Int, code: &String) -> Unit {
+    ctx.clean_kind.push(kind);
+    ctx.clean_slot.push(slot);
+    ctx.clean_depth.push(ctx.block_depth);
+    ctx.clean_var.push(var_idx);
+    ctx.clean_active.push(1);
+    ctx.clean_code.push(dup(code));
+}
+
+fn clean_code_for(ctx: &mut Ctx, min_depth: Int) -> String {
+    var out: String = "";
+    var pass: Int = 0;
+    while pass < 2 {
+        var i: Int = ctx.clean_kind.len() - 1;
+        while i >= 0 {
+            if ctx.clean_active[i] == 1
+                && ctx.clean_depth[i] >= min_depth
+                && ((pass == 0 && ctx.clean_kind[i] == 0)
+                    || (pass == 1 && ctx.clean_kind[i] != 0)) {
+                if ctx.clean_kind[i] == 0 {
+                    out = out + &ctx.clean_code[i];
+                } else {
+                    out = out + "    mov rdi, ";
+                    out = out + slot_ref(ctx.clean_slot[i]);
+                    out = out + "\n    call yev_gen_close\n";
+                }
+            }
+            i = i - 1;
+        }
+        pass = pass + 1;
+    }
+    return out;
+}
+
+fn clean_pop_to(ctx: &mut Ctx, min_depth: Int) -> Unit {
+    var popping: Bool = true;
+    while popping && ctx.clean_kind.len() > 0 {
+        let top: Int = ctx.clean_kind.len() - 1;
+        if ctx.clean_depth[top] >= min_depth {
+            match ctx.clean_kind.pop() {
+                Some(_) => { },
+                None => { }
+            };
+            match ctx.clean_slot.pop() {
+                Some(_) => { },
+                None => { }
+            };
+            match ctx.clean_depth.pop() {
+                Some(_) => { },
+                None => { }
+            };
+            match ctx.clean_var.pop() {
+                Some(_) => { },
+                None => { }
+            };
+            match ctx.clean_active.pop() {
+                Some(_) => { },
+                None => { }
+            };
+            match ctx.clean_code.pop() {
+                Some(_) => { },
+                None => { }
+            };
+        } else {
+            popping = false;
+        }
+    }
+}
+
+fn clean_truncate(ctx: &mut Ctx, saved: Int) -> Unit {
+    while ctx.clean_kind.len() > saved {
+        match ctx.clean_kind.pop() {
+            Some(_) => { },
+            None => { }
+        };
+        match ctx.clean_slot.pop() {
+            Some(_) => { },
+            None => { }
+        };
+        match ctx.clean_depth.pop() {
+            Some(_) => { },
+            None => { }
+        };
+        match ctx.clean_var.pop() {
+            Some(_) => { },
+            None => { }
+        };
+        match ctx.clean_active.pop() {
+            Some(_) => { },
+            None => { }
+        };
+        match ctx.clean_code.pop() {
+            Some(_) => { },
+            None => { }
+        };
+    }
+}
+
+fn clean_deactivate_var(ctx: &mut Ctx, var_idx: Int) -> Unit {
+    var i: Int = ctx.clean_kind.len() - 1;
+    while i >= 0 {
+        if ctx.clean_kind[i] == 1 && ctx.clean_var[i] == var_idx
+            && ctx.clean_active[i] == 1 {
+            ctx.clean_active[i] = 0;
+            ctx.last_moved_clean = i;
+            return;
+        }
+        i = i - 1;
+    }
+}
+
+fn clean_reactivate_var(ctx: &mut Ctx, var_idx: Int) -> Unit {
+    var i: Int = ctx.clean_kind.len() - 1;
+    while i >= 0 {
+        if ctx.clean_kind[i] == 1 && ctx.clean_var[i] == var_idx
+            && ctx.clean_active[i] == 0 {
+            ctx.clean_active[i] = 1;
+            return;
+        }
+        i = i - 1;
+    }
 }
 
 fn find_var(ctx: &mut Ctx, name: &String) -> Int {
@@ -2064,6 +2458,15 @@ fn owner_type(ctx: &mut Ctx, name: &String) -> Int {
     if str_eq(name, &"Task") {
         return task_placeholder_ty(ctx);
     }
+    if str_eq(name, &"Channel") {
+        return channel_placeholder_ty(ctx);
+    }
+    if str_eq(name, &"Generator") {
+        return generator_placeholder_ty(ctx);
+    }
+    if str_eq(name, &"CancelToken") {
+        return cancel_token_ty(ctx);
+    }
     if str_eq(name, &"Float") || str_eq(name, &"Float32")
         || str_eq(name, &"Int8") || str_eq(name, &"Int16")
         || str_eq(name, &"Int32") || str_eq(name, &"Byte")
@@ -2071,8 +2474,7 @@ fn owner_type(ctx: &mut Ctx, name: &String) -> Int {
         || str_eq(name, &"UInt64") || str_eq(name, &"Char")
         || str_eq(name, &"List") || str_eq(name, &"Option")
         || str_eq(name, &"Result")
-        || str_eq(name, &"Channel") || str_eq(name, &"Generator")
-        || str_eq(name, &"CancelToken") || str_eq(name, &"Tuple")
+        || str_eq(name, &"Tuple")
         || str_eq(name, &"Fn") {
         return 0 - 2;
     }
@@ -2083,6 +2485,23 @@ fn owner_type(ctx: &mut Ctx, name: &String) -> Int {
 fn is_builtin_method(owner_name: &String, name: &String) -> Bool {
     if str_eq(owner_name, &"Task") {
         return str_eq(name, &"join");
+    }
+    if str_eq(owner_name, &"Channel") {
+        return str_eq(name, &"send") || str_eq(name, &"try_send")
+            || str_eq(name, &"recv") || str_eq(name, &"try_recv")
+            || str_eq(name, &"close") || str_eq(name, &"is_closed")
+            || str_eq(name, &"len") || str_eq(name, &"capacity")
+            || str_eq(name, &"send_cancellable")
+            || str_eq(name, &"recv_cancellable");
+    }
+    if str_eq(owner_name, &"Generator") {
+        return str_eq(name, &"next") || str_eq(name, &"take")
+            || str_eq(name, &"collect") || str_eq(name, &"close")
+            || str_eq(name, &"is_closed");
+    }
+    if str_eq(owner_name, &"CancelToken") {
+        return str_eq(name, &"cancel")
+            || str_eq(name, &"is_cancelled");
     }
     if str_eq(owner_name, &"String") {
         return str_eq(name, &"len") || str_eq(name, &"byte_at")
@@ -2383,11 +2802,11 @@ fn runtime_asm() -> String {
     parts.push("    lea rax, [rsi + rax * 8]\n");
     parts.push("    mov [rip + yev_envp], rax\n");
     parts.push("    mov rax, 9\n    xor edi, edi\n");
-    parts.push("    mov rsi, 1073741824\n    mov rdx, 3\n");
+    parts.push("    mov rsi, 1\n    shl rsi, 32\n    mov rdx, 3\n");
     parts.push("    mov r10, 34\n    mov r8, -1\n    xor r9d, r9d\n");
     parts.push("    syscall\n    test rax, rax\n    js yev_oom\n");
     parts.push("    mov [rip + yev_heap_ptr], rax\n");
-    parts.push("    add rax, 1073741824\n");
+    parts.push("    mov rcx, 1\n    shl rcx, 32\n    add rax, rcx\n");
     parts.push("    mov [rip + yev_heap_end], rax\n    ret\n");
     // alloc: rdi = size, returns zeroed block in rax
     parts.push("yev_alloc:\n    push rbx\n    mov rbx, rdi\n");
@@ -2859,6 +3278,75 @@ fn runtime_asm() -> String {
     parts.push("    mov rcx, rax\n    mov rax, [rsp + 8]\n");
     parts.push("    xor edx, edx\n    mov r8, 1000000\n    div r8\n");
     parts.push("    add rax, rcx\n    add rsp, 32\n    ret\n");
+    // TCP builtins: same syscall semantics as Stage 0
+    // (localhost or dotted IPv4 only, -1 on failure,
+    // recv is one read of up to 4096 bytes).
+    parts.push("yev_tcp_connect:\n    push rbx\n    push r12\n    push r13\n");
+    parts.push("    push r14\n    sub rsp, 32\n    mov rbx, rsi\n    cmp rbx, 0\n");
+    parts.push("    jl .Lyev_tcp_fail\n    cmp rbx, 65535\n    jg .Lyev_tcp_fail\n    mov r13, [rdi]\n");
+    parts.push("    lea r12, [rdi + 8]\n    cmp r13, 9\n    jne .Lyev_tcp_parse_init\n    lea rsi, [rip + .Lyev_localhost]\n");
+    parts.push("    xor ecx, ecx\n.Lyev_tcp_local_cmp:\n    cmp rcx, 9\n    jae .Lyev_tcp_localhost\n");
+    parts.push("    mov al, [r12 + rcx]\n    cmp al, [rsi + rcx]\n    jne .Lyev_tcp_parse_init\n    inc rcx\n");
+    parts.push("    jmp .Lyev_tcp_local_cmp\n.Lyev_tcp_localhost:\n    mov r9, 16777343\n    jmp .Lyev_tcp_socket\n");
+    parts.push(".Lyev_tcp_parse_init:\n    xor rcx, rcx\n    xor rdx, rdx\n    xor rax, rax\n");
+    parts.push("    xor r9, r9\n    xor r14d, r14d\n.Lyev_tcp_parse:\n    cmp rcx, r13\n");
+    parts.push("    jae .Lyev_tcp_parsed\n    movzx r8, byte ptr [r12 + rcx]\n    cmp r8, 46\n    je .Lyev_tcp_dot\n");
+    parts.push("    cmp r8, 48\n    jb .Lyev_tcp_fail\n    cmp r8, 57\n    ja .Lyev_tcp_fail\n");
+    parts.push("    sub r8, 48\n    mov r10, 10\n    imul rax, r10\n    add rax, r8\n");
+    parts.push("    cmp rax, 255\n    ja .Lyev_tcp_fail\n    inc r14\n    cmp r14, 3\n");
+    parts.push("    ja .Lyev_tcp_fail\n    inc rcx\n    jmp .Lyev_tcp_parse\n.Lyev_tcp_dot:\n");
+    parts.push("    test r14, r14\n    jz .Lyev_tcp_fail\n    cmp rdx, 3\n    jae .Lyev_tcp_fail\n");
+    parts.push("    mov r10, rdx\n.Lyev_tcp_shift1:\n    test r10, r10\n    jz .Lyev_tcp_shifted1\n");
+    parts.push("    shl rax, 8\n    dec r10\n    jmp .Lyev_tcp_shift1\n.Lyev_tcp_shifted1:\n");
+    parts.push("    or r9, rax\n    inc rdx\n    xor rax, rax\n    xor r14d, r14d\n");
+    parts.push("    inc rcx\n    jmp .Lyev_tcp_parse\n.Lyev_tcp_parsed:\n    test r14, r14\n");
+    parts.push("    jz .Lyev_tcp_fail\n    cmp rdx, 3\n    jne .Lyev_tcp_fail\n    mov r10, rdx\n");
+    parts.push(".Lyev_tcp_shift2:\n    test r10, r10\n    jz .Lyev_tcp_shifted2\n    shl rax, 8\n");
+    parts.push("    dec r10\n    jmp .Lyev_tcp_shift2\n.Lyev_tcp_shifted2:\n    or r9, rax\n");
+    parts.push(".Lyev_tcp_socket:\n    mov rax, 41\n    mov rdi, 2\n    mov rsi, 1\n");
+    parts.push("    xor rdx, rdx\n    syscall\n    test rax, rax\n    js .Lyev_tcp_fail\n");
+    parts.push("    mov r12, rax\n    mov rax, rbx\n    and rax, 255\n    shl rax, 8\n");
+    parts.push("    mov rcx, rbx\n    shr rcx, 8\n    and rcx, 255\n    or rax, rcx\n");
+    parts.push("    shl rax, 16\n    or rax, 2\n    mov [rsp], rax\n    mov [rsp + 4], r9d\n");
+    parts.push("    mov qword ptr [rsp + 8], 0\n    mov rax, 42\n    mov rdi, r12\n    mov rsi, rsp\n");
+    parts.push("    mov rdx, 16\n    syscall\n    test rax, rax\n    js .Lyev_tcp_conn_fail\n");
+    parts.push("    mov rax, r12\n    add rsp, 32\n    pop r14\n    pop r13\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n.Lyev_tcp_conn_fail:\n");
+    parts.push("    mov rax, 3\n    mov rdi, r12\n    syscall\n.Lyev_tcp_fail:\n");
+    parts.push("    mov rax, -1\n    add rsp, 32\n    pop r14\n    pop r13\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\nyev_tcp_send:\n");
+    parts.push("    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n");
+    parts.push("    lea r12, [rsi + 8]\n    mov r13, [rsi]\n.Lyev_tcp_send_loop:\n    test r13, r13\n");
+    parts.push("    jz .Lyev_tcp_send_ok\n    mov rax, 1\n    mov rdi, rbx\n    mov rsi, r12\n");
+    parts.push("    mov rdx, r13\n    syscall\n    test rax, rax\n    jle .Lyev_tcp_send_no\n");
+    parts.push("    add r12, rax\n    sub r13, rax\n    jmp .Lyev_tcp_send_loop\n.Lyev_tcp_send_ok:\n");
+    parts.push("    mov rax, 1\n    jmp .Lyev_tcp_send_done\n.Lyev_tcp_send_no:\n    xor eax, eax\n");
+    parts.push(".Lyev_tcp_send_done:\n    pop r13\n    pop r12\n    pop rbx\n");
+    parts.push("    ret\nyev_tcp_recv:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    mov rdi, 4104\n    call yev_alloc\n    mov r12, rax\n");
+    parts.push("    mov rax, 0\n    mov rdi, rbx\n    lea rsi, [r12 + 8]\n    mov rdx, 4096\n");
+    parts.push("    syscall\n    test rax, rax\n    jns .Lyev_tcp_recv_ok\n    xor rax, rax\n");
+    parts.push(".Lyev_tcp_recv_ok:\n    mov [r12], rax\n    mov rax, r12\n    pop r12\n");
+    parts.push("    pop rbx\n    ret\nyev_tcp_close:\n    mov rax, 3\n");
+    parts.push("    syscall\n    test rax, rax\n    jnz .Lyev_tcp_close_fail\n    mov rax, 1\n");
+    parts.push("    ret\n.Lyev_tcp_close_fail:\n    xor rax, rax\n    ret\n");
+    parts.push("yev_tcp_listen:\n    push rbx\n    push r12\n    sub rsp, 40\n");
+    parts.push("    mov rbx, rdi\n    mov rax, 41\n    mov rdi, 2\n    mov rsi, 1\n");
+    parts.push("    xor rdx, rdx\n    syscall\n    test rax, rax\n    js .Lyev_tl_fail\n");
+    parts.push("    mov r12, rax\n    mov qword ptr [rsp + 24], 1\n    mov rax, 54\n    mov rdi, r12\n");
+    parts.push("    mov rsi, 1\n    mov rdx, 2\n    lea r10, [rsp + 24]\n    mov r8, 4\n");
+    parts.push("    syscall\n    mov rax, rbx\n    and rax, 255\n    shl rax, 8\n");
+    parts.push("    mov rcx, rbx\n    shr rcx, 8\n    and rcx, 255\n    or rax, rcx\n");
+    parts.push("    shl rax, 16\n    or rax, 2\n    mov [rsp], rax\n    mov qword ptr [rsp + 4], 0\n");
+    parts.push("    mov qword ptr [rsp + 8], 0\n    mov rax, 49\n    mov rdi, r12\n    mov rsi, rsp\n");
+    parts.push("    mov rdx, 16\n    syscall\n    test rax, rax\n    js .Lyev_tl_close_fail\n");
+    parts.push("    mov rax, 50\n    mov rdi, r12\n    mov rsi, 128\n    syscall\n");
+    parts.push("    test rax, rax\n    js .Lyev_tl_close_fail\n    mov rax, r12\n    jmp .Lyev_tl_ret\n");
+    parts.push(".Lyev_tl_close_fail:\n    mov rax, 3\n    mov rdi, r12\n    syscall\n");
+    parts.push(".Lyev_tl_fail:\n    mov rax, -1\n.Lyev_tl_ret:\n    add rsp, 40\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\nyev_tcp_accept:\n");
+    parts.push("    mov rax, 43\n    xor esi, esi\n    xor rdx, rdx\n    syscall\n");
+    parts.push("    ret\n");
     parts.push("yev_sleep_ms:\n    test rdi, rdi\n    jle .Lyev_sleep_done\n");
     parts.push("    sub rsp, 32\n    mov rax, rdi\n    xor edx, edx\n");
     parts.push("    mov rcx, 1000\n    div rcx\n");
@@ -3120,6 +3608,194 @@ fn runtime_asm() -> String {
     parts.push("    mov r12, [rbx + r13]\n    mov rdi, rbx\n");
     parts.push("    call yev_mbox_unlock\n    mov rax, r12\n");
     parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // Channel operations on the mailbox cell. Values are
+    // arbitrary slots (0 included), so recv reports found in
+    // rdx separately from the value in rax.
+    // try_send: rdi = mailbox, rsi = value -> rax 1/0
+    parts.push("yev_mbox_try_send:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_lock\n");
+    parts.push("    cmp qword ptr [rbx + 8], 0\n");
+    parts.push("    jne .Lyev_mb_ts_reject\n");
+    parts.push("    mov rax, [rbx + 24]\n    cmp rax, [rbx + 16]\n");
+    parts.push("    jae .Lyev_mb_ts_reject\n");
+    parts.push("    mov rax, [rbx + 40]\n    lea rcx, [rbx + 64]\n");
+    parts.push("    mov [rcx + rax * 8], r12\n    inc rax\n");
+    parts.push("    cmp rax, [rbx + 16]\n    jb .Lyev_mb_ts_tail\n");
+    parts.push("    xor eax, eax\n.Lyev_mb_ts_tail:\n");
+    parts.push("    mov [rbx + 40], rax\n");
+    parts.push("    inc qword ptr [rbx + 24]\n");
+    parts.push("    inc qword ptr [rbx + 56]\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 56]\n    mov esi, 1\n");
+    parts.push("    call yev_mbox_wake\n    mov rax, 1\n");
+    parts.push("    jmp .Lyev_mb_ts_ret\n");
+    parts.push(".Lyev_mb_ts_reject:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n    xor eax, eax\n");
+    parts.push(".Lyev_mb_ts_ret:\n    pop r12\n    pop rbx\n    ret\n");
+    // try_recv: rdi = mailbox -> rax value, rdx found
+    parts.push("yev_mbox_try_recv:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_lock\n");
+    parts.push("    cmp qword ptr [rbx + 24], 0\n");
+    parts.push("    je .Lyev_mb_tr_none\n");
+    parts.push("    mov rax, [rbx + 32]\n    lea rcx, [rbx + 64]\n");
+    parts.push("    mov r12, [rcx + rax * 8]\n");
+    parts.push("    mov qword ptr [rcx + rax * 8], 0\n    inc rax\n");
+    parts.push("    cmp rax, [rbx + 16]\n    jb .Lyev_mb_tr_head\n");
+    parts.push("    xor eax, eax\n.Lyev_mb_tr_head:\n");
+    parts.push("    mov [rbx + 32], rax\n");
+    parts.push("    dec qword ptr [rbx + 24]\n");
+    parts.push("    inc qword ptr [rbx + 48]\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 48]\n    mov esi, 1\n");
+    parts.push("    call yev_mbox_wake\n    mov rax, r12\n");
+    parts.push("    mov rdx, 1\n    jmp .Lyev_mb_tr_ret\n");
+    parts.push(".Lyev_mb_tr_none:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n    xor eax, eax\n");
+    parts.push("    xor edx, edx\n.Lyev_mb_tr_ret:\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // recv2: blocking recv -> rax value, rdx found (0 only
+    // once closed and drained)
+    parts.push("yev_mbox_recv2:\n    push rbx\n    push r12\n");
+    parts.push("    push r13\n    mov rbx, rdi\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_lock\n");
+    parts.push(".Lyev_mb_r2_loop:\n");
+    parts.push("    cmp qword ptr [rbx + 24], 0\n");
+    parts.push("    ja .Lyev_mb_r2_dequeue\n");
+    parts.push("    cmp qword ptr [rbx + 8], 0\n");
+    parts.push("    jne .Lyev_mb_r2_none\n");
+    parts.push("    mov r13, [rbx + 56]\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 56]\n    mov rsi, r13\n");
+    parts.push("    call yev_mbox_wait\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_lock\n");
+    parts.push("    jmp .Lyev_mb_r2_loop\n");
+    parts.push(".Lyev_mb_r2_dequeue:\n    mov rax, [rbx + 32]\n");
+    parts.push("    lea rcx, [rbx + 64]\n");
+    parts.push("    mov r12, [rcx + rax * 8]\n");
+    parts.push("    mov qword ptr [rcx + rax * 8], 0\n    inc rax\n");
+    parts.push("    cmp rax, [rbx + 16]\n    jb .Lyev_mb_r2_head\n");
+    parts.push("    xor eax, eax\n.Lyev_mb_r2_head:\n");
+    parts.push("    mov [rbx + 32], rax\n");
+    parts.push("    dec qword ptr [rbx + 24]\n");
+    parts.push("    inc qword ptr [rbx + 48]\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 48]\n    mov esi, 1\n");
+    parts.push("    call yev_mbox_wake\n    mov rax, r12\n");
+    parts.push("    mov rdx, 1\n    jmp .Lyev_mb_r2_ret\n");
+    parts.push(".Lyev_mb_r2_none:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n    xor eax, eax\n");
+    parts.push("    xor edx, edx\n.Lyev_mb_r2_ret:\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // Generator box [channel][producer task][closed flag].
+    // close: first close closes the channel (waking a
+    // producer blocked in yield, which returns and runs its
+    // cleanup), joins the producer, returns whether this
+    // call closed the channel; later closes return 0.
+    parts.push("yev_gen_close:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n");
+    parts.push("    cmp qword ptr [rbx + 16], 0\n");
+    parts.push("    jne .Lyev_gen_close_done0\n");
+    parts.push("    mov qword ptr [rbx + 16], 1\n");
+    parts.push("    mov rdi, [rbx]\n    call yev_mbox_close\n");
+    parts.push("    mov r12, rax\n");
+    parts.push("    mov rdi, [rbx + 8]\n    call yev_task_join\n");
+    parts.push("    mov rax, r12\n    jmp .Lyev_gen_close_ret\n");
+    parts.push(".Lyev_gen_close_done0:\n    xor eax, eax\n");
+    parts.push(".Lyev_gen_close_ret:\n    pop r12\n    pop rbx\n    ret\n");
+    // next: Option box; observing exhaustion joins the
+    // producer so its cleanup has run before None is seen.
+    parts.push("yev_gen_next:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n");
+    parts.push("    cmp qword ptr [rbx + 16], 0\n");
+    parts.push("    jne .Lyev_gen_next_none\n");
+    parts.push("    mov rdi, [rbx]\n    call yev_mbox_recv2\n");
+    parts.push("    test rdx, rdx\n    jz .Lyev_gen_next_exhausted\n");
+    parts.push("    mov rsi, rax\n    mov rdi, 1\n");
+    parts.push("    call yev_enum_make\n");
+    parts.push("    jmp .Lyev_gen_next_ret\n");
+    parts.push(".Lyev_gen_next_exhausted:\n");
+    parts.push("    mov qword ptr [rbx + 16], 1\n");
+    parts.push("    mov rdi, [rbx + 8]\n    call yev_task_join\n");
+    parts.push(".Lyev_gen_next_none:\n    xor edi, edi\n");
+    parts.push("    xor esi, esi\n    call yev_enum_make\n");
+    parts.push(".Lyev_gen_next_ret:\n    pop r12\n    pop rbx\n    ret\n");
+    parts.push("yev_gen_is_closed:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push("    cmp qword ptr [rbx + 16], 0\n");
+    parts.push("    jne .Lyev_gen_ic_yes\n");
+    parts.push("    mov rdi, [rbx]\n    call yev_mbox_is_closed\n");
+    parts.push("    pop rbx\n    ret\n");
+    parts.push(".Lyev_gen_ic_yes:\n    mov rax, 1\n");
+    parts.push("    pop rbx\n    ret\n");
+    // Cooperative cancellation: a token is a mailbox that is
+    // only ever closed. Polling waits (1ms), as Stage 0.
+    // sleep_cancellable: rdi token, rsi ms -> rax completed
+    parts.push("yev_sleep_cancellable:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_slc_no\n");
+    parts.push("    cmp r12, 0\n    jle .Lyev_slc_yes\n");
+    parts.push(".Lyev_slc_loop:\n    mov rdi, 1\n");
+    parts.push("    call yev_sleep_ms\n    dec r12\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_slc_no\n");
+    parts.push("    cmp r12, 0\n    jg .Lyev_slc_loop\n");
+    parts.push(".Lyev_slc_yes:\n    mov rax, 1\n");
+    parts.push("    jmp .Lyev_slc_ret\n.Lyev_slc_no:\n");
+    parts.push("    xor eax, eax\n.Lyev_slc_ret:\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // recv_cancellable: rdi channel, rsi token -> rax/rdx
+    parts.push("yev_chan_recv_cancellable:\n    push rbx\n");
+    parts.push("    push r12\n    mov rbx, rdi\n    mov r12, rsi\n");
+    parts.push(".Lyev_crc_loop:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_try_recv\n");
+    parts.push("    test rdx, rdx\n    jnz .Lyev_crc_ret\n");
+    parts.push("    mov rdi, r12\n    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_crc_last\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_crc_last\n");
+    parts.push("    mov rdi, 1\n    call yev_sleep_ms\n");
+    parts.push("    jmp .Lyev_crc_loop\n");
+    parts.push(".Lyev_crc_last:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_try_recv\n.Lyev_crc_ret:\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // send_cancellable: rdi channel, rsi token, rdx value
+    parts.push("yev_chan_send_cancellable:\n    push rbx\n");
+    parts.push("    push r12\n    push r13\n");
+    parts.push("    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n");
+    parts.push("    mov rdi, r12\n    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_csc_no\n");
+    parts.push(".Lyev_csc_loop:\n    mov rdi, rbx\n    mov rsi, r13\n");
+    parts.push("    call yev_mbox_try_send\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_csc_ret\n");
+    parts.push("    mov rdi, r12\n    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_csc_no\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_csc_no\n");
+    parts.push("    mov rdi, 1\n    call yev_sleep_ms\n");
+    parts.push("    jmp .Lyev_csc_loop\n");
+    parts.push(".Lyev_csc_no:\n    xor eax, eax\n");
+    parts.push(".Lyev_csc_ret:\n    pop r13\n    pop r12\n");
+    parts.push("    pop rbx\n    ret\n");
+    // spawn_cancellable trampoline: env cell
+    // [code][token][closure cell]; the closure runs only if
+    // not cancelled before it starts, and its result is
+    // dropped (None) if cancelled by the time it returns.
+    parts.push("yev_spawn_cancellable_tramp:\n    push rbx\n");
+    parts.push("    mov rbx, r12\n    mov rdi, [rbx + 8]\n");
+    parts.push("    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_sct_none\n");
+    parts.push("    mov r12, [rbx + 16]\n    call qword ptr [r12]\n");
+    parts.push("    push rax\n    mov rdi, [rbx + 8]\n");
+    parts.push("    call yev_mbox_is_closed\n");
+    parts.push("    test rax, rax\n    jnz .Lyev_sct_drop\n");
+    parts.push("    pop rsi\n    mov rdi, 1\n");
+    parts.push("    call yev_enum_make\n    jmp .Lyev_sct_ret\n");
+    parts.push(".Lyev_sct_drop:\n    pop rax\n");
+    parts.push(".Lyev_sct_none:\n    xor edi, edi\n");
+    parts.push("    xor esi, esi\n    call yev_enum_make\n");
+    parts.push(".Lyev_sct_ret:\n    pop rbx\n    ret\n");
     // reply wait: rdi = reply cell [done][value] -> rax
     parts.push("yev_reply_wait:\n    push rbx\n    mov rbx, rdi\n");
     parts.push(".Lyev_rw_loop:\n    mov eax, [rbx]\n");
@@ -3144,6 +3820,7 @@ fn runtime_asm() -> String {
     parts.push(".Lyev_true_str: .quad 4\n    .byte 116, 114, 117, 101\n");
     parts.push(".Lyev_false_str: .quad 5\n    .byte 102, 97, 108, 115, 101\n");
     parts.push(".Lyev_empty_str: .quad 0\n    .byte 0\n");
+    parts.push(".Lyev_localhost: .ascii \"localhost\"\n");
     parts.push(".Lyev_read_err: .quad 16\n");
     parts.push("    .byte 99, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100");
     parts.push(", 32, 102, 105, 108, 101\n");
@@ -3559,7 +4236,9 @@ fn skip_binary(ctx: &mut Ctx, src: &String, pos: Int,
                 || str_eq(&t, &">>") || str_eq(&t, &"+")
                 || str_eq(&t, &"-") || str_eq(&t, &"*")
                 || str_eq(&t, &"/") || str_eq(&t, &"%")
-                || str_eq(&t, &"..") || str_eq(&t, &"..=")) {
+                || str_eq(&t, &"..") || str_eq(&t, &"..=")
+                || (str_eq(&t, &"|>")
+                    && ctx.skip_no_pipe == 0)) {
             p = skip_unary(ctx, src, tok.end, ns);
         } else {
             more = false;
@@ -3621,9 +4300,7 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
         p = pub_end;
         if at_word(ctx, src, p, &"lazy")
             && str_eq(&peek2(ctx, src, p).text, &"generator") {
-            subset_die(src, p,
-                &"`lazy generator fn` (the producer runs on its own OS thread with a capacity-1 channel; use eager `generator fn` here, or build with Stage 0)");
-            p = p + 1;
+            p = prescan_fn(ctx, src, p, mode);
         } else if at_word(ctx, src, p, &"actor")
             && peek2(ctx, src, p).kind == K_IDENT {
             p = prescan_actor(ctx, src, p, mode);
@@ -3651,8 +4328,40 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
             || at_text(ctx, src, p, &"class") {
             p = prescan_class(ctx, src, p, mode);
         } else if at_text(ctx, src, p, &"type") {
-            subset_die(src, p, &"`type` alias declarations");
-            p = p + 1;
+            p = expect(ctx, src, p, &"type");
+            var alias_r: Res = expect_ident(ctx, src, p);
+            p = expect(ctx, src, alias_r.pos, &"=");
+            if mode == 0 {
+                ctx.alias_names.push(dup(&alias_r.text));
+                ctx.alias_pos.push(p);
+                ctx.alias_ty.push(0 - 1);
+                ctx.alias_busy.push(0);
+            }
+            // Skip the aliased type and the semicolon; the
+            // type itself resolves lazily at first use so
+            // forward references work.
+            var depth: Int = 0;
+            var skipping: Bool = true;
+            while skipping {
+                let tok: Tok = peek(ctx, src, p);
+                if tok.kind == K_EOF {
+                    skipping = false;
+                } else if depth == 0
+                    && str_eq(&tok.text, &";") {
+                    p = tok.end;
+                    skipping = false;
+                } else {
+                    if str_eq(&tok.text, &"<")
+                        || str_eq(&tok.text, &"(") {
+                        depth = depth + 1;
+                    } else if str_eq(&tok.text, &">")
+                        || str_eq(&tok.text, &")")
+                        || str_eq(&tok.text, &">>") {
+                        depth = depth - 1;
+                    }
+                    p = tok.end;
+                }
+            }
         } else {
             expected_die(ctx, src, p,
                 &"`fn`, `struct`, `enum`, `const`, `impl`, `trait`, `class` or `actor`");
@@ -3976,14 +4685,29 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         }
     }
     var gen: Int = 0;
+    if at_word(ctx, src, p, &"lazy")
+        && str_eq(&peek2(ctx, src, p).text, &"generator") {
+        gen = 2;
+        p = eat_word(ctx, src, p, &"lazy");
+    }
     let gen_end: Int = eat_word(ctx, src, p, &"generator");
     if gen_end != p {
-        gen = 1;
+        if gen == 0 {
+            gen = 1;
+        }
         p = gen_end;
         if at_text(ctx, src, p, &"async") {
-            die_int(src, pos,
-                &"a `generator fn` cannot be `async`");
+            let amsg: String = if gen == 2 {
+                "`lazy generator async fn` is not supported; a lazy generator already runs its producer on its own thread and returns `Generator<T>`"
+            } else {
+                "a `generator fn` cannot be `async`"
+            };
+            die_int(src, pos, &amsg);
         }
+    }
+    if gen == 2 && ctx.cur_trait >= 0 {
+        die_int(src, pos,
+            &"a `lazy generator fn` cannot implement a trait method; declare it as an inherent method or a free function");
     }
     p = expect(ctx, src, p, &"fn");
     var name_r: Res = expect_ident(ctx, src, p);
@@ -4081,11 +4805,27 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
             die_int(src, pos,
                 &"contract clauses are not allowed on an `async fn`");
         }
+        if gen == 2
+            && (at_word(ctx, src, p, &"requires")
+                || at_word(ctx, src, p, &"ensures")) {
+            die_int(src, pos,
+                &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
+        }
+        if gen == 2
+            && (at_word(ctx, src, p, &"requires")
+                || at_word(ctx, src, p, &"ensures")) {
+            die_int(src, pos,
+                &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
+        }
         p = skip_contract_clauses(ctx, src, p);
         return skip_balanced(ctx, src, p, &"{", &"}");
     }
     var param_tys: List<Int> = [];
     var param_borrows: List<Int> = [];
+    var param_names: List<String> = [];
+    var param_defaults: List<Int> = [];
+    var param_default_texts: List<String> = [];
+    var seen_default: Bool = false;
     var self_kind: Int = 0;
     p = expect(ctx, src, p, &"(");
     if !at_text(ctx, src, p, &")") {
@@ -4105,6 +4845,28 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
             var ty_r: Res = parse_type(ctx, src, p);
             ctx.self_ok = 0;
             p = ty_r.pos;
+            var default_pos: Int = 0 - 1;
+            var default_text: String = "";
+            let eq_end: Int = eat(ctx, src, p, &"=");
+            if eq_end != p {
+                if ctx.cur_owner >= 0 || ctx.cur_trait >= 0 {
+                    die_int(src, pos,
+                        &"default parameter values are only supported on free functions, not methods");
+                }
+                default_pos = eq_end;
+                p = skip_binary(ctx, src, eq_end, false);
+                default_text = src.slice(eq_end, p);
+                seen_default = true;
+            } else if seen_default {
+                var dmsg: String = "parameter `";
+                dmsg = dmsg + &param_r.text;
+                dmsg = dmsg
+                    + "` has no default but follows a parameter with one; defaulted parameters must come last";
+                die_int(src, pos, &dmsg);
+            }
+            param_names.push(dup(&param_r.text));
+            param_defaults.push(default_pos);
+            param_default_texts.push(default_text);
             if str_eq(&param_r.text, &"self") && ctx.cur_owner >= 0 {
                 if param_tys.len() > 0 {
                     die_int(src, pos,
@@ -4138,9 +4900,13 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         if is_async == 1 {
             die_int(src, pos, &"duplicate `async` modifier");
         }
-        if gen == 1 {
-            die_int(src, pos,
-                &"a `generator fn` cannot be `async`");
+        if gen != 0 {
+            let amsg: String = if gen == 2 {
+                "`lazy generator async fn` is not supported; a lazy generator already runs its producer on its own thread and returns `Generator<T>`"
+            } else {
+                "a `generator fn` cannot be `async`"
+            };
+            die_int(src, pos, &amsg);
         }
         is_async = 1;
         p = expect(ctx, src, p, &"async");
@@ -4155,8 +4921,15 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
             bi = bi + 1;
         }
     }
-    if param_tys.len() > 12 {
-        subset_die(src, pos, &"more than 12 parameters");
+    if gen == 2 {
+        var bi: Int = 0;
+        while bi < param_borrows.len() {
+            if param_borrows[bi] != 0 {
+                die_int(src, pos,
+                    &"a `lazy generator fn` parameter cannot be a reference; the producer thread may outlive the call, so pass an owned value (a method takes `self: Self` by value)");
+            }
+            bi = bi + 1;
+        }
     }
     var ret_ty: Int = TY_UNIT;
     let arrow_end: Int = eat(ctx, src, p, &"->");
@@ -4164,7 +4937,7 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         var ret_r: Res = parse_type(ctx, src, arrow_end);
         p = ret_r.pos;
         ret_ty = ret_r.ty;
-    } else if gen == 1 {
+    } else if gen != 0 {
         return die_res(src, pos,
             &"a `generator fn` needs an element type: `generator fn f(...) -> T` returns `List<T>`").pos;
     }
@@ -4172,6 +4945,11 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         // The written return type is the element type; the
         // function itself returns List<elem>.
         ret_ty = list_ty(ctx, ret_ty);
+    }
+    if gen == 2 {
+        // Lazy: the written return type is the element type;
+        // the function itself returns Generator<elem>.
+        ret_ty = generator_ty(ctx, ret_ty);
     }
     if is_generic {
         check_new_name(ctx, src, pos, &name_r.text);
@@ -4191,6 +4969,10 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         while ppi < param_tys.len() {
             ctx.ptys.push(param_tys[ppi]);
             ctx.fn_pborrow.push(param_borrows[ppi]);
+            ctx.fn_pname.push(dup(&param_names[ppi]));
+            ctx.fn_pdefault.push(param_defaults[ppi]);
+            ctx.fn_pdefault_text.push(
+                dup(&param_default_texts[ppi]));
             ppi = ppi + 1;
         }
         ctx.g_ret.push(ret_ty);
@@ -4203,6 +4985,12 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
                 || at_word(ctx, src, p, &"ensures")) {
             die_int(src, pos,
                 &"contract clauses are not allowed on an `async fn`");
+        }
+        if gen == 2
+            && (at_word(ctx, src, p, &"requires")
+                || at_word(ctx, src, p, &"ensures")) {
+            die_int(src, pos,
+                &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
         }
         p = skip_contract_clauses(ctx, src, p);
         return skip_balanced(ctx, src, p, &"{", &"}");
@@ -4260,6 +5048,10 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     while i < param_tys.len() {
         ctx.ptys.push(param_tys[i]);
         ctx.fn_pborrow.push(param_borrows[i]);
+        ctx.fn_pname.push(dup(&param_names[i]));
+        ctx.fn_pdefault.push(param_defaults[i]);
+        ctx.fn_pdefault_text.push(
+            dup(&param_default_texts[i]));
         i = i + 1;
     }
     let fn_idx: Int = ctx.fn_count;
@@ -4295,7 +5087,7 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
             die_int(src, pos,
                 &"an `abstract` method cannot be `async`; async methods take `self` by value and cannot dispatch dynamically");
         }
-        if gen == 1 {
+        if gen != 0 {
             die_int(src, pos,
                 &"an `abstract` method cannot be a `generator fn`");
         }
@@ -4311,6 +5103,12 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
             || at_word(ctx, src, p, &"ensures")) {
         die_int(src, pos,
             &"contract clauses are not allowed on an `async fn`");
+    }
+    if gen == 2
+        && (at_word(ctx, src, p, &"requires")
+            || at_word(ctx, src, p, &"ensures")) {
+        die_int(src, pos,
+            &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
     }
     if ctx.in_actor == 1
         && (at_word(ctx, src, p, &"requires")
@@ -4620,38 +5418,13 @@ fn prescan_const(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     p = expect(ctx, src, p, &":");
     var ty_r: Res = parse_type(ctx, src, p);
     p = expect(ctx, src, ty_r.pos, &"=");
-    var value: String = "";
-    var value_ty: Int = TY_UNIT;
-    let tok: Tok = peek(ctx, src, p);
-    if tok.kind == K_STRING {
-        value = dup(&tok.text);
-        value_ty = TY_STRING;
-        p = tok.end;
-    } else if at_text(ctx, src, p, &"true") || at_text(ctx, src, p, &"false") {
-        value = if at_text(ctx, src, p, &"true") { "1" } else { "0" };
-        value_ty = TY_BOOL;
-        p = peek(ctx, src, p).end;
-    } else {
-        var negative: Bool = false;
-        let minus_end: Int = eat(ctx, src, p, &"-");
-        if minus_end != p {
-            negative = true;
-            p = minus_end;
-        }
-        let num: Tok = peek(ctx, src, p);
-        if num.kind != K_INT {
-            subset_die(src, pos, &"const values other than literals");
-        }
-        let magnitude: Int = int_value(src, &num);
-        value = int_to_string(if negative { 0 - magnitude } else { magnitude });
-        value_ty = TY_INT;
-        p = num.end;
-    }
+    let expr_start: Int = p;
+    p = skip_binary(ctx, src, p, false);
+    let text: String = src.slice(expr_start, p);
     p = expect(ctx, src, p, &";");
-    check_ty(ctx, src, pos, value_ty, ty_r.ty, &"const value");
     ctx.const_names.push(dup(&name_r.text));
     ctx.const_tys.push(ty_r.ty);
-    ctx.const_vals.push(value);
+    ctx.const_vals.push(text);
     return p;
 }
 
@@ -4737,6 +5510,10 @@ fn prescan_trait(ctx: &mut Ctx, src: &String, pos: Int,
                     }
                     self_kind = borrow + 1;
                 }
+                if at_text(ctx, src, p, &"=") {
+                    die_int(src, pos,
+                        &"default parameter values are not supported in trait methods");
+                }
                 param_tys.push(ty_r.ty);
                 param_borrows.push(borrow);
                 let comma_end: Int = eat(ctx, src, p, &",");
@@ -4768,9 +5545,6 @@ fn prescan_trait(ctx: &mut Ctx, src: &String, pos: Int,
                 bi = bi + 1;
             }
         }
-        if param_tys.len() > 12 {
-            subset_die(src, pos, &"more than 12 parameters");
-        }
         var ret_ty: Int = TY_UNIT;
         let arrow_end: Int = eat(ctx, src, p, &"->");
         if arrow_end != p {
@@ -4784,6 +5558,9 @@ fn prescan_trait(ctx: &mut Ctx, src: &String, pos: Int,
         while i < param_tys.len() {
             ctx.ptys.push(param_tys[i]);
             ctx.fn_pborrow.push(param_borrows[i]);
+            ctx.fn_pname.push("");
+            ctx.fn_pdefault.push(0 - 1);
+        ctx.fn_pdefault_text.push("");
             i = i + 1;
         }
         ctx.tm_name.push(dup(&meth_r.text));
@@ -4867,6 +5644,320 @@ fn mods_flags(encoded: Int) -> Int {
 // field defaults. Mode 0 registers the name, modifier,
 // parent and implements names; mode 1 registers own fields
 // (flattened later by validate_inheritance) and methods.
+// Properties (`get name -> T { ... }` / `set name(v: T)
+// { ... }`) register as synthetic methods `$get_name` /
+// `$set_name` (borrowed / mut-borrowed receiver), so
+// inheritance validation, override discipline and virtual
+// dispatch treat them exactly like methods. Field access
+// calls the getter; assignment calls the setter.
+fn prop_method_name(is_set: Bool, name: &String) -> String {
+    var out: String = if is_set { "$set_" } else { "$get_" };
+    out = out + name;
+    return out;
+}
+
+fn register_property(ctx: &mut Ctx, src: &String, pos: Int,
+                     owner: Int, owner_name: &String,
+                     name: &String, is_set: Bool, ty: Int,
+                     param_name: &String, vis: Int,
+                     mflags: Int, member_pos: Int) -> Unit {
+    let meth_name: String = prop_method_name(is_set, name);
+    if find_method(ctx, owner, &meth_name) >= 0 {
+        var msg: String = "duplicate property `";
+        msg = msg + name;
+        msg = msg + "` in class `";
+        msg = msg + owner_name;
+        msg = msg + "`";
+        die_int(src, pos, &msg);
+    }
+    if find_method(ctx, owner, name) >= 0 {
+        var msg: String = "property `";
+        msg = msg + name;
+        msg = msg + "` conflicts with the method `";
+        msg = msg + owner_name;
+        msg = msg + "::";
+        msg = msg + name;
+        msg = msg + "`; rename one of them";
+        die_int(src, pos, &msg);
+    }
+    let poff: Int = ctx.ptys.len();
+    ctx.ptys.push(owner);
+    ctx.fn_pborrow.push(if is_set { 2 } else { 1 });
+    ctx.fn_pname.push("self");
+    ctx.fn_pdefault.push(0 - 1);
+    ctx.fn_pdefault_text.push("");
+    var param_count: Int = 1;
+    if is_set {
+        ctx.ptys.push(ty);
+        ctx.fn_pborrow.push(0);
+        ctx.fn_pname.push(dup(param_name));
+        ctx.fn_pdefault.push(0 - 1);
+        ctx.fn_pdefault_text.push("");
+        param_count = 2;
+    }
+    var reg_name: String = dup(owner_name);
+    reg_name = reg_name + "::";
+    reg_name = reg_name + &meth_name;
+    let fn_idx: Int = ctx.fn_count;
+    if ctx.fn_count < ctx.fns.len() {
+        ctx.fns[ctx.fn_count] = dup(&reg_name);
+        ctx.fn_params[ctx.fn_count] = param_count;
+        ctx.fn_ret[ctx.fn_count] =
+            if is_set { TY_UNIT } else { ty };
+        ctx.fn_poff[ctx.fn_count] = poff;
+        ctx.fn_gen[ctx.fn_count] = 0;
+        ctx.fn_async[ctx.fn_count] = 0;
+    } else {
+        ctx.fns.push(dup(&reg_name));
+        ctx.fn_params.push(param_count);
+        ctx.fn_ret.push(if is_set { TY_UNIT } else { ty });
+        ctx.fn_poff.push(poff);
+        ctx.fn_gen.push(0);
+        ctx.fn_async.push(0);
+    }
+    ctx.fn_count = ctx.fn_count + 1;
+    ctx.m_owner.push(owner);
+    ctx.m_name.push(dup(&meth_name));
+    ctx.m_fn.push(fn_idx);
+    ctx.m_self.push(if is_set { 3 } else { 2 });
+    ctx.m_trait.push(0 - 1);
+    ctx.m_vis.push(vis);
+    ctx.m_flags.push(mflags);
+    ctx.m_pos.push(member_pos);
+    ctx.m_fn_pos.push(pos);
+}
+
+// Parses one property declaration at p (prescan): registers
+// it on owner and returns the position past the body/`;`.
+fn prescan_property(ctx: &mut Ctx, src: &String, p0: Int,
+                    owner: Int, owner_name: &String,
+                    vis: Int, mflags: Int,
+                    member_pos: Int) -> Int {
+    var p: Int = p0;
+    let is_set: Bool = at_word(ctx, src, p, &"set");
+    p = peek(ctx, src, p).end;
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    var ty: Int = TY_UNIT;
+    var param_name: String = "value";
+    if is_set {
+        p = expect(ctx, src, p, &"(");
+        var param_r: Res = expect_ident(ctx, src, p);
+        param_name = dup(&param_r.text);
+        p = expect(ctx, src, param_r.pos, &":");
+        var ty_r: Res = parse_type(ctx, src, p);
+        ty = ty_r.ty;
+        p = expect(ctx, src, ty_r.pos, &")");
+    } else {
+        p = expect(ctx, src, p, &"->");
+        var ty_r: Res = parse_type(ctx, src, p);
+        ty = ty_r.ty;
+        p = ty_r.pos;
+    }
+    register_property(ctx, src, p0, owner, owner_name,
+                      &name_r.text, is_set, ty, &param_name,
+                      if vis >= 0 { vis } else { 0 }, mflags,
+                      member_pos);
+    if (mflags & 1) != 0 {
+        return expect(ctx, src, p, &";");
+    }
+    return skip_balanced(ctx, src, p, &"{", &"}");
+}
+
+// Compiles one property body at p by feeding compile_fn a
+// synthetic method declaration around the original body
+// text, with the registered signature forced.
+fn compile_property(ctx: &mut Ctx, src: &String, p0: Int,
+                    owner: Int, owner_name: &String,
+                    mflags: Int) -> Res {
+    var p: Int = p0;
+    let is_set: Bool = at_word(ctx, src, p, &"set");
+    p = peek(ctx, src, p).end;
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    var sig: String = "";
+    if is_set {
+        p = expect(ctx, src, p, &"(");
+        var param_r: Res = expect_ident(ctx, src, p);
+        p = expect(ctx, src, param_r.pos, &":");
+        let type_start: Int = p;
+        p = skip_type_tokens(ctx, src, p);
+        sig = "fn prop(self: &mut Self, ";
+        sig = sig + &param_r.text;
+        sig = sig + ": ";
+        sig = sig + src.slice(type_start, p);
+        sig = sig + ") -> Unit ";
+        p = expect(ctx, src, p, &")");
+    } else {
+        p = expect(ctx, src, p, &"->");
+        let type_start: Int = p;
+        p = skip_type_tokens(ctx, src, p);
+        sig = "fn prop(self: &Self) -> ";
+        sig = sig + src.slice(type_start, p);
+        sig = sig + " ";
+    }
+    if (mflags & 1) != 0 {
+        return Res { text: "", pos: expect(ctx, src, p, &";"),
+                     ty: TY_UNIT };
+    }
+    let body_start: Int = skip_space(src, p);
+    let body_end: Int = skip_balanced(ctx, src, p, &"{", &"}");
+    var synthetic: String = dup(&sig);
+    synthetic = synthetic + src.slice(body_start, body_end);
+    let meth_name: String =
+        prop_method_name(is_set, &name_r.text);
+    let meth_idx: Int = find_method(ctx, owner, &meth_name);
+    let saved_ovr_fn: Int = ctx.ovr_fn_idx;
+    let saved_ovr_label: String = dup(&ctx.ovr_label);
+    let saved_owner: Int = ctx.cur_owner;
+    let saved_owner_name: String = dup(&ctx.cur_owner_name);
+    ctx.ovr_fn_idx = ctx.m_fn[meth_idx];
+    var label_name: String = dup(owner_name);
+    label_name = label_name + "::";
+    label_name = label_name + &meth_name;
+    ctx.ovr_label = fn_label(&label_name);
+    ctx.cur_owner = owner;
+    ctx.cur_owner_name = dup(owner_name);
+    ctx.cache_pos = 0 - 1;
+    let saved_synthetic: Int = ctx.src_synthetic;
+    ctx.src_synthetic = 1;
+    var r: Res = compile_fn(ctx, &synthetic, 0);
+    ctx.src_synthetic = saved_synthetic;
+    ctx.cache_pos = 0 - 1;
+    ctx.ovr_fn_idx = saved_ovr_fn;
+    ctx.ovr_label = saved_ovr_label;
+    ctx.cur_owner = saved_owner;
+    ctx.cur_owner_name = saved_owner_name;
+    return Res { text: dup(&r.text), pos: body_end,
+                 ty: TY_UNIT };
+}
+
+// Dispatch code for a property accessor whose arguments
+// (receiver first) are already pushed left to right.
+fn emit_property_dispatch(ctx: &mut Ctx, src: &String,
+                          pos: Int, recv_ty: Int,
+                          meth_idx: Int, name: &String,
+                          argc: Int, direct: Int) -> String {
+    let decl: Int = ctx.m_owner[meth_idx];
+    let meth_name: String = dup(&ctx.m_name[meth_idx]);
+    check_visibility(ctx, src, pos, decl, ctx.m_vis[meth_idx],
+                     &"property", name);
+    let virtual: Bool = direct == 0
+        && in_hierarchy(ctx, recv_ty)
+        && (ctx.m_flags[meth_idx] & 2) == 0
+        && ctx.m_vis[meth_idx] != 2;
+    if !virtual {
+        if (ctx.m_flags[meth_idx] & 1) != 0 {
+            var out: String = "    add rsp, ";
+            out = out + int_to_string(argc * 8);
+            out = out + "\n    call yev_no_value\n";
+            return out;
+        }
+        var label: String = type_name(ctx, decl);
+        label = label + "::";
+        label = label + &meth_name;
+        return emit_call(&fn_label(&label), argc);
+    }
+    var dyn_ids: List<Int> = [];
+    var dyn_owners: List<Int> = [];
+    var distinct: List<Int> = [];
+    var ty2: Int = 0;
+    while ty2 < ctx.tys_kind.len() {
+        if ctx.tys_kind[ty2] == 4
+            && (ctx.tys_flags[ty2] & 8) != 0
+            && (ctx.tys_flags[ty2] & 5) == 0
+            && is_subtype(ctx, ty2, recv_ty) {
+            let nearest: Int = find_method_chain(ctx, ty2,
+                                                 &meth_name);
+            if nearest >= 0
+                && (ctx.m_flags[nearest] & 1) == 0 {
+                let owner2: Int = ctx.m_owner[nearest];
+                dyn_ids.push(ty2);
+                dyn_owners.push(owner2);
+                var seen: Bool = false;
+                var j: Int = 0;
+                while j < distinct.len() {
+                    if distinct[j] == owner2 {
+                        seen = true;
+                    }
+                    j = j + 1;
+                }
+                if !seen {
+                    distinct.push(owner2);
+                }
+            }
+        }
+        ty2 = ty2 + 1;
+    }
+    if distinct.len() <= 1 {
+        if distinct.len() == 0 {
+            var out: String = "    add rsp, ";
+            out = out + int_to_string(argc * 8);
+            out = out + "\n    call yev_no_value\n";
+            return out;
+        }
+        var label: String = type_name(ctx, distinct[0]);
+        label = label + "::";
+        label = label + &meth_name;
+        return emit_call(&fn_label(&label), argc);
+    }
+    let end_label: Int = new_label(ctx);
+    let fallback_label: Int = new_label(ctx);
+    var case_labels: List<Int> = [];
+    var out: String = "    mov rax, [rsp + ";
+    out = out + int_to_string((argc - 1) * 8);
+    out = out + "]\n    mov rax, [rax]\n";
+    var j: Int = 0;
+    while j < dyn_ids.len() {
+        let case_label: Int = new_label(ctx);
+        case_labels.push(case_label);
+        out = out + "    cmp rax, ";
+        out = out + int_to_string(dyn_ids[j]);
+        out = out + "\n    je ";
+        out = out + label_text(case_label);
+        out = out + "\n";
+        j = j + 1;
+    }
+    out = out + "    jmp ";
+    out = out + label_text(fallback_label);
+    out = out + "\n";
+    j = 0;
+    while j < dyn_ids.len() {
+        out = out + label_text(case_labels[j]);
+        out = out + ":\n";
+        var label: String = type_name(ctx, dyn_owners[j]);
+        label = label + "::";
+        label = label + &meth_name;
+        out = out + emit_call(&fn_label(&label), argc);
+        out = out + "    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        j = j + 1;
+    }
+    out = out + label_text(fallback_label);
+    out = out + ":\n    add rsp, ";
+    out = out + int_to_string(argc * 8);
+    out = out + "\n    call yev_no_value\n";
+    out = out + label_text(end_label);
+    out = out + ":\n";
+    return out;
+}
+
+fn find_field_idx(ctx: &mut Ctx, ty: Int,
+                  name: &String) -> Int {
+    if ty < 0 || ctx.tys_kind[ty] != 4 {
+        return 0 - 1;
+    }
+    var i: Int = 0;
+    while i < ctx.tys_cnt[ty] {
+        if str_eq(&ctx.fld_name[ctx.tys_off[ty] + i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
 fn prescan_class(ctx: &mut Ctx, src: &String, pos: Int,
                  mode: Int) -> Int {
     var p: Int = pos;
@@ -4966,12 +6057,14 @@ fn prescan_class(ctx: &mut Ctx, src: &String, pos: Int,
         if (at_word(ctx, src, p, &"get")
             || at_word(ctx, src, p, &"set"))
             && peek2(ctx, src, p).kind == K_IDENT {
-            subset_die(src, p,
-                &"properties (`get`/`set`); build with Stage 0");
-        }
-        if at_text(ctx, src, p, &"fn")
+            p = prescan_property(ctx, src, p, ty, &name_r.text,
+                                 vis, mflags, member_pos);
+        } else if at_text(ctx, src, p, &"fn")
             || at_word(ctx, src, p, &"generator")
-            || at_word(ctx, src, p, &"async") {
+            || at_word(ctx, src, p, &"async")
+            || (at_word(ctx, src, p, &"lazy")
+                && str_eq(&peek2(ctx, src, p).text,
+                          &"generator")) {
             ctx.cur_owner = ty;
             ctx.cur_owner_name = dup(&name_r.text);
             ctx.cur_trait = 0 - 1;
@@ -5015,6 +6108,27 @@ fn prescan_class(ctx: &mut Ctx, src: &String, pos: Int,
             field_defs.push(def_pos);
             p = eat(ctx, src, p, &",");
         }
+    }
+    var ci: Int = 0;
+    while ci < field_names.len() {
+        if find_method(ctx, ty,
+                       &prop_method_name(false,
+                                         &field_names[ci])) >= 0
+            || find_method(ctx, ty,
+                           &prop_method_name(true,
+                                             &field_names[ci]))
+                >= 0 {
+            var cmsg: String = "property `";
+            cmsg = cmsg + &field_names[ci];
+            cmsg = cmsg + "` of class `";
+            cmsg = cmsg + &name_r.text;
+            cmsg = cmsg
+                + "` conflicts with a field of the same name in the hierarchy of `";
+            cmsg = cmsg + &name_r.text;
+            cmsg = cmsg + "`; rename one of them";
+            die_int(src, pos, &cmsg);
+        }
+        ci = ci + 1;
     }
     ctx.tys_off[ty] = ctx.fld_name.len();
     ctx.tys_cnt[ty] = field_names.len();
@@ -5101,16 +6215,22 @@ fn prescan_impl(ctx: &mut Ctx, src: &String, pos: Int,
             die_int(src, member_pos,
                 &"visibility/`abstract`/`final`/`override` modifiers are not allowed in a trait `impl` block");
         }
-        if (at_word(ctx, src, p, &"get")
-            || at_word(ctx, src, p, &"set"))
-            && peek2(ctx, src, p).kind == K_IDENT {
-            subset_die(src, p,
-                &"properties (`get`/`set`); build with Stage 0");
-        }
         ctx.cur_meth_vis = if vis >= 0 { vis } else { 0 };
         ctx.cur_meth_flags = mflags;
         ctx.cur_meth_pos = member_pos;
-        p = prescan_fn(ctx, src, p, 1);
+        if (at_word(ctx, src, p, &"get")
+            || at_word(ctx, src, p, &"set"))
+            && peek2(ctx, src, p).kind == K_IDENT {
+            if trait_idx >= 0 {
+                die_int(src, member_pos,
+                    &"properties are not allowed in a trait `impl` block");
+            }
+            p = prescan_property(ctx, src, p, owner,
+                                 &owner_name, vis, mflags,
+                                 member_pos);
+        } else {
+            p = prescan_fn(ctx, src, p, 1);
+        }
         ctx.cur_meth_vis = 0;
         ctx.cur_meth_flags = 0;
         count = count + 1;
@@ -5711,6 +6831,7 @@ fn validate_impls(ctx: &mut Ctx, src: &String) -> Unit {
 fn fn_decl_is_generic(ctx: &mut Ctx, src: &String,
                       pos: Int) -> Bool {
     var p: Int = eat(ctx, src, pos, &"async");
+    p = eat_word(ctx, src, p, &"lazy");
     p = eat_word(ctx, src, p, &"generator");
     p = expect(ctx, src, p, &"fn");
     var name_r: Res = expect_ident(ctx, src, p);
@@ -5719,6 +6840,7 @@ fn fn_decl_is_generic(ctx: &mut Ctx, src: &String,
 
 fn skip_fn_decl(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
     var p: Int = eat(ctx, src, pos, &"async");
+    p = eat_word(ctx, src, p, &"lazy");
     p = eat_word(ctx, src, p, &"generator");
     p = expect(ctx, src, p, &"fn");
     var name_r: Res = expect_ident(ctx, src, p);
@@ -5866,10 +6988,165 @@ fn validate_sizes(ctx: &mut Ctx, src: &String) -> Unit {
     }
 }
 
+// Const initializers are inlined at each use site (Stage 0
+// semantics: a list const is fresh per use, division by
+// zero panics only when used). Validate after prescan:
+// no calls/closures, only literals and other consts, no
+// cycles, and the initializer type matches.
+fn const_refs(ctx: &mut Ctx, text: &String) -> List<Int> {
+    var refs: List<Int> = [];
+    ctx.cache_pos = 0 - 1;
+    var p: Int = 0;
+    var prev: String = "";
+    var scanning: Bool = true;
+    while scanning {
+        let tok: Tok = peek(ctx, text, p);
+        if tok.kind == K_EOF {
+            scanning = false;
+        } else {
+            if tok.kind == K_IDENT && !str_eq(&prev, &".")
+                && !str_eq(&prev, &"::") {
+                let idx: Int = find_const(ctx, &tok.text);
+                if idx >= 0 {
+                    refs.push(idx);
+                }
+            }
+            prev = dup(&tok.text);
+            p = tok.end;
+        }
+    }
+    ctx.cache_pos = 0 - 1;
+    return refs;
+}
+
+fn validate_consts(ctx: &mut Ctx, src: &String) -> Unit {
+    // Cycle detection by DFS colouring.
+    var state: List<Int> = [];
+    var i: Int = 0;
+    while i < ctx.const_names.len() {
+        state.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < ctx.const_names.len() {
+        if state[i] == 0 {
+            validate_const_dfs(ctx, src, i, &mut state);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < ctx.const_names.len() {
+        let text: String = dup(&ctx.const_vals[i]);
+        ctx.cache_pos = 0 - 1;
+        var p: Int = 0;
+        var prev: String = "";
+        var scanning: Bool = true;
+        while scanning {
+            let tok: Tok = peek(ctx, &text, p);
+            if tok.kind == K_EOF {
+                scanning = false;
+            } else {
+                let next: Tok = peek2(ctx, &text, p);
+                if str_eq(&tok.text, &"|>") {
+                    ctx.cache_pos = 0 - 1;
+                    die_int(src, 0,
+                        &"const initializer cannot call functions; use a literal or another const");
+                }
+                if (str_eq(&tok.text, &"|")
+                        || str_eq(&tok.text, &"||"))
+                    && (prev.len() == 0
+                        || str_eq(&prev, &"(")
+                        || str_eq(&prev, &",")
+                        || str_eq(&prev, &"[")
+                        || str_eq(&prev, &"{")
+                        || str_eq(&prev, &"=")) {
+                    ctx.cache_pos = 0 - 1;
+                    die_int(src, 0,
+                        &"const initializer cannot create a closure");
+                }
+                if tok.kind == K_IDENT {
+                    if str_eq(&next.text, &"(")
+                        && !str_eq(&prev, &"::") {
+                        ctx.cache_pos = 0 - 1;
+                        die_int(src, 0,
+                            &"const initializer cannot call functions; use a literal or another const");
+                    }
+                    if !str_eq(&prev, &".")
+                        && !str_eq(&prev, &"::")
+                        && !str_eq(&next.text, &":")
+                        && !str_eq(&next.text, &"::")
+                        && !str_eq(&next.text, &"{")
+                        && !str_eq(&tok.text, &"true")
+                        && !str_eq(&tok.text, &"false")
+                        && !str_eq(&tok.text, &"None")
+                        && !str_eq(&tok.text, &"_")
+                        && find_const(ctx, &tok.text) < 0
+                        && find_named_type(ctx, &tok.text) < 0
+                        && find_template(ctx, &tok.text) < 0 {
+                        var msg: String = "`";
+                        msg = msg + &tok.text;
+                        msg = msg
+                            + "` is not a const; const initializers may only use literals and other consts";
+                        ctx.cache_pos = 0 - 1;
+                        die_int(src, 0, &msg);
+                    }
+                }
+                prev = dup(&tok.text);
+                p = tok.end;
+            }
+        }
+        ctx.cache_pos = 0 - 1;
+        // Type-check the initializer by compiling it and
+        // discarding the code.
+        let saved_count: Int = ctx.count;
+        let saved_next: Int = ctx.next_slot;
+        let saved_max: Int = ctx.max_slot;
+        let saved_want: Int = ctx.want;
+        ctx.want = ctx.const_tys[i];
+        ctx.cache_pos = 0 - 1;
+        let saved_synthetic: Int = ctx.src_synthetic;
+        ctx.src_synthetic = 1;
+        var r: Res = compile_expr(ctx, &text, 0);
+        ctx.src_synthetic = saved_synthetic;
+        ctx.cache_pos = 0 - 1;
+        ctx.want = saved_want;
+        ctx.count = saved_count;
+        ctx.next_slot = saved_next;
+        ctx.max_slot = saved_max;
+        check_ty(ctx, src, 0, r.ty, ctx.const_tys[i],
+                 &"const initializer");
+        i = i + 1;
+    }
+}
+
+fn validate_const_dfs(ctx: &mut Ctx, src: &String, idx: Int,
+                      state: &mut List<Int>) -> Unit {
+    state[idx] = 1;
+    let text: String = dup(&ctx.const_vals[idx]);
+    let refs: List<Int> = const_refs(ctx, &text);
+    var i: Int = 0;
+    while i < refs.len() {
+        if state[refs[i]] == 1 {
+            var msg: String = "cyclic const definition: ";
+            msg = msg + &ctx.const_names[idx];
+            msg = msg + " -> ";
+            msg = msg + &ctx.const_names[refs[i]];
+            die_int(src, 0, &msg);
+        }
+        if state[refs[i]] == 0 {
+            validate_const_dfs(ctx, src, refs[i], state);
+        }
+        i = i + 1;
+    }
+    state[idx] = 2;
+}
+
 fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     init_types(ctx);
     prescan(ctx, src, 0);
     prescan(ctx, src, 1);
+    validate_defaults(ctx, src);
+    validate_consts(ctx, src);
     validate_inheritance(ctx, src);
     validate_sizes(ctx, src);
     validate_impls(ctx, src);
@@ -5895,7 +7172,10 @@ fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         ctx.cur_trait = 0 - 1;
         if at_text(ctx, src, p, &"fn")
             || at_text(ctx, src, p, &"async")
-            || at_word(ctx, src, p, &"generator") {
+            || at_word(ctx, src, p, &"generator")
+            || (at_word(ctx, src, p, &"lazy")
+                && str_eq(&peek2(ctx, src, p).text,
+                          &"generator")) {
             if fn_decl_is_generic(ctx, src, p) {
                 // Template only; bodies compile per
                 // instantiation from the worklist below.
@@ -5933,7 +7213,8 @@ fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                 p = skip_angle(ctx, src, p);
             }
             p = skip_balanced(ctx, src, p, &"{", &"}");
-        } else if at_text(ctx, src, p, &"const") {
+        } else if at_text(ctx, src, p, &"const")
+            || at_text(ctx, src, p, &"type") {
             p = skip_to_semi(ctx, src, p);
         } else {
             return Res { text: "", ty: 0,
@@ -6333,7 +7614,19 @@ fn compile_impl(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     while !at_text(ctx, src, p, &"}") {
         var mods_r: Res = parse_member_mods(ctx, src, p);
         p = mods_r.pos;
-        if (mods_flags(mods_r.ty) & 1) != 0 {
+        if (at_word(ctx, src, p, &"get")
+            || at_word(ctx, src, p, &"set"))
+            && peek2(ctx, src, p).kind == K_IDENT {
+            if is_template_placeholder(ctx, ctx.cur_owner) {
+                subset_die(src, p,
+                    &"properties on a generic type");
+            }
+            var prop_r: Res = compile_property(
+                ctx, src, p, ctx.cur_owner, &owner_name,
+                mods_flags(mods_r.ty));
+            p = prop_r.pos;
+            parts.push(prop_r.text);
+        } else if (mods_flags(mods_r.ty) & 1) != 0 {
             p = skip_to_semi(ctx, src, p);
         } else if is_template_placeholder(ctx, ctx.cur_owner) {
             // `impl Box` method: a template, monomorphised
@@ -6393,9 +7686,21 @@ fn compile_class(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     while !at_text(ctx, src, p, &"}") {
         var mods_r: Res = parse_member_mods(ctx, src, p);
         p = mods_r.pos;
-        if at_text(ctx, src, p, &"fn")
+        if (at_word(ctx, src, p, &"get")
+            || at_word(ctx, src, p, &"set"))
+            && peek2(ctx, src, p).kind == K_IDENT {
+            var prop_r: Res = compile_property(
+                ctx, src, p,
+                find_named_type(ctx, &name_r.text),
+                &name_r.text, mods_flags(mods_r.ty));
+            p = prop_r.pos;
+            parts.push(prop_r.text);
+        } else if at_text(ctx, src, p, &"fn")
             || at_word(ctx, src, p, &"generator")
-            || at_word(ctx, src, p, &"async") {
+            || at_word(ctx, src, p, &"async")
+            || (at_word(ctx, src, p, &"lazy")
+                && str_eq(&peek2(ctx, src, p).text,
+                          &"generator")) {
             if (mods_flags(mods_r.ty) & 1) != 0 {
                 p = skip_to_semi(ctx, src, p);
             } else {
@@ -6430,9 +7735,16 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         p = expect(ctx, src, p, &"async");
     }
     var gen: Int = 0;
+    if at_word(ctx, src, p, &"lazy")
+        && str_eq(&peek2(ctx, src, p).text, &"generator") {
+        gen = 2;
+        p = eat_word(ctx, src, p, &"lazy");
+    }
     let gen_end: Int = eat_word(ctx, src, p, &"generator");
     if gen_end != p {
-        gen = 1;
+        if gen == 0 {
+            gen = 1;
+        }
         p = gen_end;
     }
     p = expect(ctx, src, p, &"fn");
@@ -6487,6 +7799,10 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             var ty_r: Res = parse_type(ctx, src, p);
             ctx.self_ok = 0;
             p = ty_r.pos;
+            let eq_end: Int = eat(ctx, src, p, &"=");
+            if eq_end != p {
+                p = skip_binary(ctx, src, eq_end, false);
+            }
             param_names.push(dup(&param_r.text));
             param_muts.push(mutable);
             let comma_end: Int = eat(ctx, src, p, &",");
@@ -6511,6 +7827,15 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         p = ret_r.pos;
     }
     ctx.cur_async = ctx.fn_async[fn_idx];
+    ctx.block_depth = 0;
+    ctx.clean_kind = [];
+    ctx.clean_slot = [];
+    ctx.clean_depth = [];
+    ctx.clean_var = [];
+    ctx.clean_active = [];
+    ctx.clean_code = [];
+    ctx.loop_body_depth = [];
+    ctx.in_defer = 0;
     ctx.count = 0;
     ctx.next_slot = 1;
     ctx.max_slot = 0;
@@ -6553,13 +7878,39 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     // clause itself is being compiled.
     ctx.result_idx = ctx.count;
     ctx.result_slot = add_var(ctx, &"$result", 0, ret_ty);
-    let gen_ty: Int = if gen == 1 { ret_ty } else { TY_UNIT };
+    var gen_ty: Int = TY_UNIT;
+    if gen == 1 {
+        gen_ty = ret_ty;
+    } else if gen == 2 {
+        gen_ty = channel_ty(ctx, ctx.tys_aux1[ret_ty]);
+    }
     ctx.gen_slot = add_var(ctx, &"$yielded", 0, gen_ty);
-    ctx.cur_gen_elem = if gen == 1 {
+    if gen == 2 {
+        // Producer frame: the capacity-1 channel arrives as
+        // one extra argument after the declared parameters
+        // (the wrapper below spawns this body with it).
+        let arg_idx: Int = param_names.len();
+        if arg_idx < 6 {
+            prologue = prologue + "    mov ";
+            prologue = prologue + slot_ref(ctx.gen_slot);
+            prologue = prologue + ", ";
+            prologue = prologue + reg_name(arg_idx);
+            prologue = prologue + "\n";
+        } else {
+            prologue = prologue + "    mov rax, [rbp + ";
+            prologue = prologue
+                + int_to_string(16 + (arg_idx - 6) * 8);
+            prologue = prologue + "]\n    mov ";
+            prologue = prologue + slot_ref(ctx.gen_slot);
+            prologue = prologue + ", rax\n";
+        }
+    }
+    ctx.cur_gen_elem = if gen != 0 {
         ctx.tys_aux1[ret_ty]
     } else {
         0 - 1
     };
+    ctx.cur_gen_lazy = if gen == 2 { 1 } else { 0 };
     // Contract clauses, in written order. requires code runs
     // on entry; ensures code is spliced at the exit label.
     // Clause-local bindings (match arms etc.) get slots that
@@ -6649,7 +8000,7 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     ctx.cur_ret_label = ret_label;
     var body_r: Res = compile_block(ctx, src, p, 0, 0, ret_label, 1);
     p = body_r.pos;
-    if gen == 1 && body_r.ty >= 0 {
+    if gen != 0 && body_r.ty >= 0 {
         return die_res(src, pos,
             &"a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early");
     }
@@ -6657,11 +8008,15 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         check_ty(ctx, src, pos, body_r.ty, ret_ty, &"function tail value");
     }
     let frame: Int = ((ctx.max_slot * 8 + 15) / 16) * 16;
-    var out: String = if label_override.len() > 0 {
+    let base_label: String = if label_override.len() > 0 {
         dup(&label_override)
     } else {
         fn_label(&display_name)
     };
+    var out: String = dup(&base_label);
+    if gen == 2 {
+        out = out + "_lazyprod";
+    }
     out = out + ":\n    push rbp\n    mov rbp, rsp\n";
     out = out + "    sub rsp, ";
     out = out + int_to_string(frame);
@@ -6669,6 +8024,12 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     out = out + prologue;
     out = out + entry;
     out = out + body_r.text;
+    let fall_cleanup: String = clean_code_for(ctx, 0);
+    if fall_cleanup.len() > 0 {
+        out = out + "    push rax\n";
+        out = out + fall_cleanup;
+        out = out + "    pop rax\n";
+    }
     if body_r.ty < 0 {
         if gen == 1 {
             out = out + "    mov rax, ";
@@ -6683,10 +8044,73 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     out = out + slot_ref(ctx.result_slot);
     out = out + ", rax\n";
     out = out + exit_checks;
+    if gen == 2 {
+        // Producer exit closes the channel, so the consumer
+        // observes exhaustion only after the producer's own
+        // cleanup (defers/drops inside the body) has run.
+        out = out + "    mov rdi, ";
+        out = out + slot_ref(ctx.gen_slot);
+        out = out + "\n    call yev_mbox_close\n";
+    }
     out = out + "    mov rax, ";
     out = out + slot_ref(ctx.result_slot);
     out = out + "\n    leave\n    ret\n";
+    if gen == 2 {
+        // Wrapper: the callable itself. Creates the
+        // capacity-1 channel, spawns the producer body with
+        // the declared arguments plus the channel, and packs
+        // [channel][task][closed] as the Generator<T> box.
+        let n: Int = param_names.len();
+        let wframe: Int = (((n + 2) * 8 + 15) / 16) * 16;
+        out = out + base_label;
+        out = out + ":\n    push rbp\n    mov rbp, rsp\n";
+        out = out + "    sub rsp, ";
+        out = out + int_to_string(wframe);
+        out = out + "\n";
+        var wi: Int = 0;
+        while wi < n {
+            if wi < 6 {
+                out = out + "    mov ";
+                out = out + slot_ref(wi + 1);
+                out = out + ", ";
+                out = out + reg_name(wi);
+                out = out + "\n";
+            } else {
+                out = out + "    mov rax, [rbp + ";
+                out = out + int_to_string(16 + (wi - 6) * 8);
+                out = out + "]\n    mov ";
+                out = out + slot_ref(wi + 1);
+                out = out + ", rax\n";
+            }
+            wi = wi + 1;
+        }
+        out = out + "    mov rdi, 1\n    call yev_mbox_new\n";
+        out = out + "    mov ";
+        out = out + slot_ref(n + 1);
+        out = out + ", rax\n";
+        wi = 0;
+        while wi < n {
+            out = out + "    push qword ptr ";
+            out = out + slot_ref(wi + 1);
+            out = out + "\n";
+            wi = wi + 1;
+        }
+        out = out + "    push qword ptr ";
+        out = out + slot_ref(n + 1);
+        out = out + "\n";
+        var prod_label: String = dup(&base_label);
+        prod_label = prod_label + "_lazyprod";
+        out = out + emit_spawn_direct(&prod_label, n + 1);
+        out = out + "    push rax\n    mov rdi, 24\n";
+        out = out + "    call yev_alloc\n    pop rcx\n";
+        out = out + "    mov [rax + 8], rcx\n    mov rcx, ";
+        out = out + slot_ref(n + 1);
+        out = out + "\n    mov [rax], rcx\n";
+        out = out + "    mov qword ptr [rax + 16], 0\n";
+        out = out + "    leave\n    ret\n";
+    }
     ctx.cur_gen_elem = 0 - 1;
+    ctx.cur_gen_lazy = 0;
     return Res { text: out, pos: p, ty: ret_ty };
 }
 
@@ -6716,6 +8140,7 @@ fn push_loop_label(ctx: &mut Ctx, src: &String, pos: Int,
     ctx.loop_names.push(dup(name));
     ctx.loop_brks.push(brk);
     ctx.loop_conts.push(cont);
+    ctx.loop_body_depth.push(ctx.block_depth + 1);
 }
 
 fn pop_loop_label(ctx: &mut Ctx) -> Unit {
@@ -6728,6 +8153,10 @@ fn pop_loop_label(ctx: &mut Ctx) -> Unit {
         None => { }
     };
     match ctx.loop_conts.pop() {
+        Some(_) => { },
+        None => { }
+    };
+    match ctx.loop_body_depth.pop() {
         Some(_) => { },
         None => { }
     };
@@ -6997,6 +8426,7 @@ fn compile_chain_then(ctx: &mut Ctx, src: &String, pos: Int,
     }
     let saved_count: Int = ctx.count;
     let saved_next: Int = ctx.next_slot;
+    let saved_clean: Int = ctx.clean_kind.len();
     var p: Int = pos;
     var pre: String = "";
     if at_text(ctx, src, p, &"let") {
@@ -7036,9 +8466,9 @@ fn compile_chain_then(ctx: &mut Ctx, src: &String, pos: Int,
             return die_res(src, pat_pos, &msg);
         }
         pre = pre + pat_r.text;
-        pre = pre + add_pattern_bindings(ctx, scrut_slot,
-                                         &bind_names, &bind_tys,
-                                         &bind_paths, 0);
+        pre = pre + add_pattern_bindings_at(
+            ctx, scrut_slot, &bind_names, &bind_tys,
+            &bind_paths, 0, 1);
     } else {
         ctx.want = 0 - 1;
         var cond_r: Res = compile_binary_level(ctx, src, p, 0);
@@ -7069,6 +8499,7 @@ fn compile_chain_then(ctx: &mut Ctx, src: &String, pos: Int,
     out = out + result.text;
     ctx.count = saved_count;
     ctx.next_slot = saved_next;
+    clean_truncate(ctx, saved_clean);
     return Res { text: out, pos: result_pos, ty: result_ty };
 }
 
@@ -7323,6 +8754,8 @@ fn compile_block(ctx: &mut Ctx, src: &String, pos: Int,
     let saved_cont: Int = ctx.cur_cont;
     ctx.cur_brk = brk;
     ctx.cur_cont = cont;
+    ctx.block_depth = ctx.block_depth + 1;
+    let my_depth: Int = ctx.block_depth;
     var parts: List<String> = [];
     var tail_ty: Int = 0 - 1;
     var diverges: Bool = false;
@@ -7363,12 +8796,26 @@ fn compile_block(ctx: &mut Ctx, src: &String, pos: Int,
         }
     }
     p = expect(ctx, src, p, &"}");
+    // Scope exit: defers then generator drops registered in
+    // this block, preserving a tail value in rax.
+    let cleanup: String = clean_code_for(ctx, my_depth);
+    clean_pop_to(ctx, my_depth);
+    ctx.block_depth = ctx.block_depth - 1;
     ctx.count = saved_count;
     ctx.next_slot = saved_next;
     ctx.cur_brk = saved_brk;
     ctx.cur_cont = saved_cont;
     ctx.last_block_diverges = if diverges { 1 } else { 0 };
-    let out: String = join_texts(&parts);
+    var out: String = join_texts(&parts);
+    if cleanup.len() > 0 {
+        if tail_ty >= 0 {
+            out = out + "    push rax\n";
+            out = out + cleanup;
+            out = out + "    pop rax\n";
+        } else {
+            out = out + cleanup;
+        }
+    }
     if mode == 0 {
         return Res { text: dup(&out), pos: p, ty: 0 - 1 };
     }
@@ -7421,6 +8868,31 @@ fn yield_from_ahead(ctx: &mut Ctx, src: &String, pos: Int) -> Bool {
     return third.kind == K_IDENT || str_eq(&third.text, &"[");
 }
 
+// Code that yields the value in rax from the current
+// generator: eager appends to the list, lazy sends on the
+// producer channel and returns from the producer when the
+// consumer has closed the generator (send rejected).
+fn yield_value_code(ctx: &mut Ctx) -> String {
+    var out: String = "    mov rsi, rax\n    mov rdi, ";
+    out = out + slot_ref(ctx.gen_slot);
+    if ctx.cur_gen_lazy == 1 {
+        let ok_label: Int = new_label(ctx);
+        out = out + "\n    call yev_mbox_send\n";
+        out = out + "    test rax, rax\n    jnz ";
+        out = out + label_text(ok_label);
+        out = out + "\n";
+        out = out + clean_code_for(ctx, 0);
+        out = out + "    mov rax, 0\n    jmp ";
+        out = out + label_text(ctx.cur_ret_label);
+        out = out + "\n";
+        out = out + label_text(ok_label);
+        out = out + ":\n";
+        return dup(&out);
+    }
+    out = out + "\n    call yev_list_push\n";
+    return out;
+}
+
 fn compile_yield_stmt(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     if ctx.cur_gen_elem < 0 {
         return die_res(src, pos,
@@ -7434,6 +8906,62 @@ fn compile_yield_stmt(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         ctx.want = 0 - 1;
         var iter_r: Res = compile_expr(ctx, src, p);
         p = expect(ctx, src, iter_r.pos, &";");
+        if ctx.tys_kind[iter_r.ty] == 13 {
+            // `yield from` another lazy generator: drive it
+            // with next(), yielding each value; closing the
+            // outer generator closes the inner one too (the
+            // send-reject path in yield_value_code returns
+            // from the producer, whose exit cleanup closes
+            // the inner generator local if it is one; a
+            // temporary is closed explicitly below on the
+            // reject path via the shared slot check).
+            check_ty(ctx, src, pos, ctx.tys_aux1[iter_r.ty],
+                     elem_ty, &"yield from element");
+            let gen_slot: Int = add_var(ctx, &"", 0, iter_r.ty);
+            let cond_label: Int = new_label(ctx);
+            let end_label: Int = new_label(ctx);
+            var out: String = dup(&iter_r.text);
+            out = out + "    mov ";
+            out = out + slot_ref(gen_slot);
+            out = out + ", rax\n";
+            out = out + label_text(cond_label);
+            out = out + ":\n    mov rdi, ";
+            out = out + slot_ref(gen_slot);
+            out = out + "\n    call yev_gen_next\n";
+            out = out + "    cmp qword ptr [rax], 1\n";
+            out = out + "    jne ";
+            out = out + label_text(end_label);
+            out = out + "\n    mov rax, [rax + 8]\n";
+            if ctx.cur_gen_lazy == 1 {
+                // Send manually so a rejected send closes
+                // the inner generator before returning.
+                let ok_label: Int = new_label(ctx);
+                out = out + "    mov rsi, rax\n    mov rdi, ";
+                out = out + slot_ref(ctx.gen_slot);
+                out = out + "\n    call yev_mbox_send\n";
+                out = out + "    test rax, rax\n    jnz ";
+                out = out + label_text(ok_label);
+                out = out + "\n    mov rdi, ";
+                out = out + slot_ref(gen_slot);
+                out = out + "\n    call yev_gen_close\n";
+                out = out + clean_code_for(ctx, 0);
+                out = out + "    mov rax, 0\n    jmp ";
+                out = out + label_text(ctx.cur_ret_label);
+                out = out + "\n";
+                out = out + label_text(ok_label);
+                out = out + ":\n";
+            } else {
+                out = out + yield_value_code(ctx);
+            }
+            out = out + "    jmp ";
+            out = out + label_text(cond_label);
+            out = out + "\n";
+            out = out + label_text(end_label);
+            out = out + ":\n    mov rdi, ";
+            out = out + slot_ref(gen_slot);
+            out = out + "\n    call yev_gen_close\n";
+            return Res { text: out, pos: p, ty: 0 - 2 };
+        }
         if ctx.tys_kind[iter_r.ty] != 1 {
             var msg: String = "`yield from` needs a `List<";
             msg = msg + type_name(ctx, elem_ty);
@@ -7467,10 +8995,9 @@ fn compile_yield_stmt(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         out = out + "\n    mov rax, [rax]\n    cmp rcx, [rax]\n";
         out = out + "    jae ";
         out = out + label_text(end_label);
-        out = out + "\n    mov rsi, [rax + rcx * 8 + 16]\n";
-        out = out + "    mov rdi, ";
-        out = out + slot_ref(ctx.gen_slot);
-        out = out + "\n    call yev_list_push\n    mov rax, ";
+        out = out + "\n    mov rax, [rax + rcx * 8 + 16]\n";
+        out = out + yield_value_code(ctx);
+        out = out + "    mov rax, ";
         out = out + slot_ref(idx_slot);
         out = out + "\n    add rax, 1\n    mov ";
         out = out + slot_ref(idx_slot);
@@ -7487,9 +9014,7 @@ fn compile_yield_stmt(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     p = expect(ctx, src, value_r.pos, &";");
     check_ty(ctx, src, pos, value_r.ty, elem_ty, &"yielded value");
     var out: String = dup(&value_r.text);
-    out = out + "    mov rsi, rax\n    mov rdi, ";
-    out = out + slot_ref(ctx.gen_slot);
-    out = out + "\n    call yev_list_push\n";
+    out = out + yield_value_code(ctx);
     return Res { text: out, pos: p, ty: 0 - 2 };
 }
 
@@ -7639,15 +9164,21 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
         return compile_yield_stmt(ctx, src, pos);
     }
     if at_text(ctx, src, pos, &"return") {
+        if ctx.in_defer > 0 {
+            return die_res(src, pos,
+                &"`return` is not allowed inside `defer`; the defer runs while the scope is already exiting");
+        }
         var p: Int = expect(ctx, src, pos, &"return");
         var out: String = "";
         let semi_end: Int = eat(ctx, src, p, &";");
         if semi_end != p {
             p = semi_end;
-            if ctx.cur_gen_elem >= 0 {
+            if ctx.cur_gen_elem >= 0 && ctx.cur_gen_lazy == 0 {
                 out = out + "    mov rax, ";
                 out = out + slot_ref(ctx.gen_slot);
                 out = out + "\n";
+            } else if ctx.cur_gen_elem >= 0 {
+                out = out + "    mov rax, 0\n";
             } else {
                 check_ty(ctx, src, pos, TY_UNIT, ctx.cur_ret, &"return value");
                 out = out + "    mov rax, 0\n";
@@ -7667,6 +9198,12 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
                      &"return value");
             out = out + value_r.text;
         }
+        let cleanup: String = clean_code_for(ctx, 0);
+        if cleanup.len() > 0 {
+            out = out + "    push rax\n";
+            out = out + cleanup;
+            out = out + "    pop rax\n";
+        }
         out = out + "    jmp ";
         out = out + label_text(ret_label);
         out = out + "\n";
@@ -7678,7 +9215,12 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
         let is_break: Bool = at_text(ctx, src, pos, &"break");
         let kw: String = if is_break { "break" } else { "continue" };
         var p: Int = expect(ctx, src, pos, &kw);
+        if ctx.in_defer > 0 {
+            return die_res(src, pos,
+                &"`break`/`continue` is not allowed inside `defer`; the defer runs while the scope is already exiting");
+        }
         var target: Int = if is_break { brk } else { cont };
+        var target_idx: Int = ctx.loop_names.len() - 1;
         let tok: Tok = peek(ctx, src, p);
         if tok.kind == K_IDENT && !str_eq(&tok.text, &"_") {
             let idx: Int = find_loop_label(ctx, &tok.text);
@@ -7692,6 +9234,7 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
             }
             target = if is_break { ctx.loop_brks[idx] }
                      else { ctx.loop_conts[idx] };
+            target_idx = idx;
             p = tok.end;
         }
         p = expect(ctx, src, p, &";");
@@ -7701,7 +9244,12 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
             msg = msg + "` outside a loop";
             return die_res(src, pos, &msg);
         }
-        var out: String = "    jmp ";
+        var out: String = "";
+        if target_idx >= 0 {
+            out = out + clean_code_for(
+                ctx, ctx.loop_body_depth[target_idx]);
+        }
+        out = out + "    jmp ";
         out = out + label_text(target);
         out = out + "\n";
         ctx.last_stmt_diverges = 1;
@@ -7738,6 +9286,73 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
     }
     if at_text(ctx, src, pos, &"for") {
         return compile_for(ctx, src, pos, ret_label, &"");
+    }
+    if at_word(ctx, src, pos, &"defer")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &"=")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &".")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &":")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &";")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &"(") {
+        var p: Int = peek(ctx, src, pos).end;
+        let saved_gen_elem: Int = ctx.cur_gen_elem;
+        let saved_gen_lazy: Int = ctx.cur_gen_lazy;
+        ctx.cur_gen_elem = 0 - 1;
+        ctx.cur_gen_lazy = 0;
+        ctx.in_defer = ctx.in_defer + 1;
+        var defer_code: String = "";
+        if at_text(ctx, src, p, &"{") {
+            var body_r: Res = compile_block(ctx, src, p, 0, 0,
+                                            ret_label, 0);
+            p = eat(ctx, src, body_r.pos, &";");
+            defer_code = dup(&body_r.text);
+        } else {
+            ctx.want = 0 - 1;
+            var expr_r: Res = compile_expr(ctx, src, p);
+            p = expect(ctx, src, expr_r.pos, &";");
+            defer_code = dup(&expr_r.text);
+        }
+        ctx.in_defer = ctx.in_defer - 1;
+        ctx.cur_gen_elem = saved_gen_elem;
+        ctx.cur_gen_lazy = saved_gen_lazy;
+        clean_push(ctx, 0, 0, 0 - 1, &defer_code);
+        ctx.last_stmt_diverges = 0;
+        return Res { text: "", pos: p, ty: 0 - 2 };
+    }
+    if at_word(ctx, src, pos, &"guard")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &"=")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &".")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &":")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &";")
+        && !at_text(ctx, src, peek(ctx, src, pos).end, &"(") {
+        var p: Int = peek(ctx, src, pos).end;
+        ctx.want = 0 - 1;
+        var cond_r: Res = compile_expr(ctx, src, p);
+        p = cond_r.pos;
+        check_ty(ctx, src, pos, cond_r.ty, TY_BOOL,
+                 &"guard condition");
+        p = expect(ctx, src, p, &"else");
+        let end_label: Int = new_label(ctx);
+        var out: String = dup(&cond_r.text);
+        out = out + "    test rax, rax\n    jnz ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        var body_r: Res = compile_block(ctx, src, p, brk, cont,
+                                        ret_label, 0);
+        if ctx.last_block_diverges == 0 {
+            return die_res(src, pos,
+                &"`guard` else block must exit the scope (`return`, `break` or `continue`)");
+        }
+        p = eat(ctx, src, body_r.pos, &";");
+        out = out + body_r.text;
+        out = out + label_text(end_label);
+        out = out + ":\n";
+        ctx.last_stmt_diverges = 0;
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if at_word(ctx, src, pos, &"select")
+        && at_text(ctx, src, peek(ctx, src, pos).end, &"{") {
+        return compile_select_stmt(ctx, src, pos, brk, cont,
+                                   ret_label);
     }
     if peek(ctx, src, pos).kind == K_IDENT {
         let name_tok: Tok = peek(ctx, src, pos);
@@ -7796,6 +9411,350 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
     }
     let expr_ty: Int = expr_r.ty;
     return Res { text: expr_r.text, pos: p, ty: expr_ty };
+}
+
+// `select { name = ch.recv() => { ... } timeout(ms) => { ... }
+// default => { ... } }`: channel and timeout expressions
+// evaluate once on entry; arms poll in written order with
+// try_recv (first ready wins), a closed-and-drained channel
+// is ready with None, `default` fires after the first poll,
+// and `timeout` fires at its deadline. Polling sleeps 1ms
+// between rounds, matching Stage 0's lowering.
+fn compile_select_stmt(ctx: &mut Ctx, src: &String, pos: Int,
+                       brk: Int, cont: Int,
+                       ret_label: Int) -> Res {
+    var p: Int = peek(ctx, src, pos).end;
+    p = expect(ctx, src, p, &"{");
+    // First pass: scan arm shapes and body positions.
+    var arm_kind: List<Int> = []; // 0 channel, 1 timeout, 2 default
+    var arm_bind: List<String> = [];
+    var arm_expr_pos: List<Int> = [];
+    var arm_expr_end: List<Int> = [];
+    var arm_body_pos: List<Int> = [];
+    var scanning: Bool = true;
+    while scanning {
+        p = eat(ctx, src, p, &",");
+        p = eat(ctx, src, p, &";");
+        if at_text(ctx, src, p, &"}") {
+            p = expect(ctx, src, p, &"}");
+            scanning = false;
+        } else {
+            let arm_pos: Int = p;
+            let first: Tok = peek(ctx, src, p);
+            var kind: Int = 0;
+            var bind_name: String = "";
+            var expr_pos: Int = p;
+            var expr_end: Int = 0 - 1;
+            var body_pos: Int = 0 - 1;
+            if first.kind == K_IDENT
+                && str_eq(&first.text, &"default")
+                && at_text(ctx, src, first.end, &"=>") {
+                kind = 2;
+                body_pos = expect(ctx, src, first.end, &"=>");
+            } else if first.kind == K_IDENT
+                && str_eq(&first.text, &"timeout")
+                && at_text(ctx, src, first.end, &"(")
+                && at_text(ctx, src,
+                           skip_balanced(ctx, src, first.end,
+                                         &"(", &")"),
+                           &"=>") {
+                kind = 1;
+                expr_pos = expect(ctx, src, first.end, &"(");
+                expr_end = skip_balanced(ctx, src, first.end,
+                                         &"(", &")") - 1;
+                body_pos = expect(
+                    ctx, src,
+                    skip_balanced(ctx, src, first.end,
+                                  &"(", &")"),
+                    &"=>");
+            } else {
+                // Channel arm: find `=>` at depth zero.
+                var q: Int = p;
+                var depth: Int = 0;
+                var arrow_pos: Int = 0 - 1;
+                var seeking: Bool = true;
+                while seeking {
+                    let tok: Tok = peek(ctx, src, q);
+                    if tok.kind == K_EOF {
+                        return die_res(src, arm_pos,
+                            &"select arm must receive from a channel: `name = channel.recv() => {...}`");
+                    }
+                    if depth == 0 && str_eq(&tok.text, &"=>") {
+                        arrow_pos = q;
+                        seeking = false;
+                    } else {
+                        if str_eq(&tok.text, &"(")
+                            || str_eq(&tok.text, &"[")
+                            || str_eq(&tok.text, &"{") {
+                            depth = depth + 1;
+                        } else if str_eq(&tok.text, &")")
+                            || str_eq(&tok.text, &"]")
+                            || str_eq(&tok.text, &"}") {
+                            if depth == 0 {
+                                return die_res(src, arm_pos,
+                                    &"select arm must receive from a channel: `name = channel.recv() => {...}`");
+                            }
+                            depth = depth - 1;
+                        }
+                        q = tok.end;
+                    }
+                }
+                body_pos = expect(ctx, src, arrow_pos, &"=>");
+                // Optional `name =` / `_ =` binding prefix.
+                var chan_pos: Int = arm_pos;
+                let second: Tok = peek(ctx, src, first.end);
+                if first.kind == K_IDENT
+                    && str_eq(&second.text, &"=") {
+                    bind_name = dup(&first.text);
+                    chan_pos = second.end;
+                }
+                // The channel expression must end `.recv()`.
+                var toks_start: List<Int> = [];
+                var toks_end: List<Int> = [];
+                var toks_text: List<String> = [];
+                var r: Int = chan_pos;
+                while r < arrow_pos {
+                    let tok: Tok = peek(ctx, src, r);
+                    if tok.start >= arrow_pos {
+                        r = arrow_pos;
+                    } else {
+                        toks_start.push(tok.start);
+                        toks_end.push(tok.end);
+                        toks_text.push(dup(&tok.text));
+                        r = tok.end;
+                    }
+                }
+                let ntok: Int = toks_text.len();
+                if ntok < 5
+                    || !str_eq(&toks_text[ntok - 1], &")")
+                    || !str_eq(&toks_text[ntok - 2], &"(")
+                    || !str_eq(&toks_text[ntok - 3], &"recv")
+                    || !str_eq(&toks_text[ntok - 4], &".") {
+                    return die_res(src, arm_pos,
+                        &"select arm must receive from a channel: `name = channel.recv() => {...}`");
+                }
+                expr_pos = chan_pos;
+                expr_end = toks_start[ntok - 4];
+            }
+            if !at_text(ctx, src, body_pos, &"{") {
+                return die_res(src, arm_pos,
+                    &"select arm body must be a block `{ ... }`");
+            }
+            arm_kind.push(kind);
+            arm_bind.push(bind_name);
+            arm_expr_pos.push(expr_pos);
+            arm_expr_end.push(expr_end);
+            arm_body_pos.push(body_pos);
+            p = skip_balanced(ctx, src, body_pos, &"{", &"}");
+        }
+    }
+    if arm_kind.len() == 0 {
+        return die_res(src, pos,
+            &"`select` needs at least one arm");
+    }
+    var timeout_count: Int = 0;
+    var default_count: Int = 0;
+    var ai: Int = 0;
+    while ai < arm_kind.len() {
+        if arm_kind[ai] == 1 {
+            timeout_count = timeout_count + 1;
+        }
+        if arm_kind[ai] == 2 {
+            default_count = default_count + 1;
+        }
+        ai = ai + 1;
+    }
+    if timeout_count > 1 {
+        return die_res(src, pos,
+            &"`select` can have at most one `timeout` arm");
+    }
+    if default_count > 1 {
+        return die_res(src, pos,
+            &"`select` can have at most one `default` arm");
+    }
+    if timeout_count > 0 && default_count > 0 {
+        return die_res(src, pos,
+            &"`select` cannot have both `timeout` and `default` arms; `default` fires on the first poll, so the timeout could never fire");
+    }
+    // Evaluate channel/timeout expressions once, in order.
+    var out: String = "";
+    var arm_slot: List<Int> = [];
+    var arm_elem: List<Int> = [];
+    var deadline_slot: Int = 0 - 1;
+    ai = 0;
+    while ai < arm_kind.len() {
+        if arm_kind[ai] == 2 {
+            arm_slot.push(0 - 1);
+            arm_elem.push(TY_UNIT);
+        } else {
+            ctx.want = 0 - 1;
+            ctx.postfix_stop = if arm_kind[ai] == 0 {
+                arm_expr_end[ai]
+            } else {
+                0 - 1
+            };
+            var expr_r: Res = compile_expr(
+                ctx, src, arm_expr_pos[ai]);
+            ctx.postfix_stop = 0 - 1;
+            if arm_kind[ai] == 1 {
+                check_ty(ctx, src, pos, expr_r.ty, TY_INT,
+                         &"select timeout");
+                deadline_slot = add_var(ctx, &"", 0, TY_INT);
+                out = out + expr_r.text;
+                let keep_label: Int = new_label(ctx);
+                out = out + "    cmp rax, 0\n    jge ";
+                out = out + label_text(keep_label);
+                out = out + "\n    mov rax, 0\n";
+                out = out + label_text(keep_label);
+                out = out + ":\n    push rax\n";
+                out = out + "    call yev_time_ms\n";
+                out = out + "    pop rcx\n    add rax, rcx\n";
+                out = out + "    mov ";
+                out = out + slot_ref(deadline_slot);
+                out = out + ", rax\n";
+                arm_slot.push(deadline_slot);
+                arm_elem.push(TY_UNIT);
+            } else {
+                if ctx.tys_kind[expr_r.ty] != 12 {
+                    var msg: String =
+                        "select arm must receive from a `Channel<T>`, found ";
+                    msg = msg + type_name(ctx, expr_r.ty);
+                    return die_res(src, arm_expr_pos[ai], &msg);
+                }
+                let slot: Int = add_var(ctx, &"", 0, expr_r.ty);
+                out = out + expr_r.text;
+                out = out + "    mov ";
+                out = out + slot_ref(slot);
+                out = out + ", rax\n";
+                arm_slot.push(slot);
+                arm_elem.push(ctx.tys_aux1[expr_r.ty]);
+            }
+        }
+        ai = ai + 1;
+    }
+    // Binding slots (Option<T>) live across the poll loop.
+    var bind_slot: List<Int> = [];
+    ai = 0;
+    while ai < arm_kind.len() {
+        if arm_kind[ai] == 0 {
+            bind_slot.push(add_var(
+                ctx, &"", 0, option_ty(ctx, arm_elem[ai])));
+        } else {
+            bind_slot.push(0 - 1);
+        }
+        ai = ai + 1;
+    }
+    let poll_label: Int = new_label(ctx);
+    let end_label: Int = new_label(ctx);
+    var arm_labels: List<Int> = [];
+    ai = 0;
+    while ai < arm_kind.len() {
+        arm_labels.push(new_label(ctx));
+        ai = ai + 1;
+    }
+    out = out + label_text(poll_label);
+    out = out + ":\n";
+    ai = 0;
+    while ai < arm_kind.len() {
+        if arm_kind[ai] == 0 {
+            let next_label: Int = new_label(ctx);
+            out = out + "    mov rdi, ";
+            out = out + slot_ref(arm_slot[ai]);
+            out = out + "\n    call yev_mbox_try_recv\n";
+            out = out + "    test rdx, rdx\n    jnz ";
+            out = out + label_text(arm_labels[ai]);
+            out = out + "_ready\n";
+            out = out + "    mov rdi, ";
+            out = out + slot_ref(arm_slot[ai]);
+            out = out + "\n    call yev_mbox_is_closed\n";
+            out = out + "    test rax, rax\n    jz ";
+            out = out + label_text(next_label);
+            out = out + "\n    mov rdi, ";
+            out = out + slot_ref(arm_slot[ai]);
+            out = out + "\n    call yev_mbox_try_recv\n";
+            out = out + label_text(arm_labels[ai]);
+            out = out + "_ready:\n";
+            out = out + "    mov rsi, rax\n    mov rdi, rdx\n";
+            out = out + "    call yev_enum_make\n    mov ";
+            out = out + slot_ref(bind_slot[ai]);
+            out = out + ", rax\n    jmp ";
+            out = out + label_text(arm_labels[ai]);
+            out = out + "\n";
+            out = out + label_text(next_label);
+            out = out + ":\n";
+        }
+        ai = ai + 1;
+    }
+    if default_count > 0 {
+        ai = 0;
+        while ai < arm_kind.len() {
+            if arm_kind[ai] == 2 {
+                out = out + "    jmp ";
+                out = out + label_text(arm_labels[ai]);
+                out = out + "\n";
+            }
+            ai = ai + 1;
+        }
+    } else if timeout_count > 0 {
+        ai = 0;
+        while ai < arm_kind.len() {
+            if arm_kind[ai] == 1 {
+                out = out + "    call yev_time_ms\n";
+                out = out + "    cmp rax, ";
+                out = out + slot_ref(deadline_slot);
+                out = out + "\n    jae ";
+                out = out + label_text(arm_labels[ai]);
+                out = out + "\n";
+            }
+            ai = ai + 1;
+        }
+        out = out + "    mov rdi, 1\n    call yev_sleep_ms\n";
+        out = out + "    jmp ";
+        out = out + label_text(poll_label);
+        out = out + "\n";
+    } else {
+        out = out + "    mov rdi, 1\n    call yev_sleep_ms\n";
+        out = out + "    jmp ";
+        out = out + label_text(poll_label);
+        out = out + "\n";
+    }
+    var all_diverge: Bool = true;
+    ai = 0;
+    while ai < arm_kind.len() {
+        out = out + label_text(arm_labels[ai]);
+        out = out + ":\n";
+        let saved_count: Int = ctx.count;
+        let saved_next: Int = ctx.next_slot;
+        if arm_kind[ai] == 0
+            && arm_bind[ai].len() > 0
+            && !str_eq(&arm_bind[ai], &"_") {
+            let bslot: Int = add_var(
+                ctx, &arm_bind[ai], 0,
+                option_ty(ctx, arm_elem[ai]));
+            out = out + "    mov rax, ";
+            out = out + slot_ref(bind_slot[ai]);
+            out = out + "\n    mov ";
+            out = out + slot_ref(bslot);
+            out = out + ", rax\n";
+        }
+        var body_r: Res = compile_block(ctx, src,
+                                        arm_body_pos[ai],
+                                        brk, cont, ret_label, 0);
+        if ctx.last_block_diverges == 0 {
+            all_diverge = false;
+        }
+        ctx.count = saved_count;
+        ctx.next_slot = saved_next;
+        out = out + body_r.text;
+        out = out + "    jmp ";
+        out = out + label_text(end_label);
+        out = out + "\n";
+        ai = ai + 1;
+    }
+    out = out + label_text(end_label);
+    out = out + ":\n";
+    ctx.last_stmt_diverges = if all_diverge { 1 } else { 0 };
+    return Res { text: out, pos: p, ty: 0 - 2 };
 }
 
 fn compile_if_stmt(ctx: &mut Ctx, src: &String, pos: Int,
@@ -7912,6 +9871,56 @@ fn compile_for(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + ", rax\n    jmp ";
         out = out + label_text(cond_label);
         out = out + "\n";
+        out = out + label_text(end_label);
+        out = out + ":\n";
+        ctx.count = saved_count;
+        ctx.next_slot = saved_next;
+        ctx.last_stmt_diverges = 0;
+        return Res { text: out, pos: p, ty: 0 - 2 };
+    }
+    if ctx.tys_kind[from_ty] == 13 {
+        // for x in generator: drive with next(); break,
+        // exhaustion and (via cleanup entries) return close
+        // and join the producer before continuing.
+        let elem_ty: Int = ctx.tys_aux1[from_ty];
+        let coll_slot: Int = add_var(ctx, &"", 0, from_ty);
+        let var_slot: Int = add_var(ctx, &name_r.text, 0,
+                                    elem_ty);
+        let cond_label: Int = new_label(ctx);
+        let cleanup_label: Int = new_label(ctx);
+        let end_label: Int = new_label(ctx);
+        var out: String = dup(&from_r.text);
+        out = out + "    mov ";
+        out = out + slot_ref(coll_slot);
+        out = out + ", rax\n";
+        out = out + label_text(cond_label);
+        out = out + ":\n    mov rdi, ";
+        out = out + slot_ref(coll_slot);
+        out = out + "\n    call yev_gen_next\n";
+        out = out + "    cmp qword ptr [rax], 1\n";
+        out = out + "    jne ";
+        out = out + label_text(cleanup_label);
+        out = out + "\n    mov rax, [rax + 8]\n    mov ";
+        out = out + slot_ref(var_slot);
+        out = out + ", rax\n";
+        let saved_clean: Int = ctx.clean_kind.len();
+        clean_push(ctx, 2, coll_slot, 0 - 1, &"");
+        push_loop_label(ctx, src, pos, label, cleanup_label,
+                        cond_label);
+        var body_r: Res = compile_block(ctx, src, p,
+                                        cleanup_label,
+                                        cond_label, ret_label, 0);
+        pop_loop_label(ctx);
+        clean_truncate(ctx, saved_clean);
+        p = body_r.pos;
+        out = out + body_r.text;
+        out = out + "    jmp ";
+        out = out + label_text(cond_label);
+        out = out + "\n";
+        out = out + label_text(cleanup_label);
+        out = out + ":\n    mov rdi, ";
+        out = out + slot_ref(coll_slot);
+        out = out + "\n    call yev_gen_close\n";
         out = out + label_text(end_label);
         out = out + ":\n";
         ctx.count = saved_count;
@@ -8130,6 +10139,9 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     // Walk the place, leaving its address in rcx (or handling the
     // plain-variable case directly).
     var out: String = "";
+    var prop_recv_ty: Int = 0 - 1;
+    var prop_name: String = "";
+    var prop_setter: Int = 0 - 1;
     if step_kind.len() > 0 {
         out = out + var_load(ctx, var_idx);
         var i: Int = 0;
@@ -8162,6 +10174,39 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                     out = out + int_to_string(elem_idx * 8);
                     out = out + "]\n";
                 }
+            } else if step_kind[i] == 0 && last
+                && ctx.tys_kind[place_ty] == 4
+                && find_field_idx(ctx, place_ty,
+                                  &step_name[i]) < 0
+                && (find_method_chain(
+                        ctx, place_ty,
+                        &prop_method_name(true,
+                                          &step_name[i])) >= 0
+                    || find_method_chain(
+                           ctx, place_ty,
+                           &prop_method_name(false,
+                                             &step_name[i]))
+                        >= 0) {
+                // Property assignment: receiver stays in
+                // rax; handled after the walk.
+                prop_recv_ty = place_ty;
+                prop_name = dup(&step_name[i]);
+                let setter_idx: Int = find_method_chain(
+                    ctx, place_ty,
+                    &prop_method_name(true, &step_name[i]));
+                if setter_idx < 0 {
+                    var rmsg: String = "property `";
+                    rmsg = rmsg + &step_name[i];
+                    rmsg = rmsg
+                        + "` is read-only (it has a getter but no setter); add `set ";
+                    rmsg = rmsg + &step_name[i];
+                    rmsg = rmsg
+                        + "(value: ...)` to make it writable";
+                    return die_res(src, pos, &rmsg);
+                }
+                prop_setter = setter_idx;
+                place_ty = ctx.ptys[
+                    ctx.fn_poff[ctx.m_fn[setter_idx]] + 1];
             } else if step_kind[i] == 0 {
                 let field_idx: Int = struct_field(ctx, src, pos,
                                                    place_ty,
@@ -8200,7 +10245,30 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             }
             i = i + 1;
         }
-        out = out + "    push rcx\n";
+        if prop_setter < 0 {
+            out = out + "    push rcx\n";
+        }
+    }
+    if prop_setter >= 0 && !str_eq(&op, &"=") {
+        let getter_idx: Int = find_method_chain(
+            ctx, prop_recv_ty,
+            &prop_method_name(false, &prop_name));
+        if getter_idx < 0 {
+            var wmsg: String = "property `";
+            wmsg = wmsg + &prop_name;
+            wmsg = wmsg
+                + "` is write-only (it has a setter but no getter); add `get ";
+            wmsg = wmsg + &prop_name;
+            wmsg = wmsg + " -> ...` to make it readable";
+            return die_res(src, pos, &wmsg);
+        }
+        out = out + "    push rax\n    push rax\n";
+        out = out + emit_property_dispatch(
+            ctx, src, pos, prop_recv_ty, getter_idx,
+            &prop_name, 1, if super_place_ty >= 0 { 1 } else { 0 });
+        out = out + "    push rax\n";
+    } else if prop_setter >= 0 {
+        out = out + "    push rax\n";
     }
     ctx.want = place_ty;
     var value_r: Res = compile_expr(ctx, src, p);
@@ -8213,8 +10281,30 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         check_binary(ctx, src, pos, &base_op, place_ty, value_r.ty);
     }
     out = out + value_r.text;
-    if step_kind.len() == 0 {
+    if prop_setter >= 0 {
         if str_eq(&op, &"=") {
+            out = out + "    push rax\n";
+        } else {
+            out = out
+                + "    mov rcx, rax\n    pop rax\n";
+            out = out + binary_tail(ctx, &op.slice(0, 1),
+                                    place_ty);
+            out = out + "    push rax\n";
+        }
+        out = out + emit_property_dispatch(
+            ctx, src, pos, prop_recv_ty, prop_setter,
+            &prop_name, 2, if super_place_ty >= 0 { 1 } else { 0 });
+    } else if step_kind.len() == 0 {
+        if str_eq(&op, &"=") {
+            if ctx.tys_kind[place_ty] == 13 {
+                // Reassignment closes the previous generator.
+                out = out + "    push rax\n";
+                out = out + var_load(ctx, var_idx);
+                out = out + "    mov rdi, rax\n";
+                out = out + "    call yev_gen_close\n";
+                out = out + "    pop rax\n";
+                clean_reactivate_var(ctx, var_idx);
+            }
             out = out + var_store(ctx, var_idx);
         } else {
             out = out + "    mov rcx, rax\n";
@@ -8235,8 +10325,148 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
 
 // ---------- expressions (result in rax) ----------
 
+
+// Pipeline `lhs |> rhs`: desugared by source rewriting to
+// the equivalent call with lhs inserted as the first
+// argument (Stage 0's pipeline_insert), then compiled as
+// that call. rhs_text is one unary expression.
+fn pipe_transform(ctx: &mut Ctx, src: &String, pos: Int,
+                  lhs_text: &String,
+                  rhs_text: &String) -> String {
+    ctx.cache_pos = 0 - 1;
+    let first: Tok = peek(ctx, rhs_text, 0);
+    var out: String = "";
+    if str_eq(&first.text, &"await") {
+        let inner: String = rhs_text.slice(first.end,
+                                           rhs_text.len());
+        out = "await ";
+        out = out + pipe_transform(ctx, src, pos, lhs_text,
+                                   &inner);
+        ctx.cache_pos = 0 - 1;
+        return out;
+    }
+    let is_closure: Bool = str_eq(&first.text, &"|")
+        || str_eq(&first.text, &"||")
+        || (str_eq(&first.text, &"async")
+            && (str_eq(&peek2(ctx, rhs_text, 0).text, &"|")
+                || str_eq(&peek2(ctx, rhs_text, 0).text,
+                          &"||")));
+    if !is_closure {
+        // Find the innermost call paren: the first `(` at
+        // depth zero preceded by a name, `]` or `)`.
+        var p: Int = 0;
+        var depth: Int = 0;
+        var prev: String = "";
+        var call_paren: Int = 0 - 1;
+        var scanning: Bool = true;
+        while scanning {
+            let tok: Tok = peek(ctx, rhs_text, p);
+            if tok.kind == K_EOF {
+                scanning = false;
+            } else {
+                if depth == 0 && str_eq(&tok.text, &"(")
+                    && prev.len() > 0
+                    && !str_eq(&prev, &"(") {
+                    call_paren = tok.start;
+                    scanning = false;
+                } else {
+                    if str_eq(&tok.text, &"(")
+                        || str_eq(&tok.text, &"[")
+                        || str_eq(&tok.text, &"{") {
+                        depth = depth + 1;
+                    } else if str_eq(&tok.text, &")")
+                        || str_eq(&tok.text, &"]")
+                        || str_eq(&tok.text, &"}") {
+                        depth = depth - 1;
+                    }
+                    prev = dup(&tok.text);
+                    p = tok.end;
+                }
+            }
+        }
+        if call_paren >= 0 {
+            out = rhs_text.slice(0, call_paren + 1);
+            out = out + lhs_text;
+            if !at_text(ctx, rhs_text, call_paren + 1, &")") {
+                out = out + ", ";
+            }
+            out = out + rhs_text.slice(call_paren + 1,
+                                       rhs_text.len());
+            ctx.cache_pos = 0 - 1;
+            return out;
+        }
+        // Trailing `?` on a bare callable: `x |> f?` is
+        // `f(x)?`.
+        var q: Int = rhs_text.len();
+        while q > 0 && is_space(rhs_text.byte_at(q - 1)) {
+            q = q - 1;
+        }
+        if q > 0 && rhs_text.byte_at(q - 1) == 63 {
+            let inner: String = rhs_text.slice(0, q - 1);
+            out = pipe_transform(ctx, src, pos, lhs_text,
+                                 &inner);
+            out = out + "?";
+            ctx.cache_pos = 0 - 1;
+            return out;
+        }
+    }
+    // Bare callable: name, qualified name, field/index
+    // chain, or closure literal.
+    var valid: Bool = is_closure || first.kind == K_IDENT;
+    if first.kind == K_IDENT
+        && (str_eq(&first.text, &"true")
+            || str_eq(&first.text, &"false")
+            || str_eq(&first.text, &"if")
+            || str_eq(&first.text, &"match")) {
+        valid = false;
+    }
+    if str_eq(&first.text, &"(") {
+        valid = true;
+    }
+    if !valid {
+        ctx.cache_pos = 0 - 1;
+        die_int(src, pos,
+            &"the right side of `|>` must be a call or a callable: write `x |> f`, `x |> f(a)`, `x |> obj.method(a)` or `x |> |v| ...`");
+    }
+    out = dup(rhs_text);
+    out = out + "(";
+    out = out + lhs_text;
+    out = out + ")";
+    ctx.cache_pos = 0 - 1;
+    return out;
+}
+
 fn compile_expr(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
-    return compile_or(ctx, src, pos);
+    // Fast path: compile the lhs; only when a pipeline
+    // actually follows do we discard that code and compile
+    // the desugared call (pipelines are rare, and scanning
+    // every expression for one made self-compilation
+    // quadratic).
+    var lhs_r: Res = compile_or(ctx, src, pos);
+    let lhs_end: Int = lhs_r.pos;
+    if !at_text(ctx, src, lhs_end, &"|>") {
+        return lhs_r;
+    }
+    var lhs_text: String = src.slice(pos, lhs_end);
+    var p: Int = lhs_end;
+    while at_text(ctx, src, p, &"|>") {
+        let rhs_start: Int = expect(ctx, src, p, &"|>");
+        let rhs_end: Int = skip_unary(ctx, src, rhs_start,
+                                      false);
+        let rhs_text: String = src.slice(rhs_start, rhs_end);
+        lhs_text = pipe_transform(ctx, src, rhs_start,
+                                  &lhs_text, &rhs_text);
+        p = rhs_end;
+    }
+    ctx.cache_pos = 0 - 1;
+    let saved_synthetic: Int = ctx.src_synthetic;
+    ctx.src_synthetic = 1;
+    var r: Res = compile_or(ctx, &lhs_text, 0);
+    ctx.src_synthetic = saved_synthetic;
+    ctx.cache_pos = 0 - 1;
+    ctx.recv_var = 0 - 1;
+    let r_ty: Int = r.ty;
+    return Res { text: dup(&r.text), pos: p, ty: r_ty };
 }
 
 fn compile_or(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
@@ -8336,14 +10566,9 @@ fn check_binary(ctx: &mut Ctx, src: &String, pos: Int, op: &String,
             tmsg = tmsg + " values with `==`; `await` or `join` the task first";
             return die_int(src, pos, &tmsg);
         }
-        if ctx.tys_kind[lhs_ty] == 10
-            || ctx.tys_kind[lhs_ty] == 11 {
-            var eq_msg: String = type_name(ctx, lhs_ty);
-            eq_msg = eq_msg + " does not support equality";
-            return die_int(src, pos, &eq_msg);
-        }
-        subset_die(src, pos, &"equality on composite values");
-        return TY_BOOL;
+        var eq_msg: String = type_name(ctx, lhs_ty);
+        eq_msg = eq_msg + " does not support equality";
+        return die_int(src, pos, &eq_msg);
     }
     if str_eq(op, &"<") || str_eq(op, &"<=") || str_eq(op, &">")
         || str_eq(op, &">=") {
@@ -8624,6 +10849,9 @@ fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         var p: Int = expect(ctx, src, pos, &"&");
         let mut_end: Int = eat(ctx, src, p, &"mut");
         var inner: Res = compile_unary(ctx, src, mut_end);
+        if ctx.tys_kind[inner.ty] == 13 && ctx.recv_var >= 0 {
+            clean_reactivate_var(ctx, ctx.recv_var);
+        }
         if mut_end == p {
             ctx.recv_var = 0 - 2;
         }
@@ -8637,6 +10865,248 @@ fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
 
 // Compiles `(arg, ...)` pushing each argument; Res.ty is the
 // argument count. wants[i] >= 0 type-checks argument i.
+// A default value must be a constant expression: literals,
+// same-file consts, and arithmetic/string-concat/comparison
+// on those. Validated once after prescan, when every const
+// is registered (a default may name a later const).
+fn validate_defaults(ctx: &mut Ctx, src: &String) -> Unit {
+    var i: Int = 0;
+    while i < ctx.fn_pdefault.len() {
+        if ctx.fn_pdefault[i] >= 0 {
+            var p: Int = ctx.fn_pdefault[i];
+            var depth: Int = 0;
+            var scanning: Bool = true;
+            while scanning {
+                let tok: Tok = peek(ctx, src, p);
+                if tok.kind == K_EOF {
+                    scanning = false;
+                } else if depth == 0
+                    && (str_eq(&tok.text, &",")
+                        || str_eq(&tok.text, &")")) {
+                    scanning = false;
+                } else {
+                    if str_eq(&tok.text, &"(") {
+                        depth = depth + 1;
+                    } else if str_eq(&tok.text, &")") {
+                        depth = depth - 1;
+                    }
+                    var bad: Bool = false;
+                    if tok.kind == K_IDENT
+                        || tok.kind == K_KEYWORD {
+                        if !str_eq(&tok.text, &"true")
+                            && !str_eq(&tok.text, &"false")
+                            && find_const(ctx, &tok.text) < 0 {
+                            bad = true;
+                        }
+                    } else if tok.kind == K_SYMBOL {
+                        if !str_eq(&tok.text, &"+")
+                            && !str_eq(&tok.text, &"-")
+                            && !str_eq(&tok.text, &"*")
+                            && !str_eq(&tok.text, &"/")
+                            && !str_eq(&tok.text, &"%")
+                            && !str_eq(&tok.text, &"==")
+                            && !str_eq(&tok.text, &"!=")
+                            && !str_eq(&tok.text, &"<")
+                            && !str_eq(&tok.text, &"<=")
+                            && !str_eq(&tok.text, &">")
+                            && !str_eq(&tok.text, &">=")
+                            && !str_eq(&tok.text, &"&&")
+                            && !str_eq(&tok.text, &"||")
+                            && !str_eq(&tok.text, &"!")
+                            && !str_eq(&tok.text, &"~")
+                            && !str_eq(&tok.text, &"&")
+                            && !str_eq(&tok.text, &"|")
+                            && !str_eq(&tok.text, &"^")
+                            && !str_eq(&tok.text, &"<<")
+                            && !str_eq(&tok.text, &">>")
+                            && !str_eq(&tok.text, &"(")
+                            && !str_eq(&tok.text, &")") {
+                            bad = true;
+                        }
+                    } else if tok.kind != K_INT
+                        && tok.kind != K_STRING {
+                        bad = true;
+                    }
+                    if bad {
+                        die_int(src, ctx.fn_pdefault[i],
+                            &"a default parameter value must be a constant expression (literal, same-file `const`, or arithmetic on those); it is inserted at each call site");
+                    }
+                    p = tok.end;
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// Scan a call argument list without compiling: fills
+// ctx.scan_names ("" for positional) and ctx.scan_pos
+// (expression positions), returns position past `)`.
+fn scan_call_args(ctx: &mut Ctx, src: &String,
+                  paren_pos: Int) -> Int {
+    ctx.scan_names = [];
+    ctx.scan_pos = [];
+    var p: Int = expect(ctx, src, paren_pos, &"(");
+    if at_text(ctx, src, p, &")") {
+        return expect(ctx, src, p, &")");
+    }
+    var more: Bool = true;
+    while more {
+        let first: Tok = peek(ctx, src, p);
+        let second: Tok = peek2(ctx, src, p);
+        var arg_name: String = "";
+        var expr_pos: Int = p;
+        if first.kind == K_IDENT && str_eq(&second.text, &":") {
+            arg_name = dup(&first.text);
+            expr_pos = second.end;
+        }
+        ctx.scan_names.push(arg_name);
+        ctx.scan_pos.push(expr_pos);
+        p = skip_binary(ctx, src, expr_pos, false);
+        let comma_end: Int = eat(ctx, src, p, &",");
+        if comma_end == p {
+            more = false;
+        } else {
+            p = comma_end;
+            if at_text(ctx, src, p, &")") {
+                more = false;
+            }
+        }
+    }
+    return expect(ctx, src, p, &")");
+}
+
+// Map scanned arguments to parameter indices for a free
+// function call: positional first, then named; missing
+// parameters fall back to their default expression
+// position. Returns per-parameter expression positions
+// (-1 when missing with no default, after erroring).
+fn map_free_args(ctx: &mut Ctx, src: &String, pos: Int,
+                 fn_name: &String, poff: Int,
+                 pcnt: Int) -> List<Int> {
+    var mapped: List<Int> = [];
+    ctx.map_texts = [];
+    var i: Int = 0;
+    while i < pcnt {
+        mapped.push(0 - 1);
+        ctx.map_texts.push("");
+        i = i + 1;
+    }
+    var positional: Int = 0;
+    var seen_named: Bool = false;
+    var has_default: Bool = false;
+    i = 0;
+    while i < pcnt {
+        if ctx.fn_pdefault[poff + i] >= 0 {
+            has_default = true;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < ctx.scan_names.len() {
+        if ctx.scan_names[i].len() == 0 {
+            if seen_named {
+                die_int(src, pos,
+                    &"positional arguments cannot follow named arguments");
+            }
+            if positional >= pcnt {
+                var msg: String = "`";
+                msg = msg + fn_name;
+                msg = msg + "` takes ";
+                msg = msg + int_to_string(pcnt);
+                msg = msg + " argument(s), found ";
+                if has_default {
+                    msg = msg + "more";
+                } else {
+                    msg = msg + int_to_string(
+                        ctx.scan_names.len());
+                }
+                die_int(src, pos, &msg);
+            }
+            mapped[positional] = ctx.scan_pos[i];
+            positional = positional + 1;
+        } else {
+            seen_named = true;
+            var found: Int = 0 - 1;
+            var j: Int = 0;
+            while j < pcnt {
+                if str_eq(&ctx.fn_pname[poff + j],
+                          &ctx.scan_names[i]) {
+                    found = j;
+                }
+                j = j + 1;
+            }
+            if found < 0 {
+                var msg: String = "`";
+                msg = msg + fn_name;
+                msg = msg + "` has no parameter named `";
+                msg = msg + &ctx.scan_names[i];
+                msg = msg + "`";
+                die_int(src, pos, &msg);
+            }
+            if mapped[found] >= 0 {
+                var msg: String = "argument `";
+                msg = msg + &ctx.scan_names[i];
+                msg = msg + "` of `";
+                msg = msg + fn_name;
+                msg = msg + "` is given more than once";
+                die_int(src, pos, &msg);
+            }
+            mapped[found] = ctx.scan_pos[i];
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < pcnt {
+        if mapped[i] < 0 {
+            if ctx.fn_pdefault[poff + i] >= 0 {
+                // -2: compile the default expression text
+                // (positions belong to the defining source,
+                // which a pipeline-desugared call may not be).
+                mapped[i] = 0 - 2;
+                ctx.map_texts[i] =
+                    dup(&ctx.fn_pdefault_text[poff + i]);
+            } else if seen_named || has_default {
+                var msg: String = "missing argument `";
+                msg = msg + &ctx.fn_pname[poff + i];
+                msg = msg + "` in call to `";
+                msg = msg + fn_name;
+                msg = msg + "`";
+                die_int(src, pos, &msg);
+            } else {
+                var msg: String = "`";
+                msg = msg + fn_name;
+                msg = msg + "` takes ";
+                msg = msg + int_to_string(pcnt);
+                msg = msg + " argument(s), found ";
+                msg = msg + int_to_string(
+                    ctx.scan_names.len());
+                die_int(src, pos, &msg);
+            }
+        }
+        i = i + 1;
+    }
+    return mapped;
+}
+
+// Compile one mapped free-call argument; -2 is a default
+// expression compiled from its stored text.
+fn compile_mapped_arg(ctx: &mut Ctx, src: &String,
+                      mapped_pos: Int,
+                      default_text: &String) -> Res {
+    if mapped_pos == 0 - 2 {
+        ctx.cache_pos = 0 - 1;
+        let saved_synthetic: Int = ctx.src_synthetic;
+        ctx.src_synthetic = 1;
+        var r: Res = compile_expr(ctx, default_text, 0);
+        ctx.src_synthetic = saved_synthetic;
+        ctx.cache_pos = 0 - 1;
+        let r_ty: Int = r.ty;
+        return Res { text: dup(&r.text), pos: 0, ty: r_ty };
+    }
+    return compile_expr(ctx, src, mapped_pos);
+}
+
 fn compile_args(ctx: &mut Ctx, src: &String, pos: Int,
                 wants: &List<Int>, expected: Int) -> Res {
     var p: Int = expect(ctx, src, pos, &"(");
@@ -8645,6 +11115,13 @@ fn compile_args(ctx: &mut Ctx, src: &String, pos: Int,
     if !at_text(ctx, src, p, &")") {
         var more: Bool = true;
         while more {
+            let arg_first: Tok = peek(ctx, src, p);
+            let arg_second: Tok = peek2(ctx, src, p);
+            if arg_first.kind == K_IDENT
+                && str_eq(&arg_second.text, &":") {
+                return die_res(src, p,
+                    &"named arguments are only supported for free functions defined in the same file");
+            }
             ctx.want = if argc < wants.len() { wants[argc] } else { 0 - 1 };
             let saved_infer: Int = ctx.want_ret_infer;
             ctx.want_ret_infer = 1;
@@ -8702,7 +11179,9 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
     var applied: Bool = false;
     while more {
         let p: Int = result.pos;
-        if at_text(ctx, src, p, &".") {
+        if p == ctx.postfix_stop {
+            more = false;
+        } else if at_text(ctx, src, p, &".") {
             applied = true;
             let was_super: Int = ctx.super_next;
             ctx.super_next = 0;
@@ -8763,6 +11242,42 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
                 result = compile_method(ctx, src, result, &name_tok.text,
                                         after_name, recv_var);
                 recv_var = 0 - 1;
+            } else if ctx.tys_kind[result.ty] == 4
+                && find_field_idx(ctx, result.ty,
+                                  &name_tok.text) < 0
+                && find_method_chain(
+                       ctx, result.ty,
+                       &prop_method_name(false,
+                                         &name_tok.text)) >= 0 {
+                let meth_idx: Int = find_method_chain(
+                    ctx, result.ty,
+                    &prop_method_name(false, &name_tok.text));
+                var out: String = dup(&result.text);
+                out = out + "    push rax\n";
+                out = out + emit_property_dispatch(
+                    ctx, src, p, result.ty, meth_idx,
+                    &name_tok.text, 1, was_super);
+                if was_super == 1 {
+                    ctx.call_direct = 0;
+                }
+                result = Res {
+                    text: out, pos: after_name,
+                    ty: ctx.fn_ret[ctx.m_fn[meth_idx]] };
+                recv_var = 0 - 1;
+            } else if ctx.tys_kind[result.ty] == 4
+                && find_field_idx(ctx, result.ty,
+                                  &name_tok.text) < 0
+                && find_method_chain(
+                       ctx, result.ty,
+                       &prop_method_name(true,
+                                         &name_tok.text)) >= 0 {
+                var wmsg: String = "property `";
+                wmsg = wmsg + &name_tok.text;
+                wmsg = wmsg
+                    + "` is write-only (it has a setter but no getter); add `get ";
+                wmsg = wmsg + &name_tok.text;
+                wmsg = wmsg + " -> ...` to make it readable";
+                return die_res(src, p, &wmsg);
             } else {
                 if was_super == 1 {
                     ctx.call_direct = 0;
@@ -8787,8 +11302,8 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
             // an immutable root (Stage 0 rejects it there too).
             if ctx.tys_kind[result.ty] != 1 {
                 if result.ty == TY_STRING {
-                    return subset_die(src, p,
-                                      &"String indexing (use byte_at)");
+                    return die_res(src, p,
+                                   &"cannot index String");
                 }
                 var msg: String = "indexing non-list type ";
                 msg = msg + type_name(ctx, result.ty);
@@ -8851,18 +11366,51 @@ fn compile_try(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
     // Option: None tag 0 propagates. Result: Err tag 1 propagates.
     let bad_tag: Int = if kind == 2 { 0 } else { 1 };
     let payload_ty: Int = ctx.tys_aux1[recv.ty];
-    var out: String = recv.text;
-    out = out + "    cmp qword ptr [rax], ";
-    out = out + int_to_string(bad_tag);
-    out = out + "\n    je ";
-    out = out + label_text(ctx.cur_ret_label);
-    out = out + "\n    mov rax, [rax + 8]\n";
+    var out: String = dup(&recv.text);
+    let cleanup: String = clean_code_for(ctx, 0);
+    if cleanup.len() > 0 {
+        let ok_label: Int = new_label(ctx);
+        out = out + "    cmp qword ptr [rax], ";
+        out = out + int_to_string(bad_tag);
+        out = out + "\n    jne ";
+        out = out + label_text(ok_label);
+        out = out + "\n    push rax\n";
+        out = out + cleanup;
+        out = out + "    pop rax\n    jmp ";
+        out = out + label_text(ctx.cur_ret_label);
+        out = out + "\n";
+        out = out + label_text(ok_label);
+        out = out + ":\n    mov rax, [rax + 8]\n";
+    } else {
+        out = out + "    cmp qword ptr [rax], ";
+        out = out + int_to_string(bad_tag);
+        out = out + "\n    je ";
+        out = out + label_text(ctx.cur_ret_label);
+        out = out + "\n    mov rax, [rax + 8]\n";
+    }
     return Res { text: out, pos: p, ty: payload_ty };
 }
 
 fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
                   name: &String, paren_pos: Int, recv_var: Int) -> Res {
     let recv_ty: Int = recv.ty;
+    if ctx.tys_kind[recv_ty] == 13 && recv_var >= 0 {
+        // Borrowing generator methods keep the local's drop;
+        // take/collect and owning-self user methods consume.
+        var borrowing: Bool = str_eq(name, &"next")
+            || str_eq(name, &"close")
+            || str_eq(name, &"is_closed");
+        if !borrowing && !str_eq(name, &"take")
+            && !str_eq(name, &"collect") {
+            let um: Int = find_method_chain(ctx, recv_ty, name);
+            if um >= 0 && ctx.m_self[um] != 1 {
+                borrowing = true;
+            }
+        }
+        if borrowing {
+            clean_reactivate_var(ctx, recv_var);
+        }
+    }
     let recv_code: String = recv.text;
     let direct: Int = ctx.call_direct;
     ctx.call_direct = 0;
@@ -9233,6 +11781,265 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
         out = out + ":\n";
         return Res { text: out, pos: args_end,
                      ty: ctx.fn_ret[fn_idx] };
+    }
+    if ctx.tys_kind[recv_ty] == 12 {
+        let elem_ty: Int = ctx.tys_aux1[recv_ty];
+        if str_eq(name, &"send") || str_eq(name, &"try_send")
+            || str_eq(name, &"send_cancellable") {
+            var wants: List<Int> = [];
+            if str_eq(name, &"send_cancellable") {
+                wants.push(cancel_token_ty(ctx));
+            }
+            wants.push(elem_ty);
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &wants, wants.len());
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            if str_eq(name, &"send_cancellable") {
+                out = out + "    mov rdx, [rsp]\n";
+                out = out + "    mov rsi, [rsp + 8]\n";
+                out = out + "    mov rdi, [rsp + 16]\n";
+                out = out + "    call yev_chan_send_cancellable\n";
+            } else {
+                out = out + "    mov rsi, [rsp]\n";
+                out = out + "    mov rdi, [rsp + 8]\n";
+                if str_eq(name, &"send") {
+                    out = out + "    call yev_mbox_send\n";
+                } else {
+                    out = out + "    call yev_mbox_try_send\n";
+                }
+            }
+            // Result<Unit, T>: Ok(0) tag 0, Err(value) tag 1;
+            // the value is still on top of the stack.
+            let done_label: Int = new_label(ctx);
+            out = out + "    mov rcx, [rsp]\n    push rcx\n";
+            out = out + "    push rax\n    mov rdi, 16\n";
+            out = out + "    call yev_alloc\n";
+            out = out + "    pop rcx\n    pop rdx\n";
+            out = out + "    mov qword ptr [rax], 1\n";
+            out = out + "    mov [rax + 8], rdx\n";
+            out = out + "    test rcx, rcx\n    jz ";
+            out = out + label_text(done_label);
+            out = out + "\n    mov qword ptr [rax], 0\n";
+            out = out + "    mov qword ptr [rax + 8], 0\n";
+            out = out + label_text(done_label);
+            out = out + ":\n    add rsp, ";
+            out = out + int_to_string((wants.len() + 1) * 8);
+            out = out + "\n";
+            return Res { text: out, pos: args_end,
+                         ty: result_ty(ctx, TY_UNIT, elem_ty) };
+        }
+        if str_eq(name, &"recv") || str_eq(name, &"try_recv")
+            || str_eq(name, &"recv_cancellable") {
+            var wants: List<Int> = [];
+            if str_eq(name, &"recv_cancellable") {
+                wants.push(cancel_token_ty(ctx));
+            }
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &wants, wants.len());
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            if str_eq(name, &"recv_cancellable") {
+                out = out + "    mov rsi, [rsp]\n";
+                out = out + "    mov rdi, [rsp + 8]\n";
+                out = out + "    call yev_chan_recv_cancellable\n";
+            } else {
+                out = out + "    mov rdi, [rsp]\n";
+                if str_eq(name, &"recv") {
+                    out = out + "    call yev_mbox_recv2\n";
+                } else {
+                    out = out + "    call yev_mbox_try_recv\n";
+                }
+            }
+            out = out + "    mov rsi, rax\n    mov rdi, rdx\n";
+            out = out + "    call yev_enum_make\n";
+            out = out + "    add rsp, ";
+            out = out + int_to_string((wants.len() + 1) * 8);
+            out = out + "\n";
+            return Res { text: out, pos: args_end,
+                         ty: option_ty(ctx, elem_ty) };
+        }
+        if str_eq(name, &"close") || str_eq(name, &"is_closed")
+            || str_eq(name, &"len")
+            || str_eq(name, &"capacity") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    call ";
+            if str_eq(name, &"close") {
+                out = out + "yev_mbox_close\n";
+                return Res { text: dup(&out), pos: args_end,
+                             ty: TY_BOOL };
+            }
+            if str_eq(name, &"is_closed") {
+                out = out + "yev_mbox_is_closed\n";
+                return Res { text: dup(&out), pos: args_end,
+                             ty: TY_BOOL };
+            }
+            if str_eq(name, &"len") {
+                out = out + "yev_mbox_len\n";
+            } else {
+                out = out + "yev_mbox_capacity\n";
+            }
+            return Res { text: out, pos: args_end, ty: TY_INT };
+        }
+        var msg: String = type_name(ctx, recv_ty);
+        msg = msg + " has no method `";
+        msg = msg + name;
+        msg = msg + "`";
+        return die_res(src, paren_pos, &msg);
+    }
+    if ctx.tys_kind[recv_ty] == 13 {
+        let elem_ty: Int = ctx.tys_aux1[recv_ty];
+        if str_eq(name, &"next") || str_eq(name, &"close") {
+            if (recv_var >= 0 && ctx.muts[recv_var] != 1
+                    && ctx.muts[recv_var] != 2) {
+                var mut_msg: String = "cannot call `";
+                mut_msg = mut_msg + name;
+                mut_msg = mut_msg
+                    + "` on a generator on immutable receiver; declare it with `var`";
+                if recv_var >= 0 {
+                    mut_msg = "cannot call `";
+                    mut_msg = mut_msg + name;
+                    mut_msg = mut_msg
+                        + "` on a generator on immutable `";
+                    mut_msg = mut_msg + &ctx.names[recv_var];
+                    mut_msg = mut_msg
+                        + "`; declare it with `var`";
+                }
+                return die_res(src, paren_pos, &mut_msg);
+            }
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    call ";
+            if str_eq(name, &"next") {
+                out = out + "yev_gen_next\n";
+                return Res { text: dup(&out), pos: args_end,
+                             ty: option_ty(ctx, elem_ty) };
+            }
+            out = out + "yev_gen_close\n";
+            return Res { text: out, pos: args_end, ty: TY_BOOL };
+        }
+        if str_eq(name, &"is_closed") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n";
+            out = out + "    call yev_gen_is_closed\n";
+            return Res { text: out, pos: args_end, ty: TY_BOOL };
+        }
+        if str_eq(name, &"take") || str_eq(name, &"collect") {
+            let is_take: Bool = str_eq(name, &"take");
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var wants: List<Int> = [];
+            if is_take {
+                wants.push(TY_INT);
+            }
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &wants, wants.len());
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            let gen_slot: Int = add_var(ctx, &"", 0, recv_ty);
+            let list_slot: Int = add_var(
+                ctx, &"", 0, list_ty(ctx, elem_ty));
+            let count_slot: Int = add_var(ctx, &"", 0, TY_INT);
+            let limit_slot: Int = add_var(ctx, &"", 0, TY_INT);
+            if is_take {
+                out = out + "    pop rax\n    mov ";
+                out = out + slot_ref(limit_slot);
+                out = out + ", rax\n";
+            }
+            out = out + "    pop rax\n    mov ";
+            out = out + slot_ref(gen_slot);
+            out = out + ", rax\n";
+            out = out + "    mov rdi, 16\n    call yev_alloc\n";
+            out = out + "    mov qword ptr [rax], 0\n";
+            out = out + "    mov qword ptr [rax + 8], 0\n";
+            out = out + "    push rax\n    mov rdi, 8\n";
+            out = out + "    call yev_alloc\n";
+            out = out + "    pop rcx\n    mov [rax], rcx\n";
+            out = out + "    mov ";
+            out = out + slot_ref(list_slot);
+            out = out + ", rax\n    mov qword ptr ";
+            out = out + slot_ref(count_slot);
+            out = out + ", 0\n";
+            let cond_label: Int = new_label(ctx);
+            let end_label: Int = new_label(ctx);
+            out = out + label_text(cond_label);
+            out = out + ":\n";
+            if is_take {
+                out = out + "    mov rax, ";
+                out = out + slot_ref(count_slot);
+                out = out + "\n    cmp rax, ";
+                out = out + slot_ref(limit_slot);
+                out = out + "\n    jge ";
+                out = out + label_text(end_label);
+                out = out + "\n";
+            }
+            out = out + "    mov rdi, ";
+            out = out + slot_ref(gen_slot);
+            out = out + "\n    call yev_gen_next\n";
+            out = out + "    cmp qword ptr [rax], 1\n";
+            out = out + "    jne ";
+            out = out + label_text(end_label);
+            out = out + "\n    mov rsi, [rax + 8]\n";
+            out = out + "    mov rdi, ";
+            out = out + slot_ref(list_slot);
+            out = out + "\n    call yev_list_push\n";
+            out = out + "    add qword ptr ";
+            out = out + slot_ref(count_slot);
+            out = out + ", 1\n    jmp ";
+            out = out + label_text(cond_label);
+            out = out + "\n";
+            out = out + label_text(end_label);
+            out = out + ":\n    mov rdi, ";
+            out = out + slot_ref(gen_slot);
+            out = out + "\n    call yev_gen_close\n";
+            out = out + "    mov rax, ";
+            out = out + slot_ref(list_slot);
+            out = out + "\n";
+            return Res { text: out, pos: args_end,
+                         ty: list_ty(ctx, elem_ty) };
+        }
+        var msg: String = type_name(ctx, recv_ty);
+        msg = msg + " has no method `";
+        msg = msg + name;
+        msg = msg + "`";
+        return die_res(src, paren_pos, &msg);
+    }
+    if ctx.tys_kind[recv_ty] == 14 {
+        if str_eq(name, &"cancel")
+            || str_eq(name, &"is_cancelled") {
+            var out: String = dup(&recv_code);
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    call ";
+            if str_eq(name, &"cancel") {
+                out = out + "yev_mbox_close\n";
+            } else {
+                out = out + "yev_mbox_is_closed\n";
+            }
+            return Res { text: out, pos: args_end, ty: TY_BOOL };
+        }
+        var msg: String = type_name(ctx, recv_ty);
+        msg = msg + " has no method `";
+        msg = msg + name;
+        msg = msg + "`";
+        return die_res(src, paren_pos, &msg);
     }
     if ctx.tys_kind[recv_ty] == 9 {
         if str_eq(name, &"join") {
@@ -10019,16 +12826,31 @@ fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
     let end_pos: Int = if has_paren { p } else { var_r.pos };
     if str_eq(type_name_text, &"Option") {
         let want: Int = ctx.want;
-        if want < 0 || ctx.tys_kind[want] != 2 {
-            return die_res(src, pos,
-                           &"cannot infer Option type here; annotate it");
-        }
         if str_eq(&var_r.text, &"Some") {
-            return construct_enum(ctx, src, end_pos, want, 1,
-                                  &one_want(ctx.tys_aux1[want]), 1,
-                                  paren_pos);
+            if want >= 0 && ctx.tys_kind[want] == 2 {
+                return construct_enum(
+                    ctx, src, end_pos, want, 1,
+                    &one_want(ctx.tys_aux1[want]), 1, paren_pos);
+            }
+            // Infer Option<T> from the payload, as Stage 0.
+            var p: Int = expect(ctx, src, paren_pos, &"(");
+            ctx.want = 0 - 1;
+            var arg_r: Res = compile_expr(ctx, src, p);
+            p = expect(ctx, src, arg_r.pos, &")");
+            let arg_ty: Int = arg_r.ty;
+            var out: String = arg_r.text;
+            out = out + "    push rax\n    mov rdi, 16\n";
+            out = out + "    call yev_alloc\n";
+            out = out + "    mov qword ptr [rax], 1\n";
+            out = out + "    pop rcx\n    mov [rax + 8], rcx\n";
+            return Res { text: out, pos: p,
+                         ty: option_ty(ctx, arg_ty) };
         }
         if str_eq(&var_r.text, &"None") {
+            if want < 0 || ctx.tys_kind[want] != 2 {
+                return die_res(src, pos,
+                    &"cannot infer type of `Option::None`; annotate the type");
+            }
             return construct_enum(ctx, src, end_pos, want, 0,
                                   &no_wants(), 1, paren_pos);
         }
@@ -10036,8 +12858,12 @@ fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
     if str_eq(type_name_text, &"Result") {
         let want: Int = ctx.want;
         if want < 0 || ctx.tys_kind[want] != 3 {
+            if str_eq(&var_r.text, &"Err") {
+                return die_res(src, pos,
+                    &"cannot infer value type of `Result::Err`; annotate the type");
+            }
             return die_res(src, pos,
-                           &"cannot infer Result type here; annotate it");
+                &"cannot infer error type of `Result::Ok`; annotate the type");
         }
         if str_eq(&var_r.text, &"Ok") {
             return construct_enum(ctx, src, end_pos, want, 0,
@@ -10739,6 +13565,42 @@ fn compile_fstring(ctx: &mut Ctx, src: &String, pos: Int,
                 literal = literal + "{";
             } else if e == 125 {
                 literal = literal + "}";
+            } else if e == 117 {
+                if i + 2 >= n || src.byte_at(i + 2) != 123 {
+                    return die_res(src, i,
+                                   &"invalid escape sequence");
+                }
+                var cp: Int = 0;
+                var digits: Int = 0;
+                var j: Int = i + 3;
+                var hexing: Bool = true;
+                while hexing && j < n {
+                    let hb: Int = src.byte_at(j);
+                    var hv: Int = 0 - 1;
+                    if hb >= 48 && hb <= 57 {
+                        hv = hb - 48;
+                    } else if hb >= 97 && hb <= 102 {
+                        hv = hb - 87;
+                    } else if hb >= 65 && hb <= 70 {
+                        hv = hb - 55;
+                    }
+                    if hv < 0 {
+                        hexing = false;
+                    } else {
+                        cp = cp * 16 + hv;
+                        digits = digits + 1;
+                        j = j + 1;
+                    }
+                }
+                if digits == 0 || digits > 6 || j >= n
+                    || src.byte_at(j) != 125
+                    || cp > 1114111
+                    || (cp >= 55296 && cp <= 57343) {
+                    return die_res(src, i,
+                                   &"invalid unicode escape");
+                }
+                literal = literal + char_string(cp);
+                i = j - 1;
             } else {
                 return die_res(src, i, &"invalid escape sequence");
             }
@@ -11143,6 +14005,33 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         }
         if at_text(ctx, src, p, &"::") {
             let colons_end: Int = expect(ctx, src, p, &"::");
+            if str_eq(&name, &"channel")
+                && find_var(ctx, &name) < 0
+                && at_text(ctx, src, colons_end, &"<") {
+                var q: Int = expect(ctx, src, colons_end, &"<");
+                var elem_r: Res = parse_type(ctx, src, q);
+                q = elem_r.pos;
+                var found_args: Int = 1;
+                while at_text(ctx, src, q, &",") {
+                    q = expect(ctx, src, q, &",");
+                    var extra_r: Res = parse_type(ctx, src, q);
+                    q = extra_r.pos;
+                    found_args = found_args + 1;
+                }
+                q = expect_gt(ctx, src, q);
+                if found_args != 1 {
+                    var msg: String = "`channel` takes 1 type argument, found ";
+                    msg = msg + int_to_string(found_args);
+                    return die_res(src, pos, &msg);
+                }
+                var args: Res = compile_args(
+                    ctx, src, q, &one_want(TY_INT), 1);
+                var out: String = dup(&args.text);
+                out = out + "    pop rdi\n    call yev_mbox_new\n";
+                ctx.expr_diverges = 0;
+                return Res { text: out, pos: args.pos,
+                             ty: channel_ty(ctx, elem_r.ty) };
+            }
             let g_idx: Int = find_generic(ctx, &name);
             if g_idx >= 0 && find_var(ctx, &name) < 0
                 && at_text(ctx, src, colons_end, &"<") {
@@ -11206,7 +14095,7 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             let want: Int = ctx.want;
             if want < 0 || ctx.tys_kind[want] != 2 {
                 return die_res(src, pos,
-                               &"cannot infer Option type here; annotate it");
+                    &"cannot infer type of `None`; annotate the type");
             }
             return construct_enum(ctx, src, p, want, 0, &no_wants(),
                                   1, 0 - 1);
@@ -11224,21 +14113,33 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                 return die_res(src, pos, &cap_msg);
             }
             ctx.recv_var = var_idx;
+            if ctx.tys_kind[ctx.var_tys[var_idx]] == 13 {
+                // Loading a generator moves it; borrowing
+                // uses (methods, `&`) reactivate the drop.
+                clean_deactivate_var(ctx, var_idx);
+            }
             return Res { text: var_load(ctx, var_idx), pos: p,
                          ty: ctx.var_tys[var_idx] };
         }
         let const_idx: Int = find_const(ctx, &name);
         if const_idx >= 0 {
+            // Inline the initializer expression at the use
+            // site, as Stage 0 does.
             let const_ty: Int = ctx.const_tys[const_idx];
-            if const_ty == TY_STRING {
-                let const_val: String = dup(&ctx.const_vals[const_idx]);
-                let code: String = string_literal_code(ctx, &const_val);
-                return Res { text: code, pos: p, ty: TY_STRING };
-            }
-            var out: String = "    mov rax, ";
-            out = out + &ctx.const_vals[const_idx];
-            out = out + "\n";
-            return Res { text: out, pos: p, ty: const_ty };
+            let const_text: String =
+                dup(&ctx.const_vals[const_idx]);
+            let saved_want: Int = ctx.want;
+            ctx.want = const_ty;
+            ctx.cache_pos = 0 - 1;
+            let saved_synthetic: Int = ctx.src_synthetic;
+            ctx.src_synthetic = 1;
+            var r: Res = compile_expr(ctx, &const_text, 0);
+            ctx.src_synthetic = saved_synthetic;
+            ctx.cache_pos = 0 - 1;
+            ctx.want = saved_want;
+            ctx.recv_var = 0 - 1;
+            return Res { text: dup(&r.text), pos: p,
+                         ty: const_ty };
         }
         if str_eq(&name, &"yield") && ctx.cur_gen_elem >= 0 {
             return die_res(src, pos,
@@ -11343,6 +14244,22 @@ fn add_pattern_bindings(ctx: &mut Ctx, scrut_slot: Int,
         out = out + ", rax\n";
         i = i + 1;
     }
+    return out;
+}
+
+// Pattern bindings whose Generator drops belong to the
+// arm/block body scope (depth + delta), not the enclosing
+// scope where the pattern is tested.
+fn add_pattern_bindings_at(ctx: &mut Ctx, scrut_slot: Int,
+                           names: &List<String>,
+                           tys: &List<Int>,
+                           paths: &List<String>,
+                           mutable: Int,
+                           depth_delta: Int) -> String {
+    ctx.block_depth = ctx.block_depth + depth_delta;
+    let out: String = add_pattern_bindings(
+        ctx, scrut_slot, names, tys, paths, mutable);
+    ctx.block_depth = ctx.block_depth - depth_delta;
     return out;
 }
 
@@ -12047,6 +14964,7 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         let next_label: Int = new_label(ctx);
         let saved_count: Int = ctx.count;
         let saved_next: Int = ctx.next_slot;
+        let saved_clean: Int = ctx.clean_kind.len();
         var bind_names: List<String> = [];
         var bind_tys: List<Int> = [];
         var bind_paths: List<String> = [];
@@ -12055,9 +14973,9 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             &mut bind_names, &mut bind_tys, &mut bind_paths);
         p = pat_r.pos;
         var pre: String = pat_r.text;
-        pre = pre + add_pattern_bindings(ctx, scrut_slot,
-                                         &bind_names, &bind_tys,
-                                         &bind_paths, 0);
+        pre = pre + add_pattern_bindings_at(
+            ctx, scrut_slot, &bind_names, &bind_tys,
+            &bind_paths, 0, 1);
         if at_text(ctx, src, p, &"if") {
             p = expect(ctx, src, p, &"if");
             ctx.want = 0 - 1;
@@ -12090,11 +15008,21 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         ctx.want = 0 - 1;
         p = body_r.pos;
         p = eat(ctx, src, p, &",");
+        var body_text: String = dup(&body_r.text);
+        if !body_is_block {
+            // Expression arm: close arm-scope generators
+            // (block arms clean up inside compile_block).
+            body_text = body_text + "    push rax\n";
+            body_text = body_text
+                + clean_code_for(ctx, ctx.block_depth + 1);
+            body_text = body_text + "    pop rax\n";
+        }
+        clean_truncate(ctx, saved_clean);
         ctx.count = saved_count;
         ctx.next_slot = saved_next;
         let body_ty: Int = body_r.ty;
         arm_pres.push(pre);
-        arm_bodies.push(body_r.text);
+        arm_bodies.push(body_text);
         arm_tys.push(body_ty);
         arm_next_labels.push(next_label);
     }
@@ -12317,9 +15245,6 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
         }
         p = expect(ctx, src, p, &"|");
     }
-    if param_names.len() > 12 {
-        return subset_die(src, pos, &"more than 12 parameters");
-    }
     var ret_ty: Int = 0 - 1;
     let arrow_end: Int = eat(ctx, src, p, &"->");
     if arrow_end != p {
@@ -12345,6 +15270,14 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
     };
     let label: Int = new_label(ctx);
     ctx.cl_label.push(label);
+    // A closure literal inside a pipeline-desugared
+    // synthetic source keeps that source for its deferred
+    // body; ordinary closures use the program source.
+    ctx.cl_src.push(if ctx.src_synthetic == 1 {
+        dup(src)
+    } else {
+        ""
+    });
     ctx.cl_pos.push(pos);
     ctx.cl_body_pos.push(body_pos);
     ctx.cl_is_block.push(is_block);
@@ -12357,6 +15290,16 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
         ctx.cl_ptys.push(param_tys[i]);
         ctx.cl_pmuts.push(param_muts[i]);
         i = i + 1;
+    }
+    // Captured generators move into the closure env; the
+    // enclosing scope no longer closes them (Stage 0's
+    // shallow drop leaks them the same way, minus its hang).
+    var gi: Int = 0;
+    while gi < ctx.count {
+        if ctx.tys_kind[ctx.var_tys[gi]] == 13 {
+            clean_deactivate_var(ctx, gi);
+        }
+        gi = gi + 1;
     }
     ctx.cl_cap_off.push(ctx.cl_cap_name.len());
     ctx.cl_cap_cnt.push(ctx.count);
@@ -12403,10 +15346,32 @@ fn compile_closure_literal(ctx: &mut Ctx, src: &String,
 // the env), then parameters and the usual reserved slots.
 fn compile_closure_body(ctx: &mut Ctx, src: &String,
                         idx: Int) -> String {
+    let body_src: String = if ctx.cl_src[idx].len() > 0 {
+        dup(&ctx.cl_src[idx])
+    } else {
+        dup(src)
+    };
+    let saved_synthetic: Int = ctx.src_synthetic;
+    ctx.src_synthetic = if ctx.cl_src[idx].len() > 0 {
+        1
+    } else {
+        0
+    };
+    ctx.cache_pos = 0 - 1;
     let ret_ty: Int = ctx.cl_ret[idx];
     ctx.count = 0;
     ctx.next_slot = 1;
     ctx.max_slot = 0;
+    ctx.block_depth = 0;
+    ctx.clean_kind = [];
+    ctx.clean_slot = [];
+    ctx.clean_depth = [];
+    ctx.clean_var = [];
+    ctx.clean_active = [];
+    ctx.clean_code = [];
+    ctx.loop_body_depth = [];
+    ctx.in_defer = 0;
+    ctx.cur_gen_lazy = 0;
     let env_slot: Int = add_var(ctx, &"$env", 0, TY_UNIT);
     ctx.env_slot = env_slot;
     ctx.in_closure = 1;
@@ -12491,20 +15456,23 @@ fn compile_closure_body(ctx: &mut Ctx, src: &String,
     if ctx.cl_is_block[idx] == 1 {
         ctx.want = ret_ty;
         var body_r: Res = compile_block(
-            ctx, src, ctx.cl_body_pos[idx], 0, 0, ret_label, 1);
+            ctx, &body_src, ctx.cl_body_pos[idx], 0, 0,
+            ret_label, 1);
         ctx.want = 0 - 1;
         body_text = dup(&body_r.text);
         tail_ty = body_r.ty;
         if tail_ty >= 0 {
-            check_ty(ctx, src, ctx.cl_pos[idx], tail_ty, ret_ty,
+            check_ty(ctx, &body_src, ctx.cl_pos[idx], tail_ty,
+                     ret_ty,
                      &"closure tail value");
         }
     } else {
         ctx.want = ret_ty;
         var expr_r: Res = compile_expr(
-            ctx, src, ctx.cl_body_pos[idx]);
+            ctx, &body_src, ctx.cl_body_pos[idx]);
         ctx.want = 0 - 1;
-        check_ty(ctx, src, ctx.cl_pos[idx], expr_r.ty, ret_ty,
+        check_ty(ctx, &body_src, ctx.cl_pos[idx], expr_r.ty,
+                 ret_ty,
                  &"closure return value");
         body_text = dup(&expr_r.text);
         tail_ty = expr_r.ty;
@@ -12520,6 +15488,9 @@ fn compile_closure_body(ctx: &mut Ctx, src: &String,
     if tail_ty < 0 {
         out = out + "    mov rax, 0\n";
     }
+    out = out + "    push rax\n";
+    out = out + clean_code_for(ctx, 0);
+    out = out + "    pop rax\n";
     out = out + label_text(ret_label);
     out = out + ":\n    mov ";
     out = out + slot_ref(ctx.result_slot);
@@ -12532,6 +15503,8 @@ fn compile_closure_body(ctx: &mut Ctx, src: &String,
     ctx.in_closure = 0;
     ctx.cur_owner = 0 - 1;
     ctx.cur_owner_name = "";
+    ctx.src_synthetic = saved_synthetic;
+    ctx.cache_pos = 0 - 1;
     return out;
 }
 
@@ -12540,7 +15513,8 @@ fn contains_placeholder(ctx: &mut Ctx, ty: Int) -> Bool {
     if kind == 8 {
         return true;
     }
-    if kind == 1 || kind == 2 || kind == 9 {
+    if kind == 1 || kind == 2 || kind == 9 || kind == 12
+        || kind == 13 {
         return contains_placeholder(ctx, ctx.tys_aux1[ty]);
     }
     if kind == 3 {
@@ -12589,7 +15563,8 @@ fn contains_named_placeholder(ctx: &mut Ctx, ty: Int,
     if kind == 8 {
         return str_eq(&ctx.tys_name[ty], name);
     }
-    if kind == 1 || kind == 2 || kind == 9 {
+    if kind == 1 || kind == 2 || kind == 9 || kind == 12
+        || kind == 13 {
         return contains_named_placeholder(ctx, ctx.tys_aux1[ty],
                                           name);
     }
@@ -12670,8 +15645,11 @@ fn unify_ty(ctx: &mut Ctx, pattern: Int, actual: Int,
         }
         return;
     }
-    if (kind == 1 || kind == 2 || kind == 9)
-        && ctx.tys_kind[actual] == kind {
+    if (kind == 1 || kind == 2 || kind == 9 || kind == 12
+        || kind == 13)
+        && ctx.tys_kind[actual] == kind
+        && ctx.tys_aux1[pattern] != TY_SELF
+        && ctx.tys_aux1[actual] != TY_SELF {
         unify_ty(ctx, ctx.tys_aux1[pattern],
                  ctx.tys_aux1[actual], tp_names, subst);
         return;
@@ -12832,47 +15810,34 @@ fn compile_generic_call(ctx: &mut Ctx, src: &String, pos: Int,
     let cl_start: Int = ctx.cl_done.len();
     let inst_start: Int = ctx.inst_done.len();
     let mi_start: Int = ctx.mi_done.len();
-    var p: Int = expect(ctx, src, paren_pos, &"(");
+    let p: Int = scan_call_args(ctx, src, paren_pos);
+    let g_name: String = dup(&ctx.g_name[g_idx]);
+    let mapped: List<Int> = map_free_args(
+        ctx, src, pos, &g_name, ctx.g_poff[g_idx],
+        ctx.g_pcnt[g_idx]);
+    var map_texts: List<String> = [];
+    var mi2: Int = 0;
+    while mi2 < ctx.map_texts.len() {
+        map_texts.push(dup(&ctx.map_texts[mi2]));
+        mi2 = mi2 + 1;
+    }
     var out: String = "";
     var arg_tys: List<Int> = [];
-    if !at_text(ctx, src, p, &")") {
-        var more: Bool = true;
-        while more {
-            let argc: Int = arg_tys.len();
-            if argc < ctx.g_pcnt[g_idx] {
-                ctx.want = subst_ty(
-                    ctx, ctx.ptys[ctx.g_poff[g_idx] + argc],
-                    &tp_names, &want_subst);
-            } else {
-                ctx.want = 0 - 1;
-            }
-            let saved_infer: Int = ctx.want_ret_infer;
-            ctx.want_ret_infer = 1;
-            var arg_r: Res = compile_expr(ctx, src, p);
-            ctx.want_ret_infer = saved_infer;
-            ctx.want = 0 - 1;
-            p = arg_r.pos;
-            arg_tys.push(arg_r.ty);
-            out = out + arg_r.text;
-            out = out + "    push rax\n";
-            let comma_end: Int = eat(ctx, src, p, &",");
-            if comma_end == p {
-                more = false;
-            } else {
-                p = comma_end;
-                if at_text(ctx, src, p, &")") {
-                    more = false;
-                }
-            }
-        }
-    }
-    p = expect(ctx, src, p, &")");
-    if arg_tys.len() != ctx.g_pcnt[g_idx] {
-        var msg: String = "wrong number of arguments: expected ";
-        msg = msg + int_to_string(ctx.g_pcnt[g_idx]);
-        msg = msg + ", found ";
-        msg = msg + int_to_string(arg_tys.len());
-        return die_res(src, pos, &msg);
+    var ai: Int = 0;
+    while ai < mapped.len() {
+        ctx.want = subst_ty(
+            ctx, ctx.ptys[ctx.g_poff[g_idx] + ai],
+            &tp_names, &want_subst);
+        let saved_infer: Int = ctx.want_ret_infer;
+        ctx.want_ret_infer = 1;
+        var arg_r: Res = compile_mapped_arg(
+            ctx, src, mapped[ai], &map_texts[ai]);
+        ctx.want_ret_infer = saved_infer;
+        ctx.want = 0 - 1;
+        arg_tys.push(arg_r.ty);
+        out = out + arg_r.text;
+        out = out + "    push rax\n";
+        ai = ai + 1;
     }
     i = 0;
     while i < arg_tys.len() {
@@ -13044,6 +16009,12 @@ fn compile_generic_call(ctx: &mut Ctx, src: &String, pos: Int,
         while i < subst_params.len() {
             ctx.ptys.push(subst_params[i]);
             ctx.fn_pborrow.push(subst_borrows[i]);
+            ctx.fn_pname.push(dup(
+                &ctx.fn_pname[ctx.g_poff[g_idx] + i]));
+            ctx.fn_pdefault.push(
+                ctx.fn_pdefault[ctx.g_poff[g_idx] + i]);
+            ctx.fn_pdefault_text.push(dup(
+                &ctx.fn_pdefault_text[ctx.g_poff[g_idx] + i]));
             i = i + 1;
         }
         var mangled: String = dup(&ctx.g_name[g_idx]);
@@ -13178,6 +16149,12 @@ fn register_method_inst(ctx: &mut Ctx, src: &String, pos: Int,
     while i < subst_params.len() {
         ctx.ptys.push(subst_params[i]);
         ctx.fn_pborrow.push(subst_borrows[i]);
+        ctx.fn_pname.push(dup(
+            &ctx.fn_pname[ctx.fn_poff[orig_fn] + i]));
+        ctx.fn_pdefault.push(
+            ctx.fn_pdefault[ctx.fn_poff[orig_fn] + i]);
+        ctx.fn_pdefault_text.push(dup(
+            &ctx.fn_pdefault_text[ctx.fn_poff[orig_fn] + i]));
         i = i + 1;
     }
     let ret_ty: Int = subst_owner(
@@ -13291,8 +16268,12 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
                          ty: option_ty(ctx, arg_ty) };
         }
         if want < 0 || ctx.tys_kind[want] != 3 {
+            if str_eq(name, &"Err") {
+                return die_res(src, pos,
+                    &"cannot infer value type of `Err`; annotate the type");
+            }
             return die_res(src, pos,
-                           &"cannot infer Result type here; annotate it");
+                &"cannot infer error type of `Ok`; annotate the type");
         }
         if str_eq(name, &"Ok") {
             return construct_enum(ctx, src, paren_pos, want, 0,
@@ -13339,29 +16320,98 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + "\n";
         return Res { text: out, pos: p, ty: arg_r.ty };
     }
-    if str_eq(name, &"cancel_token")
-        || str_eq(name, &"sleep_cancellable")
-        || str_eq(name, &"spawn_cancellable")
-        || str_eq(name, &"recv_cancellable")
-        || str_eq(name, &"send_cancellable") {
-        var msg: String = "builtin `";
-        msg = msg + name;
-        msg = msg + "` (cooperative cancellation needs OS threads; build with Stage 0)";
-        return subset_die(src, pos, &msg);
+    if str_eq(name, &"cancel_token") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &no_wants(), 0);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    mov rdi, 1\n    call yev_mbox_new\n";
+        return Res { text: out, pos: args_end,
+                     ty: cancel_token_ty(ctx) };
+    }
+    if str_eq(name, &"sleep_cancellable") {
+        var wants: List<Int> = [];
+        wants.push(cancel_token_ty(ctx));
+        wants.push(TY_INT);
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &wants, 2);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rsi\n    pop rdi\n";
+        out = out + "    call yev_sleep_cancellable\n";
+        return Res { text: out, pos: args_end, ty: TY_BOOL };
+    }
+    if str_eq(name, &"spawn_cancellable") {
+        var p: Int = expect(ctx, src, paren_pos, &"(");
+        ctx.want = cancel_token_ty(ctx);
+        var token_r: Res = compile_expr(ctx, src, p);
+        ctx.want = 0 - 1;
+        check_ty(ctx, src, pos, token_r.ty,
+                 cancel_token_ty(ctx), &"argument");
+        p = expect(ctx, src, token_r.pos, &",");
+        ctx.want = 0 - 1;
+        var arg_r: Res = compile_expr(ctx, src, p);
+        p = expect(ctx, src, arg_r.pos, &")");
+        if ctx.tys_kind[arg_r.ty] != 7 {
+            var msg: String = "`spawn_cancellable` needs a closure, found ";
+            msg = msg + type_name(ctx, arg_r.ty);
+            return die_res(src, pos, &msg);
+        }
+        if ctx.tys_aux2[arg_r.ty] == 1 {
+            return die_res(src, pos,
+                &"`spawn_cancellable` takes a plain closure; an async closure already returns a `Task` when called");
+        }
+        if ctx.tys_cnt[arg_r.ty] != 0 {
+            return die_res(src, pos,
+                &"`spawn_cancellable` closure must take no parameters");
+        }
+        // Env cell [trampoline][token][closure] spawned as a
+        // zero-argument indirect task; the trampoline checks
+        // the token before and after running the closure.
+        let tty: Int = task_ty(
+            ctx, option_ty(ctx, ctx.tys_aux1[arg_r.ty]));
+        var out: String = dup(&token_r.text);
+        out = out + "    push rax\n";
+        out = out + arg_r.text;
+        out = out + "    push rax\n    mov rdi, 24\n";
+        out = out + "    call yev_alloc\n";
+        out = out + "    lea rcx, [rip + yev_spawn_cancellable_tramp]\n";
+        out = out + "    mov [rax], rcx\n    pop rcx\n";
+        out = out + "    mov [rax + 16], rcx\n    pop rcx\n";
+        out = out + "    mov [rax + 8], rcx\n    push rax\n";
+        out = out + emit_spawn_indirect(0);
+        return Res { text: out, pos: p, ty: tty };
     }
     let fn_idx: Int = find_fn(ctx, name);
     if fn_idx >= 0 {
-        var wants: List<Int> = [];
+        let args_end: Int = scan_call_args(ctx, src, paren_pos);
+        let mapped: List<Int> = map_free_args(
+            ctx, src, pos, name, ctx.fn_poff[fn_idx],
+            ctx.fn_params[fn_idx]);
+        var map_texts: List<String> = [];
+        var mi2: Int = 0;
+        while mi2 < ctx.map_texts.len() {
+            map_texts.push(dup(&ctx.map_texts[mi2]));
+            mi2 = mi2 + 1;
+        }
+        var out: String = "";
         var i: Int = 0;
-        while i < ctx.fn_params[fn_idx] {
-            wants.push(ctx.ptys[ctx.fn_poff[fn_idx] + i]);
+        while i < mapped.len() {
+            ctx.want = ctx.ptys[ctx.fn_poff[fn_idx] + i];
+            let saved_infer: Int = ctx.want_ret_infer;
+            ctx.want_ret_infer = 1;
+            var arg_r: Res = compile_mapped_arg(
+                ctx, src, mapped[i], &map_texts[i]);
+            ctx.want_ret_infer = saved_infer;
+            ctx.want = 0 - 1;
+            check_ty(ctx, src, pos, arg_r.ty,
+                     ctx.ptys[ctx.fn_poff[fn_idx] + i],
+                     &"argument");
+            out = out + arg_r.text;
+            out = out + "    push rax\n";
             i = i + 1;
         }
-        var args: Res = compile_args(ctx, src, paren_pos, &wants,
-                                     ctx.fn_params[fn_idx]);
-        let args_end: Int = args.pos;
-        let argc: Int = args.ty;
-        var out: String = args.text;
+        let argc: Int = mapped.len();
         if ctx.fn_async[fn_idx] == 1 {
             let tty: Int = task_ty(ctx, ctx.fn_ret[fn_idx]);
             out = out + emit_spawn_direct(&fn_label(name), argc);
@@ -13399,17 +16449,12 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
             msg = msg + type_name(ctx, arg_ty);
             msg = msg + "; `await` or `join` the task first";
             return die_res(src, pos, &msg);
-        } else if ctx.tys_kind[arg_ty] == 10
-            || ctx.tys_kind[arg_ty] == 11 {
+        } else {
             var msg: String = "`";
             msg = msg + name;
             msg = msg + "` cannot print ";
             msg = msg + type_name(ctx, arg_ty);
             return die_res(src, pos, &msg);
-        } else {
-            var msg: String = "printing ";
-            msg = msg + type_name(ctx, arg_ty);
-            return subset_die(src, pos, &msg);
         }
         out = out + "    mov rax, 0\n";
         return Res { text: out, pos: p, ty: TY_UNIT };
@@ -13583,14 +16628,64 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + emit_spawn_indirect(0);
         return Res { text: out, pos: p, ty: tty };
     }
-    if str_eq(name, &"channel")
-        || str_eq(name, &"tcp_connect") || str_eq(name, &"tcp_send")
-        || str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
-        || str_eq(name, &"tcp_listen") || str_eq(name, &"tcp_accept") {
-        var msg: String = "builtin `";
-        msg = msg + name;
-        msg = msg + "`";
-        return subset_die(src, pos, &msg);
+    if str_eq(name, &"channel") {
+        let want: Int = ctx.want;
+        if want < 0 || ctx.tys_kind[want] != 12 {
+            return die_res(src, pos,
+                &"cannot infer the channel element type; use `channel::<T>(capacity)` or annotate `Channel<T>`");
+        }
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_INT), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n    call yev_mbox_new\n";
+        return Res { text: out, pos: args_end, ty: want };
+    }
+    if str_eq(name, &"tcp_connect") {
+        var wants: List<Int> = [];
+        wants.push(TY_STRING);
+        wants.push(TY_INT);
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &wants, 2);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rsi\n    pop rdi\n";
+        out = out + "    call yev_tcp_connect\n";
+        return Res { text: out, pos: args_end, ty: TY_INT };
+    }
+    if str_eq(name, &"tcp_send") {
+        var wants: List<Int> = [];
+        wants.push(TY_INT);
+        wants.push(TY_STRING);
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &wants, 2);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rsi\n    pop rdi\n";
+        out = out + "    call yev_tcp_send\n";
+        return Res { text: out, pos: args_end, ty: TY_BOOL };
+    }
+    if str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
+        || str_eq(name, &"tcp_listen")
+        || str_eq(name, &"tcp_accept") {
+        var args: Res = compile_args(ctx, src, paren_pos,
+                                     &one_want(TY_INT), 1);
+        let args_end: Int = args.pos;
+        var out: String = args.text;
+        out = out + "    pop rdi\n";
+        var ret_ty: Int = TY_INT;
+        if str_eq(name, &"tcp_recv") {
+            out = out + "    call yev_tcp_recv\n";
+            ret_ty = TY_STRING;
+        } else if str_eq(name, &"tcp_close") {
+            out = out + "    call yev_tcp_close\n";
+            ret_ty = TY_BOOL;
+        } else if str_eq(name, &"tcp_listen") {
+            out = out + "    call yev_tcp_listen\n";
+        } else {
+            out = out + "    call yev_tcp_accept\n";
+        }
+        return Res { text: out, pos: args_end, ty: ret_ty };
     }
     var msg: String = "unknown function `";
     msg = msg + name;
@@ -13660,7 +16755,17 @@ fn main() -> Int {
         last_stmt_diverges: 0,
         expr_diverges: 0,
         fn_gen: [], fn_async: [], cur_async: 0,
-        cur_gen_elem: 0 - 1,
+        cur_gen_elem: 0 - 1, cur_gen_lazy: 0, postfix_stop: 0 - 1,
+        skip_no_pipe: 0,
+        block_depth: 0, clean_kind: [], clean_slot: [],
+        clean_depth: [], clean_var: [], clean_active: [],
+        clean_code: [], loop_body_depth: [], in_defer: 0,
+        last_moved_clean: 0 - 1,
+        alias_names: [], alias_pos: [], alias_ty: [],
+        alias_busy: [],
+        fn_pname: [], fn_pdefault: [], fn_pdefault_text: [],
+        map_texts: [],
+        scan_names: [], scan_pos: [],
         gen_slot: 0,
         result_slot: 0,
         result_idx: 0 - 1,
@@ -13754,7 +16859,7 @@ fn main() -> Int {
         cl_sub_cnt: [],
         cl_sub_name: [],
         cl_sub_ty: [],
-        cl_done: [], cl_async: [],
+        cl_done: [], cl_async: [], cl_src: [], src_synthetic: 0,
         thunk_names: [],
         tys_tmpl: [],
         tys_arg_off: [],

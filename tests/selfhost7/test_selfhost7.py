@@ -221,6 +221,19 @@ class Harness:
 
 
 VALID = [
+    ("lazy-generator-wave10", """
+lazy generator fn nums() -> Int { yield 1; }
+fn main() -> Int { for x in nums() { println(x); } return 0; }
+""", "1\n"),
+    ("cancel-token-wave10", """
+fn f(t: CancelToken) -> Int { return 1; }
+fn main() -> Int { println(f(cancel_token())); return 0; }
+""", "1\n"),
+    ("const-generic-wave10", """
+struct Box<T> { value: T }
+const B: Box<Int> = Box { value: 1 };
+fn main() -> Int { println(B.value); return 0; }
+""", "1\n"),
     ("actor", """
 actor Counter { n: Int, fn inc(self: &mut Self) -> Int { self.n += 1; return self.n; } }
 fn main() -> Int { let (c, d) = Counter::spawn(2, 0); println(c.inc()); c.stop(); println(d.join().n); return 0; }
@@ -738,25 +751,13 @@ fn main() -> Int { return 0; }
 ]
 
 SUBSET = [
-    # Wave 9 made actors valid; the wave-7 actor subset
-    # case moved to VALID below.
-    ("lazy-generator", """
-lazy generator fn nums() -> Int { yield 1; }
-fn main() -> Int { return 0; }
-""", "lazy generator"),
-    ("cancel-token", """
-fn f(t: CancelToken) -> Int { return 1; }
-fn main() -> Int { return 0; }
-""", "CancelToken"),
+    # Waves 9-10 made actors, lazy generators, CancelToken
+    # and const expressions valid; those cases moved to
+    # VALID below.
     ("float-instantiation", """
 struct Box<T> { value: T }
 fn main() -> Int { let b: Box<Float> = Box { value: 1.5 }; println(b.value); return 0; }
 """, "Float"),
-    ("const-generic", """
-struct Box<T> { value: T }
-const B: Box<Int> = Box { value: 1 };
-fn main() -> Int { println(B.value); return 0; }
-""", "const"),
     ("contains-composite", """
 struct Box<T> { value: T }
 fn main() -> Int {

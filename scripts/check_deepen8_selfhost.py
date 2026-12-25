@@ -764,20 +764,19 @@ def main():
                 "println(counter.stop()); "
                 "println(done.join().count); return 0; }",
                 "2\ntrue\n2\n")
-        h.subset("lazy-generator",
+        h.valid("lazy-generator-wave10",
                  "lazy generator fn naturals() -> Int { "
                  "var i = 0; loop { yield i; i += 1; } } "
                  "fn main() -> Int { "
                  "println(naturals().take(3)[2]); return 0; }",
-                 "lazy generator")
-        h.subset("cancel-token",
+                 "2\n")
+        h.valid("cancel-token-wave10",
                  "fn main() -> Int { "
                  "let token = cancel_token(); "
                  "let t = spawn_cancellable(token, "
                  "|| -> Int { return 1; }); t.join(); "
-                 "println(1); return 0; }",
-                 "cancel_token")
-        h.subset("channel",
+                 "println(1); return 0; }", "1\n")
+        h.valid("channel-wave10",
                  "async fn prod(ch: Channel<Int>) -> Unit { "
                  "ch.send(1); } "
                  "fn main() -> Int { "
@@ -785,39 +784,42 @@ def main():
                  "let t = prod(ch); "
                  "match ch.recv() { Some(v) => println(v), "
                  "None => println(0) }; t.join(); return 0; }",
-                 "Channel")
+                 "1\n")
         h.subset("float-async",
                  "async fn f() -> Float { return 1.5; } "
                  "fn main() -> Int { println(f().join()); "
                  "return 0; }", "Float")
-        h.subset("task-alias",
+        h.valid("task-alias-wave10",
                  "type T = Task<Int>; "
                  "async fn f() -> Int { return 1; } "
                  "fn main() -> Int { let t: T = f(); "
-                 "println(t.join()); return 0; }", "alias")
-        h.subset_all("defer-in-async",
+                 "println(t.join()); return 0; }", "1\n")
+        h.valid("defer-in-async-wave10",
                      "async fn f() -> Int { defer println(9); "
                      "return 1; } "
                      "async fn main() -> Int { "
-                     "println(await f()); return 0; }")
-        h.subset_all("guard-in-async",
+                     "println(await f()); return 0; }",
+                     "9\n1\n")
+        h.valid("guard-in-async-wave10",
                      "async fn f() -> Int { "
                      "guard true else { return 0; } "
                      "return 1; } "
                      "async fn main() -> Int { "
-                     "println(await f()); return 0; }")
-        h.subset_all("default-arg",
+                     "println(await f()); return 0; }",
+                     "1\n")
+        h.valid("default-arg-wave10",
                      "async fn f(x: Int = 5) -> Int { "
                      "return x; } "
                      "async fn main() -> Int { "
                      "println(await f()); "
-                     "println(await f(2)); return 0; }")
-        h.subset_all("named-arg",
+                     "println(await f(2)); return 0; }",
+                     "5\n2\n")
+        h.valid("named-arg-wave10",
                      "async fn f(x: Int, y: Int) -> Int { "
                      "return x - y; } "
                      "async fn main() -> Int { "
                      "println(await f(y: 1, x: 10)); "
-                     "return 0; }")
+                     "return 0; }", "9\n")
 
         # ---- named gaps (compiler alone) ----
         h.gap("await-twice",

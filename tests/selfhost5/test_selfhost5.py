@@ -153,6 +153,13 @@ class Cat extends Animal {
 """
 
 VALID = [
+    ("properties-wave10", """
+class A {
+    private x: Int = 3,
+    pub get doubled -> Int { return self.x * 2; }
+}
+fn main() -> Int { println(A {}.doubled); return 0; }
+""", "6\n"),
     ("dispatch value/list/ref + LUB list", BASE + """
 fn via_ref(a: &Animal) -> String { return a.sound(); }
 fn main() -> Int {
@@ -706,15 +713,7 @@ fn main() -> Int { let a: A = A { x: 1 }; println(a.x); return 0; }
 """, "E104"),
 ]
 
-SUBSET = [
-    ("properties", """
-class A {
-    private x: Int = 3,
-    pub get doubled -> Int { return self.x * 2; }
-}
-fn main() -> Int { println(A {}.doubled); return 0; }
-""", "properties"),
-]
+SUBSET = []  # properties became valid in wave 10
 
 
 def example_tests(h):

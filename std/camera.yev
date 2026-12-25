@@ -209,6 +209,18 @@ fn cam_device_is_valid(d: &CamDevice) -> Bool {
     if d.max_width <= 0 || d.max_height <= 0 || d.max_fps <= 0 {
         return false;
     }
+    // Physical bounds: no sensor is 100k pixels wide or runs at
+    // 100k fps; absurd adapter records are refused, which also
+    // keeps every downstream product inside i64.
+    if d.max_width > 100000 || d.max_height > 100000
+        || d.max_fps > 1000 {
+        return false;
+    }
+    if d.max_zoom_milli > 100000
+        || d.min_exposure_milli < 0 - 20000
+        || d.max_exposure_milli > 20000 {
+        return false;
+    }
     if d.min_zoom_milli <= 0 || d.max_zoom_milli < d.min_zoom_milli
         || d.min_zoom_milli > 1000 || d.max_zoom_milli < 1000 {
         return false;
@@ -233,6 +245,16 @@ fn cam_clamp_zoom(d: &CamDevice, zoom_milli: Int) -> Int {
         return d.max_zoom_milli;
     }
     return zoom_milli;
+}
+fn cam_clamp_exposure(d: &CamDevice,
+                      exposure_milli: Int) -> Int {
+    if exposure_milli < d.min_exposure_milli {
+        return d.min_exposure_milli;
+    }
+    if exposure_milli > d.max_exposure_milli {
+        return d.max_exposure_milli;
+    }
+    return exposure_milli;
 }
 
 // ---- session ----
@@ -400,6 +422,15 @@ fn cam_close(s: &mut CamSession) -> Int {
     s.width = 0;
     s.height = 0;
     s.fps = 0;
+    // Controls return to neutral too: a closed session must not
+    // still report the previous device's zoom/flash/exposure.
+    s.mode = CAM_MODE_PHOTO;
+    s.zoom_milli = 1000;
+    s.flash = CAM_FLASH_OFF;
+    s.focus = CAM_FOCUS_AUTO;
+    s.focus_x_milli = 500;
+    s.focus_y_milli = 500;
+    s.exposure_milli = 0;
     s.last_outcome = outcome;
     return outcome;
 }
@@ -419,14 +450,18 @@ fn cam_switch_lens(s: &mut CamSession, lens: Int,
         || s.state == CAM_STATE_CAPTURING {
         return cam_reject(s, CAM_NOT_READY);
     }
-    if at == s.selected {
-        return CAM_OK;
-    }
+    // Permission/availability are checked even for a same-lens
+    // "switch": reporting OK for a lens the OS just revoked
+    // would lie about the session's real state.
     if !os_available {
         return cam_reject(s, CAM_UNAVAILABLE);
     }
     if !permission_granted {
         return cam_reject(s, CAM_DENIED);
+    }
+    if at == s.selected {
+        s.last_outcome = CAM_OK;
+        return CAM_OK;
     }
     let was_preview = s.state == CAM_STATE_PREVIEW;
     let keep_config = cam_is_configured(s)
@@ -434,6 +469,11 @@ fn cam_switch_lens(s: &mut CamSession, lens: Int,
                                    s.fps);
     s.selected = at;
     s.zoom_milli = cam_clamp_zoom(&s.devices[at], s.zoom_milli);
+    // Exposure range differs per device exactly like zoom; an
+    // unclamped +3.5 EV carried onto a +/-1 EV front camera was
+    // a real defect found by probing (wave 10).
+    s.exposure_milli = cam_clamp_exposure(&s.devices[at],
+                                          s.exposure_milli);
     if !s.devices[at].has_flash {
         s.flash = CAM_FLASH_OFF;
     }
@@ -474,7 +514,14 @@ fn cam_zoom_crop_width(sensor_width: Int, zoom_milli: Int) -> Int {
     if sensor_width <= 0 || zoom_milli <= 0 {
         return 0;
     }
-    return sensor_width * 1000 / zoom_milli;
+    // Division-first with saturation: sensor_width * 1000
+    // overflowed (panic) for absurd inputs.
+    let whole = sensor_width / zoom_milli;
+    if whole > 9223372036854775 {
+        return 9223372036854775807;
+    }
+    return whole * 1000
+        + (sensor_width % zoom_milli) * 1000 / zoom_milli;
 }
 fn cam_set_flash(s: &mut CamSession, flash: Int) -> Int {
     if s.state != CAM_STATE_OPEN && s.state != CAM_STATE_PREVIEW {
@@ -606,6 +653,20 @@ fn cam_capture(s: &mut CamSession, os_outcome: Int,
 fn cam_gcd(a: Int, b: Int) -> Int {
     var x = a;
     var y = b;
+    // |i64::MIN| is not representable; reduce it modulo the
+    // other operand first instead of negating (which panicked).
+    if x == 0 - 9223372036854775807 - 1 {
+        if y == 0 || y == 0 - 9223372036854775807 - 1 {
+            return 9223372036854775807;
+        }
+        x = x % y;
+    }
+    if y == 0 - 9223372036854775807 - 1 {
+        if x == 0 {
+            return 9223372036854775807;
+        }
+        y = y % x;
+    }
     if x < 0 {
         x = 0 - x;
     }
@@ -633,7 +694,19 @@ fn cam_megapixels_milli(width: Int, height: Int) -> Int {
     if width <= 0 || height <= 0 {
         return 0;
     }
-    return width * height / 1000;
+    // Saturating, division-first: width * height overflowed
+    // for absurd dimensions. Saturation value is i64 max.
+    let whole = width / 1000;
+    if whole > 0 && height > 9223372036854775807 / whole {
+        return 9223372036854775807;
+    }
+    var result = whole * height;
+    let rem = (width % 1000) * height / 1000;
+    if result > 9223372036854775807 - rem {
+        return 9223372036854775807;
+    }
+    result = result + rem;
+    return result;
 }
 // Uncompressed frame size; bytes_per_pixel is the adapter's format
 // fact (1 = grayscale, 2 = YUV422/RGB565, 3 = RGB888, 4 = RGBA).
@@ -642,7 +715,14 @@ fn cam_raw_frame_bytes(width: Int, height: Int,
     if width <= 0 || height <= 0 || bytes_per_pixel <= 0 {
         return 0;
     }
-    return width * height * bytes_per_pixel;
+    if height > 9223372036854775807 / width {
+        return 9223372036854775807;
+    }
+    let pixels = width * height;
+    if bytes_per_pixel > 9223372036854775807 / pixels {
+        return 9223372036854775807;
+    }
+    return pixels * bytes_per_pixel;
 }
 // Centre crop of a sensor frame that fills a viewport of the given
 // size without distortion (the "fill" preview mode): the largest
@@ -653,14 +733,33 @@ fn cam_preview_crop(sensor_w: Int, sensor_h: Int, view_w: Int,
         || view_h <= 0 {
         return CamRect { x: 0, y: 0, w: 0, h: 0 };
     }
-    // Compare aspects without floats: sensor wider than viewport
-    // when sensor_w * view_h > view_w * sensor_h.
+    // Compare aspects without floats when the products are
+    // provably inside i64; absurd dimensions (products would
+    // overflow and panic) fall back to f64, exact enough at
+    // that scale and clamped to the sensor below.
     var crop_w = sensor_w;
     var crop_h = sensor_h;
-    if sensor_w * view_h > view_w * sensor_h {
-        crop_w = sensor_h * view_w / view_h;
+    let safe = sensor_w <= 3037000499 && sensor_h <= 3037000499
+        && view_w <= 3037000499 && view_h <= 3037000499;
+    if safe {
+        if sensor_w * view_h > view_w * sensor_h {
+            crop_w = sensor_h * view_w / view_h;
+        } else {
+            crop_h = sensor_w * view_h / view_w;
+        }
+    } else if toFloat(sensor_w) * toFloat(view_h)
+        > toFloat(view_w) * toFloat(sensor_h) {
+        crop_w = toInt(toFloat(sensor_h) * toFloat(view_w)
+                       / toFloat(view_h));
     } else {
-        crop_h = sensor_w * view_h / view_w;
+        crop_h = toInt(toFloat(sensor_w) * toFloat(view_h)
+                       / toFloat(view_w));
+    }
+    if crop_w > sensor_w {
+        crop_w = sensor_w;
+    }
+    if crop_h > sensor_h {
+        crop_h = sensor_h;
     }
     if crop_w < 1 {
         crop_w = 1;
@@ -681,7 +780,10 @@ fn cam_preview_crop(sensor_w: Int, sensor_h: Int, view_w: Int,
 // identity through natural log series on the mantissa. Inputs
 // here are camera quantities (small positive), accuracy ~1e-4.
 fn cam_log2(x: Float) -> Float {
-    if x <= 0.0 { return 0.0 - 1000.0; }
+    // NaN and +inf included: inf/2 == inf looped forever.
+    if x <= 0.0 || x != x || (x > 0.0 && x * 2.0 == x) {
+        return 0.0 - 1000.0;
+    }
     var m = x;
     var e = 0;
     while m >= 2.0 { m = m / 2.0; e = e + 1; }
@@ -701,6 +803,15 @@ fn cam_log2(x: Float) -> Float {
     return toFloat(e) + ln_m / 0.6931471805599453;
 }
 fn cam_atan(x: Float) -> Float {
+    if x != x {
+        return x;
+    }
+    if x > 0.0 && x * 2.0 == x {
+        return 1.5707963267948966;
+    }
+    if x < 0.0 && x * 2.0 == x {
+        return 0.0 - 1.5707963267948966;
+    }
     // atan via argument reduction + Taylor; |x| here <= ~4.
     var sign: Float = 1.0;
     var v = x;
@@ -742,7 +853,8 @@ fn cam_atan(x: Float) -> Float {
 // N = f-number (x100, e.g. 280 = f/2.8), t = shutter seconds
 // as denominator (250 = 1/250s). -1000000 on bad input.
 fn cam_ev100_milli(f_number_x100: Int, shutter_den: Int) -> Int {
-    if f_number_x100 <= 0 || shutter_den <= 0 {
+    if f_number_x100 <= 0 || shutter_den <= 0
+        || f_number_x100 > 100000 || shutter_den > 100000000 {
         return 0 - 1000000;
     }
     let n = toFloat(f_number_x100) / 100.0;
@@ -754,7 +866,8 @@ fn cam_ev100_milli(f_number_x100: Int, shutter_den: Int) -> Int {
 // and sensor width (both mm x10): 2*atan(w / (2f)).
 fn cam_fov_milli_deg(focal_mm_x10: Int,
                       sensor_width_mm_x10: Int) -> Int {
-    if focal_mm_x10 <= 0 || sensor_width_mm_x10 <= 0 {
+    if focal_mm_x10 <= 0 || sensor_width_mm_x10 <= 0
+        || focal_mm_x10 > 100000 || sensor_width_mm_x10 > 100000 {
         return 0 - 1;
     }
     let ratio = toFloat(sensor_width_mm_x10)
@@ -766,7 +879,9 @@ fn cam_fov_milli_deg(focal_mm_x10: Int,
 // f focal mm x10, N f-number x100, c circle of confusion um.
 fn cam_hyperfocal_mm(focal_mm_x10: Int, f_number_x100: Int,
                       coc_um: Int) -> Int {
-    if focal_mm_x10 <= 0 || f_number_x100 <= 0 || coc_um <= 0 {
+    if focal_mm_x10 <= 0 || f_number_x100 <= 0 || coc_um <= 0
+        || focal_mm_x10 > 100000 || f_number_x100 > 100000
+        || coc_um > 100000 {
         return 0 - 1;
     }
     let f_mm = toFloat(focal_mm_x10) / 10.0;
@@ -774,4 +889,463 @@ fn cam_hyperfocal_mm(focal_mm_x10: Int, f_number_x100: Int,
     let c_mm = toFloat(coc_um) / 1000.0;
     let h = f_mm * f_mm / (n * c_mm) + f_mm;
     return toInt(h + 0.5);
+}
+
+// ---- wave 10: quality selection, orientation, recording ----
+// Competitor parity: CameraX ResolutionSelector / quality
+// presets, AVFoundation orientation + mirroring rules, and a
+// video-recording lifecycle (the session had a VIDEO mode but
+// no recording state at all -- a real gap against Mobile
+// Extensions ch.6 "capture photos, video").
+
+const CAM_QUALITY_LOW: Int = 1;
+const CAM_QUALITY_MEDIUM: Int = 2;
+const CAM_QUALITY_HIGH: Int = 3;
+const CAM_QUALITY_ULTRA: Int = 4;
+
+struct CamSize {
+    width: Int,
+    height: Int
+}
+fn cam_size(width: Int, height: Int) -> CamSize {
+    return CamSize { width: width, height: height };
+}
+// Encoders require even dimensions; round down (never up past
+// a device limit), minimum 2.
+fn cam_even_down(v: Int) -> Int {
+    if v < 2 {
+        return 2;
+    }
+    return v - v % 2;
+}
+// Named quality preset resolved against a device: the preset
+// frame capped into the device maximum preserving aspect,
+// even dimensions. Unknown quality or invalid device: 0x0.
+fn cam_quality_size(d: &CamDevice, quality: Int) -> CamSize {
+    if !cam_device_is_valid(d) {
+        return cam_size(0, 0);
+    }
+    var w = 0;
+    var h = 0;
+    if quality == CAM_QUALITY_LOW {
+        w = 640;
+        h = 480;
+    } else if quality == CAM_QUALITY_MEDIUM {
+        w = 1280;
+        h = 720;
+    } else if quality == CAM_QUALITY_HIGH {
+        w = 1920;
+        h = 1080;
+    } else if quality == CAM_QUALITY_ULTRA {
+        w = 3840;
+        h = 2160;
+    } else {
+        return cam_size(0, 0);
+    }
+    if w > d.max_width {
+        h = h * d.max_width / w;
+        w = d.max_width;
+    }
+    if h > d.max_height {
+        w = w * d.max_height / h;
+        h = d.max_height;
+    }
+    return cam_size(cam_even_down(w), cam_even_down(h));
+}
+// Choose from the adapter's supported-size list (CameraX
+// ResolutionSelector semantics): among sizes inside the bounds
+// prefer the smallest that reaches the target area; if none
+// reaches it, the largest below it. Ties keep list order.
+// Returns the index, or -1 when nothing fits the bounds.
+fn cam_choose_size(sizes: &List<CamSize>, target_w: Int,
+                    target_h: Int, max_w: Int,
+                    max_h: Int) -> Int {
+    if target_w <= 0 || target_h <= 0 || max_w <= 0
+        || max_h <= 0 {
+        return 0 - 1;
+    }
+    let target_area = toFloat(target_w) * toFloat(target_h);
+    var best_at_or_above = 0 - 1;
+    var best_above_area: Float = 0.0;
+    var best_below = 0 - 1;
+    var best_below_area: Float = 0.0;
+    var i = 0;
+    while i < sizes.len() {
+        let s = &sizes[i];
+        if s.width > 0 && s.height > 0 && s.width <= max_w
+            && s.height <= max_h {
+            let area = toFloat(s.width) * toFloat(s.height);
+            if area >= target_area {
+                if best_at_or_above < 0
+                    || area < best_above_area {
+                    best_at_or_above = i;
+                    best_above_area = area;
+                }
+            } else if best_below < 0 || area > best_below_area {
+                best_below = i;
+                best_below_area = area;
+            }
+        }
+        i = i + 1;
+    }
+    if best_at_or_above >= 0 {
+        return best_at_or_above;
+    }
+    return best_below;
+}
+// Output rotation in degrees clockwise to apply to a capture:
+// back lens (sensor - device), front lens (sensor + device),
+// both mod 360. Sensor/device rotations must be multiples of
+// 90; anything else is -1, never a guessed rotation.
+fn cam_output_rotation(sensor_deg: Int, device_deg: Int,
+                        lens: Int) -> Int {
+    if sensor_deg % 90 != 0 || device_deg % 90 != 0 {
+        return 0 - 1;
+    }
+    if lens != CAM_LENS_BACK && lens != CAM_LENS_FRONT
+        && lens != CAM_LENS_EXTERNAL {
+        return 0 - 1;
+    }
+    var deg = sensor_deg - device_deg;
+    if lens == CAM_LENS_FRONT {
+        deg = sensor_deg + device_deg;
+    }
+    deg = deg % 360;
+    if deg < 0 {
+        deg = deg + 360;
+    }
+    return deg;
+}
+// Front preview is mirrored (selfie view); the saved capture
+// is not. External/back are never mirrored by this layer.
+fn cam_preview_mirrored(lens: Int) -> Bool {
+    return lens == CAM_LENS_FRONT;
+}
+fn cam_capture_mirrored(lens: Int) -> Bool {
+    return false;
+}
+// Frame interval in milli-milliseconds (30 fps -> 33333).
+fn cam_frame_interval_milli_ms(fps: Int) -> Int {
+    if fps <= 0 || fps > 1000 {
+        return 0 - 1;
+    }
+    return 1000000 / fps;
+}
+// Depth of field near/far limits in millimetres for focus
+// distance s (mm): Dn = s(H-f)/(H+s-2f), Df = s(H-f)/(H-s),
+// H hyperfocal. Far returns -1 for infinity (s >= H).
+fn cam_dof_limits_mm(focal_mm_x10: Int, f_number_x100: Int,
+                      coc_um: Int,
+                      focus_mm: Int) -> List<Int> {
+    if focus_mm <= 0 || focus_mm > 100000000 {
+        var bad: List<Int> = [0 - 1, 0 - 1];
+        return bad;
+    }
+    let h_mm = cam_hyperfocal_mm(focal_mm_x10, f_number_x100,
+                                  coc_um);
+    if h_mm <= 0 {
+        var bad: List<Int> = [0 - 1, 0 - 1];
+        return bad;
+    }
+    let f_mm = toFloat(focal_mm_x10) / 10.0;
+    // Unrounded hyperfocal: using the rounded millimetre
+    // value shifted the far limit by several millimetres.
+    let h = f_mm * f_mm
+        / ((toFloat(f_number_x100) / 100.0)
+           * (toFloat(coc_um) / 1000.0)) + f_mm;
+    let s = toFloat(focus_mm);
+    if s <= f_mm {
+        var bad: List<Int> = [0 - 1, 0 - 1];
+        return bad;
+    }
+    var out: List<Int> = [0 - 1, 0 - 1];
+    let near = s * (h - f_mm) / (h + s - 2.0 * f_mm);
+    out[0] = toInt(near + 0.5);
+    if s < h {
+        let far = s * (h - f_mm) / (h - s);
+        out[1] = toInt(far + 0.5);
+    }
+    return out;
+}
+// Registry completeness: an external camera can be unplugged.
+// Removal only while closed (same rule as registration).
+fn cam_remove_device(s: &mut CamSession, id: &String) -> Bool {
+    if s.state != CAM_STATE_CLOSED {
+        return false;
+    }
+    let at = cam_find_device(s, id);
+    if at < 0 {
+        return false;
+    }
+    var kept: List<CamDevice> = [];
+    var i = 0;
+    while i < s.devices.len() {
+        if i != at {
+            let d = &s.devices[i];
+            kept.push(cam_device_new(&d.id, d.lens, d.max_width,
+                d.max_height, d.max_fps, d.has_flash,
+                d.min_zoom_milli, d.max_zoom_milli,
+                d.min_exposure_milli, d.max_exposure_milli));
+        }
+        i = i + 1;
+    }
+    s.devices = kept;
+    return true;
+}
+fn cam_lens_count(s: &CamSession, lens: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < s.devices.len() {
+        if s.devices[i].lens == lens {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Whole-session invariant an outside developer (or a test) can
+// assert after any sequence: state/selection/config/controls
+// mutually consistent and inside the selected device's limits.
+fn cam_session_invariant_ok(s: &CamSession) -> Bool {
+    if s.state < CAM_STATE_CLOSED || s.state > CAM_STATE_CAPTURING {
+        return false;
+    }
+    if s.captures < 0 || s.rejected < 0 {
+        return false;
+    }
+    if s.state == CAM_STATE_CLOSED {
+        return s.selected == 0 - 1 && !cam_is_configured(s);
+    }
+    if s.selected < 0 || s.selected >= s.devices.len() {
+        return false;
+    }
+    let d = &s.devices[s.selected];
+    if !cam_device_is_valid(d) {
+        return false;
+    }
+    if s.zoom_milli < d.min_zoom_milli
+        || s.zoom_milli > d.max_zoom_milli {
+        return false;
+    }
+    if s.exposure_milli < d.min_exposure_milli
+        || s.exposure_milli > d.max_exposure_milli {
+        return false;
+    }
+    if s.flash != CAM_FLASH_OFF && !d.has_flash {
+        return false;
+    }
+    if cam_is_configured(s)
+        && !cam_supports_resolution(d, s.width, s.height, s.fps) {
+        return false;
+    }
+    if s.state == CAM_STATE_PREVIEW
+        || s.state == CAM_STATE_CAPTURING {
+        if !cam_is_configured(s) {
+            return false;
+        }
+    }
+    if s.state == CAM_STATE_CAPTURING && s.mode != CAM_MODE_PHOTO {
+        return false;
+    }
+    return true;
+}
+
+// Video recording lifecycle, separate from the still-capture
+// state so existing CamSession literals keep working. Logical
+// milliseconds supplied by the caller; paused time does not
+// count toward duration. A finish claiming success needs a
+// positive recorded duration AND positive bytes.
+struct CamRecording {
+    active: Bool,
+    paused: Bool,
+    started_ms: Int,
+    accumulated_ms: Int,
+    recordings: Int,
+    last_duration_ms: Int,
+    last_bytes: Int,
+    last_outcome: Int
+}
+fn cam_recording_new() -> CamRecording {
+    return CamRecording {
+        active: false, paused: false, started_ms: 0,
+        accumulated_ms: 0, recordings: 0, last_duration_ms: 0,
+        last_bytes: 0, last_outcome: CAM_OK
+    };
+}
+fn cam_recording_begin(s: &CamSession,
+                        r: &mut CamRecording,
+                        now_ms: Int) -> Int {
+    if r.active {
+        return CAM_BUSY;
+    }
+    if s.state != CAM_STATE_PREVIEW || s.mode != CAM_MODE_VIDEO {
+        return CAM_NOT_READY;
+    }
+    if now_ms < 0 {
+        return CAM_INVALID;
+    }
+    r.active = true;
+    r.paused = false;
+    r.started_ms = now_ms;
+    r.accumulated_ms = 0;
+    r.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+fn cam_recording_elapsed_ms(r: &CamRecording,
+                             now_ms: Int) -> Int {
+    if !r.active {
+        return r.last_duration_ms;
+    }
+    if r.paused {
+        return r.accumulated_ms;
+    }
+    if now_ms < r.started_ms {
+        return r.accumulated_ms;
+    }
+    return r.accumulated_ms + (now_ms - r.started_ms);
+}
+fn cam_recording_pause(r: &mut CamRecording,
+                        now_ms: Int) -> Int {
+    if !r.active || r.paused {
+        return CAM_NOT_READY;
+    }
+    if now_ms < r.started_ms {
+        return CAM_INVALID;
+    }
+    r.accumulated_ms = r.accumulated_ms
+        + (now_ms - r.started_ms);
+    r.paused = true;
+    return CAM_OK;
+}
+fn cam_recording_resume(r: &mut CamRecording,
+                         now_ms: Int) -> Int {
+    if !r.active || !r.paused {
+        return CAM_NOT_READY;
+    }
+    if now_ms < 0 {
+        return CAM_INVALID;
+    }
+    r.started_ms = now_ms;
+    r.paused = false;
+    return CAM_OK;
+}
+fn cam_recording_finish(r: &mut CamRecording, os_outcome: Int,
+                         bytes: Int, now_ms: Int) -> Int {
+    if !r.active {
+        return CAM_NOT_READY;
+    }
+    let duration = cam_recording_elapsed_ms(r, now_ms);
+    var outcome = os_outcome;
+    if outcome != CAM_OK && outcome != CAM_DENIED
+        && outcome != CAM_CANCELLED && outcome != CAM_UNAVAILABLE
+        && outcome != CAM_BUSY && outcome != CAM_ERROR {
+        outcome = CAM_ERROR;
+    }
+    if outcome == CAM_OK && (bytes <= 0 || duration <= 0) {
+        outcome = CAM_ERROR;
+    }
+    r.active = false;
+    r.paused = false;
+    r.last_outcome = outcome;
+    if outcome == CAM_OK {
+        r.recordings = r.recordings + 1;
+        r.last_duration_ms = duration;
+        r.last_bytes = bytes;
+    } else {
+        r.last_duration_ms = 0;
+        r.last_bytes = 0;
+    }
+    return outcome;
+}
+// Average bitrate of the last finished recording, bits/sec.
+fn cam_recording_bitrate_bps(r: &CamRecording) -> Int {
+    if r.last_duration_ms <= 0 || r.last_bytes <= 0 {
+        return 0;
+    }
+    if r.last_bytes > 9223372036854775 {
+        return 9223372036854775807;
+    }
+    return r.last_bytes * 8000 / r.last_duration_ms;
+}
+
+// Manual exposure controls (Camera2 CONTROL_AE_MODE_OFF /
+// AVFoundation custom exposure): ISO, shutter and white
+// balance as validated values. Ranges are the caller's device
+// facts; this layer refuses values outside them and computes
+// the resulting EV. Separate struct: session literals keep
+// working.
+struct CamManualControls {
+    iso: Int,
+    shutter_den: Int,
+    white_balance_kelvin: Int,
+    f_number_x100: Int
+}
+fn cam_manual_new(iso: Int, shutter_den: Int,
+                   white_balance_kelvin: Int,
+                   f_number_x100: Int) -> CamManualControls {
+    return CamManualControls {
+        iso: iso, shutter_den: shutter_den,
+        white_balance_kelvin: white_balance_kelvin,
+        f_number_x100: f_number_x100
+    };
+}
+fn cam_manual_is_valid(m: &CamManualControls, min_iso: Int,
+                        max_iso: Int) -> Bool {
+    if min_iso <= 0 || max_iso < min_iso {
+        return false;
+    }
+    if m.iso < min_iso || m.iso > max_iso {
+        return false;
+    }
+    if m.shutter_den <= 0 || m.shutter_den > 100000 {
+        return false;
+    }
+    if m.white_balance_kelvin < 2000
+        || m.white_balance_kelvin > 10000 {
+        return false;
+    }
+    if m.f_number_x100 < 50 || m.f_number_x100 > 6400 {
+        return false;
+    }
+    return true;
+}
+// EV at the chosen ISO in milli-EV: EV100 + log2(ISO/100).
+fn cam_manual_ev_milli(m: &CamManualControls) -> Int {
+    if m.iso <= 0 {
+        return 0 - 1000000;
+    }
+    let base = cam_ev100_milli(m.f_number_x100, m.shutter_den);
+    if base == 0 - 1000000 {
+        return base;
+    }
+    let gain = cam_log2(toFloat(m.iso) / 100.0) * 1000.0;
+    if gain >= 0.0 {
+        return base + toInt(gain + 0.5);
+    }
+    return base + toInt(gain - 0.5);
+}
+// Burst plan: count frames at an interval; total span and a
+// storage estimate from per-frame bytes. Invalid plans give
+// -1 fields, never a silent single frame.
+struct CamBurstPlan {
+    frames: Int,
+    span_ms: Int,
+    estimated_bytes: Int
+}
+fn cam_burst_plan(frames: Int, interval_ms: Int,
+                   bytes_per_frame: Int) -> CamBurstPlan {
+    if frames <= 0 || frames > 100 || interval_ms < 0
+        || bytes_per_frame <= 0 {
+        return CamBurstPlan { frames: 0 - 1, span_ms: 0 - 1,
+                              estimated_bytes: 0 - 1 };
+    }
+    var bytes = frames * bytes_per_frame;
+    if bytes_per_frame > 9223372036854775807 / frames {
+        bytes = 9223372036854775807;
+    }
+    return CamBurstPlan {
+        frames: frames,
+        span_ms: (frames - 1) * interval_ms,
+        estimated_bytes: bytes
+    };
 }
