@@ -1,0 +1,76 @@
+// YEV MQTT 5 client against an independent raw-socket
+// Python fake broker (scripts/check_mqtt5.py) that asserts
+// the client's wire bytes from the spec. arg1 = port.
+import "../../std/mqtt5.yev";
+
+fn parse_port(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn assert_true(cond: Bool, name: &String) -> Unit {
+    if !cond {
+        println("FAIL " + name);
+        exit(1);
+    }
+    println("ok " + name);
+}
+fn main() -> Int {
+    let port = parse_port(&arg(1));
+    var options = mqtt5_connect_options(&"yev5-raw");
+    options.session_expiry = 600;
+    options.topic_alias_maximum = 8;
+    options.request_response_info = 1;
+    options.maximum_packet_size = 128;
+    options.user_properties.push(Mqtt5UserProperty {
+        key: "client", value: "yev"
+    });
+    var result = mqtt5_connect(&"127.0.0.1", port, &options);
+    assert_true(result.ok, &"raw connect");
+    var conn = mqtt5_clone_conn(&result.conn);
+    assert_true(conn.receive_maximum == 5,
+        &"raw connack receive maximum");
+    assert_true(conn.topic_alias_maximum == 4,
+        &"raw connack alias maximum");
+    assert_true(&conn.response_information == &"raw-response/",
+        &"raw response information");
+    var sub_props = mqtt5_properties();
+    sub_props.subscription_identifiers.push(9);
+    assert_true(mqtt5_subscribe_options(&mut conn,
+        &mqtt5_subscription(&"raw/topic", 1), &sub_props) == 1,
+        &"raw subscribe");
+    var pub_opts = mqtt5_publish_options(1);
+    pub_opts.properties.content_type = "text/plain";
+    pub_opts.properties.topic_alias = 2;
+    assert_true(mqtt5_publish(&mut conn, &"raw/topic",
+        &"from-yev", &pub_opts), &"raw publish");
+    let first = mqtt5_recv_message(&mut conn);
+    assert_true(first.ok
+        && &first.message.topic == &"raw/topic"
+        && &first.message.payload == &"from-raw"
+        && first.message.properties.subscription_identifiers
+            .len() == 1
+        && first.message.properties.subscription_identifiers[0]
+            == 9, &"raw delivery with alias registration");
+    let second = mqtt5_recv_message(&mut conn);
+    assert_true(second.ok
+        && &second.message.topic == &"raw/topic"
+        && &second.message.payload == &"alias-raw",
+        &"raw empty-topic alias delivery");
+    var alias_opts = mqtt5_publish_options(1);
+    alias_opts.properties.topic_alias = 2;
+    assert_true(mqtt5_publish(&mut conn, &"", &"alias-yev",
+        &alias_opts), &"raw publish via alias");
+    assert_true(mqtt5_ping(&mut conn), &"raw ping");
+    // Server now sends a publish larger than our advertised
+    // maximum packet size (128): client must DISCONNECT
+    // with reason 149.
+    let big = mqtt5_recv_message(&mut conn);
+    assert_true(!big.ok, &"oversized server packet refused");
+    println("CLIENT VS RAW OK");
+    return 0;
+}

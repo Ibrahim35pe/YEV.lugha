@@ -205,7 +205,7 @@ pub struct Token {
     pub span: Span,
 }
 
-const RESERVED_LATER: &[&str] = &["module", "pub", "unsafe", "throws", "try"];
+const RESERVED_LATER: &[&str] = &["module", "unsafe", "throws", "try"];
 
 /// Numeric literal suffixes, longest first so `i16` wins over a
 /// hypothetical shorter match.

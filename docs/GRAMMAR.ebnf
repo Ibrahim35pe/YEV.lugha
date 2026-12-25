@@ -77,7 +77,31 @@ ident          = ( letter | "_" ) { letter | digit | "_" } ;
 (* ---- Deep-wave extensions (2026-12-25), see docs/DEEP.md ---- *)
 impl_decl      = "impl" [ ident "for" ] ident "{" { fn_decl } "}" ;
 trait_decl     = ( "trait" | "interface" ) ident "{" { fn_sig ";" } "}" ;
-class_decl     = "class" ident "{" { field_decl | fn_decl } "}" ;
+class_decl     = [ "abstract" | "final" | "sealed" ] "class" ident
+                 [ "extends" ident ]
+                 [ "implements" ident { "," ident } ]
+                 "{" { class_member } "}" ;
+class_member   = [ visibility ] [ "abstract" | "final" | "override" ]
+                 ( field_decl [ "=" expr ] [ "," ]
+                 | fn_decl
+                 | fn_sig ";"
+                 | "get" ident "->" type ( block | ";" )
+                 | "set" ident "(" ident ":" type ")" ( block | ";" ) ) ;
+visibility     = "pub" | "protected" | "private" ;
+(* Inheritance semantics (docs/INHERITANCE.md): single `extends`
+   parent; `implements` traits satisfied by `impl Trait for
+   Class`, an inherited impl, or abstract deferral in an
+   abstract/sealed class; borrowed-receiver methods and
+   properties are virtual and dispatch on the dynamic class;
+   `super.method(...)` / `super.field` / `super::assoc(...)`
+   call the parent directly; extended-class fields default to
+   `private`, methods to `pub`; field defaults may be omitted
+   from literals and initializers evaluate root-to-leaf;
+   subclass values/references upcast to ancestors without
+   slicing, containers are invariant, and the only downcast
+   is the checked `downcast::<T>(v) -> Result<T, Base>` with
+   `is_a::<T>(&v) -> Bool` and `class_name(&v) -> String`.
+   The keywords above are contextual identifiers. *)
 type_alias     = "type" ident "=" type ";" ;
 type_params    = [ "<" ident [ ":" ident ] { "," ident [ ":" ident ] } ">" ] ;
 generic_type   = ident "<" type { "," type } ">" ;

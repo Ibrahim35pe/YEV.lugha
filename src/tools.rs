@@ -709,6 +709,69 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
             Item::TypeAlias(a) => {
                 out.push_str(&format!("\n## `type {} = {}`\n", a.name, ty_str(&a.ty)));
             }
+            Item::Class(c) => {
+                let mut head = String::new();
+                if c.is_abstract {
+                    head.push_str("abstract ");
+                }
+                if c.is_final {
+                    head.push_str("final ");
+                }
+                if c.is_sealed {
+                    head.push_str("sealed ");
+                }
+                head.push_str(&format!("class {}", c.name));
+                if let Some((parent, _)) = &c.parent {
+                    head.push_str(&format!(" extends {parent}"));
+                }
+                if !c.implements.is_empty() {
+                    head.push_str(&format!(
+                        " implements {}",
+                        c.implements
+                            .iter()
+                            .map(|(n, _)| n.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                out.push_str(&format!("\n## `{head}`\n\n"));
+                for field in &c.fields {
+                    out.push_str(&format!(
+                        "- `{} {}: {}`\n",
+                        field.vis.keyword(),
+                        field.name,
+                        ty_str(&field.ty)
+                    ));
+                }
+                for method in &c.methods {
+                    let mut prefix = format!("{} ", method.vis.keyword());
+                    if method.is_abstract {
+                        prefix.push_str("abstract ");
+                    }
+                    if method.is_override {
+                        prefix.push_str("override ");
+                    }
+                    if method.is_final {
+                        prefix.push_str("final ");
+                    }
+                    let decl = &method.decl;
+                    if let Some(prop) = decl.name.strip_prefix("$get$") {
+                        out.push_str(&format!(
+                            "- `{prefix}get {prop} -> {}`\n",
+                            ty_str(&decl.ret)
+                        ));
+                    } else if let Some(prop) = decl.name.strip_prefix("$set$") {
+                        let param = decl
+                            .params
+                            .get(1)
+                            .map(|(n, t, _)| format!("{n}: {}", ty_str(t)))
+                            .unwrap_or_default();
+                        out.push_str(&format!("- `{prefix}set {prop}({param})`\n"));
+                    } else if !decl.name.starts_with('$') {
+                        out.push_str(&format!("- `{prefix}{}`\n", fn_signature(decl)));
+                    }
+                }
+            }
             Item::Import(_, _) => {}
         }
     }

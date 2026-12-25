@@ -1,0 +1,349 @@
+// MQTT 5 codec unit checks: prints packet hex for the
+// Python driver to compare against spec-derived byte
+// vectors, and asserts parse/validation behaviour in YEV.
+import "../../std/mqtt5.yev";
+
+fn hex_of(data: &String) -> String {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while i < data.len() {
+        let b = data.byte_at(i);
+        out += digits.slice(b >> 4, (b >> 4) + 1);
+        out += digits.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+fn show(name: &String, packet: &String) -> Unit {
+    println(name + " " + hex_of(packet));
+}
+
+fn main() -> Int {
+    var failures = 0;
+    var checks = 0;
+
+    // ---- packets for byte-vector comparison ----
+    var o1 = mqtt5_connect_options(&"yev5");
+    o1.session_expiry = 3600;
+    o1.receive_maximum = 10;
+    o1.topic_alias_maximum = 5;
+    o1.user_properties.push(Mqtt5UserProperty {
+        key: "k", value: "v"
+    });
+    show(&"connect_basic", &mqtt5_connect_packet(&o1));
+
+    var o2 = mqtt5_connect_options(&"");
+    o2.clean_start = false;
+    o2.keep_alive = 30;
+    o2.username = "u";
+    o2.password = "p";
+    o2.has_password = true;
+    o2.auth_method = "m";
+    o2.auth_data = "d";
+    o2.has_auth_data = true;
+    o2.request_response_info = 1;
+    o2.request_problem_info = 0;
+    o2.maximum_packet_size = 1048576;
+    o2.will_topic = "w/t";
+    o2.will_payload = "bye";
+    o2.will_qos = 1;
+    o2.will_retain = true;
+    o2.will_delay = 30;
+    o2.will_content_type = "text/plain";
+    show(&"connect_full", &mqtt5_connect_packet(&o2));
+
+    var cp = mqtt5_properties();
+    cp.receive_maximum = 20;
+    cp.maximum_packet_size = 16777216;
+    cp.topic_alias_maximum = 32;
+    cp.assigned_client_id = "yev-1";
+    cp.server_keep_alive = 45;
+    cp.response_information = "resp/";
+    cp.user_properties.push(Mqtt5UserProperty {
+        key: "server", value: "yev"
+    });
+    show(&"connack", &mqtt5_connack_packet(true, 0, &cp));
+
+    var pp = mqtt5_publish_options(1);
+    pp.retain = true;
+    pp.packet_id = 7;
+    pp.properties.payload_format = 1;
+    pp.properties.message_expiry = 60;
+    pp.properties.content_type = "text/plain";
+    pp.properties.response_topic = "r/t";
+    pp.properties.correlation_data = "c1";
+    pp.properties.has_correlation_data = true;
+    pp.properties.topic_alias = 3;
+    pp.properties.user_properties.push(Mqtt5UserProperty {
+        key: "x", value: "y"
+    });
+    show(&"publish_props",
+        &mqtt5_publish_packet(&"a/b", &"hi", &pp));
+
+    var pa = mqtt5_publish_options(0);
+    pa.properties.topic_alias = 3;
+    show(&"publish_alias",
+        &mqtt5_publish_packet(&"", &"z", &pa));
+
+    var subs: List<Mqtt5Subscription> = [];
+    var s1 = mqtt5_subscription(&"sensors/#", 1);
+    s1.no_local = true;
+    s1.retain_as_published = true;
+    s1.retain_handling = 1;
+    subs.push(s1);
+    subs.push(mqtt5_subscription(&"$share/g/jobs/+", 2));
+    var sp = mqtt5_properties();
+    sp.subscription_identifiers.push(42);
+    sp.user_properties.push(Mqtt5UserProperty {
+        key: "u", value: "1"
+    });
+    show(&"subscribe", &mqtt5_subscribe_packet(9, &subs, &sp));
+
+    var reasons: List<Int> = [1, 2, 162];
+    var sap = mqtt5_properties();
+    sap.user_properties.push(Mqtt5UserProperty {
+        key: "u", value: "2"
+    });
+    show(&"suback", &mqtt5_suback_packet(9, &reasons, &sap));
+
+    var filters: List<String> = ["sensors/#", "$share/g/jobs/+"];
+    var up = mqtt5_properties();
+    up.user_properties.push(Mqtt5UserProperty {
+        key: "u", value: "3"
+    });
+    show(&"unsubscribe",
+        &mqtt5_unsubscribe_packet(10, &filters, &up));
+    var ureasons: List<Int> = [0, 17];
+    show(&"unsuback", &mqtt5_unsuback_packet(10, &ureasons,
+        &mqtt5_properties()));
+
+    var ackp = mqtt5_properties();
+    ackp.reason_string = "none";
+    ackp.user_properties.push(Mqtt5UserProperty {
+        key: "u", value: "4"
+    });
+    show(&"puback", &mqtt5_ack_packet(MQTT_PUBACK, 7, 16,
+        &ackp));
+    show(&"pubrec", &mqtt5_ack_packet(MQTT_PUBREC, 8, 0,
+        &mqtt5_properties()));
+    show(&"pubrel", &mqtt5_ack_packet(MQTT_PUBREL, 8, 146,
+        &mqtt5_properties()));
+    show(&"pubcomp", &mqtt5_ack_packet(MQTT_PUBCOMP, 8, 0,
+        &mqtt5_properties()));
+
+    var dp = mqtt5_properties();
+    dp.session_expiry = 0;
+    dp.reason_string = "bye";
+    dp.server_reference = "mqtt://x";
+    dp.user_properties.push(Mqtt5UserProperty {
+        key: "u", value: "5"
+    });
+    show(&"disconnect", &mqtt5_disconnect_packet(4, &dp));
+    show(&"disconnect_empty", &mqtt5_disconnect_packet(0,
+        &mqtt5_properties()));
+
+    var ap = mqtt5_properties();
+    ap.auth_method = "m";
+    ap.auth_data = "challenge";
+    ap.has_auth_data = true;
+    ap.reason_string = "prove it";
+    show(&"auth", &mqtt5_auth_packet(24, &ap));
+    var ap2 = mqtt5_properties();
+    ap2.auth_method = "m";
+    ap2.auth_data = "response";
+    ap2.has_auth_data = true;
+    show(&"auth_reauth", &mqtt5_auth_packet(25, &ap2));
+
+    // ---- in-YEV assertions ----
+    // CONNECT round trip.
+    let wire = mqtt5_connect_packet(&o2);
+    let decoded = mqtt_decode_packet(&wire);
+    checks += 1;
+    if !decoded.ok || decoded.consumed != wire.len() {
+        failures += 1;
+        println("FAIL connect decode");
+    }
+    let parsed_connect = mqtt5_parse_connect(&decoded);
+    checks += 1;
+    if !parsed_connect.ok
+        || parsed_connect.options.clean_start
+        || parsed_connect.options.keep_alive != 30
+        || &parsed_connect.options.username != &"u"
+        || &parsed_connect.options.password != &"p"
+        || &parsed_connect.options.auth_method != &"m"
+        || parsed_connect.options.will_delay != 30
+        || &parsed_connect.options.will_topic != &"w/t"
+        || parsed_connect.options.request_response_info != 1 {
+        failures += 1;
+        println("FAIL connect round trip");
+    }
+    // PUBLISH round trip with properties.
+    let pub_wire = mqtt5_publish_packet(&"a/b", &"hi", &pp);
+    let parsed_pub = mqtt5_parse_publish(
+        &mqtt_decode_packet(&pub_wire));
+    checks += 1;
+    if !parsed_pub.ok || &parsed_pub.message.topic != &"a/b"
+        || parsed_pub.message.properties.topic_alias != 3
+        || parsed_pub.message.properties.message_expiry != 60
+        || &parsed_pub.message.properties.response_topic
+            != &"r/t"
+        || &mqtt5_user_property(
+            &parsed_pub.message.properties, &"x") != &"y" {
+        failures += 1;
+        println("FAIL publish round trip");
+    }
+    // Property not allowed in context is refused on encode.
+    var bad_props = mqtt5_properties();
+    bad_props.session_expiry = 10;
+    checks += 1;
+    if mqtt5_encode_properties(&bad_props,
+        MQTT5_CTX_PUBLISH).len() != 0 {
+        failures += 1;
+        println("FAIL context validation encode");
+    }
+    // Duplicate property refused on decode: property block
+    // [len=6][33,0,10][33,0,11].
+    var dup_block = byte_string(6) + byte_string(33)
+        + byte_string(0) + byte_string(10) + byte_string(33)
+        + byte_string(0) + byte_string(11);
+    checks += 1;
+    if mqtt5_decode_properties(&dup_block, 0,
+        MQTT5_CTX_CONNECT).ok {
+        failures += 1;
+        println("FAIL duplicate property");
+    }
+    // Unknown property identifier refused.
+    var unknown_block = byte_string(2) + byte_string(99)
+        + byte_string(0);
+    checks += 1;
+    if mqtt5_decode_properties(&unknown_block, 0,
+        MQTT5_CTX_CONNECT).ok {
+        failures += 1;
+        println("FAIL unknown property");
+    }
+    // Receive maximum zero refused.
+    var zero_rm = byte_string(3) + byte_string(33)
+        + byte_string(0) + byte_string(0);
+    checks += 1;
+    if mqtt5_decode_properties(&zero_rm, 0,
+        MQTT5_CTX_CONNECT).ok {
+        failures += 1;
+        println("FAIL receive maximum zero");
+    }
+    // Subscription identifier zero refused; two identifiers
+    // allowed in a delivery.
+    var zero_sub = byte_string(2) + byte_string(11)
+        + byte_string(0);
+    checks += 1;
+    if mqtt5_decode_properties(&zero_sub, 0,
+        MQTT5_CTX_PUBLISH).ok {
+        failures += 1;
+        println("FAIL subscription id zero");
+    }
+    var two_subs = byte_string(4) + byte_string(11)
+        + byte_string(7) + byte_string(11) + byte_string(9);
+    let two_decoded = mqtt5_decode_properties(&two_subs, 0,
+        MQTT5_CTX_PUBLISH);
+    checks += 1;
+    if !two_decoded.ok
+        || two_decoded.properties.subscription_identifiers
+            .len() != 2 {
+        failures += 1;
+        println("FAIL two subscription ids");
+    }
+    // Shared subscription syntax.
+    checks += 1;
+    let shared = mqtt5_parse_shared_filter(
+        &"$share/workers/jobs/+");
+    if !shared.ok || !shared.is_shared
+        || &shared.group != &"workers"
+        || &shared.filter != &"jobs/+" {
+        failures += 1;
+        println("FAIL shared parse");
+    }
+    checks += 1;
+    if mqtt5_validate_subscribe_filter(&"$share//jobs")
+        || mqtt5_validate_subscribe_filter(&"$share/g")
+        || mqtt5_validate_subscribe_filter(&"$share/g+/#")
+        || mqtt5_validate_subscribe_filter(&"$sharex/g/#")
+        || !mqtt5_validate_subscribe_filter(&"a/+/c")
+        || mqtt5_validate_subscribe_filter(&"a/#/c") {
+        failures += 1;
+        println("FAIL shared validation");
+    }
+    // No Local on shared subscription refused by builder.
+    var nl_subs: List<Mqtt5Subscription> = [];
+    var nl = mqtt5_subscription(&"$share/g/a/#", 1);
+    nl.no_local = true;
+    nl_subs.push(nl);
+    checks += 1;
+    if mqtt5_subscribe_packet(1, &nl_subs,
+        &mqtt5_properties()).len() != 0 {
+        failures += 1;
+        println("FAIL no-local shared builder");
+    }
+    // Empty topic without alias refused.
+    checks += 1;
+    if mqtt5_publish_packet(&"", &"x",
+        &mqtt5_publish_options(0)).len() != 0 {
+        failures += 1;
+        println("FAIL empty topic builder");
+    }
+    // Ack two-byte and three-byte forms parse.
+    let ack2 = mqtt_decode_packet(&mqtt5_ack_packet(
+        MQTT_PUBACK, 5, 0, &mqtt5_properties()));
+    let parsed_ack2 = mqtt5_parse_ack(&ack2);
+    checks += 1;
+    if !parsed_ack2.ok || parsed_ack2.reason != 0
+        || parsed_ack2.packet_id != 5 {
+        failures += 1;
+        println("FAIL ack two-byte");
+    }
+    var ack3_body = mqtt_u16be(5) + byte_string(16);
+    let ack3 = mqtt_decode_packet(&mqtt_build_packet(
+        MQTT_PUBACK, 0, &ack3_body));
+    let parsed_ack3 = mqtt5_parse_ack(&ack3);
+    checks += 1;
+    if !parsed_ack3.ok || parsed_ack3.reason != 16 {
+        failures += 1;
+        println("FAIL ack three-byte");
+    }
+    // Illegal ack reason refused (PUBREL only 0 / 146).
+    checks += 1;
+    if mqtt5_ack_packet(MQTT_PUBREL, 5, 16,
+        &mqtt5_properties()).len() != 0 {
+        failures += 1;
+        println("FAIL pubrel reason validation");
+    }
+    // SUBSCRIBE parse: options byte round trip.
+    let sub_wire = mqtt5_subscribe_packet(9, &subs, &sp);
+    let parsed_sub = mqtt5_parse_subscribe(
+        &mqtt_decode_packet(&sub_wire));
+    checks += 1;
+    if !parsed_sub.ok || parsed_sub.subscriptions.len() != 2
+        || !parsed_sub.subscriptions[0].no_local
+        || !parsed_sub.subscriptions[0].retain_as_published
+        || parsed_sub.subscriptions[0].retain_handling != 1
+        || parsed_sub.properties.subscription_identifiers[0]
+            != 42 {
+        failures += 1;
+        println("FAIL subscribe round trip");
+    }
+    // Reason names cover the table ends.
+    checks += 1;
+    if &mqtt5_reason_name(162)
+            != &"wildcard subscriptions not supported"
+        || &mqtt5_reason_name(24)
+            != &"continue authentication" {
+        failures += 1;
+        println("FAIL reason names");
+    }
+    println("UNIT CHECKS " + to_string(checks)
+        + " FAILURES " + to_string(failures));
+    if failures == 0 {
+        println("UNIT OK");
+        return 0;
+    }
+    return 1;
+}

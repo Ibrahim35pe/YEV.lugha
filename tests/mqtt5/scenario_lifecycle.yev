@@ -1,0 +1,150 @@
+// Lifecycle checks against the YEV broker (default
+// profile): MQTT 3.1.1 client interop on the same broker,
+// client-id takeover, keep-alive timeout, session expiry.
+// arg1 = broker port.
+import "../../std/mqtt5.yev";
+
+fn parse_port(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn assert_true(cond: Bool, name: &String) -> Unit {
+    if !cond {
+        println("FAIL " + name);
+        exit(1);
+    }
+    println("ok " + name);
+}
+
+fn main() -> Int {
+    let port = parse_port(&arg(1));
+
+    // MQTT 3.1.1 client (std/mqtt.yev) on the same broker,
+    // exchanging messages with an MQTT 5 client.
+    var v3_options = mqtt_connect_options(&"yev3-client");
+    v3_options.username = "yev";
+    v3_options.will_topic = "v3/status";
+    v3_options.will_payload = "offline";
+    v3_options.will_qos = 1;
+    var v3_result = mqtt_connect(&"127.0.0.1", port,
+        &v3_options);
+    assert_true(v3_result.ok, &"v3 connect");
+    var v3 = v3_result.conn;
+    assert_true(mqtt_subscribe(&mut v3, &"mixed/#", 1) == 1,
+        &"v3 subscribe");
+    var v5_result = mqtt5_connect(&"127.0.0.1", port,
+        &mqtt5_connect_options(&"yev5-mixed"));
+    assert_true(v5_result.ok, &"v5 connect mixed");
+    var v5 = mqtt5_clone_conn(&v5_result.conn);
+    assert_true(mqtt5_subscribe(&mut v5, &"mixed/#", 2) == 2,
+        &"v5 subscribe mixed");
+    assert_true(mqtt_publish(&mut v3, &"mixed/from-v3",
+        &"hello5", 1, false), &"v3 publish");
+    let got5 = mqtt5_recv_message(&mut v5);
+    assert_true(got5.ok
+        && &got5.message.payload == &"hello5",
+        &"v5 received v3 publish");
+    var props_opts = mqtt5_publish_options(1);
+    props_opts.properties.content_type = "text/plain";
+    props_opts.properties.user_properties.push(
+        Mqtt5UserProperty { key: "from", value: "v5" });
+    assert_true(mqtt5_publish(&mut v5, &"mixed/from-v5",
+        &"hello3", &props_opts), &"v5 publish with props");
+    let got3_own = mqtt_recv_message(&mut v3);
+    assert_true(got3_own.ok
+        && &got3_own.message.topic == &"mixed/from-v3",
+        &"v3 received own publish");
+    let got3 = mqtt_recv_message(&mut v3);
+    assert_true(got3.ok
+        && &got3.message.topic == &"mixed/from-v5"
+        && &got3.message.payload == &"hello3",
+        &"v3 received v5 publish");
+    let got5_own = mqtt5_recv_message(&mut v5);
+    assert_true(got5_own.ok
+        && &got5_own.message.topic == &"mixed/from-v5",
+        &"v5 received own publish");
+    // v3 retained + v5 subscriber, and v3 QoS 2.
+    assert_true(mqtt_publish(&mut v3, &"mixed/retained",
+        &"kept", 2, true), &"v3 qos2 retained publish");
+    let got5b = mqtt5_recv_message(&mut v5);
+    assert_true(got5b.ok && got5b.message.qos == 2,
+        &"v5 received v3 qos2");
+    assert_true(mqtt_ping(&mut v3), &"v3 ping");
+    assert_true(mqtt_unsubscribe(&mut v3, &"mixed/#"),
+        &"v3 unsubscribe");
+    mqtt_disconnect(&mut v3);
+    mqtt5_disconnect(&mut v5);
+
+    // Client-id takeover: second connection with the same id
+    // disconnects the first with reason 142.
+    var first_result = mqtt5_connect(&"127.0.0.1", port,
+        &mqtt5_connect_options(&"yev5-takeover"));
+    assert_true(first_result.ok, &"takeover first connect");
+    var first = mqtt5_clone_conn(&first_result.conn);
+    var second_result = mqtt5_connect(&"127.0.0.1", port,
+        &mqtt5_connect_options(&"yev5-takeover"));
+    assert_true(second_result.ok, &"takeover second connect");
+    var second = mqtt5_clone_conn(&second_result.conn);
+    let taken = mqtt5_recv_message(&mut first);
+    assert_true(!taken.ok
+        && first.server_disconnect_reason == 142,
+        &"session taken over disconnect 142");
+    mqtt5_disconnect(&mut second);
+
+    // Keep-alive timeout: keep_alive 1s, broker disconnects
+    // after 1.5s of silence with reason 141 and fires will.
+    var watcher_result = mqtt5_connect(&"127.0.0.1", port,
+        &mqtt5_connect_options(&"yev5-ka-watcher"));
+    assert_true(watcher_result.ok, &"ka watcher connect");
+    var watcher = mqtt5_clone_conn(&watcher_result.conn);
+    assert_true(mqtt5_subscribe(&mut watcher, &"ka/#", 1)
+        == 1, &"ka watcher subscribe");
+    var ka_options = mqtt5_connect_options(&"yev5-ka");
+    ka_options.keep_alive = 1;
+    ka_options.will_topic = "ka/status";
+    ka_options.will_payload = "timed-out";
+    ka_options.will_qos = 1;
+    var ka_result = mqtt5_connect(&"127.0.0.1", port,
+        &ka_options);
+    assert_true(ka_result.ok, &"ka connect");
+    var ka = mqtt5_clone_conn(&ka_result.conn);
+    sleep_ms(2200);
+    let ka_got = mqtt5_recv_message(&mut ka);
+    assert_true(!ka_got.ok
+        && ka.server_disconnect_reason == 141,
+        &"keep alive timeout disconnect 141");
+    let will_got = mqtt5_recv_message(&mut watcher);
+    assert_true(will_got.ok
+        && &will_got.message.payload == &"timed-out",
+        &"will fired on keep alive timeout");
+    mqtt5_disconnect(&mut watcher);
+
+    // Session expiry: session_expiry 1, disconnect, wait,
+    // reconnect -> no session present, subscriptions gone.
+    var se_options = mqtt5_connect_options(&"yev5-expiry");
+    se_options.clean_start = false;
+    se_options.session_expiry = 1;
+    var se_result = mqtt5_connect(&"127.0.0.1", port,
+        &se_options);
+    assert_true(se_result.ok, &"session expiry connect");
+    var se = mqtt5_clone_conn(&se_result.conn);
+    assert_true(mqtt5_subscribe(&mut se, &"se/#", 1) == 1,
+        &"session expiry subscribe");
+    mqtt5_disconnect(&mut se);
+    sleep_ms(1600);
+    var se2_result = mqtt5_connect(&"127.0.0.1", port,
+        &se_options);
+    assert_true(se2_result.ok, &"session expiry reconnect");
+    var se2 = mqtt5_clone_conn(&se2_result.conn);
+    assert_true(!se2.session_present,
+        &"session expired not present");
+    mqtt5_disconnect(&mut se2);
+
+    println("SCENARIO LIFECYCLE OK");
+    return 0;
+}

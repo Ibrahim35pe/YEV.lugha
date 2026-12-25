@@ -1,0 +1,220 @@
+// YEV MQTT 5 client against broker profiles:
+// arg1 = port, arg2 = auth | limited | password.
+import "../../std/mqtt5.yev";
+
+fn parse_port(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn assert_true(cond: Bool, name: &String) -> Unit {
+    if !cond {
+        println("FAIL " + name);
+        exit(1);
+    }
+    println("ok " + name);
+}
+
+fn run_auth(port: Int) -> Int {
+    // Enhanced authentication: CONNECT with method, server
+    // AUTH challenge, callback response, CONNACK.
+    var options = mqtt5_connect_options(&"yev5-auth");
+    options.auth_method = "yev-test";
+    options.auth_data = "hello";
+    options.has_auth_data = true;
+    var result = mqtt5_connect_with_auth(&"127.0.0.1", port,
+        &options,
+        |method: String, challenge: String| -> String {
+            if &method == &"yev-test"
+                && &challenge == &"challenge-1" {
+                return "response-1";
+            }
+            return "wrong";
+        });
+    assert_true(result.ok, &"enhanced auth connect");
+    var conn = mqtt5_clone_conn(&result.conn);
+    assert_true(mqtt5_subscribe(&mut conn, &"auth/topic", 1)
+        == 1, &"auth subscribe");
+    assert_true(mqtt5_publish_simple(&mut conn, &"auth/topic",
+        &"secret", 1, false), &"auth publish");
+    let received = mqtt5_recv_message(&mut conn);
+    assert_true(received.ok
+        && &received.message.payload == &"secret",
+        &"auth delivery");
+    // Re-authentication.
+    assert_true(mqtt5_reauthenticate(&mut conn, &"yev-test",
+        &"response-1",
+        |method: String, challenge: String| -> String {
+            return "response-1";
+        }), &"re-authenticate");
+    mqtt5_disconnect(&mut conn);
+    // Wrong challenge response -> CONNACK 135.
+    var bad = mqtt5_connect_options(&"yev5-auth-bad");
+    bad.auth_method = "yev-test";
+    var bad_result = mqtt5_connect_with_auth(&"127.0.0.1",
+        port, &bad,
+        |method: String, challenge: String| -> String {
+            return "nope";
+        });
+    assert_true(!bad_result.ok && bad_result.reason == 135,
+        &"wrong auth response refused 135");
+    // Wrong method -> CONNACK 140.
+    var wrong_method = mqtt5_connect_options(&"yev5-auth-wm");
+    wrong_method.auth_method = "other";
+    let wm_result = mqtt5_connect(&"127.0.0.1", port,
+        &wrong_method);
+    assert_true(!wm_result.ok && wm_result.reason == 140,
+        &"bad auth method refused 140");
+    // No method -> CONNACK 140.
+    let none_result = mqtt5_connect(&"127.0.0.1", port,
+        &mqtt5_connect_options(&"yev5-auth-none"));
+    assert_true(!none_result.ok && none_result.reason == 140,
+        &"missing auth method refused 140");
+    println("SCENARIO AUTH OK");
+    return 0;
+}
+
+fn run_limited(port: Int) -> Int {
+    var options = mqtt5_connect_options(&"yev5-limited");
+    options.session_expiry = 3600;
+    var result = mqtt5_connect(&"127.0.0.1", port, &options);
+    assert_true(result.ok, &"limited connect");
+    var conn = mqtt5_clone_conn(&result.conn);
+    assert_true(conn.receive_maximum == 2,
+        &"limited receive maximum");
+    assert_true(conn.maximum_qos == 1, &"limited maximum qos");
+    assert_true(conn.retain_available == 0,
+        &"limited retain unavailable");
+    assert_true(conn.wildcard_available == 0,
+        &"limited wildcard unavailable");
+    assert_true(conn.shared_available == 0,
+        &"limited shared unavailable");
+    assert_true(conn.subscription_id_available == 0,
+        &"limited subscription id unavailable");
+    assert_true(conn.session_expiry == 60,
+        &"session expiry capped by server");
+    assert_true(conn.keep_alive == 45,
+        &"server keep alive override");
+    assert_true(conn.topic_alias_maximum == 4,
+        &"limited topic alias maximum");
+    // Availability reason codes.
+    assert_true(mqtt5_subscribe(&mut conn, &"a/#", 1) == 162,
+        &"wildcard subscription refused 162");
+    assert_true(mqtt5_subscribe(&mut conn,
+        &"$share/g/a/b", 1) == 158,
+        &"shared subscription refused 158");
+    var id_props = mqtt5_properties();
+    id_props.subscription_identifiers.push(5);
+    assert_true(mqtt5_subscribe_options(&mut conn,
+        &mqtt5_subscription(&"a/b", 1), &id_props) == 161,
+        &"subscription identifier refused 161");
+    assert_true(mqtt5_subscribe(&mut conn, &"a/b", 1) == 1,
+        &"plain subscribe granted");
+    // Granted QoS capped at maximum QoS.
+    assert_true(mqtt5_subscribe(&mut conn, &"a/c", 2) == 1,
+        &"granted qos capped");
+    // Receive-maximum window: 2 async QoS 1 in flight, the
+    // third is refused locally until an ack is waited on.
+    var async_opts = mqtt5_publish_options(1);
+    let id1 = mqtt5_publish_async(&mut conn, &"a/b", &"1",
+        &async_opts);
+    let id2 = mqtt5_publish_async(&mut conn, &"a/b", &"2",
+        &async_opts);
+    let id3 = mqtt5_publish_async(&mut conn, &"a/b", &"3",
+        &async_opts);
+    assert_true(id1 > 0 && id2 > 0 && id3 == 0 - 1,
+        &"receive maximum window enforced");
+    assert_true(mqtt5_wait_ack(&mut conn, id1),
+        &"window ack 1");
+    let id4 = mqtt5_publish_async(&mut conn, &"a/b", &"4",
+        &async_opts);
+    assert_true(id4 > 0, &"window reopened after ack");
+    assert_true(mqtt5_wait_ack(&mut conn, id2)
+        && mqtt5_wait_ack(&mut conn, id4), &"window acks");
+    // Drain deliveries.
+    var drained = 0;
+    while drained < 3 {
+        let received = mqtt5_recv_message(&mut conn);
+        assert_true(received.ok, &"limited delivery");
+        drained = drained + 1;
+    }
+    // Client-side guards: QoS above maximum, retain when
+    // unavailable, alias above maximum.
+    assert_true(!mqtt5_publish_simple(&mut conn, &"a/b",
+        &"x", 2, false), &"qos above maximum refused locally");
+    assert_true(!mqtt5_publish_simple(&mut conn, &"a/b",
+        &"x", 1, true), &"retain unavailable refused locally");
+    var alias_opts = mqtt5_publish_options(1);
+    alias_opts.properties.topic_alias = 9;
+    assert_true(!mqtt5_publish(&mut conn, &"a/b", &"x",
+        &alias_opts), &"alias above maximum refused locally");
+    mqtt5_disconnect(&mut conn);
+    // Raw QoS 2 publish bypassing the client guard ->
+    // server DISCONNECT 155.
+    var raw_result = mqtt5_connect(&"127.0.0.1", port,
+        &mqtt5_connect_options(&"yev5-limited-raw"));
+    assert_true(raw_result.ok, &"limited raw connect");
+    var raw = mqtt5_clone_conn(&raw_result.conn);
+    var qos2_opts = mqtt5_publish_options(2);
+    qos2_opts.packet_id = 77;
+    assert_true(mqtt5_conn_send_raw(&mut raw,
+        &mqtt5_publish_packet(&"a/b", &"boom", &qos2_opts)),
+        &"send raw qos2");
+    let refused = mqtt5_recv_message(&mut raw);
+    assert_true(!refused.ok
+        && raw.server_disconnect_reason == 155,
+        &"qos not supported disconnect 155");
+    // Raw retained publish -> server DISCONNECT 154.
+    var raw2_result = mqtt5_connect(&"127.0.0.1", port,
+        &mqtt5_connect_options(&"yev5-limited-raw2"));
+    assert_true(raw2_result.ok, &"limited raw2 connect");
+    var raw2 = mqtt5_clone_conn(&raw2_result.conn);
+    var retain_opts = mqtt5_publish_options(1);
+    retain_opts.retain = true;
+    retain_opts.packet_id = 78;
+    assert_true(mqtt5_conn_send_raw(&mut raw2,
+        &mqtt5_publish_packet(&"a/b", &"boom", &retain_opts)),
+        &"send raw retained");
+    let refused2 = mqtt5_recv_message(&mut raw2);
+    assert_true(!refused2.ok
+        && raw2.server_disconnect_reason == 154,
+        &"retain not supported disconnect 154");
+    println("SCENARIO LIMITED OK");
+    return 0;
+}
+
+fn run_password(port: Int) -> Int {
+    var options = mqtt5_connect_options(&"yev5-pw");
+    options.username = "yev";
+    options.password = "s3cret";
+    options.has_password = true;
+    var result = mqtt5_connect(&"127.0.0.1", port, &options);
+    assert_true(result.ok, &"password connect");
+    var conn = mqtt5_clone_conn(&result.conn);
+    mqtt5_disconnect(&mut conn);
+    var bad = mqtt5_connect_options(&"yev5-pw-bad");
+    bad.username = "yev";
+    bad.password = "wrong";
+    bad.has_password = true;
+    let bad_result = mqtt5_connect(&"127.0.0.1", port, &bad);
+    assert_true(!bad_result.ok && bad_result.reason == 134,
+        &"bad password refused 134");
+    println("SCENARIO PASSWORD OK");
+    return 0;
+}
+
+fn main() -> Int {
+    let port = parse_port(&arg(1));
+    let profile = arg(2);
+    if &profile == &"auth" {
+        return run_auth(port);
+    }
+    if &profile == &"limited" {
+        return run_limited(port);
+    }
+    return run_password(port);
+}

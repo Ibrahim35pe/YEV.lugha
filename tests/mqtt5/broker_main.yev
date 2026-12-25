@@ -1,0 +1,40 @@
+// Test broker: arg1 = port, arg2 = profile
+// (default | auth | limited | password).
+import "../../std/mqtt_broker.yev";
+
+fn parse_port(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn main() -> Int {
+    let port = parse_port(&arg(1));
+    let profile = arg(2);
+    var config = mqtt_broker_config();
+    config.response_information = "response/";
+    if &profile == &"auth" {
+        config.auth_method = "yev-test";
+        config.auth_challenge = "challenge-1";
+        config.auth_expected_data = "response-1";
+    } else if &profile == &"limited" {
+        config.receive_maximum = 2;
+        config.maximum_qos = 1;
+        config.retain_available = false;
+        config.wildcard_available = false;
+        config.shared_available = false;
+        config.subscription_id_available = false;
+        config.session_expiry_maximum = 60;
+        config.server_keep_alive = 45;
+        config.topic_alias_maximum = 4;
+    } else if &profile == &"smallpacket" {
+        config.maximum_packet_size = 64;
+    } else if &profile == &"password" {
+        config.username = "yev";
+        config.password = "s3cret";
+    }
+    return mqtt_broker_serve(port, &config);
+}

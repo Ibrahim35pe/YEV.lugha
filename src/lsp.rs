@@ -547,6 +547,18 @@ const KEYWORDS: &[&str] = &[
     "ensures",
     "get",
     "set",
+    "class",
+    "interface",
+    "extends",
+    "implements",
+    "abstract",
+    "final",
+    "sealed",
+    "override",
+    "protected",
+    "private",
+    "pub",
+    "super",
 ];
 const BUILTINS: &[&str] = &[
     "print",
@@ -592,6 +604,9 @@ const BUILTINS: &[&str] = &[
     "spawn_cancellable",
     "byte_string",
     "os_random",
+    "downcast",
+    "is_a",
+    "class_name",
 ];
 
 pub fn run() -> std::process::ExitCode {
@@ -1478,6 +1493,46 @@ fn document_symbols(source: &str) -> Vec<Symbol> {
                 }
                 out.push(sym);
             }
+            Item::Class(c) => {
+                let mut sym = leaf_symbol(
+                    source,
+                    &c.name,
+                    detail_line(source, c.span),
+                    5,
+                    c.span,
+                    true,
+                );
+                for field in &c.fields {
+                    sym.children.push(leaf_symbol(
+                        source,
+                        &field.name,
+                        format!("{} {}", field.vis.keyword(), crate::fmt::ty(&field.ty)),
+                        8,
+                        field.span,
+                        false,
+                    ));
+                }
+                for method in &c.methods {
+                    let decl = &method.decl;
+                    if let Some(prop) = decl
+                        .name
+                        .strip_prefix("$get$")
+                        .or_else(|| decl.name.strip_prefix("$set$"))
+                    {
+                        sym.children.push(leaf_symbol(
+                            source,
+                            prop,
+                            detail_line(source, decl.span),
+                            7,
+                            decl.span,
+                            false,
+                        ));
+                    } else if !decl.name.starts_with('$') {
+                        sym.children.push(method_symbol(source, decl));
+                    }
+                }
+                out.push(sym);
+            }
             Item::Impl(im) => {
                 if class_impls.contains(&i) {
                     continue;
@@ -1528,6 +1583,7 @@ fn top_level_decls(source: &str) -> Vec<(String, u32, Span, String)> {
             Item::Const(c) => (&c.name, 14, c.span),
             Item::Trait(t) => (&t.name, 11, t.span),
             Item::TypeAlias(a) => (&a.name, 5, a.span),
+            Item::Class(c) => (&c.name, 5, c.span),
             Item::Import(_, _) | Item::Impl(_) => continue,
         };
         if name.starts_with('$') {

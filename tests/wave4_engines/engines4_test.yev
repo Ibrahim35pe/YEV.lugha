@@ -1,0 +1,988 @@
+// Wave-4 engines completion test: std/geo.yev, std/game.yev,
+// std/server.yev against the criteria in docs/WAVE4_ENGINES.md.
+// Prints per-unit check counts and REF lines that
+// scripts/check_engines4.py verifies against independent Python
+// references and published known vectors.
+import "../../std/geo.yev";
+import "../../std/game.yev";
+import "../../std/server.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn near(got: Float, want: Float, tol: Float) -> Bool {
+    var diff = got - want;
+    if diff < 0.0 {
+        diff = 0.0 - diff;
+    }
+    return diff <= tol;
+}
+fn check_near(c: &mut Checks, name: &String, got: Float,
+              want: Float, tol: Float) -> Unit {
+    if near(got, want, tol) {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: &String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+            + want + "]");
+    }
+}
+fn ref_float(name: &String, value: Float) -> Unit {
+    print("REF " + name + "=");
+    println(value);
+}
+fn ref_int(name: &String, value: Int) -> Unit {
+    print("REF " + name + "=");
+    println(value);
+}
+fn ref_str(name: &String, value: &String) -> Unit {
+    println("REF " + name + "=" + value);
+}
+
+// ---------------- geo ----------------
+
+fn test_geo(c: &mut Checks) -> Unit {
+    // Vincenty's published example: Flinders Peak -> Buninyong.
+    let flinders = geo_point(0.0 - 37.95103342, 144.42486789);
+    let buninyong = geo_point(0.0 - 37.65282114, 143.92649553);
+    let inv = geo_geodesic_inverse(&flinders, &buninyong);
+    check(c, &"vincenty converged", inv.converged);
+    check_near(c, &"vincenty distance", inv.distance_m,
+        54972.271, 0.01);
+    check_near(c, &"vincenty initial azimuth",
+        inv.initial_bearing_deg, 306.86816, 0.0001);
+    check_near(c, &"vincenty final azimuth",
+        inv.final_bearing_deg, 307.17363, 0.0001);
+    ref_float(&"geo_vincenty_m", inv.distance_m);
+    ref_float(&"geo_vincenty_az1", inv.initial_bearing_deg);
+    ref_float(&"geo_vincenty_az2", inv.final_bearing_deg);
+    // Direct problem round-trips to Buninyong.
+    let direct = geo_geodesic_direct(&flinders,
+        inv.initial_bearing_deg, inv.distance_m);
+    check(c, &"direct converged", direct.converged);
+    check_near(c, &"direct lat", direct.lat, buninyong.lat,
+        0.000001);
+    check_near(c, &"direct lon", direct.lon, buninyong.lon,
+        0.000001);
+    check_near(c, &"direct final azimuth",
+        direct.final_bearing_deg, inv.final_bearing_deg, 0.0001);
+    // Cairo -> Alexandria, geodesic vs spherical sanity.
+    let cairo = geo_point(30.0444, 31.2357);
+    let alex = geo_point(31.2001, 29.9187);
+    let ca = geo_geodesic_inverse(&cairo, &alex);
+    check(c, &"cairo-alex converged", ca.converged);
+    ref_float(&"geo_cairo_alex_m", ca.distance_m);
+    ref_float(&"geo_cairo_alex_az1", ca.initial_bearing_deg);
+    let spherical_m = geo_distance_m(&cairo, &alex);
+    check(c, &"geodesic within 0.5% of spherical",
+        near(ca.distance_m, spherical_m, spherical_m * 0.005));
+    // Coincident and antipodal behaviour.
+    let same = geo_geodesic_inverse(&cairo, &cairo);
+    check(c, &"coincident converged", same.converged);
+    check_near(c, &"coincident distance", same.distance_m, 0.0,
+        0.000001);
+    let antipode = geo_geodesic_inverse(&geo_point(0.0, 0.0),
+        &geo_point(0.1, 179.9));
+    check(c, &"near-antipodal reports non-convergence",
+        !antipode.converged);
+    check(c, &"non-converged distance is NaN",
+        geo_is_nan(antipode.distance_m));
+    let equatorial_antipode = geo_geodesic_inverse(
+        &geo_point(0.0, 0.0), &geo_point(0.0, 180.0));
+    check(c, &"equatorial antipode not zero distance",
+        !equatorial_antipode.converged);
+    let nan_inv = geo_geodesic_inverse(
+        &geo_point(0.0 / 0.0, 0.0), &cairo);
+    check(c, &"NaN inverse not converged", !nan_inv.converged);
+
+    // Geohash known vectors (Wikipedia).
+    check_str(c, &"geohash u4pruydqqvj",
+        &geo_geohash_encode(&geo_point(57.64911, 10.40744), 11),
+        &"u4pruydqqvj");
+    check_str(c, &"geohash ezs42",
+        &geo_geohash_encode(&geo_point(42.6, 0.0 - 5.6), 5),
+        &"ezs42");
+    check_str(c, &"geohash bad precision",
+        &geo_geohash_encode(&cairo, 0), &"");
+    check_str(c, &"geohash precision 13",
+        &geo_geohash_encode(&cairo, 13), &"");
+    let cell = geo_geohash_decode(&"u4pruydqqvj");
+    check(c, &"geohash decode valid", cell.valid);
+    check(c, &"geohash cell contains point",
+        cell.min_lat <= 57.64911 && 57.64911 <= cell.max_lat
+            && cell.min_lon <= 10.40744
+            && 10.40744 <= cell.max_lon);
+    check(c, &"geohash decode invalid char",
+        !geo_geohash_decode(&"u4pra").valid);
+    check(c, &"geohash decode empty",
+        !geo_geohash_decode(&"").valid);
+    let neighbours = geo_geohash_neighbors(&"u4pruydqqvj");
+    check_int(c, &"geohash neighbours count", neighbours.len(), 8);
+    ref_str(&"geo_geohash_north", &neighbours[0]);
+    ref_str(&"geo_geohash_east", &neighbours[2]);
+    // Neighbour cells tile exactly: north cell's south edge is
+    // this cell's north edge.
+    let north_cell = geo_geohash_decode(&neighbours[0]);
+    check_near(c, &"north neighbour adjacency",
+        north_cell.min_lat, cell.max_lat, 0.000000001);
+    let east_cell = geo_geohash_decode(&neighbours[2]);
+    check_near(c, &"east neighbour adjacency",
+        east_cell.min_lon, cell.max_lon, 0.000000001);
+    check_int(c, &"invalid neighbours empty",
+        geo_geohash_neighbors(&"!!!").len(), 0);
+    // Round-trip at several precisions.
+    var precision = 1;
+    while precision <= 12 {
+        let hash = geo_geohash_encode(&cairo, precision);
+        let decoded = geo_geohash_decode(&hash);
+        check(c, &"geohash roundtrip contains cairo",
+            decoded.valid && decoded.min_lat <= cairo.lat
+                && cairo.lat <= decoded.max_lat
+                && decoded.min_lon <= cairo.lon
+                && cairo.lon <= decoded.max_lon);
+        precision = precision + 1;
+    }
+
+    // DMS formatting and parsing.
+    check_str(c, &"dms cairo lat",
+        &geo_format_dms(30.0444, true), &"30°02'39.84\"N");
+    check_str(c, &"dms west lon",
+        &geo_format_dms(0.0 - 5.6, false), &"5°36'00.00\"W");
+    check_str(c, &"dms carry rounding",
+        &geo_format_dms(10.9999999, true), &"11°00'00.00\"N");
+    let parsed = geo_parse_point(
+        &"30°02'39.84\"N, 31°14'08.52\"E");
+    check(c, &"parse dms point ok", parsed.ok);
+    check_near(c, &"parse dms lat", parsed.lat, 30.0444, 0.000001);
+    check_near(c, &"parse dms lon", parsed.lon, 31.2357, 0.000001);
+    let decimal = geo_parse_point(&"-33.8688, 151.2093");
+    check(c, &"parse decimal ok", decimal.ok);
+    check_near(c, &"parse decimal lat", decimal.lat,
+        0.0 - 33.8688, 0.0000001);
+    let colon = geo_parse_coord(&"30:02:39.84", true);
+    check(c, &"parse colon dms", colon.ok
+        && near(colon.value, 30.0444, 0.000001));
+    check(c, &"parse rejects minutes 60",
+        !geo_parse_coord(&"30°60'00\"N", true).ok);
+    check(c, &"parse rejects lat 91",
+        !geo_parse_coord(&"91.0", true).ok);
+    check(c, &"parse rejects contradictory sign",
+        !geo_parse_coord(&"-30.0N", true).ok);
+    check(c, &"parse rejects wrong hemisphere",
+        !geo_parse_coord(&"30.0E", true).ok);
+    check(c, &"parse rejects junk",
+        !geo_parse_coord(&"hello", true).ok);
+    check(c, &"parse point needs comma",
+        !geo_parse_point(&"30.0 31.0").ok);
+
+    // Great-circle extras. Equator eastward: point north is
+    // left of travel, so cross-track is negative.
+    let a = geo_point(0.0, 0.0);
+    let b = geo_point(0.0, 10.0);
+    let north = geo_point(1.0, 5.0);
+    let cross = geo_cross_track_km(&a, &b, &north);
+    check(c, &"cross-track sign left negative", cross < 0.0);
+    ref_float(&"geo_cross_track_km", cross);
+    ref_float(&"geo_along_track_km",
+        geo_along_track_km(&a, &b, &north));
+    ref_float(&"geo_final_bearing",
+        geo_final_bearing_deg(&cairo, &alex));
+    let mid = geo_interpolate(&cairo, &alex, 0.5);
+    ref_float(&"geo_interp_mid_lat", mid.lat);
+    ref_float(&"geo_interp_mid_lon", mid.lon);
+    let quarter = geo_interpolate(&a, &b, 0.25);
+    check_near(c, &"interpolate equator lon", quarter.lon, 2.5,
+        0.000001);
+    let beyond = geo_closest_on_segment(&a, &b,
+        &geo_point(0.0, 20.0));
+    check_near(c, &"closest clamps to b", beyond.lon, 10.0,
+        0.000001);
+    ref_float(&"geo_point_segment_km",
+        geo_point_segment_km(&a, &b, &north));
+    // Intersection of equator with the meridian at lon 5.
+    let crossing = geo_great_circle_intersection(&a, &b,
+        &geo_point(0.0 - 10.0, 5.0), &geo_point(10.0, 5.0));
+    check(c, &"intersection ok", crossing.ok);
+    check_near(c, &"intersection lat", crossing.lat, 0.0, 0.000001);
+    check_near(c, &"intersection lon", crossing.lon, 5.0, 0.000001);
+    check(c, &"parallel circles no intersection",
+        !geo_great_circle_intersection(&a, &b, &a, &b).ok);
+
+    // Spherical polygon: 1x1 degree cell on the equator.
+    let cell_poly: List<GeoPoint> = [
+        geo_point(0.0, 0.0), geo_point(0.0, 1.0),
+        geo_point(1.0, 1.0), geo_point(1.0, 0.0)
+    ];
+    ref_float(&"geo_polygon_area_km2",
+        geo_polygon_area_km2(&cell_poly));
+    ref_float(&"geo_polygon_perimeter_km",
+        geo_polygon_perimeter_km(&cell_poly));
+    check_near(c, &"polygon area degenerate",
+        geo_polygon_area_km2(&[a, b]), 0.0, 0.000001);
+    // Spherical centroid across the antimeridian.
+    let across: List<GeoPoint> = [
+        geo_point(0.0, 179.0), geo_point(0.0, 0.0 - 179.0)
+    ];
+    let centroid = geo_spherical_centroid(&across);
+    check(c, &"spherical centroid ok", centroid.ok);
+    check(c, &"spherical centroid at antimeridian",
+        near(geo_abs(centroid.lon), 180.0, 0.000001));
+    ref_float(&"geo_centroid_lon", centroid.lon);
+    let no_points: List<GeoPoint> = [];
+    check(c, &"centroid empty not ok",
+        !geo_spherical_centroid(&no_points).ok);
+    let antipodal: List<GeoPoint> = [
+        geo_point(0.0, 0.0), geo_point(0.0, 180.0)
+    ];
+    check(c, &"centroid antipodal not ok",
+        !geo_spherical_centroid(&antipodal).ok);
+
+    // Rhumb lines.
+    ref_float(&"geo_rhumb_km",
+        geo_rhumb_distance_km(&cairo, &alex));
+    ref_float(&"geo_rhumb_bearing",
+        geo_rhumb_bearing_deg(&cairo, &alex));
+    let rhumb_dest = geo_rhumb_destination(&cairo,
+        geo_rhumb_bearing_deg(&cairo, &alex),
+        geo_rhumb_distance_km(&cairo, &alex));
+    check_near(c, &"rhumb destination lat", rhumb_dest.lat,
+        alex.lat, 0.0001);
+    check_near(c, &"rhumb destination lon", rhumb_dest.lon,
+        alex.lon, 0.0001);
+    check(c, &"rhumb longer than great circle",
+        geo_rhumb_distance_km(&cairo, &alex)
+            >= geo_haversine_km(&cairo, &alex));
+    // Along the equator rhumb == great circle.
+    check_near(c, &"rhumb equator equals haversine",
+        geo_rhumb_distance_km(&a, &b), geo_haversine_km(&a, &b),
+        0.001);
+}
+
+// ---------------- game ----------------
+
+fn test_game(c: &mut Checks) -> Unit {
+    // Vectors.
+    let v = game_vec(3.0, 4.0);
+    check_near(c, &"vec length", game_vec_length(&v), 5.0,
+        0.000001);
+    let unit = game_vec_normalized(&game_vec(0.0, 0.0));
+    check(c, &"normalized zero stays zero",
+        unit.x == 0.0 && unit.y == 0.0);
+    check_near(c, &"vec angle", game_vec_angle_deg(&v),
+        53.1301024, 0.0001);
+    let from_angle = game_vec_from_angle_deg(90.0, 2.0);
+    check_near(c, &"from angle y down", from_angle.y, 2.0,
+        0.000001);
+
+    // Elastic head-on collision of equal masses exchanges
+    // velocities; momentum and kinetic energy conserved.
+    var world = game_world_new(800.0, 600.0);
+    let id_a = game_spawn(&mut world, GAME_KIND_PLAYER,
+        100.0, 100.0, 50.0, 0.0, 20.0, 20.0, 10);
+    let id_b = game_spawn(&mut world, GAME_KIND_ENEMY,
+        115.0, 100.0, 0.0 - 50.0, 0.0, 20.0, 20.0, 10);
+    check_int(c, &"resolve count",
+        game_resolve_collisions(&mut world, 1.0), 1);
+    match game_get(&world, id_a) {
+        Some(e) => {
+            check_near(c, &"elastic a vx exchanged", e.vx,
+                0.0 - 50.0, 0.000001);
+            check_near(c, &"separated a x", e.x, 97.5, 0.000001);
+        },
+        None => { check(c, &"entity a exists", false); }
+    };
+    match game_get(&world, id_b) {
+        Some(e) => {
+            check_near(c, &"elastic b vx exchanged", e.vx, 50.0,
+                0.000001);
+        },
+        None => { check(c, &"entity b exists", false); }
+    };
+    check(c, &"no overlap after resolve",
+        game_colliding_pairs(&world).len() == 0);
+    // Inelastic (restitution 0) equal masses move together.
+    var world2 = game_world_new(800.0, 600.0);
+    let id_c = game_spawn(&mut world2, GAME_KIND_PLAYER,
+        100.0, 100.0, 60.0, 0.0, 20.0, 20.0, 10);
+    let id_d = game_spawn(&mut world2, GAME_KIND_ENEMY,
+        115.0, 100.0, 0.0, 0.0, 20.0, 20.0, 10);
+    game_resolve_collisions(&mut world2, 0.0);
+    match game_get(&world2, id_c) {
+        Some(e) => {
+            check_near(c, &"inelastic shared velocity", e.vx,
+                30.0, 0.000001);
+            ref_float(&"game_inelastic_vx", e.vx);
+        },
+        None => { check(c, &"entity c exists", false); }
+    };
+    match game_get(&world2, id_d) {
+        Some(e) => {
+            check_near(c, &"inelastic d velocity", e.vx, 30.0,
+                0.000001);
+        },
+        None => { check(c, &"entity d exists", false); }
+    };
+    // Wall is immovable: entity bounces off with restitution.
+    var world3 = game_world_new(800.0, 600.0);
+    let id_e = game_spawn(&mut world3, GAME_KIND_PLAYER,
+        90.0, 100.0, 40.0, 0.0, 20.0, 20.0, 10);
+    game_spawn(&mut world3, GAME_KIND_WALL,
+        105.0, 90.0, 0.0, 0.0, 20.0, 60.0, 999);
+    game_resolve_collisions(&mut world3, 0.5);
+    match game_get(&world3, id_e) {
+        Some(e) => {
+            check_near(c, &"wall bounce vx", e.vx, 0.0 - 20.0,
+                0.000001);
+            check_near(c, &"wall separation x", e.x, 85.0,
+                0.000001);
+        },
+        None => { check(c, &"entity e exists", false); }
+    };
+    // MTV axis choice.
+    let box_a = GameEntity {
+        id: 1, kind: 0, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0,
+        w: 10.0, h: 10.0, hp: 1, alive: true, score_value: 0
+    };
+    let box_b = GameEntity {
+        id: 2, kind: 0, x: 8.0, y: 1.0, vx: 0.0, vy: 0.0,
+        w: 10.0, h: 10.0, hp: 1, alive: true, score_value: 0
+    };
+    let mtv = game_aabb_penetration(&box_a, &box_b);
+    check_near(c, &"mtv x", mtv.x, 0.0 - 2.0, 0.000001);
+    check_near(c, &"mtv y", mtv.y, 0.0, 0.000001);
+
+    // Swept AABB: fast projectile cannot tunnel.
+    let bullet = GameEntity {
+        id: 3, kind: 4, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0,
+        w: 4.0, h: 4.0, hp: 1, alive: true, score_value: 0
+    };
+    let wall = GameEntity {
+        id: 4, kind: 3, x: 100.0, y: 0.0, vx: 0.0, vy: 0.0,
+        w: 8.0, h: 50.0, hp: 1, alive: true, score_value: 0
+    };
+    let sweep = game_swept_aabb(&bullet, 200.0, 0.0, &wall);
+    check(c, &"swept hit", sweep.hit);
+    check_near(c, &"swept toi", sweep.toi, 0.48, 0.000001);
+    check_near(c, &"swept normal x", sweep.normal_x, 0.0 - 1.0,
+        0.000001);
+    ref_float(&"game_swept_toi", sweep.toi);
+    check(c, &"swept miss parallel",
+        !game_swept_aabb(&bullet, 200.0, 0.0,
+            &GameEntity {
+                id: 5, kind: 3, x: 100.0, y: 60.0, vx: 0.0,
+                vy: 0.0, w: 8.0, h: 50.0, hp: 1, alive: true,
+                score_value: 0
+            }).hit);
+    check(c, &"swept moving away misses",
+        !game_swept_aabb(&bullet, 0.0 - 200.0, 0.0, &wall).hit);
+
+    // Steering.
+    let seek = game_steer_seek(&game_vec(0.0, 0.0),
+        &game_vec(0.0, 0.0), &game_vec(30.0, 40.0), 10.0, 100.0);
+    check_near(c, &"seek x", seek.x, 6.0, 0.000001);
+    check_near(c, &"seek y", seek.y, 8.0, 0.000001);
+    ref_float(&"game_seek_x", seek.x);
+    let flee_far = game_steer_flee(&game_vec(0.0, 0.0),
+        &game_vec(0.0, 0.0), &game_vec(100.0, 0.0), 10.0,
+        100.0, 50.0);
+    check(c, &"flee outside panic radius is zero",
+        flee_far.x == 0.0 && flee_far.y == 0.0);
+    let arrive = game_steer_arrive(&game_vec(0.0, 0.0),
+        &game_vec(0.0, 0.0), &game_vec(10.0, 0.0), 20.0,
+        100.0, 40.0);
+    check_near(c, &"arrive slows near target", arrive.x, 5.0,
+        0.000001);
+    let pursue = game_steer_pursue(&game_vec(0.0, 0.0),
+        &game_vec(0.0, 0.0), &game_vec(100.0, 0.0),
+        &game_vec(0.0, 10.0), 50.0, 1000.0);
+    ref_float(&"game_pursue_x", pursue.x);
+    ref_float(&"game_pursue_y", pursue.y);
+    check(c, &"pursue leads target", pursue.y > 0.0);
+    // Wander is deterministic for a given seed.
+    var wander_world = game_world_new(100.0, 100.0);
+    game_world_seed(&mut wander_world, 42);
+    let wander1 = game_steer_wander(&mut wander_world,
+        &game_vec(0.0, 0.0), &game_vec(10.0, 0.0), 20.0,
+        100.0, 30.0, 10.0);
+    game_world_seed(&mut wander_world, 42);
+    let wander2 = game_steer_wander(&mut wander_world,
+        &game_vec(0.0, 0.0), &game_vec(10.0, 0.0), 20.0,
+        100.0, 30.0, 10.0);
+    check(c, &"wander deterministic",
+        wander1.x == wander2.x && wander1.y == wander2.y);
+    // Boids: a lone entity gets no force; a pair separates.
+    var flock = game_world_new(1000.0, 1000.0);
+    let bird1 = game_spawn(&mut flock, GAME_KIND_CUSTOM,
+        100.0, 100.0, 10.0, 0.0, 4.0, 4.0, 1);
+    let lone = game_boids(&flock, bird1, 50.0, 1.5, 1.0, 1.0,
+        30.0, 100.0);
+    check(c, &"boids lone zero", lone.x == 0.0 && lone.y == 0.0);
+    game_spawn(&mut flock, GAME_KIND_CUSTOM,
+        110.0, 100.0, 10.0, 0.0, 4.0, 4.0, 1);
+    let flock_force = game_boids(&flock, bird1, 50.0, 1.5, 1.0,
+        1.0, 30.0, 1000.0);
+    ref_float(&"game_boids_x", flock_force.x);
+    ref_float(&"game_boids_y", flock_force.y);
+
+    // Tilemap movement: fall onto floor, slide, no tunnelling.
+    let grid: List<Int> = [
+        0, 0, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 0,
+        1, 1, 1, 1
+    ];
+    let fall = game_tile_move(&grid, 4, 4, 32.0,
+        0.0, 64.0, 20.0, 20.0, 10.0, 50.0);
+    check_near(c, &"tile fall lands on floor", fall.y, 76.0,
+        0.000001);
+    check(c, &"tile fall grounded", fall.grounded);
+    let tunnel = game_tile_move(&grid, 4, 4, 32.0,
+        0.0, 0.0, 20.0, 20.0, 0.0, 500.0);
+    check_near(c, &"tile fall no tunnel", tunnel.y, 76.0,
+        0.000001);
+    let slide = game_tile_move(&grid, 4, 4, 32.0,
+        0.0, 32.0, 20.0, 20.0, 100.0, 0.0);
+    check_near(c, &"tile slide stops at wall", slide.x, 44.0,
+        0.000001);
+    check(c, &"tile slide hit_x", slide.hit_x);
+    check(c, &"tile out of bounds solid",
+        game_tile_solid(&grid, 4, 4, 0 - 1, 0));
+    // Raycast.
+    let ray = game_grid_raycast(&grid, 4, 4, 32.0,
+        16.0, 48.0, 1.0, 0.0, 0.0);
+    check(c, &"ray hit", ray.hit);
+    check_near(c, &"ray distance", ray.distance, 48.0, 0.000001);
+    check_int(c, &"ray cell x", ray.cell_x, 2);
+    check_int(c, &"ray normal x", ray.normal_x, 0 - 1);
+    let ray_diag = game_grid_raycast(&grid, 4, 4, 32.0,
+        16.0, 16.0, 1.0, 1.0, 0.0);
+    ref_float(&"game_ray_diag_distance", ray_diag.distance);
+    check_int(c, &"ray diag cell x", ray_diag.cell_x, 2);
+    check_int(c, &"ray diag cell y", ray_diag.cell_y, 3);
+    let ray_short = game_grid_raycast(&grid, 4, 4, 32.0,
+        16.0, 48.0, 1.0, 0.0, 10.0);
+    check(c, &"ray max distance miss", !ray_short.hit);
+
+    // Weighted 8-directional A*: diagonal shortcut, corner
+    // cutting forbidden, expensive cells avoided.
+    let open_costs: List<Float> = [
+        1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0
+    ];
+    let diag_path = game_astar_weighted(&open_costs, 3, 3, 0, 8);
+    check_int(c, &"weighted astar diagonal path length",
+        diag_path.len(), 3);
+    check_near(c, &"weighted astar diagonal cost",
+        game_astar_weighted_cost(&open_costs, 3, 3, 0, 8),
+        2.8284271247461903, 0.000001);
+    let blocked_centre: List<Float> = [
+        1.0, 1.0, 1.0,
+        1.0, 0.0, 1.0,
+        1.0, 1.0, 1.0
+    ];
+    // No corner cutting past the blocked centre: the cheapest
+    // legal route costs 4 (around), not 2 diagonals + steps.
+    check_near(c, &"weighted astar no corner cut cost",
+        game_astar_weighted_cost(&blocked_centre, 3, 3, 0, 8),
+        4.0, 0.000001);
+    let pricey: List<Float> = [
+        1.0, 50.0, 1.0,
+        1.0, 50.0, 1.0,
+        1.0, 1.0, 1.0
+    ];
+    ref_float(&"game_astar_pricey_cost",
+        game_astar_weighted_cost(&pricey, 3, 3, 0, 2));
+    check(c, &"weighted astar avoids pricey cells",
+        game_astar_weighted_cost(&pricey, 3, 3, 0, 2) < 10.0);
+    check_near(c, &"weighted astar unreachable",
+        game_astar_weighted_cost(&blocked_centre, 3, 3, 0, 4),
+        0.0 - 1.0, 0.000001);
+
+    // Flow field and flood fill.
+    let field = game_flow_field(&grid, 4, 4, 0);
+    check_int(c, &"flow goal zero", field[0], 0);
+    check_int(c, &"flow blocked -1", field[6], 0 - 1);
+    ref_int(&"game_flow_cell11", field[11]);
+    let flow_dir = game_flow_direction(&field, 4, 4, 11);
+    check(c, &"flow direction unit",
+        near(game_vec_length(&flow_dir), 1.0, 0.000001));
+    let region = game_flood_fill(&grid, 4, 4, 0);
+    check_int(c, &"flood fill region size", region.len(), 11);
+    check_int(c, &"flood fill blocked start",
+        game_flood_fill(&grid, 4, 4, 6).len(), 0);
+
+    // Camera.
+    var cam = game_camera_new(400.0, 300.0, 2.0, 800.0, 600.0);
+    let screen = game_camera_world_to_screen(&cam, 450.0, 300.0);
+    check_near(c, &"camera world to screen x", screen.x, 500.0,
+        0.000001);
+    let back = game_camera_screen_to_world(&cam, screen.x,
+        screen.y);
+    check_near(c, &"camera roundtrip x", back.x, 450.0, 0.000001);
+    game_camera_follow(&mut cam, 500.0, 300.0, 100.0, 100.0, 1.0);
+    check_near(c, &"camera follow deadzone edge", cam.x, 450.0,
+        0.000001);
+    game_camera_follow(&mut cam, 460.0, 300.0, 100.0, 100.0, 1.0);
+    check_near(c, &"camera inside deadzone stays", cam.x, 450.0,
+        0.000001);
+    var cam2 = game_camera_new(0.0, 0.0, 1.0, 800.0, 600.0);
+    game_camera_clamp_to_world(&mut cam2, 1000.0, 800.0);
+    check_near(c, &"camera clamped x", cam2.x, 400.0, 0.000001);
+    check_near(c, &"camera clamped y", cam2.y, 300.0, 0.000001);
+    var cam3 = game_camera_new(0.0, 0.0, 1.0, 800.0, 600.0);
+    game_camera_clamp_to_world(&mut cam3, 400.0, 300.0);
+    check_near(c, &"camera small world centred", cam3.x, 200.0,
+        0.000001);
+
+    // Easing endpoints and known values.
+    var kind = 0;
+    while kind <= 10 {
+        check_near(c, &"ease at 0", game_ease(kind, 0.0), 0.0,
+            0.000001);
+        check_near(c, &"ease at 1", game_ease(kind, 1.0), 1.0,
+            0.000001);
+        kind = kind + 1;
+    }
+    check_near(c, &"ease quad out half",
+        game_ease(GAME_EASE_QUAD_OUT, 0.5), 0.75, 0.000001);
+    check_near(c, &"ease cubic in out half",
+        game_ease(GAME_EASE_CUBIC_IN_OUT, 0.5), 0.5, 0.000001);
+    ref_float(&"game_ease_bounce_half",
+        game_ease(GAME_EASE_BOUNCE_OUT, 0.5));
+    ref_float(&"game_ease_back_08",
+        game_ease(GAME_EASE_BACK_OUT, 0.8));
+    check(c, &"ease back overshoots",
+        game_ease(GAME_EASE_BACK_OUT, 0.8) > 1.0);
+    check_near(c, &"ease lerp",
+        game_ease_lerp(GAME_EASE_LINEAR, 10.0, 20.0, 0.25), 12.5,
+        0.000001);
+
+    // Animation timing.
+    let loop_anim = game_anim_new(4, 10.0, GAME_ANIM_LOOP);
+    check_int(c, &"anim loop frame",
+        game_anim_frame(&loop_anim, 0.25), 2);
+    check_int(c, &"anim loop wraps",
+        game_anim_frame(&loop_anim, 0.45), 0);
+    let once_anim = game_anim_new(4, 10.0, GAME_ANIM_ONCE);
+    check_int(c, &"anim once clamps",
+        game_anim_frame(&once_anim, 5.0), 3);
+    check(c, &"anim once finished",
+        game_anim_finished(&once_anim, 0.4));
+    check(c, &"anim loop never finished",
+        !game_anim_finished(&loop_anim, 100.0));
+    let pingpong = game_anim_new(4, 10.0, GAME_ANIM_PINGPONG);
+    check_int(c, &"anim pingpong forward",
+        game_anim_frame(&pingpong, 0.3), 3);
+    check_int(c, &"anim pingpong backward",
+        game_anim_frame(&pingpong, 0.5), 1);
+    check_int(c, &"anim pingpong period",
+        game_anim_frame(&pingpong, 0.6), 0);
+
+    // Timer.
+    var timer = game_timer_new(1.0, false);
+    check(c, &"timer not fired early",
+        !game_timer_update(&mut timer, 0.4));
+    check_near(c, &"timer progress", game_timer_progress(&timer),
+        0.4, 0.000001);
+    check(c, &"timer fires", game_timer_update(&mut timer, 0.7));
+    check(c, &"timer stopped after fire",
+        !game_timer_update(&mut timer, 1.0));
+    var repeat_timer = game_timer_new(0.5, true);
+    check(c, &"repeat timer fires",
+        game_timer_update(&mut repeat_timer, 1.2));
+    check_near(c, &"repeat timer keeps overshoot",
+        repeat_timer.elapsed, 0.2, 0.000001);
+
+    // Persistence round-trip and validation.
+    var save_world = game_world_new(640.5, 480.25);
+    game_world_seed(&mut save_world, 12345);
+    save_world.gravity = 9.5;
+    save_world.score = 77;
+    let saved_id = game_spawn(&mut save_world, GAME_KIND_PLAYER,
+        10.125, 20.5, 1.5, 0.0 - 2.25, 16.0, 24.0, 5);
+    game_set_score_value(&mut save_world, saved_id, 100);
+    let dead_id = game_spawn(&mut save_world, GAME_KIND_ENEMY,
+        50.0, 60.0, 0.0, 0.0, 8.0, 8.0, 3);
+    game_kill(&mut save_world, dead_id);
+    let saved = game_world_serialize(&save_world);
+    let loaded = game_world_deserialize(&saved);
+    check(c, &"world load ok", loaded.ok);
+    check_near(c, &"world load width", loaded.world.width,
+        640.5, 0.000000001);
+    check_int(c, &"world load score", loaded.world.score, 77);
+    check_int(c, &"world load entities",
+        loaded.world.entities.len(), 2);
+    check(c, &"world load rng preserved",
+        loaded.world.rng_state == save_world.rng_state);
+    match game_get(&loaded.world, saved_id) {
+        Some(e) => {
+            check_near(c, &"world load entity x", e.x, 10.125,
+                0.000000001);
+            check_int(c, &"world load score value",
+                e.score_value, 100);
+        },
+        None => { check(c, &"loaded entity exists", false); }
+    };
+    check(c, &"world load dead stays dead",
+        !game_is_alive(&loaded.world, dead_id));
+    check_str(c, &"world re-serialize identical",
+        &game_world_serialize(&loaded.world), &saved);
+    check(c, &"world load rejects junk",
+        !game_world_deserialize(&"hello\n").ok);
+    check(c, &"world load rejects truncated",
+        !game_world_deserialize(
+            &"YEVGAME1\nworld 1.0 1.0 1 0 0 0.0 1 1.0 1 7\n").ok);
+
+    // Spatial grid pairs identical to brute force on a
+    // formula-generated crowd (replicated in Python).
+    var crowd = game_world_new(1000.0, 1000.0);
+    var n = 0;
+    while n < 120 {
+        let px = toFloat((n * 37) % 600);
+        let py = toFloat((n * 91) % 600);
+        let size = toFloat(10 + (n % 5) * 8);
+        game_spawn(&mut crowd, GAME_KIND_CUSTOM, px, py,
+            0.0, 0.0, size, size, 1);
+        n = n + 1;
+    }
+    let brute = game_colliding_pairs(&crowd);
+    let gridded = game_colliding_pairs_grid(&crowd, 32.0);
+    check_int(c, &"grid pairs count matches brute",
+        gridded.len(), brute.len());
+    var identical = gridded.len() == brute.len();
+    var p = 0;
+    while p < brute.len() && p < gridded.len() {
+        if brute[p] != gridded[p] {
+            identical = false;
+        }
+        p = p + 1;
+    }
+    check(c, &"grid pairs identical order", identical);
+    ref_int(&"game_crowd_pairs", brute.len() / 2);
+    check_int(c, &"grid pairs empty world",
+        game_colliding_pairs_grid(&game_world_new(10.0, 10.0),
+            32.0).len(), 0);
+}
+
+// ---------------- server ----------------
+
+fn srv_hello(req: ServerRequest) -> ServerResponse {
+    return server_ok(&"hello world");
+}
+fn srv_echo(req: ServerRequest) -> ServerResponse {
+    return server_ok(&req.body);
+}
+fn make_req(method: &String, path: &String, query: &String,
+            body: &String,
+            headers: &String) -> ServerRequest {
+    return ServerRequest {
+        method: method.slice(0, method.len()),
+        path: path.slice(0, path.len()),
+        query: query.slice(0, query.len()),
+        body: body.slice(0, body.len()),
+        headers_raw: headers.slice(0, headers.len()),
+        param_names: [], param_values: []
+    };
+}
+fn header_value(resp: &ServerResponse, name: &String) -> String {
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = resp.extra_headers[i].slice(
+            0, resp.extra_headers[i].len());
+        if header.len() > name.len()
+            && server_ascii_ieq(&header.slice(0, name.len()), name)
+            && header.byte_at(name.len()) == 58 {
+            return server_trim(&header.slice(
+                name.len() + 1, header.len()));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn test_server(c: &mut Checks) -> Unit {
+    var srv = server_new();
+    server_get(&mut srv, &"/hello", srv_hello);
+    server_post(&mut srv, &"/echo", srv_echo);
+
+    // HEAD falls back to GET at dispatch; OPTIONS automatic.
+    let head = server_dispatch(&srv,
+        make_req(&"HEAD", &"/hello", &"", &"", &""));
+    check_int(c, &"head dispatch status", head.status, 200);
+    check_str(c, &"head dispatch body from get", &head.body,
+        &"hello world");
+    let options = server_dispatch(&srv,
+        make_req(&"OPTIONS", &"/hello", &"", &"", &""));
+    check_int(c, &"options status", options.status, 204);
+    check_str(c, &"options allow",
+        &header_value(&options, &"Allow"),
+        &"GET, HEAD, OPTIONS");
+    let wrong_method = server_dispatch(&srv,
+        make_req(&"DELETE", &"/hello", &"", &"", &""));
+    check_int(c, &"405 status", wrong_method.status, 405);
+    check_str(c, &"405 allow",
+        &header_value(&wrong_method, &"Allow"),
+        &"GET, HEAD, OPTIONS");
+    let star = server_dispatch(&srv,
+        make_req(&"OPTIONS", &"*", &"", &"", &""));
+    check_int(c, &"options star status", star.status, 204);
+    // Explicit HEAD route wins over the GET fallback.
+    var srv2 = server_new();
+    server_get(&mut srv2, &"/x", srv_hello);
+    server_route(&mut srv2, &"HEAD", &"/x", srv_echo);
+    let explicit = server_dispatch(&srv2,
+        make_req(&"HEAD", &"/x", &"", &"head-body", &""));
+    check_str(c, &"explicit head route wins", &explicit.body,
+        &"head-body");
+
+    // Keep-alive decision.
+    check(c, &"http11 close by default (preserved behaviour)",
+        !server_wants_keep_alive(
+            &"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+    check(c, &"http11 explicit keep-alive",
+        server_wants_keep_alive(
+            &"GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n"));
+    check(c, &"http11 close header",
+        !server_wants_keep_alive(
+            &"GET / HTTP/1.1\r\nConnection: close\r\n\r\n"));
+    check(c, &"http10 close default",
+        !server_wants_keep_alive(&"GET / HTTP/1.0\r\n\r\n"));
+    check(c, &"http10 keep-alive header",
+        server_wants_keep_alive(
+            &"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"));
+    check(c, &"connection token list",
+        !server_wants_keep_alive(
+            &"GET / HTTP/1.1\r\nConnection: keep-alive, Close\r\n\r\n"));
+
+    // Chunked decoding: extensions, trailers, pipelining,
+    // incomplete vs malformed vs too large.
+    let chunked = server_decode_chunked(
+        &"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\nNEXT",
+        0);
+    check(c, &"chunked ok", chunked.ok && chunked.complete);
+    check_str(c, &"chunked body", &chunked.body, &"hello world");
+    check_int(c, &"chunked consumed leaves pipeline",
+        chunked.consumed, 40);
+    let partial = server_decode_chunked(&"5\r\nhel", 0);
+    check(c, &"chunked incomplete needs more",
+        partial.ok && !partial.complete);
+    let malformed = server_decode_chunked(&"zz\r\nhello\r\n", 0);
+    check(c, &"chunked malformed 400",
+        !malformed.ok && malformed.error_status == 400);
+    let bad_framing = server_decode_chunked(
+        &"5\r\nhelloXX0\r\n\r\n", 0);
+    check(c, &"chunked bad framing 400",
+        !bad_framing.ok && bad_framing.error_status == 400);
+    let empty_chunked = server_decode_chunked(&"0\r\n\r\n", 0);
+    check(c, &"chunked empty body",
+        empty_chunked.complete && empty_chunked.body.len() == 0);
+    // Chunked response formatting round-trips through decode.
+    let wire = server_format_response_chunked(
+        &server_ok(&"hello world"));
+    let body_at = server_find_substring(&wire, &"\r\n\r\n", 0);
+    check(c, &"chunked response has header end", body_at > 0);
+    let round_trip = server_decode_chunked(&wire, body_at + 4);
+    check_str(c, &"chunked response round-trip",
+        &round_trip.body, &"hello world");
+    // HEAD wire format strips body but keeps Content-Length.
+    let head_wire = server_format_response_conn(
+        &server_ok(&"hello world"), true, true);
+    check(c, &"head wire keeps content-length",
+        server_find_substring(&head_wire,
+            &"Content-Length: 11", 0) >= 0);
+    check(c, &"head wire strips body",
+        server_find_substring(&head_wire, &"hello world", 0) < 0);
+    check(c, &"keep-alive wire header",
+        server_find_substring(&head_wire,
+            &"Connection: keep-alive", 0) >= 0);
+
+    // Query/form/cookie/auth parsing.
+    let form_req = make_req(&"POST", &"/submit",
+        &"tag=a&tag=b+c&x=1", &"name=ibrahim&tag=x&tag=y",
+        &"Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\nCookie: session=abc123; theme=\"dark\"; empty=\r\nAuthorization: Basic dXNlcjpwYXNz\r\n");
+    let tags = server_query_params(&form_req, &"tag");
+    check_int(c, &"query repeated count", tags.len(), 2);
+    check_str(c, &"query plus decoded", &tags[1], &"b c");
+    check_str(c, &"form param", &server_form_param(&form_req,
+        &"name"), &"ibrahim");
+    check_int(c, &"form repeated count",
+        server_form_params(&form_req, &"tag").len(), 2);
+    let json_req = make_req(&"POST", &"/submit", &"",
+        &"name=x", &"Content-Type: application/json\r\n");
+    check_str(c, &"form ignored for json body",
+        &server_form_param(&json_req, &"name"), &"");
+    check_str(c, &"cookie value",
+        &server_cookie(&form_req, &"session"), &"abc123");
+    check_str(c, &"cookie quoted value",
+        &server_cookie(&form_req, &"theme"), &"dark");
+    check_str(c, &"cookie missing",
+        &server_cookie(&form_req, &"nope"), &"");
+    let auth = server_basic_auth(&form_req);
+    check(c, &"basic auth ok", auth.ok);
+    check_str(c, &"basic auth user", &auth.username, &"user");
+    check_str(c, &"basic auth password", &auth.password, &"pass");
+    let bearer_req = make_req(&"GET", &"/", &"", &"",
+        &"Authorization: bearer tok-123\r\n");
+    check_str(c, &"bearer token",
+        &server_bearer_token(&bearer_req), &"tok-123");
+    check(c, &"basic auth absent not ok",
+        !server_basic_auth(&bearer_req).ok);
+    check_str(c, &"url encode",
+        &server_url_encode(&"a b&c/d~e"), &"a%20b%26c%2Fd~e");
+    check_str(c, &"percent decode keeps plus",
+        &server_percent_decode(&"a+b%20c"), &"a+b c");
+
+    // Multipart upload parsing.
+    let boundary_body = "--BOUNDARY\r\n"
+        + "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+        + "Hello\r\n"
+        + "--BOUNDARY\r\n"
+        + "Content-Disposition: form-data; name=\"file\"; "
+        + "filename=\"a.txt\"\r\n"
+        + "Content-Type: text/plain\r\n\r\n"
+        + "file-contents\r\n"
+        + "--BOUNDARY--\r\n";
+    let upload_req = make_req(&"POST", &"/upload", &"",
+        &boundary_body,
+        &"Content-Type: multipart/form-data; boundary=BOUNDARY\r\n");
+    let parsed = server_parse_multipart(&upload_req);
+    check(c, &"multipart ok", parsed.ok);
+    check_int(c, &"multipart parts", parsed.parts.len(), 2);
+    check_str(c, &"multipart field body",
+        &server_multipart_part(&parsed, &"title").body, &"Hello");
+    let file_part = server_multipart_part(&parsed, &"file");
+    check_str(c, &"multipart filename", &file_part.filename,
+        &"a.txt");
+    check_str(c, &"multipart file body", &file_part.body,
+        &"file-contents");
+    check_str(c, &"multipart missing part",
+        &server_multipart_part(&parsed, &"nope").name, &"");
+    let broken_req = make_req(&"POST", &"/upload", &"",
+        &("--BOUNDARY\r\nContent-Disposition: form-data; "
+        + "name=\"x\"\r\n\r\nnever closed"),
+        &"Content-Type: multipart/form-data; boundary=BOUNDARY\r\n");
+    check(c, &"multipart unclosed rejected",
+        !server_parse_multipart(&broken_req).ok);
+
+    // Static files (written under /tmp by this test).
+    check(c, &"write static fixture",
+        write_file(&"/tmp/yev_wave4_hello.txt",
+            &"static hello"));
+    let static_resp = server_static_file(&"/tmp",
+        &make_req(&"GET", &"/yev_wave4_hello.txt", &"", &"", &""));
+    check_int(c, &"static status", static_resp.status, 200);
+    check_str(c, &"static body", &static_resp.body,
+        &"static hello");
+    check_str(c, &"static mime", &static_resp.content_type,
+        &"text/plain; charset=utf-8");
+    let traversal = server_static_file(&"/tmp",
+        &make_req(&"GET", &"/%2e%2e/etc/passwd", &"", &"", &""));
+    check_int(c, &"static traversal rejected", traversal.status,
+        403);
+    let traversal2 = server_static_file(&"/tmp",
+        &make_req(&"GET", &"/../etc/passwd", &"", &"", &""));
+    check_int(c, &"static dotdot rejected", traversal2.status,
+        403);
+    let missing = server_static_file(&"/tmp",
+        &make_req(&"GET", &"/yev_wave4_missing_404.txt", &"",
+            &"", &""));
+    check_int(c, &"static missing 404", missing.status, 404);
+    let post_static = server_static_file(&"/tmp",
+        &make_req(&"POST", &"/yev_wave4_hello.txt", &"", &"",
+            &""));
+    check_int(c, &"static post 405", post_static.status, 405);
+    let etag = header_value(&static_resp, &"ETag");
+    check(c, &"static etag present", etag.len() > 0);
+    let conditional = server_static_file(&"/tmp",
+        &make_req(&"GET", &"/yev_wave4_hello.txt", &"", &"",
+            &("If-None-Match: " + etag + "\r\n")));
+    check_int(c, &"static conditional 304", conditional.status,
+        304);
+    let ranged = server_static_file(&"/tmp",
+        &make_req(&"GET", &"/yev_wave4_hello.txt", &"", &"",
+            &"Range: bytes=0-5\r\n"));
+    check_int(c, &"static range 206", ranged.status, 206);
+    check_str(c, &"static range body", &ranged.body, &"static");
+    check_str(c, &"mime html", &server_mime_type(&"index.HTML"),
+        &"text/html; charset=utf-8");
+    check_str(c, &"mime unknown",
+        &server_mime_type(&"data.bin"),
+        &"application/octet-stream");
+
+    // Helpers.
+    check_str(c, &"json escape",
+        &server_json_escape(&"a\"b\\c\nd"),
+        &"a\\\"b\\\\c\\nd");
+    check_str(c, &"sse event",
+        &server_sse_event(&"update", &"line1\nline2"),
+        &"event: update\ndata: line1\ndata: line2\n\n");
+    check_str(c, &"sse bad event name",
+        &server_sse_event(&"bad\nevent", &"x"), &"");
+    check_int(c, &"no content status",
+        server_no_content().status, 204);
+}
+
+fn main() -> Int {
+    var geo_checks = Checks { passed: 0, failed: 0 };
+    test_geo(&mut geo_checks);
+    print("geo checks: ");
+    print(geo_checks.passed);
+    print(" passed, ");
+    print(geo_checks.failed);
+    println(" failed");
+    var game_checks = Checks { passed: 0, failed: 0 };
+    test_game(&mut game_checks);
+    print("game checks: ");
+    print(game_checks.passed);
+    print(" passed, ");
+    print(game_checks.failed);
+    println(" failed");
+    var server_checks = Checks { passed: 0, failed: 0 };
+    test_server(&mut server_checks);
+    print("server checks: ");
+    print(server_checks.passed);
+    print(" passed, ");
+    print(server_checks.failed);
+    println(" failed");
+    if geo_checks.failed + game_checks.failed
+        + server_checks.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    println("CHECKS FAILED");
+    return 1;
+}

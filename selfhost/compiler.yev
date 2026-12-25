@@ -16,12 +16,23 @@
 // this file itself uses, so the compiler compiles its own source:
 //   - Top level: fn (up to 12 parameters, mutual recursion allowed:
 //     signatures are collected in a first pass), struct, enum with
-//     payloads, const with an Int/Bool/String literal value.
+//     payloads, const with an Int/Bool/String literal value,
+//     impl blocks (inherent and `impl Trait for Type`),
+//     trait/interface signature blocks, and class declarations
+//     (fields and methods in any order).
 //     fn main() -> Int is required; its value is the exit code.
 //   - Types: Int, Bool, String, Unit, List<T>, Option<T>,
-//     Result<T, E>, declared struct/enum types, and &T / &mut T
+//     Result<T, E>, declared struct/enum/class types, Self inside
+//     impl/trait/class methods, and &T / &mut T
 //     (borrows are erased: the value itself is passed; ownership
 //     and borrow checking are NOT done here, see checker.yev).
+//   - User-defined methods: `self: Self` / `&Self` / `&mut Self`
+//     receivers on struct/enum/class/Int/Bool/String/Unit owners,
+//     associated functions as `Type::name(args)`, contracts and
+//     eager generators on methods, trait conformance checked
+//     (missing/extra/mismatched methods, duplicate impls).
+//     `&mut self` on an immutable receiver is rejected, as is
+//     redefining a builtin String/Int method.
 //   - let/var with optional type annotation, assignment and
 //     compound assignment (+= -= *= /= %=) to variables, struct
 //     fields and list elements; shadowing in nested blocks.
@@ -81,9 +92,10 @@
 //     read_file, write_file, append_file, file_exists,
 //     remove_file, time_ms, sleep_ms, char_string, byte_string.
 // Not supported (each a clear subset error, never silent):
-// Float, closures, generics on user declarations,
-// impl/trait/interface/class, tuples, import, methods on user
-// types, spawn/channels, TCP builtins, type aliases, and the
+// Float (including `impl Float` and the other numeric-type
+// owners), closures, generics on user declarations, tuples,
+// import, spawn/channels, TCP builtins, type aliases, async
+// methods, and the
 // thread-backed language-wave features: `lazy generator fn`
 // (Generator<T>), `actor` declarations, CancelToken and the
 // cancellation builtins, `async fn`. Those need OS threads and
@@ -168,7 +180,29 @@ struct Ctx {
     in_ensures: Int,
     in_requires: Int,
     result_hidden: Int,
-    old_codes: List<String>
+    old_codes: List<String>,
+    fn_pborrow: List<Int>,
+    m_owner: List<Int>,
+    m_name: List<String>,
+    m_fn: List<Int>,
+    m_self: List<Int>,
+    m_trait: List<Int>,
+    tr_name: List<String>,
+    tr_off: List<Int>,
+    tr_cnt: List<Int>,
+    tm_name: List<String>,
+    tm_params: List<Int>,
+    tm_ret: List<Int>,
+    tm_poff: List<Int>,
+    tm_self: List<Int>,
+    imp_trait: List<Int>,
+    imp_owner: List<Int>,
+    imp_off: List<Int>,
+    imp_cnt: List<Int>,
+    imp_pos: List<Int>,
+    cur_owner: Int,
+    cur_owner_name: String,
+    cur_trait: Int
 }
 
 const K_EOF: Int = 0;
@@ -182,6 +216,10 @@ const TY_INT: Int = 0;
 const TY_BOOL: Int = 1;
 const TY_STRING: Int = 2;
 const TY_UNIT: Int = 3;
+// Placeholder type id for `Self` inside a trait signature,
+// substituted with the implementing type during conformance
+// checking. Never the type of a compiled value.
+const TY_SELF: Int = 4;
 
 fn dup(s: &String) -> String {
     return "" + s;
@@ -668,6 +706,7 @@ fn init_types(ctx: &mut Ctx) -> Unit {
     add_type(ctx, 0, 0, 0, &"Bool");
     add_type(ctx, 0, 0, 0, &"String");
     add_type(ctx, 0, 0, 0, &"Unit");
+    add_type(ctx, 6, 0, 0, &"Self");
 }
 
 fn composite_ty(ctx: &mut Ctx, kind: Int, aux1: Int, aux2: Int) -> Int {
@@ -694,6 +733,25 @@ fn result_ty(ctx: &mut Ctx, ok: Int, err: Int) -> Int {
     return composite_ty(ctx, 3, ok, err);
 }
 
+// Replaces the trait-signature Self placeholder with a concrete
+// implementing type, rebuilding composite types as needed.
+fn subst_self(ctx: &mut Ctx, ty: Int, owner: Int) -> Int {
+    if ty == TY_SELF {
+        return owner;
+    }
+    let kind: Int = ctx.tys_kind[ty];
+    if kind == 1 || kind == 2 {
+        return composite_ty(ctx, kind,
+                            subst_self(ctx, ctx.tys_aux1[ty], owner), 0);
+    }
+    if kind == 3 {
+        return composite_ty(ctx, kind,
+                            subst_self(ctx, ctx.tys_aux1[ty], owner),
+                            subst_self(ctx, ctx.tys_aux2[ty], owner));
+    }
+    return ty;
+}
+
 fn find_named_type(ctx: &mut Ctx, name: &String) -> Int {
     var i: Int = 0;
     while i < ctx.tys_kind.len() {
@@ -711,7 +769,7 @@ fn type_name(ctx: &mut Ctx, ty: Int) -> String {
         return "?";
     }
     let kind: Int = ctx.tys_kind[ty];
-    if kind == 0 || kind == 4 || kind == 5 {
+    if kind == 0 || kind == 4 || kind == 5 || kind == 6 {
         return dup(&ctx.tys_name[ty]);
     }
     if kind == 1 {
@@ -777,8 +835,22 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     if str_eq(&name, &"Unit") {
         return Res { text: "", pos: p, ty: TY_UNIT };
     }
-    if str_eq(&name, &"Float") {
-        return subset_die(src, pos, &"Float");
+    if str_eq(&name, &"Self") {
+        if ctx.cur_owner < 0 {
+            return die_res(src, pos,
+                &"`Self` is only valid inside an `impl` or `trait` block");
+        }
+        return Res { text: "", pos: p, ty: ctx.cur_owner };
+    }
+    if str_eq(&name, &"Float") || str_eq(&name, &"Float32")
+        || str_eq(&name, &"Int8") || str_eq(&name, &"Int16")
+        || str_eq(&name, &"Int32") || str_eq(&name, &"Byte")
+        || str_eq(&name, &"UInt16") || str_eq(&name, &"UInt32")
+        || str_eq(&name, &"UInt64") || str_eq(&name, &"Char") {
+        var what: String = "`";
+        what = what + &name;
+        what = what + "` (numeric types other than Int)";
+        return subset_die(src, pos, &what);
     }
     if str_eq(&name, &"Generator") {
         return subset_die(src, pos,
@@ -893,6 +965,97 @@ fn find_const(ctx: &mut Ctx, name: &String) -> Int {
     return 0 - 1;
 }
 
+fn find_trait(ctx: &mut Ctx, name: &String) -> Int {
+    var i: Int = 0;
+    while i < ctx.tr_name.len() {
+        if str_eq(&ctx.tr_name[i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Index into the method registry, or -1. One namespace per
+// owner: inherent and trait methods share it (Stage 0 rejects
+// a trait method that duplicates an inherent one).
+fn find_method(ctx: &mut Ctx, owner: Int, name: &String) -> Int {
+    var i: Int = 0;
+    while i < ctx.m_name.len() {
+        if ctx.m_owner[i] == owner && str_eq(&ctx.m_name[i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Owner type id for an `impl` header or `Type::name` path:
+// a declared struct/enum/class or Int/Bool/String/Unit.
+// -1 unknown, -2 a real YEV owner this subset cannot represent
+// (Float and the other numeric types, List/Option/Result/Task/
+// Channel/Generator/CancelToken, whose syntax or runtime is
+// outside the subset).
+fn owner_type(ctx: &mut Ctx, name: &String) -> Int {
+    if str_eq(name, &"Int") {
+        return TY_INT;
+    }
+    if str_eq(name, &"Bool") {
+        return TY_BOOL;
+    }
+    if str_eq(name, &"String") {
+        return TY_STRING;
+    }
+    if str_eq(name, &"Unit") {
+        return TY_UNIT;
+    }
+    if str_eq(name, &"Float") || str_eq(name, &"Float32")
+        || str_eq(name, &"Int8") || str_eq(name, &"Int16")
+        || str_eq(name, &"Int32") || str_eq(name, &"Byte")
+        || str_eq(name, &"UInt16") || str_eq(name, &"UInt32")
+        || str_eq(name, &"UInt64") || str_eq(name, &"Char")
+        || str_eq(name, &"List") || str_eq(name, &"Option")
+        || str_eq(name, &"Result") || str_eq(name, &"Task")
+        || str_eq(name, &"Channel") || str_eq(name, &"Generator")
+        || str_eq(name, &"CancelToken") || str_eq(name, &"Tuple")
+        || str_eq(name, &"Fn") {
+        return 0 - 2;
+    }
+    return find_named_type(ctx, name);
+}
+
+// Builtin methods a user impl may not redefine (Stage 0).
+fn is_builtin_method(owner_name: &String, name: &String) -> Bool {
+    if str_eq(owner_name, &"String") {
+        return str_eq(name, &"len") || str_eq(name, &"byte_at")
+            || str_eq(name, &"slice") || str_eq(name, &"contains")
+            || str_eq(name, &"starts_with")
+            || str_eq(name, &"ends_with") || str_eq(name, &"trim")
+            || str_eq(name, &"upper") || str_eq(name, &"lower")
+            || str_eq(name, &"repeat") || str_eq(name, &"is_empty");
+    }
+    if str_eq(owner_name, &"Int") {
+        return str_eq(name, &"abs") || str_eq(name, &"min")
+            || str_eq(name, &"max") || str_eq(name, &"wrapping_add")
+            || str_eq(name, &"wrapping_sub")
+            || str_eq(name, &"wrapping_mul")
+            || str_eq(name, &"wrapping_neg")
+            || str_eq(name, &"saturating_add")
+            || str_eq(name, &"saturating_sub")
+            || str_eq(name, &"saturating_mul")
+            || str_eq(name, &"checked_add")
+            || str_eq(name, &"checked_sub")
+            || str_eq(name, &"checked_mul")
+            || str_eq(name, &"checked_div")
+            || str_eq(name, &"checked_rem")
+            || str_eq(name, &"checked_neg")
+            || str_eq(name, &"is_nan")
+            || str_eq(name, &"is_infinite")
+            || str_eq(name, &"is_finite");
+    }
+    return false;
+}
+
 fn new_label(ctx: &mut Ctx) -> Int {
     ctx.label = ctx.label + 1;
     return ctx.label;
@@ -934,8 +1097,62 @@ fn fn_label(name: &String) -> String {
     if str_eq(name, &"main") {
         return "main";
     }
+    // Methods are registered as `Owner::name`; `::` is not a
+    // valid assembly label character, and no user identifier
+    // contains it, so mangling it cannot collide.
     var out: String = "yev_user_";
-    out = out + name;
+    var i: Int = 0;
+    while i < name.len() {
+        if name.byte_at(i) == 58 && i + 1 < name.len()
+            && name.byte_at(i + 1) == 58 {
+            out = out + "__";
+            i = i + 2;
+        } else {
+            out = out + name.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Call sequence for arguments already pushed left to right:
+// load the first six into registers, reverse the remaining
+// stack slots so argument 6 sits at [rsp] (System V), call,
+// and drop the pushed arguments.
+fn emit_call(label: &String, argc: Int) -> String {
+    var out: String = "";
+    var j: Int = 0;
+    while j < argc && j < 6 {
+        out = out + "    mov ";
+        out = out + reg_name(j);
+        out = out + ", [rsp + ";
+        out = out + int_to_string((argc - 1 - j) * 8);
+        out = out + "]\n";
+        j = j + 1;
+    }
+    var lo: Int = 6;
+    var hi: Int = argc - 1;
+    while lo < hi {
+        out = out + "    mov r10, [rsp + ";
+        out = out + int_to_string((argc - 1 - lo) * 8);
+        out = out + "]\n    mov r11, [rsp + ";
+        out = out + int_to_string((argc - 1 - hi) * 8);
+        out = out + "]\n    mov [rsp + ";
+        out = out + int_to_string((argc - 1 - lo) * 8);
+        out = out + "], r11\n    mov [rsp + ";
+        out = out + int_to_string((argc - 1 - hi) * 8);
+        out = out + "], r10\n";
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    out = out + "    call ";
+    out = out + label;
+    out = out + "\n";
+    if argc > 0 {
+        out = out + "    add rsp, ";
+        out = out + int_to_string(argc * 8);
+        out = out + "\n";
+    }
     return out;
 }
 
@@ -1664,7 +1881,8 @@ fn join_texts(parts: &List<String>) -> String {
 fn check_new_name(ctx: &mut Ctx, src: &String, pos: Int,
                   name: &String) -> Unit {
     if find_fn(ctx, name) >= 0 || find_const(ctx, name) >= 0
-        || find_named_type(ctx, name) >= 0 {
+        || find_named_type(ctx, name) >= 0
+        || find_trait(ctx, name) >= 0 {
         var msg: String = "duplicate declaration `";
         msg = msg + name;
         msg = msg + "`";
@@ -2026,17 +2244,24 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
         } else if at_text(ctx, src, p, &"import") {
             subset_die(src, p, &"import");
             p = p + 1;
-        } else if at_text(ctx, src, p, &"impl") || at_text(ctx, src, p, &"trait")
-            || at_text(ctx, src, p, &"interface") || at_text(ctx, src, p, &"class")
-            || at_text(ctx, src, p, &"type") {
-            let tok: Tok = peek(ctx, src, p);
-            var what: String = "`";
-            what = what + &tok.text;
-            what = what + "` declarations";
-            subset_die(src, p, &what);
+        } else if at_text(ctx, src, p, &"impl") {
+            p = prescan_impl(ctx, src, p, mode);
+        } else if at_text(ctx, src, p, &"trait")
+            || at_text(ctx, src, p, &"interface") {
+            p = prescan_trait(ctx, src, p, mode);
+        } else if at_word(ctx, src, p, &"abstract")
+            || at_word(ctx, src, p, &"final")
+            || at_word(ctx, src, p, &"sealed") {
+            subset_die(src, p, &"class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility); build with Stage 0");
+            p = p + 1;
+        } else if at_text(ctx, src, p, &"class") {
+            p = prescan_class(ctx, src, p, mode);
+        } else if at_text(ctx, src, p, &"type") {
+            subset_die(src, p, &"`type` alias declarations");
             p = p + 1;
         } else {
-            expected_die(ctx, src, p, &"`fn`, `struct`, `enum` or `const`");
+            expected_die(ctx, src, p,
+                &"`fn`, `struct`, `enum`, `const`, `impl`, `trait` or `class`");
             p = p + 1;
         }
     }
@@ -2044,6 +2269,10 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
 
 fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     var p: Int = pos;
+    if at_word(ctx, src, p, &"async") {
+        subset_die(src, pos,
+            &"`async fn` (async calls run on OS threads; build with Stage 0)");
+    }
     var gen: Int = 0;
     let gen_end: Int = eat_word(ctx, src, p, &"generator");
     if gen_end != p {
@@ -2062,6 +2291,10 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     }
     if mode == 0 {
         p = skip_balanced(ctx, src, p, &"(", &")");
+        if at_word(ctx, src, p, &"async") {
+            subset_die(src, pos,
+                &"`async fn` (async calls run on OS threads; build with Stage 0)");
+        }
         let arrow_end0: Int = eat(ctx, src, p, &"->");
         if arrow_end0 != p {
             p = skip_type_tokens(ctx, src, arrow_end0);
@@ -2069,17 +2302,34 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         p = skip_contract_clauses(ctx, src, p);
         return skip_balanced(ctx, src, p, &"{", &"}");
     }
-    check_new_name(ctx, src, pos, &name_r.text);
     var param_tys: List<Int> = [];
+    var param_borrows: List<Int> = [];
+    var self_kind: Int = 0;
     p = expect(ctx, src, p, &"(");
     if !at_text(ctx, src, p, &")") {
         var more: Bool = true;
         while more {
             var param_r: Res = expect_ident(ctx, src, p);
             p = expect(ctx, src, param_r.pos, &":");
+            var borrow: Int = 0;
+            if at_text(ctx, src, p, &"&") {
+                borrow = if type_is_mut_borrow(ctx, src, p) { 2 } else { 1 };
+            }
             var ty_r: Res = parse_type(ctx, src, p);
             p = ty_r.pos;
+            if str_eq(&param_r.text, &"self") && ctx.cur_owner >= 0 {
+                if param_tys.len() > 0 {
+                    die_int(src, pos,
+                        &"`self` must be the first parameter");
+                }
+                if ty_r.ty != ctx.cur_owner {
+                    die_int(src, pos,
+                        &"`self` must be typed `Self`, `&Self` or `&mut Self`");
+                }
+                self_kind = borrow + 1;
+            }
             param_tys.push(ty_r.ty);
+            param_borrows.push(borrow);
             let comma_end: Int = eat(ctx, src, p, &",");
             if comma_end == p {
                 more = false;
@@ -2092,6 +2342,10 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         }
     }
     p = expect(ctx, src, p, &")");
+    if at_word(ctx, src, p, &"async") {
+        subset_die(src, pos,
+            &"`async fn` (async calls run on OS threads; build with Stage 0)");
+    }
     if param_tys.len() > 12 {
         subset_die(src, pos, &"more than 12 parameters");
     }
@@ -2110,26 +2364,63 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
         // function itself returns List<elem>.
         ret_ty = list_ty(ctx, ret_ty);
     }
+    // Methods register in the same function table under the
+    // mangled name `Owner::name` (no user identifier contains
+    // `::`), plus a method-registry entry for dispatch. One
+    // method namespace per owner across inherent/trait/class.
+    var reg_name: String = dup(&name_r.text);
+    if ctx.cur_owner >= 0 {
+        if find_method(ctx, ctx.cur_owner, &name_r.text) >= 0 {
+            var dup_msg: String = "duplicate method `";
+            dup_msg = dup_msg + &ctx.cur_owner_name;
+            dup_msg = dup_msg + "::";
+            dup_msg = dup_msg + &name_r.text;
+            dup_msg = dup_msg + "`";
+            die_int(src, pos, &dup_msg);
+        }
+        if is_builtin_method(&ctx.cur_owner_name, &name_r.text) {
+            var bi_msg: String = "method `";
+            bi_msg = bi_msg + &name_r.text;
+            bi_msg = bi_msg + "` is a builtin of `";
+            bi_msg = bi_msg + &ctx.cur_owner_name;
+            bi_msg = bi_msg + "` and cannot be redefined";
+            die_int(src, pos, &bi_msg);
+        }
+        reg_name = dup(&ctx.cur_owner_name);
+        reg_name = reg_name + "::";
+        reg_name = reg_name + &name_r.text;
+    } else {
+        check_new_name(ctx, src, pos, &name_r.text);
+    }
     let poff: Int = ctx.ptys.len();
     var i: Int = 0;
     while i < param_tys.len() {
         ctx.ptys.push(param_tys[i]);
+        ctx.fn_pborrow.push(param_borrows[i]);
         i = i + 1;
     }
+    let fn_idx: Int = ctx.fn_count;
     if ctx.fn_count < ctx.fns.len() {
-        ctx.fns[ctx.fn_count] = dup(&name_r.text);
+        ctx.fns[ctx.fn_count] = dup(&reg_name);
         ctx.fn_params[ctx.fn_count] = param_tys.len();
         ctx.fn_ret[ctx.fn_count] = ret_ty;
         ctx.fn_poff[ctx.fn_count] = poff;
         ctx.fn_gen[ctx.fn_count] = gen;
     } else {
-        ctx.fns.push(dup(&name_r.text));
+        ctx.fns.push(dup(&reg_name));
         ctx.fn_params.push(param_tys.len());
         ctx.fn_ret.push(ret_ty);
         ctx.fn_poff.push(poff);
         ctx.fn_gen.push(gen);
     }
     ctx.fn_count = ctx.fn_count + 1;
+    if ctx.cur_owner >= 0 {
+        ctx.m_owner.push(ctx.cur_owner);
+        ctx.m_name.push(dup(&name_r.text));
+        ctx.m_fn.push(fn_idx);
+        ctx.m_self.push(self_kind);
+        ctx.m_trait.push(ctx.cur_trait);
+    }
     p = skip_contract_clauses(ctx, src, p);
     return skip_balanced(ctx, src, p, &"{", &"}");
 }
@@ -2284,12 +2575,382 @@ fn prescan_const(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     return p;
 }
 
+
+// trait/interface: signature blocks only (Stage 0 has no
+// default method bodies). Mode 0 registers the name so an
+// `impl Trait for Type` may precede the declaration; mode 1
+// records the signatures with Self as the TY_SELF placeholder.
+fn prescan_trait(ctx: &mut Ctx, src: &String, pos: Int,
+                 mode: Int) -> Int {
+    var p: Int = peek(ctx, src, pos).end;
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    if at_text(ctx, src, p, &"<") {
+        subset_die(src, pos, &"generic traits");
+    }
+    if mode == 0 {
+        check_new_name(ctx, src, pos, &name_r.text);
+        ctx.tr_name.push(dup(&name_r.text));
+        ctx.tr_off.push(0);
+        ctx.tr_cnt.push(0);
+        return skip_balanced(ctx, src, p, &"{", &"}");
+    }
+    let trait_idx: Int = find_trait(ctx, &name_r.text);
+    ctx.tr_off[trait_idx] = ctx.tm_name.len();
+    var count: Int = 0;
+    p = expect(ctx, src, p, &"{");
+    ctx.cur_owner = TY_SELF;
+    ctx.cur_owner_name = "Self";
+    while !at_text(ctx, src, p, &"}") {
+        if at_word(ctx, src, p, &"async") {
+            subset_die(src, p,
+                &"`async fn` (async calls run on OS threads; build with Stage 0)");
+        }
+        p = expect(ctx, src, p, &"fn");
+        var meth_r: Res = expect_ident(ctx, src, p);
+        p = meth_r.pos;
+        if at_text(ctx, src, p, &"<") {
+            die_int(src, pos, &"generic methods are not supported");
+        }
+        var i: Int = 0;
+        while i < count {
+            if str_eq(&ctx.tm_name[ctx.tr_off[trait_idx] + i],
+                      &meth_r.text) {
+                var dup_msg: String = "duplicate trait method `";
+                dup_msg = dup_msg + &meth_r.text;
+                dup_msg = dup_msg + "`";
+                die_int(src, pos, &dup_msg);
+            }
+            i = i + 1;
+        }
+        var param_tys: List<Int> = [];
+        var param_borrows: List<Int> = [];
+        var self_kind: Int = 0;
+        p = expect(ctx, src, p, &"(");
+        if !at_text(ctx, src, p, &")") {
+            var more: Bool = true;
+            while more {
+                var param_r: Res = expect_ident(ctx, src, p);
+                p = expect(ctx, src, param_r.pos, &":");
+                var borrow: Int = 0;
+                if at_text(ctx, src, p, &"&") {
+                    borrow = if type_is_mut_borrow(ctx, src, p) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                var ty_r: Res = parse_type(ctx, src, p);
+                p = ty_r.pos;
+                if str_eq(&param_r.text, &"self") {
+                    if param_tys.len() > 0 {
+                        die_int(src, pos,
+                            &"`self` must be the first parameter");
+                    }
+                    if ty_r.ty != TY_SELF {
+                        die_int(src, pos,
+                            &"`self` must be typed `Self`, `&Self` or `&mut Self`");
+                    }
+                    self_kind = borrow + 1;
+                }
+                param_tys.push(ty_r.ty);
+                param_borrows.push(borrow);
+                let comma_end: Int = eat(ctx, src, p, &",");
+                if comma_end == p {
+                    more = false;
+                } else {
+                    p = comma_end;
+                    if at_text(ctx, src, p, &")") {
+                        more = false;
+                    }
+                }
+            }
+        }
+        p = expect(ctx, src, p, &")");
+        if param_tys.len() > 12 {
+            subset_die(src, pos, &"more than 12 parameters");
+        }
+        var ret_ty: Int = TY_UNIT;
+        let arrow_end: Int = eat(ctx, src, p, &"->");
+        if arrow_end != p {
+            var ret_r: Res = parse_type(ctx, src, arrow_end);
+            p = ret_r.pos;
+            ret_ty = ret_r.ty;
+        }
+        p = expect(ctx, src, p, &";");
+        let poff: Int = ctx.ptys.len();
+        i = 0;
+        while i < param_tys.len() {
+            ctx.ptys.push(param_tys[i]);
+            ctx.fn_pborrow.push(param_borrows[i]);
+            i = i + 1;
+        }
+        ctx.tm_name.push(dup(&meth_r.text));
+        ctx.tm_params.push(param_tys.len());
+        ctx.tm_ret.push(ret_ty);
+        ctx.tm_poff.push(poff);
+        ctx.tm_self.push(self_kind);
+        count = count + 1;
+    }
+    ctx.cur_owner = 0 - 1;
+    ctx.cur_owner_name = "";
+    ctx.tr_cnt[trait_idx] = count;
+    return expect(ctx, src, p, &"}");
+}
+
+// class: a struct-like type whose body interleaves fields and
+// methods. Field order among fields is the layout order, as
+// with struct; methods register like an inherent impl.
+fn prescan_class(ctx: &mut Ctx, src: &String, pos: Int,
+                 mode: Int) -> Int {
+    var p: Int = expect(ctx, src, pos, &"class");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    if at_word(ctx, src, p, &"extends")
+        || at_word(ctx, src, p, &"implements") {
+        subset_die(src, pos, &"class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility); build with Stage 0");
+    }
+    if at_text(ctx, src, p, &"<") {
+        subset_die(src, pos, &"generic classes");
+    }
+    if mode == 0 {
+        check_new_name(ctx, src, pos, &name_r.text);
+        add_type(ctx, 4, 0, 0, &name_r.text);
+        return skip_balanced(ctx, src, p, &"{", &"}");
+    }
+    let ty: Int = find_named_type(ctx, &name_r.text);
+    ctx.tys_off[ty] = ctx.fld_name.len();
+    var count: Int = 0;
+    p = expect(ctx, src, p, &"{");
+    while !at_text(ctx, src, p, &"}") {
+        if at_word(ctx, src, p, &"pub")
+            || at_word(ctx, src, p, &"protected")
+            || at_word(ctx, src, p, &"private")
+            || at_word(ctx, src, p, &"abstract")
+            || at_word(ctx, src, p, &"final")
+            || at_word(ctx, src, p, &"override") {
+            subset_die(src, p, &"class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility); build with Stage 0");
+        }
+        if at_text(ctx, src, p, &"fn")
+            || at_word(ctx, src, p, &"generator")
+            || at_word(ctx, src, p, &"async") {
+            ctx.cur_owner = ty;
+            ctx.cur_owner_name = dup(&name_r.text);
+            ctx.cur_trait = 0 - 1;
+            p = prescan_fn(ctx, src, p, 1);
+            ctx.cur_owner = 0 - 1;
+            ctx.cur_owner_name = "";
+        } else {
+            var field_r: Res = expect_ident(ctx, src, p);
+            p = expect(ctx, src, field_r.pos, &":");
+            var ty_r: Res = parse_type(ctx, src, p);
+            p = ty_r.pos;
+            var i: Int = 0;
+            while i < count {
+                if str_eq(&ctx.fld_name[ctx.tys_off[ty] + i],
+                          &field_r.text) {
+                    var dup_msg: String = "duplicate field `";
+                    dup_msg = dup_msg + &field_r.text;
+                    dup_msg = dup_msg + "`";
+                    die_int(src, pos, &dup_msg);
+                }
+                i = i + 1;
+            }
+            ctx.fld_name.push(dup(&field_r.text));
+            ctx.fld_ty.push(ty_r.ty);
+            count = count + 1;
+            p = eat(ctx, src, p, &",");
+        }
+    }
+    ctx.tys_cnt[ty] = count;
+    return expect(ctx, src, p, &"}");
+}
+
+// impl Type { ... } / impl Trait for Type { ... }. Mode 0
+// skips the body (owner/trait names may not be registered
+// yet); mode 1 resolves both and registers every method.
+fn prescan_impl(ctx: &mut Ctx, src: &String, pos: Int,
+                mode: Int) -> Int {
+    var p: Int = expect(ctx, src, pos, &"impl");
+    var first_r: Res = expect_ident(ctx, src, p);
+    p = first_r.pos;
+    var trait_name: String = "";
+    var owner_name: String = dup(&first_r.text);
+    let for_end: Int = eat_word(ctx, src, p, &"for");
+    if for_end != p {
+        trait_name = dup(&first_r.text);
+        var owner_r: Res = expect_ident(ctx, src, for_end);
+        p = owner_r.pos;
+        owner_name = dup(&owner_r.text);
+    }
+    if mode == 0 {
+        return skip_balanced(ctx, src, p, &"{", &"}");
+    }
+    let owner: Int = owner_type(ctx, &owner_name);
+    if owner == 0 - 2 {
+        var what: String = "`impl ";
+        what = what + &owner_name;
+        what = what + "` (this owner type is outside the subset)";
+        subset_die(src, pos, &what);
+    }
+    if owner < 0 {
+        var msg: String = "unknown type `";
+        msg = msg + &owner_name;
+        msg = msg + "` in `impl`";
+        die_int(src, pos, &msg);
+    }
+    var trait_idx: Int = 0 - 1;
+    if trait_name.len() > 0 {
+        trait_idx = find_trait(ctx, &trait_name);
+        if trait_idx < 0 {
+            var msg: String = "unknown trait `";
+            msg = msg + &trait_name;
+            msg = msg + "`";
+            die_int(src, pos, &msg);
+        }
+    }
+    let imp_idx: Int = ctx.imp_trait.len();
+    ctx.imp_trait.push(trait_idx);
+    ctx.imp_owner.push(owner);
+    ctx.imp_off.push(ctx.m_name.len());
+    ctx.imp_cnt.push(0);
+    ctx.imp_pos.push(pos);
+    p = expect(ctx, src, p, &"{");
+    ctx.cur_owner = owner;
+    ctx.cur_owner_name = dup(&owner_name);
+    ctx.cur_trait = trait_idx;
+    var count: Int = 0;
+    while !at_text(ctx, src, p, &"}") {
+        p = prescan_fn(ctx, src, p, 1);
+        count = count + 1;
+    }
+    ctx.cur_owner = 0 - 1;
+    ctx.cur_owner_name = "";
+    ctx.cur_trait = 0 - 1;
+    ctx.imp_cnt[imp_idx] = count;
+    return expect(ctx, src, p, &"}");
+}
+
+// Trait conformance, after every declaration is registered
+// (an impl may precede its trait): one impl per trait+owner,
+// every trait method present with a matching signature
+// (receiver kind, parameter types and borrows, return type,
+// Self substituted), and no method the trait does not declare.
+fn validate_impls(ctx: &mut Ctx, src: &String) -> Unit {
+    var b: Int = 0;
+    while b < ctx.imp_trait.len() {
+        let trait_idx: Int = ctx.imp_trait[b];
+        if trait_idx >= 0 {
+            let owner: Int = ctx.imp_owner[b];
+            var earlier: Int = 0;
+            while earlier < b {
+                if ctx.imp_trait[earlier] == trait_idx
+                    && ctx.imp_owner[earlier] == owner {
+                    var dup_msg: String = "duplicate `impl ";
+                    dup_msg = dup_msg + &ctx.tr_name[trait_idx];
+                    dup_msg = dup_msg + " for ";
+                    dup_msg = dup_msg + type_name(ctx, owner);
+                    dup_msg = dup_msg + "`";
+                    die_int(src, ctx.imp_pos[b], &dup_msg);
+                }
+                earlier = earlier + 1;
+            }
+            var t: Int = 0;
+            while t < ctx.tr_cnt[trait_idx] {
+                let tm: Int = ctx.tr_off[trait_idx] + t;
+                var found: Int = 0 - 1;
+                var m: Int = 0;
+                while m < ctx.imp_cnt[b] {
+                    let mi: Int = ctx.imp_off[b] + m;
+                    if str_eq(&ctx.m_name[mi], &ctx.tm_name[tm]) {
+                        found = mi;
+                    }
+                    m = m + 1;
+                }
+                if found < 0 {
+                    var miss_msg: String = "impl ";
+                    miss_msg = miss_msg + &ctx.tr_name[trait_idx];
+                    miss_msg = miss_msg + " for ";
+                    miss_msg = miss_msg + type_name(ctx, owner);
+                    miss_msg = miss_msg + " is missing method `";
+                    miss_msg = miss_msg + &ctx.tm_name[tm];
+                    miss_msg = miss_msg + "`";
+                    die_int(src, ctx.imp_pos[b], &miss_msg);
+                }
+                let fn_idx: Int = ctx.m_fn[found];
+                var mismatch: Bool = false;
+                if ctx.m_self[found] != ctx.tm_self[tm] {
+                    mismatch = true;
+                }
+                if ctx.fn_params[fn_idx] != ctx.tm_params[tm] {
+                    mismatch = true;
+                }
+                if subst_self(ctx, ctx.tm_ret[tm], owner)
+                    != ctx.fn_ret[fn_idx] {
+                    mismatch = true;
+                }
+                if !mismatch {
+                    var i: Int = 0;
+                    while i < ctx.tm_params[tm] {
+                        let want_ty: Int = subst_self(
+                            ctx, ctx.ptys[ctx.tm_poff[tm] + i], owner);
+                        if want_ty
+                            != ctx.ptys[ctx.fn_poff[fn_idx] + i] {
+                            mismatch = true;
+                        }
+                        if ctx.fn_pborrow[ctx.tm_poff[tm] + i]
+                            != ctx.fn_pborrow[ctx.fn_poff[fn_idx] + i] {
+                            mismatch = true;
+                        }
+                        i = i + 1;
+                    }
+                }
+                if mismatch {
+                    var sig_msg: String = "method `";
+                    sig_msg = sig_msg + &ctx.tm_name[tm];
+                    sig_msg = sig_msg + "` does not match trait `";
+                    sig_msg = sig_msg + &ctx.tr_name[trait_idx];
+                    sig_msg = sig_msg + "`";
+                    die_int(src, ctx.imp_pos[b], &sig_msg);
+                }
+                t = t + 1;
+            }
+            var m2: Int = 0;
+            while m2 < ctx.imp_cnt[b] {
+                let mi2: Int = ctx.imp_off[b] + m2;
+                var declared: Bool = false;
+                var t2: Int = 0;
+                while t2 < ctx.tr_cnt[trait_idx] {
+                    if str_eq(&ctx.tm_name[ctx.tr_off[trait_idx] + t2],
+                              &ctx.m_name[mi2]) {
+                        declared = true;
+                    }
+                    t2 = t2 + 1;
+                }
+                if !declared {
+                    var extra_msg: String = "method `";
+                    extra_msg = extra_msg + &ctx.m_name[mi2];
+                    extra_msg = extra_msg + "` is not declared in trait `";
+                    extra_msg = extra_msg + &ctx.tr_name[trait_idx];
+                    extra_msg = extra_msg + "`; put it in an inherent `impl ";
+                    extra_msg = extra_msg + type_name(ctx, owner);
+                    extra_msg = extra_msg + "` block";
+                    die_int(src, ctx.imp_pos[b], &extra_msg);
+                }
+                m2 = m2 + 1;
+            }
+        }
+        b = b + 1;
+    }
+}
+
 // ---------- program and functions ----------
 
 fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     init_types(ctx);
     prescan(ctx, src, 0);
     prescan(ctx, src, 1);
+    validate_impls(ctx, src);
     let main_idx: Int = find_fn(ctx, &"main");
     if main_idx < 0 {
         return die_res(src, pos, &"missing `fn main() -> Int`");
@@ -2307,12 +2968,26 @@ fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     parts.push("    mov rax, 60\n    syscall\n");
     while !at_kind(ctx, src, p, K_EOF) {
         p = eat(ctx, src, p, &"pub");
+        ctx.cur_owner = 0 - 1;
+        ctx.cur_owner_name = "";
+        ctx.cur_trait = 0 - 1;
         if at_text(ctx, src, p, &"fn")
             || at_word(ctx, src, p, &"generator") {
             var fn_r: Res = compile_fn(ctx, src, p);
             p = fn_r.pos;
             parts.push(fn_r.text);
-        } else if at_text(ctx, src, p, &"struct") || at_text(ctx, src, p, &"enum") {
+        } else if at_text(ctx, src, p, &"impl") {
+            var impl_r: Res = compile_impl(ctx, src, p);
+            p = impl_r.pos;
+            parts.push(impl_r.text);
+        } else if at_text(ctx, src, p, &"class") {
+            var class_r: Res = compile_class(ctx, src, p);
+            p = class_r.pos;
+            parts.push(class_r.text);
+        } else if at_text(ctx, src, p, &"struct")
+            || at_text(ctx, src, p, &"enum")
+            || at_text(ctx, src, p, &"trait")
+            || at_text(ctx, src, p, &"interface") {
             let kw: Tok = peek(ctx, src, p);
             p = kw.end;
             var name_r: Res = expect_ident(ctx, src, p);
@@ -2452,6 +3127,63 @@ fn clause_check_code(ctx: &mut Ctx, src: &String, clause_pos: Int,
     return out;
 }
 
+// Compiles every method body in an impl block; signatures
+// were registered by prescan_impl.
+fn compile_impl(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"impl");
+    var first_r: Res = expect_ident(ctx, src, p);
+    p = first_r.pos;
+    var owner_name: String = dup(&first_r.text);
+    let for_end: Int = eat_word(ctx, src, p, &"for");
+    if for_end != p {
+        var owner_r: Res = expect_ident(ctx, src, for_end);
+        p = owner_r.pos;
+        owner_name = dup(&owner_r.text);
+    }
+    ctx.cur_owner = owner_type(ctx, &owner_name);
+    ctx.cur_owner_name = dup(&owner_name);
+    p = expect(ctx, src, p, &"{");
+    var parts: List<String> = [];
+    while !at_text(ctx, src, p, &"}") {
+        var fn_r: Res = compile_fn(ctx, src, p);
+        p = fn_r.pos;
+        parts.push(fn_r.text);
+    }
+    p = expect(ctx, src, p, &"}");
+    ctx.cur_owner = 0 - 1;
+    ctx.cur_owner_name = "";
+    return Res { text: join_texts(&parts), pos: p, ty: TY_UNIT };
+}
+
+// Compiles the method bodies in a class; fields were
+// registered by prescan_class and are skipped here.
+fn compile_class(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var p: Int = expect(ctx, src, pos, &"class");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = expect(ctx, src, name_r.pos, &"{");
+    var parts: List<String> = [];
+    while !at_text(ctx, src, p, &"}") {
+        if at_text(ctx, src, p, &"fn")
+            || at_word(ctx, src, p, &"generator")
+            || at_word(ctx, src, p, &"async") {
+            ctx.cur_owner = find_named_type(ctx, &name_r.text);
+            ctx.cur_owner_name = dup(&name_r.text);
+            var fn_r: Res = compile_fn(ctx, src, p);
+            p = fn_r.pos;
+            parts.push(fn_r.text);
+            ctx.cur_owner = 0 - 1;
+            ctx.cur_owner_name = "";
+        } else {
+            var field_r: Res = expect_ident(ctx, src, p);
+            p = expect(ctx, src, field_r.pos, &":");
+            p = skip_type_tokens(ctx, src, p);
+            p = eat(ctx, src, p, &",");
+        }
+    }
+    p = expect(ctx, src, p, &"}");
+    return Res { text: join_texts(&parts), pos: p, ty: TY_UNIT };
+}
+
 fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var p: Int = pos;
     var gen: Int = 0;
@@ -2463,7 +3195,18 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     p = expect(ctx, src, p, &"fn");
     var name_r: Res = expect_ident(ctx, src, p);
     p = name_r.pos;
-    let fn_idx: Int = find_fn(ctx, &name_r.text);
+    var display_name: String = dup(&name_r.text);
+    var fn_idx: Int = 0 - 1;
+    if ctx.cur_owner >= 0 {
+        display_name = dup(&ctx.cur_owner_name);
+        display_name = display_name + "::";
+        display_name = display_name + &name_r.text;
+        let meth_idx: Int = find_method(ctx, ctx.cur_owner,
+                                        &name_r.text);
+        fn_idx = ctx.m_fn[meth_idx];
+    } else {
+        fn_idx = find_fn(ctx, &name_r.text);
+    }
     let ret_ty: Int = ctx.fn_ret[fn_idx];
     let poff: Int = ctx.fn_poff[fn_idx];
     var param_names: List<String> = [];
@@ -2502,7 +3245,7 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     ctx.cur_ret = ret_ty;
     ctx.cur_brk = 0;
     ctx.cur_cont = 0;
-    ctx.cur_fn_name = dup(&name_r.text);
+    ctx.cur_fn_name = dup(&display_name);
     ctx.in_ensures = 0;
     ctx.in_requires = 0;
     ctx.result_hidden = 0;
@@ -2634,7 +3377,7 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         check_ty(ctx, src, pos, body_r.ty, ret_ty, &"function tail value");
     }
     let frame: Int = ((ctx.max_slot * 8 + 15) / 16) * 16;
-    var out: String = fn_label(&name_r.text);
+    var out: String = fn_label(&display_name);
     out = out + ":\n    push rbp\n    mov rbp, rsp\n";
     out = out + "    sub rsp, ";
     out = out + int_to_string(frame);
@@ -4393,10 +5136,16 @@ fn compile_unary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         return Res { text: out, pos: inner_end, ty: TY_INT };
     }
     if at_text(ctx, src, pos, &"&") {
-        // Borrow: erased, the value itself is passed.
+        // Borrow: erased, the value itself is passed. A shared
+        // borrow still bars mutating methods on the result:
+        // recv_var -2 marks that for compile_postfix.
         var p: Int = expect(ctx, src, pos, &"&");
-        p = eat(ctx, src, p, &"mut");
-        return compile_unary(ctx, src, p);
+        let mut_end: Int = eat(ctx, src, p, &"mut");
+        var inner: Res = compile_unary(ctx, src, mut_end);
+        if mut_end == p {
+            ctx.recv_var = 0 - 2;
+        }
+        return inner;
     }
     var primary: Res = compile_primary(ctx, src, pos);
     return compile_postfix(ctx, src, primary);
@@ -4478,6 +5227,7 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
             if at_text(ctx, src, after_name, &"(") {
                 result = compile_method(ctx, src, result, &name_tok.text,
                                         after_name, recv_var);
+                recv_var = 0 - 1;
             } else {
                 let field_idx: Int = struct_field(ctx, src, p, result.ty,
                                                    &name_tok.text);
@@ -4491,7 +5241,9 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
             }
         } else if at_text(ctx, src, p, &"[") {
             applied = true;
-            recv_var = 0 - 1;
+            // recv_var keeps naming the root variable, so a
+            // mutating method through a field/index still sees
+            // an immutable root (Stage 0 rejects it there too).
             if ctx.tys_kind[result.ty] != 1 {
                 if result.ty == TY_STRING {
                     return subset_die(src, p,
@@ -4556,6 +5308,62 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
                   name: &String, paren_pos: Int, recv_var: Int) -> Res {
     let recv_ty: Int = recv.ty;
     let recv_code: String = recv.text;
+    // User-defined method (impl/trait/class). Checked before
+    // the builtin String/List methods; builtin names cannot be
+    // redefined, so the two never overlap.
+    let meth_idx: Int = find_method(ctx, recv_ty, name);
+    if meth_idx >= 0 {
+        if ctx.m_self[meth_idx] == 0 {
+            var assoc_msg: String = "`";
+            assoc_msg = assoc_msg + type_name(ctx, recv_ty);
+            assoc_msg = assoc_msg + "::";
+            assoc_msg = assoc_msg + name;
+            assoc_msg = assoc_msg
+                + "` is an associated function; call it as `";
+            assoc_msg = assoc_msg + type_name(ctx, recv_ty);
+            assoc_msg = assoc_msg + "::";
+            assoc_msg = assoc_msg + name;
+            assoc_msg = assoc_msg + "(...)`";
+            return die_res(src, paren_pos, &assoc_msg);
+        }
+        if ctx.m_self[meth_idx] == 3
+            && (recv_var == 0 - 2
+                || (recv_var >= 0 && ctx.muts[recv_var] == 0)) {
+            var mut_msg: String = "cannot call `&mut self` method `";
+            mut_msg = mut_msg + name;
+            mut_msg = mut_msg + "` on immutable receiver";
+            if recv_var >= 0 {
+                mut_msg = "cannot call `&mut self` method `";
+                mut_msg = mut_msg + name;
+                mut_msg = mut_msg + "` on immutable `";
+                mut_msg = mut_msg + &ctx.names[recv_var];
+                mut_msg = mut_msg + "`; declare it with `var`";
+            }
+            return die_res(src, paren_pos, &mut_msg);
+        }
+        let fn_idx: Int = ctx.m_fn[meth_idx];
+        var wants: List<Int> = [];
+        var i: Int = 1;
+        while i < ctx.fn_params[fn_idx] {
+            wants.push(ctx.ptys[ctx.fn_poff[fn_idx] + i]);
+            i = i + 1;
+        }
+        // Receiver evaluates first, then arguments left to
+        // right, matching Stage 0.
+        var out: String = dup(&recv_code);
+        out = out + "    push rax\n";
+        var args: Res = compile_args(ctx, src, paren_pos, &wants,
+                                     ctx.fn_params[fn_idx] - 1);
+        let args_end: Int = args.pos;
+        out = out + args.text;
+        var label: String = type_name(ctx, recv_ty);
+        label = label + "::";
+        label = label + name;
+        out = out + emit_call(&fn_label(&label),
+                              ctx.fn_params[fn_idx]);
+        return Res { text: out, pos: args_end,
+                     ty: ctx.fn_ret[fn_idx] };
+    }
     if recv_ty == TY_STRING {
         if str_eq(name, &"len") {
             var out: String = dup(&recv_code);
@@ -4686,10 +5494,14 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
             // receiver may be any list expression; only a plain
             // immutable variable is rejected here (full borrow
             // checking is checker.yev's job).
-            if recv_var >= 0 && ctx.muts[recv_var] == 0 {
-                var msg: String = "cannot mutate immutable `";
-                msg = msg + &ctx.names[recv_var];
-                msg = msg + "`";
+            if recv_var == 0 - 2
+                || (recv_var >= 0 && ctx.muts[recv_var] == 0) {
+                var msg: String = "cannot mutate immutable receiver";
+                if recv_var >= 0 {
+                    msg = "cannot mutate immutable `";
+                    msg = msg + &ctx.names[recv_var];
+                    msg = msg + "`";
+                }
                 return die_res(src, paren_pos, &msg);
             }
             if str_eq(name, &"clear") {
@@ -4783,10 +5595,17 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
         msg = msg + "`";
         return subset_die(src, paren_pos, &msg);
     }
-    var msg: String = "methods on ";
-    msg = msg + type_name(ctx, recv_ty);
-    msg = msg + " (impl blocks)";
-    return subset_die(src, paren_pos, &msg);
+    if recv_ty == TY_INT && is_builtin_method(&"Int", name) {
+        var num_msg: String = "builtin numeric method `";
+        num_msg = num_msg + name;
+        num_msg = num_msg + "` on Int";
+        return subset_die(src, paren_pos, &num_msg);
+    }
+    var msg: String = type_name(ctx, recv_ty);
+    msg = msg + " has no method `";
+    msg = msg + name;
+    msg = msg + "`";
+    return die_res(src, paren_pos, &msg);
 }
 
 // ---------- primary expressions and constructors ----------
@@ -4899,15 +5718,58 @@ fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
                                   paren_pos);
         }
     }
-    let ty: Int = find_named_type(ctx, type_name_text);
-    if ty < 0 {
-        var msg: String = "unknown type `";
+    let ty: Int = owner_type(ctx, type_name_text);
+    if ty >= 0 {
+        // Associated function (or a method miscalled through
+        // the type). This wins over an enum variant of the
+        // same name, as in Stage 0.
+        let meth_idx: Int = find_method(ctx, ty, &var_r.text);
+        if meth_idx >= 0 {
+            if ctx.m_self[meth_idx] > 0 {
+                var meth_msg: String = "`";
+                meth_msg = meth_msg + type_name_text;
+                meth_msg = meth_msg + "::";
+                meth_msg = meth_msg + &var_r.text;
+                meth_msg = meth_msg
+                    + "` is a method; call it on a value";
+                return die_res(src, pos, &meth_msg);
+            }
+            if paren_pos < 0 {
+                var need_msg: String = "`";
+                need_msg = need_msg + type_name_text;
+                need_msg = need_msg + "::";
+                need_msg = need_msg + &var_r.text;
+                need_msg = need_msg + "` needs arguments";
+                return die_res(src, pos, &need_msg);
+            }
+            let fn_idx: Int = ctx.m_fn[meth_idx];
+            var wants: List<Int> = [];
+            var i: Int = 0;
+            while i < ctx.fn_params[fn_idx] {
+                wants.push(ctx.ptys[ctx.fn_poff[fn_idx] + i]);
+                i = i + 1;
+            }
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &wants,
+                                         ctx.fn_params[fn_idx]);
+            let args_end: Int = args.pos;
+            let argc: Int = args.ty;
+            var out: String = args.text;
+            var label: String = dup(type_name_text);
+            label = label + "::";
+            label = label + &var_r.text;
+            out = out + emit_call(&fn_label(&label), argc);
+            return Res { text: out, pos: args_end,
+                         ty: ctx.fn_ret[fn_idx] };
+        }
+    }
+    if ty < 0 || ctx.tys_kind[ty] != 5 {
+        var msg: String = "unknown name `";
         msg = msg + type_name_text;
+        msg = msg + "::";
+        msg = msg + &var_r.text;
         msg = msg + "`";
         return die_res(src, pos, &msg);
-    }
-    if ctx.tys_kind[ty] != 5 {
-        return subset_die(src, pos, &"associated functions");
     }
     let variant: Int = variant_index(ctx, ty, &var_r.text);
     if variant < 0 {
@@ -6190,42 +7052,7 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
         let args_end: Int = args.pos;
         let argc: Int = args.ty;
         var out: String = args.text;
-        // Arguments were pushed left to right, so arg i sits at
-        // [rsp + 8*(argc-1-i)]. Load the first six into registers
-        // and reverse the remaining slots so arg 6 is at [rsp]
-        // for the call (System V stack arguments).
-        var j: Int = 0;
-        while j < argc && j < 6 {
-            out = out + "    mov ";
-            out = out + reg_name(j);
-            out = out + ", [rsp + ";
-            out = out + int_to_string((argc - 1 - j) * 8);
-            out = out + "]\n";
-            j = j + 1;
-        }
-        var lo: Int = 6;
-        var hi: Int = argc - 1;
-        while lo < hi {
-            out = out + "    mov r10, [rsp + ";
-            out = out + int_to_string((argc - 1 - lo) * 8);
-            out = out + "]\n    mov r11, [rsp + ";
-            out = out + int_to_string((argc - 1 - hi) * 8);
-            out = out + "]\n    mov [rsp + ";
-            out = out + int_to_string((argc - 1 - lo) * 8);
-            out = out + "], r11\n    mov [rsp + ";
-            out = out + int_to_string((argc - 1 - hi) * 8);
-            out = out + "], r10\n";
-            lo = lo + 1;
-            hi = hi - 1;
-        }
-        out = out + "    call ";
-        out = out + fn_label(name);
-        out = out + "\n";
-        if argc > 0 {
-            out = out + "    add rsp, ";
-            out = out + int_to_string(argc * 8);
-            out = out + "\n";
-        }
+        out = out + emit_call(&fn_label(name), argc);
         return Res { text: out, pos: args_end, ty: ctx.fn_ret[fn_idx] };
     }
     if str_eq(name, &"print") || str_eq(name, &"println")
@@ -6477,7 +7304,29 @@ fn main() -> Int {
         in_ensures: 0,
         in_requires: 0,
         result_hidden: 0,
-        old_codes: []
+        old_codes: [],
+        fn_pborrow: [],
+        m_owner: [],
+        m_name: [],
+        m_fn: [],
+        m_self: [],
+        m_trait: [],
+        tr_name: [],
+        tr_off: [],
+        tr_cnt: [],
+        tm_name: [],
+        tm_params: [],
+        tm_ret: [],
+        tm_poff: [],
+        tm_self: [],
+        imp_trait: [],
+        imp_owner: [],
+        imp_off: [],
+        imp_cnt: [],
+        imp_pos: [],
+        cur_owner: 0 - 1,
+        cur_owner_name: "",
+        cur_trait: 0 - 1
     };
     let result: Res = compile_program(&mut ctx, &source, 0);
     if arg_count() >= 3 {

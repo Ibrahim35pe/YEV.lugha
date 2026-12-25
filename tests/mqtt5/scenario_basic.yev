@@ -1,0 +1,502 @@
+// YEV MQTT 5 client against the YEV MQTT broker (default
+// profile): properties, topic alias, shared subscriptions,
+// retained/retain handling, request/response, session
+// persistence, will delay, message expiry, assigned id,
+// protocol-error disconnects. arg1 = broker port.
+import "../../std/mqtt5.yev";
+
+fn parse_port(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn assert_true(cond: Bool, name: &String) -> Unit {
+    if !cond {
+        println("FAIL " + name);
+        exit(1);
+    }
+    println("ok " + name);
+}
+fn must_connect(port: Int,
+                options: &Mqtt5ConnectOptions) -> Mqtt5Conn {
+    var result = mqtt5_connect(&"127.0.0.1", port, options);
+    if !result.ok {
+        println("FAIL connect " + options.client_id + ": "
+            + result.error);
+        exit(1);
+    }
+    return mqtt5_clone_conn(&result.conn);
+}
+fn must_recv(conn: &mut Mqtt5Conn,
+             name: &String) -> Mqtt5Message {
+    let result = mqtt5_recv_message(conn);
+    if !result.ok {
+        println("FAIL recv " + name + ": " + result.error);
+        exit(1);
+    }
+    return mqtt5_clone_message(&result.message);
+}
+fn count_of(items: &List<String>, want: &String) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < items.len() {
+        if &items[i] == want {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn main() -> Int {
+    let port = parse_port(&arg(1));
+
+    // CONNECT properties + CONNACK negotiation.
+    var oa = mqtt5_connect_options(&"yev5-a");
+    oa.session_expiry = 3600;
+    oa.receive_maximum = 10;
+    oa.topic_alias_maximum = 8;
+    oa.request_response_info = 1;
+    oa.user_properties.push(Mqtt5UserProperty {
+        key: "app", value: "test"
+    });
+    var a = must_connect(port, &oa);
+    assert_true(!a.session_present, &"no session present");
+    assert_true(a.receive_maximum == 20,
+        &"connack receive maximum");
+    assert_true(a.topic_alias_maximum == 32,
+        &"connack topic alias maximum");
+    assert_true(a.maximum_qos == 2, &"connack maximum qos");
+    assert_true(a.retain_available == 1,
+        &"connack retain available");
+    assert_true(&a.response_information == &"response/",
+        &"response information");
+    assert_true(a.maximum_packet_size == 16777216,
+        &"connack maximum packet size");
+
+    // Subscribe with subscription identifier.
+    var sub_props = mqtt5_properties();
+    sub_props.subscription_identifiers.push(42);
+    let granted = mqtt5_subscribe_options(&mut a,
+        &mqtt5_subscription(&"sensors/#", 1), &sub_props);
+    assert_true(granted == 1, &"subscribe granted qos1");
+
+    // Publish with properties + topic alias registration.
+    var pub_opts = mqtt5_publish_options(1);
+    pub_opts.properties.payload_format = 1;
+    pub_opts.properties.content_type = "text/plain";
+    pub_opts.properties.message_expiry = 60;
+    pub_opts.properties.topic_alias = 3;
+    pub_opts.properties.user_properties.push(
+        Mqtt5UserProperty { key: "x", value: "y" });
+    assert_true(mqtt5_publish(&mut a, &"sensors/temp",
+        &"21.5", &pub_opts), &"publish qos1 with properties");
+    assert_true(a.last_ack_reason == 0, &"puback reason 0");
+    var msg = must_recv(&mut a, &"own publish");
+    assert_true(&msg.topic == &"sensors/temp"
+        && &msg.payload == &"21.5", &"delivery topic/payload");
+    assert_true(msg.properties.subscription_identifiers.len()
+        == 1
+        && msg.properties.subscription_identifiers[0] == 42,
+        &"subscription identifier on delivery");
+    assert_true(&msg.properties.content_type == &"text/plain"
+        && &mqtt5_user_property(&msg.properties, &"x")
+            == &"y", &"publish properties forwarded");
+    assert_true(msg.properties.message_expiry > 0
+        && msg.properties.message_expiry <= 60,
+        &"message expiry remaining forwarded");
+    assert_true(msg.properties.topic_alias > 0,
+        &"broker assigned topic alias");
+
+    // Publish via alias with empty topic name.
+    var alias_opts = mqtt5_publish_options(1);
+    alias_opts.properties.topic_alias = 3;
+    assert_true(mqtt5_publish(&mut a, &"", &"22.0",
+        &alias_opts), &"publish via topic alias");
+    msg = must_recv(&mut a, &"alias publish");
+    assert_true(&msg.topic == &"sensors/temp"
+        && &msg.payload == &"22.0",
+        &"alias resolved both directions");
+
+    // No matching subscribers -> PUBACK reason 16.
+    assert_true(mqtt5_publish_simple(&mut a, &"other/topic",
+        &"lost", 1, false), &"publish no subscribers");
+    assert_true(a.last_ack_reason == 16,
+        &"puback no matching subscribers");
+
+    // QoS 2 flow.
+    assert_true(mqtt5_publish_simple(&mut a,
+        &"sensors/humidity", &"40", 2, false),
+        &"publish qos2");
+    msg = must_recv(&mut a, &"qos2 delivery");
+    assert_true(msg.qos == 1
+        && &msg.payload == &"40",
+        &"qos2 publish downgraded to subscription qos1");
+    assert_true(mqtt5_subscribe(&mut a, &"qos2topic/#", 2)
+        == 2, &"subscribe qos2");
+    assert_true(mqtt5_publish_simple(&mut a, &"qos2topic/x",
+        &"exact", 2, false), &"publish qos2 exact");
+    msg = must_recv(&mut a, &"qos2 exact delivery");
+    assert_true(msg.qos == 2
+        && &msg.payload == &"exact", &"qos2 delivery");
+
+    // No Local.
+    var b = must_connect(port,
+        &mqtt5_connect_options(&"yev5-b"));
+    var nl_sub = mqtt5_subscription(&"sensors/#", 1);
+    nl_sub.no_local = true;
+    assert_true(mqtt5_subscribe_options(&mut b, &nl_sub,
+        &mqtt5_properties()) == 1, &"no-local subscribe");
+    assert_true(mqtt5_publish_simple(&mut b,
+        &"sensors/temp", &"b1", 1, false), &"b publishes");
+    msg = must_recv(&mut a, &"a receives b1");
+    assert_true(&msg.payload == &"b1", &"a received b1");
+    assert_true(mqtt5_publish_simple(&mut a,
+        &"sensors/temp", &"a1", 1, false), &"a publishes a1");
+    msg = must_recv(&mut b, &"b receives a1 not b1");
+    assert_true(&msg.payload == &"a1",
+        &"no local suppressed own publish");
+    msg = must_recv(&mut a, &"a receives a1");
+    assert_true(&msg.payload == &"a1", &"a received a1");
+
+    // Shared subscriptions round-robin.
+    var c1 = must_connect(port,
+        &mqtt5_connect_options(&"yev5-c1"));
+    var c2 = must_connect(port,
+        &mqtt5_connect_options(&"yev5-c2"));
+    assert_true(mqtt5_subscribe(&mut c1,
+        &"$share/workers/jobs/+", 1) == 1,
+        &"shared subscribe c1");
+    assert_true(mqtt5_subscribe(&mut c2,
+        &"$share/workers/jobs/+", 1) == 1,
+        &"shared subscribe c2");
+    var n = 1;
+    while n <= 4 {
+        assert_true(mqtt5_publish_simple(&mut a, &"jobs/1",
+            &("j" + to_string(n)), 1, false),
+            &"publish job");
+        n = n + 1;
+    }
+    var got: List<String> = [];
+    msg = must_recv(&mut c1, &"c1 job 1");
+    got.push(msg.payload.slice(0, msg.payload.len()));
+    msg = must_recv(&mut c1, &"c1 job 2");
+    got.push(msg.payload.slice(0, msg.payload.len()));
+    msg = must_recv(&mut c2, &"c2 job 1");
+    got.push(msg.payload.slice(0, msg.payload.len()));
+    msg = must_recv(&mut c2, &"c2 job 2");
+    got.push(msg.payload.slice(0, msg.payload.len()));
+    assert_true(count_of(&got, &"j1") == 1
+        && count_of(&got, &"j2") == 1
+        && count_of(&got, &"j3") == 1
+        && count_of(&got, &"j4") == 1,
+        &"shared group delivered each job once");
+
+    // Retained messages are not sent to shared subscriptions.
+    assert_true(mqtt5_publish_simple(&mut a, &"sharedret/x",
+        &"old", 1, true), &"publish retained sharedret");
+    var c3 = must_connect(port,
+        &mqtt5_connect_options(&"yev5-c3"));
+    assert_true(mqtt5_subscribe(&mut c3,
+        &"$share/g2/sharedret/#", 1) == 1,
+        &"shared subscribe retained topic");
+    assert_true(mqtt5_publish_simple(&mut a, &"sharedret/x",
+        &"new", 1, false), &"publish live sharedret");
+    msg = must_recv(&mut c3, &"shared live not retained");
+    assert_true(&msg.payload == &"new",
+        &"no retained to shared subscription");
+    mqtt5_disconnect(&mut c3);
+
+    // Retained + retain handling 0 / 2 / 1.
+    assert_true(mqtt5_publish_simple(&mut a, &"config/mode",
+        &"auto", 1, true), &"publish retained");
+    var d = must_connect(port,
+        &mqtt5_connect_options(&"yev5-d"));
+    assert_true(mqtt5_subscribe(&mut d, &"config/#", 1)
+        == 1, &"d subscribe");
+    msg = must_recv(&mut d, &"d retained");
+    assert_true(msg.retain && &msg.payload == &"auto",
+        &"retained delivered retain handling 0");
+    var e = must_connect(port,
+        &mqtt5_connect_options(&"yev5-e"));
+    var rh2 = mqtt5_subscription(&"config/#", 1);
+    rh2.retain_handling = 2;
+    assert_true(mqtt5_subscribe_options(&mut e, &rh2,
+        &mqtt5_properties()) == 1, &"e subscribe rh2");
+    assert_true(mqtt5_publish_simple(&mut a, &"config/mode",
+        &"manual", 1, false), &"publish live config");
+    msg = must_recv(&mut e, &"e live not retained");
+    assert_true(!msg.retain && &msg.payload == &"manual",
+        &"retain handling 2 sent no retained");
+    var f = must_connect(port,
+        &mqtt5_connect_options(&"yev5-f"));
+    var rh1 = mqtt5_subscription(&"config/#", 1);
+    rh1.retain_handling = 1;
+    assert_true(mqtt5_subscribe_options(&mut f, &rh1,
+        &mqtt5_properties()) == 1, &"f subscribe rh1 new");
+    msg = must_recv(&mut f, &"f retained");
+    assert_true(msg.retain && &msg.payload == &"auto",
+        &"retain handling 1 new subscription");
+    assert_true(mqtt5_subscribe_options(&mut f, &rh1,
+        &mqtt5_properties()) == 1, &"f subscribe rh1 again");
+    assert_true(mqtt5_publish_simple(&mut a, &"config/mode",
+        &"live2", 1, false), &"publish live2");
+    msg = must_recv(&mut f, &"f live2");
+    assert_true(&msg.payload == &"live2",
+        &"retain handling 1 existing subscription");
+    // Retain As Published.
+    var g = must_connect(port,
+        &mqtt5_connect_options(&"yev5-g"));
+    var rap = mqtt5_subscription(&"config/#", 1);
+    rap.retain_as_published = true;
+    rap.retain_handling = 2;
+    assert_true(mqtt5_subscribe_options(&mut g, &rap,
+        &mqtt5_properties()) == 1, &"g subscribe rap");
+    assert_true(mqtt5_publish_simple(&mut a, &"config/mode",
+        &"rap", 1, true), &"publish retained rap");
+    msg = must_recv(&mut g, &"g rap delivery");
+    assert_true(msg.retain && &msg.payload == &"rap",
+        &"retain as published");
+    // Clearing retained with empty payload.
+    assert_true(mqtt5_publish_simple(&mut a, &"config/mode",
+        &"", 1, true), &"clear retained");
+    var h = must_connect(port,
+        &mqtt5_connect_options(&"yev5-h"));
+    assert_true(mqtt5_subscribe(&mut h, &"config/#", 1)
+        == 1, &"h subscribe");
+    assert_true(mqtt5_publish_simple(&mut a, &"config/mode",
+        &"after-clear", 1, false), &"publish after clear");
+    msg = must_recv(&mut h, &"h after clear");
+    assert_true(&msg.payload == &"after-clear",
+        &"retained cleared");
+
+    // Request/response.
+    var r = must_connect(port,
+        &mqtt5_connect_options(&"yev5-responder"));
+    assert_true(mqtt5_subscribe(&mut r, &"rpc/echo", 1)
+        == 1, &"responder subscribe");
+    var q = must_connect(port,
+        &mqtt5_connect_options(&"yev5-requester"));
+    assert_true(mqtt5_subscribe(&mut q, &"response/q1", 1)
+        == 1, &"requester subscribe response");
+    assert_true(mqtt5_publish_request(&mut q, &"rpc/echo",
+        &"ping", &"response/q1", &"corr-1", 1),
+        &"publish request");
+    msg = must_recv(&mut r, &"responder receives request");
+    assert_true(&msg.payload == &"ping"
+        && &msg.properties.response_topic == &"response/q1"
+        && &msg.properties.correlation_data == &"corr-1",
+        &"request properties");
+    var resp_opts = mqtt5_publish_options(1);
+    resp_opts.properties.correlation_data = "corr-1";
+    resp_opts.properties.has_correlation_data = true;
+    assert_true(mqtt5_publish(&mut r, &"response/q1",
+        &"pong", &resp_opts), &"publish response");
+    msg = must_recv(&mut q, &"requester receives response");
+    assert_true(&msg.payload == &"pong"
+        && &msg.properties.correlation_data == &"corr-1",
+        &"response correlation");
+
+    // Overlapping subscriptions merged, both identifiers.
+    var o = must_connect(port,
+        &mqtt5_connect_options(&"yev5-overlap"));
+    var id7 = mqtt5_properties();
+    id7.subscription_identifiers.push(7);
+    assert_true(mqtt5_subscribe_options(&mut o,
+        &mqtt5_subscription(&"overlap/#", 1), &id7) == 1,
+        &"overlap subscribe 1");
+    var id8 = mqtt5_properties();
+    id8.subscription_identifiers.push(8);
+    assert_true(mqtt5_subscribe_options(&mut o,
+        &mqtt5_subscription(&"overlap/temp", 2), &id8) == 2,
+        &"overlap subscribe 2");
+    assert_true(mqtt5_publish_simple(&mut a,
+        &"overlap/temp", &"t", 2, false),
+        &"publish overlap");
+    msg = must_recv(&mut o, &"overlap delivery");
+    assert_true(msg.qos == 2
+        && msg.properties.subscription_identifiers.len() == 2,
+        &"overlapping merged one copy both ids");
+    assert_true(mqtt5_publish_simple(&mut a,
+        &"overlap/other", &"o", 1, false),
+        &"publish overlap other");
+    msg = must_recv(&mut o, &"overlap other delivery");
+    assert_true(&msg.topic == &"overlap/other",
+        &"no duplicate overlap copy");
+
+    // Unsubscribe reason codes.
+    assert_true(mqtt5_unsubscribe(&mut a, &"sensors/#") == 0,
+        &"unsubscribe success");
+    assert_true(mqtt5_unsubscribe(&mut a, &"sensors/#") == 17,
+        &"unsubscribe no subscription existed");
+
+    // Session persistence + offline queue.
+    var os = mqtt5_connect_options(&"yev5-session");
+    os.clean_start = false;
+    os.session_expiry = 3600;
+    var s = must_connect(port, &os);
+    assert_true(mqtt5_subscribe(&mut s, &"alerts/#", 1)
+        == 1, &"session subscribe");
+    mqtt5_disconnect(&mut s);
+    assert_true(mqtt5_publish_simple(&mut a, &"alerts/fire",
+        &"now", 1, false), &"publish to offline session");
+    assert_true(a.last_ack_reason == 0,
+        &"offline session counts as matching");
+    var s2 = must_connect(port, &os);
+    assert_true(s2.session_present, &"session present");
+    msg = must_recv(&mut s2, &"offline queued delivery");
+    assert_true(&msg.topic == &"alerts/fire"
+        && &msg.payload == &"now", &"offline queue delivered");
+    mqtt5_disconnect(&mut s2);
+    // Clean start discards the session.
+    var oc = mqtt5_connect_options(&"yev5-clean");
+    oc.clean_start = false;
+    oc.session_expiry = 3600;
+    var cs = must_connect(port, &oc);
+    assert_true(mqtt5_subscribe(&mut cs, &"alerts2/#", 1)
+        == 1, &"clean-test subscribe");
+    mqtt5_disconnect(&mut cs);
+    var oc2 = mqtt5_connect_options(&"yev5-clean");
+    oc2.clean_start = true;
+    oc2.session_expiry = 0;
+    var cs2 = must_connect(port, &oc2);
+    assert_true(!cs2.session_present,
+        &"clean start discarded session");
+    assert_true(mqtt5_publish_simple(&mut a, &"alerts2/x",
+        &"y", 1, false), &"publish after clean start");
+    assert_true(a.last_ack_reason == 16,
+        &"clean start removed subscriptions");
+    mqtt5_disconnect(&mut cs2);
+
+    // Will delay, disconnect-with-will, clean disconnect.
+    var w1 = must_connect(port,
+        &mqtt5_connect_options(&"yev5-will-sub"));
+    assert_true(mqtt5_subscribe(&mut w1, &"will/#", 1) == 1,
+        &"will subscriber");
+    var ow = mqtt5_connect_options(&"yev5-will-delay");
+    ow.session_expiry = 3600;
+    ow.will_topic = "will/status";
+    ow.will_payload = "gone";
+    ow.will_qos = 1;
+    ow.will_delay = 1;
+    var w2 = must_connect(port, &ow);
+    mqtt5_conn_close(&mut w2);
+    assert_true(mqtt5_publish_simple(&mut a, &"will/marker",
+        &"m", 1, false), &"publish will marker");
+    msg = must_recv(&mut w1, &"marker before delayed will");
+    assert_true(&msg.payload == &"m",
+        &"will delayed not yet published");
+    sleep_ms(1300);
+    msg = must_recv(&mut w1, &"delayed will");
+    assert_true(&msg.topic == &"will/status"
+        && &msg.payload == &"gone", &"will after delay");
+    var ow3 = mqtt5_connect_options(&"yev5-will-disc");
+    ow3.will_topic = "will/status2";
+    ow3.will_payload = "bye4";
+    ow3.will_qos = 1;
+    var w3 = must_connect(port, &ow3);
+    assert_true(mqtt5_disconnect_reason(&mut w3, 4,
+        &mqtt5_properties()), &"disconnect with will");
+    msg = must_recv(&mut w1, &"will via disconnect reason 4");
+    assert_true(&msg.payload == &"bye4",
+        &"disconnect reason 4 published will");
+    var ow4 = mqtt5_connect_options(&"yev5-will-clean");
+    ow4.will_topic = "will/status3";
+    ow4.will_payload = "never";
+    ow4.will_qos = 1;
+    var w4 = must_connect(port, &ow4);
+    mqtt5_disconnect(&mut w4);
+    assert_true(mqtt5_publish_simple(&mut a, &"will/marker2",
+        &"m2", 1, false), &"publish will marker2");
+    msg = must_recv(&mut w1, &"marker2 not clean will");
+    assert_true(&msg.payload == &"m2",
+        &"clean disconnect suppressed will");
+
+    // Will delay cancelled by reconnecting with same id.
+    var ow5 = mqtt5_connect_options(&"yev5-will-cancel");
+    ow5.session_expiry = 3600;
+    ow5.will_topic = "will/status5";
+    ow5.will_payload = "cancelled";
+    ow5.will_qos = 1;
+    ow5.will_delay = 1;
+    var w5 = must_connect(port, &ow5);
+    mqtt5_conn_close(&mut w5);
+    var w5b = must_connect(port, &ow5);
+    sleep_ms(1300);
+    assert_true(mqtt5_publish_simple(&mut a, &"will/marker3",
+        &"m3", 1, false), &"publish will marker3");
+    msg = must_recv(&mut w1, &"marker3 not cancelled will");
+    assert_true(&msg.payload == &"m3",
+        &"will delay cancelled by reconnect");
+    mqtt5_disconnect(&mut w5b);
+
+    // Message expiry on retained.
+    var exp_opts = mqtt5_publish_options(1);
+    exp_opts.retain = true;
+    exp_opts.properties.message_expiry = 1;
+    assert_true(mqtt5_publish(&mut a, &"exp/topic", &"short",
+        &exp_opts), &"publish expiring retained");
+    sleep_ms(1200);
+    var x = must_connect(port,
+        &mqtt5_connect_options(&"yev5-exp"));
+    assert_true(mqtt5_subscribe(&mut x, &"exp/#", 1) == 1,
+        &"exp subscribe after expiry");
+    assert_true(mqtt5_publish_simple(&mut a, &"exp/topic",
+        &"fresh", 1, false), &"publish fresh exp");
+    msg = must_recv(&mut x, &"fresh not expired retained");
+    assert_true(&msg.payload == &"fresh",
+        &"expired retained not delivered");
+
+    // Assigned client identifier.
+    var anon = must_connect(port, &mqtt5_connect_options(&""));
+    assert_true(anon.client_id.len() > 4
+        && &anon.client_id.slice(0, 4) == &"yev-",
+        &"assigned client identifier");
+    mqtt5_disconnect(&mut anon);
+
+    // Topic alias abuse -> server DISCONNECT 148.
+    var y = must_connect(port,
+        &mqtt5_connect_options(&"yev5-alias-abuse"));
+    var abuse = mqtt5_publish_options(0);
+    abuse.properties.topic_alias = 99;
+    assert_true(mqtt5_conn_send_raw(&mut y,
+        &mqtt5_publish_packet(&"x/y", &"boom", &abuse)),
+        &"send alias abuse packet");
+    let abuse_result = mqtt5_recv_message(&mut y);
+    assert_true(!abuse_result.ok
+        && y.server_disconnect_reason == 148,
+        &"topic alias invalid disconnect 148");
+
+    // Payload format invalid -> PUBACK 153.
+    var fmt_opts = mqtt5_publish_options(1);
+    fmt_opts.properties.payload_format = 1;
+    assert_true(!mqtt5_publish(&mut a, &"sensors/bad",
+        &byte_string(255), &fmt_opts),
+        &"invalid utf8 payload refused");
+    assert_true(a.last_ack_reason == 153,
+        &"puback payload format invalid");
+
+    // Async publish + wait.
+    var async_opts = mqtt5_publish_options(1);
+    let id1 = mqtt5_publish_async(&mut a, &"async/topic",
+        &"1", &async_opts);
+    let id2 = mqtt5_publish_async(&mut a, &"async/topic",
+        &"2", &async_opts);
+    let id3 = mqtt5_publish_async(&mut a, &"async/topic",
+        &"3", &async_opts);
+    assert_true(id1 > 0 && id2 > 0 && id3 > 0
+        && id1 != id2 && id2 != id3,
+        &"async publish packet ids");
+    assert_true(mqtt5_wait_ack(&mut a, id1)
+        && mqtt5_wait_ack(&mut a, id2)
+        && mqtt5_wait_ack(&mut a, id3), &"async acks");
+
+    assert_true(mqtt5_ping(&mut a), &"ping");
+    mqtt5_disconnect(&mut a);
+    println("SCENARIO BASIC OK");
+    return 0;
+}

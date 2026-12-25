@@ -32,7 +32,13 @@ pub struct Parser {
     /// Set when a metaprogramming form is expanded away; see
     /// `Program::meta_expanded`.
     meta_expanded: bool,
+    /// Identity of this source file for `sealed` classes: one
+    /// id per parser (imports are parsed by their own parsers).
+    file_id: u64,
 }
+
+/// Process-wide source-file counter for `sealed` checking.
+static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A macro definition: `macro name(a, b) => template;`. The
 /// template is an expression (a block template works as a
@@ -101,6 +107,7 @@ impl Parser {
             in_actor: false,
             let_pattern_depth: 0,
             meta_expanded: false,
+            file_id: NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -168,6 +175,22 @@ impl Parser {
         }
     }
 
+    /// Contextual keywords (`extends`, `override`, `super`, ...)
+    /// are ordinary identifiers outside their declaration
+    /// positions, so existing programs may still use them as
+    /// names elsewhere.
+    fn at_ident(&self, word: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == word)
+    }
+    fn eat_ident(&mut self, word: &str) -> bool {
+        if self.at_ident(word) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
     fn enter(&mut self) -> PResult<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -208,7 +231,7 @@ impl Parser {
                     ));
                 }
                 self.parse_macro_decl()?;
-            } else if *self.peek() == Tok::Class {
+            } else if *self.peek() == Tok::Class || self.at_class_decl() {
                 items.extend(self.parse_class(anns)?);
             } else if self.at_actor_decl() {
                 items.extend(self.parse_actor(anns)?);
@@ -264,6 +287,14 @@ impl Parser {
         matches!(self.peek(), Tok::Ident(n) if n == "actor")
             && matches!(self.peek2(), Tok::Ident(_))
             && matches!(self.peek_at(2), Tok::LBrace | Tok::Lt)
+    }
+
+    /// `abstract class` / `final class` / `sealed class` at item
+    /// position (the modifiers are contextual identifiers).
+    fn at_class_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n)
+            if n == "abstract" || n == "final" || n == "sealed")
+            && *self.peek2() == Tok::Class
     }
 
     /// `get`/`set` are contextual inside `impl`/`class`:
@@ -362,61 +393,498 @@ impl Parser {
         Ok(anns)
     }
 
-    /// class Name { fields..., fn methods... } desugars to struct + impl:
-    /// YEV classes are value types with methods, no inheritance hierarchy;
-    /// shared behaviour goes through traits/interfaces.
+    /// Class declarations (specification chapter 9).
+    ///
+    /// A plain `class Name { fields..., fn methods... }` keeps
+    /// the historical desugaring to struct + impl (plus a
+    /// synthetic `$class$Name` marker constant recording that it
+    /// is a class, so another class may extend it). Any
+    /// inheritance-era form — `abstract`/`final`/`sealed class`,
+    /// `extends Parent`, `implements Trait, ...`, a visibility
+    /// modifier, a field default, or an `abstract`/`final`/
+    /// `override` method or property — produces a real
+    /// `Item::Class` for the checker, which owns hierarchy
+    /// resolution (the parent may live in an imported file).
+    /// See docs/INHERITANCE.md for the full semantics.
     fn parse_class(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
-        let span = self.expect(&Tok::Class, "`class`")?;
+        let mut is_abstract = false;
+        let mut is_final = false;
+        let mut is_sealed = false;
+        let mut span = self.span();
+        while self.at_class_decl() {
+            let (word, wspan) = self.ident()?;
+            span = wspan;
+            let slot = match word.as_str() {
+                "abstract" => &mut is_abstract,
+                "final" => &mut is_final,
+                _ => &mut is_sealed,
+            };
+            if *slot {
+                return Err(Diagnostic::new(
+                    wspan,
+                    "E002",
+                    format!("duplicate `{word}` on a class declaration"),
+                ));
+            }
+            *slot = true;
+        }
+        if is_abstract && is_final {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "a class cannot be both `abstract` and `final`",
+            ));
+        }
+        if is_sealed && is_final {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "a class cannot be both `sealed` and `final` (`sealed` already restricts subclassing to this file)",
+            ));
+        }
+        let class_span = self.expect(&Tok::Class, "`class`")?;
+        if !is_abstract && !is_final && !is_sealed {
+            span = class_span;
+        }
         let (name, _) = self.ident()?;
+        if *self.peek() == Tok::Lt {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                format!(
+                    "generic classes are not supported yet: write `class {name} {{ ... }}` with concrete field types"
+                ),
+            ));
+        }
+        let mut parent = None;
+        if self.eat_ident("extends") {
+            let (pname, pspan) = self.ident()?;
+            if *self.peek() == Tok::Lt {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "E002",
+                    "extending a generic class is not supported yet; the parent must be a plain class name",
+                ));
+            }
+            parent = Some((pname, pspan));
+            if self.at_ident("extends") || *self.peek() == Tok::Comma {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "E002",
+                    "class inheritance is single: one `extends` parent (use `implements` for traits/interfaces)",
+                ));
+            }
+        }
+        let mut implements = Vec::new();
+        if self.eat_ident("implements") {
+            loop {
+                implements.push(self.ident()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect(&Tok::LBrace, "`{`")?;
-        let mut fields = Vec::new();
-        let mut methods = Vec::new();
+        // Members with unresolved visibility: the field default
+        // (private in an extended class, public in a plain one)
+        // is only known once every member has been seen.
+        struct RawField {
+            name: String,
+            span: Span,
+            vis: Option<Visibility>,
+            ty: TypeExpr,
+            default: Option<Expr>,
+        }
+        struct RawMethod {
+            vis: Option<Visibility>,
+            is_abstract: bool,
+            is_final: bool,
+            is_override: bool,
+            decl: FnDecl,
+        }
+        let mut fields: Vec<RawField> = Vec::new();
+        let mut methods: Vec<RawMethod> = Vec::new();
         let mut extra = Vec::new();
+        let mut extra_methods: Vec<FnDecl> = Vec::new();
         while *self.peek() != Tok::RBrace {
             let manns = self.parse_annotations()?;
+            // Member modifiers. A modifier word followed by `:`
+            // is a field of that name (`final: Int`), not a
+            // modifier.
+            let mut vis: Option<Visibility> = None;
+            let mut m_abstract = false;
+            let mut m_final = false;
+            let mut m_override = false;
+            loop {
+                let word = match self.peek() {
+                    Tok::Ident(n)
+                        if matches!(
+                            n.as_str(),
+                            "pub" | "protected" | "private" | "abstract" | "final" | "override"
+                        ) =>
+                    {
+                        n.clone()
+                    }
+                    _ => break,
+                };
+                if *self.peek2() == Tok::Colon {
+                    break;
+                }
+                let wspan = self.span();
+                self.bump();
+                match word.as_str() {
+                    "pub" | "protected" | "private" => {
+                        if vis.is_some() {
+                            return Err(Diagnostic::new(
+                                wspan,
+                                "E002",
+                                "duplicate visibility modifier on a class member",
+                            ));
+                        }
+                        vis = Some(match word.as_str() {
+                            "pub" => Visibility::Public,
+                            "protected" => Visibility::Protected,
+                            _ => Visibility::Private,
+                        });
+                    }
+                    "abstract" | "final" | "override" => {
+                        let slot = match word.as_str() {
+                            "abstract" => &mut m_abstract,
+                            "final" => &mut m_final,
+                            _ => &mut m_override,
+                        };
+                        if *slot {
+                            return Err(Diagnostic::new(
+                                wspan,
+                                "E002",
+                                format!("duplicate `{word}` on a class member"),
+                            ));
+                        }
+                        *slot = true;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if m_abstract && m_final {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "E002",
+                    "a method cannot be both `abstract` and `final`",
+                ));
+            }
             if matches!(self.peek(), Tok::Fn | Tok::Async)
                 || self.at_generator_decl()
                 || self.at_lazy_generator_decl()
             {
-                let (method, meta, extra_methods) = self.parse_fn(Some(&name), manns, false)?;
-                methods.push(method);
-                methods.extend(extra_methods);
-                extra.extend(meta);
+                if m_abstract {
+                    if !manns.is_empty() {
+                        return Err(Diagnostic::new(
+                            manns[0].span,
+                            "E205",
+                            "annotations are not supported on an abstract method; annotate the implementation",
+                        ));
+                    }
+                    let decl = self.parse_abstract_method(&name)?;
+                    methods.push(RawMethod {
+                        vis,
+                        is_abstract: true,
+                        is_final: false,
+                        is_override: m_override,
+                        decl,
+                    });
+                } else {
+                    let (method, meta, extras) = self.parse_fn(Some(&name), manns, false)?;
+                    methods.push(RawMethod {
+                        vis,
+                        is_abstract: false,
+                        is_final: m_final,
+                        is_override: m_override,
+                        decl: method,
+                    });
+                    extra_methods.extend(extras);
+                    extra.extend(meta);
+                }
             } else if self.at_property_decl() {
-                let (method, meta) = self.parse_property(&name, manns)?;
-                methods.push(method);
-                extra.extend(meta);
-            } else if !manns.is_empty() {
-                return Err(Diagnostic::new(
-                    manns[0].span,
-                    "E205",
-                    "annotations on class fields are not supported; annotate the class or a method",
-                ));
+                if m_abstract {
+                    if !manns.is_empty() {
+                        return Err(Diagnostic::new(
+                            manns[0].span,
+                            "E205",
+                            "annotations are not supported on an abstract property; annotate the implementation",
+                        ));
+                    }
+                    let decl = self.parse_abstract_property()?;
+                    methods.push(RawMethod {
+                        vis,
+                        is_abstract: true,
+                        is_final: false,
+                        is_override: m_override,
+                        decl,
+                    });
+                } else {
+                    let (method, meta) = self.parse_property(&name, manns)?;
+                    methods.push(RawMethod {
+                        vis,
+                        is_abstract: false,
+                        is_final: m_final,
+                        is_override: m_override,
+                        decl: method,
+                    });
+                    extra.extend(meta);
+                }
             } else {
+                if m_abstract || m_final || m_override {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "`abstract`/`final`/`override` apply to methods and properties, not fields",
+                    ));
+                }
+                if !manns.is_empty() {
+                    return Err(Diagnostic::new(
+                        manns[0].span,
+                        "E205",
+                        "annotations on class fields are not supported; annotate the class or a method",
+                    ));
+                }
                 let (fname, fspan) = self.ident()?;
                 self.expect(&Tok::Colon, "`:`")?;
                 let ty = self.parse_type()?;
-                fields.push((fname, ty, fspan));
+                let default = if self.eat(&Tok::Eq) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                fields.push(RawField {
+                    name: fname,
+                    span: fspan,
+                    vis,
+                    ty,
+                    default,
+                });
                 self.eat(&Tok::Comma);
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
-        let decl = StructDecl {
+        let extended = is_abstract
+            || is_final
+            || is_sealed
+            || parent.is_some()
+            || !implements.is_empty()
+            || fields
+                .iter()
+                .any(|f| f.vis.is_some() || f.default.is_some())
+            || methods
+                .iter()
+                .any(|m| m.vis.is_some() || m.is_abstract || m.is_final || m.is_override);
+        if !extended {
+            // Historical plain class: struct + impl, plus the
+            // `$class$` marker so the checker knows it may be
+            // extended from another file.
+            let decl = StructDecl {
+                name: name.clone(),
+                span,
+                type_params: Vec::new(),
+                fields: fields.into_iter().map(|f| (f.name, f.ty, f.span)).collect(),
+            };
+            let mut plain_methods: Vec<FnDecl> = methods.into_iter().map(|m| m.decl).collect();
+            plain_methods.extend(extra_methods);
+            let mut items = vec![Item::Struct(decl.clone())];
+            items.extend(derive_items_struct(&decl, &anns)?);
+            items.push(Item::Impl(ImplDecl {
+                type_name: name.clone(),
+                trait_name: None,
+                span,
+                methods: plain_methods,
+            }));
+            items.push(Item::Const(ConstDecl {
+                name: format!("$class${name}"),
+                span,
+                ty: named_ty("String", span),
+                value: str_ex(&self.file_id.to_string(), span),
+            }));
+            items.extend(extra);
+            return Ok(items);
+        }
+        if let Some(ann) = anns.first() {
+            return Err(Diagnostic::new(
+                ann.span,
+                "E205",
+                if ann.name == "derive" {
+                    "`@derive` is not supported on a class that uses inheritance, visibility or field defaults; write the methods explicitly"
+                } else {
+                    "annotations are not supported on a class that uses inheritance, visibility or field defaults; annotate its methods"
+                },
+            ));
+        }
+        let decl = ClassDecl {
             name: name.clone(),
             span,
-            type_params: Vec::new(),
-            fields,
+            parent,
+            implements,
+            is_abstract,
+            is_final,
+            is_sealed,
+            fields: fields
+                .into_iter()
+                .map(|f| ClassField {
+                    name: f.name,
+                    span: f.span,
+                    // Specification default: fields are private
+                    // in an extended class unless written `pub`
+                    // or `protected`.
+                    vis: f.vis.unwrap_or(Visibility::Private),
+                    ty: f.ty,
+                    default: f.default,
+                })
+                .collect(),
+            methods: methods
+                .into_iter()
+                .map(|m| ClassMethod {
+                    vis: m.vis.unwrap_or(Visibility::Public),
+                    is_abstract: m.is_abstract,
+                    is_final: m.is_final,
+                    is_override: m.is_override,
+                    decl: m.decl,
+                })
+                .collect(),
+            file_id: self.file_id,
         };
-        let mut items = vec![Item::Struct(decl.clone())];
-        items.extend(derive_items_struct(&decl, &anns)?);
-        items.push(Item::Impl(ImplDecl {
-            type_name: name,
-            trait_name: None,
-            span,
-            methods,
-        }));
+        let mut items = vec![Item::Class(decl)];
+        if !extra_methods.is_empty() {
+            // Contract inners / lazy-generator producers of class
+            // methods travel as an inherent impl block, exactly
+            // as they do for a plain class.
+            items.push(Item::Impl(ImplDecl {
+                type_name: name,
+                trait_name: None,
+                span,
+                methods: extra_methods,
+            }));
+        }
         items.extend(extra);
         Ok(items)
+    }
+
+    /// `abstract fn name(params) -> Type;` — a signature with no
+    /// body. The returned declaration carries an empty body that
+    /// the checker never checks and YIR never lowers.
+    fn parse_abstract_method(&mut self, _owner: &str) -> PResult<FnDecl> {
+        if self.at_generator_decl() || self.at_lazy_generator_decl() {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                "an abstract method cannot be a generator; declare an ordinary abstract method returning a list or `Generator<T>`",
+            ));
+        }
+        let async_prefix = self.eat(&Tok::Async);
+        let span = self.expect(&Tok::Fn, "`fn`")?;
+        let (name, _) = self.ident()?;
+        let type_params = self.parse_type_params()?;
+        self.expect(&Tok::LParen, "`(`")?;
+        let mut params = Vec::new();
+        if *self.peek() != Tok::RParen {
+            loop {
+                let (pname, pspan) = self.ident()?;
+                self.expect(&Tok::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                if *self.peek() == Tok::Eq {
+                    return Err(Diagnostic::new(
+                        pspan,
+                        "E205",
+                        "default parameter values are only supported on free functions, not methods",
+                    ));
+                }
+                params.push((pname, ty, pspan));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Tok::RParen, "`)`")?;
+        let async_postfix = self.eat(&Tok::Async);
+        if async_prefix && async_postfix {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "duplicate `async`: write `async fn` or `fn ... async`, not both",
+            ));
+        }
+        self.expect(&Tok::Arrow, "`->`")?;
+        let ret = self.parse_type()?;
+        self.expect(&Tok::Semi, "`;` after an abstract method signature")?;
+        Ok(FnDecl {
+            name,
+            is_async: async_prefix || async_postfix,
+            span,
+            type_params,
+            params,
+            ret,
+            body: Block {
+                stmts: Vec::new(),
+                tail: None,
+                span,
+            },
+        })
+    }
+
+    /// `abstract get name -> Type;` / `abstract set name(v: T);`
+    fn parse_abstract_property(&mut self) -> PResult<FnDecl> {
+        let (kw, span) = self.ident()?; // `get` or `set`
+        let is_get = kw == "get";
+        let (name, name_span) = self.ident()?;
+        if name == "self" {
+            return Err(Diagnostic::new(
+                name_span,
+                "E002",
+                "a computed property cannot be named `self`",
+            ));
+        }
+        let mut params = vec![(
+            "self".to_string(),
+            TypeExpr::Ref(!is_get, Box::new(named_ty("Self", span)), span),
+            span,
+        )];
+        let ret = if is_get {
+            if self.eat(&Tok::LParen) {
+                self.expect(&Tok::RParen, "`)` (a getter takes no arguments)")?;
+            }
+            self.expect(&Tok::Arrow, "`->` before the property type")?;
+            self.parse_type()?
+        } else {
+            self.expect(&Tok::LParen, "`(` before the setter parameter")?;
+            let (pname, pspan) = self.ident()?;
+            self.expect(&Tok::Colon, "`:`")?;
+            let pty = self.parse_type()?;
+            params.push((pname, pty, pspan));
+            self.expect(&Tok::RParen, "`)`")?;
+            if self.eat(&Tok::Arrow) {
+                let rspan = self.span();
+                let rty = self.parse_type()?;
+                if !matches!(&rty, TypeExpr::Named(n, _) if n == "Unit") {
+                    return Err(Diagnostic::new(
+                        rspan,
+                        "E002",
+                        "a property setter returns `Unit`; remove the return type or write `-> Unit`",
+                    ));
+                }
+            }
+            named_ty("Unit", span)
+        };
+        self.expect(&Tok::Semi, "`;` after an abstract property signature")?;
+        Ok(FnDecl {
+            name: format!("${kw}${name}"),
+            is_async: false,
+            span,
+            type_params: Vec::new(),
+            params,
+            ret,
+            body: Block {
+                stmts: Vec::new(),
+                tail: None,
+                span,
+            },
+        })
     }
 
     /// `actor Name { fields..., fn methods... }` declares an actor:
@@ -1699,6 +2167,97 @@ impl Parser {
         let mut extra = Vec::new();
         while *self.peek() != Tok::RBrace {
             let anns = self.parse_annotations()?;
+            // Inheritance modifiers in an inherent impl block
+            // (`override fn`, `final fn`, `private fn`, and the
+            // same on properties) are recorded for the checker
+            // as synthetic `$meta$…` constants, like annotations.
+            let mut vis: Option<Visibility> = None;
+            let mut m_final = false;
+            let mut m_override = false;
+            loop {
+                let word = match self.peek() {
+                    Tok::Ident(n)
+                        if matches!(
+                            n.as_str(),
+                            "pub" | "protected" | "private" | "final" | "override" | "abstract"
+                        ) =>
+                    {
+                        n.clone()
+                    }
+                    _ => break,
+                };
+                // Only a modifier when a method/property follows.
+                let follows = matches!(self.peek2(), Tok::Fn | Tok::Async)
+                    || matches!(self.peek2(), Tok::Ident(n)
+                        if matches!(n.as_str(),
+                            "pub" | "protected" | "private" | "final" | "override"
+                                | "abstract" | "get" | "set" | "generator" | "lazy"));
+                if !follows {
+                    break;
+                }
+                let wspan = self.span();
+                self.bump();
+                if trait_name.is_some() {
+                    return Err(Diagnostic::new(
+                        wspan,
+                        "E002",
+                        format!(
+                            "`{word}` is not allowed in a trait implementation; the trait fixes the signature and visibility"
+                        ),
+                    ));
+                }
+                match word.as_str() {
+                    "abstract" => {
+                        return Err(Diagnostic::new(
+                            wspan,
+                            "E002",
+                            "an abstract method is declared in the class body, not an `impl` block",
+                        ));
+                    }
+                    "pub" | "protected" | "private" => {
+                        if vis.is_some() {
+                            return Err(Diagnostic::new(
+                                wspan,
+                                "E002",
+                                "duplicate visibility modifier on a method",
+                            ));
+                        }
+                        vis = Some(match word.as_str() {
+                            "pub" => Visibility::Public,
+                            "protected" => Visibility::Protected,
+                            _ => Visibility::Private,
+                        });
+                    }
+                    "final" | "override" => {
+                        let slot = if word == "final" {
+                            &mut m_final
+                        } else {
+                            &mut m_override
+                        };
+                        if *slot {
+                            return Err(Diagnostic::new(
+                                wspan,
+                                "E002",
+                                format!("duplicate `{word}` on a method"),
+                            ));
+                        }
+                        *slot = true;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let record_mods = |extra: &mut Vec<Item>, method: &FnDecl| {
+                let key = format!("{type_name}${}", method.name);
+                if m_override {
+                    extra.push(meta_const("override", &key, "", method.span));
+                }
+                if m_final {
+                    extra.push(meta_const("final", &key, "", method.span));
+                }
+                if let Some(v) = vis {
+                    extra.push(meta_const("vis", &key, v.keyword(), method.span));
+                }
+            };
             if self.at_property_decl() {
                 if trait_name.is_some() {
                     return Err(Diagnostic::new(
@@ -1708,12 +2267,14 @@ impl Parser {
                     ));
                 }
                 let (method, meta) = self.parse_property(&type_name, anns)?;
+                record_mods(&mut extra, &method);
                 methods.push(method);
                 extra.extend(meta);
                 continue;
             }
             let (method, meta, extra_methods) =
                 self.parse_fn(Some(&type_name), anns, trait_name.is_some())?;
+            record_mods(&mut extra, &method);
             methods.push(method);
             methods.extend(extra_methods);
             extra.extend(meta);
@@ -3439,6 +4000,17 @@ impl Parser {
                     // lookahead: `{ ident :` distinguishes from a block
                     let third = self.toks.get(self.pos + 2).map(|t| &t.tok);
                     let fourth = self.toks.get(self.pos + 3).map(|t| &t.tok);
+                    if third == Some(&Tok::RBrace) {
+                        // Empty literal: every field takes its
+                        // default (checked later).
+                        self.bump(); // name
+                        self.bump(); // {
+                        self.bump(); // }
+                        return Ok(Expr {
+                            kind: ExprKind::StructLit(name, Vec::new()),
+                            span,
+                        });
+                    }
                     if matches!(third, Some(Tok::Ident(_))) && fourth == Some(&Tok::Colon) {
                         self.bump(); // name
                         self.bump(); // {
@@ -5918,6 +6490,18 @@ fn map_items(items: &mut [Item], f: &mut dyn FnMut(&mut Expr) -> PResult<()>) ->
                 }
             }
             Item::Const(decl) => map_expr(&mut decl.value, f)?,
+            Item::Class(decl) => {
+                for field in &mut decl.fields {
+                    if let Some(default) = &mut field.default {
+                        map_expr(default, f)?;
+                    }
+                }
+                for method in &mut decl.methods {
+                    if !method.is_abstract {
+                        map_block(&mut method.decl.body, f)?;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -6961,7 +7545,67 @@ impl Parser {
                 Item::TypeAlias(decl) => {
                     declared.insert(decl.name.clone());
                 }
+                Item::Class(decl) => {
+                    declared.insert(decl.name.clone());
+                }
                 Item::Import(..) | Item::Impl(_) => {}
+            }
+        }
+        // Reflection over a class sees its inherited fields too
+        // (root-to-leaf), when the whole chain is in this file;
+        // a parent from an import is not visible to reflection,
+        // as documented for same-file reflection generally.
+        {
+            let mut class_fields: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            let mut class_parent: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
+            for item in &items {
+                match item {
+                    Item::Class(decl) => {
+                        class_fields.insert(
+                            decl.name.clone(),
+                            decl.fields.iter().map(|f| f.name.clone()).collect(),
+                        );
+                        class_parent.insert(
+                            decl.name.clone(),
+                            decl.parent.as_ref().map(|(n, _)| n.clone()),
+                        );
+                    }
+                    Item::Const(decl) if decl.name.starts_with("$class$") => {
+                        let cname = decl.name["$class$".len()..].to_string();
+                        if let Some(fields) = structs.get(&cname) {
+                            class_fields.insert(cname.clone(), fields.clone());
+                            class_parent.insert(cname, None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn flattened(
+                name: &str,
+                fields: &std::collections::HashMap<String, Vec<String>>,
+                parents: &std::collections::HashMap<String, Option<String>>,
+                seen: &mut std::collections::HashSet<String>,
+            ) -> Vec<String> {
+                if !seen.insert(name.to_string()) {
+                    return Vec::new();
+                }
+                let mut out = match parents.get(name) {
+                    Some(Some(parent)) if fields.contains_key(parent) => {
+                        flattened(parent, fields, parents, seen)
+                    }
+                    _ => Vec::new(),
+                };
+                if let Some(own) = fields.get(name) {
+                    out.extend(own.iter().cloned());
+                }
+                out
+            }
+            for name in class_fields.keys().cloned().collect::<Vec<_>>() {
+                let mut seen = std::collections::HashSet::new();
+                let all = flattened(&name, &class_fields, &class_parent, &mut seen);
+                structs.insert(name, all);
             }
         }
         let mut macros: std::collections::HashMap<String, MacroDecl> =

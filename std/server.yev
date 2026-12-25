@@ -19,14 +19,25 @@
 // response, None passes the request on. Handlers and middleware
 // receive the request by value (a copy they may keep).
 //
-// Wire behaviour: HTTP/1.1, one request per connection,
-// Connection: close. Requests are read until the header block
-// plus Content-Length body bytes have arrived, however fragmented
-// (limits: 64 KiB headers -> 431, 16 MiB body -> 413, malformed
-// request line / Content-Length -> 400, Transfer-Encoding ->
-// 501; "Expect: 100-continue" is answered). No TLS, no keep-alive,
-// no chunked bodies -- terminate TLS / keep-alive in a proxy if
-// you need them. Serving is sequential: one connection at a time.
+// Wire behaviour: HTTP/1.1; connections close after each
+// response unless the client explicitly asks for keep-alive
+// (Connection: keep-alive), in which case up to 100 requests
+// are served on the connection with pipelined bytes carried
+// over. (Close-by-default preserves this unit's original
+// behaviour for clients that read to EOF; there is no read
+// timeout, so a keep-alive connection held idle blocks the
+// sequential server.) Requests are
+// read until the header block plus the body have arrived,
+// however fragmented; bodies may be Content-Length or chunked
+// (limits: 64 KiB headers -> 431, 16 MiB decoded body -> 413,
+// malformed request line / Content-Length / chunk framing ->
+// 400, non-chunked Transfer-Encoding -> 501, Content-Length
+// together with Transfer-Encoding -> 400;
+// "Expect: 100-continue" is answered). HEAD is answered from
+// the GET handler with the body stripped, OPTIONS automatically,
+// and 405 carries an Allow header. No TLS in this unit (see
+// std/https.yev) and no read timeout. Serving is sequential:
+// one connection at a time.
 
 const SERVER_MAX_HEADER: Int = 65536;
 const SERVER_MAX_BODY: Int = 16777216;
@@ -497,7 +508,10 @@ fn server_match_pattern(pattern: &String, path: &String,
 // with respect to sockets, so applications can unit-test their
 // whole API through server_dispatch without a network.
 // No route for the path -> 404; path exists under another
-// method -> 405.
+// method -> 405 with an Allow header. HEAD falls back to the
+// GET handler (the serving loop strips the body on the wire),
+// and OPTIONS is answered automatically (204 + Allow) unless
+// an explicit OPTIONS route is registered.
 fn server_dispatch(srv: &Server, req: ServerRequest) -> ServerResponse {
     var m = 0;
     while m < srv.middlewares.len() {
@@ -511,7 +525,10 @@ fn server_dispatch(srv: &Server, req: ServerRequest) -> ServerResponse {
         };
         m = m + 1;
     }
-    var path_matched = false;
+    var allowed: List<String> = [];
+    var head_fallback = 0 - 1;
+    var fallback_names: List<String> = [];
+    var fallback_values: List<String> = [];
     var i = 0;
     while i < srv.route_patterns.len() {
         var names: List<String> = [];
@@ -520,16 +537,81 @@ fn server_dispatch(srv: &Server, req: ServerRequest) -> ServerResponse {
                                 &mut names, &mut values) {
             if &srv.route_methods[i] == &req.method {
                 var routed = server_copy_request(&req);
-                routed.param_names = names;
-                routed.param_values = values;
+                routed.param_names = server_copy_chunks(&names);
+                routed.param_values = server_copy_chunks(&values);
                 return srv.route_handlers[i](routed);
             }
-            path_matched = true;
+            if &req.method == &"HEAD"
+                && &srv.route_methods[i] == &"GET"
+                && head_fallback < 0 {
+                // Remember the GET handler, but keep scanning:
+                // an explicit HEAD route registered later wins.
+                head_fallback = i;
+                fallback_names = server_copy_chunks(&names);
+                fallback_values = server_copy_chunks(&values);
+            }
+            var listed = false;
+            var k = 0;
+            while k < allowed.len() {
+                if &allowed[k] == &srv.route_methods[i] {
+                    listed = true;
+                }
+                k = k + 1;
+            }
+            if !listed {
+                allowed.push(
+                    server_copy_string(&srv.route_methods[i]));
+            }
         }
         i = i + 1;
     }
-    if path_matched {
-        return server_text(405, &"method not allowed");
+    if head_fallback >= 0 {
+        var routed = server_copy_request(&req);
+        routed.param_names = fallback_names;
+        routed.param_values = fallback_values;
+        return srv.route_handlers[head_fallback](routed);
+    }
+    if allowed.len() > 0 {
+        var has_get = false;
+        var has_head = false;
+        var has_options = false;
+        var k = 0;
+        while k < allowed.len() {
+            if &allowed[k] == &"GET" { has_get = true; }
+            if &allowed[k] == &"HEAD" { has_head = true; }
+            if &allowed[k] == &"OPTIONS" { has_options = true; }
+            k = k + 1;
+        }
+        if has_get && !has_head {
+            allowed.push("HEAD");
+        }
+        if !has_options {
+            allowed.push("OPTIONS");
+        }
+        var allow_value = "";
+        var a = 0;
+        while a < allowed.len() {
+            if a > 0 {
+                allow_value += ", ";
+            }
+            allow_value += allowed[a].slice(0, allowed[a].len());
+            a = a + 1;
+        }
+        if &req.method == &"OPTIONS" {
+            var resp = server_text(204, &"");
+            server_response_header(&mut resp, &"Allow",
+                &allow_value);
+            return resp;
+        }
+        var resp = server_text(405, &"method not allowed");
+        server_response_header(&mut resp, &"Allow", &allow_value);
+        return resp;
+    }
+    if &req.method == &"OPTIONS" && &req.path == &"*" {
+        var resp = server_text(204, &"");
+        server_response_header(&mut resp, &"Allow",
+            &"GET, HEAD, POST, PUT, DELETE, OPTIONS");
+        return resp;
     }
     return server_not_found();
 }
@@ -779,127 +861,195 @@ struct ServerRead {
     text: String,
     is_error: Bool
 }
-// Read one complete request from a connected client; on protocol
-// errors returns the error response to send instead (is_error).
-fn server_read_request(client: Int) -> ServerRead {
-    var chunks: List<String> = [];
-    var total = 0;
-    var header_end = 0 - 1;
-    var content_length = 0;
+struct ServerBuffer {
+    text: String
+}
+struct ServerConnRead {
+    text: String,
+    is_error: Bool,
+    has_request: Bool,
+    keep_alive: Bool
+}
+fn server_conn_error(status: Int, message: &String) -> ServerConnRead {
+    return ServerConnRead {
+        text: server_format_response(&server_text(status, message)),
+        is_error: true, has_request: true, keep_alive: false
+    };
+}
+fn server_header_has_token(req: &ServerRequest, name: &String,
+                           token: &String) -> Bool {
+    let value = server_header(req, name);
+    var lowered = "";
+    var i = 0;
+    while i < value.len() {
+        lowered += byte_string(server_lower_byte(value.byte_at(i)));
+        i = i + 1;
+    }
+    var wanted = "";
+    var k = 0;
+    while k < token.len() {
+        wanted += byte_string(server_lower_byte(token.byte_at(k)));
+        k = k + 1;
+    }
+    return server_find_substring(&lowered, &wanted, 0) >= 0;
+}
+// Read one complete request from a connected client, consuming
+// it from `buffer` (pipelined bytes stay in the buffer for the
+// next call). On protocol errors returns the error response to
+// send instead (is_error). has_request is false when the peer
+// closed an idle connection. The returned text is a normalised
+// raw request (chunked bodies already decoded) that
+// server_parse_request accepts.
+fn server_read_conn(client: Int,
+                    buffer: &mut ServerBuffer) -> ServerConnRead {
     var sent_continue = false;
     var done = false;
     while !done {
-        if header_end >= 0 && total >= header_end + content_length {
-            done = true;
-        } else {
-            let chunk: String = tcp_recv(client);
-            if chunk.len() == 0 {
-                done = true;
-            } else {
-                total = total + chunk.len();
-                chunks.push(chunk);
-                if header_end < 0 {
-                    let joined = server_join_pieces(
-                        server_copy_chunks(&chunks));
-                    header_end = server_header_end(&joined);
-                    if header_end < 0 && total > SERVER_MAX_HEADER {
-                        return ServerRead {
-                            text: server_format_response(&server_text(
-                                431, &"request headers too large")),
-                            is_error: true
-                        };
-                    }
-                    if header_end > SERVER_MAX_HEADER {
-                        return ServerRead {
-                            text: server_format_response(&server_text(
-                                431, &"request headers too large")),
-                            is_error: true
-                        };
-                    }
-                    if header_end >= 0 {
-                        if server_has_header(&joined,
-                                             &"Transfer-Encoding") {
-                            return ServerRead {
-                                text: server_format_response(
-                                    &server_text(501,
-                                        &"transfer-encoding not supported")),
-                                is_error: true
-                            };
-                        }
-                        let declared = server_content_length(&joined);
-                        if declared == 0 - 2 {
-                            return ServerRead {
-                                text: server_format_response(
-                                    &server_text(400,
-                                        &"invalid content-length")),
-                                is_error: true
-                            };
-                        }
-                        if declared > SERVER_MAX_BODY {
-                            return ServerRead {
-                                text: server_format_response(
-                                    &server_text(413,
-                                        &"request body too large")),
-                                is_error: true
-                            };
-                        }
-                        if declared > 0 {
-                            content_length = declared;
-                        }
-                        if !sent_continue
-                            && total < header_end + content_length {
-                            match server_parse_request(&joined) {
-                                Some(partial) => {
-                                    let expect = server_header(
-                                        &partial, &"Expect");
-                                    if server_ascii_ieq(&expect,
-                                                        &"100-continue") {
-                                        tcp_send(client,
-                                            &"HTTP/1.1 100 Continue\r\n\r\n");
-                                        sent_continue = true;
-                                    }
-                                },
-                                None => {
-                                }
-                            };
-                        }
-                    }
+        if buffer.text.len() > 0 {
+            let header_end = server_header_end(&buffer.text);
+            if header_end < 0 {
+                if buffer.text.len() > SERVER_MAX_HEADER {
+                    buffer.text = "";
+                    return server_conn_error(431,
+                        &"request headers too large");
                 }
+            } else if header_end > SERVER_MAX_HEADER {
+                buffer.text = "";
+                return server_conn_error(431,
+                    &"request headers too large");
+            } else {
+                match server_parse_request(&buffer.text) {
+                    Some(partial) => {
+                        let has_te = server_has_header(&buffer.text,
+                            &"Transfer-Encoding");
+                        let declared = server_content_length(&buffer.text);
+                        if has_te && declared >= 0 {
+                            buffer.text = "";
+                            return server_conn_error(400,
+                                &"content-length with transfer-encoding");
+                        }
+                        if has_te {
+                            if !server_header_has_token(&partial,
+                                    &"Transfer-Encoding",
+                                    &"chunked") {
+                                buffer.text = "";
+                                return server_conn_error(501,
+                                    &"transfer-encoding not supported");
+                            }
+                            let decoded = server_decode_chunked(
+                                &buffer.text, header_end);
+                            if !decoded.ok {
+                                buffer.text = "";
+                                if decoded.error_status == 413 {
+                                    return server_conn_error(413,
+                                        &"request body too large");
+                                }
+                                return server_conn_error(400,
+                                    &"malformed chunked body");
+                            }
+                            if decoded.complete {
+                                let raw = buffer.text.slice(
+                                    0, header_end) + decoded.body;
+                                let rest = buffer.text.slice(
+                                    header_end + decoded.consumed,
+                                    buffer.text.len());
+                                let keep = server_wants_keep_alive(
+                                    &raw);
+                                buffer.text = rest;
+                                return ServerConnRead {
+                                    text: raw, is_error: false,
+                                    has_request: true,
+                                    keep_alive: keep
+                                };
+                            }
+                        } else {
+                            if declared == 0 - 2 {
+                                buffer.text = "";
+                                return server_conn_error(400,
+                                    &"invalid content-length");
+                            }
+                            if declared > SERVER_MAX_BODY {
+                                buffer.text = "";
+                                return server_conn_error(413,
+                                    &"request body too large");
+                            }
+                            var content_length = 0;
+                            if declared > 0 {
+                                content_length = declared;
+                            }
+                            if buffer.text.len()
+                                >= header_end + content_length {
+                                let raw = buffer.text.slice(0,
+                                    header_end + content_length);
+                                let rest = buffer.text.slice(
+                                    header_end + content_length,
+                                    buffer.text.len());
+                                let keep = server_wants_keep_alive(
+                                    &raw);
+                                buffer.text = rest;
+                                return ServerConnRead {
+                                    text: raw, is_error: false,
+                                    has_request: true,
+                                    keep_alive: keep
+                                };
+                            }
+                        }
+                        if !sent_continue {
+                            let expect = server_header(
+                                &partial, &"Expect");
+                            if server_ascii_ieq(&expect,
+                                                &"100-continue") {
+                                tcp_send(client,
+                                    &"HTTP/1.1 100 Continue\r\n\r\n");
+                                sent_continue = true;
+                            }
+                        }
+                    },
+                    None => {
+                        buffer.text = "";
+                        return server_conn_error(400,
+                            &"malformed request line");
+                    }
+                };
             }
         }
-    }
-    let joined = server_join_pieces(server_copy_chunks(&chunks));
-    if header_end < 0 {
-        if joined.len() == 0 {
-            return ServerRead { text: "", is_error: true };
+        let chunk: String = tcp_recv(client);
+        if chunk.len() == 0 {
+            if buffer.text.len() == 0 {
+                return ServerConnRead {
+                    text: "", is_error: true,
+                    has_request: false, keep_alive: false
+                };
+            }
+            let header_end = server_header_end(&buffer.text);
+            buffer.text = "";
+            if header_end < 0 {
+                return server_conn_error(400,
+                    &"incomplete request headers");
+            }
+            return server_conn_error(400,
+                &"incomplete request body");
         }
-        return ServerRead {
-            text: server_format_response(
-                &server_text(400, &"incomplete request headers")),
-            is_error: true
-        };
+        let joined = server_copy_string(&buffer.text) + chunk;
+        buffer.text = joined;
     }
-    if total < header_end + content_length {
-        return ServerRead {
-            text: server_format_response(
-                &server_text(400, &"incomplete request body")),
-            is_error: true
-        };
-    }
-    let request = joined.slice(0, header_end + content_length);
-    // Validate the request line now so dispatch never sees junk.
-    match server_parse_request(&request) {
-        Some(parsed) => {
-            return ServerRead { text: request, is_error: false };
-        },
-        None => {
-            return ServerRead {
-                text: server_format_response(
-                    &server_text(400, &"malformed request line")),
-                is_error: true
-            };
-        }
+    return ServerConnRead {
+        text: "", is_error: true, has_request: false,
+        keep_alive: false
     };
+}
+// Read one complete request from a connected client; on protocol
+// errors returns the error response to send instead (is_error).
+// Kept for compatibility; the serving loop uses
+// server_read_conn so pipelined bytes are not lost.
+fn server_read_request(client: Int) -> ServerRead {
+    var buffer = ServerBuffer { text: "" };
+    let read = server_read_conn(client, &mut buffer);
+    if !read.has_request {
+        return ServerRead { text: "", is_error: true };
+    }
+    let is_error = read.is_error;
+    return ServerRead { text: read.text, is_error: is_error };
 }
 fn server_copy_chunks(chunks: &List<String>) -> List<String> {
     var out: List<String> = [];
@@ -924,27 +1074,54 @@ fn server_ascii_ieq(a: &String, b: &String) -> Bool {
     }
     return true;
 }
-fn server_handle_client(srv: &Server, client: Int) -> Unit {
-    let read = server_read_request(client);
-    if read.text.len() > 0 {
-        if read.is_error {
+// Serve requests on one connected client until the peer closes,
+// asks to close, a protocol error occurs, or max_requests is
+// reached. Returns how many requests were answered.
+fn server_handle_client_n(srv: &Server, client: Int,
+                          max_requests: Int) -> Int {
+    var buffer = ServerBuffer { text: "" };
+    var served = 0;
+    var open = true;
+    while open && served < max_requests {
+        let read = server_read_conn(client, &mut buffer);
+        if !read.has_request {
+            open = false;
+        } else if read.is_error {
             tcp_send(client, &read.text);
+            served = served + 1;
+            open = false;
         } else {
             match server_parse_request(&read.text) {
                 Some(request) => {
+                    let head_only = &request.method == &"HEAD";
                     let response = server_dispatch(srv, request);
-                    let wire = server_format_response(&response);
+                    let keep = read.keep_alive
+                        && served + 1 < max_requests;
+                    let wire = server_format_response_conn(
+                        &response, keep, head_only);
                     tcp_send(client, &wire);
+                    served = served + 1;
+                    if !keep {
+                        open = false;
+                    }
                 },
                 None => {
                     let wire = server_format_response(
-                        &server_text(400, &"malformed request line"));
+                        &server_text(400,
+                            &"malformed request line"));
                     tcp_send(client, &wire);
+                    served = served + 1;
+                    open = false;
                 }
             };
         }
     }
     tcp_close(client);
+    return served;
+}
+fn server_handle_client(srv: &Server, client: Int) -> Unit {
+    server_handle_client_n(srv, client,
+        SERVER_MAX_REQUESTS_PER_CONN);
 }
 // Serve exactly n requests on port, then return. False when
 // listen fails. (n <= 0 serves none and returns true.)
@@ -960,8 +1137,8 @@ fn server_serve_n(srv: &Server, port: Int, n: Int) -> Bool {
     while served < n {
         let client: Int = tcp_accept(listener);
         if client >= 0 {
-            server_handle_client(srv, client);
-            served = served + 1;
+            served = served + server_handle_client_n(
+                srv, client, n - served);
         }
     }
     tcp_close(listener);
@@ -1318,5 +1495,1074 @@ fn server_format_response_full(resp: &ServerResponse) -> String {
     }
     pieces.push("\r\n");
     pieces.push(server_copy_string(&resp.body));
+    return server_join_pieces(pieces);
+}
+
+// ---- wave4: chunked bodies, keep-alive, HEAD/OPTIONS, form /
+// cookie / auth parsing, multipart uploads, static files
+// (docs/WAVE4_ENGINES.md) ----
+//
+// Wire behaviour after this wave: chunked request bodies are
+// decoded (extensions and trailers accepted, the 16 MiB body
+// limit applies to the decoded body, a request carrying both
+// Content-Length and Transfer-Encoding is rejected 400 as a
+// smuggling guard); connections are kept alive when the client
+// explicitly sends Connection: keep-alive (close remains the
+// default, preserving prior behaviour; at most
+// SERVER_MAX_REQUESTS_PER_CONN requests per connection,
+// pipelined bytes are carried over); HEAD is answered from the
+// GET handler with the body stripped on the wire; OPTIONS is
+// answered automatically and 405/OPTIONS carry an Allow
+// header. Serving is still sequential, one connection at a
+// time, and there is still no TLS in this unit (std/https.yev
+// and std/tls.yev are the TLS path) and no read timeout: a
+// client that connects and sends nothing blocks the server.
+
+const SERVER_MAX_REQUESTS_PER_CONN: Int = 100;
+
+fn server_find_substring(haystack: &String, needle: &String,
+                         from: Int) -> Int {
+    if needle.len() == 0 {
+        return from;
+    }
+    var i = from;
+    if i < 0 {
+        i = 0;
+    }
+    while i + needle.len() <= haystack.len() {
+        var same = true;
+        var k = 0;
+        while k < needle.len() {
+            if haystack.byte_at(i + k) != needle.byte_at(k) {
+                same = false;
+                k = needle.len();
+            } else {
+                k = k + 1;
+            }
+        }
+        if same {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn server_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && (s.byte_at(start) == 32
+        || s.byte_at(start) == 9 || s.byte_at(start) == 13
+        || s.byte_at(start) == 10) {
+        start = start + 1;
+    }
+    while end > start && (s.byte_at(end - 1) == 32
+        || s.byte_at(end - 1) == 9 || s.byte_at(end - 1) == 13
+        || s.byte_at(end - 1) == 10) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+// ---- chunked transfer coding (RFC 9112 section 7.1) ----
+
+struct ServerChunked {
+    body: String,
+    ok: Bool,
+    complete: Bool,
+    consumed: Int,
+    error_status: Int
+}
+// Decode a chunked body starting at byte `start` of raw.
+// complete=false with ok=true means more bytes are needed;
+// ok=false is malformed (error_status 400) or over the body
+// limit (413). consumed counts bytes from `start` through the
+// trailer blank line, so pipelined bytes after it survive.
+fn server_decode_chunked(raw: &String, start: Int) -> ServerChunked {
+    var pieces: List<String> = [];
+    var body_len = 0;
+    var pos = start;
+    var done = false;
+    while !done {
+        // Chunk-size line: hex digits, optional ;extensions.
+        var line_end = pos;
+        while line_end < raw.len() && raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        if line_end >= raw.len() {
+            return ServerChunked {
+                body: "", ok: true, complete: false,
+                consumed: 0, error_status: 0
+            };
+        }
+        var content_end = line_end;
+        if content_end > pos && raw.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        var size: Int = 0;
+        var digits = 0;
+        var i = pos;
+        var bad = false;
+        while i < content_end && raw.byte_at(i) != 59 {
+            let b = raw.byte_at(i);
+            if b == 32 || b == 9 {
+                // Whitespace before extensions is tolerated by
+                // some senders; skip it only after digits.
+                if digits == 0 {
+                    bad = true;
+                }
+            } else {
+                let digit = server_hex_value(b);
+                if digit < 0 {
+                    bad = true;
+                } else {
+                    if size > (9223372036854775807 - digit) / 16 {
+                        bad = true;
+                    } else {
+                        size = size * 16 + digit;
+                    }
+                    digits = digits + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if bad || digits == 0 {
+            return ServerChunked {
+                body: "", ok: false, complete: false,
+                consumed: 0, error_status: 400
+            };
+        }
+        pos = line_end + 1;
+        if size == 0 {
+            // Trailer lines until a blank line.
+            var trailer_done = false;
+            while !trailer_done {
+                let line_start = pos;
+                var t_end = pos;
+                while t_end < raw.len()
+                    && raw.byte_at(t_end) != 10 {
+                    t_end = t_end + 1;
+                }
+                if t_end >= raw.len() {
+                    return ServerChunked {
+                        body: "", ok: true, complete: false,
+                        consumed: 0, error_status: 0
+                    };
+                }
+                var t_content_end = t_end;
+                if t_content_end > line_start
+                    && raw.byte_at(t_content_end - 1) == 13 {
+                    t_content_end = t_content_end - 1;
+                }
+                pos = t_end + 1;
+                if t_content_end == line_start {
+                    trailer_done = true;
+                }
+            }
+            done = true;
+        } else {
+            if body_len + size > SERVER_MAX_BODY {
+                return ServerChunked {
+                    body: "", ok: false, complete: false,
+                    consumed: 0, error_status: 413
+                };
+            }
+            if pos + size > raw.len() {
+                return ServerChunked {
+                    body: "", ok: true, complete: false,
+                    consumed: 0, error_status: 0
+                };
+            }
+            pieces.push(raw.slice(pos, pos + size));
+            body_len = body_len + size;
+            pos = pos + size;
+            // Chunk data is followed by CRLF (LF tolerated).
+            if pos >= raw.len() {
+                return ServerChunked {
+                    body: "", ok: true, complete: false,
+                    consumed: 0, error_status: 0
+                };
+            }
+            if raw.byte_at(pos) == 13 {
+                if pos + 1 >= raw.len() {
+                    return ServerChunked {
+                        body: "", ok: true, complete: false,
+                        consumed: 0, error_status: 0
+                    };
+                }
+                if raw.byte_at(pos + 1) != 10 {
+                    return ServerChunked {
+                        body: "", ok: false, complete: false,
+                        consumed: 0, error_status: 400
+                    };
+                }
+                pos = pos + 2;
+            } else if raw.byte_at(pos) == 10 {
+                pos = pos + 1;
+            } else {
+                return ServerChunked {
+                    body: "", ok: false, complete: false,
+                    consumed: 0, error_status: 400
+                };
+            }
+        }
+    }
+    return ServerChunked {
+        body: server_join_pieces(pieces), ok: true,
+        complete: true, consumed: pos - start, error_status: 0
+    };
+}
+// Serialise a response with Transfer-Encoding: chunked (one
+// chunk for the whole body). Connection: close, like
+// server_format_response; the serving loop uses its own
+// keep-alive-aware formatter.
+fn server_format_response_chunked(resp: &ServerResponse) -> String {
+    var code = resp.status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    var pieces: List<String> = [];
+    pieces.push("HTTP/1.1 " + to_string(code) + " "
+        + server_status_text_full(code));
+    pieces.push("\r\nContent-Type: ");
+    pieces.push(server_safe_content_type(&resp.content_type));
+    pieces.push("\r\nTransfer-Encoding: chunked");
+    pieces.push("\r\nConnection: close\r\n");
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = server_copy_string(&resp.extra_headers[i]);
+        var safe = header.len() > 0;
+        var j = 0;
+        while j < header.len() {
+            let b = header.byte_at(j);
+            if b < 32 || b > 126 {
+                safe = false;
+            }
+            j = j + 1;
+        }
+        if safe {
+            pieces.push(header);
+            pieces.push("\r\n");
+        }
+        i = i + 1;
+    }
+    pieces.push("\r\n");
+    if resp.body.len() > 0 {
+        // Hex chunk size.
+        let hex = "0123456789abcdef";
+        var size = resp.body.len();
+        var digits: List<Int> = [];
+        while size > 0 {
+            digits.push(size % 16);
+            size = size / 16;
+        }
+        var k = digits.len() - 1;
+        while k >= 0 {
+            pieces.push(hex.slice(digits[k], digits[k] + 1));
+            k = k - 1;
+        }
+        pieces.push("\r\n");
+        pieces.push(server_copy_string(&resp.body));
+        pieces.push("\r\n");
+    }
+    pieces.push("0\r\n\r\n");
+    return server_join_pieces(pieces);
+}
+
+// ---- keep-alive aware response formatting ----
+// Content-Length always describes the body the equivalent GET
+// would return; head_only strips the body bytes (HEAD), and a
+// 204 response carries no body and Content-Length: 0.
+fn server_format_response_conn(resp: &ServerResponse,
+                               keep_alive: Bool,
+                               head_only: Bool) -> String {
+    var code = resp.status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    var body_len = resp.body.len();
+    if code == 204 {
+        body_len = 0;
+    }
+    var pieces: List<String> = [];
+    pieces.push("HTTP/1.1 " + to_string(code) + " "
+        + server_status_text_full(code));
+    pieces.push("\r\nContent-Type: ");
+    pieces.push(server_safe_content_type(&resp.content_type));
+    pieces.push("\r\nContent-Length: ");
+    pieces.push(to_string(body_len));
+    if keep_alive {
+        pieces.push("\r\nConnection: keep-alive\r\n");
+    } else {
+        pieces.push("\r\nConnection: close\r\n");
+    }
+    var i = 0;
+    while i < resp.extra_headers.len() {
+        let header = server_copy_string(&resp.extra_headers[i]);
+        var safe = header.len() > 0;
+        var j = 0;
+        while j < header.len() {
+            let b = header.byte_at(j);
+            if b < 32 || b > 126 {
+                safe = false;
+            }
+            j = j + 1;
+        }
+        if safe {
+            pieces.push(header);
+            pieces.push("\r\n");
+        }
+        i = i + 1;
+    }
+    pieces.push("\r\n");
+    if !head_only && code != 204 {
+        pieces.push(server_copy_string(&resp.body));
+    }
+    return server_join_pieces(pieces);
+}
+// Does this raw request ask to keep the connection open?
+// Only an explicit "Connection: keep-alive" token does:
+// close-by-default is this unit's original behaviour and
+// existing clients read responses to EOF.
+fn server_wants_keep_alive(raw: &String) -> Bool {
+    match server_parse_request(raw) {
+        Some(req) => {
+            let connection = server_header(&req, &"Connection");
+            var start = 0;
+            var i = 0;
+            var saw_close = false;
+            var saw_keep_alive = false;
+            while i <= connection.len() {
+                if i == connection.len()
+                    || connection.byte_at(i) == 44 {
+                    let token = server_trim(
+                        &connection.slice(start, i));
+                    if server_ascii_ieq(&token, &"close") {
+                        saw_close = true;
+                    }
+                    if server_ascii_ieq(&token, &"keep-alive") {
+                        saw_keep_alive = true;
+                    }
+                    start = i + 1;
+                }
+                i = i + 1;
+            }
+            if saw_close {
+                return false;
+            }
+            if saw_keep_alive {
+                return true;
+            }
+        },
+        None => {
+            return false;
+        }
+    };
+    return false;
+}
+
+// ---- request data: query/form values, cookies, auth ----
+
+// Percent-encode a string for a URL component: unreserved
+// bytes (A-Z a-z 0-9 - _ . ~) pass through, everything else
+// becomes %XX (space is %20, not +).
+fn server_url_encode(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126;
+        if unreserved {
+            pieces.push(s.slice(i, i + 1));
+        } else {
+            pieces.push("%");
+            pieces.push(hex.slice(b / 16, b / 16 + 1));
+            pieces.push(hex.slice(b % 16, b % 16 + 1));
+        }
+        i = i + 1;
+    }
+    return server_join_pieces(pieces);
+}
+// Percent-decode only (%XX), leaving '+' alone: the path form.
+fn server_percent_decode(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 && i + 2 < s.len()
+            && server_hex_value(s.byte_at(i + 1)) >= 0
+            && server_hex_value(s.byte_at(i + 2)) >= 0 {
+            pieces.push(byte_string(
+                server_hex_value(s.byte_at(i + 1)) * 16
+                    + server_hex_value(s.byte_at(i + 2))));
+            i = i + 3;
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return server_join_pieces(pieces);
+}
+fn server_pairs_values(text: &String,
+                       name: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 38 {
+            if i > start {
+                let pair = text.slice(start, i);
+                var eq = 0 - 1;
+                var k = 0;
+                while k < pair.len() && eq < 0 {
+                    if pair.byte_at(k) == 61 {
+                        eq = k;
+                    }
+                    k = k + 1;
+                }
+                var raw_key = server_copy_string(&pair);
+                var raw_value = "";
+                if eq >= 0 {
+                    raw_key = pair.slice(0, eq);
+                    raw_value = pair.slice(eq + 1, pair.len());
+                }
+                if server_url_decode(&raw_key) == name {
+                    out.push(server_url_decode(&raw_value));
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// All values of a query parameter, in order (repeated keys).
+fn server_query_params(req: &ServerRequest,
+                       name: &String) -> List<String> {
+    return server_pairs_values(&req.query, name);
+}
+// Is the request's Content-Type the given media type?
+// Parameters after ';' are ignored, comparison is
+// case-insensitive.
+fn server_content_type_is(req: &ServerRequest,
+                          media_type: &String) -> Bool {
+    let value = server_header(req, &"Content-Type");
+    var end = 0;
+    while end < value.len() && value.byte_at(end) != 59 {
+        end = end + 1;
+    }
+    let actual = server_trim(&value.slice(0, end));
+    return server_ascii_ieq(&actual, media_type);
+}
+// All values of a form field from an
+// application/x-www-form-urlencoded body; empty when the
+// content type is anything else.
+fn server_form_params(req: &ServerRequest,
+                      name: &String) -> List<String> {
+    if !server_content_type_is(req,
+            &"application/x-www-form-urlencoded") {
+        var empty: List<String> = [];
+        return empty;
+    }
+    return server_pairs_values(&req.body, name);
+}
+// First value of a form field, or "" when absent.
+fn server_form_param(req: &ServerRequest, name: &String) -> String {
+    let values = server_form_params(req, name);
+    if values.len() == 0 {
+        return "";
+    }
+    return server_copy_string(&values[0]);
+}
+// Cookie value by name from the Cookie header, or "".
+// Surrounding double quotes are stripped.
+fn server_cookie(req: &ServerRequest, name: &String) -> String {
+    let header = server_header(req, &"Cookie");
+    var start = 0;
+    var i = 0;
+    while i <= header.len() {
+        if i == header.len() || header.byte_at(i) == 59 {
+            let pair = server_trim(&header.slice(start, i));
+            var eq = 0 - 1;
+            var k = 0;
+            while k < pair.len() && eq < 0 {
+                if pair.byte_at(k) == 61 {
+                    eq = k;
+                }
+                k = k + 1;
+            }
+            if eq > 0 {
+                let key = server_trim(&pair.slice(0, eq));
+                if &key == name {
+                    var value = server_trim(
+                        &pair.slice(eq + 1, pair.len()));
+                    if value.len() >= 2
+                        && value.byte_at(0) == 34
+                        && value.byte_at(value.len() - 1) == 34 {
+                        value = value.slice(1, value.len() - 1);
+                    }
+                    return value;
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn server_base64_value(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 97 && b <= 122 {
+        return b - 71;
+    }
+    if b >= 48 && b <= 57 {
+        return b + 4;
+    }
+    if b == 43 {
+        return 62;
+    }
+    if b == 47 {
+        return 63;
+    }
+    return 0 - 1;
+}
+
+struct ServerBasicAuth {
+    username: String,
+    password: String,
+    ok: Bool
+}
+// Parse "Authorization: Basic base64(user:password)".
+// ok=false when absent, malformed, or without a colon. (Basic
+// auth is only safe over TLS; this parses, it does not bless.)
+fn server_basic_auth(req: &ServerRequest) -> ServerBasicAuth {
+    let bad = ServerBasicAuth {
+        username: "", password: "", ok: false
+    };
+    // (Constructed fresh at each return below: the ownership
+    // checker treats an early return as a move.)
+    let header = server_header(req, &"Authorization");
+    if header.len() < 6
+        || !server_ascii_ieq(&header.slice(0, 5), &"Basic")
+        || header.byte_at(5) != 32 {
+        return ServerBasicAuth { username: "", password: "", ok: false };
+    }
+    let encoded = server_trim(&header.slice(6, header.len()));
+    var pieces: List<String> = [];
+    var accumulator = 0;
+    var bits = 0;
+    var i = 0;
+    var padding = 0;
+    while i < encoded.len() {
+        let b = encoded.byte_at(i);
+        if b == 61 {
+            padding = padding + 1;
+        } else {
+            if padding > 0 {
+                return ServerBasicAuth { username: "", password: "", ok: false };
+            }
+            let value = server_base64_value(b);
+            if value < 0 {
+                return ServerBasicAuth { username: "", password: "", ok: false };
+            }
+            accumulator = accumulator * 64 + value;
+            bits = bits + 6;
+            if bits >= 8 {
+                bits = bits - 8;
+                var divisor = 1;
+                var shift = 0;
+                while shift < bits {
+                    divisor = divisor * 2;
+                    shift = shift + 1;
+                }
+                pieces.push(byte_string(
+                    (accumulator / divisor) % 256));
+                accumulator = accumulator % divisor;
+            }
+        }
+        i = i + 1;
+    }
+    if padding > 2 {
+        return ServerBasicAuth { username: "", password: "", ok: false };
+    }
+    let decoded = server_join_pieces(pieces);
+    var colon = 0 - 1;
+    var k = 0;
+    while k < decoded.len() && colon < 0 {
+        if decoded.byte_at(k) == 58 {
+            colon = k;
+        }
+        k = k + 1;
+    }
+    if colon < 0 {
+        return ServerBasicAuth { username: "", password: "", ok: false };
+    }
+    return ServerBasicAuth {
+        username: decoded.slice(0, colon),
+        password: decoded.slice(colon + 1, decoded.len()),
+        ok: true
+    };
+}
+// Bearer token from the Authorization header, or "".
+fn server_bearer_token(req: &ServerRequest) -> String {
+    let header = server_header(req, &"Authorization");
+    if header.len() < 7
+        || !server_ascii_ieq(&header.slice(0, 6), &"Bearer")
+        || header.byte_at(6) != 32 {
+        return "";
+    }
+    return server_trim(&header.slice(7, header.len()));
+}
+
+// ---- multipart/form-data uploads (RFC 7578) ----
+
+struct ServerPart {
+    name: String,
+    filename: String,
+    content_type: String,
+    body: String
+}
+struct ServerMultipart {
+    parts: List<ServerPart>,
+    ok: Bool
+}
+fn server_disposition_param(disposition: &String,
+                            param: &String) -> String {
+    // Find param= in a Content-Disposition value; the value is
+    // a quoted string (backslash escapes honoured) or a token.
+    var i = 0;
+    while i + param.len() < disposition.len() {
+        if disposition.byte_at(i + param.len()) == 61 {
+            var same = true;
+            var k = 0;
+            while k < param.len() {
+                if server_lower_byte(disposition.byte_at(i + k))
+                    != server_lower_byte(param.byte_at(k)) {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            // The parameter name must start a parameter (after
+            // ';' or whitespace), not be a suffix of another.
+            var boundary_ok = i == 0;
+            if i > 0 {
+                let before = disposition.byte_at(i - 1);
+                boundary_ok = before == 59 || before == 32
+                    || before == 9;
+            }
+            if same && boundary_ok {
+                var at = i + param.len() + 1;
+                if at < disposition.len()
+                    && disposition.byte_at(at) == 34 {
+                    at = at + 1;
+                    var pieces: List<String> = [];
+                    while at < disposition.len()
+                        && disposition.byte_at(at) != 34 {
+                        if disposition.byte_at(at) == 92
+                            && at + 1 < disposition.len() {
+                            at = at + 1;
+                        }
+                        pieces.push(disposition.slice(at, at + 1));
+                        at = at + 1;
+                    }
+                    return server_join_pieces(pieces);
+                }
+                let start = at;
+                while at < disposition.len()
+                    && disposition.byte_at(at) != 59 {
+                    at = at + 1;
+                }
+                return server_trim(
+                    &disposition.slice(start, at));
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+// Parse a multipart/form-data request body into parts. Text
+// fields have filename "" and content_type "text/plain" unless
+// the part declares one. ok=false when the content type or
+// boundary is missing, the closing boundary is absent, or a
+// part lacks a Content-Disposition name. Part bodies are the
+// exact bytes between the header blank line and the CRLF
+// before the next boundary.
+fn server_parse_multipart(req: &ServerRequest) -> ServerMultipart {
+    var no_parts: List<ServerPart> = [];
+    if !server_content_type_is(req, &"multipart/form-data") {
+        return ServerMultipart { parts: no_parts, ok: false };
+    }
+    let content_type = server_header(req, &"Content-Type");
+    var boundary = "";
+    let marker = server_find_substring(
+        &content_type, &"boundary=", 0);
+    if marker >= 0 {
+        var rest = server_trim(&content_type.slice(
+            marker + 9, content_type.len()));
+        var end = 0;
+        while end < rest.len() && rest.byte_at(end) != 59 {
+            end = end + 1;
+        }
+        boundary = server_trim(&rest.slice(0, end));
+        if boundary.len() >= 2 && boundary.byte_at(0) == 34
+            && boundary.byte_at(boundary.len() - 1) == 34 {
+            boundary = boundary.slice(1, boundary.len() - 1);
+        }
+    }
+    if boundary.len() == 0 || boundary.len() > 70 {
+        var empty_parts: List<ServerPart> = [];
+        return ServerMultipart { parts: empty_parts, ok: false };
+    }
+    let delimiter = "--" + boundary;
+    let body = server_copy_string(&req.body);
+    var parts: List<ServerPart> = [];
+    var pos = server_find_substring(&body, &delimiter, 0);
+    if pos < 0 {
+        var missing: List<ServerPart> = [];
+        return ServerMultipart { parts: missing, ok: false };
+    }
+    pos = pos + delimiter.len();
+    var closed = false;
+    var failed = false;
+    while !closed && !failed {
+        // After a delimiter: "--" closes, CRLF starts a part.
+        if pos + 1 < body.len() && body.byte_at(pos) == 45
+            && body.byte_at(pos + 1) == 45 {
+            closed = true;
+        } else {
+            if pos < body.len() && body.byte_at(pos) == 13 {
+                pos = pos + 1;
+            }
+            if pos < body.len() && body.byte_at(pos) == 10 {
+                pos = pos + 1;
+            } else {
+                failed = true;
+            }
+            if !failed {
+                let next = server_find_substring(
+                    &body, &("\r\n" + delimiter), pos);
+                if next < 0 {
+                    failed = true;
+                } else {
+                    let part_text = body.slice(pos, next);
+                    let header_end = server_header_end(&part_text);
+                    if header_end < 0 {
+                        failed = true;
+                    } else {
+                        let probe = ServerRequest {
+                            method: "POST", path: "/", query: "",
+                            body: "",
+                            headers_raw: part_text.slice(
+                                0, header_end),
+                            param_names: [], param_values: []
+                        };
+                        let disposition = server_header(
+                            &probe, &"Content-Disposition");
+                        let name = server_disposition_param(
+                            &disposition, &"name");
+                        if name.len() == 0 {
+                            failed = true;
+                        } else {
+                            var part_type = server_header(
+                                &probe, &"Content-Type");
+                            if part_type.len() == 0 {
+                                part_type = "text/plain";
+                            }
+                            parts.push(ServerPart {
+                                name: name,
+                                filename:
+                                    server_disposition_param(
+                                        &disposition,
+                                        &"filename"),
+                                content_type: part_type,
+                                body: part_text.slice(
+                                    header_end, part_text.len())
+                            });
+                        }
+                    }
+                    pos = next + 2 + delimiter.len();
+                }
+            }
+        }
+        if parts.len() > 1000 {
+            failed = true;
+        }
+    }
+    if failed || !closed {
+        var discarded: List<ServerPart> = [];
+        return ServerMultipart { parts: discarded, ok: false };
+    }
+    return ServerMultipart { parts: parts, ok: true };
+}
+// First multipart part with the given field name, or a part
+// with name "" when absent.
+fn server_multipart_part(parsed: &ServerMultipart,
+                         name: &String) -> ServerPart {
+    var i = 0;
+    while i < parsed.parts.len() {
+        if &parsed.parts[i].name == name {
+            return ServerPart {
+                name: server_copy_string(&parsed.parts[i].name),
+                filename: server_copy_string(
+                    &parsed.parts[i].filename),
+                content_type: server_copy_string(
+                    &parsed.parts[i].content_type),
+                body: server_copy_string(&parsed.parts[i].body)
+            };
+        }
+        i = i + 1;
+    }
+    return ServerPart {
+        name: "", filename: "", content_type: "", body: ""
+    };
+}
+
+// ---- static files ----
+
+// MIME type by file extension (lowercase comparison); unknown
+// extensions are application/octet-stream.
+fn server_mime_type(path: &String) -> String {
+    var dot = 0 - 1;
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            dot = 0 - 1;
+        } else if path.byte_at(i) == 46 {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if dot < 0 || dot == path.len() - 1 {
+        return "application/octet-stream";
+    }
+    var ext = "";
+    var k = dot + 1;
+    while k < path.len() {
+        ext += byte_string(server_lower_byte(path.byte_at(k)));
+        k = k + 1;
+    }
+    if &ext == &"html" || &ext == &"htm" {
+        return "text/html; charset=utf-8";
+    }
+    if &ext == &"css" {
+        return "text/css; charset=utf-8";
+    }
+    if &ext == &"js" || &ext == &"mjs" {
+        return "text/javascript; charset=utf-8";
+    }
+    if &ext == &"json" {
+        return "application/json";
+    }
+    if &ext == &"txt" || &ext == &"md" {
+        return "text/plain; charset=utf-8";
+    }
+    if &ext == &"png" {
+        return "image/png";
+    }
+    if &ext == &"jpg" || &ext == &"jpeg" {
+        return "image/jpeg";
+    }
+    if &ext == &"gif" {
+        return "image/gif";
+    }
+    if &ext == &"svg" {
+        return "image/svg+xml";
+    }
+    if &ext == &"webp" {
+        return "image/webp";
+    }
+    if &ext == &"ico" {
+        return "image/x-icon";
+    }
+    if &ext == &"pdf" {
+        return "application/pdf";
+    }
+    if &ext == &"wasm" {
+        return "application/wasm";
+    }
+    if &ext == &"xml" {
+        return "application/xml";
+    }
+    if &ext == &"csv" {
+        return "text/csv; charset=utf-8";
+    }
+    if &ext == &"mp3" {
+        return "audio/mpeg";
+    }
+    if &ext == &"mp4" {
+        return "video/mp4";
+    }
+    if &ext == &"zip" {
+        return "application/zip";
+    }
+    return "application/octet-stream";
+}
+// Serve a file under root for a GET/HEAD request. The path is
+// percent-decoded, then any ".." segment (however encoded),
+// backslash, or control byte is rejected 403; "." and empty
+// segments are dropped, so the result cannot escape root.
+// A directory path (or one ending in '/') serves its
+// index.html. Conditional (If-None-Match) and Range requests
+// are honoured via the existing helpers. Missing files 404,
+// other methods 405 with Allow.
+fn server_static_file(root: &String,
+                      req: &ServerRequest) -> ServerResponse {
+    if &req.method != &"GET" && &req.method != &"HEAD" {
+        var resp = server_text(405, &"method not allowed");
+        server_response_header(&mut resp, &"Allow",
+            &"GET, HEAD, OPTIONS");
+        return resp;
+    }
+    let decoded = server_percent_decode(&req.path);
+    var i = 0;
+    while i < decoded.len() {
+        let b = decoded.byte_at(i);
+        if b < 32 || b == 127 || b == 92 {
+            return server_text(403, &"forbidden");
+        }
+        i = i + 1;
+    }
+    let segments = server_split_path(&decoded);
+    var relative = "";
+    var s = 0;
+    while s < segments.len() {
+        if &segments[s] == &".." {
+            return server_text(403, &"forbidden");
+        }
+        if &segments[s] != &"." {
+            if relative.len() > 0 {
+                relative += "/";
+            }
+            relative += segments[s].slice(0, segments[s].len());
+        }
+        s = s + 1;
+    }
+    var base = server_copy_string(root);
+    while base.len() > 1
+        && base.byte_at(base.len() - 1) == 47 {
+        base = base.slice(0, base.len() - 1);
+    }
+    if base.len() == 0 {
+        return server_text(500, &"no static root");
+    }
+    var candidates: List<String> = [];
+    let wants_index = decoded.len() == 0
+        || decoded.byte_at(decoded.len() - 1) == 47
+        || relative.len() == 0;
+    if wants_index {
+        if relative.len() == 0 {
+            candidates.push(base + "/index.html");
+        } else {
+            candidates.push(base + "/" + relative
+                + "/index.html");
+        }
+    } else {
+        candidates.push(base + "/" + relative);
+        candidates.push(base + "/" + relative + "/index.html");
+    }
+    var c = 0;
+    while c < candidates.len() {
+        match read_file(&candidates[c]) {
+            Ok(content) => {
+                let tag = server_etag(&content);
+                let inm = server_header(req, &"If-None-Match");
+                if &inm == &tag || &inm == &"*" {
+                    var not_modified = server_text(304, &"");
+                    server_response_header(&mut not_modified,
+                        &"ETag", &tag);
+                    return not_modified;
+                }
+                return server_range_response(req,
+                    &server_mime_type(&candidates[c]), &content);
+            },
+            Err(_) => {
+            }
+        };
+        c = c + 1;
+    }
+    return server_not_found();
+}
+
+// ---- small response helpers ----
+
+fn server_no_content() -> ServerResponse {
+    return server_text(204, &"");
+}
+fn server_created(body: &String) -> ServerResponse {
+    return server_text(201, body);
+}
+// Escape a string for inclusion inside a JSON string literal
+// (the surrounding quotes are not added). Non-ASCII bytes pass
+// through, so UTF-8 text stays UTF-8.
+fn server_json_escape(s: &String) -> String {
+    let hex = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            pieces.push("\\\"");
+        } else if b == 92 {
+            pieces.push("\\\\");
+        } else if b == 10 {
+            pieces.push("\\n");
+        } else if b == 13 {
+            pieces.push("\\r");
+        } else if b == 9 {
+            pieces.push("\\t");
+        } else if b == 8 {
+            pieces.push("\\b");
+        } else if b == 12 {
+            pieces.push("\\f");
+        } else if b < 32 {
+            pieces.push("\\u00");
+            pieces.push(hex.slice(b / 16, b / 16 + 1));
+            pieces.push(hex.slice(b % 16, b % 16 + 1));
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return server_join_pieces(pieces);
+}
+// One Server-Sent Events message. Multi-line data becomes one
+// data: line per line, as the format requires. An event name
+// containing CR/LF gives "" (it would break the framing).
+fn server_sse_event(event: &String, data: &String) -> String {
+    var i = 0;
+    while i < event.len() {
+        let b = event.byte_at(i);
+        if b == 13 || b == 10 {
+            return "";
+        }
+        i = i + 1;
+    }
+    var pieces: List<String> = [];
+    if event.len() > 0 {
+        pieces.push("event: ");
+        pieces.push(server_copy_string(event));
+        pieces.push("\n");
+    }
+    var start = 0;
+    var k = 0;
+    while k <= data.len() {
+        if k == data.len() || data.byte_at(k) == 10 {
+            var line_end = k;
+            if line_end > start
+                && data.byte_at(line_end - 1) == 13 {
+                line_end = line_end - 1;
+            }
+            pieces.push("data: ");
+            pieces.push(data.slice(start, line_end));
+            pieces.push("\n");
+            start = k + 1;
+        }
+        k = k + 1;
+    }
+    pieces.push("\n");
     return server_join_pieces(pieces);
 }

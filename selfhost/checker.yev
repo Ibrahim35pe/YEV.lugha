@@ -2516,15 +2516,31 @@ fn register_program(c: &mut Checker, src: &String,
                 p = expect(src, p, &";");
             }
             p = expect(src, p, &"}");
+        } else if at_word(src, p, &"abstract")
+            || at_word(src, p, &"final")
+            || at_word(src, p, &"sealed") {
+            p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
         } else if at_text(src, p, &"class") {
             p = expect(src, p, &"class");
             var name_r: Res = expect_ident(src, p);
             p = name_r.pos;
+            if at_word(src, p, &"extends")
+                || at_word(src, p, &"implements") {
+                p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
+            }
             let owner: String = dup(&name_r.text);
             register_type(c, src, item_pos, dup(&owner), "class",
                           "", "");
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
+                if at_word(src, p, &"pub")
+                    || at_word(src, p, &"protected")
+                    || at_word(src, p, &"private")
+                    || at_word(src, p, &"abstract")
+                    || at_word(src, p, &"final")
+                    || at_word(src, p, &"override") {
+                    p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
+                }
                 if at_text(src, p, &"fn")
                     || at_word(src, p, &"generator")
                     || at_word(src, p, &"lazy") {
@@ -7181,7 +7197,24 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                     && !str_eq(&owner, &"Generator")
                     && !str_eq(&owner, &"CancelToken")
                     && !str_eq(&owner, &"Channel")
-                    && !str_eq(&owner, &"Task") {
+                    && !str_eq(&owner, &"Task")
+                    && !str_eq(&owner, &"Int")
+                    && !str_eq(&owner, &"Bool")
+                    && !str_eq(&owner, &"String")
+                    && !str_eq(&owner, &"Unit")
+                    && !str_eq(&owner, &"Float")
+                    && !str_eq(&owner, &"Float32")
+                    && !str_eq(&owner, &"Int8")
+                    && !str_eq(&owner, &"Int16")
+                    && !str_eq(&owner, &"Int32")
+                    && !str_eq(&owner, &"Byte")
+                    && !str_eq(&owner, &"UInt16")
+                    && !str_eq(&owner, &"UInt32")
+                    && !str_eq(&owner, &"UInt64")
+                    && !str_eq(&owner, &"Char")
+                    && !str_eq(&owner, &"List")
+                    && !str_eq(&owner, &"Option")
+                    && !str_eq(&owner, &"Result") {
                     var msg: String = "unknown type `";
                     msg = msg + &owner;
                     msg = msg + "` in impl";
@@ -7261,13 +7294,29 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                 p = expect(src, p, &";");
             }
             p = expect(src, p, &"}");
+        } else if at_word(src, p, &"abstract")
+            || at_word(src, p, &"final")
+            || at_word(src, p, &"sealed") {
+            p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
         } else if at_text(src, p, &"class") {
             p = expect(src, p, &"class");
             var name_r: Res = expect_ident(src, p);
             p = name_r.pos;
+            if at_word(src, p, &"extends")
+                || at_word(src, p, &"implements") {
+                p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
+            }
             let owner: String = dup(&name_r.text);
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
+                if at_word(src, p, &"pub")
+                    || at_word(src, p, &"protected")
+                    || at_word(src, p, &"private")
+                    || at_word(src, p, &"abstract")
+                    || at_word(src, p, &"final")
+                    || at_word(src, p, &"override") {
+                    p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
+                }
                 if at_text(src, p, &"fn")
                     || at_word(src, p, &"generator")
                     || at_word(src, p, &"lazy") {

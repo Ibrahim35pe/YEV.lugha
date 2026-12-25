@@ -1,0 +1,90 @@
+// User-defined methods: inherent impl, trait, interface-style
+// trait impl for a class, associated functions, contracts and
+// a generator method. Runs identically under Stage 0 and the
+// self-hosted compiler (selfhost/compiler.yev).
+
+struct Money {
+    cents: Int
+}
+
+impl Money {
+    fn of(dollars: Int, cents: Int) -> Self
+        requires dollars >= 0 && cents >= 0 && cents < 100
+        ensures result.cents == dollars * 100 + cents {
+        return Money { cents: dollars * 100 + cents };
+    }
+
+    fn plus(self: &Self, other: &Self) -> Self {
+        return Money { cents: self.cents + other.cents };
+    }
+
+    fn text(self: &Self) -> String {
+        return f"{self.cents / 100}.{self.cents % 100}";
+    }
+}
+
+trait Summary {
+    fn summary(self: &Self) -> String;
+}
+
+class Account {
+    owner: String,
+    balance: Money,
+    entries: List<String>,
+
+    fn open(owner: String) -> Self {
+        return Account {
+            owner: owner,
+            balance: Money::of(0, 0),
+            entries: []
+        };
+    }
+
+    fn deposit(self: &mut Self, amount: Money) -> Unit
+        requires amount.cents > 0
+        ensures self.balance.cents
+            == old(self.balance.cents) + old(amount.cents) {
+        self.balance = self.balance.plus(&amount);
+        self.entries.push(amount.text());
+    }
+
+    fn balance_text(self: &Self) -> String {
+        return self.balance.text();
+    }
+
+    generator fn entry_texts(self: &Self) -> String {
+        var i: Int = 0;
+        while i < self.entries.len() {
+            yield self.entries[i] + "";
+            i += 1;
+        }
+    }
+}
+
+impl Summary for Account {
+    fn summary(self: &Self) -> String {
+        return f"{self.owner}: {self.balance_text()} "
+            + f"({self.entries.len()} deposits)";
+    }
+}
+
+impl Int {
+    fn squared(self: Self) -> Int {
+        return self * self;
+    }
+}
+
+fn main() -> Int {
+    var account: Account = Account::open("ibrahim");
+    account.deposit(Money::of(12, 50));
+    account.deposit(Money::of(7, 25));
+    println(account.summary());
+    let texts: List<String> = account.entry_texts();
+    var i: Int = 0;
+    while i < texts.len() {
+        println(texts[i]);
+        i += 1;
+    }
+    println((9).squared());
+    return 0;
+}

@@ -60,6 +60,18 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   عددية وChar كاملة بمعاييرها، JPEG تقدّمي، عقود ومولّدات في
   المترجم الذاتي، وvision/audio/ml بمعايير اكتمال معلنة.
   التصنيف والحدود بصراحة في `docs/DEEPEN3_WAVE.md`.
+- موجة التعميق الرابعة: كاتب SQLite بـYEV يتحقق منه Python
+  `sqlite3`، MQTT 5.0 عميلًا وخادمًا، geo/game/server بمعايير
+  اكتمال معلنة، وطرق معرفة من المستخدم في المترجم الذاتي
+  (77 وحدة `std/`). التصنيف والحدود في `docs/DEEPEN4_WAVE.md`.
+- وراثة الفئات: وراثة مفردة `class Dog extends Animal` مع
+  `implements` للواجهات، `abstract`/`final`/`sealed`، رؤية
+  `pub`/`protected`/`private`، إرسال ديناميكي و`super`، قيم
+  افتراضية للحقول، تحويل صاعد بلا تقطيع وتحويل نازل مفحوص
+  (`downcast`/`is_a`/`class_name`). التوثيق الكامل ومعايير
+  الاكتمال في `docs/INHERITANCE.md`، والمثال
+  `examples/inheritance.yev`، والتحقق
+  `python3 scripts/check_inheritance.py` (60 فحصًا).
 - مفكّك JPEG أساسي وتقدّمي (progressive) مكتوب بـYEV في
   `std/media.yev`: اختيار طيفي وتقريب متتابع كاملان،
   4:4:4/4:2:2/4:2:0، علامات إعادة تشغيل، رمادي وملون

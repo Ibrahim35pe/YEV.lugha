@@ -173,6 +173,25 @@ fn offset_item(item: &mut ast::Item, delta: i64) {
             offset_span(&mut a.span, delta);
             offset_type(&mut a.ty, delta);
         }
+        ast::Item::Class(c) => {
+            offset_span(&mut c.span, delta);
+            if let Some((_, span)) = &mut c.parent {
+                offset_span(span, delta);
+            }
+            for (_, span) in &mut c.implements {
+                offset_span(span, delta);
+            }
+            for field in &mut c.fields {
+                offset_span(&mut field.span, delta);
+                offset_type(&mut field.ty, delta);
+                if let Some(default) = &mut field.default {
+                    offset_expr(default, delta);
+                }
+            }
+            for method in &mut c.methods {
+                offset_fn(&mut method.decl, delta);
+            }
+        }
     }
 }
 
@@ -2556,7 +2575,8 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         mut traits,
         mut aliases,
         mut imports,
-    ) = (0, 0, 0, 0, 0, 0, 0, 0);
+        mut classes,
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
     let mut fn_names: Vec<String> = Vec::new();
     for item in &front.prog.items {
         match item {
@@ -2566,7 +2586,12 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             }
             ast::Item::Struct(_) => structs += 1,
             ast::Item::Enum(_) => enums += 1,
-            ast::Item::Const(_) => consts += 1,
+            ast::Item::Const(c) => {
+                if !c.name.starts_with("$class$") && !c.name.starts_with("$meta$") {
+                    consts += 1;
+                }
+            }
+            ast::Item::Class(_) => classes += 1,
             ast::Item::Impl(_) => impls += 1,
             ast::Item::Trait(_) => traits += 1,
             ast::Item::TypeAlias(_) => aliases += 1,
@@ -2580,7 +2605,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             .map(|n| format!("\"{}\"", tools::json_escape(n)))
             .collect();
         println!(
-            "{{\"kind\":\"file\",\"path\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"has_main\":{has_main},\"functions\":[{}],\"structs\":{structs},\"enums\":{enums},\"consts\":{consts},\"impls\":{impls},\"traits\":{traits},\"type_aliases\":{aliases},\"imports\":{imports},\"files_loaded\":{},\"packages\":{}}}",
+            "{{\"kind\":\"file\",\"path\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"has_main\":{has_main},\"functions\":[{}],\"structs\":{structs},\"enums\":{enums},\"consts\":{consts},\"impls\":{impls},\"traits\":{traits},\"type_aliases\":{aliases},\"classes\":{classes},\"imports\":{imports},\"files_loaded\":{},\"packages\":{}}}",
             tools::json_escape(&target),
             src.len(),
             tools::sha256_hex(src.as_bytes()),
@@ -2595,7 +2620,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             tools::sha256_hex(src.as_bytes())
         );
         println!(
-            "functions: {fns}{}, structs: {structs}, enums: {enums}, consts: {consts}, impls: {impls}, traits: {traits}, type aliases: {aliases}, imports: {imports}",
+            "functions: {fns}{}, structs: {structs}, enums: {enums}, consts: {consts}, impls: {impls}, traits: {traits}, type aliases: {aliases}, classes: {classes}, imports: {imports}",
             if has_main { " (with main)" } else { " (library, no main)" }
         );
         if !fn_names.is_empty() {

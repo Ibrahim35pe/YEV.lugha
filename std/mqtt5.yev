@@ -1,0 +1,3518 @@
+// YEV MQTT 5.0 engine (written in YEV): client + wire codec,
+// built on the MQTT 3.1.1 codec in std/mqtt.yev. The broker
+// is std/mqtt_broker.yev. Real wire format over TCP syscalls.
+//
+// Completion criteria (declared before implementation, from
+// OASIS MQTT 5.0 and competitor-client parity -- paho-mqtt,
+// MQTT.js, HiveMQ MQTT Client):
+//   * CONNECT/CONNACK properties: session expiry, receive
+//     maximum, maximum packet size, topic alias maximum,
+//     request problem/response information, assigned client
+//     identifier, server keep alive, maximum QoS, retain /
+//     wildcard / subscription-identifier / shared-subscription
+//     availability, response information, server reference,
+//     authentication method/data, user properties.
+//   * Properties with context validation on every packet that
+//     carries them (CONNECT, CONNACK, PUBLISH, will,
+//     SUBSCRIBE, SUBACK, UNSUBSCRIBE, UNSUBACK, PUBACK,
+//     PUBREC, PUBREL, PUBCOMP, DISCONNECT, AUTH), including
+//     duplicate-identifier rejection (user property and, in
+//     deliveries, subscription identifier may repeat).
+//   * Reason codes on CONNACK, PUBACK/PUBREC/PUBREL/PUBCOMP,
+//     SUBACK, UNSUBACK, DISCONNECT and AUTH, validated per
+//     packet, with reason strings and user properties.
+//   * PUBLISH properties: payload format indicator, message
+//     expiry interval, content type, response topic,
+//     correlation data, topic alias (both directions, with
+//     the negotiated maxima enforced), user properties;
+//     subscription identifiers on deliveries.
+//   * Subscription options: QoS, No Local, Retain As
+//     Published, Retain Handling; shared subscription syntax
+//     $share/<group>/<filter>; subscription identifiers.
+//   * Request/response (response topic + correlation data,
+//     Request Response Information -> Response Information).
+//   * Enhanced authentication: AUTH packet, challenge /
+//     continue (0x18) during CONNECT, re-authentication
+//     (0x19) after CONNECT, callback-driven responses.
+//   * Session expiry, clean start, will delay interval,
+//     message expiry, receive-maximum flow-control window
+//     (synchronous and async publish), maximum packet size
+//     enforcement both directions, server DISCONNECT handling.
+//   * QoS 0/1/2 flows exactly as 3.1.1, with v5 acks.
+//
+// Honest limits: no TLS (mqtts:// -- see std/mqtt.yev), no
+// background keep-alive thread (call mqtt5_ping within the
+// negotiated interval, as with any single-threaded client),
+// tcp_connect reaches "localhost" or a dotted IPv4 literal
+// only (see std/dns.yev).
+
+import "mqtt.yev";
+
+// Property identifiers (MQTT 5.0 section 2.2.2.2).
+const MQTT5_PROP_PAYLOAD_FORMAT: Int = 1;
+const MQTT5_PROP_MESSAGE_EXPIRY: Int = 2;
+const MQTT5_PROP_CONTENT_TYPE: Int = 3;
+const MQTT5_PROP_RESPONSE_TOPIC: Int = 8;
+const MQTT5_PROP_CORRELATION_DATA: Int = 9;
+const MQTT5_PROP_SUBSCRIPTION_ID: Int = 11;
+const MQTT5_PROP_SESSION_EXPIRY: Int = 17;
+const MQTT5_PROP_ASSIGNED_CLIENT_ID: Int = 18;
+const MQTT5_PROP_SERVER_KEEP_ALIVE: Int = 19;
+const MQTT5_PROP_AUTH_METHOD: Int = 21;
+const MQTT5_PROP_AUTH_DATA: Int = 22;
+const MQTT5_PROP_REQUEST_PROBLEM_INFO: Int = 23;
+const MQTT5_PROP_WILL_DELAY: Int = 24;
+const MQTT5_PROP_REQUEST_RESPONSE_INFO: Int = 25;
+const MQTT5_PROP_RESPONSE_INFORMATION: Int = 26;
+const MQTT5_PROP_SERVER_REFERENCE: Int = 28;
+const MQTT5_PROP_REASON_STRING: Int = 31;
+const MQTT5_PROP_RECEIVE_MAXIMUM: Int = 33;
+const MQTT5_PROP_TOPIC_ALIAS_MAXIMUM: Int = 34;
+const MQTT5_PROP_TOPIC_ALIAS: Int = 35;
+const MQTT5_PROP_MAXIMUM_QOS: Int = 36;
+const MQTT5_PROP_RETAIN_AVAILABLE: Int = 37;
+const MQTT5_PROP_USER_PROPERTY: Int = 38;
+const MQTT5_PROP_MAXIMUM_PACKET_SIZE: Int = 39;
+const MQTT5_PROP_WILDCARD_AVAILABLE: Int = 40;
+const MQTT5_PROP_SUBSCRIPTION_ID_AVAILABLE: Int = 41;
+const MQTT5_PROP_SHARED_AVAILABLE: Int = 42;
+
+// Property contexts: which packet a property block belongs to.
+const MQTT5_CTX_CONNECT: Int = 1;
+const MQTT5_CTX_CONNACK: Int = 2;
+const MQTT5_CTX_PUBLISH: Int = 3;
+const MQTT5_CTX_WILL: Int = 4;
+const MQTT5_CTX_SUBSCRIBE: Int = 5;
+const MQTT5_CTX_SUBACK: Int = 6;
+const MQTT5_CTX_UNSUBSCRIBE: Int = 7;
+const MQTT5_CTX_UNSUBACK: Int = 8;
+const MQTT5_CTX_PUBACK: Int = 9;
+const MQTT5_CTX_PUBREC: Int = 10;
+const MQTT5_CTX_PUBREL: Int = 11;
+const MQTT5_CTX_PUBCOMP: Int = 12;
+const MQTT5_CTX_DISCONNECT: Int = 13;
+const MQTT5_CTX_AUTH: Int = 14;
+
+// Reason codes (section 2.4).
+const MQTT5_REASON_SUCCESS: Int = 0;
+const MQTT5_REASON_DISCONNECT_WITH_WILL: Int = 4;
+const MQTT5_REASON_NO_MATCHING_SUBSCRIBERS: Int = 16;
+const MQTT5_REASON_NO_SUBSCRIPTION_EXISTED: Int = 17;
+const MQTT5_REASON_CONTINUE_AUTH: Int = 24;
+const MQTT5_REASON_REAUTHENTICATE: Int = 25;
+const MQTT5_REASON_UNSPECIFIED: Int = 128;
+const MQTT5_REASON_MALFORMED_PACKET: Int = 129;
+const MQTT5_REASON_PROTOCOL_ERROR: Int = 130;
+const MQTT5_REASON_IMPLEMENTATION_SPECIFIC: Int = 131;
+const MQTT5_REASON_UNSUPPORTED_PROTOCOL_VERSION: Int = 132;
+const MQTT5_REASON_CLIENT_ID_NOT_VALID: Int = 133;
+const MQTT5_REASON_BAD_USERNAME_OR_PASSWORD: Int = 134;
+const MQTT5_REASON_NOT_AUTHORIZED: Int = 135;
+const MQTT5_REASON_SERVER_UNAVAILABLE: Int = 136;
+const MQTT5_REASON_SERVER_BUSY: Int = 137;
+const MQTT5_REASON_BANNED: Int = 138;
+const MQTT5_REASON_SERVER_SHUTTING_DOWN: Int = 139;
+const MQTT5_REASON_BAD_AUTH_METHOD: Int = 140;
+const MQTT5_REASON_KEEP_ALIVE_TIMEOUT: Int = 141;
+const MQTT5_REASON_SESSION_TAKEN_OVER: Int = 142;
+const MQTT5_REASON_TOPIC_FILTER_INVALID: Int = 143;
+const MQTT5_REASON_TOPIC_NAME_INVALID: Int = 144;
+const MQTT5_REASON_PACKET_ID_IN_USE: Int = 145;
+const MQTT5_REASON_PACKET_ID_NOT_FOUND: Int = 146;
+const MQTT5_REASON_RECEIVE_MAXIMUM_EXCEEDED: Int = 147;
+const MQTT5_REASON_TOPIC_ALIAS_INVALID: Int = 148;
+const MQTT5_REASON_PACKET_TOO_LARGE: Int = 149;
+const MQTT5_REASON_MESSAGE_RATE_TOO_HIGH: Int = 150;
+const MQTT5_REASON_QUOTA_EXCEEDED: Int = 151;
+const MQTT5_REASON_ADMINISTRATIVE_ACTION: Int = 152;
+const MQTT5_REASON_PAYLOAD_FORMAT_INVALID: Int = 153;
+const MQTT5_REASON_RETAIN_NOT_SUPPORTED: Int = 154;
+const MQTT5_REASON_QOS_NOT_SUPPORTED: Int = 155;
+const MQTT5_REASON_USE_ANOTHER_SERVER: Int = 156;
+const MQTT5_REASON_SERVER_MOVED: Int = 157;
+const MQTT5_REASON_SHARED_NOT_SUPPORTED: Int = 158;
+const MQTT5_REASON_CONNECTION_RATE_EXCEEDED: Int = 159;
+const MQTT5_REASON_MAXIMUM_CONNECT_TIME: Int = 160;
+const MQTT5_REASON_SUBSCRIPTION_ID_NOT_SUPPORTED: Int = 161;
+const MQTT5_REASON_WILDCARD_NOT_SUPPORTED: Int = 162;
+
+fn mqtt5_reason_name(code: Int) -> String {
+    if code == 0 { return "success"; }
+    if code == 1 { return "granted QoS 1"; }
+    if code == 2 { return "granted QoS 2"; }
+    if code == 4 { return "disconnect with will message"; }
+    if code == 16 { return "no matching subscribers"; }
+    if code == 17 { return "no subscription existed"; }
+    if code == 24 { return "continue authentication"; }
+    if code == 25 { return "re-authenticate"; }
+    if code == 128 { return "unspecified error"; }
+    if code == 129 { return "malformed packet"; }
+    if code == 130 { return "protocol error"; }
+    if code == 131 { return "implementation specific error"; }
+    if code == 132 { return "unsupported protocol version"; }
+    if code == 133 { return "client identifier not valid"; }
+    if code == 134 { return "bad user name or password"; }
+    if code == 135 { return "not authorized"; }
+    if code == 136 { return "server unavailable"; }
+    if code == 137 { return "server busy"; }
+    if code == 138 { return "banned"; }
+    if code == 139 { return "server shutting down"; }
+    if code == 140 { return "bad authentication method"; }
+    if code == 141 { return "keep alive timeout"; }
+    if code == 142 { return "session taken over"; }
+    if code == 143 { return "topic filter invalid"; }
+    if code == 144 { return "topic name invalid"; }
+    if code == 145 { return "packet identifier in use"; }
+    if code == 146 { return "packet identifier not found"; }
+    if code == 147 { return "receive maximum exceeded"; }
+    if code == 148 { return "topic alias invalid"; }
+    if code == 149 { return "packet too large"; }
+    if code == 150 { return "message rate too high"; }
+    if code == 151 { return "quota exceeded"; }
+    if code == 152 { return "administrative action"; }
+    if code == 153 { return "payload format invalid"; }
+    if code == 154 { return "retain not supported"; }
+    if code == 155 { return "QoS not supported"; }
+    if code == 156 { return "use another server"; }
+    if code == 157 { return "server moved"; }
+    if code == 158 {
+        return "shared subscriptions not supported";
+    }
+    if code == 159 { return "connection rate exceeded"; }
+    if code == 160 { return "maximum connect time"; }
+    if code == 161 {
+        return "subscription identifiers not supported";
+    }
+    if code == 162 {
+        return "wildcard subscriptions not supported";
+    }
+    return "reserved reason code";
+}
+
+// Is `code` a legal reason code in this packet context?
+fn mqtt5_reason_valid(context: Int, code: Int) -> Bool {
+    if context == MQTT5_CTX_CONNACK {
+        return code == 0 || (code >= 128 && code <= 162
+            && code != 141 && code != 142 && code != 143
+            && code != 144 && code != 145 && code != 146
+            && code != 147 && code != 148 && code != 149
+            && code != 150 && code != 152 && code != 153
+            && code != 154 && code != 155 && code != 158
+            && code != 161 && code != 162);
+    }
+    if context == MQTT5_CTX_DISCONNECT {
+        return code == 0 || code == 4
+            || (code >= 128 && code <= 162 && code != 132
+                && code != 133 && code != 134 && code != 158
+                && code != 161 && code != 162);
+    }
+    if context == MQTT5_CTX_AUTH {
+        return code == 0 || code == 24 || code == 25;
+    }
+    if context == MQTT5_CTX_PUBACK
+        || context == MQTT5_CTX_PUBREC {
+        return code == 0 || code == 16 || code == 128
+            || code == 131 || code == 135 || code == 151
+            || code == 153;
+    }
+    if context == MQTT5_CTX_PUBREL
+        || context == MQTT5_CTX_PUBCOMP {
+        return code == 0 || code == 146;
+    }
+    if context == MQTT5_CTX_SUBACK {
+        return code == 0 || code == 1 || code == 2
+            || code == 128 || code == 131 || code == 135
+            || code == 143 || code == 145 || code == 151
+            || code == 158 || code == 161 || code == 162;
+    }
+    if context == MQTT5_CTX_UNSUBACK {
+        return code == 0 || code == 17 || code == 128
+            || code == 131 || code == 135 || code == 143
+            || code == 145;
+    }
+    return false;
+}
+
+struct Mqtt5UserProperty {
+    key: String,
+    value: String
+}
+
+// One property block. -1 / "" means absent, except binary
+// fields which carry a has_* flag (empty binary data is a
+// legal present value). topic_alias 0 means absent (alias 0
+// is never legal on the wire).
+struct Mqtt5Properties {
+    payload_format: Int,
+    message_expiry: Int,
+    content_type: String,
+    response_topic: String,
+    correlation_data: String,
+    has_correlation_data: Bool,
+    subscription_identifiers: List<Int>,
+    session_expiry: Int,
+    assigned_client_id: String,
+    server_keep_alive: Int,
+    auth_method: String,
+    auth_data: String,
+    has_auth_data: Bool,
+    request_problem_info: Int,
+    will_delay: Int,
+    request_response_info: Int,
+    response_information: String,
+    server_reference: String,
+    reason_string: String,
+    receive_maximum: Int,
+    topic_alias_maximum: Int,
+    topic_alias: Int,
+    maximum_qos: Int,
+    retain_available: Int,
+    user_properties: List<Mqtt5UserProperty>,
+    maximum_packet_size: Int,
+    wildcard_available: Int,
+    subscription_id_available: Int,
+    shared_available: Int
+}
+fn mqtt5_properties() -> Mqtt5Properties {
+    return Mqtt5Properties {
+        payload_format: 0 - 1, message_expiry: 0 - 1,
+        content_type: "", response_topic: "",
+        correlation_data: "", has_correlation_data: false,
+        subscription_identifiers: [],
+        session_expiry: 0 - 1, assigned_client_id: "",
+        server_keep_alive: 0 - 1,
+        auth_method: "", auth_data: "", has_auth_data: false,
+        request_problem_info: 0 - 1, will_delay: 0 - 1,
+        request_response_info: 0 - 1, response_information: "",
+        server_reference: "", reason_string: "",
+        receive_maximum: 0 - 1, topic_alias_maximum: 0 - 1,
+        topic_alias: 0, maximum_qos: 0 - 1,
+        retain_available: 0 - 1, user_properties: [],
+        maximum_packet_size: 0 - 1, wildcard_available: 0 - 1,
+        subscription_id_available: 0 - 1,
+        shared_available: 0 - 1
+    };
+}
+fn mqtt5_clone_properties(
+    props: &Mqtt5Properties) -> Mqtt5Properties {
+    var user_props: List<Mqtt5UserProperty> = [];
+    var i = 0;
+    while i < props.user_properties.len() {
+        user_props.push(Mqtt5UserProperty {
+            key: props.user_properties[i].key.slice(
+                0, props.user_properties[i].key.len()),
+            value: props.user_properties[i].value.slice(
+                0, props.user_properties[i].value.len())
+        });
+        i = i + 1;
+    }
+    var sub_ids: List<Int> = [];
+    i = 0;
+    while i < props.subscription_identifiers.len() {
+        sub_ids.push(props.subscription_identifiers[i]);
+        i = i + 1;
+    }
+    return Mqtt5Properties {
+        payload_format: props.payload_format,
+        message_expiry: props.message_expiry,
+        content_type: props.content_type.slice(
+            0, props.content_type.len()),
+        response_topic: props.response_topic.slice(
+            0, props.response_topic.len()),
+        correlation_data: props.correlation_data.slice(
+            0, props.correlation_data.len()),
+        has_correlation_data: props.has_correlation_data,
+        subscription_identifiers: sub_ids,
+        session_expiry: props.session_expiry,
+        assigned_client_id: props.assigned_client_id.slice(
+            0, props.assigned_client_id.len()),
+        server_keep_alive: props.server_keep_alive,
+        auth_method: props.auth_method.slice(
+            0, props.auth_method.len()),
+        auth_data: props.auth_data.slice(
+            0, props.auth_data.len()),
+        has_auth_data: props.has_auth_data,
+        request_problem_info: props.request_problem_info,
+        will_delay: props.will_delay,
+        request_response_info: props.request_response_info,
+        response_information: props.response_information.slice(
+            0, props.response_information.len()),
+        server_reference: props.server_reference.slice(
+            0, props.server_reference.len()),
+        reason_string: props.reason_string.slice(
+            0, props.reason_string.len()),
+        receive_maximum: props.receive_maximum,
+        topic_alias_maximum: props.topic_alias_maximum,
+        topic_alias: props.topic_alias,
+        maximum_qos: props.maximum_qos,
+        retain_available: props.retain_available,
+        user_properties: user_props,
+        maximum_packet_size: props.maximum_packet_size,
+        wildcard_available: props.wildcard_available,
+        subscription_id_available:
+            props.subscription_id_available,
+        shared_available: props.shared_available
+    };
+}
+fn mqtt5_properties_is_empty(props: &Mqtt5Properties) -> Bool {
+    return props.payload_format < 0 && props.message_expiry < 0
+        && props.content_type.len() == 0
+        && props.response_topic.len() == 0
+        && !props.has_correlation_data
+        && props.subscription_identifiers.len() == 0
+        && props.session_expiry < 0
+        && props.assigned_client_id.len() == 0
+        && props.server_keep_alive < 0
+        && props.auth_method.len() == 0 && !props.has_auth_data
+        && props.request_problem_info < 0
+        && props.will_delay < 0
+        && props.request_response_info < 0
+        && props.response_information.len() == 0
+        && props.server_reference.len() == 0
+        && props.reason_string.len() == 0
+        && props.receive_maximum < 0
+        && props.topic_alias_maximum < 0
+        && props.topic_alias == 0 && props.maximum_qos < 0
+        && props.retain_available < 0
+        && props.user_properties.len() == 0
+        && props.maximum_packet_size < 0
+        && props.wildcard_available < 0
+        && props.subscription_id_available < 0
+        && props.shared_available < 0;
+}
+fn mqtt5_user_property(props: &Mqtt5Properties,
+                       key: &String) -> String {
+    var i = 0;
+    while i < props.user_properties.len() {
+        if &props.user_properties[i].key == key {
+            return props.user_properties[i].value.slice(
+                0, props.user_properties[i].value.len());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Which property identifiers may appear in a context
+// (sections 3.1.2.11, 3.2.2.3, 3.3.2.3, 3.1.3.2 will,
+// 3.8.2.1, 3.9.2.1, 3.10.2.1, 3.11.2.1, 3.4.2.1, 3.5.2.1,
+// 3.6.2.1, 3.7.2.1, 3.14.2.2, 3.15.2.2).
+fn mqtt5_property_allowed(context: Int, id: Int) -> Bool {
+    if id == MQTT5_PROP_USER_PROPERTY {
+        return true;
+    }
+    if context == MQTT5_CTX_CONNECT {
+        return id == 17 || id == 33 || id == 39 || id == 34
+            || id == 25 || id == 23 || id == 21 || id == 22;
+    }
+    if context == MQTT5_CTX_CONNACK {
+        return id == 17 || id == 33 || id == 36 || id == 37
+            || id == 39 || id == 18 || id == 34 || id == 31
+            || id == 40 || id == 41 || id == 42 || id == 19
+            || id == 26 || id == 28 || id == 21 || id == 22;
+    }
+    if context == MQTT5_CTX_PUBLISH {
+        return id == 1 || id == 2 || id == 3 || id == 8
+            || id == 9 || id == 11 || id == 35;
+    }
+    if context == MQTT5_CTX_WILL {
+        return id == 24 || id == 1 || id == 2 || id == 3
+            || id == 8 || id == 9;
+    }
+    if context == MQTT5_CTX_SUBSCRIBE {
+        return id == 11;
+    }
+    if context == MQTT5_CTX_DISCONNECT {
+        return id == 17 || id == 31 || id == 28;
+    }
+    if context == MQTT5_CTX_AUTH {
+        return id == 21 || id == 22 || id == 31;
+    }
+    // SUBACK, UNSUBSCRIBE, UNSUBACK, PUBACK, PUBREC, PUBREL,
+    // PUBCOMP: reason string where the packet has one, plus
+    // user properties (handled above). UNSUBSCRIBE has no
+    // reason string.
+    if context == MQTT5_CTX_UNSUBSCRIBE {
+        return false;
+    }
+    return id == 31;
+}
+
+fn mqtt5_u32be(value: Int) -> String {
+    return byte_string((value >> 24) & 255)
+        + byte_string((value >> 16) & 255)
+        + byte_string((value >> 8) & 255)
+        + byte_string(value & 255);
+}
+fn mqtt5_read_u32(data: &String, offset: Int) -> Int {
+    return (data.byte_at(offset) << 24)
+        + (data.byte_at(offset + 1) << 16)
+        + (data.byte_at(offset + 2) << 8)
+        + data.byte_at(offset + 3);
+}
+fn mqtt5_encode_binary_field(data: &String) -> String {
+    if data.len() > 65535 {
+        return "";
+    }
+    return mqtt_u16be(data.len())
+        + data.slice(0, data.len());
+}
+fn mqtt5_read_binary_field(data: &String,
+                           offset: Int) -> (String, Int) {
+    if offset < 0 || offset + 2 > data.len() {
+        return ("", 0 - 1);
+    }
+    let length = mqtt_read_u16(data, offset);
+    if offset + 2 + length > data.len() {
+        return ("", 0 - 1);
+    }
+    return (data.slice(offset + 2, offset + 2 + length),
+        offset + 2 + length);
+}
+
+// Encode a property block (length varint + properties) for a
+// context. "" when a present property is not allowed in the
+// context or has an illegal value. Empty properties encode
+// as the single byte 0x00.
+fn mqtt5_encode_properties(props: &Mqtt5Properties,
+                           context: Int) -> String {
+    var pieces: List<String> = [];
+    var bad = false;
+    // Helper checks are inlined per property below; `bad`
+    // accumulates so one pass reports any illegality.
+    if props.payload_format >= 0 {
+        if !mqtt5_property_allowed(context, 1)
+            || props.payload_format > 1 {
+            bad = true;
+        }
+        pieces.push(byte_string(1)
+            + byte_string(props.payload_format & 255));
+    }
+    if props.message_expiry >= 0 {
+        if !mqtt5_property_allowed(context, 2)
+            || props.message_expiry > 4294967295 {
+            bad = true;
+        }
+        pieces.push(byte_string(2)
+            + mqtt5_u32be(props.message_expiry));
+    }
+    if props.content_type.len() > 0 {
+        if !mqtt5_property_allowed(context, 3) {
+            bad = true;
+        }
+        let field = mqtt_encode_utf8_field(&props.content_type);
+        if field.len() == 0 { bad = true; }
+        pieces.push(byte_string(3) + field);
+    }
+    if props.response_topic.len() > 0 {
+        if !mqtt5_property_allowed(context, 8)
+            || !mqtt_validate_publish_topic(
+                &props.response_topic) {
+            bad = true;
+        }
+        pieces.push(byte_string(8)
+            + mqtt_encode_utf8_field(&props.response_topic));
+    }
+    if props.has_correlation_data {
+        if !mqtt5_property_allowed(context, 9)
+            || props.correlation_data.len() > 65535 {
+            bad = true;
+        }
+        pieces.push(byte_string(9)
+            + mqtt5_encode_binary_field(
+                &props.correlation_data));
+    }
+    var i = 0;
+    while i < props.subscription_identifiers.len() {
+        let sub_id = props.subscription_identifiers[i];
+        if !mqtt5_property_allowed(context, 11)
+            || sub_id < 1 || sub_id > 268435455 {
+            bad = true;
+        }
+        pieces.push(byte_string(11)
+            + mqtt_encode_remaining_length(sub_id));
+        i = i + 1;
+    }
+    if context == MQTT5_CTX_SUBSCRIBE
+        && props.subscription_identifiers.len() > 1 {
+        bad = true;
+    }
+    if props.session_expiry >= 0 {
+        if !mqtt5_property_allowed(context, 17)
+            || props.session_expiry > 4294967295 {
+            bad = true;
+        }
+        pieces.push(byte_string(17)
+            + mqtt5_u32be(props.session_expiry));
+    }
+    if props.assigned_client_id.len() > 0 {
+        if !mqtt5_property_allowed(context, 18) {
+            bad = true;
+        }
+        let field = mqtt_encode_utf8_field(
+            &props.assigned_client_id);
+        if field.len() == 0 { bad = true; }
+        pieces.push(byte_string(18) + field);
+    }
+    if props.server_keep_alive >= 0 {
+        if !mqtt5_property_allowed(context, 19)
+            || props.server_keep_alive > 65535 {
+            bad = true;
+        }
+        pieces.push(byte_string(19)
+            + mqtt_u16be(props.server_keep_alive));
+    }
+    if props.auth_method.len() > 0 {
+        if !mqtt5_property_allowed(context, 21) {
+            bad = true;
+        }
+        let field = mqtt_encode_utf8_field(&props.auth_method);
+        if field.len() == 0 { bad = true; }
+        pieces.push(byte_string(21) + field);
+    }
+    if props.has_auth_data {
+        if !mqtt5_property_allowed(context, 22)
+            || props.auth_data.len() > 65535 {
+            bad = true;
+        }
+        pieces.push(byte_string(22)
+            + mqtt5_encode_binary_field(&props.auth_data));
+    }
+    if props.request_problem_info >= 0 {
+        if !mqtt5_property_allowed(context, 23)
+            || props.request_problem_info > 1 {
+            bad = true;
+        }
+        pieces.push(byte_string(23)
+            + byte_string(props.request_problem_info & 255));
+    }
+    if props.will_delay >= 0 {
+        if !mqtt5_property_allowed(context, 24)
+            || props.will_delay > 4294967295 {
+            bad = true;
+        }
+        pieces.push(byte_string(24)
+            + mqtt5_u32be(props.will_delay));
+    }
+    if props.request_response_info >= 0 {
+        if !mqtt5_property_allowed(context, 25)
+            || props.request_response_info > 1 {
+            bad = true;
+        }
+        pieces.push(byte_string(25)
+            + byte_string(props.request_response_info & 255));
+    }
+    if props.response_information.len() > 0 {
+        if !mqtt5_property_allowed(context, 26) {
+            bad = true;
+        }
+        let field = mqtt_encode_utf8_field(
+            &props.response_information);
+        if field.len() == 0 { bad = true; }
+        pieces.push(byte_string(26) + field);
+    }
+    if props.server_reference.len() > 0 {
+        if !mqtt5_property_allowed(context, 28) {
+            bad = true;
+        }
+        let field = mqtt_encode_utf8_field(
+            &props.server_reference);
+        if field.len() == 0 { bad = true; }
+        pieces.push(byte_string(28) + field);
+    }
+    if props.reason_string.len() > 0 {
+        if !mqtt5_property_allowed(context, 31) {
+            bad = true;
+        }
+        let field = mqtt_encode_utf8_field(&props.reason_string);
+        if field.len() == 0 { bad = true; }
+        pieces.push(byte_string(31) + field);
+    }
+    if props.receive_maximum >= 0 {
+        if !mqtt5_property_allowed(context, 33)
+            || props.receive_maximum < 1
+            || props.receive_maximum > 65535 {
+            bad = true;
+        }
+        pieces.push(byte_string(33)
+            + mqtt_u16be(props.receive_maximum));
+    }
+    if props.topic_alias_maximum >= 0 {
+        if !mqtt5_property_allowed(context, 34)
+            || props.topic_alias_maximum > 65535 {
+            bad = true;
+        }
+        pieces.push(byte_string(34)
+            + mqtt_u16be(props.topic_alias_maximum));
+    }
+    if props.topic_alias != 0 {
+        if !mqtt5_property_allowed(context, 35)
+            || props.topic_alias < 1
+            || props.topic_alias > 65535 {
+            bad = true;
+        }
+        pieces.push(byte_string(35)
+            + mqtt_u16be(props.topic_alias));
+    }
+    if props.maximum_qos >= 0 {
+        if !mqtt5_property_allowed(context, 36)
+            || props.maximum_qos > 2 {
+            bad = true;
+        }
+        pieces.push(byte_string(36)
+            + byte_string(props.maximum_qos & 255));
+    }
+    if props.retain_available >= 0 {
+        if !mqtt5_property_allowed(context, 37)
+            || props.retain_available > 1 {
+            bad = true;
+        }
+        pieces.push(byte_string(37)
+            + byte_string(props.retain_available & 255));
+    }
+    i = 0;
+    while i < props.user_properties.len() {
+        let key_field = mqtt_encode_utf8_field(
+            &props.user_properties[i].key);
+        let value_field = mqtt_encode_utf8_field(
+            &props.user_properties[i].value);
+        // An empty key still needs its two length bytes; an
+        // empty value likewise. mqtt_encode_utf8_field
+        // returns those bytes, so len 0 means unrepresentable.
+        if key_field.len() == 0 || value_field.len() == 0 {
+            bad = true;
+        }
+        pieces.push(byte_string(38) + key_field + value_field);
+        i = i + 1;
+    }
+    if props.maximum_packet_size >= 0 {
+        if !mqtt5_property_allowed(context, 39)
+            || props.maximum_packet_size < 1
+            || props.maximum_packet_size > 4294967295 {
+            bad = true;
+        }
+        pieces.push(byte_string(39)
+            + mqtt5_u32be(props.maximum_packet_size));
+    }
+    if props.wildcard_available >= 0 {
+        if !mqtt5_property_allowed(context, 40)
+            || props.wildcard_available > 1 {
+            bad = true;
+        }
+        pieces.push(byte_string(40)
+            + byte_string(props.wildcard_available & 255));
+    }
+    if props.subscription_id_available >= 0 {
+        if !mqtt5_property_allowed(context, 41)
+            || props.subscription_id_available > 1 {
+            bad = true;
+        }
+        pieces.push(byte_string(41)
+            + byte_string(
+                props.subscription_id_available & 255));
+    }
+    if props.shared_available >= 0 {
+        if !mqtt5_property_allowed(context, 42)
+            || props.shared_available > 1 {
+            bad = true;
+        }
+        pieces.push(byte_string(42)
+            + byte_string(props.shared_available & 255));
+    }
+    if bad {
+        return "";
+    }
+    let body = mqtt_join_pieces(&pieces);
+    return mqtt_encode_remaining_length(body.len()) + body;
+}
+
+struct Mqtt5DecodedProperties {
+    ok: Bool,
+    error: String,
+    properties: Mqtt5Properties,
+    next_offset: Int
+}
+fn mqtt5_properties_error(
+    message: &String) -> Mqtt5DecodedProperties {
+    return Mqtt5DecodedProperties {
+        ok: false,
+        error: message.slice(0, message.len()),
+        properties: mqtt5_properties(), next_offset: 0 - 1
+    };
+}
+// Decode the property block at `offset` in `data` for a
+// context. Rejects identifiers not allowed in the context,
+// duplicates (except user property, and subscription
+// identifier in PUBLISH), truncated values and illegal
+// values (zero receive maximum / topic alias / maximum
+// packet size / subscription identifier, byte properties
+// other than 0/1 where boolean, maximum QoS above 2).
+fn mqtt5_decode_properties(data: &String, offset: Int,
+                           context: Int)
+    -> Mqtt5DecodedProperties {
+    let (length, length_bytes) =
+        mqtt_decode_remaining_length(data, offset);
+    if length < 0 {
+        return mqtt5_properties_error(
+            &"malformed property length");
+    }
+    var pos = offset + length_bytes;
+    let end = pos + length;
+    if end > data.len() {
+        return mqtt5_properties_error(
+            &"truncated property block");
+    }
+    var props = mqtt5_properties();
+    var seen: List<Int> = [];
+    while pos < end {
+        let (id, id_bytes) =
+            mqtt_decode_remaining_length(data, pos);
+        if id < 0 || pos + id_bytes > end {
+            return mqtt5_properties_error(
+                &"malformed property identifier");
+        }
+        pos = pos + id_bytes;
+        if !mqtt5_property_allowed(context, id) {
+            return mqtt5_properties_error(
+                &"property not allowed in this packet");
+        }
+        let repeatable = id == MQTT5_PROP_USER_PROPERTY
+            || (id == MQTT5_PROP_SUBSCRIPTION_ID
+                && context == MQTT5_CTX_PUBLISH);
+        if !repeatable {
+            var i = 0;
+            while i < seen.len() {
+                if seen[i] == id {
+                    return mqtt5_properties_error(
+                        &"duplicate property");
+                }
+                i = i + 1;
+            }
+            seen.push(id);
+        }
+        if id == 1 || id == 23 || id == 25 || id == 36
+            || id == 37 || id == 40 || id == 41 || id == 42 {
+            if pos + 1 > end {
+                return mqtt5_properties_error(
+                    &"truncated byte property");
+            }
+            let value = data.byte_at(pos);
+            pos = pos + 1;
+            if id == 36 {
+                if value > 2 {
+                    return mqtt5_properties_error(
+                        &"maximum QoS above 2");
+                }
+                props.maximum_qos = value;
+            } else {
+                if value > 1 {
+                    return mqtt5_properties_error(
+                        &"boolean property not 0 or 1");
+                }
+                if id == 1 { props.payload_format = value; }
+                if id == 23 {
+                    props.request_problem_info = value;
+                }
+                if id == 25 {
+                    props.request_response_info = value;
+                }
+                if id == 37 { props.retain_available = value; }
+                if id == 40 { props.wildcard_available = value; }
+                if id == 41 {
+                    props.subscription_id_available = value;
+                }
+                if id == 42 { props.shared_available = value; }
+            }
+        } else if id == 2 || id == 17 || id == 24
+            || id == 39 {
+            if pos + 4 > end {
+                return mqtt5_properties_error(
+                    &"truncated four-byte property");
+            }
+            let value = mqtt5_read_u32(data, pos);
+            pos = pos + 4;
+            if id == 39 && value == 0 {
+                return mqtt5_properties_error(
+                    &"maximum packet size zero");
+            }
+            if id == 2 { props.message_expiry = value; }
+            if id == 17 { props.session_expiry = value; }
+            if id == 24 { props.will_delay = value; }
+            if id == 39 { props.maximum_packet_size = value; }
+        } else if id == 19 || id == 33 || id == 34
+            || id == 35 {
+            if pos + 2 > end {
+                return mqtt5_properties_error(
+                    &"truncated two-byte property");
+            }
+            let value = mqtt_read_u16(data, pos);
+            pos = pos + 2;
+            if id == 33 && value == 0 {
+                return mqtt5_properties_error(
+                    &"receive maximum zero");
+            }
+            if id == 35 && value == 0 {
+                return mqtt5_properties_error(
+                    &"topic alias zero");
+            }
+            if id == 19 { props.server_keep_alive = value; }
+            if id == 33 { props.receive_maximum = value; }
+            if id == 34 { props.topic_alias_maximum = value; }
+            if id == 35 { props.topic_alias = value; }
+        } else if id == 11 {
+            let (value, value_bytes) =
+                mqtt_decode_remaining_length(data, pos);
+            if value < 0 || pos + value_bytes > end {
+                return mqtt5_properties_error(
+                    &"malformed subscription identifier");
+            }
+            if value == 0 {
+                return mqtt5_properties_error(
+                    &"subscription identifier zero");
+            }
+            pos = pos + value_bytes;
+            props.subscription_identifiers.push(value);
+        } else if id == 9 || id == 22 {
+            let (value, next) = mqtt5_read_binary_field(
+                data, pos);
+            if next < 0 || next > end {
+                return mqtt5_properties_error(
+                    &"truncated binary property");
+            }
+            pos = next;
+            if id == 9 {
+                props.correlation_data = value;
+                props.has_correlation_data = true;
+            } else {
+                props.auth_data = value;
+                props.has_auth_data = true;
+            }
+        } else if id == 38 {
+            let (key, after_key) = mqtt_read_utf8_field(
+                data, pos);
+            if after_key < 0 || after_key > end {
+                return mqtt5_properties_error(
+                    &"truncated user property key");
+            }
+            let (value, after_value) = mqtt_read_utf8_field(
+                data, after_key);
+            if after_value < 0 || after_value > end {
+                return mqtt5_properties_error(
+                    &"truncated user property value");
+            }
+            pos = after_value;
+            props.user_properties.push(Mqtt5UserProperty {
+                key: key, value: value
+            });
+        } else {
+            // Remaining identifiers are UTF-8 string fields:
+            // 3, 8, 18, 21, 26, 28, 31.
+            let (value, next) = mqtt_read_utf8_field(data, pos);
+            if next < 0 || next > end {
+                return mqtt5_properties_error(
+                    &"truncated string property");
+            }
+            pos = next;
+            if id == 3 { props.content_type = value.slice(0, value.len()); }
+            if id == 8 { props.response_topic = value.slice(0, value.len()); }
+            if id == 18 { props.assigned_client_id = value.slice(0, value.len()); }
+            if id == 21 { props.auth_method = value.slice(0, value.len()); }
+            if id == 26 { props.response_information = value.slice(0, value.len()); }
+            if id == 28 { props.server_reference = value.slice(0, value.len()); }
+            if id == 31 { props.reason_string = value.slice(0, value.len()); }
+        }
+    }
+    if pos != end {
+        return mqtt5_properties_error(
+            &"property block length mismatch");
+    }
+    return Mqtt5DecodedProperties {
+        ok: true, error: "", properties: props,
+        next_offset: end
+    };
+}
+
+// ---- shared subscriptions ----
+
+struct Mqtt5SharedFilter {
+    ok: Bool,
+    is_shared: Bool,
+    group: String,
+    filter: String
+}
+// Parse a subscription topic filter: either a plain filter
+// or $share/<group>/<filter> (section 4.8.2). The group must
+// be non-empty and contain no "/", "+" or "#"; the inner
+// filter must be a valid topic filter.
+fn mqtt5_shared_filter_bad() -> Mqtt5SharedFilter {
+    return Mqtt5SharedFilter {
+        ok: false, is_shared: false, group: "", filter: ""
+    };
+}
+fn mqtt5_parse_shared_filter(filter: &String)
+    -> Mqtt5SharedFilter {
+    if filter.len() >= 7
+        && &filter.slice(0, 7) == &"$share/" {
+        var slash = 0 - 1;
+        var i = 7;
+        while i < filter.len() {
+            if filter.byte_at(i) == 47 {
+                slash = i;
+                i = filter.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        if slash < 0 || slash == 7 {
+            return mqtt5_shared_filter_bad();
+        }
+        let group = filter.slice(7, slash);
+        var j = 0;
+        while j < group.len() {
+            let b = group.byte_at(j);
+            if b == 35 || b == 43 {
+                return mqtt5_shared_filter_bad();
+            }
+            j = j + 1;
+        }
+        let inner = filter.slice(slash + 1, filter.len());
+        if !mqtt_validate_topic_filter(&inner) {
+            return mqtt5_shared_filter_bad();
+        }
+        return Mqtt5SharedFilter {
+            ok: true, is_shared: true,
+            group: group, filter: inner
+        };
+    }
+    if filter.len() >= 6
+        && &filter.slice(0, 6) == &"$share" {
+        // "$share" not followed by "/<group>/" is not a legal
+        // filter for a shared subscription, and a plain
+        // filter starting with $share is reserved.
+        return mqtt5_shared_filter_bad();
+    }
+    if !mqtt_validate_topic_filter(filter) {
+        return mqtt5_shared_filter_bad();
+    }
+    return Mqtt5SharedFilter {
+        ok: true, is_shared: false, group: "",
+        filter: filter.slice(0, filter.len())
+    };
+}
+fn mqtt5_validate_subscribe_filter(filter: &String) -> Bool {
+    return mqtt5_parse_shared_filter(filter).ok;
+}
+fn mqtt5_filter_has_wildcard(filter: &String) -> Bool {
+    let parsed = mqtt5_parse_shared_filter(filter);
+    if !parsed.ok {
+        return false;
+    }
+    var i = 0;
+    while i < parsed.filter.len() {
+        let b = parsed.filter.byte_at(i);
+        if b == 35 || b == 43 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- CONNECT / CONNACK ----
+
+struct Mqtt5ConnectOptions {
+    client_id: String,
+    clean_start: Bool,
+    keep_alive: Int,
+    session_expiry: Int,
+    receive_maximum: Int,
+    maximum_packet_size: Int,
+    topic_alias_maximum: Int,
+    request_response_info: Int,
+    request_problem_info: Int,
+    user_properties: List<Mqtt5UserProperty>,
+    auth_method: String,
+    auth_data: String,
+    has_auth_data: Bool,
+    auth_challenge_response: String,
+    has_auth_challenge_response: Bool,
+    username: String,
+    password: String,
+    has_password: Bool,
+    will_topic: String,
+    will_payload: String,
+    will_qos: Int,
+    will_retain: Bool,
+    will_delay: Int,
+    will_payload_format: Int,
+    will_message_expiry: Int,
+    will_content_type: String,
+    will_response_topic: String,
+    will_correlation_data: String,
+    has_will_correlation_data: Bool,
+    will_user_properties: List<Mqtt5UserProperty>
+}
+fn mqtt5_connect_options(
+    client_id: &String) -> Mqtt5ConnectOptions {
+    return Mqtt5ConnectOptions {
+        client_id: client_id.slice(0, client_id.len()),
+        clean_start: true, keep_alive: 60,
+        session_expiry: 0 - 1, receive_maximum: 0 - 1,
+        maximum_packet_size: 0 - 1,
+        topic_alias_maximum: 0 - 1,
+        request_response_info: 0 - 1,
+        request_problem_info: 0 - 1,
+        user_properties: [],
+        auth_method: "", auth_data: "", has_auth_data: false,
+        auth_challenge_response: "",
+        has_auth_challenge_response: false,
+        username: "", password: "", has_password: false,
+        will_topic: "", will_payload: "", will_qos: 0,
+        will_retain: false, will_delay: 0 - 1,
+        will_payload_format: 0 - 1,
+        will_message_expiry: 0 - 1, will_content_type: "",
+        will_response_topic: "", will_correlation_data: "",
+        has_will_correlation_data: false,
+        will_user_properties: []
+    };
+}
+fn mqtt5_clone_connect_options(
+    options: &Mqtt5ConnectOptions) -> Mqtt5ConnectOptions {
+    var user_props: List<Mqtt5UserProperty> = [];
+    var i = 0;
+    while i < options.user_properties.len() {
+        user_props.push(Mqtt5UserProperty {
+            key: options.user_properties[i].key.slice(
+                0, options.user_properties[i].key.len()),
+            value: options.user_properties[i].value.slice(
+                0, options.user_properties[i].value.len())
+        });
+        i = i + 1;
+    }
+    var will_props: List<Mqtt5UserProperty> = [];
+    i = 0;
+    while i < options.will_user_properties.len() {
+        will_props.push(Mqtt5UserProperty {
+            key: options.will_user_properties[i].key.slice(
+                0, options.will_user_properties[i].key.len()),
+            value: options.will_user_properties[i].value.slice(
+                0, options.will_user_properties[i].value.len())
+        });
+        i = i + 1;
+    }
+    return Mqtt5ConnectOptions {
+        client_id: options.client_id.slice(
+            0, options.client_id.len()),
+        clean_start: options.clean_start,
+        keep_alive: options.keep_alive,
+        session_expiry: options.session_expiry,
+        receive_maximum: options.receive_maximum,
+        maximum_packet_size: options.maximum_packet_size,
+        topic_alias_maximum: options.topic_alias_maximum,
+        request_response_info: options.request_response_info,
+        request_problem_info: options.request_problem_info,
+        user_properties: user_props,
+        auth_method: options.auth_method.slice(
+            0, options.auth_method.len()),
+        auth_data: options.auth_data.slice(
+            0, options.auth_data.len()),
+        has_auth_data: options.has_auth_data,
+        auth_challenge_response:
+            options.auth_challenge_response.slice(
+                0, options.auth_challenge_response.len()),
+        has_auth_challenge_response:
+            options.has_auth_challenge_response,
+        username: options.username.slice(
+            0, options.username.len()),
+        password: options.password.slice(
+            0, options.password.len()),
+        has_password: options.has_password,
+        will_topic: options.will_topic.slice(
+            0, options.will_topic.len()),
+        will_payload: options.will_payload.slice(
+            0, options.will_payload.len()),
+        will_qos: options.will_qos,
+        will_retain: options.will_retain,
+        will_delay: options.will_delay,
+        will_payload_format: options.will_payload_format,
+        will_message_expiry: options.will_message_expiry,
+        will_content_type: options.will_content_type.slice(
+            0, options.will_content_type.len()),
+        will_response_topic: options.will_response_topic.slice(
+            0, options.will_response_topic.len()),
+        will_correlation_data:
+            options.will_correlation_data.slice(
+                0, options.will_correlation_data.len()),
+        has_will_correlation_data:
+            options.has_will_correlation_data,
+        will_user_properties: will_props
+    };
+}
+// CONNECT packet for MQTT 5.0, "" when the options are not
+// legal. Unlike 3.1.1 an empty client identifier is always
+// allowed (the server assigns one) and a password may be
+// present without a user name.
+fn mqtt5_connect_packet(
+    options: &Mqtt5ConnectOptions) -> String {
+    if options.keep_alive < 0 || options.keep_alive > 65535 {
+        return "";
+    }
+    if options.has_auth_data
+        && options.auth_method.len() == 0 {
+        return "";
+    }
+    let has_will = options.will_topic.len() > 0;
+    if has_will
+        && (!mqtt_validate_publish_topic(&options.will_topic)
+            || options.will_qos < 0 || options.will_qos > 2
+            || options.will_payload.len() > 65535) {
+        return "";
+    }
+    if !has_will && (options.will_qos != 0
+        || options.will_retain
+        || options.will_payload.len() > 0
+        || options.will_delay >= 0
+        || options.will_payload_format >= 0
+        || options.will_message_expiry >= 0
+        || options.will_content_type.len() > 0
+        || options.will_response_topic.len() > 0
+        || options.has_will_correlation_data
+        || options.will_user_properties.len() > 0) {
+        return "";
+    }
+    var props = mqtt5_properties();
+    props.session_expiry = options.session_expiry;
+    props.receive_maximum = options.receive_maximum;
+    props.maximum_packet_size = options.maximum_packet_size;
+    props.topic_alias_maximum = options.topic_alias_maximum;
+    props.request_response_info =
+        options.request_response_info;
+    props.request_problem_info = options.request_problem_info;
+    props.auth_method = options.auth_method.slice(
+        0, options.auth_method.len());
+    props.auth_data = options.auth_data.slice(
+        0, options.auth_data.len());
+    props.has_auth_data = options.has_auth_data;
+    var up_i = 0;
+    while up_i < options.user_properties.len() {
+        props.user_properties.push(Mqtt5UserProperty {
+            key: options.user_properties[up_i].key.slice(
+                0, options.user_properties[up_i].key.len()),
+            value: options.user_properties[up_i].value.slice(
+                0, options.user_properties[up_i].value.len())
+        });
+        up_i = up_i + 1;
+    }
+    let props_bytes = mqtt5_encode_properties(
+        &props, MQTT5_CTX_CONNECT);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var connect_flags = 0;
+    if options.username.len() > 0 {
+        connect_flags = connect_flags + 128;
+    }
+    if options.has_password {
+        connect_flags = connect_flags + 64;
+    }
+    if has_will {
+        connect_flags = connect_flags + 4
+            + (options.will_qos << 3);
+        if options.will_retain {
+            connect_flags = connect_flags + 32;
+        }
+    }
+    if options.clean_start {
+        connect_flags = connect_flags + 2;
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_encode_utf8_field(&"MQTT"));
+    pieces.push(byte_string(5));
+    pieces.push(byte_string(connect_flags));
+    pieces.push(mqtt_u16be(options.keep_alive));
+    pieces.push(props_bytes);
+    let id_field = mqtt_encode_utf8_field(&options.client_id);
+    if id_field.len() == 0 {
+        return "";
+    }
+    pieces.push(id_field);
+    if has_will {
+        var will_props = mqtt5_properties();
+        will_props.will_delay = options.will_delay;
+        will_props.payload_format =
+            options.will_payload_format;
+        will_props.message_expiry =
+            options.will_message_expiry;
+        will_props.content_type =
+            options.will_content_type.slice(
+                0, options.will_content_type.len());
+        will_props.response_topic =
+            options.will_response_topic.slice(
+                0, options.will_response_topic.len());
+        will_props.correlation_data =
+            options.will_correlation_data.slice(
+                0, options.will_correlation_data.len());
+        will_props.has_correlation_data =
+            options.has_will_correlation_data;
+        var i = 0;
+        while i < options.will_user_properties.len() {
+            will_props.user_properties.push(Mqtt5UserProperty {
+                key: options.will_user_properties[i].key.slice(
+                    0,
+                    options.will_user_properties[i].key.len()),
+                value: options.will_user_properties[i].value
+                    .slice(0, options.will_user_properties[i]
+                        .value.len())
+            });
+            i = i + 1;
+        }
+        let will_props_bytes = mqtt5_encode_properties(
+            &will_props, MQTT5_CTX_WILL);
+        if will_props_bytes.len() == 0 {
+            return "";
+        }
+        pieces.push(will_props_bytes);
+        pieces.push(mqtt_encode_utf8_field(
+            &options.will_topic));
+        pieces.push(mqtt5_encode_binary_field(
+            &options.will_payload));
+    }
+    if options.username.len() > 0 {
+        let field = mqtt_encode_utf8_field(&options.username);
+        if field.len() == 0 {
+            return "";
+        }
+        pieces.push(field);
+    }
+    if options.has_password {
+        if options.password.len() > 65535 {
+            return "";
+        }
+        pieces.push(mqtt5_encode_binary_field(
+            &options.password));
+    }
+    return mqtt_build_packet(MQTT_CONNECT, 0,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5ParsedConnect {
+    ok: Bool,
+    error: String,
+    options: Mqtt5ConnectOptions,
+    properties: Mqtt5Properties
+}
+fn mqtt5_connect_error(
+    message: &String) -> Mqtt5ParsedConnect {
+    return Mqtt5ParsedConnect {
+        ok: false, error: message.slice(0, message.len()),
+        options: mqtt5_connect_options(&""),
+        properties: mqtt5_properties()
+    };
+}
+// Parse a CONNECT packet body as MQTT 5.0 (broker side and
+// round-trip tests). Rejects a reserved flag bit, will QoS /
+// retain set without a will, authentication data without a
+// method, and trailing bytes.
+fn mqtt5_parse_connect(
+    packet: &MqttPacket) -> Mqtt5ParsedConnect {
+    if !packet.ok || packet.packet_type != MQTT_CONNECT {
+        return mqtt5_connect_error(&"not a CONNECT packet");
+    }
+    let body = packet.body.slice(0, packet.body.len());
+    let (name, after_name) = mqtt_read_utf8_field(&body, 0);
+    if after_name < 0 || &name != &"MQTT"
+        || after_name + 4 > body.len() {
+        return mqtt5_connect_error(&"bad protocol name");
+    }
+    if body.byte_at(after_name) != 5 {
+        return mqtt5_connect_error(
+            &"not protocol level 5");
+    }
+    let flags = body.byte_at(after_name + 1);
+    if (flags & 1) != 0 {
+        return mqtt5_connect_error(
+            &"reserved CONNECT flag set");
+    }
+    let has_username = (flags & 128) != 0;
+    let has_password = (flags & 64) != 0;
+    let will_retain = (flags & 32) != 0;
+    let will_qos = (flags >> 3) & 3;
+    let has_will = (flags & 4) != 0;
+    let clean_start = (flags & 2) != 0;
+    if will_qos == 3 {
+        return mqtt5_connect_error(&"will QoS 3");
+    }
+    if !has_will && (will_qos != 0 || will_retain) {
+        return mqtt5_connect_error(
+            &"will QoS/retain without will");
+    }
+    var options = mqtt5_connect_options(&"");
+    options.clean_start = clean_start;
+    options.keep_alive = mqtt_read_u16(&body, after_name + 2);
+    let decoded = mqtt5_decode_properties(
+        &body, after_name + 4, MQTT5_CTX_CONNECT);
+    if !decoded.ok {
+        return mqtt5_connect_error(&decoded.error);
+    }
+    var pos = decoded.next_offset;
+    let props = decoded.properties;
+    if props.has_auth_data && props.auth_method.len() == 0 {
+        return mqtt5_connect_error(
+            &"authentication data without method");
+    }
+    options.session_expiry = props.session_expiry;
+    options.receive_maximum = props.receive_maximum;
+    options.maximum_packet_size = props.maximum_packet_size;
+    options.topic_alias_maximum = props.topic_alias_maximum;
+    options.request_response_info =
+        props.request_response_info;
+    options.request_problem_info = props.request_problem_info;
+    options.auth_method = props.auth_method.slice(
+        0, props.auth_method.len());
+    options.auth_data = props.auth_data.slice(
+        0, props.auth_data.len());
+    options.has_auth_data = props.has_auth_data;
+    var i = 0;
+    while i < props.user_properties.len() {
+        options.user_properties.push(Mqtt5UserProperty {
+            key: props.user_properties[i].key.slice(
+                0, props.user_properties[i].key.len()),
+            value: props.user_properties[i].value.slice(
+                0, props.user_properties[i].value.len())
+        });
+        i = i + 1;
+    }
+    let (client_id, after_id) = mqtt_read_utf8_field(&body, pos);
+    if after_id < 0 {
+        return mqtt5_connect_error(&"bad client identifier");
+    }
+    options.client_id = client_id;
+    pos = after_id;
+    if has_will {
+        let will_decoded = mqtt5_decode_properties(
+            &body, pos, MQTT5_CTX_WILL);
+        if !will_decoded.ok {
+            return mqtt5_connect_error(&will_decoded.error);
+        }
+        pos = will_decoded.next_offset;
+        let will_props = will_decoded.properties;
+        options.will_delay = will_props.will_delay;
+        options.will_payload_format = will_props.payload_format;
+        options.will_message_expiry = will_props.message_expiry;
+        options.will_content_type =
+            will_props.content_type.slice(
+                0, will_props.content_type.len());
+        options.will_response_topic =
+            will_props.response_topic.slice(
+                0, will_props.response_topic.len());
+        options.will_correlation_data =
+            will_props.correlation_data.slice(
+                0, will_props.correlation_data.len());
+        options.has_will_correlation_data =
+            will_props.has_correlation_data;
+        i = 0;
+        while i < will_props.user_properties.len() {
+            options.will_user_properties.push(
+                Mqtt5UserProperty {
+                    key: will_props.user_properties[i].key
+                        .slice(0, will_props.user_properties[i]
+                            .key.len()),
+                    value: will_props.user_properties[i].value
+                        .slice(0,
+                            will_props.user_properties[i]
+                                .value.len())
+                });
+            i = i + 1;
+        }
+        let (will_topic, after_topic) =
+            mqtt_read_utf8_field(&body, pos);
+        if after_topic < 0
+            || !mqtt_validate_publish_topic(&will_topic) {
+            return mqtt5_connect_error(&"bad will topic");
+        }
+        options.will_topic = will_topic;
+        options.will_qos = will_qos;
+        options.will_retain = will_retain;
+        let (will_payload, after_payload) =
+            mqtt5_read_binary_field(&body, after_topic);
+        if after_payload < 0 {
+            return mqtt5_connect_error(&"bad will payload");
+        }
+        options.will_payload = will_payload;
+        pos = after_payload;
+    }
+    if has_username {
+        let (username, after_user) =
+            mqtt_read_utf8_field(&body, pos);
+        if after_user < 0 {
+            return mqtt5_connect_error(&"bad user name");
+        }
+        options.username = username;
+        pos = after_user;
+    }
+    if has_password {
+        let (password, after_pass) =
+            mqtt5_read_binary_field(&body, pos);
+        if after_pass < 0 {
+            return mqtt5_connect_error(&"bad password");
+        }
+        options.password = password;
+        options.has_password = true;
+        pos = after_pass;
+    }
+    if pos != body.len() {
+        return mqtt5_connect_error(
+            &"trailing bytes in CONNECT");
+    }
+    return Mqtt5ParsedConnect {
+        ok: true, error: "", options: options,
+        properties: props
+    };
+}
+
+fn mqtt5_connack_packet(session_present: Bool, reason: Int,
+                        props: &Mqtt5Properties) -> String {
+    if !mqtt5_reason_valid(MQTT5_CTX_CONNACK, reason) {
+        return "";
+    }
+    if session_present && reason != 0 {
+        return "";
+    }
+    let props_bytes = mqtt5_encode_properties(
+        props, MQTT5_CTX_CONNACK);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(byte_string(if session_present { 1 } else { 0 }));
+    pieces.push(byte_string(reason));
+    pieces.push(props_bytes);
+    return mqtt_build_packet(MQTT_CONNACK, 0,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5Connack {
+    ok: Bool,
+    error: String,
+    session_present: Bool,
+    reason: Int,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_connack(packet: &MqttPacket) -> Mqtt5Connack {
+    if !packet.ok || packet.packet_type != MQTT_CONNACK
+        || packet.body.len() < 3 {
+        return Mqtt5Connack {
+            ok: false, error: "not a CONNACK packet",
+            session_present: false, reason: 0 - 1,
+            properties: mqtt5_properties()
+        };
+    }
+    let ack_flags = packet.body.byte_at(0);
+    let reason = packet.body.byte_at(1);
+    if (ack_flags & 254) != 0
+        || !mqtt5_reason_valid(MQTT5_CTX_CONNACK, reason)
+        || (reason != 0 && ack_flags != 0) {
+        return Mqtt5Connack {
+            ok: false, error: "malformed CONNACK",
+            session_present: false, reason: reason,
+            properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 2, MQTT5_CTX_CONNACK);
+    if !decoded.ok
+        || decoded.next_offset != packet.body.len() {
+        return Mqtt5Connack {
+            ok: false,
+            error: "malformed CONNACK properties",
+            session_present: false, reason: reason,
+            properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5Connack {
+        ok: true, error: "",
+        session_present: ack_flags == 1, reason: reason,
+        properties: decoded.properties
+    };
+}
+
+// ---- PUBLISH ----
+
+struct Mqtt5PublishOptions {
+    qos: Int,
+    retain: Bool,
+    dup: Bool,
+    packet_id: Int,
+    properties: Mqtt5Properties
+}
+fn mqtt5_publish_options(qos: Int) -> Mqtt5PublishOptions {
+    return Mqtt5PublishOptions {
+        qos: qos, retain: false, dup: false, packet_id: 0,
+        properties: mqtt5_properties()
+    };
+}
+struct Mqtt5Message {
+    topic: String,
+    payload: String,
+    qos: Int,
+    retain: Bool,
+    dup: Bool,
+    packet_id: Int,
+    properties: Mqtt5Properties
+}
+fn mqtt5_empty_message() -> Mqtt5Message {
+    return Mqtt5Message {
+        topic: "", payload: "", qos: 0, retain: false,
+        dup: false, packet_id: 0,
+        properties: mqtt5_properties()
+    };
+}
+fn mqtt5_clone_message(
+    message: &Mqtt5Message) -> Mqtt5Message {
+    return Mqtt5Message {
+        topic: message.topic.slice(0, message.topic.len()),
+        payload: message.payload.slice(
+            0, message.payload.len()),
+        qos: message.qos, retain: message.retain,
+        dup: message.dup, packet_id: message.packet_id,
+        properties: mqtt5_clone_properties(
+            &message.properties)
+    };
+}
+// PUBLISH packet. The topic may be empty only when a topic
+// alias property is present (section 3.3.2.1).
+fn mqtt5_publish_packet(topic: &String, payload: &String,
+                        options: &Mqtt5PublishOptions)
+    -> String {
+    if options.qos < 0 || options.qos > 2 {
+        return "";
+    }
+    if topic.len() == 0 {
+        if options.properties.topic_alias == 0 {
+            return "";
+        }
+    } else if !mqtt_validate_publish_topic(topic) {
+        return "";
+    }
+    if options.qos == 0 && options.packet_id != 0 {
+        return "";
+    }
+    if options.qos > 0 && (options.packet_id < 1
+        || options.packet_id > 65535) {
+        return "";
+    }
+    if options.qos == 0 && options.dup {
+        return "";
+    }
+    let props_bytes = mqtt5_encode_properties(
+        &options.properties, MQTT5_CTX_PUBLISH);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var flags = options.qos << 1;
+    if options.dup {
+        flags = flags + 8;
+    }
+    if options.retain {
+        flags = flags + 1;
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_encode_utf8_field(topic));
+    if options.qos > 0 {
+        pieces.push(mqtt_u16be(options.packet_id));
+    }
+    pieces.push(props_bytes);
+    pieces.push(payload.slice(0, payload.len()));
+    return mqtt_build_packet(MQTT_PUBLISH, flags,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5ParsedPublish {
+    ok: Bool,
+    error: String,
+    message: Mqtt5Message
+}
+fn mqtt5_parse_publish(
+    packet: &MqttPacket) -> Mqtt5ParsedPublish {
+    if !packet.ok || packet.packet_type != MQTT_PUBLISH {
+        return Mqtt5ParsedPublish {
+            ok: false, error: "not a PUBLISH packet",
+            message: mqtt5_empty_message()
+        };
+    }
+    let qos = (packet.flags >> 1) & 3;
+    let (topic, after_topic) =
+        mqtt_read_utf8_field(&packet.body, 0);
+    if after_topic < 0 {
+        return Mqtt5ParsedPublish {
+            ok: false, error: "bad PUBLISH topic",
+            message: mqtt5_empty_message()
+        };
+    }
+    var offset = after_topic;
+    var packet_id = 0;
+    if qos > 0 {
+        if offset + 2 > packet.body.len() {
+            return Mqtt5ParsedPublish {
+                ok: false,
+                error: "truncated PUBLISH packet id",
+                message: mqtt5_empty_message()
+            };
+        }
+        packet_id = mqtt_read_u16(&packet.body, offset);
+        if packet_id == 0 {
+            return Mqtt5ParsedPublish {
+                ok: false, error: "zero PUBLISH packet id",
+                message: mqtt5_empty_message()
+            };
+        }
+        offset = offset + 2;
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, offset, MQTT5_CTX_PUBLISH);
+    if !decoded.ok {
+        return Mqtt5ParsedPublish {
+            ok: false, error: decoded.error.slice(
+                0, decoded.error.len()),
+            message: mqtt5_empty_message()
+        };
+    }
+    if topic.len() == 0
+        && decoded.properties.topic_alias == 0 {
+        return Mqtt5ParsedPublish {
+            ok: false,
+            error: "empty topic without topic alias",
+            message: mqtt5_empty_message()
+        };
+    }
+    if topic.len() > 0
+        && !mqtt_validate_publish_topic(&topic) {
+        return Mqtt5ParsedPublish {
+            ok: false, error: "bad PUBLISH topic",
+            message: mqtt5_empty_message()
+        };
+    }
+    return Mqtt5ParsedPublish {
+        ok: true, error: "",
+        message: Mqtt5Message {
+            topic: topic,
+            payload: packet.body.slice(
+                decoded.next_offset, packet.body.len()),
+            qos: qos,
+            retain: (packet.flags & 1) != 0,
+            dup: (packet.flags & 8) != 0,
+            packet_id: packet_id,
+            properties: decoded.properties
+        }
+    };
+}
+
+// ---- PUBACK / PUBREC / PUBREL / PUBCOMP ----
+
+fn mqtt5_ack_context(packet_type: Int) -> Int {
+    if packet_type == MQTT_PUBACK { return MQTT5_CTX_PUBACK; }
+    if packet_type == MQTT_PUBREC { return MQTT5_CTX_PUBREC; }
+    if packet_type == MQTT_PUBREL { return MQTT5_CTX_PUBREL; }
+    if packet_type == MQTT_PUBCOMP {
+        return MQTT5_CTX_PUBCOMP;
+    }
+    return 0;
+}
+// Acknowledgement packet. Reason 0 with no properties uses
+// the two-byte form; otherwise reason + property block.
+fn mqtt5_ack_packet(packet_type: Int, packet_id: Int,
+                    reason: Int,
+                    props: &Mqtt5Properties) -> String {
+    let context = mqtt5_ack_context(packet_type);
+    if context == 0 || packet_id < 1 || packet_id > 65535
+        || !mqtt5_reason_valid(context, reason) {
+        return "";
+    }
+    let flags = if packet_type == MQTT_PUBREL { 2 } else { 0 };
+    if reason == 0 && mqtt5_properties_is_empty(props) {
+        return mqtt_build_packet(packet_type, flags,
+            &mqtt_u16be(packet_id));
+    }
+    let props_bytes = mqtt5_encode_properties(props, context);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_u16be(packet_id));
+    pieces.push(byte_string(reason));
+    pieces.push(props_bytes);
+    return mqtt_build_packet(packet_type, flags,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5Ack {
+    ok: Bool,
+    error: String,
+    packet_type: Int,
+    packet_id: Int,
+    reason: Int,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_ack(packet: &MqttPacket) -> Mqtt5Ack {
+    let context = mqtt5_ack_context(packet.packet_type);
+    if !packet.ok || context == 0 || packet.body.len() < 2 {
+        return Mqtt5Ack {
+            ok: false, error: "not an acknowledgement packet",
+            packet_type: packet.packet_type, packet_id: 0 - 1,
+            reason: 0 - 1, properties: mqtt5_properties()
+        };
+    }
+    let packet_id = mqtt_read_u16(&packet.body, 0);
+    if packet_id == 0 {
+        return Mqtt5Ack {
+            ok: false, error: "zero packet identifier",
+            packet_type: packet.packet_type, packet_id: 0 - 1,
+            reason: 0 - 1, properties: mqtt5_properties()
+        };
+    }
+    if packet.body.len() == 2 {
+        return Mqtt5Ack {
+            ok: true, error: "",
+            packet_type: packet.packet_type,
+            packet_id: packet_id, reason: 0,
+            properties: mqtt5_properties()
+        };
+    }
+    let reason = packet.body.byte_at(2);
+    if !mqtt5_reason_valid(context, reason) {
+        return Mqtt5Ack {
+            ok: false, error: "illegal reason code",
+            packet_type: packet.packet_type,
+            packet_id: packet_id, reason: reason,
+            properties: mqtt5_properties()
+        };
+    }
+    if packet.body.len() == 3 {
+        // Reason code present, property length omitted.
+        return Mqtt5Ack {
+            ok: true, error: "",
+            packet_type: packet.packet_type,
+            packet_id: packet_id, reason: reason,
+            properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 3, context);
+    if !decoded.ok
+        || decoded.next_offset != packet.body.len() {
+        return Mqtt5Ack {
+            ok: false, error: "malformed ack properties",
+            packet_type: packet.packet_type,
+            packet_id: packet_id, reason: reason,
+            properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5Ack {
+        ok: true, error: "",
+        packet_type: packet.packet_type,
+        packet_id: packet_id, reason: reason,
+        properties: decoded.properties
+    };
+}
+
+// ---- SUBSCRIBE / SUBACK / UNSUBSCRIBE / UNSUBACK ----
+
+struct Mqtt5Subscription {
+    filter: String,
+    qos: Int,
+    no_local: Bool,
+    retain_as_published: Bool,
+    retain_handling: Int
+}
+fn mqtt5_subscription(filter: &String,
+                      qos: Int) -> Mqtt5Subscription {
+    return Mqtt5Subscription {
+        filter: filter.slice(0, filter.len()), qos: qos,
+        no_local: false, retain_as_published: false,
+        retain_handling: 0
+    };
+}
+fn mqtt5_subscription_options_byte(
+    sub: &Mqtt5Subscription) -> Int {
+    var value = sub.qos;
+    if sub.no_local {
+        value = value + 4;
+    }
+    if sub.retain_as_published {
+        value = value + 8;
+    }
+    value = value + (sub.retain_handling << 4);
+    return value;
+}
+fn mqtt5_subscribe_packet(packet_id: Int,
+                          subs: &List<Mqtt5Subscription>,
+                          props: &Mqtt5Properties) -> String {
+    if packet_id < 1 || packet_id > 65535
+        || subs.len() == 0 {
+        return "";
+    }
+    let props_bytes = mqtt5_encode_properties(
+        props, MQTT5_CTX_SUBSCRIBE);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_u16be(packet_id));
+    pieces.push(props_bytes);
+    var i = 0;
+    while i < subs.len() {
+        let parsed = mqtt5_parse_shared_filter(&subs[i].filter);
+        if !parsed.ok || subs[i].qos < 0 || subs[i].qos > 2
+            || subs[i].retain_handling < 0
+            || subs[i].retain_handling > 2 {
+            return "";
+        }
+        if parsed.is_shared && subs[i].no_local {
+            // No Local must not be set on a shared
+            // subscription (section 3.8.3.1).
+            return "";
+        }
+        pieces.push(mqtt_encode_utf8_field(&subs[i].filter));
+        pieces.push(byte_string(
+            mqtt5_subscription_options_byte(&subs[i])));
+        i = i + 1;
+    }
+    return mqtt_build_packet(MQTT_SUBSCRIBE, 2,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5ParsedSubscribe {
+    ok: Bool,
+    error: String,
+    packet_id: Int,
+    subscriptions: List<Mqtt5Subscription>,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_subscribe(
+    packet: &MqttPacket) -> Mqtt5ParsedSubscribe {
+    if !packet.ok || packet.packet_type != MQTT_SUBSCRIBE
+        || packet.body.len() < 3 {
+        return Mqtt5ParsedSubscribe {
+            ok: false, error: "not a SUBSCRIBE packet",
+            packet_id: 0 - 1, subscriptions: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let packet_id = mqtt_read_u16(&packet.body, 0);
+    if packet_id == 0 {
+        return Mqtt5ParsedSubscribe {
+            ok: false, error: "zero SUBSCRIBE packet id",
+            packet_id: 0 - 1, subscriptions: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 2, MQTT5_CTX_SUBSCRIBE);
+    if !decoded.ok {
+        return Mqtt5ParsedSubscribe {
+            ok: false, error: decoded.error.slice(
+                0, decoded.error.len()),
+            packet_id: packet_id, subscriptions: [],
+            properties: mqtt5_properties()
+        };
+    }
+    var subs: List<Mqtt5Subscription> = [];
+    var pos = decoded.next_offset;
+    while pos < packet.body.len() {
+        let (filter, after_filter) =
+            mqtt_read_utf8_field(&packet.body, pos);
+        if after_filter < 0
+            || after_filter + 1 > packet.body.len() {
+            return Mqtt5ParsedSubscribe {
+                ok: false, error: "truncated subscription",
+                packet_id: packet_id, subscriptions: [],
+                properties: mqtt5_properties()
+            };
+        }
+        let options = packet.body.byte_at(after_filter);
+        pos = after_filter + 1;
+        if (options & 192) != 0 || (options & 3) == 3
+            || ((options >> 4) & 3) == 3 {
+            return Mqtt5ParsedSubscribe {
+                ok: false,
+                error: "reserved subscription options",
+                packet_id: packet_id, subscriptions: [],
+                properties: mqtt5_properties()
+            };
+        }
+        subs.push(Mqtt5Subscription {
+            filter: filter, qos: options & 3,
+            no_local: (options & 4) != 0,
+            retain_as_published: (options & 8) != 0,
+            retain_handling: (options >> 4) & 3
+        });
+    }
+    if subs.len() == 0 {
+        return Mqtt5ParsedSubscribe {
+            ok: false, error: "empty SUBSCRIBE payload",
+            packet_id: packet_id, subscriptions: [],
+            properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5ParsedSubscribe {
+        ok: true, error: "", packet_id: packet_id,
+        subscriptions: subs, properties: decoded.properties
+    };
+}
+fn mqtt5_suback_packet(packet_id: Int,
+                       reasons: &List<Int>,
+                       props: &Mqtt5Properties) -> String {
+    if packet_id < 1 || packet_id > 65535
+        || reasons.len() == 0 {
+        return "";
+    }
+    let props_bytes = mqtt5_encode_properties(
+        props, MQTT5_CTX_SUBACK);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_u16be(packet_id));
+    pieces.push(props_bytes);
+    var i = 0;
+    while i < reasons.len() {
+        if !mqtt5_reason_valid(MQTT5_CTX_SUBACK, reasons[i]) {
+            return "";
+        }
+        pieces.push(byte_string(reasons[i]));
+        i = i + 1;
+    }
+    return mqtt_build_packet(MQTT_SUBACK, 0,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5Suback {
+    ok: Bool,
+    error: String,
+    packet_id: Int,
+    reasons: List<Int>,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_suback(packet: &MqttPacket) -> Mqtt5Suback {
+    if !packet.ok || packet.packet_type != MQTT_SUBACK
+        || packet.body.len() < 4 {
+        return Mqtt5Suback {
+            ok: false, error: "not a SUBACK packet",
+            packet_id: 0 - 1, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let packet_id = mqtt_read_u16(&packet.body, 0);
+    if packet_id == 0 {
+        return Mqtt5Suback {
+            ok: false, error: "zero SUBACK packet id",
+            packet_id: 0 - 1, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 2, MQTT5_CTX_SUBACK);
+    if !decoded.ok {
+        return Mqtt5Suback {
+            ok: false, error: "malformed SUBACK properties",
+            packet_id: packet_id, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    var reasons: List<Int> = [];
+    var i = decoded.next_offset;
+    while i < packet.body.len() {
+        let code = packet.body.byte_at(i);
+        if !mqtt5_reason_valid(MQTT5_CTX_SUBACK, code) {
+            return Mqtt5Suback {
+                ok: false, error: "bad SUBACK reason code",
+                packet_id: packet_id, reasons: [],
+                properties: mqtt5_properties()
+            };
+        }
+        reasons.push(code);
+        i = i + 1;
+    }
+    if reasons.len() == 0 {
+        return Mqtt5Suback {
+            ok: false, error: "empty SUBACK payload",
+            packet_id: packet_id, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5Suback {
+        ok: true, error: "", packet_id: packet_id,
+        reasons: reasons, properties: decoded.properties
+    };
+}
+fn mqtt5_unsubscribe_packet(packet_id: Int,
+                            filters: &List<String>,
+                            props: &Mqtt5Properties)
+    -> String {
+    if packet_id < 1 || packet_id > 65535
+        || filters.len() == 0 {
+        return "";
+    }
+    let props_bytes = mqtt5_encode_properties(
+        props, MQTT5_CTX_UNSUBSCRIBE);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_u16be(packet_id));
+    pieces.push(props_bytes);
+    var i = 0;
+    while i < filters.len() {
+        if !mqtt5_validate_subscribe_filter(&filters[i]) {
+            return "";
+        }
+        pieces.push(mqtt_encode_utf8_field(&filters[i]));
+        i = i + 1;
+    }
+    return mqtt_build_packet(MQTT_UNSUBSCRIBE, 2,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5ParsedUnsubscribe {
+    ok: Bool,
+    error: String,
+    packet_id: Int,
+    filters: List<String>,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_unsubscribe(
+    packet: &MqttPacket) -> Mqtt5ParsedUnsubscribe {
+    if !packet.ok || packet.packet_type != MQTT_UNSUBSCRIBE
+        || packet.body.len() < 3 {
+        return Mqtt5ParsedUnsubscribe {
+            ok: false, error: "not an UNSUBSCRIBE packet",
+            packet_id: 0 - 1, filters: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let packet_id = mqtt_read_u16(&packet.body, 0);
+    if packet_id == 0 {
+        return Mqtt5ParsedUnsubscribe {
+            ok: false, error: "zero UNSUBSCRIBE packet id",
+            packet_id: 0 - 1, filters: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 2, MQTT5_CTX_UNSUBSCRIBE);
+    if !decoded.ok {
+        return Mqtt5ParsedUnsubscribe {
+            ok: false,
+            error: "malformed UNSUBSCRIBE properties",
+            packet_id: packet_id, filters: [],
+            properties: mqtt5_properties()
+        };
+    }
+    var filters: List<String> = [];
+    var pos = decoded.next_offset;
+    while pos < packet.body.len() {
+        let (filter, after_filter) =
+            mqtt_read_utf8_field(&packet.body, pos);
+        if after_filter < 0 {
+            return Mqtt5ParsedUnsubscribe {
+                ok: false, error: "truncated topic filter",
+                packet_id: packet_id, filters: [],
+                properties: mqtt5_properties()
+            };
+        }
+        filters.push(filter);
+        pos = after_filter;
+    }
+    if filters.len() == 0 {
+        return Mqtt5ParsedUnsubscribe {
+            ok: false, error: "empty UNSUBSCRIBE payload",
+            packet_id: packet_id, filters: [],
+            properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5ParsedUnsubscribe {
+        ok: true, error: "", packet_id: packet_id,
+        filters: filters, properties: decoded.properties
+    };
+}
+fn mqtt5_unsuback_packet(packet_id: Int,
+                         reasons: &List<Int>,
+                         props: &Mqtt5Properties) -> String {
+    if packet_id < 1 || packet_id > 65535
+        || reasons.len() == 0 {
+        return "";
+    }
+    let props_bytes = mqtt5_encode_properties(
+        props, MQTT5_CTX_UNSUBACK);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(mqtt_u16be(packet_id));
+    pieces.push(props_bytes);
+    var i = 0;
+    while i < reasons.len() {
+        if !mqtt5_reason_valid(MQTT5_CTX_UNSUBACK, reasons[i]) {
+            return "";
+        }
+        pieces.push(byte_string(reasons[i]));
+        i = i + 1;
+    }
+    return mqtt_build_packet(MQTT_UNSUBACK, 0,
+        &mqtt_join_pieces(&pieces));
+}
+struct Mqtt5Unsuback {
+    ok: Bool,
+    error: String,
+    packet_id: Int,
+    reasons: List<Int>,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_unsuback(packet: &MqttPacket) -> Mqtt5Unsuback {
+    if !packet.ok || packet.packet_type != MQTT_UNSUBACK
+        || packet.body.len() < 4 {
+        return Mqtt5Unsuback {
+            ok: false, error: "not an UNSUBACK packet",
+            packet_id: 0 - 1, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let packet_id = mqtt_read_u16(&packet.body, 0);
+    if packet_id == 0 {
+        return Mqtt5Unsuback {
+            ok: false, error: "zero UNSUBACK packet id",
+            packet_id: 0 - 1, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 2, MQTT5_CTX_UNSUBACK);
+    if !decoded.ok {
+        return Mqtt5Unsuback {
+            ok: false, error: "malformed UNSUBACK properties",
+            packet_id: packet_id, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    var reasons: List<Int> = [];
+    var i = decoded.next_offset;
+    while i < packet.body.len() {
+        let code = packet.body.byte_at(i);
+        if !mqtt5_reason_valid(MQTT5_CTX_UNSUBACK, code) {
+            return Mqtt5Unsuback {
+                ok: false, error: "bad UNSUBACK reason code",
+                packet_id: packet_id, reasons: [],
+                properties: mqtt5_properties()
+            };
+        }
+        reasons.push(code);
+        i = i + 1;
+    }
+    if reasons.len() == 0 {
+        return Mqtt5Unsuback {
+            ok: false, error: "empty UNSUBACK payload",
+            packet_id: packet_id, reasons: [],
+            properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5Unsuback {
+        ok: true, error: "", packet_id: packet_id,
+        reasons: reasons, properties: decoded.properties
+    };
+}
+
+// ---- DISCONNECT / AUTH ----
+
+// DISCONNECT packet. Reason 0 with no properties uses the
+// zero-length form (also the 3.1.1 form).
+fn mqtt5_disconnect_packet(reason: Int,
+                           props: &Mqtt5Properties) -> String {
+    if !mqtt5_reason_valid(MQTT5_CTX_DISCONNECT, reason) {
+        return "";
+    }
+    if reason == 0 && mqtt5_properties_is_empty(props) {
+        return mqtt_build_packet(MQTT_DISCONNECT, 0, &"");
+    }
+    let props_bytes = mqtt5_encode_properties(
+        props, MQTT5_CTX_DISCONNECT);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    return mqtt_build_packet(MQTT_DISCONNECT, 0,
+        &(byte_string(reason) + props_bytes));
+}
+struct Mqtt5Disconnect {
+    ok: Bool,
+    error: String,
+    reason: Int,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_disconnect(
+    packet: &MqttPacket) -> Mqtt5Disconnect {
+    if !packet.ok || packet.packet_type != MQTT_DISCONNECT {
+        return Mqtt5Disconnect {
+            ok: false, error: "not a DISCONNECT packet",
+            reason: 0 - 1, properties: mqtt5_properties()
+        };
+    }
+    if packet.body.len() == 0 {
+        return Mqtt5Disconnect {
+            ok: true, error: "", reason: 0,
+            properties: mqtt5_properties()
+        };
+    }
+    let reason = packet.body.byte_at(0);
+    if !mqtt5_reason_valid(MQTT5_CTX_DISCONNECT, reason) {
+        return Mqtt5Disconnect {
+            ok: false, error: "illegal DISCONNECT reason",
+            reason: reason, properties: mqtt5_properties()
+        };
+    }
+    if packet.body.len() == 1 {
+        return Mqtt5Disconnect {
+            ok: true, error: "", reason: reason,
+            properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 1, MQTT5_CTX_DISCONNECT);
+    if !decoded.ok
+        || decoded.next_offset != packet.body.len() {
+        return Mqtt5Disconnect {
+            ok: false,
+            error: "malformed DISCONNECT properties",
+            reason: reason, properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5Disconnect {
+        ok: true, error: "", reason: reason,
+        properties: decoded.properties
+    };
+}
+fn mqtt5_auth_packet(reason: Int,
+                     props: &Mqtt5Properties) -> String {
+    if !mqtt5_reason_valid(MQTT5_CTX_AUTH, reason) {
+        return "";
+    }
+    let props_bytes = mqtt5_encode_properties(
+        props, MQTT5_CTX_AUTH);
+    if props_bytes.len() == 0 {
+        return "";
+    }
+    return mqtt_build_packet(MQTT_AUTH, 0,
+        &(byte_string(reason) + props_bytes));
+}
+struct Mqtt5Auth {
+    ok: Bool,
+    error: String,
+    reason: Int,
+    properties: Mqtt5Properties
+}
+fn mqtt5_parse_auth(packet: &MqttPacket) -> Mqtt5Auth {
+    if !packet.ok || packet.packet_type != MQTT_AUTH
+        || packet.body.len() < 2 {
+        return Mqtt5Auth {
+            ok: false, error: "not an AUTH packet",
+            reason: 0 - 1, properties: mqtt5_properties()
+        };
+    }
+    let reason = packet.body.byte_at(0);
+    if !mqtt5_reason_valid(MQTT5_CTX_AUTH, reason) {
+        return Mqtt5Auth {
+            ok: false, error: "illegal AUTH reason",
+            reason: reason, properties: mqtt5_properties()
+        };
+    }
+    let decoded = mqtt5_decode_properties(
+        &packet.body, 1, MQTT5_CTX_AUTH);
+    if !decoded.ok
+        || decoded.next_offset != packet.body.len() {
+        return Mqtt5Auth {
+            ok: false, error: "malformed AUTH properties",
+            reason: reason, properties: mqtt5_properties()
+        };
+    }
+    return Mqtt5Auth {
+        ok: true, error: "", reason: reason,
+        properties: decoded.properties
+    };
+}
+
+// ---- client connection layer ----
+
+struct Mqtt5Alias {
+    alias: Int,
+    topic: String
+}
+struct Mqtt5Inflight {
+    packet_id: Int,
+    qos: Int,
+    state: Int
+}
+struct Mqtt5CompletedAck {
+    packet_id: Int,
+    reason: Int,
+    properties: Mqtt5Properties
+}
+struct Mqtt5Conn {
+    fd: Int,
+    buffer: String,
+    closed: Bool,
+    next_packet_id: Int,
+    client_id: String,
+    session_present: Bool,
+    session_expiry: Int,
+    connect_session_expiry: Int,
+    keep_alive: Int,
+    receive_maximum: Int,
+    maximum_qos: Int,
+    retain_available: Int,
+    maximum_packet_size: Int,
+    topic_alias_maximum: Int,
+    wildcard_available: Int,
+    subscription_id_available: Int,
+    shared_available: Int,
+    response_information: String,
+    server_reference: String,
+    connack_properties: Mqtt5Properties,
+    our_maximum_packet_size: Int,
+    our_topic_alias_maximum: Int,
+    inbox: List<Mqtt5Message>,
+    inflight: List<Mqtt5Inflight>,
+    completed_acks: List<Mqtt5CompletedAck>,
+    alias_out: List<Mqtt5Alias>,
+    alias_in: List<Mqtt5Alias>,
+    last_error: String,
+    last_ack_reason: Int,
+    last_ack_properties: Mqtt5Properties,
+    server_disconnect_reason: Int,
+    server_disconnect_properties: Mqtt5Properties
+}
+struct Mqtt5ConnectResult {
+    ok: Bool,
+    error: String,
+    reason: Int,
+    conn: Mqtt5Conn
+}
+fn mqtt5_dead_conn() -> Mqtt5Conn {
+    return Mqtt5Conn {
+        fd: 0 - 1, buffer: "", closed: true,
+        next_packet_id: 1, client_id: "",
+        session_present: false, session_expiry: 0,
+        connect_session_expiry: 0, keep_alive: 0,
+        receive_maximum: 65535, maximum_qos: 2,
+        retain_available: 1, maximum_packet_size: 0 - 1,
+        topic_alias_maximum: 0, wildcard_available: 1,
+        subscription_id_available: 1, shared_available: 1,
+        response_information: "", server_reference: "",
+        connack_properties: mqtt5_properties(),
+        our_maximum_packet_size: 0 - 1,
+        our_topic_alias_maximum: 0,
+        inbox: [], inflight: [], completed_acks: [],
+        alias_out: [], alias_in: [], last_error: "",
+        last_ack_reason: 0 - 1,
+        last_ack_properties: mqtt5_properties(),
+        server_disconnect_reason: 0 - 1,
+        server_disconnect_properties: mqtt5_properties()
+    };
+}
+fn mqtt5_clone_conn(conn: &Mqtt5Conn) -> Mqtt5Conn {
+    var inbox: List<Mqtt5Message> = [];
+    var i = 0;
+    while i < conn.inbox.len() {
+        inbox.push(mqtt5_clone_message(&conn.inbox[i]));
+        i = i + 1;
+    }
+    var inflight: List<Mqtt5Inflight> = [];
+    i = 0;
+    while i < conn.inflight.len() {
+        inflight.push(Mqtt5Inflight {
+            packet_id: conn.inflight[i].packet_id,
+            qos: conn.inflight[i].qos,
+            state: conn.inflight[i].state
+        });
+        i = i + 1;
+    }
+    var completed: List<Mqtt5CompletedAck> = [];
+    i = 0;
+    while i < conn.completed_acks.len() {
+        completed.push(Mqtt5CompletedAck {
+            packet_id: conn.completed_acks[i].packet_id,
+            reason: conn.completed_acks[i].reason,
+            properties: mqtt5_clone_properties(
+                &conn.completed_acks[i].properties)
+        });
+        i = i + 1;
+    }
+    var alias_out: List<Mqtt5Alias> = [];
+    i = 0;
+    while i < conn.alias_out.len() {
+        alias_out.push(Mqtt5Alias {
+            alias: conn.alias_out[i].alias,
+            topic: conn.alias_out[i].topic.slice(
+                0, conn.alias_out[i].topic.len())
+        });
+        i = i + 1;
+    }
+    var alias_in: List<Mqtt5Alias> = [];
+    i = 0;
+    while i < conn.alias_in.len() {
+        alias_in.push(Mqtt5Alias {
+            alias: conn.alias_in[i].alias,
+            topic: conn.alias_in[i].topic.slice(
+                0, conn.alias_in[i].topic.len())
+        });
+        i = i + 1;
+    }
+    return Mqtt5Conn {
+        fd: conn.fd,
+        buffer: conn.buffer.slice(0, conn.buffer.len()),
+        closed: conn.closed,
+        next_packet_id: conn.next_packet_id,
+        client_id: conn.client_id.slice(
+            0, conn.client_id.len()),
+        session_present: conn.session_present,
+        session_expiry: conn.session_expiry,
+        connect_session_expiry: conn.connect_session_expiry,
+        keep_alive: conn.keep_alive,
+        receive_maximum: conn.receive_maximum,
+        maximum_qos: conn.maximum_qos,
+        retain_available: conn.retain_available,
+        maximum_packet_size: conn.maximum_packet_size,
+        topic_alias_maximum: conn.topic_alias_maximum,
+        wildcard_available: conn.wildcard_available,
+        subscription_id_available:
+            conn.subscription_id_available,
+        shared_available: conn.shared_available,
+        response_information: conn.response_information.slice(
+            0, conn.response_information.len()),
+        server_reference: conn.server_reference.slice(
+            0, conn.server_reference.len()),
+        connack_properties: mqtt5_clone_properties(
+            &conn.connack_properties),
+        our_maximum_packet_size: conn.our_maximum_packet_size,
+        our_topic_alias_maximum: conn.our_topic_alias_maximum,
+        inbox: inbox, inflight: inflight,
+        completed_acks: completed,
+        alias_out: alias_out, alias_in: alias_in,
+        last_error: conn.last_error.slice(
+            0, conn.last_error.len()),
+        last_ack_reason: conn.last_ack_reason,
+        last_ack_properties: mqtt5_clone_properties(
+            &conn.last_ack_properties),
+        server_disconnect_reason:
+            conn.server_disconnect_reason,
+        server_disconnect_properties:
+            mqtt5_clone_properties(
+                &conn.server_disconnect_properties)
+    };
+}
+fn mqtt5_conn_allocate_id(conn: &mut Mqtt5Conn) -> Int {
+    var tries = 0;
+    while tries < 65535 {
+        let packet_id = conn.next_packet_id;
+        conn.next_packet_id = conn.next_packet_id + 1;
+        if conn.next_packet_id > 65535 {
+            conn.next_packet_id = 1;
+        }
+        var in_use = false;
+        var i = 0;
+        while i < conn.inflight.len() {
+            if conn.inflight[i].packet_id == packet_id {
+                in_use = true;
+            }
+            i = i + 1;
+        }
+        if !in_use {
+            return packet_id;
+        }
+        tries = tries + 1;
+    }
+    return 0 - 1;
+}
+fn mqtt5_conn_send_raw(conn: &mut Mqtt5Conn,
+                       bytes: &String) -> Bool {
+    if conn.closed || conn.fd < 0 || bytes.len() == 0 {
+        if conn.last_error.len() == 0 {
+            conn.last_error =
+                "connection closed or empty packet";
+        }
+        return false;
+    }
+    if conn.maximum_packet_size > 0
+        && bytes.len() > conn.maximum_packet_size {
+        conn.last_error =
+            "packet exceeds server maximum packet size";
+        return false;
+    }
+    if !tcp_send(conn.fd, bytes) {
+        conn.closed = true;
+        conn.last_error = "send failed";
+        return false;
+    }
+    return true;
+}
+fn mqtt5_conn_close_socket(conn: &mut Mqtt5Conn) -> Unit {
+    if conn.fd >= 0 {
+        tcp_close(conn.fd);
+    }
+    conn.fd = 0 - 1;
+    conn.closed = true;
+}
+// Send a DISCONNECT with `reason` and close (protocol error
+// paths: topic alias invalid, packet too large, ...).
+fn mqtt5_conn_fail(conn: &mut Mqtt5Conn, reason: Int,
+                   message: &String) -> Bool {
+    if !conn.closed && conn.fd >= 0 {
+        tcp_send(conn.fd, &mqtt5_disconnect_packet(
+            reason, &mqtt5_properties()));
+    }
+    conn.last_error = message.slice(0, message.len());
+    mqtt5_conn_close_socket(conn);
+    return false;
+}
+// Next packet from the server, blocking. Enforces the
+// maximum packet size we advertised in CONNECT.
+fn mqtt5_conn_recv_packet(conn: &mut Mqtt5Conn) -> MqttPacket {
+    if conn.closed || conn.fd < 0 {
+        return mqtt_packet_error(&"connection closed");
+    }
+    loop {
+        if conn.buffer.len() >= 2
+            && conn.our_maximum_packet_size > 0 {
+            let (remaining, length_bytes) =
+                mqtt_decode_remaining_length(&conn.buffer, 1);
+            if remaining >= 0
+                && 1 + length_bytes + remaining
+                    > conn.our_maximum_packet_size {
+                mqtt5_conn_fail(conn,
+                    MQTT5_REASON_PACKET_TOO_LARGE,
+                    &"server packet exceeds our maximum packet size");
+                return mqtt_packet_error(&conn.last_error);
+            }
+        }
+        let packet = mqtt_decode_packet(&conn.buffer);
+        if packet.complete {
+            if packet.ok {
+                conn.buffer = conn.buffer.slice(packet.consumed,
+                    conn.buffer.len());
+            } else {
+                conn.last_error = packet.error.slice(
+                    0, packet.error.len());
+                mqtt5_conn_close_socket(conn);
+            }
+            return packet;
+        }
+        let chunk: String = tcp_recv(conn.fd);
+        if chunk.len() == 0 {
+            conn.last_error = "server closed the connection";
+            mqtt5_conn_close_socket(conn);
+            return mqtt_packet_error(&conn.last_error);
+        }
+        conn.buffer += chunk;
+        if conn.buffer.len() > MQTT_MAX_PACKET + 8 {
+            mqtt5_conn_fail(conn, MQTT5_REASON_PACKET_TOO_LARGE,
+                &"packet too large");
+            return mqtt_packet_error(&conn.last_error);
+        }
+    }
+    return mqtt_packet_error(&"connection closed");
+}
+fn mqtt5_alias_lookup(aliases: &List<Mqtt5Alias>,
+                      alias: Int) -> String {
+    var i = 0;
+    while i < aliases.len() {
+        if aliases[i].alias == alias {
+            return aliases[i].topic.slice(
+                0, aliases[i].topic.len());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn mqtt5_alias_register(aliases: &mut List<Mqtt5Alias>,
+                        alias: Int, topic: &String) -> Unit {
+    var i = 0;
+    while i < aliases.len() {
+        if aliases[i].alias == alias {
+            aliases[i].topic = topic.slice(0, topic.len());
+            return;
+        }
+        i = i + 1;
+    }
+    aliases.push(Mqtt5Alias {
+        alias: alias, topic: topic.slice(0, topic.len())
+    });
+}
+// Queue an inbound PUBLISH, resolving/registering its topic
+// alias and acknowledging QoS 1 / QoS 2. False on protocol
+// error (the connection is failed with DISCONNECT).
+fn mqtt5_conn_queue_publish(conn: &mut Mqtt5Conn,
+                            packet: &MqttPacket) -> Bool {
+    let parsed = mqtt5_parse_publish(packet);
+    if !parsed.ok {
+        return mqtt5_conn_fail(conn,
+            MQTT5_REASON_MALFORMED_PACKET, &parsed.error);
+    }
+    var message = mqtt5_clone_message(&parsed.message);
+    let alias = message.properties.topic_alias;
+    if alias > 0 {
+        if alias > conn.our_topic_alias_maximum {
+            return mqtt5_conn_fail(conn,
+                MQTT5_REASON_TOPIC_ALIAS_INVALID,
+                &"server topic alias above our maximum");
+        }
+        if message.topic.len() > 0 {
+            mqtt5_alias_register(&mut conn.alias_in, alias,
+                &message.topic);
+        } else {
+            let resolved = mqtt5_alias_lookup(
+                &conn.alias_in, alias);
+            if resolved.len() == 0 {
+                return mqtt5_conn_fail(conn,
+                    MQTT5_REASON_TOPIC_ALIAS_INVALID,
+                    &"unknown server topic alias");
+            }
+            message.topic = resolved;
+        }
+    }
+    if message.qos == 1 {
+        if !mqtt5_conn_send_raw(conn, &mqtt5_ack_packet(
+            MQTT_PUBACK, message.packet_id, 0,
+            &mqtt5_properties())) {
+            return false;
+        }
+    }
+    if message.qos == 2 {
+        if !mqtt5_conn_send_raw(conn, &mqtt5_ack_packet(
+            MQTT_PUBREC, message.packet_id, 0,
+            &mqtt5_properties())) {
+            return false;
+        }
+    }
+    conn.inbox.push(message);
+    return true;
+}
+fn mqtt5_conn_complete_ack(conn: &mut Mqtt5Conn,
+                           ack: &Mqtt5Ack) -> Unit {
+    var i = 0;
+    while i < conn.inflight.len() {
+        if conn.inflight[i].packet_id == ack.packet_id {
+            conn.inflight.remove(i);
+            i = conn.inflight.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    conn.completed_acks.push(Mqtt5CompletedAck {
+        packet_id: ack.packet_id, reason: ack.reason,
+        properties: mqtt5_clone_properties(&ack.properties)
+    });
+}
+// Handle a packet that is not the one a wait is looking for:
+// queue publishes, answer PUBREL, record publish acks
+// (sending PUBREL on PUBREC), note PINGRESP and server
+// DISCONNECT. 1 = handled, 0 = not handled, -1 = error.
+fn mqtt5_conn_handle_background(conn: &mut Mqtt5Conn,
+                                packet: &MqttPacket) -> Int {
+    if packet.packet_type == MQTT_PUBLISH {
+        if mqtt5_conn_queue_publish(conn, packet) {
+            return 1;
+        }
+        return 0 - 1;
+    }
+    if packet.packet_type == MQTT_PINGRESP {
+        if packet.body.len() != 0 {
+            conn.last_error = "malformed PINGRESP";
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if packet.packet_type == MQTT_DISCONNECT {
+        let parsed = mqtt5_parse_disconnect(packet);
+        if parsed.ok {
+            conn.server_disconnect_reason = parsed.reason;
+            conn.server_disconnect_properties =
+                mqtt5_clone_properties(&parsed.properties);
+            conn.last_error = "server disconnected: "
+                + mqtt5_reason_name(parsed.reason);
+            if parsed.properties.reason_string.len() > 0 {
+                conn.last_error += " ("
+                    + parsed.properties.reason_string + ")";
+            }
+        } else {
+            conn.last_error = "malformed server DISCONNECT";
+        }
+        mqtt5_conn_close_socket(conn);
+        return 0 - 1;
+    }
+    if packet.packet_type == MQTT_PUBREL {
+        let ack = mqtt5_parse_ack(packet);
+        if !ack.ok {
+            conn.last_error = ack.error.slice(
+                0, ack.error.len());
+            return 0 - 1;
+        }
+        if !mqtt5_conn_send_raw(conn, &mqtt5_ack_packet(
+            MQTT_PUBCOMP, ack.packet_id, 0,
+            &mqtt5_properties())) {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if packet.packet_type == MQTT_PUBACK
+        || packet.packet_type == MQTT_PUBREC
+        || packet.packet_type == MQTT_PUBCOMP {
+        let ack = mqtt5_parse_ack(packet);
+        if !ack.ok {
+            conn.last_error = ack.error.slice(
+                0, ack.error.len());
+            return 0 - 1;
+        }
+        if packet.packet_type == MQTT_PUBREC
+            && ack.reason < 128 {
+            // QoS 2: answer PUBREL, keep waiting for PUBCOMP.
+            var i = 0;
+            while i < conn.inflight.len() {
+                if conn.inflight[i].packet_id == ack.packet_id {
+                    conn.inflight[i].state = 2;
+                }
+                i = i + 1;
+            }
+            if !mqtt5_conn_send_raw(conn, &mqtt5_ack_packet(
+                MQTT_PUBREL, ack.packet_id, 0,
+                &mqtt5_properties())) {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        mqtt5_conn_complete_ack(conn, &ack);
+        return 1;
+    }
+    return 0;
+}
+// Wait until the publish with `packet_id` is fully
+// acknowledged. True when the final reason code is below
+// 128 (0 success, 16 no matching subscribers); the reason
+// and ack properties are in conn.last_ack_*.
+fn mqtt5_wait_ack(conn: &mut Mqtt5Conn,
+                  packet_id: Int) -> Bool {
+    loop {
+        var i = 0;
+        while i < conn.completed_acks.len() {
+            if conn.completed_acks[i].packet_id == packet_id {
+                var done = Mqtt5CompletedAck {
+                    packet_id: packet_id, reason: 0,
+                    properties: mqtt5_properties()
+                };
+                match conn.completed_acks.remove(i) {
+                    Some(ack) => {
+                        done = ack;
+                    },
+                    None => {},
+                };
+                conn.last_ack_reason = done.reason;
+                conn.last_ack_properties =
+                    mqtt5_clone_properties(&done.properties);
+                if done.reason >= 128 {
+                    conn.last_error = "publish refused: "
+                        + mqtt5_reason_name(done.reason);
+                    return false;
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        let packet = mqtt5_conn_recv_packet(conn);
+        if !packet.ok {
+            return false;
+        }
+        let handled = mqtt5_conn_handle_background(
+            conn, &packet);
+        if handled < 0 {
+            return false;
+        }
+        if handled == 0 {
+            conn.last_error = "unexpected packet "
+                + mqtt_packet_type_name(packet.packet_type)
+                + " while waiting for publish ack";
+            return false;
+        }
+    }
+    return false;
+}
+
+fn mqtt5_connect_impl(host: &String, port: Int,
+                      options: &Mqtt5ConnectOptions,
+                      has_callback: Bool,
+                      callback: fn(String, String) -> String)
+    -> Mqtt5ConnectResult {
+    let packet = mqtt5_connect_packet(options);
+    if packet.len() == 0 {
+        return Mqtt5ConnectResult {
+            ok: false, error: "invalid connect options",
+            reason: 0 - 1, conn: mqtt5_dead_conn()
+        };
+    }
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return Mqtt5ConnectResult {
+            ok: false, error: "connect failed",
+            reason: 0 - 1, conn: mqtt5_dead_conn()
+        };
+    }
+    var conn = mqtt5_dead_conn();
+    conn.fd = fd;
+    conn.closed = false;
+    conn.client_id = options.client_id.slice(
+        0, options.client_id.len());
+    conn.keep_alive = options.keep_alive;
+    conn.connect_session_expiry =
+        if options.session_expiry >= 0 {
+            options.session_expiry
+        } else {
+            0
+        };
+    conn.session_expiry = conn.connect_session_expiry;
+    conn.our_maximum_packet_size =
+        options.maximum_packet_size;
+    conn.our_topic_alias_maximum =
+        if options.topic_alias_maximum >= 0 {
+            options.topic_alias_maximum
+        } else {
+            0
+        };
+    if !tcp_send(fd, &packet) {
+        tcp_close(fd);
+        return Mqtt5ConnectResult {
+            ok: false, error: "send failed",
+            reason: 0 - 1, conn: mqtt5_dead_conn()
+        };
+    }
+    var auth_rounds = 0;
+    var used_challenge_response = false;
+    loop {
+        let reply = mqtt5_conn_recv_packet(&mut conn);
+        if !reply.ok {
+            let message = conn.last_error.slice(
+                0, conn.last_error.len());
+            return Mqtt5ConnectResult {
+                ok: false, error: message,
+                reason: conn.server_disconnect_reason,
+                conn: mqtt5_dead_conn()
+            };
+        }
+        if reply.packet_type == MQTT_AUTH {
+            let auth = mqtt5_parse_auth(&reply);
+            if !auth.ok || auth.reason != 24
+                || auth_rounds >= 8 {
+                mqtt5_conn_close_socket(&mut conn);
+                return Mqtt5ConnectResult {
+                    ok: false,
+                    error: "unexpected AUTH during connect",
+                    reason: 0 - 1, conn: mqtt5_dead_conn()
+                };
+            }
+            auth_rounds = auth_rounds + 1;
+            var response = "";
+            var have_response = false;
+            if has_callback {
+                response = callback(
+                    auth.properties.auth_method.slice(
+                        0, auth.properties.auth_method.len()),
+                    auth.properties.auth_data.slice(
+                        0, auth.properties.auth_data.len()));
+                have_response = true;
+            } else if options.has_auth_challenge_response
+                && !used_challenge_response {
+                response = options.auth_challenge_response
+                    .slice(0,
+                        options.auth_challenge_response.len());
+                have_response = true;
+                used_challenge_response = true;
+            }
+            if !have_response {
+                mqtt5_conn_close_socket(&mut conn);
+                return Mqtt5ConnectResult {
+                    ok: false,
+                    error: "server requires enhanced authentication but no callback or challenge response was provided",
+                    reason: 0 - 1, conn: mqtt5_dead_conn()
+                };
+            }
+            var auth_props = mqtt5_properties();
+            auth_props.auth_method =
+                if auth.properties.auth_method.len() > 0 {
+                    auth.properties.auth_method.slice(
+                        0, auth.properties.auth_method.len())
+                } else {
+                    options.auth_method.slice(
+                        0, options.auth_method.len())
+                };
+            auth_props.auth_data = response;
+            auth_props.has_auth_data = true;
+            if !mqtt5_conn_send_raw(&mut conn,
+                &mqtt5_auth_packet(24, &auth_props)) {
+                return Mqtt5ConnectResult {
+                    ok: false, error: "send failed",
+                    reason: 0 - 1, conn: mqtt5_dead_conn()
+                };
+            }
+        } else if reply.packet_type == MQTT_CONNACK {
+            let connack = mqtt5_parse_connack(&reply);
+            if !connack.ok {
+                mqtt5_conn_close_socket(&mut conn);
+                return Mqtt5ConnectResult {
+                    ok: false,
+                    error: connack.error.slice(
+                        0, connack.error.len()),
+                    reason: connack.reason,
+                    conn: mqtt5_dead_conn()
+                };
+            }
+            if connack.reason != 0 {
+                mqtt5_conn_close_socket(&mut conn);
+                var message = "server refused: "
+                    + mqtt5_reason_name(connack.reason);
+                if connack.properties.reason_string.len() > 0 {
+                    message += " ("
+                        + connack.properties.reason_string
+                        + ")";
+                }
+                return Mqtt5ConnectResult {
+                    ok: false, error: message,
+                    reason: connack.reason,
+                    conn: mqtt5_dead_conn()
+                };
+            }
+            conn.session_present = connack.session_present;
+            let props = connack.properties;
+            conn.connack_properties =
+                mqtt5_clone_properties(&props);
+            if props.assigned_client_id.len() > 0 {
+                conn.client_id = props.assigned_client_id
+                    .slice(0,
+                        props.assigned_client_id.len());
+            }
+            if props.session_expiry >= 0 {
+                conn.session_expiry = props.session_expiry;
+            }
+            if props.server_keep_alive >= 0 {
+                conn.keep_alive = props.server_keep_alive;
+            }
+            if props.receive_maximum >= 0 {
+                conn.receive_maximum = props.receive_maximum;
+            }
+            if props.maximum_qos >= 0 {
+                conn.maximum_qos = props.maximum_qos;
+            }
+            if props.retain_available >= 0 {
+                conn.retain_available = props.retain_available;
+            }
+            if props.maximum_packet_size >= 0 {
+                conn.maximum_packet_size =
+                    props.maximum_packet_size;
+            }
+            if props.topic_alias_maximum >= 0 {
+                conn.topic_alias_maximum =
+                    props.topic_alias_maximum;
+            }
+            if props.wildcard_available >= 0 {
+                conn.wildcard_available =
+                    props.wildcard_available;
+            }
+            if props.subscription_id_available >= 0 {
+                conn.subscription_id_available =
+                    props.subscription_id_available;
+            }
+            if props.shared_available >= 0 {
+                conn.shared_available = props.shared_available;
+            }
+            conn.response_information =
+                props.response_information.slice(
+                    0, props.response_information.len());
+            conn.server_reference =
+                props.server_reference.slice(
+                    0, props.server_reference.len());
+            return Mqtt5ConnectResult {
+                ok: true, error: "", reason: 0, conn: mqtt5_clone_conn(&conn)
+            };
+        } else if reply.packet_type == MQTT_DISCONNECT {
+            let parsed = mqtt5_parse_disconnect(&reply);
+            mqtt5_conn_close_socket(&mut conn);
+            return Mqtt5ConnectResult {
+                ok: false,
+                error: "server disconnected during connect: "
+                    + mqtt5_reason_name(parsed.reason),
+                reason: parsed.reason, conn: mqtt5_dead_conn()
+            };
+        } else {
+            mqtt5_conn_close_socket(&mut conn);
+            return Mqtt5ConnectResult {
+                ok: false,
+                error: "unexpected packet "
+                    + mqtt_packet_type_name(reply.packet_type)
+                    + " during connect",
+                reason: 0 - 1, conn: mqtt5_dead_conn()
+            };
+        }
+    }
+    return Mqtt5ConnectResult {
+        ok: false, error: "connection closed",
+        reason: 0 - 1, conn: mqtt5_dead_conn()
+    };
+}
+// Connect and run the CONNECT/CONNACK handshake (with
+// enhanced-authentication challenge handling when the
+// options carry a precomputed challenge response).
+fn mqtt5_connect(host: &String, port: Int,
+                 options: &Mqtt5ConnectOptions)
+    -> Mqtt5ConnectResult {
+    return mqtt5_connect_impl(host, port, options, false,
+        |method: String, challenge: String| -> String {
+            return "";
+        });
+}
+// Connect with an enhanced-authentication callback: it is
+// called with (authentication method, challenge data) for
+// each AUTH continue packet and returns the response data.
+fn mqtt5_connect_with_auth(host: &String, port: Int,
+                           options: &Mqtt5ConnectOptions,
+                           callback: fn(String, String)
+                               -> String)
+    -> Mqtt5ConnectResult {
+    return mqtt5_connect_impl(host, port, options, true,
+        callback);
+}
+
+// Publish without waiting for the acknowledgement. Returns
+// the packet identifier for QoS 1/2, 0 for QoS 0, -1 on
+// error (including a full receive-maximum window: the
+// server's Receive Maximum caps unacknowledged QoS 1/2
+// publishes). Complete it with mqtt5_wait_ack.
+fn mqtt5_publish_async(conn: &mut Mqtt5Conn, topic: &String,
+                       payload: &String,
+                       options: &Mqtt5PublishOptions) -> Int {
+    if options.qos > conn.maximum_qos {
+        conn.last_error = "QoS above server maximum QoS";
+        return 0 - 1;
+    }
+    if options.retain && conn.retain_available == 0 {
+        conn.last_error = "retain not available on server";
+        return 0 - 1;
+    }
+    let alias = options.properties.topic_alias;
+    if alias > conn.topic_alias_maximum {
+        conn.last_error =
+            "topic alias above server topic alias maximum";
+        return 0 - 1;
+    }
+    if topic.len() == 0 && alias > 0
+        && mqtt5_alias_lookup(&conn.alias_out, alias).len()
+            == 0 {
+        conn.last_error =
+            "topic alias not registered on this connection";
+        return 0 - 1;
+    }
+    if options.qos > 0
+        && conn.inflight.len() >= conn.receive_maximum {
+        conn.last_error =
+            "receive maximum window full";
+        return 0 - 1;
+    }
+    var packet_options = Mqtt5PublishOptions {
+        qos: options.qos, retain: options.retain,
+        dup: options.dup, packet_id: 0,
+        properties: mqtt5_clone_properties(
+            &options.properties)
+    };
+    var packet_id = 0;
+    if options.qos > 0 {
+        packet_id = mqtt5_conn_allocate_id(conn);
+        if packet_id < 0 {
+            conn.last_error = "no packet identifier free";
+            return 0 - 1;
+        }
+        packet_options.packet_id = packet_id;
+    }
+    let packet = mqtt5_publish_packet(topic, payload,
+        &packet_options);
+    if packet.len() == 0 {
+        conn.last_error = "invalid publish options";
+        return 0 - 1;
+    }
+    if !mqtt5_conn_send_raw(conn, &packet) {
+        return 0 - 1;
+    }
+    if alias > 0 && topic.len() > 0 {
+        mqtt5_alias_register(&mut conn.alias_out, alias, topic);
+    }
+    if options.qos > 0 {
+        conn.inflight.push(Mqtt5Inflight {
+            packet_id: packet_id, qos: options.qos, state: 1
+        });
+    }
+    return packet_id;
+}
+// Publish, completing the QoS flow before returning. False
+// on transport error or a refusal reason code (>= 128) in
+// PUBACK/PUBREC; conn.last_ack_reason carries the code.
+fn mqtt5_publish(conn: &mut Mqtt5Conn, topic: &String,
+                 payload: &String,
+                 options: &Mqtt5PublishOptions) -> Bool {
+    let packet_id = mqtt5_publish_async(conn, topic, payload,
+        options);
+    if packet_id < 0 {
+        return false;
+    }
+    if options.qos == 0 {
+        conn.last_ack_reason = 0;
+        return true;
+    }
+    return mqtt5_wait_ack(conn, packet_id);
+}
+fn mqtt5_publish_simple(conn: &mut Mqtt5Conn, topic: &String,
+                        payload: &String, qos: Int,
+                        retain: Bool) -> Bool {
+    var options = mqtt5_publish_options(qos);
+    options.retain = retain;
+    return mqtt5_publish(conn, topic, payload, &options);
+}
+// Request/response publish: sets Response Topic and
+// Correlation Data properties (section 4.10).
+fn mqtt5_publish_request(conn: &mut Mqtt5Conn,
+                         topic: &String, payload: &String,
+                         response_topic: &String,
+                         correlation_data: &String,
+                         qos: Int) -> Bool {
+    var options = mqtt5_publish_options(qos);
+    options.properties.response_topic =
+        response_topic.slice(0, response_topic.len());
+    options.properties.correlation_data =
+        correlation_data.slice(0, correlation_data.len());
+    options.properties.has_correlation_data = true;
+    return mqtt5_publish(conn, topic, payload, &options);
+}
+
+// Subscribe to several subscriptions at once; reason codes
+// (granted QoS 0/1/2 or a failure code >= 128) in order,
+// empty on transport/protocol failure.
+fn mqtt5_subscribe_many(conn: &mut Mqtt5Conn,
+                        subs: &List<Mqtt5Subscription>,
+                        props: &Mqtt5Properties)
+    -> List<Int> {
+    let packet_id = mqtt5_conn_allocate_id(conn);
+    if packet_id < 0 || !mqtt5_conn_send_raw(conn,
+        &mqtt5_subscribe_packet(packet_id, subs, props)) {
+        if conn.last_error.len() == 0 {
+            conn.last_error = "invalid subscribe options";
+        }
+        return [];
+    }
+    loop {
+        let packet = mqtt5_conn_recv_packet(conn);
+        if !packet.ok {
+            return [];
+        }
+        if packet.packet_type == MQTT_SUBACK {
+            let suback = mqtt5_parse_suback(&packet);
+            if !suback.ok || suback.packet_id != packet_id
+                || suback.reasons.len() != subs.len() {
+                conn.last_error = "bad SUBACK";
+                return [];
+            }
+            conn.last_ack_properties =
+                mqtt5_clone_properties(&suback.properties);
+            return suback.reasons;
+        }
+        let handled = mqtt5_conn_handle_background(
+            conn, &packet);
+        if handled <= 0 {
+            if handled == 0 {
+                conn.last_error = "unexpected packet "
+                    + mqtt_packet_type_name(packet.packet_type)
+                    + " while waiting for SUBACK";
+            }
+            return [];
+        }
+    }
+    return [];
+}
+// Subscribe to one filter with full options; granted QoS or
+// failure reason code, -1 on transport/protocol failure.
+fn mqtt5_subscribe_options(conn: &mut Mqtt5Conn,
+                           sub: &Mqtt5Subscription,
+                           props: &Mqtt5Properties) -> Int {
+    var subs: List<Mqtt5Subscription> = [
+        Mqtt5Subscription {
+            filter: sub.filter.slice(0, sub.filter.len()),
+            qos: sub.qos, no_local: sub.no_local,
+            retain_as_published: sub.retain_as_published,
+            retain_handling: sub.retain_handling
+        }
+    ];
+    let reasons = mqtt5_subscribe_many(conn, &subs, props);
+    if reasons.len() != 1 {
+        return 0 - 1;
+    }
+    return reasons[0];
+}
+fn mqtt5_subscribe(conn: &mut Mqtt5Conn, filter: &String,
+                   qos: Int) -> Int {
+    let sub = mqtt5_subscription(filter, qos);
+    return mqtt5_subscribe_options(conn, &sub,
+        &mqtt5_properties());
+}
+// Unsubscribe several filters; reason codes (0 success, 17
+// no subscription existed, ...) in order, empty on failure.
+fn mqtt5_unsubscribe_many(conn: &mut Mqtt5Conn,
+                          filters: &List<String>,
+                          props: &Mqtt5Properties)
+    -> List<Int> {
+    let packet_id = mqtt5_conn_allocate_id(conn);
+    if packet_id < 0 || !mqtt5_conn_send_raw(conn,
+        &mqtt5_unsubscribe_packet(packet_id, filters, props)) {
+        if conn.last_error.len() == 0 {
+            conn.last_error = "invalid unsubscribe options";
+        }
+        return [];
+    }
+    loop {
+        let packet = mqtt5_conn_recv_packet(conn);
+        if !packet.ok {
+            return [];
+        }
+        if packet.packet_type == MQTT_UNSUBACK {
+            let unsuback = mqtt5_parse_unsuback(&packet);
+            if !unsuback.ok
+                || unsuback.packet_id != packet_id
+                || unsuback.reasons.len() != filters.len() {
+                conn.last_error = "bad UNSUBACK";
+                return [];
+            }
+            conn.last_ack_properties =
+                mqtt5_clone_properties(&unsuback.properties);
+            return unsuback.reasons;
+        }
+        let handled = mqtt5_conn_handle_background(
+            conn, &packet);
+        if handled <= 0 {
+            if handled == 0 {
+                conn.last_error = "unexpected packet "
+                    + mqtt_packet_type_name(packet.packet_type)
+                    + " while waiting for UNSUBACK";
+            }
+            return [];
+        }
+    }
+    return [];
+}
+fn mqtt5_unsubscribe(conn: &mut Mqtt5Conn,
+                     filter: &String) -> Int {
+    var filters: List<String> = [
+        filter.slice(0, filter.len())
+    ];
+    let reasons = mqtt5_unsubscribe_many(conn, &filters,
+        &mqtt5_properties());
+    if reasons.len() != 1 {
+        return 0 - 1;
+    }
+    return reasons[0];
+}
+struct Mqtt5RecvResult {
+    ok: Bool,
+    error: String,
+    message: Mqtt5Message
+}
+fn mqtt5_inbox_pop(conn: &mut Mqtt5Conn) -> Mqtt5Message {
+    match conn.inbox.remove(0) {
+        Some(message) => {
+            return message;
+        },
+        None => {
+            return mqtt5_empty_message();
+        },
+    };
+}
+// Next inbound message: queued inbox first, then the socket.
+// Topic aliases are resolved; QoS 1/2 are acknowledged.
+fn mqtt5_recv_message(conn: &mut Mqtt5Conn) -> Mqtt5RecvResult {
+    if conn.inbox.len() > 0 {
+        let message = mqtt5_inbox_pop(conn);
+        return Mqtt5RecvResult {
+            ok: true, error: "", message: message
+        };
+    }
+    loop {
+        let packet = mqtt5_conn_recv_packet(conn);
+        if !packet.ok {
+            return Mqtt5RecvResult {
+                ok: false,
+                error: conn.last_error.slice(
+                    0, conn.last_error.len()),
+                message: mqtt5_empty_message()
+            };
+        }
+        let handled = mqtt5_conn_handle_background(
+            conn, &packet);
+        if handled < 0 {
+            return Mqtt5RecvResult {
+                ok: false,
+                error: conn.last_error.slice(
+                    0, conn.last_error.len()),
+                message: mqtt5_empty_message()
+            };
+        }
+        if handled == 0 {
+            return Mqtt5RecvResult {
+                ok: false,
+                error: "unexpected packet "
+                    + mqtt_packet_type_name(packet.packet_type),
+                message: mqtt5_empty_message()
+            };
+        }
+        if conn.inbox.len() > 0 {
+            let message = mqtt5_inbox_pop(conn);
+            return Mqtt5RecvResult {
+                ok: true, error: "", message: message
+            };
+        }
+    }
+    return Mqtt5RecvResult {
+        ok: false, error: "connection closed",
+        message: mqtt5_empty_message()
+    };
+}
+// PINGREQ and wait for PINGRESP (keep-alive).
+fn mqtt5_ping(conn: &mut Mqtt5Conn) -> Bool {
+    if !mqtt5_conn_send_raw(conn, &mqtt_pingreq_packet()) {
+        return false;
+    }
+    loop {
+        let packet = mqtt5_conn_recv_packet(conn);
+        if !packet.ok {
+            return false;
+        }
+        if packet.packet_type == MQTT_PINGRESP {
+            if packet.body.len() != 0 {
+                conn.last_error = "malformed PINGRESP";
+                return false;
+            }
+            return true;
+        }
+        let handled = mqtt5_conn_handle_background(
+            conn, &packet);
+        if handled <= 0 {
+            if handled == 0 {
+                conn.last_error = "unexpected packet "
+                    + mqtt_packet_type_name(packet.packet_type)
+                    + " while waiting for PINGRESP";
+            }
+            return false;
+        }
+    }
+    return false;
+}
+fn mqtt5_reauthenticate_impl(conn: &mut Mqtt5Conn,
+                             method: &String,
+                             data: &String,
+                             has_callback: Bool,
+                             callback: fn(String, String)
+                                 -> String) -> Bool {
+    var props = mqtt5_properties();
+    props.auth_method = method.slice(0, method.len());
+    props.auth_data = data.slice(0, data.len());
+    props.has_auth_data = true;
+    if !mqtt5_conn_send_raw(conn, &mqtt5_auth_packet(25,
+        &props)) {
+        return false;
+    }
+    var rounds = 0;
+    loop {
+        let packet = mqtt5_conn_recv_packet(conn);
+        if !packet.ok {
+            return false;
+        }
+        if packet.packet_type == MQTT_AUTH {
+            let auth = mqtt5_parse_auth(&packet);
+            if !auth.ok {
+                conn.last_error = auth.error.slice(
+                    0, auth.error.len());
+                return false;
+            }
+            if auth.reason == 0 {
+                return true;
+            }
+            if auth.reason != 24 || rounds >= 8
+                || !has_callback {
+                conn.last_error =
+                    "unexpected AUTH during re-authentication";
+                return false;
+            }
+            rounds = rounds + 1;
+            let response = callback(
+                auth.properties.auth_method.slice(
+                    0, auth.properties.auth_method.len()),
+                auth.properties.auth_data.slice(
+                    0, auth.properties.auth_data.len()));
+            var reply_props = mqtt5_properties();
+            reply_props.auth_method =
+                auth.properties.auth_method.slice(
+                    0, auth.properties.auth_method.len());
+            reply_props.auth_data = response;
+            reply_props.has_auth_data = true;
+            if !mqtt5_conn_send_raw(conn,
+                &mqtt5_auth_packet(24, &reply_props)) {
+                return false;
+            }
+        } else {
+            let handled = mqtt5_conn_handle_background(
+                conn, &packet);
+            if handled <= 0 {
+                if handled == 0 {
+                    conn.last_error = "unexpected packet "
+                        + mqtt_packet_type_name(
+                            packet.packet_type)
+                        + " while re-authenticating";
+                }
+                return false;
+            }
+        }
+    }
+    return false;
+}
+// Re-authenticate (AUTH 0x19) with a callback for any
+// further challenge rounds.
+fn mqtt5_reauthenticate(conn: &mut Mqtt5Conn,
+                        method: &String, data: &String,
+                        callback: fn(String, String)
+                            -> String) -> Bool {
+    return mqtt5_reauthenticate_impl(conn, method, data,
+        true, callback);
+}
+// DISCONNECT with a reason code and properties (session
+// expiry change, reason string, user properties, server
+// reference). Reason 4 asks the server to publish the will.
+// A non-zero session expiry here is illegal when CONNECT
+// used session expiry 0.
+fn mqtt5_disconnect_reason(conn: &mut Mqtt5Conn, reason: Int,
+                           props: &Mqtt5Properties) -> Bool {
+    if props.session_expiry > 0
+        && conn.connect_session_expiry == 0 {
+        conn.last_error =
+            "cannot set session expiry in DISCONNECT when CONNECT session expiry was 0";
+        return false;
+    }
+    let packet = mqtt5_disconnect_packet(reason, props);
+    if packet.len() == 0 {
+        conn.last_error = "invalid disconnect options";
+        return false;
+    }
+    var sent = true;
+    if !conn.closed && conn.fd >= 0 {
+        sent = tcp_send(conn.fd, &packet);
+    }
+    mqtt5_conn_close_socket(conn);
+    return sent;
+}
+// Clean DISCONNECT (reason 0); the will is not published.
+fn mqtt5_disconnect(conn: &mut Mqtt5Conn) -> Unit {
+    mqtt5_disconnect_reason(conn, 0, &mqtt5_properties());
+}
+// Abrupt close without DISCONNECT (the will, if any, fires
+// after its will delay / session expiry).
+fn mqtt5_conn_close(conn: &mut Mqtt5Conn) -> Unit {
+    mqtt5_conn_close_socket(conn);
+}

@@ -122,8 +122,10 @@ fn geo_sin(x: Float) -> Float {
     if r > GEO_PI / 2.0 {
         r = GEO_PI - r;
     } else if r < 0.0 - GEO_PI / 2.0 {
+        // sin(r) == sin(-pi - r) on [-pi, -pi/2): no sign flip.
+        // (Wave 4 fix: a sign flip here made sin/cos wrong for
+        // angles below -90 degrees, e.g. cos(179 degrees).)
         r = 0.0 - GEO_PI - r;
-        sign = 0.0 - 1.0;
     }
     let r2 = r * r;
     var term = r;
@@ -568,4 +570,922 @@ fn geo_bbox_of(points: &List<GeoPoint>) -> GeoBBox {
         i = i + 1;
     }
     return out;
+}
+
+// ---- wave4: WGS84 geodesic, geohash, DMS, great-circle extras,
+// spherical polygon, rhumb lines (docs/WAVE4_ENGINES.md) ----
+//
+// The spherical functions above stay as they are (fast, ~0.5%).
+// This section adds the ellipsoidal accuracy a developer expects
+// from GeographicLib/geopy (Vincenty inverse/direct on WGS84,
+// millimetre-class when it converges), the encodings and text
+// forms (geohash, DMS), and the turf.js-style great-circle and
+// polygon operations. Vincenty iteration does not converge for
+// near-antipodal points; that is reported via `converged`, never
+// hidden behind a plausible-looking number.
+
+const GEO_WGS84_A_M: Float = 6378137.0;
+const GEO_WGS84_F: Float = 0.0033528106647474805;
+const GEO_LN2: Float = 0.6931471805599453;
+
+fn geo_tan(x: Float) -> Float {
+    return geo_sin(x) / geo_cos(x);
+}
+// Natural log: reduce by powers of two into [1/sqrt(2), sqrt(2)),
+// then the atanh series (z <= 0.172, so z^23 is below 1e-17).
+// ln(0) = -inf, ln(negative) and ln(NaN) are NaN.
+fn geo_ln(x: Float) -> Float {
+    if geo_is_nan(x) || x < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 {
+        return 0.0 - 1.0 / 0.0;
+    }
+    if x * 2.0 == x {
+        return x;
+    }
+    var m = x;
+    var k = 0;
+    while m >= 1.4142135623730951 {
+        m = m / 2.0;
+        k = k + 1;
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0;
+        k = k - 1;
+    }
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    var term = z;
+    var sum = z;
+    var n = 1;
+    while n <= 11 {
+        term = term * z2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    return 2.0 * sum + toFloat(k) * GEO_LN2;
+}
+fn geo_bearing_normalize(deg: Float) -> Float {
+    if geo_is_nan(deg) {
+        return deg;
+    }
+    var d = deg;
+    if geo_abs(d) >= 360.0 {
+        d = d - toFloat(toInt(d / 360.0)) * 360.0;
+    }
+    while d < 0.0 {
+        d = d + 360.0;
+    }
+    while d >= 360.0 {
+        d = d - 360.0;
+    }
+    return d;
+}
+
+struct GeoGeodesic {
+    distance_m: Float,
+    initial_bearing_deg: Float,
+    final_bearing_deg: Float,
+    converged: Bool
+}
+// WGS84 geodesic inverse problem (Vincenty): distance and the
+// initial/final azimuths (degrees clockwise from north, the
+// final azimuth is the direction of travel on arrival).
+// Coincident points give distance 0 and bearings 0. When the
+// iteration fails to converge (near-antipodal points) converged
+// is false and the numeric fields are NaN: use the spherical
+// geo_haversine_km there, or split the leg.
+fn geo_geodesic_inverse(a: &GeoPoint, b: &GeoPoint) -> GeoGeodesic {
+    let nan = 0.0 / 0.0;
+    if geo_is_nan(a.lat) || geo_is_nan(a.lon)
+        || geo_is_nan(b.lat) || geo_is_nan(b.lon) {
+        return GeoGeodesic {
+            distance_m: nan, initial_bearing_deg: nan,
+            final_bearing_deg: nan, converged: false
+        };
+    }
+    let f = GEO_WGS84_F;
+    let semi_b = GEO_WGS84_A_M * (1.0 - f);
+    let big_l = geo_deg_to_rad(geo_lon_delta(a.lon, b.lon));
+    let u1 = geo_atan((1.0 - f) * geo_tan(geo_deg_to_rad(a.lat)));
+    let u2 = geo_atan((1.0 - f) * geo_tan(geo_deg_to_rad(b.lat)));
+    let sin_u1 = geo_sin(u1);
+    let cos_u1 = geo_cos(u1);
+    let sin_u2 = geo_sin(u2);
+    let cos_u2 = geo_cos(u2);
+    var lambda = big_l;
+    var sin_sigma: Float = 0.0;
+    var cos_sigma: Float = 0.0;
+    var sigma: Float = 0.0;
+    var cos_sq_alpha: Float = 0.0;
+    var cos_2sigma_m: Float = 0.0;
+    var converged = false;
+    var iter = 0;
+    while iter < 200 && !converged {
+        let sin_lambda = geo_sin(lambda);
+        let cos_lambda = geo_cos(lambda);
+        let t1 = cos_u2 * sin_lambda;
+        let t2 = cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lambda;
+        sin_sigma = geo_sqrt(t1 * t1 + t2 * t2);
+        cos_sigma = sin_u1 * sin_u2 + cos_u1 * cos_u2 * cos_lambda;
+        if sin_sigma == 0.0 {
+            if cos_sigma > 0.0 {
+                return GeoGeodesic {
+                    distance_m: 0.0, initial_bearing_deg: 0.0,
+                    final_bearing_deg: 0.0, converged: true
+                };
+            }
+            // Equatorial antipodes: Vincenty's iteration is
+            // undefined here (the shortest geodesic goes over a
+            // pole), so report non-convergence, never 0.
+            return GeoGeodesic {
+                distance_m: nan, initial_bearing_deg: nan,
+                final_bearing_deg: nan, converged: false
+            };
+        }
+        sigma = geo_atan2(sin_sigma, cos_sigma);
+        let sin_alpha = cos_u1 * cos_u2 * sin_lambda / sin_sigma;
+        cos_sq_alpha = 1.0 - sin_alpha * sin_alpha;
+        if cos_sq_alpha == 0.0 {
+            cos_2sigma_m = 0.0;
+        } else {
+            cos_2sigma_m = cos_sigma
+                - 2.0 * sin_u1 * sin_u2 / cos_sq_alpha;
+        }
+        let c = f / 16.0 * cos_sq_alpha
+            * (4.0 + f * (4.0 - 3.0 * cos_sq_alpha));
+        let lambda_prev = lambda;
+        lambda = big_l + (1.0 - c) * f * sin_alpha
+            * (sigma + c * sin_sigma
+                * (cos_2sigma_m + c * cos_sigma
+                    * (0.0 - 1.0
+                        + 2.0 * cos_2sigma_m * cos_2sigma_m)));
+        if geo_abs(lambda - lambda_prev) < 0.000000000001 {
+            converged = true;
+        }
+        iter = iter + 1;
+    }
+    if !converged {
+        return GeoGeodesic {
+            distance_m: nan, initial_bearing_deg: nan,
+            final_bearing_deg: nan, converged: false
+        };
+    }
+    let u_sq = cos_sq_alpha
+        * (GEO_WGS84_A_M * GEO_WGS84_A_M - semi_b * semi_b)
+        / (semi_b * semi_b);
+    let big_a = 1.0 + u_sq / 16384.0
+        * (4096.0 + u_sq * (0.0 - 768.0
+            + u_sq * (320.0 - 175.0 * u_sq)));
+    let big_b = u_sq / 1024.0
+        * (256.0 + u_sq * (0.0 - 128.0
+            + u_sq * (74.0 - 47.0 * u_sq)));
+    let delta_sigma = big_b * sin_sigma
+        * (cos_2sigma_m + big_b / 4.0
+            * (cos_sigma
+                * (0.0 - 1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
+                - big_b / 6.0 * cos_2sigma_m
+                    * (0.0 - 3.0 + 4.0 * sin_sigma * sin_sigma)
+                    * (0.0 - 3.0
+                        + 4.0 * cos_2sigma_m * cos_2sigma_m)));
+    let distance = semi_b * big_a * (sigma - delta_sigma);
+    let sin_lambda = geo_sin(lambda);
+    let cos_lambda = geo_cos(lambda);
+    let alpha1 = geo_atan2(cos_u2 * sin_lambda,
+        cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lambda);
+    let alpha2 = geo_atan2(cos_u1 * sin_lambda,
+        0.0 - sin_u1 * cos_u2 + cos_u1 * sin_u2 * cos_lambda);
+    return GeoGeodesic {
+        distance_m: distance,
+        initial_bearing_deg: geo_bearing_normalize(
+            geo_rad_to_deg(alpha1)),
+        final_bearing_deg: geo_bearing_normalize(
+            geo_rad_to_deg(alpha2)),
+        converged: true
+    };
+}
+
+struct GeoDirect {
+    lat: Float,
+    lon: Float,
+    final_bearing_deg: Float,
+    converged: Bool
+}
+// WGS84 geodesic direct problem (Vincenty): the point reached
+// travelling distance_m from `from` along the given initial
+// bearing, plus the final azimuth there. Negative distances
+// travel the opposite way. NaN input gives converged=false.
+fn geo_geodesic_direct(from: &GeoPoint, bearing_deg: Float,
+                       distance_m: Float) -> GeoDirect {
+    let nan = 0.0 / 0.0;
+    if geo_is_nan(from.lat) || geo_is_nan(from.lon)
+        || geo_is_nan(bearing_deg) || geo_is_nan(distance_m) {
+        return GeoDirect {
+            lat: nan, lon: nan, final_bearing_deg: nan,
+            converged: false
+        };
+    }
+    let f = GEO_WGS84_F;
+    let semi_b = GEO_WGS84_A_M * (1.0 - f);
+    let alpha1 = geo_deg_to_rad(bearing_deg);
+    let sin_alpha1 = geo_sin(alpha1);
+    let cos_alpha1 = geo_cos(alpha1);
+    let tan_u1 = (1.0 - f) * geo_tan(geo_deg_to_rad(from.lat));
+    let u1 = geo_atan(tan_u1);
+    let sin_u1 = geo_sin(u1);
+    let cos_u1 = geo_cos(u1);
+    let sigma1 = geo_atan2(tan_u1, cos_alpha1);
+    let sin_alpha = cos_u1 * sin_alpha1;
+    let cos_sq_alpha = 1.0 - sin_alpha * sin_alpha;
+    let u_sq = cos_sq_alpha
+        * (GEO_WGS84_A_M * GEO_WGS84_A_M - semi_b * semi_b)
+        / (semi_b * semi_b);
+    let big_a = 1.0 + u_sq / 16384.0
+        * (4096.0 + u_sq * (0.0 - 768.0
+            + u_sq * (320.0 - 175.0 * u_sq)));
+    let big_b = u_sq / 1024.0
+        * (256.0 + u_sq * (0.0 - 128.0
+            + u_sq * (74.0 - 47.0 * u_sq)));
+    var sigma = distance_m / (semi_b * big_a);
+    var sin_sigma = geo_sin(sigma);
+    var cos_sigma = geo_cos(sigma);
+    var cos_2sigma_m: Float = 0.0;
+    var converged = false;
+    var iter = 0;
+    while iter < 200 && !converged {
+        cos_2sigma_m = geo_cos(2.0 * sigma1 + sigma);
+        sin_sigma = geo_sin(sigma);
+        cos_sigma = geo_cos(sigma);
+        let delta_sigma = big_b * sin_sigma
+            * (cos_2sigma_m + big_b / 4.0
+                * (cos_sigma
+                    * (0.0 - 1.0
+                        + 2.0 * cos_2sigma_m * cos_2sigma_m)
+                    - big_b / 6.0 * cos_2sigma_m
+                        * (0.0 - 3.0 + 4.0 * sin_sigma * sin_sigma)
+                        * (0.0 - 3.0
+                            + 4.0 * cos_2sigma_m * cos_2sigma_m)));
+        let sigma_prev = sigma;
+        sigma = distance_m / (semi_b * big_a) + delta_sigma;
+        if geo_abs(sigma - sigma_prev) < 0.000000000001 {
+            converged = true;
+        }
+        iter = iter + 1;
+    }
+    if !converged {
+        return GeoDirect {
+            lat: nan, lon: nan, final_bearing_deg: nan,
+            converged: false
+        };
+    }
+    sin_sigma = geo_sin(sigma);
+    cos_sigma = geo_cos(sigma);
+    cos_2sigma_m = geo_cos(2.0 * sigma1 + sigma);
+    let tmp = sin_u1 * sin_sigma
+        - cos_u1 * cos_sigma * cos_alpha1;
+    let phi2 = geo_atan2(
+        sin_u1 * cos_sigma + cos_u1 * sin_sigma * cos_alpha1,
+        (1.0 - f) * geo_sqrt(sin_alpha * sin_alpha + tmp * tmp));
+    let lambda = geo_atan2(sin_sigma * sin_alpha1,
+        cos_u1 * cos_sigma - sin_u1 * sin_sigma * cos_alpha1);
+    let c = f / 16.0 * cos_sq_alpha
+        * (4.0 + f * (4.0 - 3.0 * cos_sq_alpha));
+    let big_l = lambda - (1.0 - c) * f * sin_alpha
+        * (sigma + c * sin_sigma
+            * (cos_2sigma_m + c * cos_sigma
+                * (0.0 - 1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)));
+    let alpha2 = geo_atan2(sin_alpha,
+        0.0 - sin_u1 * sin_sigma + cos_u1 * cos_sigma * cos_alpha1);
+    let dest = geo_point(geo_rad_to_deg(phi2),
+        from.lon + geo_rad_to_deg(big_l));
+    return GeoDirect {
+        lat: dest.lat, lon: dest.lon,
+        final_bearing_deg: geo_bearing_normalize(
+            geo_rad_to_deg(alpha2)),
+        converged: true
+    };
+}
+
+// ---- geohash ----
+
+const GEO_GEOHASH_ALPHABET: String =
+    "0123456789bcdefghjkmnpqrstuvwxyz";
+
+// Geohash of a point at the given precision (1..12 characters);
+// "" for a precision outside that range or a NaN point.
+fn geo_geohash_encode(p: &GeoPoint, precision: Int) -> String {
+    if precision < 1 || precision > 12
+        || geo_is_nan(p.lat) || geo_is_nan(p.lon) {
+        return "";
+    }
+    var lat_lo: Float = 0.0 - 90.0;
+    var lat_hi: Float = 90.0;
+    var lon_lo: Float = 0.0 - 180.0;
+    var lon_hi: Float = 180.0;
+    let lat = geo_clamp_lat(p.lat);
+    let lon = geo_normalize_lon(p.lon);
+    var out = "";
+    var bits = 0;
+    var value = 0;
+    var even = true;
+    while out.len() < precision {
+        if even {
+            let mid = (lon_lo + lon_hi) / 2.0;
+            if lon >= mid {
+                value = value * 2 + 1;
+                lon_lo = mid;
+            } else {
+                value = value * 2;
+                lon_hi = mid;
+            }
+        } else {
+            let mid = (lat_lo + lat_hi) / 2.0;
+            if lat >= mid {
+                value = value * 2 + 1;
+                lat_lo = mid;
+            } else {
+                value = value * 2;
+                lat_hi = mid;
+            }
+        }
+        even = !even;
+        bits = bits + 1;
+        if bits == 5 {
+            out += GEO_GEOHASH_ALPHABET.slice(value, value + 1);
+            bits = 0;
+            value = 0;
+        }
+    }
+    return out;
+}
+
+struct GeoHashCell {
+    center_lat: Float,
+    center_lon: Float,
+    min_lat: Float,
+    max_lat: Float,
+    min_lon: Float,
+    max_lon: Float,
+    valid: Bool
+}
+// Decode a geohash to its cell (centre and bounds). Empty,
+// over-long (>12) or non-alphabet input gives valid=false.
+fn geo_geohash_decode(hash: &String) -> GeoHashCell {
+    let invalid = GeoHashCell {
+        center_lat: 0.0, center_lon: 0.0, min_lat: 0.0,
+        max_lat: 0.0, min_lon: 0.0, max_lon: 0.0, valid: false
+    };
+    if hash.len() == 0 || hash.len() > 12 {
+        return invalid;
+    }
+    var lat_lo: Float = 0.0 - 90.0;
+    var lat_hi: Float = 90.0;
+    var lon_lo: Float = 0.0 - 180.0;
+    var lon_hi: Float = 180.0;
+    var even = true;
+    var i = 0;
+    while i < hash.len() {
+        let ch = hash.byte_at(i);
+        var value = 0 - 1;
+        var k = 0;
+        while k < 32 {
+            if GEO_GEOHASH_ALPHABET.byte_at(k) == ch {
+                value = k;
+            }
+            k = k + 1;
+        }
+        if value < 0 {
+            return invalid;
+        }
+        var bit = 16;
+        while bit >= 1 {
+            let set = (value & bit) != 0;
+            if even {
+                let mid = (lon_lo + lon_hi) / 2.0;
+                if set { lon_lo = mid; } else { lon_hi = mid; }
+            } else {
+                let mid = (lat_lo + lat_hi) / 2.0;
+                if set { lat_lo = mid; } else { lat_hi = mid; }
+            }
+            even = !even;
+            bit = bit / 2;
+        }
+        i = i + 1;
+    }
+    return GeoHashCell {
+        center_lat: (lat_lo + lat_hi) / 2.0,
+        center_lon: (lon_lo + lon_hi) / 2.0,
+        min_lat: lat_lo, max_lat: lat_hi,
+        min_lon: lon_lo, max_lon: lon_hi, valid: true
+    };
+}
+// The 8 neighbouring geohashes at the same precision, in the
+// order N, NE, E, SE, S, SW, W, NW. Longitude wraps across the
+// antimeridian; latitude reflects over a pole (with longitude
+// shifted 180 degrees), matching the spherical geometry.
+// Invalid input gives an empty list.
+fn geo_geohash_neighbors(hash: &String) -> List<String> {
+    var out: List<String> = [];
+    let cell = geo_geohash_decode(hash);
+    if !cell.valid {
+        var empty: List<String> = [];
+        return empty;
+    }
+    let height = cell.max_lat - cell.min_lat;
+    let width = cell.max_lon - cell.min_lon;
+    var dir = 0;
+    while dir < 8 {
+        var dlat: Float = 0.0;
+        var dlon: Float = 0.0;
+        if dir == 0 { dlat = height; }
+        if dir == 1 { dlat = height; dlon = width; }
+        if dir == 2 { dlon = width; }
+        if dir == 3 { dlat = 0.0 - height; dlon = width; }
+        if dir == 4 { dlat = 0.0 - height; }
+        if dir == 5 { dlat = 0.0 - height; dlon = 0.0 - width; }
+        if dir == 6 { dlon = 0.0 - width; }
+        if dir == 7 { dlat = height; dlon = 0.0 - width; }
+        var lat = cell.center_lat + dlat;
+        var lon = cell.center_lon + dlon;
+        if lat > 90.0 {
+            lat = 180.0 - lat;
+            lon = lon + 180.0;
+        }
+        if lat < 0.0 - 90.0 {
+            lat = 0.0 - 180.0 - lat;
+            lon = lon + 180.0;
+        }
+        let neighbour = geo_point(lat, lon);
+        out.push(geo_geohash_encode(&neighbour, hash.len()));
+        dir = dir + 1;
+    }
+    return out;
+}
+
+// ---- DMS text ----
+
+fn geo_pad2(value: Int) -> String {
+    if value < 10 {
+        return "0" + to_string(value);
+    }
+    return to_string(value);
+}
+// Degrees/minutes/seconds with hemisphere, e.g. the latitude
+// 30.0444 formats as 30°02'39.84"N. Seconds carry two decimals;
+// rounding carries into minutes/degrees. NaN/infinity print as
+// "nan"/"inf"/"-inf" like geo_format_coord.
+fn geo_format_dms(value: Float, is_lat: Bool) -> String {
+    if geo_is_nan(value) {
+        return "nan";
+    }
+    if value * 2.0 == value && value != 0.0 {
+        if value > 0.0 {
+            return "inf";
+        }
+        return "-inf";
+    }
+    var hemisphere = "N";
+    if is_lat && value < 0.0 {
+        hemisphere = "S";
+    }
+    if !is_lat && value >= 0.0 {
+        hemisphere = "E";
+    }
+    if !is_lat && value < 0.0 {
+        hemisphere = "W";
+    }
+    // Total centiseconds of arc, rounded half away from zero.
+    let total = toInt(geo_abs(value) * 360000.0 + 0.5);
+    let degrees = total / 360000;
+    let minutes = (total % 360000) / 6000;
+    let centiseconds = total % 6000;
+    let seconds = centiseconds / 100;
+    let hundredths = centiseconds % 100;
+    return to_string(degrees) + "°" + geo_pad2(minutes) + "'"
+        + geo_pad2(seconds) + "." + geo_pad2(hundredths) + "\""
+        + hemisphere;
+}
+
+struct GeoCoordParse {
+    value: Float,
+    ok: Bool
+}
+// Parse one coordinate: decimal degrees ("30.0444", "-31.2357",
+// "31.2357E") or DMS ("30°02'39.84\"N", "30 2 39.84 N",
+// "30:02:39.84"). Minutes/seconds must be under 60, latitude
+// within 90, longitude within 180; an explicit minus sign with
+// an N/E hemisphere is contradictory and rejected. Anything
+// else gives ok=false (value 0).
+fn geo_parse_coord(text: &String, is_lat: Bool) -> GeoCoordParse {
+    let bad = GeoCoordParse { value: 0.0, ok: false };
+    var numbers: List<Float> = [];
+    var hemisphere = 0;
+    var negative = false;
+    var saw_digit = false;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b >= 48 && b <= 57 {
+            saw_digit = true;
+            var whole: Float = 0.0;
+            while i < text.len() && text.byte_at(i) >= 48
+                && text.byte_at(i) <= 57 {
+                whole = whole * 10.0 + toFloat(text.byte_at(i) - 48);
+                i = i + 1;
+            }
+            var fraction: Float = 0.0;
+            if i < text.len() && text.byte_at(i) == 46 {
+                i = i + 1;
+                var place: Float = 0.1;
+                while i < text.len() && text.byte_at(i) >= 48
+                    && text.byte_at(i) <= 57 {
+                    fraction = fraction
+                        + toFloat(text.byte_at(i) - 48) * place;
+                    place = place / 10.0;
+                    i = i + 1;
+                }
+            }
+            numbers.push(whole + fraction);
+        } else if b == 45 && numbers.len() == 0 && !saw_digit {
+            negative = true;
+            i = i + 1;
+        } else if b == 43 && numbers.len() == 0 && !saw_digit {
+            i = i + 1;
+        } else if b == 78 || b == 110 || b == 83 || b == 115
+            || b == 69 || b == 101 || b == 87 || b == 119 {
+            if hemisphere != 0 {
+                return bad;
+            }
+            hemisphere = b;
+            i = i + 1;
+        } else if b == 32 || b == 9 || b == 39 || b == 34
+            || b == 58 || b >= 128 {
+            // Separators, quotes, colon, and the UTF-8 bytes of
+            // the degree sign (and any other non-ASCII bytes).
+            i = i + 1;
+        } else {
+            return bad;
+        }
+    }
+    if numbers.len() == 0 || numbers.len() > 3 {
+        return bad;
+    }
+    if numbers.len() > 1 && numbers[1] >= 60.0 {
+        return bad;
+    }
+    if numbers.len() > 2 && numbers[2] >= 60.0 {
+        return bad;
+    }
+    var value = numbers[0];
+    if numbers.len() > 1 {
+        value = value + numbers[1] / 60.0;
+    }
+    if numbers.len() > 2 {
+        value = value + numbers[2] / 3600.0;
+    }
+    let north_east = hemisphere == 78 || hemisphere == 110
+        || hemisphere == 69 || hemisphere == 101;
+    let south_west = hemisphere == 83 || hemisphere == 115
+        || hemisphere == 87 || hemisphere == 119;
+    if is_lat && (hemisphere == 69 || hemisphere == 101
+        || hemisphere == 87 || hemisphere == 119) {
+        return bad;
+    }
+    if !is_lat && (hemisphere == 78 || hemisphere == 110
+        || hemisphere == 83 || hemisphere == 115) {
+        return bad;
+    }
+    if negative && north_east {
+        return bad;
+    }
+    if negative || south_west {
+        value = 0.0 - value;
+    }
+    if is_lat && geo_abs(value) > 90.0 {
+        return bad;
+    }
+    if !is_lat && geo_abs(value) > 180.0 {
+        return bad;
+    }
+    return GeoCoordParse { value: value, ok: true };
+}
+
+struct GeoPointParse {
+    lat: Float,
+    lon: Float,
+    ok: Bool
+}
+// Parse "lat, lon" in any form geo_parse_coord accepts.
+fn geo_parse_point(text: &String) -> GeoPointParse {
+    let bad = GeoPointParse { lat: 0.0, lon: 0.0, ok: false };
+    var comma = 0 - 1;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 44 {
+            if comma >= 0 {
+                return bad;
+            }
+            comma = i;
+        }
+        i = i + 1;
+    }
+    if comma < 0 {
+        return bad;
+    }
+    let lat = geo_parse_coord(&text.slice(0, comma), true);
+    let lon = geo_parse_coord(
+        &text.slice(comma + 1, text.len()), false);
+    if !lat.ok || !lon.ok {
+        return bad;
+    }
+    return GeoPointParse { lat: lat.value, lon: lon.value, ok: true };
+}
+
+// ---- great-circle extras ----
+
+// Bearing on arrival at b travelling the great circle from a
+// (the direction of travel there), in [0, 360).
+fn geo_final_bearing_deg(a: &GeoPoint, b: &GeoPoint) -> Float {
+    return geo_bearing_normalize(
+        geo_bearing_deg(b, a) + 180.0);
+}
+// Signed perpendicular distance from p to the great circle
+// through a and b, in kilometres. Positive means p lies to the
+// right of the direction of travel a -> b.
+fn geo_cross_track_km(a: &GeoPoint, b: &GeoPoint,
+                      p: &GeoPoint) -> Float {
+    let d13 = geo_haversine_km(a, p) / GEO_EARTH_RADIUS_KM;
+    let theta13 = geo_deg_to_rad(geo_bearing_deg(a, p));
+    let theta12 = geo_deg_to_rad(geo_bearing_deg(a, b));
+    return geo_asin(geo_clamp(
+        geo_sin(d13) * geo_sin(theta13 - theta12),
+        0.0 - 1.0, 1.0)) * GEO_EARTH_RADIUS_KM;
+}
+// Signed distance along the great circle a -> b from a to the
+// point closest to p, in kilometres (negative when the closest
+// point lies behind a).
+fn geo_along_track_km(a: &GeoPoint, b: &GeoPoint,
+                      p: &GeoPoint) -> Float {
+    let d13 = geo_haversine_km(a, p) / GEO_EARTH_RADIUS_KM;
+    let theta13 = geo_deg_to_rad(geo_bearing_deg(a, p));
+    let theta12 = geo_deg_to_rad(geo_bearing_deg(a, b));
+    return geo_atan2(geo_sin(d13) * geo_cos(theta13 - theta12),
+        geo_cos(d13)) * GEO_EARTH_RADIUS_KM;
+}
+// Point at fraction f of the great-circle arc a -> b (slerp);
+// f outside [0, 1] extrapolates along the same great circle.
+// Antipodal endpoints have no unique arc: f < 0.5 gives a,
+// otherwise b.
+fn geo_interpolate(a: &GeoPoint, b: &GeoPoint,
+                   f: Float) -> GeoPoint {
+    let delta = geo_haversine_km(a, b) / GEO_EARTH_RADIUS_KM;
+    if geo_is_nan(delta) || geo_is_nan(f) {
+        return geo_point(0.0 / 0.0, 0.0 / 0.0);
+    }
+    if delta == 0.0 {
+        return geo_point(a.lat, a.lon);
+    }
+    let sin_delta = geo_sin(delta);
+    if geo_abs(sin_delta) < 0.000000000001 {
+        if f < 0.5 {
+            return geo_point(a.lat, a.lon);
+        }
+        return geo_point(b.lat, b.lon);
+    }
+    let wa = geo_sin((1.0 - f) * delta) / sin_delta;
+    let wb = geo_sin(f * delta) / sin_delta;
+    let lat1 = geo_deg_to_rad(a.lat);
+    let lon1 = geo_deg_to_rad(a.lon);
+    let lat2 = geo_deg_to_rad(b.lat);
+    let lon2 = geo_deg_to_rad(b.lon);
+    let x = wa * geo_cos(lat1) * geo_cos(lon1)
+        + wb * geo_cos(lat2) * geo_cos(lon2);
+    let y = wa * geo_cos(lat1) * geo_sin(lon1)
+        + wb * geo_cos(lat2) * geo_sin(lon2);
+    let z = wa * geo_sin(lat1) + wb * geo_sin(lat2);
+    let lat = geo_atan2(z, geo_sqrt(x * x + y * y));
+    let lon = geo_atan2(y, x);
+    return geo_point(geo_rad_to_deg(lat), geo_rad_to_deg(lon));
+}
+// Closest point on the segment a..b to p (clamped to the
+// segment, unlike the infinite great circle).
+fn geo_closest_on_segment(a: &GeoPoint, b: &GeoPoint,
+                          p: &GeoPoint) -> GeoPoint {
+    let length = geo_haversine_km(a, b);
+    if length == 0.0 || geo_is_nan(length) {
+        return geo_point(a.lat, a.lon);
+    }
+    let along = geo_along_track_km(a, b, p);
+    if along <= 0.0 {
+        return geo_point(a.lat, a.lon);
+    }
+    if along >= length {
+        return geo_point(b.lat, b.lon);
+    }
+    return geo_interpolate(a, b, along / length);
+}
+// Shortest distance from p to the segment a..b, kilometres.
+fn geo_point_segment_km(a: &GeoPoint, b: &GeoPoint,
+                        p: &GeoPoint) -> Float {
+    let closest = geo_closest_on_segment(a, b, p);
+    return geo_haversine_km(&closest, p);
+}
+
+struct GeoIntersection {
+    lat: Float,
+    lon: Float,
+    ok: Bool
+}
+fn geo_unit_vector(p: &GeoPoint, out: &mut List<Float>) -> Unit {
+    let lat = geo_deg_to_rad(p.lat);
+    let lon = geo_deg_to_rad(p.lon);
+    out.push(geo_cos(lat) * geo_cos(lon));
+    out.push(geo_cos(lat) * geo_sin(lon));
+    out.push(geo_sin(lat));
+}
+// Intersection of the great circles through a..b and c..d. Two
+// antipodal solutions exist; the one nearer to a and c is
+// returned. Parallel/coincident circles (or degenerate pairs)
+// give ok=false.
+fn geo_great_circle_intersection(a: &GeoPoint, b: &GeoPoint,
+                                 c: &GeoPoint,
+                                 d: &GeoPoint) -> GeoIntersection {
+    let bad = GeoIntersection { lat: 0.0, lon: 0.0, ok: false };
+    var va: List<Float> = [];
+    var vb: List<Float> = [];
+    var vc: List<Float> = [];
+    var vd: List<Float> = [];
+    geo_unit_vector(a, &mut va);
+    geo_unit_vector(b, &mut vb);
+    geo_unit_vector(c, &mut vc);
+    geo_unit_vector(d, &mut vd);
+    let n1x = va[1] * vb[2] - va[2] * vb[1];
+    let n1y = va[2] * vb[0] - va[0] * vb[2];
+    let n1z = va[0] * vb[1] - va[1] * vb[0];
+    let n2x = vc[1] * vd[2] - vc[2] * vd[1];
+    let n2y = vc[2] * vd[0] - vc[0] * vd[2];
+    let n2z = vc[0] * vd[1] - vc[1] * vd[0];
+    var px = n1y * n2z - n1z * n2y;
+    var py = n1z * n2x - n1x * n2z;
+    var pz = n1x * n2y - n1y * n2x;
+    let norm = geo_sqrt(px * px + py * py + pz * pz);
+    if geo_is_nan(norm) || norm < 0.000000000001 {
+        return bad;
+    }
+    px = px / norm;
+    py = py / norm;
+    pz = pz / norm;
+    // Choose the sign nearer to a and c.
+    let score = px * (va[0] + vc[0]) + py * (va[1] + vc[1])
+        + pz * (va[2] + vc[2]);
+    if score < 0.0 {
+        px = 0.0 - px;
+        py = 0.0 - py;
+        pz = 0.0 - pz;
+    }
+    let lat = geo_atan2(pz, geo_sqrt(px * px + py * py));
+    let lon = geo_atan2(py, px);
+    let point = geo_point(geo_rad_to_deg(lat), geo_rad_to_deg(lon));
+    return GeoIntersection {
+        lat: point.lat, lon: point.lon, ok: true
+    };
+}
+
+// ---- spherical polygon ----
+
+// Area enclosed by a polygon whose edges are great-circle arcs,
+// square kilometres (Chamberlain-Duquette summation, exact for
+// spherical polygons). Fewer than 3 vertices give 0. The smaller
+// of the two regions the boundary divides the sphere into is
+// NOT chosen automatically: a polygon wound around a pole
+// reports the polar cap it encloses as written.
+fn geo_polygon_area_km2(polygon: &List<GeoPoint>) -> Float {
+    if polygon.len() < 3 {
+        return 0.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < polygon.len() {
+        let j = (i + 1) % polygon.len();
+        let dlon = geo_deg_to_rad(
+            geo_lon_delta(polygon[i].lon, polygon[j].lon));
+        total = total + dlon
+            * (2.0 + geo_sin(geo_deg_to_rad(polygon[i].lat))
+                + geo_sin(geo_deg_to_rad(polygon[j].lat)));
+        i = i + 1;
+    }
+    return geo_abs(total) * GEO_EARTH_RADIUS_KM
+        * GEO_EARTH_RADIUS_KM / 2.0;
+}
+// Perimeter of the closed polygon, kilometres.
+fn geo_polygon_perimeter_km(polygon: &List<GeoPoint>) -> Float {
+    if polygon.len() < 2 {
+        return 0.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < polygon.len() {
+        let j = (i + 1) % polygon.len();
+        total = total
+            + geo_haversine_km(&polygon[i], &polygon[j]);
+        i = i + 1;
+    }
+    return total;
+}
+
+struct GeoCentroid {
+    lat: Float,
+    lon: Float,
+    ok: Bool
+}
+// Spherical centroid: direction of the mean of the points' unit
+// vectors. Unlike the planar geo_centroid this is correct
+// across the antimeridian and near the poles. Empty input, or
+// points whose vectors cancel (e.g. an antipodal pair), give
+// ok=false.
+fn geo_spherical_centroid(points: &List<GeoPoint>) -> GeoCentroid {
+    let bad = GeoCentroid { lat: 0.0, lon: 0.0, ok: false };
+    if points.len() == 0 {
+        return bad;
+    }
+    var x: Float = 0.0;
+    var y: Float = 0.0;
+    var z: Float = 0.0;
+    var i = 0;
+    while i < points.len() {
+        var v: List<Float> = [];
+        geo_unit_vector(&points[i], &mut v);
+        x = x + v[0];
+        y = y + v[1];
+        z = z + v[2];
+        i = i + 1;
+    }
+    let norm = geo_sqrt(x * x + y * y + z * z);
+    if geo_is_nan(norm) || norm < 0.000000001 {
+        return bad;
+    }
+    let lat = geo_atan2(z, geo_sqrt(x * x + y * y));
+    let lon = geo_atan2(y, x);
+    let point = geo_point(geo_rad_to_deg(lat), geo_rad_to_deg(lon));
+    return GeoCentroid { lat: point.lat, lon: point.lon, ok: true };
+}
+
+// ---- rhumb lines (constant bearing) ----
+
+fn geo_rhumb_delta_psi(lat1_rad: Float, lat2_rad: Float) -> Float {
+    return geo_ln(geo_tan(GEO_PI / 4.0 + lat2_rad / 2.0)
+        / geo_tan(GEO_PI / 4.0 + lat1_rad / 2.0));
+}
+// Rhumb-line distance in kilometres (longer than the great
+// circle except along meridians/the equator; undefined at the
+// poles, where it returns NaN via the logarithm).
+fn geo_rhumb_distance_km(a: &GeoPoint, b: &GeoPoint) -> Float {
+    let lat1 = geo_deg_to_rad(a.lat);
+    let lat2 = geo_deg_to_rad(b.lat);
+    let dlat = lat2 - lat1;
+    let dlon = geo_deg_to_rad(geo_lon_delta(a.lon, b.lon));
+    let dpsi = geo_rhumb_delta_psi(lat1, lat2);
+    var q = geo_cos(lat1);
+    if geo_abs(dpsi) > 0.000000000001 {
+        q = dlat / dpsi;
+    }
+    return geo_sqrt(dlat * dlat + q * q * dlon * dlon)
+        * GEO_EARTH_RADIUS_KM;
+}
+// Constant bearing of the rhumb line a -> b, in [0, 360).
+fn geo_rhumb_bearing_deg(a: &GeoPoint, b: &GeoPoint) -> Float {
+    let dlon = geo_deg_to_rad(geo_lon_delta(a.lon, b.lon));
+    let dpsi = geo_rhumb_delta_psi(geo_deg_to_rad(a.lat),
+        geo_deg_to_rad(b.lat));
+    return geo_bearing_normalize(
+        geo_rad_to_deg(geo_atan2(dlon, dpsi)));
+}
+// Point reached travelling distance_km from `from` along a
+// constant bearing (rhumb line). Latitude is clamped at the
+// poles, where a rhumb line spirals without arriving.
+fn geo_rhumb_destination(from: &GeoPoint, bearing_deg: Float,
+                         distance_km: Float) -> GeoPoint {
+    let delta = distance_km / GEO_EARTH_RADIUS_KM;
+    let theta = geo_deg_to_rad(bearing_deg);
+    let lat1 = geo_deg_to_rad(from.lat);
+    var lat2 = lat1 + delta * geo_cos(theta);
+    if geo_abs(lat2) > GEO_PI / 2.0 {
+        if lat2 > 0.0 {
+            lat2 = GEO_PI / 2.0;
+        } else {
+            lat2 = 0.0 - GEO_PI / 2.0;
+        }
+    }
+    let dpsi = geo_rhumb_delta_psi(lat1, lat2);
+    var q = geo_cos(lat1);
+    if geo_abs(dpsi) > 0.000000000001 {
+        q = (lat2 - lat1) / dpsi;
+    }
+    var dlon: Float = 0.0;
+    if geo_abs(q) > 0.000000000001 {
+        dlon = delta * geo_sin(theta) / q;
+    }
+    return geo_point(geo_rad_to_deg(lat2),
+        from.lon + geo_rad_to_deg(dlon));
 }

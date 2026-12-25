@@ -496,6 +496,77 @@ pub struct EnumInfo {
     pub variants: Vec<(String, Vec<Type>)>,
 }
 
+/// One field declared directly in a class (inherited fields are
+/// flattened into `structs` by `resolve_classes`, root-to-leaf,
+/// behind a hidden `$vtable` class-id slot when the class takes
+/// part in a hierarchy).
+#[derive(Clone, Debug)]
+pub struct ClassFieldInfo {
+    pub name: String,
+    pub ty: Type,
+    pub vis: Visibility,
+    pub default: Option<Expr>,
+    pub span: Span,
+    pub declaring: String,
+}
+
+/// One method/property declared directly for a class: in its
+/// body, in an inherent `impl` block, or in a trait `impl`.
+/// Synthetic `$…` helpers (contract inners, lazy producers) are
+/// not recorded; `$get$`/`$set$` properties are.
+#[derive(Clone, Debug)]
+pub struct ClassMethodInfo {
+    pub name: String,
+    pub vis: Visibility,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub is_override: bool,
+    pub from_trait: bool,
+    pub in_class_body: bool,
+    pub span: Span,
+    pub declaring: String,
+}
+
+impl ClassMethodInfo {
+    /// Display name without the synthetic property prefix.
+    pub fn display_name(&self) -> &str {
+        self.name
+            .strip_prefix("$get$")
+            .or_else(|| self.name.strip_prefix("$set$"))
+            .unwrap_or(&self.name)
+    }
+    pub fn is_property(&self) -> bool {
+        self.name.starts_with("$get$") || self.name.starts_with("$set$")
+    }
+}
+
+/// A class known to the checker: a plain `class` (struct+impl
+/// desugaring plus `$class$` marker) or an extended
+/// `Item::Class`. See docs/INHERITANCE.md.
+#[derive(Clone, Debug)]
+pub struct ClassInfo {
+    pub name: String,
+    pub span: Span,
+    pub parent: Option<String>,
+    pub parent_span: Span,
+    pub implements: Vec<(String, Span)>,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub is_sealed: bool,
+    pub extended: bool,
+    pub file_id: u64,
+    pub own_fields: Vec<ClassFieldInfo>,
+    pub declared_methods: Vec<ClassMethodInfo>,
+    /// True when the class has a parent or a subclass: its
+    /// layout then starts with the hidden `$vtable` class id
+    /// used for dynamic dispatch, `is_a`, `downcast` and
+    /// `class_name`. A standalone plain class keeps its exact
+    /// historical layout.
+    pub in_hierarchy: bool,
+    /// Runtime class id stored in `$vtable` (0 = standalone).
+    pub id: i64,
+}
+
 #[derive(Clone, Debug)]
 struct VarInfo {
     ty: Type,
@@ -522,6 +593,20 @@ pub struct Checker {
     pub enum_templates: HashMap<String, EnumDecl>,
     pub traits: HashMap<String, TraitDecl>,
     pub trait_impls: HashSet<(String, String)>, // (trait, type)
+    /// All classes by name, in declaration order (`class_order`).
+    pub classes: HashMap<String, ClassInfo>,
+    pub class_order: Vec<String>,
+    /// `override`/`final`/visibility marks from inherent `impl`
+    /// blocks, recorded by the parser as `$meta$…` constants:
+    /// checker key `Type$method` -> mark.
+    override_marks: HashSet<String>,
+    final_marks: HashSet<String>,
+    vis_marks: HashMap<String, Visibility>,
+    /// Type of the `self` parameter of the method body being
+    /// checked (for `super`), and closure nesting inside it
+    /// (`super` does not cross a closure boundary).
+    current_self_ty: Option<Type>,
+    closure_depth: usize,
     pub instantiations: Vec<(FnDecl, String, HashMap<String, Type>)>,
     pub call_instantiations: HashMap<(usize, usize), (String, Vec<Type>)>,
     pub lambda_captures: HashMap<(usize, usize), Vec<(String, Type, bool)>>,
@@ -583,6 +668,13 @@ impl Checker {
             enum_templates: HashMap::new(),
             traits: HashMap::new(),
             trait_impls: HashSet::new(),
+            classes: HashMap::new(),
+            class_order: Vec::new(),
+            override_marks: HashSet::new(),
+            final_marks: HashSet::new(),
+            vis_marks: HashMap::new(),
+            current_self_ty: None,
+            closure_depth: 0,
             instantiations: Vec::new(),
             call_instantiations: HashMap::new(),
             lambda_captures: HashMap::new(),
@@ -646,6 +738,246 @@ impl Checker {
                 ),
             );
         }
+    }
+
+    // ---- inheritance: hierarchy queries (docs/INHERITANCE.md) ----
+
+    /// `name` and its ancestors, nearest first. Cycle-safe: a
+    /// cyclic hierarchy is diagnosed in `resolve_classes`, and
+    /// queries during that diagnosis must still terminate.
+    pub fn class_chain(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = Some(name.to_string());
+        while let Some(c) = cur {
+            if out.contains(&c) || !self.classes.contains_key(&c) {
+                break;
+            }
+            cur = self.classes[&c].parent.clone();
+            out.push(c);
+        }
+        out
+    }
+
+    /// Ancestors of `name`, nearest first (excluding `name`).
+    pub fn class_ancestors(&self, name: &str) -> Vec<String> {
+        self.class_chain(name).into_iter().skip(1).collect()
+    }
+
+    /// `sub` is `sup` or a (transitive) subclass of it. Both
+    /// must be classes.
+    pub fn is_subclass(&self, sub: &str, sup: &str) -> bool {
+        self.classes.contains_key(sup) && self.class_chain(sub).iter().any(|c| c == sup)
+    }
+
+    /// Every class in the subtree rooted at `root` (including
+    /// `root`), in declaration order. Whole-program compilation
+    /// makes this closed world exact: every subclass that can
+    /// exist at runtime is listed.
+    pub fn class_subtree(&self, root: &str) -> Vec<String> {
+        self.class_order
+            .iter()
+            .filter(|c| self.is_subclass(c, root))
+            .cloned()
+            .collect()
+    }
+
+    /// Least upper bound of two class types, if they share an
+    /// ancestor class.
+    fn class_lub(&self, a: &str, b: &str) -> Option<String> {
+        if !self.classes.contains_key(a) || !self.classes.contains_key(b) {
+            return None;
+        }
+        let b_chain = self.class_chain(b);
+        self.class_chain(a)
+            .into_iter()
+            .find(|c| b_chain.contains(c))
+    }
+
+    /// Subtyping for upcasting: a class value/reference may be
+    /// used where an ancestor class (or ancestor reference) is
+    /// expected. Containers are invariant (`List<Dog>` is not a
+    /// `List<Animal>`: pushing a `Cat` through the alias would
+    /// corrupt the `List<Dog>`), and there is no implicit
+    /// downcast.
+    pub fn is_subtype(&self, sub: &Type, sup: &Type) -> bool {
+        match (sub, sup) {
+            (Type::Named(a), Type::Named(b)) => a == b || self.is_subclass(a, b),
+            (Type::Ref(sub_mut, a), Type::Ref(sup_mut, b)) => {
+                // &mut Dog -> &mut Animal and &Animal; &Dog -> &Animal.
+                (!sup_mut || *sub_mut) && self.is_subtype(a, b)
+            }
+            _ => sub == sup,
+        }
+    }
+
+    /// The method/property declared directly for `class` under
+    /// `name`, if any.
+    pub fn declared_method(&self, class: &str, name: &str) -> Option<ClassMethodInfo> {
+        self.classes
+            .get(class)?
+            .declared_methods
+            .iter()
+            .find(|m| m.name == name)
+            .cloned()
+    }
+
+    /// Nearest declaration of `name` starting at `owner` and
+    /// walking up its class chain: (declaring class, info).
+    /// Non-class owners only match their own declaration.
+    pub fn lookup_declared_method(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Option<(String, ClassMethodInfo)> {
+        if self.classes.contains_key(owner) {
+            for class in self.class_chain(owner) {
+                if let Some(info) = self.declared_method(&class, name) {
+                    return Some((class, info));
+                }
+            }
+            None
+        } else {
+            None
+        }
+    }
+
+    /// Method-table lookup walking the class chain:
+    /// (declaring owner, fn key, has self). Falls back to the
+    /// generic-template base owner (`Box<Int>` -> `impl Box`)
+    /// exactly as before for non-class owners.
+    pub fn lookup_method(&self, owner: &str, method: &str) -> Option<(String, String, bool)> {
+        let mut candidates: Vec<String> = Vec::new();
+        if self.classes.contains_key(owner) {
+            candidates.extend(self.class_chain(owner));
+        } else {
+            candidates.push(owner.to_string());
+            let base = owner.split('$').next().unwrap_or(owner).to_string();
+            if base != owner {
+                candidates.push(base);
+            }
+        }
+        for candidate in candidates {
+            if let Some((key, has_self)) =
+                self.methods.get(&(candidate.clone(), method.to_string()))
+            {
+                return Some((candidate, key.clone(), *has_self));
+            }
+        }
+        None
+    }
+
+    /// The field declared for `owner` or an ancestor:
+    /// (declaring class, info).
+    pub fn lookup_field(&self, owner: &str, field: &str) -> Option<(String, ClassFieldInfo)> {
+        if !self.classes.contains_key(owner) {
+            return None;
+        }
+        for class in self.class_chain(owner) {
+            if let Some(info) = self.classes[&class]
+                .own_fields
+                .iter()
+                .find(|f| f.name == field)
+            {
+                return Some((class, info.clone()));
+            }
+        }
+        None
+    }
+
+    /// Visibility rule: `pub` everywhere; `private` only inside
+    /// methods of the declaring class; `protected` inside
+    /// methods of the declaring class or any subclass of it.
+    /// There is no module/file privacy in YEV, so a free
+    /// function is "outside" every class.
+    pub fn can_access(&self, vis: Visibility, declaring: &str) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Private => self.current_impl.as_deref() == Some(declaring),
+            Visibility::Protected => match &self.current_impl {
+                Some(current) => self.is_subclass(current, declaring),
+                None => false,
+            },
+        }
+    }
+
+    fn check_visibility(&mut self, span: Span, vis: Visibility, declaring: &str, what: &str) {
+        if !self.can_access(vis, declaring) {
+            self.err(
+                span,
+                "E104",
+                format!(
+                    "{what} is {} in class `{declaring}` and cannot be accessed here",
+                    vis.keyword()
+                ),
+            );
+        }
+    }
+
+    /// Dynamic-dispatch targets for a virtual call through
+    /// static class `static_owner`: for every concrete class in
+    /// its subtree, the nearest concrete implementation of
+    /// `method` at or above it. Returns (class id, declaring
+    /// owner) pairs grouped by declaring owner. A private
+    /// declaration is not a virtual slot (a same-named derived
+    /// method is a separate method), and a `final` slot root
+    /// has exactly one target, so callers can call directly.
+    pub fn dispatch_targets(&self, static_owner: &str, method: &str) -> Vec<(Vec<i64>, String)> {
+        let mut groups: Vec<(Vec<i64>, String)> = Vec::new();
+        if !self.classes.contains_key(static_owner) || !self.classes[static_owner].in_hierarchy {
+            return groups;
+        }
+        // A private slot is not virtual: a same-named method in
+        // a subclass is a separate method and must never capture
+        // calls through the declaring class.
+        if let Some((_, slot)) = self.lookup_declared_method(static_owner, method) {
+            if slot.vis == Visibility::Private {
+                return groups;
+            }
+        }
+        for class in self.class_subtree(static_owner) {
+            let info = &self.classes[&class];
+            if info.is_abstract || info.is_sealed {
+                continue;
+            }
+            // Nearest concrete, non-private declaration at or
+            // above `class`, not crossing above the slot root:
+            // walk from `class` up to the root of the hierarchy;
+            // the first declaration found wins, but a private
+            // declaration in a subclass is a different method
+            // and must not capture the slot, so skip private
+            // declarations below the declaring chain of the
+            // static owner... in practice private overrides are
+            // rejected/narrowing is rejected, so a private
+            // declaration here can only be an unrelated new
+            // method in a subclass whose ancestor slot is
+            // private too; skipping it is the correct rule.
+            let mut target: Option<String> = None;
+            for anc in self.class_chain(&class) {
+                if let Some(decl) = self.declared_method(&anc, method) {
+                    if decl.vis == Visibility::Private && anc != static_owner {
+                        continue;
+                    }
+                    if !decl.is_abstract {
+                        target = Some(anc);
+                    }
+                    break;
+                }
+            }
+            if let Some(declaring) = target {
+                match groups.iter_mut().find(|(_, d)| *d == declaring) {
+                    Some((ids, _)) => ids.push(info.id),
+                    None => groups.push((vec![info.id], declaring)),
+                }
+            }
+        }
+        groups
+    }
+
+    /// Whether calls to `method` through `static_owner` need
+    /// runtime dispatch (more than one possible implementation
+    /// in the closed world).
+    pub fn needs_dispatch(&self, static_owner: &str, method: &str) -> bool {
+        self.dispatch_targets(static_owner, method).len() > 1
     }
 
     fn err(&mut self, span: Span, code: &'static str, msg: impl Into<String>) {
@@ -1606,7 +1938,15 @@ impl Checker {
                 _ => None,
             },
             ExprKind::Qualified(parts) => self.guess_qualified(parts, &[]),
-            ExprKind::GenericCall(name, type_args, _) => {
+            ExprKind::GenericCall(name, type_args, args) => {
+                if name == "is_a" {
+                    return Some(Type::Bool);
+                }
+                if name == "downcast" && type_args.len() == 1 {
+                    let target = self.resolve_type_clone(&type_args[0])?;
+                    let source = self.guess_type(args.first()?)?.deref();
+                    return Some(Type::Result(Box::new(target), Box::new(source)));
+                }
                 if name == "channel" && type_args.len() == 1 {
                     let elem = self.resolve_type_clone(&type_args[0])?;
                     let encoded = format!("Channel${}", type_code(&elem));
@@ -1672,7 +2012,7 @@ impl Checker {
                     }
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" | "os_random" => Some(Type::Str),
+                        | "tcp_recv" | "os_random" | "class_name" => Some(Type::Str),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
@@ -1754,8 +2094,8 @@ impl Checker {
                 .map(|t| Type::Option(Box::new(t))),
             ("Result", "Ok") | ("Result", "Err") => None,
             _ => {
-                if let Some((key, _)) = self.methods.get(&(owner.clone(), variant.clone())) {
-                    return self.fns.get(key).map(|s| {
+                if let Some((_, key, _)) = self.lookup_method(owner, variant) {
+                    return self.fns.get(&key).map(|s| {
                         if s.is_async {
                             task_type_of(&s.ret)
                         } else {
@@ -1814,10 +2154,10 @@ impl Checker {
             Type::Named(n) => n.clone(),
             other => Self::type_owner_name(other)?,
         };
-        let base_owner = owner.split('$').next().unwrap_or(&owner).to_string();
-        for candidate in [&owner, &base_owner] {
-            if let Some((key, _)) = self.methods.get(&(candidate.clone(), method.to_string())) {
-                let sig = self.fns.get(key)?;
+        if let Some((candidate, key, _)) = self.lookup_method(&owner, method) {
+            {
+                let sig = self.fns.get(&key)?;
+                let candidate = &candidate;
                 if type_contains_param(&sig.ret) {
                     let subst: HashMap<String, Type> = match generic_instance(&owner) {
                         Some((_, arg_tys)) => self
@@ -1993,6 +2333,9 @@ impl Checker {
             "cancel_token",
             "sleep_cancellable",
             "spawn_cancellable",
+            "downcast",
+            "is_a",
+            "class_name",
         ];
         // Chapter 14 annotation records (synthetic `$meta$…`
         // constants emitted by the parser; they travel with imports,
@@ -2010,6 +2353,17 @@ impl Checker {
                         self.must_use.insert(key.to_string());
                     } else if let Some(key) = rest.strip_prefix("allow_deprecated$") {
                         self.allow_deprecated.insert(key.to_string());
+                    } else if let Some(key) = rest.strip_prefix("override$") {
+                        self.override_marks.insert(key.to_string());
+                    } else if let Some(key) = rest.strip_prefix("final$") {
+                        self.final_marks.insert(key.to_string());
+                    } else if let Some(key) = rest.strip_prefix("vis$") {
+                        let vis = match msg.as_str() {
+                            "protected" => Visibility::Protected,
+                            "private" => Visibility::Private,
+                            _ => Visibility::Public,
+                        };
+                        self.vis_marks.insert(key.to_string(), vis);
                     }
                 }
             }
@@ -2021,7 +2375,7 @@ impl Checker {
         let mut declared: HashMap<String, &'static str> = HashMap::new();
         for item in &prog.items {
             if let Item::Const(decl) = item {
-                if decl.name.starts_with(META_PREFIX) {
+                if decl.name.starts_with(META_PREFIX) || decl.name.starts_with("$class$") {
                     continue;
                 }
             }
@@ -2032,6 +2386,7 @@ impl Checker {
                 Item::Const(c) => (&c.name, c.span, "const"),
                 Item::Trait(t) => (&t.name, t.span, "trait"),
                 Item::TypeAlias(a) => (&a.name, a.span, "type alias"),
+                Item::Class(c) => (&c.name, c.span, "class"),
                 _ => continue,
             };
             if RESERVED_TYPES.contains(&name) {
@@ -2092,6 +2447,63 @@ impl Checker {
                     self.alias_decls
                         .entry(a.name.clone())
                         .or_insert_with(|| a.clone());
+                }
+                Item::Class(c) => {
+                    self.structs
+                        .entry(c.name.clone())
+                        .or_insert(StructInfo { fields: Vec::new() });
+                    if !self.classes.contains_key(&c.name) {
+                        self.class_order.push(c.name.clone());
+                        self.classes.insert(
+                            c.name.clone(),
+                            ClassInfo {
+                                name: c.name.clone(),
+                                span: c.span,
+                                parent: c.parent.as_ref().map(|(n, _)| n.clone()),
+                                parent_span: c.parent.as_ref().map(|(_, sp)| *sp).unwrap_or(c.span),
+                                implements: c.implements.clone(),
+                                is_abstract: c.is_abstract,
+                                is_final: c.is_final,
+                                is_sealed: c.is_sealed,
+                                extended: true,
+                                file_id: c.file_id,
+                                own_fields: Vec::new(),
+                                declared_methods: Vec::new(),
+                                in_hierarchy: false,
+                                id: 0,
+                            },
+                        );
+                    }
+                }
+                Item::Const(decl) if decl.name.starts_with("$class$") => {
+                    // Plain-class marker from the parser.
+                    let cname = decl.name["$class$".len()..].to_string();
+                    let file_id = match &decl.value.kind {
+                        ExprKind::Str(v) => v.parse::<u64>().unwrap_or(0),
+                        _ => 0,
+                    };
+                    if !self.classes.contains_key(&cname) {
+                        self.class_order.push(cname.clone());
+                        self.classes.insert(
+                            cname.clone(),
+                            ClassInfo {
+                                name: cname,
+                                span: decl.span,
+                                parent: None,
+                                parent_span: decl.span,
+                                implements: Vec::new(),
+                                is_abstract: false,
+                                is_final: false,
+                                is_sealed: false,
+                                extended: false,
+                                file_id,
+                                own_fields: Vec::new(),
+                                declared_methods: Vec::new(),
+                                in_hierarchy: false,
+                                id: 0,
+                            },
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -2209,10 +2621,13 @@ impl Checker {
                 }
                 Item::Import(_, _) | Item::TypeAlias(_) => {}
                 Item::Impl(im) => self.check_impl_decl(im),
+                Item::Class(c) => self.check_class_decl(c),
             }
         }
 
+        self.resolve_classes(prog);
         self.check_properties(prog);
+        self.check_class_property_agreement();
         self.check_infinite_size(prog);
         self.check_const_graph(prog);
 
@@ -2252,6 +2667,39 @@ impl Checker {
                         self.current_type_params = self.impl_type_params(&im.type_name);
                         self.check_fn_as(m, &format!("{}${}", im.type_name, m.name));
                         self.current_type_params = Vec::new();
+                        self.current_impl = None;
+                    }
+                }
+                Item::Class(c) => {
+                    // Field defaults are checked in the declaring
+                    // class's context (they may use its private
+                    // associated functions), with no `self`.
+                    for field in &c.fields {
+                        if let Some(default) = &field.default {
+                            let fty = self
+                                .classes
+                                .get(&c.name)
+                                .and_then(|info| {
+                                    info.own_fields
+                                        .iter()
+                                        .find(|f| f.name == field.name)
+                                        .map(|f| f.ty.clone())
+                                })
+                                .unwrap_or(Type::Error);
+                            self.current_impl = Some(c.name.clone());
+                            self.scopes.push(HashMap::new());
+                            let got = self.check_expr(default, Some(&fty));
+                            self.scopes.pop();
+                            self.current_impl = None;
+                            self.expect_type(default.span, &fty, &got, "field default value");
+                        }
+                    }
+                    for m in &c.methods {
+                        if m.is_abstract {
+                            continue;
+                        }
+                        self.current_impl = Some(c.name.clone());
+                        self.check_fn_as(&m.decl, &format!("{}${}", c.name, m.decl.name));
                         self.current_impl = None;
                     }
                 }
@@ -2438,6 +2886,799 @@ impl Checker {
             }
         }
         let _ = span;
+    }
+
+    /// Register an extended class's fields and method signatures
+    /// (pass 1b). Hierarchy-wide rules live in `resolve_classes`,
+    /// which runs after every declaration is known.
+    fn check_class_decl(&mut self, c: &ClassDecl) {
+        self.check_dup_names(c.fields.iter().map(|f| (f.name.as_str(), f.span)), "field");
+        let mut own_fields: Vec<ClassFieldInfo> = Vec::new();
+        for f in &c.fields {
+            if f.name == "self" || f.name == "super" {
+                self.err(
+                    f.span,
+                    "E002",
+                    format!("a class field cannot be named `{}`", f.name),
+                );
+            }
+            self.current_impl = Some(c.name.clone());
+            let ty = self.resolve_type(&f.ty);
+            self.current_impl = None;
+            self.check_type_refs(f.span, &ty, false, "a class field");
+            own_fields.push(ClassFieldInfo {
+                name: f.name.clone(),
+                ty,
+                vis: f.vis,
+                default: f.default.clone(),
+                span: f.span,
+                declaring: c.name.clone(),
+            });
+        }
+        if let Some(info) = self.classes.get_mut(&c.name) {
+            info.own_fields = own_fields;
+        }
+        let mut declared: Vec<ClassMethodInfo> = Vec::new();
+        for m in &c.methods {
+            let decl = &m.decl;
+            if !decl.type_params.is_empty() {
+                self.err(
+                    decl.span,
+                    "E102",
+                    format!(
+                        "generic methods are not supported (`{}::{}`)",
+                        c.name, decl.name
+                    ),
+                );
+            }
+            self.current_impl = Some(c.name.clone());
+            let params: Vec<Type> = decl
+                .params
+                .iter()
+                .map(|(_, t, sp)| {
+                    let ty = self.resolve_type(t);
+                    self.check_type_refs(*sp, &ty, true, "a parameter type");
+                    ty
+                })
+                .collect();
+            let ret = self.resolve_type(&decl.ret);
+            self.current_impl = None;
+            if self.contains_ref(&ret) {
+                self.err(
+                    decl.span,
+                    "E203",
+                    format!(
+                        "method `{}::{}` cannot return a borrowed value",
+                        c.name, decl.name
+                    ),
+                );
+            }
+            self.check_self_param(decl.span, &decl.params, &params, false);
+            if decl.is_async {
+                self.check_async_params(decl.span, &format!("fn {}", decl.name), &params);
+            }
+            declared.push(ClassMethodInfo {
+                name: decl.name.clone(),
+                vis: m.vis,
+                is_abstract: m.is_abstract,
+                is_final: m.is_final,
+                is_override: m.is_override,
+                from_trait: false,
+                in_class_body: true,
+                span: decl.span,
+                declaring: c.name.clone(),
+            });
+            let key = format!("{}${}", c.name, decl.name);
+            let has_self = decl
+                .params
+                .first()
+                .map(|(n, _, _)| n == "self")
+                .unwrap_or(false);
+            if self
+                .methods
+                .insert((c.name.clone(), decl.name.clone()), (key.clone(), has_self))
+                .is_some()
+            {
+                self.err(
+                    decl.span,
+                    "E101",
+                    format!("duplicate method `{}::{}`", c.name, decl.name),
+                );
+            } else {
+                if !m.is_abstract {
+                    self.method_decls
+                        .insert((c.name.clone(), decl.name.clone()), decl.clone());
+                }
+                self.fns.insert(
+                    key,
+                    FnSig {
+                        params,
+                        ret,
+                        is_async: decl.is_async,
+                    },
+                );
+            }
+        }
+        if let Some(info) = self.classes.get_mut(&c.name) {
+            info.declared_methods = declared;
+        }
+    }
+
+    /// Hierarchy resolution and validation, after pass 1b:
+    /// parent links, cycles, `final`/`sealed` parents, flattened
+    /// field layout behind the `$vtable` slot, `implements`
+    /// obligations, override signature/visibility rules, and
+    /// abstract-method obligations of concrete classes.
+    /// Diagnostics reuse the frozen codes: E101 unknown/duplicate
+    /// name, E102 inheritance/type rule, E104 visibility.
+    fn resolve_classes(&mut self, prog: &Program) {
+        if self.classes.is_empty() {
+            // Still validate stray impl modifiers.
+            self.check_stray_method_marks();
+            return;
+        }
+        // Plain classes: own fields come from the struct
+        // desugaring (public, no defaults).
+        for name in self.class_order.clone() {
+            let (extended, has_fields) = {
+                let info = &self.classes[&name];
+                (info.extended, !info.own_fields.is_empty())
+            };
+            if !extended && !has_fields {
+                let fields: Vec<ClassFieldInfo> = self
+                    .structs
+                    .get(&name)
+                    .map(|s| {
+                        s.fields
+                            .iter()
+                            .map(|(fname, ty)| ClassFieldInfo {
+                                name: fname.clone(),
+                                ty: ty.clone(),
+                                vis: Visibility::Public,
+                                default: None,
+                                span: self.classes[&name].span,
+                                declaring: name.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.classes.get_mut(&name).unwrap().own_fields = fields;
+            }
+        }
+        // Declared methods from impl blocks (inherent and trait)
+        // for every class. Class-body methods are already
+        // recorded; synthetic `$…` helpers are not declarations.
+        for item in &prog.items {
+            let Item::Impl(im) = item else { continue };
+            if !self.classes.contains_key(&im.type_name) {
+                continue;
+            }
+            for m in &im.methods {
+                if m.name.starts_with('$')
+                    && !m.name.starts_with("$get$")
+                    && !m.name.starts_with("$set$")
+                {
+                    continue;
+                }
+                let key = format!("{}${}", im.type_name, m.name);
+                let info = ClassMethodInfo {
+                    name: m.name.clone(),
+                    vis: self
+                        .vis_marks
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(Visibility::Public),
+                    is_abstract: false,
+                    is_final: self.final_marks.contains(&key),
+                    is_override: self.override_marks.contains(&key),
+                    from_trait: im.trait_name.is_some(),
+                    in_class_body: false,
+                    span: m.span,
+                    declaring: im.type_name.clone(),
+                };
+                let class = self.classes.get_mut(&im.type_name).unwrap();
+                if !class
+                    .declared_methods
+                    .iter()
+                    .any(|d| d.name == info.name && d.span == info.span)
+                {
+                    class.declared_methods.push(info);
+                }
+            }
+        }
+        self.check_stray_method_marks();
+
+        // Parent links: must name a class; not final; sealed
+        // parents only accept same-file subclasses; no cycles.
+        for name in self.class_order.clone() {
+            let (parent, parent_span, span, file_id) = {
+                let info = &self.classes[&name];
+                (
+                    info.parent.clone(),
+                    info.parent_span,
+                    info.span,
+                    info.file_id,
+                )
+            };
+            let Some(parent) = parent else { continue };
+            if parent == name {
+                self.err(
+                    parent_span,
+                    "E102",
+                    format!("class `{name}` cannot extend itself"),
+                );
+                self.classes.get_mut(&name).unwrap().parent = None;
+                continue;
+            }
+            match self.classes.get(&parent).cloned() {
+                None => {
+                    let what = if self.structs.contains_key(&parent) {
+                        format!("`{parent}` is a struct, not a class; only a class can be extended")
+                    } else if self.enums.contains_key(&parent) {
+                        format!("`{parent}` is an enum, not a class; only a class can be extended")
+                    } else if self.traits.contains_key(&parent) {
+                        format!(
+                            "`{parent}` is a trait/interface; use `implements {parent}` instead of `extends`"
+                        )
+                    } else {
+                        format!("unknown parent class `{parent}` in `extends`")
+                    };
+                    self.err(parent_span, "E101", what);
+                    self.classes.get_mut(&name).unwrap().parent = None;
+                }
+                Some(pinfo) => {
+                    if pinfo.is_final {
+                        self.err(
+                            parent_span,
+                            "E102",
+                            format!(
+                                "class `{parent}` is `final` and cannot be extended by `{name}`"
+                            ),
+                        );
+                    }
+                    if pinfo.is_sealed && pinfo.file_id != file_id {
+                        self.err(
+                            parent_span,
+                            "E102",
+                            format!(
+                                "class `{parent}` is `sealed`: subclasses may only be declared in the same file as `{parent}`"
+                            ),
+                        );
+                    }
+                    let _ = span;
+                }
+            }
+        }
+        // Cycles (a -> b -> a): report each cycle once and break
+        // the link that closes it so later passes terminate.
+        for name in self.class_order.clone() {
+            let mut seen: Vec<String> = Vec::new();
+            let mut cur = Some(name.clone());
+            while let Some(c) = cur {
+                if seen.contains(&c) {
+                    let span = self.classes[&name].parent_span;
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "inheritance cycle: {}",
+                            seen.iter()
+                                .chain(std::iter::once(&c))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(" extends ")
+                        ),
+                    );
+                    if let Some(info) = self.classes.get_mut(&name) {
+                        info.parent = None;
+                    }
+                    break;
+                }
+                seen.push(c.clone());
+                cur = self.classes.get(&c).and_then(|i| i.parent.clone());
+            }
+        }
+
+        // Hierarchy participation and runtime class ids
+        // (declaration order, deterministic for a given program).
+        let mut next_id: i64 = 1;
+        for name in self.class_order.clone() {
+            let has_parent = self.classes[&name].parent.is_some();
+            let has_child = self
+                .classes
+                .values()
+                .any(|i| i.parent.as_deref() == Some(name.as_str()));
+            let info = self.classes.get_mut(&name).unwrap();
+            info.in_hierarchy = has_parent || has_child;
+            if info.in_hierarchy {
+                info.id = next_id;
+                next_id += 1;
+            }
+        }
+
+        // Flattened layout: [$vtable] + root-to-leaf fields.
+        // Field names may not shadow an inherited field.
+        for name in self.class_order.clone() {
+            if !self.classes[&name].in_hierarchy {
+                // Standalone class: historical layout, no
+                // `$vtable` slot.
+                // Actors carry a hidden `$mailbox` in their
+                // desugared layout: keep that entry. Every other
+                // standalone class gets exactly its own fields
+                // (a plain class's desugared entry already
+                // matches; an extended class's reserved entry
+                // does not yet hold its fields).
+                let has_hidden = self
+                    .structs
+                    .get(&name)
+                    .map(|info| info.fields.iter().any(|(n, _)| n.starts_with('$')))
+                    .unwrap_or(false);
+                if !has_hidden {
+                    let fields: Vec<(String, Type)> = self.classes[&name]
+                        .own_fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.ty.clone()))
+                        .collect();
+                    self.structs.insert(name.clone(), StructInfo { fields });
+                }
+                continue;
+            }
+            let chain: Vec<String> = self.class_chain(&name).into_iter().rev().collect();
+            let mut fields: Vec<(String, Type)> = vec![("$vtable".to_string(), Type::Int)];
+            let mut seen: HashMap<String, String> = HashMap::new();
+            for class in &chain {
+                for f in self.classes[class].own_fields.clone() {
+                    if let Some(prev) = seen.get(&f.name) {
+                        self.err(
+                            f.span,
+                            "E101",
+                            format!(
+                                "field `{}` of class `{class}` shadows the field of the same name inherited from `{prev}`; rename one of them",
+                                f.name
+                            ),
+                        );
+                        continue;
+                    }
+                    seen.insert(f.name.clone(), class.clone());
+                    fields.push((f.name.clone(), f.ty.clone()));
+                }
+            }
+            self.structs.insert(name.clone(), StructInfo { fields });
+        }
+
+        // Field/method/property name collisions across the chain.
+        for name in self.class_order.clone() {
+            let chain = self.class_chain(&name);
+            let mut field_names: HashSet<String> = HashSet::new();
+            for class in &chain {
+                for f in &self.classes[class].own_fields {
+                    field_names.insert(f.name.clone());
+                }
+            }
+            for class in &chain {
+                for m in self.classes[class].declared_methods.clone() {
+                    if field_names.contains(m.display_name()) {
+                        self.err(
+                            m.span,
+                            "E101",
+                            format!(
+                                "{} `{}` of class `{class}` conflicts with a field of the same name in the hierarchy of `{name}`; rename one of them",
+                                if m.is_property() { "property" } else { "method" },
+                                m.display_name()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // `implements`: the trait must exist and be implemented
+        // for this class or inherited from an ancestor.
+        for name in self.class_order.clone() {
+            let implements = self.classes[&name].implements.clone();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (trait_name, tspan) in implements {
+                if !seen.insert(trait_name.clone()) {
+                    self.err(
+                        tspan,
+                        "E101",
+                        format!("duplicate `implements {trait_name}` on class `{name}`"),
+                    );
+                    continue;
+                }
+                if !self.traits.contains_key(&trait_name) {
+                    self.err(
+                        tspan,
+                        "E101",
+                        format!("unknown trait/interface `{trait_name}` in `implements`"),
+                    );
+                    continue;
+                }
+                let mut satisfied = self
+                    .class_chain(&name)
+                    .iter()
+                    .any(|c| self.trait_impls.contains(&(trait_name.clone(), c.clone())));
+                // An abstract (or sealed) class may defer a
+                // trait: it declares each trait method abstract
+                // with a matching signature, and every concrete
+                // subclass must then implement them (abstract
+                // obligation) before it satisfies the trait.
+                if !satisfied {
+                    let info = self.classes[&name].clone();
+                    if info.is_abstract || info.is_sealed {
+                        let tdecl = self.traits[&trait_name].clone();
+                        satisfied = tdecl.methods.iter().all(|req| {
+                            let Some((declaring, decl)) =
+                                self.lookup_declared_method(&name, &req.name)
+                            else {
+                                return false;
+                            };
+                            if !decl.is_abstract {
+                                return false;
+                            }
+                            let want = self.trait_method_sig(&tdecl, req);
+                            let Some(got) =
+                                self.fns.get(&format!("{declaring}${}", req.name)).cloned()
+                            else {
+                                return false;
+                            };
+                            // Receiver class differs by design;
+                            // compare receiver kind, the rest of
+                            // the parameters, return and async.
+                            let kind = |sig: &FnSig| match sig.params.first() {
+                                Some(Type::Ref(true, _)) => "&mut Self",
+                                Some(Type::Ref(false, _)) => "&Self",
+                                Some(_) => "Self",
+                                None => "none",
+                            };
+                            kind(&want) == kind(&got)
+                                && want.params.iter().skip(1).eq(got.params.iter().skip(1))
+                                && want.ret == got.ret
+                                && want.is_async == got.is_async
+                        });
+                    }
+                }
+                if !satisfied {
+                    self.err(
+                        tspan,
+                        "E102",
+                        format!(
+                            "class `{name}` declares `implements {trait_name}` but there is no `impl {trait_name} for {name}` (or for an ancestor of `{name}`)"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Override / abstract / final rules per declared method.
+        for name in self.class_order.clone() {
+            let declared = self.classes[&name].declared_methods.clone();
+            let class_abstract = {
+                let info = &self.classes[&name];
+                info.is_abstract || info.is_sealed
+            };
+            for m in &declared {
+                self.check_class_method_rules(&name, m, class_abstract);
+            }
+        }
+
+        // Abstract obligations of concrete classes.
+        for name in self.class_order.clone() {
+            let info = self.classes[&name].clone();
+            if info.is_abstract || info.is_sealed {
+                continue;
+            }
+            // Every abstract method declared in the chain must
+            // have a concrete nearest declaration.
+            let mut abstract_names: Vec<(String, String)> = Vec::new();
+            for class in self.class_chain(&name) {
+                for m in &self.classes[&class].declared_methods {
+                    if m.is_abstract && !abstract_names.iter().any(|(n, _)| n == &m.name) {
+                        abstract_names.push((m.name.clone(), class.clone()));
+                    }
+                }
+            }
+            for (mname, declaring) in abstract_names {
+                let nearest = self.lookup_declared_method(&name, &mname);
+                let implemented = matches!(&nearest, Some((_, d)) if !d.is_abstract);
+                if !implemented {
+                    self.err(
+                        info.span,
+                        "E102",
+                        format!(
+                            "class `{name}` does not implement abstract {} `{}` declared in `{declaring}`; add `override fn {}` or declare `{name}` abstract",
+                            if mname.starts_with("$get$") || mname.starts_with("$set$") {
+                                "property"
+                            } else {
+                                "method"
+                            },
+                            mname
+                                .strip_prefix("$get$")
+                                .or_else(|| mname.strip_prefix("$set$"))
+                                .unwrap_or(&mname),
+                            mname
+                                .strip_prefix("$get$")
+                                .or_else(|| mname.strip_prefix("$set$"))
+                                .unwrap_or(&mname)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// `override`/`final`/visibility marks in an `impl` block
+    /// whose owner is not a class are meaningless.
+    fn check_stray_method_marks(&mut self) {
+        let mut keys: Vec<String> = Vec::new();
+        keys.extend(self.override_marks.iter().cloned());
+        keys.extend(self.final_marks.iter().cloned());
+        keys.extend(self.vis_marks.keys().cloned());
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let owner = key.split('$').next().unwrap_or("").to_string();
+            if !self.classes.contains_key(&owner) {
+                self.err(
+                    Span::new(1, 1),
+                    "E102",
+                    format!(
+                        "`override`/`final`/visibility modifiers apply to class methods; `{owner}` is not a class"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Does `class` satisfy `trait_name`? Either a trait impl
+    /// for the class or an ancestor, or an `implements`
+    /// declaration in the chain whose trait methods all have a
+    /// concrete nearest declaration (the abstract-class deferral
+    /// path: `abstract class A implements T` declares the trait
+    /// methods abstract and each concrete subclass implements
+    /// them with `override`).
+    pub fn class_satisfies_trait(&self, class: &str, trait_name: &str) -> bool {
+        // `class` may be a non-class type (struct/enum/builtin)
+        // with a direct trait impl; `class_chain` is empty then.
+        if self
+            .trait_impls
+            .contains(&(trait_name.to_string(), class.to_string()))
+            || self.class_chain(class).iter().any(|c| {
+                self.trait_impls
+                    .contains(&(trait_name.to_string(), c.clone()))
+            })
+        {
+            return true;
+        }
+        let Some(tdecl) = self.traits.get(trait_name) else {
+            return false;
+        };
+        let declared = self.class_chain(class).iter().any(|c| {
+            self.classes
+                .get(c)
+                .map(|info| info.implements.iter().any(|(t, _)| t == trait_name))
+                .unwrap_or(false)
+        });
+        // An abstract class type itself satisfies the trait:
+        // every concrete instance of it must implement the
+        // abstract trait methods. A concrete class must have a
+        // concrete nearest declaration for each.
+        let class_abstract = self
+            .classes
+            .get(class)
+            .map(|info| info.is_abstract || info.is_sealed)
+            .unwrap_or(false);
+        declared
+            && (class_abstract
+                || tdecl.methods.iter().all(|req| {
+                    matches!(
+                        self.lookup_declared_method(class, &req.name),
+                        Some((_, d)) if !d.is_abstract
+                    )
+                }))
+    }
+
+    /// Rules for one declared method/property of class `name`.
+    fn check_class_method_rules(&mut self, name: &str, m: &ClassMethodInfo, class_abstract: bool) {
+        let display = m.display_name().to_string();
+        let sig = self.fns.get(&format!("{name}${}", m.name)).cloned();
+        let has_self = self
+            .methods
+            .get(&(name.to_string(), m.name.clone()))
+            .map(|(_, h)| *h)
+            .unwrap_or(false);
+        // Nearest ancestor declaration of the same name.
+        let ancestor: Option<(String, ClassMethodInfo)> = self
+            .class_ancestors(name)
+            .into_iter()
+            .find_map(|anc| self.declared_method(&anc, &m.name).map(|info| (anc, info)));
+        let ancestor = ancestor.filter(|(_, info)| info.vis != Visibility::Private);
+        if m.is_abstract {
+            if !class_abstract {
+                self.err(
+                    m.span,
+                    "E102",
+                    format!(
+                        "abstract {} `{display}` in class `{name}`, which is not abstract; declare `abstract class {name}` or give `{display}` a body",
+                        if m.is_property() { "property" } else { "method" }
+                    ),
+                );
+            }
+            if m.vis == Visibility::Private {
+                self.err(
+                    m.span,
+                    "E102",
+                    format!(
+                        "abstract {} `{display}` cannot be `private`: a subclass could never implement it",
+                        if m.is_property() { "property" } else { "method" }
+                    ),
+                );
+            }
+            if !has_self {
+                self.err(
+                    m.span,
+                    "E102",
+                    format!(
+                        "abstract method `{display}` must take a `self` receiver; associated functions cannot be abstract"
+                    ),
+                );
+            }
+            if let Some(sig) = &sig {
+                if sig.is_async {
+                    self.err(
+                        m.span,
+                        "E102",
+                        format!(
+                            "abstract method `{display}` cannot be `async`: async methods take `self` by value and cannot dispatch dynamically"
+                        ),
+                    );
+                }
+                if let Some(self_ty) = sig.params.first() {
+                    if has_self && !matches!(self_ty, Type::Ref(_, _)) {
+                        self.err(
+                            m.span,
+                            "E102",
+                            format!(
+                                "abstract method `{display}` must take `self: &Self` or `self: &mut Self` so it can dispatch dynamically"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        match ancestor {
+            None => {
+                if m.is_override && !m.from_trait {
+                    self.err(
+                        m.span,
+                        "E102",
+                        format!(
+                            "`override` {} `{display}` in class `{name}` overrides nothing: no ancestor of `{name}` declares `{display}`",
+                            if m.is_property() { "property" } else { "method" }
+                        ),
+                    );
+                }
+            }
+            Some((anc, anc_info)) => {
+                // Associated functions (no `self` receiver, e.g.
+                // constructors like `new`) are inherited and
+                // freely shadowed by a subclass; only an explicit
+                // `override` on one is an error.
+                let anc_has_self = self
+                    .methods
+                    .get(&(anc.clone(), m.name.clone()))
+                    .map(|(_, h)| *h)
+                    .unwrap_or(false);
+                if !has_self || !anc_has_self {
+                    if m.is_override {
+                        self.err(
+                            m.span,
+                            "E102",
+                            format!(
+                                "`{display}` in class `{name}` cannot override `{anc}::{display}`: associated functions are inherited and shadowed, not overridden (remove `override`)"
+                            ),
+                        );
+                    }
+                    return;
+                }
+                if anc_info.is_final {
+                    self.err(
+                        m.span,
+                        "E102",
+                        format!(
+                            "{} `{display}` is `final` in class `{anc}` and cannot be overridden in `{name}`",
+                            if m.is_property() { "property" } else { "method" }
+                        ),
+                    );
+                    return;
+                }
+                if !m.is_override && !m.from_trait {
+                    self.err(
+                        m.span,
+                        "E102",
+                        format!(
+                            "{} `{display}` in class `{name}` overrides `{anc}::{display}`; mark it `override` (or rename it if a separate {} was intended)",
+                            if m.is_property() { "property" } else { "method" },
+                            if m.is_property() { "property" } else { "method" }
+                        ),
+                    );
+                }
+                if m.vis.rank() > anc_info.vis.rank() {
+                    self.err(
+                        m.span,
+                        "E104",
+                        format!(
+                            "override `{display}` in class `{name}` narrows the visibility of `{anc}::{display}` from `{}` to `{}`; an override may widen visibility, never narrow it",
+                            anc_info.vis.keyword(),
+                            m.vis.keyword()
+                        ),
+                    );
+                }
+                // Signature identity: same receiver kind, same
+                // parameter types after `self`, same return type,
+                // same async effect. The receiver's class itself
+                // differs by design (`&Animal` vs `&Dog`).
+                let anc_sig = self.fns.get(&format!("{anc}${}", m.name)).cloned();
+                if let (Some(sig), Some(anc_sig)) = (&sig, &anc_sig) {
+                    let receiver_kind = |s: &FnSig, owner: &str| -> &'static str {
+                        match s.params.first() {
+                            Some(Type::Ref(true, _)) => "&mut Self",
+                            Some(Type::Ref(false, _)) => "&Self",
+                            Some(Type::Named(n)) if n == owner => "Self",
+                            _ => "none",
+                        }
+                    };
+                    let rest = |s: &FnSig| -> Vec<Type> {
+                        if s.params.is_empty() {
+                            Vec::new()
+                        } else {
+                            s.params[1..].to_vec()
+                        }
+                    };
+                    if sig.is_async || anc_sig.is_async {
+                        self.err(
+                            m.span,
+                            "E102",
+                            format!(
+                                "`{display}` in class `{name}` cannot override `{anc}::{display}`: async methods take `self` by value and cannot dispatch dynamically"
+                            ),
+                        );
+                    } else if receiver_kind(sig, name) != receiver_kind(anc_sig, &anc)
+                        || rest(sig) != rest(anc_sig)
+                        || sig.ret != anc_sig.ret
+                    {
+                        self.err(
+                            m.span,
+                            "E102",
+                            format!(
+                                "override `{display}` in class `{name}` does not match `{anc}::{display}`: expected `fn {display}({}) -> {}`, found `fn {display}({}) -> {}`",
+                                anc_sig
+                                    .params
+                                    .iter()
+                                    .map(|t| t.display())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                anc_sig.ret.display(),
+                                sig.params
+                                    .iter()
+                                    .map(|t| t.display())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                sig.ret.display()
+                            ),
+                        );
+                    } else if receiver_kind(sig, name) == "Self" {
+                        self.err(
+                            m.span,
+                            "E102",
+                            format!(
+                                "`{display}` in class `{name}` cannot override `{anc}::{display}` with an owning `self: Self` receiver: a virtual method must take `self: &Self` or `self: &mut Self`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn check_impl_decl(&mut self, im: &ImplDecl) {
@@ -2729,6 +3970,53 @@ impl Checker {
                     .insert((im.type_name.clone(), m.name.clone()), m.clone());
                 if let Some(sig) = sigs.remove(&m.name) {
                     self.fns.insert(key, sig);
+                }
+            }
+        }
+    }
+
+    /// Getter/setter type agreement for class properties,
+    /// including a getter inherited from an ancestor paired
+    /// with a setter declared in a subclass (or vice versa).
+    fn check_class_property_agreement(&mut self) {
+        for name in self.class_order.clone() {
+            let mut props: Vec<String> = Vec::new();
+            for class in self.class_chain(&name) {
+                for m in &self.classes[&class].declared_methods {
+                    if m.is_property() {
+                        let prop = m.display_name().to_string();
+                        if !props.contains(&prop) {
+                            props.push(prop);
+                        }
+                    }
+                }
+            }
+            for prop in props {
+                let get = self
+                    .lookup_declared_method(&name, &format!("$get${prop}"))
+                    .and_then(|(decl, _)| self.fns.get(&format!("{decl}$$get${prop}")).cloned());
+                let set = self
+                    .lookup_declared_method(&name, &format!("$set${prop}"))
+                    .and_then(|(decl, info)| {
+                        self.fns
+                            .get(&format!("{decl}$$set${prop}"))
+                            .cloned()
+                            .map(|sig| (info.span, sig))
+                    });
+                if let (Some(get), Some((span, set))) = (get, set) {
+                    if let Some(param) = set.params.get(1) {
+                        if *param != get.ret {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "property `{prop}` getter returns {} but its setter takes {}; they must agree",
+                                    get.ret.display(),
+                                    param.display()
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3129,6 +4417,18 @@ impl Checker {
             is_async: f.is_async,
         });
         let saved_key = self.current_fn_key.replace(key.to_string());
+        let self_ty = if f
+            .params
+            .first()
+            .map(|(n, _, _)| n == "self")
+            .unwrap_or(false)
+        {
+            sig.params.first().cloned()
+        } else {
+            None
+        };
+        let saved_self_ty = std::mem::replace(&mut self.current_self_ty, self_ty);
+        let saved_closure_depth = std::mem::replace(&mut self.closure_depth, 0);
         let saved_async = std::mem::replace(&mut self.in_async, f.is_async);
         let saved_defer = std::mem::replace(&mut self.in_defer, 0);
         self.ret_ty = sig.ret.clone();
@@ -3177,6 +4477,8 @@ impl Checker {
         self.in_async = saved_async;
         self.in_defer = saved_defer;
         self.current_fn_key = saved_key;
+        self.current_self_ty = saved_self_ty;
+        self.closure_depth = saved_closure_depth;
     }
 
     fn block_always_returns(&self, block: &Block) -> bool {
@@ -3224,16 +4526,22 @@ impl Checker {
     }
 
     /// Whether `got` may be used where `expected` is required.
-    /// Coercions: `&mut T` -> `&T`, and a borrowed scalar reads as
-    /// the scalar value (`&Int` where `Int` is expected). A borrowed
-    /// heap value never implicitly becomes owned, nor vice versa.
-    fn type_accepts(expected: &Type, got: &Type) -> bool {
+    /// Coercions: `&mut T` -> `&T`, a borrowed scalar reads as
+    /// the scalar value (`&Int` where `Int` is expected), and
+    /// upcasting a class value or reference to an ancestor class
+    /// (the object keeps its dynamic type; see
+    /// docs/INHERITANCE.md). A borrowed heap value never
+    /// implicitly becomes owned, nor vice versa, and there is no
+    /// implicit downcast.
+    fn type_accepts(&self, expected: &Type, got: &Type) -> bool {
         if expected == got || *expected == Type::Error || *got == Type::Error || *got == Type::Never
         {
             return true;
         }
+        if self.is_subtype(got, expected) {
+            return true;
+        }
         match (expected, got) {
-            (Type::Ref(false, e), Type::Ref(true, g)) => e == g,
             (e, Type::Ref(_, g)) => {
                 e == &**g && matches!(**g, Type::Int | Type::Float | Type::Bool)
             }
@@ -3241,8 +4549,31 @@ impl Checker {
         }
     }
 
+    /// Common type of two branch/element types: the least upper
+    /// bound when both are classes (or class references), else
+    /// `None` and the caller reports the mismatch.
+    pub fn lub_type(&self, a: &Type, b: &Type) -> Option<Type> {
+        if a == b {
+            return Some(a.clone());
+        }
+        if self.is_subtype(a, b) {
+            return Some(b.clone());
+        }
+        if self.is_subtype(b, a) {
+            return Some(a.clone());
+        }
+        match (a, b) {
+            (Type::Named(x), Type::Named(y)) => self.class_lub(x, y).map(Type::Named),
+            (Type::Ref(am, x), Type::Ref(bm, y)) => {
+                let inner = self.lub_type(x, y)?;
+                Some(Type::Ref(*am && *bm, Box::new(inner)))
+            }
+            _ => None,
+        }
+    }
+
     fn expect_type(&mut self, span: Span, expected: &Type, got: &Type, what: &str) {
-        if !Self::type_accepts(expected, got) {
+        if !self.type_accepts(expected, got) {
             self.err(
                 span,
                 "E102",
@@ -4347,6 +5678,60 @@ impl Checker {
         }
     }
 
+    /// The class whose method body is being checked, when
+    /// `super` is usable there: (current class, parent class).
+    /// A local variable named `super` shadows the keyword form
+    /// (contextual keyword compatibility).
+    fn super_context(&self) -> Option<(String, String)> {
+        if self.lookup("super").is_some() || self.closure_depth > 0 {
+            return None;
+        }
+        let current = self.current_impl.clone()?;
+        let parent = self.classes.get(&current)?.parent.clone()?;
+        Some((current, parent))
+    }
+
+    fn is_super_base(&self, base: &Expr) -> bool {
+        matches!(&base.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none()
+    }
+
+    /// Type of the `super` receiver: the parent class with the
+    /// current method's receiver kind (`&Parent`/`&mut Parent`,
+    /// or owned `Parent` inside an owning-`self` method, where
+    /// only field reads make sense).
+    fn super_receiver_type(&mut self, span: Span) -> Type {
+        match self.super_context() {
+            Some((_, parent)) => match &self.current_self_ty {
+                Some(Type::Ref(m, _)) => Type::Ref(*m, Box::new(Type::Named(parent))),
+                Some(_) => Type::Named(parent),
+                None => {
+                    self.err(
+                        span,
+                        "E102",
+                        "`super` is only available inside a method with a `self` receiver",
+                    );
+                    Type::Error
+                }
+            },
+            None => {
+                if self.closure_depth > 0 && self.current_impl.is_some() {
+                    self.err(
+                        span,
+                        "E102",
+                        "`super` cannot be used inside a closure; call the parent method outside the closure and capture the result",
+                    );
+                } else {
+                    self.err(
+                        span,
+                        "E102",
+                        "`super` is only available inside a method of a class that extends another class",
+                    );
+                }
+                Type::Error
+            }
+        }
+    }
+
     fn check_place(&mut self, place: &Expr, span: Span) -> Type {
         match &place.kind {
             ExprKind::Name(name) => match self.lookup(name) {
@@ -4374,12 +5759,33 @@ impl Checker {
                 }
             },
             ExprKind::Field(base, field) => {
+                if self.is_super_base(base) {
+                    let bt = self.super_receiver_type(span);
+                    if matches!(bt, Type::Ref(false, _)) {
+                        self.err(
+                            span,
+                            "E104",
+                            "cannot assign through `super` in a `&self` method; take `self: &mut Self`",
+                        );
+                    }
+                    return self.field_type(span, &bt, field);
+                }
                 let bt = self.check_expr_borrowed(base);
                 self.check_mutable_base(span, base, &bt, "assign to a field");
                 if self.is_real_field(&bt, field) {
                     return self.field_type(span, &bt, field);
                 }
                 if let Some((decl_owner, _, sig)) = self.property_sig(&bt, field, true) {
+                    if let Some((_, decl)) =
+                        self.lookup_declared_method(&decl_owner, &format!("$set${field}"))
+                    {
+                        self.check_visibility(
+                            span,
+                            decl.vis,
+                            &decl_owner,
+                            &format!("property `{field}`"),
+                        );
+                    }
                     self.check_deprecated(
                         span,
                         &format!("{decl_owner}$$set${field}"),
@@ -4434,9 +5840,19 @@ impl Checker {
             };
         }
         if let Some(t) = self.real_field_type(base, field) {
+            if let Type::Named(owner) = base.deref() {
+                if let Some((declaring, finfo)) = self.lookup_field(&owner, field) {
+                    self.check_visibility(span, finfo.vis, &declaring, &format!("field `{field}`"));
+                }
+            }
             return t;
         }
         if let Some((decl_owner, _, sig)) = self.property_sig(base, field, false) {
+            if let Some((_, decl)) =
+                self.lookup_declared_method(&decl_owner, &format!("$get${field}"))
+            {
+                self.check_visibility(span, decl.vis, &decl_owner, &format!("property `{field}`"));
+            }
             self.check_deprecated(
                 span,
                 &format!("{decl_owner}$$get${field}"),
@@ -4524,8 +5940,12 @@ impl Checker {
         let derefed = base.deref();
         let (concrete, candidates): (String, Vec<String>) = match &derefed {
             Type::Named(name) => {
-                let base_owner = name.split('$').next().unwrap_or(name).to_string();
-                (name.clone(), vec![name.clone(), base_owner])
+                if self.classes.contains_key(name) {
+                    (name.clone(), self.class_chain(name))
+                } else {
+                    let base_owner = name.split('$').next().unwrap_or(name).to_string();
+                    (name.clone(), vec![name.clone(), base_owner])
+                }
             }
             other => {
                 let owner = Self::type_owner_name(other)?;
@@ -4707,6 +6127,9 @@ impl Checker {
     /// (field/index/method base): no move is performed.
     fn check_expr_borrowed(&mut self, e: &Expr) -> Type {
         match &e.kind {
+            ExprKind::Name(name) if name == "super" && self.lookup(name).is_none() => {
+                self.super_receiver_type(e.span)
+            }
             ExprKind::Name(name) => match self.lookup(name) {
                 Some(v) => {
                     if v.moved {
@@ -4717,6 +6140,10 @@ impl Checker {
                 None => self.check_expr(e, None),
             },
             ExprKind::Field(base, field) => {
+                if self.is_super_base(base) {
+                    let bt = self.super_receiver_type(e.span);
+                    return self.field_type(e.span, &bt, field);
+                }
                 let bt = self.check_expr_borrowed(base);
                 self.field_type(e.span, &bt, field)
             }
@@ -4746,6 +6173,14 @@ impl Checker {
             ExprKind::Str(_) => Type::Str,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Name(name) => {
+                if name == "super" && self.lookup(name).is_none() {
+                    self.err(
+                        e.span,
+                        "E102",
+                        "`super` is not a value; write `super.method(...)` or `super.field` inside a subclass method",
+                    );
+                    return Type::Error;
+                }
                 if self.lookup(name).is_none() && self.fns.contains_key(name) {
                     self.check_deprecated(e.span, name, &format!("function `{name}`"));
                 }
@@ -5052,6 +6487,25 @@ impl Checker {
                         return Type::Error;
                     }
                 };
+                // Class construction rules: abstract/sealed
+                // classes cannot be instantiated; inherited
+                // fields are initialized in the same literal
+                // (root-to-leaf), fields with defaults may be
+                // omitted, and private/protected fields may only
+                // be initialized where they are visible.
+                let class_info = self.classes.get(&concrete_name).cloned();
+                if let Some(ci) = &class_info {
+                    if ci.is_abstract || ci.is_sealed {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "class `{name}` is {} and cannot be instantiated; construct a concrete subclass",
+                                if ci.is_sealed { "sealed" } else { "abstract" }
+                            ),
+                        );
+                    }
+                }
                 let mut seen = HashSet::new();
                 for (idx, (fname, value, fspan)) in fields.iter().enumerate() {
                     if !seen.insert(fname.clone()) {
@@ -5061,9 +6515,36 @@ impl Checker {
                             format!("duplicate field `{fname}` in `{name}` literal"),
                         );
                     }
+                    // Hidden class slots (`$vtable`) cannot be
+                    // named; synthetic `$` fields of desugared
+                    // non-class types (actor `$mailbox`) are
+                    // internal construction and stay allowed.
+                    if fname.starts_with('$') && class_info.is_some() {
+                        self.err(
+                            *fspan,
+                            "E101",
+                            format!("class `{name}` has no field `{fname}`"),
+                        );
+                        if prechecked.is_none() {
+                            self.check_expr(value, None);
+                        }
+                        continue;
+                    }
                     match info.fields.iter().find(|(n, _)| n == fname) {
                         Some((_, fty)) => {
                             let fty = fty.clone();
+                            if class_info.is_some() {
+                                if let Some((declaring, finfo)) =
+                                    self.lookup_field(&concrete_name, fname)
+                                {
+                                    self.check_visibility(
+                                        *fspan,
+                                        finfo.vis,
+                                        &declaring,
+                                        &format!("field `{fname}`"),
+                                    );
+                                }
+                            }
                             let got = match &prechecked {
                                 Some(actuals) => actuals[idx].clone(),
                                 None => self.check_expr(value, Some(&fty)),
@@ -5083,7 +6564,14 @@ impl Checker {
                     }
                 }
                 for (fname, _) in &info.fields {
-                    if !seen.contains(fname) {
+                    if fname.starts_with('$') || seen.contains(fname) {
+                        continue;
+                    }
+                    let has_default = self
+                        .lookup_field(&concrete_name, fname)
+                        .map(|(_, f)| f.default.is_some())
+                        .unwrap_or(false);
+                    if !has_default {
                         self.err(
                             e.span,
                             "E102",
@@ -5116,11 +6604,29 @@ impl Checker {
                 if self.contains_ref(&first) {
                     self.err(e.span, "E203", "a list cannot store borrowed values");
                 }
-                for elem in &elems[1..] {
-                    let got = self.check_expr(elem, Some(&first));
-                    self.expect_type(elem.span, &first, &got, "list element");
+                // Element type is the least upper bound of the
+                // elements, so `[dog, cat]` is a `List<Animal>`
+                // without an annotation.
+                let mut elem_ty = expected_elem.clone().unwrap_or_else(|| first.clone());
+                if let Some(exp) = &expected_elem {
+                    self.expect_type(elems[0].span, exp, &first, "list element");
                 }
-                Type::List(Box::new(first))
+                for elem in &elems[1..] {
+                    let hint = expected_elem.clone().unwrap_or_else(|| elem_ty.clone());
+                    let got = self.check_expr(elem, Some(&hint));
+                    match &expected_elem {
+                        Some(exp) => {
+                            self.expect_type(elem.span, exp, &got, "list element");
+                        }
+                        None => match self.lub_type(&elem_ty, &got) {
+                            Some(lub) => elem_ty = lub,
+                            None => {
+                                self.expect_type(elem.span, &elem_ty, &got, "list element");
+                            }
+                        },
+                    }
+                }
+                Type::List(Box::new(elem_ty))
             }
             ExprKind::If(cond, then, els) => {
                 let ct = self.check_expr(cond, Some(&Type::Bool));
@@ -5218,6 +6724,9 @@ impl Checker {
                 return Type::Ref(false, x.clone());
             }
             _ => {}
+        }
+        if let Some(lub) = self.lub_type(&a, &b) {
+            return lub;
         }
         self.expect_type(span, &a, &b, what);
         a
@@ -5518,6 +7027,32 @@ impl Checker {
             return Type::Error;
         }
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
+        // `super::make(...)`: the parent class's associated
+        // function, even when this class shadows it.
+        let super_owner;
+        let parts_owned;
+        let parts = if parts[0] == "super" && parts.len() == 2 {
+            match self.super_context() {
+                Some((_, parent)) => {
+                    super_owner = parent;
+                    parts_owned = vec![super_owner, parts[1].clone()];
+                    &parts_owned
+                }
+                None => {
+                    self.err(
+                        span,
+                        "E102",
+                        "`super::...` is only available inside a method of a class that extends another class",
+                    );
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                    return Type::Error;
+                }
+            }
+        } else {
+            parts
+        };
         let (owner, variant) = (&parts[0], &parts[1]);
         // Builtin associated constants: `Int32::MAX`, `Float::NAN`.
         if let Some((ty, _)) = associated_const(owner, variant) {
@@ -5550,7 +7085,13 @@ impl Checker {
                 if self.contains_ref(&t) {
                     self.err(span, "E203", "`Option` cannot store a borrowed value");
                 }
-                Type::Option(Box::new(t))
+                // `Option::Some(dog)` where `Option<Animal>` is
+                // expected upcasts the payload.
+                let inner = match &inner_expected {
+                    Some(exp) if self.type_accepts(exp, &t) => exp.clone(),
+                    _ => t,
+                };
+                Type::Option(Box::new(inner))
             }
             ("Option", "None") => {
                 if !args.is_empty() {
@@ -5589,6 +7130,10 @@ impl Checker {
                     if self.contains_ref(&t) {
                         self.err(span, "E203", "`Result` cannot store a borrowed value");
                     }
+                    let t = match &ok_expected {
+                        Some(exp) if self.type_accepts(exp, &t) => exp.clone(),
+                        _ => t,
+                    };
                     match err_expected {
                         Some(e) => Type::Result(Box::new(t), Box::new(e)),
                         None => {
@@ -5605,6 +7150,10 @@ impl Checker {
                     if self.contains_ref(&t) {
                         self.err(span, "E203", "`Result` cannot store a borrowed value");
                     }
+                    let t = match &err_expected {
+                        Some(exp) if self.type_accepts(exp, &t) => exp.clone(),
+                        _ => t,
+                    };
                     match ok_expected {
                         Some(o) => Type::Result(Box::new(o), Box::new(t)),
                         None => {
@@ -5619,9 +7168,15 @@ impl Checker {
                 }
             }
             _ => {
-                if let Some((key, has_self)) =
-                    self.methods.get(&(owner.clone(), variant.clone())).cloned()
-                {
+                if let Some((decl_owner, key, has_self)) = self.lookup_method(owner, variant) {
+                    if let Some((_, decl)) = self.lookup_declared_method(&decl_owner, variant) {
+                        self.check_visibility(
+                            span,
+                            decl.vis,
+                            &decl_owner,
+                            &format!("associated function `{variant}`"),
+                        );
+                    }
                     self.check_deprecated(span, &key, &format!("function `{owner}::{variant}`"));
                     self.check_must_use(span, &key, &format!("`{owner}::{variant}`"), discarded);
                     if has_self {
@@ -6011,7 +7566,9 @@ impl Checker {
                 },
             );
         }
+        self.closure_depth += 1;
         let body_ty = self.check_expr(body, Some(&ret_ty));
+        self.closure_depth -= 1;
         match &body.kind {
             ExprKind::Block(block) => {
                 if block.tail.is_some() {
@@ -6075,12 +7632,11 @@ impl Checker {
             }
             _ => {
                 let owner = Self::type_owner_name(ty).unwrap_or_default();
-                let base = owner.clone();
-                if !self
-                    .trait_impls
-                    .contains(&(trait_name.to_string(), owner.clone()))
-                    && !self.trait_impls.contains(&(trait_name.to_string(), base))
-                {
+                // A trait implemented for an ancestor class is
+                // implemented for every subclass (the method is
+                // inherited and dispatches dynamically).
+                let satisfied = self.class_satisfies_trait(&owner, trait_name);
+                if !satisfied {
                     self.err(
                         span,
                         "E102",
@@ -6157,6 +7713,101 @@ impl Checker {
         self.channel_type(&elem)
     }
 
+    /// `downcast::<Dog>(value) -> Result<Dog, Animal>` and
+    /// `is_a::<Dog>(&value) -> Bool`: the checked dynamic-type
+    /// test. There is no unchecked downcast. `downcast`
+    /// consumes its argument; on failure the value comes back
+    /// as `Err(value)`, so ownership is never lost. The target
+    /// must be related to the static type (subclass, the class
+    /// itself, or an ancestor); unrelated casts are E102.
+    fn check_cast_builtin(
+        &mut self,
+        span: Span,
+        name: &str,
+        explicit: Option<Vec<Type>>,
+        args: &[Expr],
+    ) -> Type {
+        self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
+        let target = match explicit {
+            Some(tys) if tys.len() == 1 => tys.into_iter().next().unwrap(),
+            _ => {
+                self.err(
+                    span,
+                    "E102",
+                    format!("`{name}` takes one explicit target class: `{name}::<Dog>(value)`"),
+                );
+                for a in args {
+                    self.check_expr(a, None);
+                }
+                return Type::Error;
+            }
+        };
+        let target_name = match &target {
+            Type::Named(n) if self.classes.contains_key(n) => n.clone(),
+            other => {
+                self.err(
+                    span,
+                    "E102",
+                    format!("`{name}` target must be a class, found {}", other.display()),
+                );
+                for a in args {
+                    self.check_expr(a, None);
+                }
+                return Type::Error;
+            }
+        };
+        if args.len() != 1 {
+            self.err(
+                span,
+                "E102",
+                format!("`{name}` takes exactly one value argument"),
+            );
+            for a in args {
+                self.check_expr(a, None);
+            }
+            return Type::Error;
+        }
+        let source = if name == "is_a" {
+            // Borrowed: testing the dynamic type never consumes.
+            self.check_expr_borrowed(&args[0]).deref()
+        } else {
+            self.check_expr(&args[0], None)
+        };
+        let source_name = match &source {
+            Type::Named(n) if self.classes.contains_key(n) => n.clone(),
+            Type::Error => return Type::Error,
+            other => {
+                self.err(
+                    args[0].span,
+                    "E102",
+                    format!("`{name}` needs a class value, found {}", other.display()),
+                );
+                return Type::Error;
+            }
+        };
+        if !self.is_subclass(&target_name, &source_name)
+            && !self.is_subclass(&source_name, &target_name)
+        {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "cannot cast `{source_name}` to unrelated class `{target_name}`: neither is an ancestor of the other"
+                ),
+            );
+            return Type::Error;
+        }
+        self.call_instantiations.insert(
+            (span.line, span.col),
+            (name.to_string(), vec![target.clone()]),
+        );
+        if name == "is_a" {
+            Type::Bool
+        } else {
+            Type::Result(Box::new(target), Box::new(source))
+        }
+    }
+
     fn check_generic_call(
         &mut self,
         span: Span,
@@ -6167,6 +7818,9 @@ impl Checker {
     ) -> Type {
         if name == "channel" {
             return self.check_channel_ctor(span, explicit, args, expected);
+        }
+        if name == "downcast" || name == "is_a" {
+            return self.check_cast_builtin(span, name, explicit, args);
         }
         let Some(tpl) = self.generic_fns.get(name).cloned() else {
             self.err(span, "E101", format!("`{name}` is not a generic function"));
@@ -6390,6 +8044,55 @@ impl Checker {
                 return self.check_generic_call(span, name, None, args, expected);
             }
             match name.as_str() {
+                "super" => {
+                    self.err(
+                        span,
+                        "E102",
+                        "there is no `super(...)` constructor call in YEV; initialize inherited fields in the class literal (root-to-leaf) or call an associated function such as `super::make(...)`",
+                    );
+                    for arg in args {
+                        self.check_expr(arg, None);
+                    }
+                    return Type::Error;
+                }
+                "downcast" | "is_a" => {
+                    self.err(
+                        span,
+                        "E102",
+                        format!("`{name}` needs an explicit target class: `{name}::<Dog>(value)`"),
+                    );
+                    for arg in args {
+                        self.check_expr(arg, None);
+                    }
+                    return Type::Error;
+                }
+                "class_name" => {
+                    if args.len() != 1 {
+                        self.err(
+                            span,
+                            "E102",
+                            "`class_name` takes exactly one class value: `class_name(&value)`",
+                        );
+                    }
+                    for arg in args {
+                        let t = self.check_expr_borrowed(arg).deref();
+                        match &t {
+                            Type::Named(n) if self.classes.contains_key(n) => {}
+                            Type::Error => {}
+                            other => {
+                                self.err(
+                                    arg.span,
+                                    "E102",
+                                    format!(
+                                        "`class_name` needs a class value, found {}",
+                                        other.display()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    return Type::Str;
+                }
                 "to_string" => {
                     if args.len() != 1 {
                         self.err(span, "E102", "`to_string` takes exactly one argument");
@@ -6823,6 +8526,12 @@ impl Checker {
         let Some(root) = root_name(base) else {
             return;
         };
+        // `super` borrows the current object: its root is `self`.
+        let root = if root == "super" && self.lookup("super").is_none() {
+            "self".to_string()
+        } else {
+            root
+        };
         // Resolve the receiver root through an existing borrow variable.
         let receiver_roots = self.resolve_borrow_root(&root, receiver_mut);
         for arg in args {
@@ -6918,13 +8627,22 @@ impl Checker {
         args: &[Expr],
         discarded: bool,
     ) -> Type {
-        let bt = self.check_expr_borrowed(base);
+        let is_super = self.is_super_base(base);
+        let bt = if is_super {
+            self.super_receiver_type(span)
+        } else {
+            self.check_expr_borrowed(base)
+        };
         let derefed = bt.deref();
         if let Type::Named(owner) = &derefed {
-            let owner = owner.split('$').next().unwrap_or(owner);
-            let key = format!("{owner}${method}");
-            self.check_deprecated(span, &key, &format!("method `{owner}::{method}`"));
-            self.check_must_use(span, &key, &format!("`{owner}::{method}`"), discarded);
+            // Deprecated/must_use follow the declaring class.
+            let decl_owner = self
+                .lookup_method(owner, method)
+                .map(|(d, _, _)| d)
+                .unwrap_or_else(|| owner.split('$').next().unwrap_or(owner).to_string());
+            let key = format!("{decl_owner}${method}");
+            self.check_deprecated(span, &key, &format!("method `{decl_owner}::{method}`"));
+            self.check_must_use(span, &key, &format!("`{decl_owner}::{method}`"), discarded);
         }
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
         if let Type::Param(pname) = &derefed {
@@ -6997,18 +8715,13 @@ impl Checker {
             Type::Named(n) => n.clone(),
             other => Self::type_owner_name(other).unwrap_or_default(),
         };
-        let base_owner = owner.split('$').next().unwrap_or(&owner).to_string();
-        let mut found: Option<(String, bool, String)> = None;
-        for candidate in [&owner, &base_owner] {
-            if let Some((key, has_self)) = self
-                .methods
-                .get(&(candidate.clone(), method.to_string()))
-                .cloned()
-            {
-                found = Some((key, has_self, candidate.clone()));
-                break;
-            }
-        }
+        // Method resolution order: the static class first, then
+        // each ancestor in turn (single inheritance, so the
+        // order is total). Dynamic dispatch then selects the
+        // override for the object's actual class at runtime.
+        let found: Option<(String, bool, String)> = self
+            .lookup_method(&owner, method)
+            .map(|(decl_owner, key, has_self)| (key, has_self, decl_owner));
         if let Some((key, has_self, decl_owner)) = found {
             if !has_self {
                 self.err(span, "E102", format!("`{decl_owner}::{method}` is an associated function; call it as `{decl_owner}::{method}(...)`"));
@@ -7050,7 +8763,44 @@ impl Checker {
             } else {
                 raw
             };
-            if let Some(self_ty) = sig.params.first().cloned() {
+            if let Some((_, decl)) = self.lookup_declared_method(&decl_owner, method) {
+                self.check_visibility(span, decl.vis, &decl_owner, &format!("method `{method}`"));
+                if is_super && decl.is_abstract {
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "`super.{method}(...)` has no parent implementation: `{decl_owner}::{method}` is abstract"
+                        ),
+                    );
+                }
+            }
+            if is_super {
+                match sig.params.first() {
+                    Some(Type::Ref(true, _))
+                        if !matches!(self.current_self_ty, Some(Type::Ref(true, _))) =>
+                    {
+                        self.err(
+                            span,
+                            "E104",
+                            format!(
+                                "cannot call `&mut self` method `{method}` through `super` in a `&self` method"
+                            ),
+                        );
+                    }
+                    Some(Type::Ref(_, _)) => {}
+                    _ => {
+                        self.err(
+                            span,
+                            "E104",
+                            format!(
+                                "cannot call owning-`self` method `{method}` through `super`; `super` borrows the current object"
+                            ),
+                        );
+                    }
+                }
+                self.check_args_vs_receiver(span, base, false, args);
+            } else if let Some(self_ty) = sig.params.first().cloned() {
                 self.check_receiver(span, base, &bt, &self_ty, method, args);
             }
             let rest = &sig.params[1.min(sig.params.len())..];
@@ -7769,7 +9519,17 @@ impl Checker {
                                 continue;
                             }
                             match info.fields.iter().find(|(n, _)| n == field) {
-                                Some((_, fty)) => {
+                                Some((_, fty)) if !field.starts_with('$') => {
+                                    if let Some((declaring, finfo)) =
+                                        self.lookup_field(encoded, field)
+                                    {
+                                        self.check_visibility(
+                                            span,
+                                            finfo.vis,
+                                            &declaring,
+                                            &format!("field `{field}`"),
+                                        );
+                                    }
                                     let mut sub_covered = HashSet::new();
                                     let mut sub_wild = false;
                                     bindings.extend(self.pattern_bindings(
@@ -7783,7 +9543,7 @@ impl Checker {
                                         all_cover = false;
                                     }
                                 }
-                                None => {
+                                _ => {
                                     // The field error is the diagnostic;
                                     // do not also report the match as
                                     // non-exhaustive for it.
@@ -7800,7 +9560,7 @@ impl Checker {
                                 .fields
                                 .iter()
                                 .map(|(n, _)| n.as_str())
-                                .filter(|n| !seen.contains(n))
+                                .filter(|n| !n.starts_with('$') && !seen.contains(n))
                                 .collect();
                             if !missing.is_empty() {
                                 self.err(

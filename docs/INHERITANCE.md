@@ -1,0 +1,328 @@
+# YEV class inheritance
+
+الوراثة في YEV: وراثة مفردة بـ`extends`، وتركيب سلوكي بـ
+`implements` (traits/interfaces)، وإرسال ديناميكي حقيقي، و`super`،
+و`abstract`/`final`/`sealed`، ورؤية `pub`/`protected`/`private`،
+وتحويل صاعد (upcast) بلا تقطيع، وتحويل نازل مفحوص فقط.
+
+Single inheritance per Specification Draft 0.2 chapter 9: one
+`extends` parent, traits/interfaces for behavioral composition,
+composition as the default pattern for new behavior.
+
+## Syntax
+
+```yev
+trait Drawable {
+    fn draw(self: &Self) -> String;
+}
+
+abstract class Shape implements Drawable {
+    protected name: String,
+    private id: Int = 1,
+
+    pub fn label(self: &Self) -> String { return f"{self.name}#{self.id}"; }
+    abstract fn area(self: &Self) -> Int;
+    abstract fn draw(self: &Self) -> String;
+    pub final fn describe(self: &Self) -> String {
+        return f"{self.label()} area={self.area()} {self.draw()}";
+    }
+}
+
+final class Square extends Shape {
+    pub side: Int,
+
+    pub fn new(name: String, side: Int) -> Square {
+        return Square { name: name, side: side };
+    }
+    override fn area(self: &Self) -> Int { return self.side * self.side; }
+    override fn draw(self: &Self) -> String { return "[square]"; }
+}
+```
+
+- Class modifiers: `abstract`, `final`, `sealed` (not combined:
+  `abstract`+`final` and `sealed`+`final` are rejected, E002).
+- `extends Parent` — exactly one parent class. A second parent
+  (comma or repeated `extends`) is E002. Extending a struct,
+  enum, trait or unknown name is E101 with guidance; extending
+  a `final` class, self-extension and inheritance cycles are
+  E102.
+- `implements Trait, ...` — each trait must exist (E101) and be
+  satisfied (below).
+- Member visibility: `pub`, `protected`, `private`. Extended-
+  class fields default to `private` (spec chapter 9); methods
+  and properties default to `pub`. A plain `class Name { ... }`
+  with no inheritance-era forms keeps its historical behavior
+  exactly (fields public by default, struct+impl desugaring),
+  and may still be extended by an extended subclass.
+- Member modifiers: `abstract`, `final`, `override`, in the
+  class body or in an inherent `impl` block. Modifiers in a
+  trait `impl` block are E002.
+- Abstract methods end with `;`: `abstract fn area(self: &Self) -> Int;`
+  Abstract properties: `abstract get area -> Int;`,
+  `abstract set area(v: Int);`
+- Field defaults: `private id: Int = 1`. A field with a default
+  may be omitted from a struct literal; `Square {}` is valid
+  when every field has a default.
+- The new keywords are contextual: a field may still be named
+  e.g. `final: Int`, and a local variable named `super` shadows
+  the `super` form.
+
+## Semantics
+
+### Layout and initialization order
+
+A class that participates in a hierarchy (has a parent or a
+subclass) is laid out as a hidden `$vtable` class-id slot
+followed by ancestor fields root-to-leaf, then its own fields
+in declaration order. A standalone class keeps its historical
+layout with no `$vtable` slot. The hidden slot cannot be named
+in source.
+
+Construction is by struct literal (usually inside an associated
+constructor such as `Square::new`) initializing inherited and
+own fields together. Initializers and field defaults evaluate
+in flattened root-to-leaf declaration order — base fields
+before derived fields — regardless of the order written in the
+literal. There is no `super(...)` constructor call (E102 with
+guidance): initialize inherited fields in the literal, give
+private parent fields defaults, and expose associated
+constructors. Constructors/destructors in the specification's
+full sense remain a named gap (below).
+
+Field shadowing an inherited field, and field/method/property
+name collisions anywhere in the chain, are E101.
+
+### Method resolution and dynamic dispatch
+
+Resolution order is total under single inheritance: the static
+class first, then each ancestor. A borrowed-receiver method
+(`self: &Self` / `self: &mut Self`) is virtual: calling it
+through a base-class value or reference selects the override
+for the object's actual class. Dispatch is whole-program
+closed-world: YIR loads the hidden class id and branches to
+the nearest concrete implementation for each concrete subclass
+in the static class's subtree (semantically a vtable; not a
+separately-compiled function-pointer vtable ABI). A slot with
+one possible implementation, a `final` method, and a private
+method call directly.
+
+`super.method(...)`, `super.field`, `super.property` and
+`super::associated(...)` start lookup at the parent class and
+call it directly, bypassing the override. `super` alone is not
+a value (E102); `super` inside a closure is E102 (call the
+parent method outside the closure and capture the result).
+
+Associated functions (no `self`, e.g. constructors) are
+inherited and freely shadowed by a subclass — each subclass
+may define its own `new`. Marking one `override` is E102.
+Owning-receiver (`self: Self`) and `async` methods cannot be
+virtual or override (E102): async methods take `self` by value.
+
+### Override rules
+
+- Overriding an ancestor method/property requires `override`;
+  `override` with no ancestor declaration is E102.
+- Overriding a `final` method/property is E102.
+- The signature must match exactly except the receiver class:
+  same receiver kind (`&Self` vs `&mut Self`), same parameter
+  types after `self`, same return type (invariant — no
+  covariant returns), same async effect (E102 on mismatch).
+- An override may widen visibility, never narrow it (E104).
+- A private ancestor method is not a virtual slot: a same-named
+  derived method is a separate method and never captures
+  dispatch through the ancestor.
+
+### Abstract, final, sealed
+
+- `abstract` and `sealed` classes cannot be instantiated
+  (E102). Abstract methods/properties may only be declared in
+  an abstract/sealed class, must take a borrowed receiver, and
+  cannot be `private`, `async`, or associated (E102).
+- A concrete subclass must implement every abstract
+  method/property in its chain, or itself be declared
+  `abstract` to defer (E102 otherwise). Multi-level deferral
+  works: abstract grandchild, concrete great-grandchild.
+- `sealed`: direct subclasses may only be declared in the same
+  source file as the sealed class (E102 across files, including
+  imports). Same-file subclasses are ordinary classes.
+- `final` class cannot be extended; `final` method/property
+  cannot be overridden (E102).
+
+### Visibility
+
+- `private`: only inside methods of the declaring class.
+- `protected`: inside the declaring class or a subclass.
+- `pub`: everywhere. YEV has no module/file privacy; free
+  functions are outside every class.
+- Checked for field reads/writes, property get/set, method
+  calls, associated functions, struct-literal initialization
+  and struct-pattern binding (E104). In particular a protected
+  inherited field is initialized inside a subclass constructor,
+  not from outside code, and a private parent field is not
+  reachable from a subclass even via `super`.
+
+### Upcasting and subtyping
+
+A subclass value may be used where an ancestor is expected —
+the same heap box viewed as the ancestor, no slicing, dynamic
+type and dispatch preserved:
+
+- value upcast (moves ownership as usual): `let a: Animal = dog;`
+- reference upcasts: `&Dog -> &Animal`, `&mut Dog -> &mut Animal`,
+  `&mut Dog -> &Animal`; borrow checking tracks the original root.
+- in every position: binding, assignment, argument, return,
+  struct field, `Option::Some`/`Result::Ok`/`Err` payload with
+  an expected ancestor type.
+- least-upper-bound inference: `[dog, cat]` is `List<Animal>`
+  without annotation; `if`/`match` branches of sibling classes
+  infer their common ancestor. Reference LUB downgrades `&mut`
+  to `&` when needed.
+- Containers are invariant: `List<Dog>` is not `List<Animal>`
+  (pushing a `Cat` through the alias would corrupt it), E102.
+- No implicit downcast (E102).
+
+Ownership soundness is unchanged: upcasting a non-Copy value
+moves it (use-after-move is E201), a base reference blocks
+moving/mutating the owner while borrowed (E202), and a
+`&mut Animal` virtual call mutates the derived object.
+Dropping a derived object through an ancestor static type uses
+the existing shallow box drop; derived extra heap fields may
+leak conservatively, exactly as heap fields already do. There
+is no use-after-free or double-free path.
+
+### Checked downcast and dynamic type
+
+There is no unchecked downcast. Three builtins inspect the
+dynamic class (the target must be related to the static type —
+subclass, same, or ancestor — else E102):
+
+```yev
+downcast::<Dog>(animal) -> Result<Dog, Animal>  // consumes;
+    // Err returns the original value, ownership preserved
+is_a::<Dog>(&animal) -> Bool                    // borrows
+class_name(&animal) -> String                   // borrows,
+    // dynamic class name
+```
+
+`is_a` is true for subclasses of the target and false for
+siblings; `downcast` to an intermediate class works.
+
+### Traits and interfaces
+
+- `implements T` is satisfied by `impl T for Class`, by an
+  impl inherited from an ancestor, or — for an abstract/sealed
+  class — by declaring each trait method `abstract` with a
+  matching signature and deferring to concrete subclasses,
+  which implement them with `override`. A concrete subclass
+  then satisfies trait bounds; the abstract class type itself
+  also satisfies them (every concrete instance implements the
+  methods).
+- A trait implemented for an ancestor satisfies subclass trait
+  bounds, and a trait method call dispatches dynamically to a
+  subclass override.
+- `interface` remains an alias form for `trait`.
+
+### Properties
+
+Computed properties (`get`/`set`) are virtual like methods:
+inherited, overridable with `override`, `final`, `abstract`,
+visibility-checked, and `super.prop` reads/writes the parent
+implementation directly. Getter/setter types must agree across
+the whole chain.
+
+### Imports, tools, self-host
+
+A parent class may live in an imported file; subclasses,
+overrides and dispatch work across files (sealed subclasses
+may not). `yevc fmt` prints extended classes faithfully and
+idempotently (impl-block modifiers are a metaprogramming form
+the formatter refuses, like `@derive`); `yevc doc` documents
+parent/implements/members; `yevc inspect` counts `classes`;
+the LSP reports class symbols (kind 5) with field/method/
+property children and completes the new keywords/builtins.
+AArch64 assembly emission works for dispatch programs through
+the same YIR (no device execution claim).
+
+The YEV-written self-host parser (`selfhost/parser.yev`)
+parses the full inheritance syntax into a structured form
+(`(extends Parent)`, `(implements T)`, `(member MODS NODE)`,
+`(abstract-fn ...)`, field defaults). The self-hosted checker
+and compiler reject inheritance with a clear subset diagnostic
+instead of miscompiling — executing inheritance in the
+self-hosted compiler is a named gap.
+
+## Diagnostics
+
+No new diagnostic codes. Frozen-code mapping: E001 invalid
+character (e.g. naming `$vtable`), E002 syntax/form (multiple
+parents, generic class, modifiers in trait impl), E101 unknown
+or duplicate name (unknown/struct/enum/trait parent, field
+shadowing/collisions), E102 type/inheritance rule (final,
+abstract obligation, override, cycle, sealed cross-file,
+container invariance, implicit/unrelated downcast, `super`
+misuse), E104 visibility (private/protected access, override
+narrowing), E201 moved value, E202 borrow conflict, E205
+metaprogramming (`@derive` on an extended/inheriting class).
+
+## Completeness criteria and classification
+
+Declared criteria for this track, each covered by
+`scripts/check_inheritance.py` (acceptance programs run native
+with exact stdout; rejection programs assert exact code and
+message fragment):
+
+1. Multi-level (3+) inheritance; override dispatch through base
+   value, `&Base`, `&mut Base`, and heterogeneous `List<Base>`.
+2. `super` method/field/property/associated bypass.
+3. Abstract instantiation rejected; abstract deferral across
+   levels; sealed same-file accepted / cross-file rejected;
+   final class/method/property enforced.
+4. Field inheritance, defaults, root-to-leaf initialization
+   order proven by side effects.
+5. Upcast in all positions + LUB inference; container
+   invariance; no implicit downcast.
+6. Interface/trait + inheritance together, including abstract
+   deferral and trait-method dispatch to overrides.
+7. Visibility private/protected/pub, widening vs narrowing.
+8. Override signature/receiver/async/by-value/associated rules;
+   cycles, self-extension, wrong-kind parents, collisions.
+9. Ownership/borrowing soundness around upcast and downcast.
+10. Checked `downcast`/`is_a`/`class_name` dynamic-type rules.
+11. Virtual/abstract/final properties.
+12. Plain-class compatibility, including extending a plain class.
+13. Imported parent across files.
+14. Formatter/doc/inspect/AArch64-emit basics; self-host parser
+    awareness + checker/compiler subset rejection.
+15. Outside-developer trial: `examples/inheritance.yev`
+    (shapes + employees) compiles and runs native.
+
+**Classification: complete by these declared criteria.**
+Chapter 9 and the language overall remain **partial** in the
+documents' full sense: 77 `std/` units, 0 of 31 spec chapters
+and 0 engines/libraries complete in the full sense (28 chapters
+partial, 3 documentary) — the counts do not change.
+
+## Named gaps
+
+- Generic classes and extending a generic class (E002).
+- `@derive` and other class annotations on extended/inheriting
+  classes (E205); plain-class derive is unchanged.
+- Constructors/destructors in the specification's full sense;
+  no `super(...)` constructor chaining (associated constructors
+  + field defaults are the mechanism).
+- Container covariance is intentionally absent (invariance).
+- No boxed trait-object type beyond class upcasting.
+- Compile-time reflection sees inherited fields only when the
+  whole chain is in the same file (existing reflection limit).
+- Runtime reflection is limited to `is_a`/`downcast`/
+  `class_name`; no general RTTI/metadata, no pattern-matching
+  downcast.
+- Covariant return types are not allowed (invariant override
+  signatures); async/by-value/associated methods cannot be
+  virtual.
+- Dispatch is closed-world class-id branching, not a
+  separately-compiled vtable ABI; separately compiled class
+  hierarchies are not supported.
+- Self-hosted checker/compiler do not execute inheritance
+  (parser awareness + subset rejection only).
+- Multiple class inheritance: absent by design (spec chapter 9).

@@ -1,0 +1,968 @@
+// SQLite writer test driver, driven by
+// scripts/check_sqlite_write.py which verifies every file
+// externally with Python's sqlite3 module.
+import "../../std/sqlite_write.yev";
+
+struct TestState {
+    checks: Int,
+    failures: Int
+}
+fn expect(st: &mut TestState, cond: Bool,
+          label: &String) -> Unit {
+    st.checks = st.checks + 1;
+    if !cond {
+        st.failures = st.failures + 1;
+        println("FAIL " + label.slice(0, label.len()));
+    }
+}
+fn expect_ok(st: &mut TestState, db: &SqliteWDb,
+             label: &String) -> Unit {
+    if !db.ok {
+        println("db error: " + db.error);
+    }
+    expect(st, db.ok, label);
+}
+fn finish(st: &TestState, label: &String) -> Int {
+    print(label.slice(0, label.len()));
+    print(" checks=");
+    print(st.checks);
+    print(" failures=");
+    println(st.failures);
+    if st.failures > 0 {
+        return 1;
+    }
+    return 0;
+}
+fn pad4(n: Int) -> String {
+    var text = to_string(n);
+    while text.len() < 4 {
+        text = "0" + text;
+    }
+    return text;
+}
+fn repeat_text(pattern: &String, count: Int) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < count {
+        pieces.push(pattern.slice(0, pattern.len()));
+        i = i + 1;
+    }
+    return sqlitew_join_pieces(pieces);
+}
+fn all_bytes() -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < 256 {
+        pieces.push(byte_string(i));
+        i = i + 1;
+    }
+    return sqlitew_join_pieces(pieces);
+}
+
+fn scenario_basic(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_create(path, 512);
+    expect_ok(st, &db, &"create");
+    var id = sqlitew_column(&"id", &"INTEGER");
+    id.primary_key = true;
+    id.autoincrement = true;
+    var name = sqlitew_column(&"name", &"TEXT");
+    name.not_null = true;
+    name.unique = true;
+    var score = sqlitew_column(&"score", &"REAL");
+    var data = sqlitew_column(&"data", &"BLOB");
+    var note = sqlitew_column(&"note", &"TEXT");
+    note.has_default = true;
+    note.default_value = sqlitew_text(&"hi");
+    var age = sqlitew_column(&"age", &"INTEGER");
+    age.has_default = true;
+    age.default_value = sqlitew_int(18);
+    expect(st, sqlitew_create_table(&mut db, &"users",
+        [id, name, score, data, note, age], []),
+        &"create users");
+    if db.error.len() > 0 { println(db.error); }
+    var r = sqlitew_insert(&mut db, &"users", [
+        sqlitew_null(), sqlitew_text(&"alice"),
+        sqlitew_real(2.5), sqlitew_blob(&"xy"),
+        sqlitew_text(&"first"), sqlitew_int(30)]);
+    expect(st, r.ok && r.rowid == 1, &"insert alice");
+    r = sqlitew_insert_cols(&mut db, &"users",
+        ["name", "score"],
+        [sqlitew_text(&"bob"), sqlitew_real(3.0)]);
+    expect(st, r.ok && r.rowid == 2, &"insert bob defaults");
+    r = sqlitew_insert(&mut db, &"users", [
+        sqlitew_int(10), sqlitew_text(&"carol"),
+        sqlitew_null(), sqlitew_null(), sqlitew_null(),
+        sqlitew_null()]);
+    expect(st, r.ok && r.rowid == 10, &"insert carol explicit");
+    r = sqlitew_insert_cols(&mut db, &"users", ["name"],
+        [sqlitew_text(&"dave")]);
+    expect(st, r.ok && r.rowid == 11, &"autoincrement after 10");
+    // Unique violation: statement fails, nothing changes.
+    r = sqlitew_insert_cols(&mut db, &"users", ["name"],
+        [sqlitew_text(&"alice")]);
+    expect(st, !r.ok, &"unique violation rejected");
+    println("unique_error " + r.error);
+    expect(st, sqlitew_count(&mut db, &"users") == 4,
+        &"count unchanged after unique violation");
+    // NOT NULL violation.
+    r = sqlitew_insert_cols(&mut db, &"users",
+        ["name", "score"],
+        [sqlitew_null(), sqlitew_real(1.0)]);
+    expect(st, !r.ok, &"not null violation rejected");
+    println("notnull_error " + r.error);
+    // Duplicate explicit PK.
+    r = sqlitew_insert(&mut db, &"users", [
+        sqlitew_int(10), sqlitew_text(&"erin"),
+        sqlitew_null(), sqlitew_null(), sqlitew_null(),
+        sqlitew_null()]);
+    expect(st, !r.ok, &"duplicate pk rejected");
+    // Index + update/delete paths.
+    expect(st, sqlitew_create_index(&mut db, &"idx_users_score",
+        &"users", [sqlitew_index_col(&"score")], false),
+        &"create index");
+    var u = sqlitew_update_where(&mut db, &"users",
+        &"name", DB_OP_EQ, sqlitew_text(&"bob"),
+        ["score", "age"],
+        [sqlitew_real(4.25), sqlitew_int(41)]);
+    expect(st, u.ok && u.changes == 1, &"update bob");
+    u = sqlitew_update_rowid(&mut db, &"users", 11,
+        ["name"], [sqlitew_text(&"david")]);
+    expect(st, u.ok && u.changes == 1, &"rename dave");
+    u = sqlitew_update_rowid(&mut db, &"users", 999,
+        ["name"], [sqlitew_text(&"nobody")]);
+    expect(st, u.ok && u.changes == 0, &"update missing row");
+    var d = sqlitew_delete_where(&mut db, &"users",
+        &"score", SQLITEW_OP_IS_NULL, sqlitew_null());
+    expect(st, d.ok && d.changes == 2, &"delete null scores");
+    expect(st, sqlitew_count(&mut db, &"users") == 2,
+        &"count after delete");
+    // user_version / application_id.
+    expect(st, sqlitew_set_user_version(&mut db, 7),
+        &"set user_version");
+    expect(st, sqlitew_set_application_id(&mut db, 12345),
+        &"set application_id");
+    expect(st, sqlitew_user_version(&db) == 7, &"get user_version");
+    // Read back through the writer handle.
+    let rows = sqlitew_rows(&mut db, &"users");
+    expect(st, rows.len() == 2, &"rows read back");
+    if rows.len() == 2 {
+        expect(st, &rows[0].record.values[1].s == &"alice",
+            &"first row alice");
+        expect(st, rows[0].record.values[0].i == 1,
+            &"ipk filled in");
+        expect(st, &rows[1].record.values[1].s == &"bob",
+            &"second row bob");
+    }
+    sqlitew_close(&mut db);
+    return finish(st, &"BASIC");
+}
+
+fn scenario_types(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_create(path, 1024);
+    expect_ok(st, &db, &"create types db");
+    expect(st, sqlitew_create_table(&mut db, &"vals", [
+        sqlitew_column(&"a", &"INTEGER"),
+        sqlitew_column(&"b", &"TEXT"),
+        sqlitew_column(&"c", &"REAL"),
+        sqlitew_column(&"d", &"NUMERIC"),
+        sqlitew_column(&"e", &"BLOB"),
+        sqlitew_column(&"f", &"")
+    ], []), &"create vals");
+    var rows: List<List<SqliteValue>> = [];
+    rows.push([sqlitew_text(&"123"), sqlitew_text(&"123"),
+        sqlitew_text(&"123"), sqlitew_text(&"123"),
+        sqlitew_text(&"123"), sqlitew_text(&"123")]);
+    rows.push([sqlitew_real(2.0), sqlitew_real(2.0),
+        sqlitew_int(2), sqlitew_real(2.0),
+        sqlitew_real(2.0), sqlitew_real(2.0)]);
+    rows.push([sqlitew_text(&"3.0e+5"), sqlitew_int(42),
+        sqlitew_text(&"42x"), sqlitew_text(&"3.5"),
+        sqlitew_text(&"x"), sqlitew_null()]);
+    rows.push([sqlitew_real(5.5), sqlitew_int(5),
+        sqlitew_real(5.5), sqlitew_text(&"007"),
+        sqlitew_blob(&byte_string(1)), sqlitew_real(1.0e30)]);
+    rows.push([sqlitew_text(&" 42 "), sqlitew_real(0.1),
+        sqlitew_text(&" 42 "), sqlitew_text(&"9223372036854775808"),
+        sqlitew_int(7), sqlitew_text(&"inf")]);
+    let r = sqlitew_insert_many(&mut db, &"vals", rows);
+    expect(st, r.ok && r.changes == 5, &"insert affinity rows");
+    if !r.ok { println(r.error); }
+    // Extremes.
+    var id = sqlitew_column(&"id", &"INTEGER");
+    id.primary_key = true;
+    expect(st, sqlitew_create_table(&mut db, &"ext", [
+        id, sqlitew_column(&"i", &"INTEGER"),
+        sqlitew_column(&"r", &"REAL"),
+        sqlitew_column(&"t", &"TEXT"),
+        sqlitew_column(&"b", &"BLOB")
+    ], []), &"create ext");
+    let ints = [0 - 9223372036854775807 - 1,
+        9223372036854775807, 0 - 1, 0, 1, 127, 128,
+        0 - 129, 32767, 32768, 8388607, 8388608,
+        2147483647, 2147483648, 140737488355327,
+        140737488355328];
+    var i = 0;
+    while i < ints.len() {
+        let rr = sqlitew_insert(&mut db, &"ext", [
+            sqlitew_null(), sqlitew_int(ints[i]),
+            sqlitew_null(), sqlitew_null(), sqlitew_null()]);
+        expect(st, rr.ok, &"insert extreme int");
+        i = i + 1;
+    }
+    let reals = [0.1, 0.0 - 0.0, 1.0 / 0.0, 0.0 - 1.0 / 0.0,
+        1.0e300, 5.0e-324, 2.5, 0.0 - 123456789.123456789];
+    i = 0;
+    while i < reals.len() {
+        let rr = sqlitew_insert(&mut db, &"ext", [
+            sqlitew_null(), sqlitew_null(),
+            sqlitew_real(reals[i]), sqlitew_null(),
+            sqlitew_null()]);
+        expect(st, rr.ok, &"insert extreme real");
+        i = i + 1;
+    }
+    // NaN becomes NULL.
+    var rr = sqlitew_insert(&mut db, &"ext", [
+        sqlitew_null(), sqlitew_null(),
+        sqlitew_real(0.0 / 0.0), sqlitew_null(),
+        sqlitew_null()]);
+    expect(st, rr.ok, &"insert nan");
+    // Text: Arabic, empty, embedded NUL. Blob: all bytes, empty.
+    rr = sqlitew_insert(&mut db, &"ext", [
+        sqlitew_null(), sqlitew_null(), sqlitew_null(),
+        sqlitew_text(&"مرحبا بالعالم"), sqlitew_blob(&all_bytes())]);
+    expect(st, rr.ok, &"insert arabic + all bytes blob");
+    let nul_text = "a" + byte_string(0) + "b";
+    rr = sqlitew_insert(&mut db, &"ext", [
+        sqlitew_null(), sqlitew_null(), sqlitew_null(),
+        sqlitew_text(&nul_text), sqlitew_blob(&"")]);
+    expect(st, rr.ok, &"insert nul text + empty blob");
+    rr = sqlitew_insert(&mut db, &"ext", [
+        sqlitew_null(), sqlitew_null(), sqlitew_null(),
+        sqlitew_text(&""), sqlitew_null()]);
+    expect(st, rr.ok, &"insert empty text");
+    sqlitew_close(&mut db);
+    return finish(st, &"TYPES");
+}
+
+fn scenario_big(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_create(path, 512);
+    expect_ok(st, &db, &"create big db");
+    var id = sqlitew_column(&"id", &"INTEGER");
+    id.primary_key = true;
+    expect(st, sqlitew_create_table(&mut db, &"t", [
+        id, sqlitew_column(&"v", &"TEXT"),
+        sqlitew_column(&"n", &"INTEGER")
+    ], []), &"create t");
+    expect(st, sqlitew_create_index(&mut db, &"idx_t_v", &"t",
+        [sqlitew_index_col(&"v")], false), &"create idx_t_v");
+    expect(st, sqlitew_begin(&mut db), &"begin bulk");
+    var i = 1;
+    var all_ok = true;
+    while i <= 2000 {
+        let r = sqlitew_insert(&mut db, &"t", [
+            sqlitew_int(i),
+            sqlitew_text(&("val-" + pad4(i))),
+            sqlitew_int(i * 3)]);
+        if !r.ok {
+            all_ok = false;
+            println(r.error);
+            i = 2001;
+        } else {
+            i = i + 1;
+        }
+    }
+    expect(st, all_ok, &"insert 2000 rows in txn");
+    expect(st, sqlitew_commit(&mut db), &"commit bulk");
+    print("pages_after_2000 ");
+    println(sqlitew_page_count(&db));
+    print("freelist_after_2000 ");
+    println(sqlitew_freelist_count(&db));
+    expect(st, sqlitew_count(&mut db, &"t") == 2000,
+        &"count 2000");
+    // Overflow rows: 20000-char text, 5000-byte blob-ish text.
+    let big_text = "A" + repeat_text(&"x", 19998) + "Z";
+    var r = sqlitew_insert(&mut db, &"t", [
+        sqlitew_int(5001), sqlitew_text(&big_text),
+        sqlitew_int(1)]);
+    expect(st, r.ok, &"insert overflow text");
+    let big2 = repeat_text(&"0123456789", 500);
+    r = sqlitew_insert(&mut db, &"t", [
+        sqlitew_int(5002), sqlitew_text(&big2),
+        sqlitew_int(2)]);
+    expect(st, r.ok, &"insert overflow text 2");
+    // Shrink one overflow row, delete the other.
+    var u = sqlitew_update_rowid(&mut db, &"t", 5001,
+        ["v"], [sqlitew_text(&"small")]);
+    expect(st, u.ok && u.changes == 1, &"shrink overflow row");
+    var d = sqlitew_delete_rowid(&mut db, &"t", 5002);
+    expect(st, d.ok && d.changes == 1, &"delete overflow row");
+    print("freelist_after_overflow_ops ");
+    println(sqlitew_freelist_count(&db));
+    // Delete half the rows (index entries incl. interior);
+    // the shrunken overflow row (n=1) matches too: 1000 rows.
+    d = sqlitew_delete_where(&mut db, &"t", &"n",
+        DB_OP_LT, sqlitew_int(3000));
+    expect(st, d.ok && d.changes == 1000, &"delete 1000 rows");
+    print("pages_after_delete ");
+    println(sqlitew_page_count(&db));
+    print("freelist_after_delete ");
+    println(sqlitew_freelist_count(&db));
+    // Re-insert: freelist pages must be reused.
+    expect(st, sqlitew_begin(&mut db), &"begin reinsert");
+    i = 1;
+    all_ok = true;
+    while i <= 999 {
+        let rr = sqlitew_insert(&mut db, &"t", [
+            sqlitew_int(i),
+            sqlitew_text(&("val-" + pad4(i))),
+            sqlitew_int(i * 3)]);
+        if !rr.ok {
+            all_ok = false;
+            println(rr.error);
+            i = 1000;
+        } else {
+            i = i + 1;
+        }
+    }
+    expect(st, all_ok, &"reinsert 999 rows");
+    expect(st, sqlitew_commit(&mut db), &"commit reinsert");
+    print("pages_after_reinsert ");
+    println(sqlitew_page_count(&db));
+    print("freelist_after_reinsert ");
+    println(sqlitew_freelist_count(&db));
+    expect(st, sqlitew_count(&mut db, &"t") == 2000,
+        &"count after reinsert");
+    sqlitew_close(&mut db);
+    return finish(st, &"BIG");
+}
+
+fn scenario_txn(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"open txn db");
+    let before = sqlitew_count(&mut db, &"t");
+    print("count_before ");
+    println(before);
+    expect(st, sqlitew_begin(&mut db), &"begin");
+    var r = sqlitew_insert(&mut db, &"t", [
+        sqlitew_int(9001), sqlitew_text(&"temp"),
+        sqlitew_int(1)]);
+    expect(st, r.ok, &"insert in txn");
+    expect(st, sqlitew_count(&mut db, &"t") == before + 1,
+        &"read your writes in txn");
+    expect(st, sqlitew_rollback(&mut db), &"rollback");
+    expect(st, sqlitew_count(&mut db, &"t") == before,
+        &"rollback discards");
+    // Savepoints.
+    expect(st, sqlitew_begin(&mut db), &"begin 2");
+    r = sqlitew_insert(&mut db, &"t", [
+        sqlitew_int(9002), sqlitew_text(&"keep"),
+        sqlitew_int(2)]);
+    expect(st, r.ok, &"insert keep");
+    expect(st, sqlitew_savepoint(&mut db, &"sp1"), &"savepoint");
+    r = sqlitew_insert(&mut db, &"t", [
+        sqlitew_int(9003), sqlitew_text(&"drop"),
+        sqlitew_int(3)]);
+    expect(st, r.ok, &"insert drop");
+    expect(st, sqlitew_rollback_to(&mut db, &"sp1"),
+        &"rollback to sp1");
+    expect(st, sqlitew_count(&mut db, &"t") == before + 1,
+        &"savepoint rollback partial");
+    expect(st, sqlitew_release(&mut db, &"sp1"), &"release sp1");
+    expect(st, sqlitew_commit(&mut db), &"commit");
+    expect(st, sqlitew_count(&mut db, &"t") == before + 1,
+        &"committed count");
+    sqlitew_close(&mut db);
+    return finish(st, &"TXN");
+}
+fn scenario_txn_rollback_only(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"open rollback db");
+    expect(st, sqlitew_begin(&mut db), &"begin");
+    var r = sqlitew_insert(&mut db, &"t", [
+        sqlitew_int(9100), sqlitew_text(&"ghost"),
+        sqlitew_int(9)]);
+    expect(st, r.ok, &"insert ghost");
+    expect(st, sqlitew_create_table(&mut db, &"ghost_table",
+        [sqlitew_column(&"x", &"TEXT")], []),
+        &"create ghost table in txn");
+    expect(st, sqlitew_rollback(&mut db), &"rollback");
+    sqlitew_close(&mut db);
+    return finish(st, &"TXN_ROLLBACK_ONLY");
+}
+fn scenario_crash_journal(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"open crash db");
+    expect(st, sqlitew_begin(&mut db), &"begin");
+    var r = sqlitew_insert(&mut db, &"t", [
+        sqlitew_int(9200), sqlitew_text(&"crashrow"),
+        sqlitew_int(1)]);
+    expect(st, r.ok, &"insert crashrow");
+    // Simulate a crash mid-commit: journal written, database
+    // file then torn. The next opener (SQLite or YEV) must
+    // recover the pre-commit state from the journal.
+    db.change_counter = db.change_counter + 1;
+    sqlitew_render_header(&mut db);
+    expect(st, sqlitew_write_rollback_journal(&mut db),
+        &"write journal");
+    // Tear page 1 (mid-commit crash): the journal holds its
+    // original image; untouched pages stay as they were.
+    var original = "";
+    match read_file(path) {
+        Ok(data) => { original = data; },
+        Err(message) => { println(message); }
+    };
+    let torn = "TORN-WRITE-GARBAGE!!"
+        + original.slice(20, original.len());
+    expect(st, write_file(path, &torn),
+        &"tear database file");
+    println("CRASH SIMULATED");
+    return finish(st, &"CRASH_JOURNAL");
+}
+fn scenario_recover_open(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"open recovers journal");
+    if db.ok {
+        print("recovered_count ");
+        println(sqlitew_count(&mut db, &"t"));
+        sqlitew_close(&mut db);
+    }
+    return finish(st, &"RECOVER_OPEN");
+}
+fn scenario_modify(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"open python db");
+    if !db.ok {
+        println(db.error);
+        return finish(st, &"MODIFY");
+    }
+    var r = sqlitew_insert(&mut db, &"users", [
+        sqlitew_null(), sqlitew_text(&"yev-added"),
+        sqlitew_real(9.5), sqlitew_blob(&"zz"),
+        sqlitew_null()]);
+    expect(st, r.ok, &"insert into python table");
+    if !r.ok { println(r.error); }
+    print("inserted_rowid ");
+    println(r.rowid);
+    var u = sqlitew_update_where(&mut db, &"users",
+        &"name", DB_OP_EQ, sqlitew_text(&"user-5"),
+        ["score"], [sqlitew_real(55.5)]);
+    expect(st, u.ok && u.changes == 1, &"update python row");
+    var d = sqlitew_delete_where(&mut db, &"users",
+        &"name", DB_OP_EQ, sqlitew_text(&"user-6"));
+    expect(st, d.ok && d.changes == 1, &"delete python row");
+    expect(st, sqlitew_create_table(&mut db, &"yev_table", [
+        sqlitew_column(&"k", &"TEXT"),
+        sqlitew_column(&"v", &"INTEGER")
+    ], []), &"create table in python db");
+    r = sqlitew_insert(&mut db, &"yev_table",
+        [sqlitew_text(&"answer"), sqlitew_int(42)]);
+    expect(st, r.ok, &"insert yev_table");
+    expect(st, sqlitew_create_index(&mut db, &"idx_yev_v",
+        &"yev_table", [sqlitew_index_col(&"v")], false),
+        &"create index in python db");
+    // Tables with semantics we do not implement: DML refused,
+    // objects preserved.
+    r = sqlitew_insert(&mut db, &"with_trigger",
+        [sqlitew_int(1), sqlitew_text(&"x")]);
+    expect(st, !r.ok, &"trigger table DML refused");
+    println("trigger_error " + r.error);
+    r = sqlitew_insert(&mut db, &"with_fk",
+        [sqlitew_int(1), sqlitew_int(1)]);
+    expect(st, !r.ok, &"fk table DML refused");
+    println("fk_error " + r.error);
+    r = sqlitew_insert(&mut db, &"with_check",
+        [sqlitew_int(5)]);
+    expect(st, !r.ok, &"check table DML refused");
+    println("check_error " + r.error);
+    r = sqlitew_insert(&mut db, &"without_rowid_t",
+        [sqlitew_text(&"a"), sqlitew_int(1)]);
+    expect(st, !r.ok, &"without rowid DML refused");
+    println("wor_error " + r.error);
+    r = sqlitew_insert(&mut db, &"with_expr_index",
+        [sqlitew_text(&"abc")]);
+    expect(st, !r.ok, &"expression index DML refused");
+    println("expr_error " + r.error);
+    sqlitew_close(&mut db);
+    return finish(st, &"MODIFY");
+}
+fn scenario_drop_vacuum(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect_ok(st, &db, &"open drop/vacuum db");
+    print("pages_before ");
+    println(sqlitew_page_count(&db));
+    print("freelist_before ");
+    println(sqlitew_freelist_count(&db));
+    expect(st, sqlitew_drop_index(&mut db, &"idx_t_v"),
+        &"drop index");
+    expect(st, !sqlitew_drop_index(&mut db, &"idx_t_v"),
+        &"drop missing index fails");
+    expect(st, sqlitew_vacuum(&mut db), &"vacuum");
+    if db.error.len() > 0 { println(db.error); }
+    print("pages_after_vacuum ");
+    println(sqlitew_page_count(&db));
+    print("freelist_after_vacuum ");
+    println(sqlitew_freelist_count(&db));
+    expect(st, sqlitew_freelist_count(&db) == 0,
+        &"vacuum clears freelist");
+    expect(st, sqlitew_drop_table(&mut db, &"t"), &"drop table");
+    expect(st, !sqlitew_drop_table(&mut db, &"t"),
+        &"drop missing table fails");
+    print("pages_after_drop ");
+    println(sqlitew_page_count(&db));
+    print("freelist_after_drop ");
+    println(sqlitew_freelist_count(&db));
+    sqlitew_close(&mut db);
+    return finish(st, &"DROP_VACUUM");
+}
+
+fn scenario_schema_variants(st: &mut TestState,
+                             path: &String) -> Int {
+    var db = sqlitew_create(path, 512);
+    expect_ok(st, &db, &"create variants db");
+    // Composite PK + column UNIQUE (autoindex order).
+    var a = sqlitew_column(&"a", &"TEXT");
+    a.unique = true;
+    expect(st, sqlitew_create_table(&mut db, &"comp", [
+        a, sqlitew_column(&"b", &"TEXT"),
+        sqlitew_column(&"c", &"TEXT"),
+        sqlitew_column(&"d", &"INTEGER")
+    ], ["b", "c"]), &"create composite pk table");
+    var r = sqlitew_insert(&mut db, &"comp", [
+        sqlitew_text(&"a1"), sqlitew_text(&"b1"),
+        sqlitew_text(&"c1"), sqlitew_int(1)]);
+    expect(st, r.ok, &"insert comp 1");
+    r = sqlitew_insert(&mut db, &"comp", [
+        sqlitew_text(&"a2"), sqlitew_text(&"b1"),
+        sqlitew_text(&"c1"), sqlitew_int(2)]);
+    expect(st, !r.ok, &"composite pk duplicate rejected");
+    r = sqlitew_insert(&mut db, &"comp", [
+        sqlitew_text(&"a1"), sqlitew_text(&"b2"),
+        sqlitew_text(&"c2"), sqlitew_int(3)]);
+    expect(st, !r.ok, &"column unique duplicate rejected");
+    // NULLs in composite PK / unique are allowed (SQLite
+    // legacy semantics for rowid tables).
+    r = sqlitew_insert(&mut db, &"comp", [
+        sqlitew_null(), sqlitew_null(), sqlitew_null(),
+        sqlitew_int(4)]);
+    expect(st, r.ok, &"null pk row 1");
+    r = sqlitew_insert(&mut db, &"comp", [
+        sqlitew_null(), sqlitew_null(), sqlitew_null(),
+        sqlitew_int(5)]);
+    expect(st, r.ok, &"null pk row 2");
+    // Text PRIMARY KEY (autoindex, not rowid alias).
+    var k = sqlitew_column(&"k", &"TEXT");
+    k.primary_key = true;
+    expect(st, sqlitew_create_table(&mut db, &"kv", [
+        k, sqlitew_column(&"v", &"TEXT")
+    ], []), &"create text pk table");
+    r = sqlitew_insert(&mut db, &"kv",
+        [sqlitew_text(&"x"), sqlitew_text(&"1")]);
+    expect(st, r.ok && r.rowid == 1, &"kv insert rowid 1");
+    r = sqlitew_insert(&mut db, &"kv",
+        [sqlitew_text(&"x"), sqlitew_text(&"2")]);
+    expect(st, !r.ok, &"text pk duplicate rejected");
+    // DESC + multi-column + NULLS FIRST index, NOCASE unique.
+    expect(st, sqlitew_create_table(&mut db, &"people", [
+        sqlitew_column(&"name", &"TEXT"),
+        sqlitew_column(&"city", &"TEXT"),
+        sqlitew_column(&"age", &"INTEGER")
+    ], []), &"create people");
+    var name_col = sqlitew_index_col(&"name");
+    name_col.collate = "NOCASE";
+    expect(st, sqlitew_create_index(&mut db, &"idx_people_name",
+        &"people", [name_col], true),
+        &"create nocase unique index");
+    var age_col = sqlitew_index_col(&"age");
+    age_col.desc = true;
+    expect(st, sqlitew_create_index(&mut db, &"idx_people_city_age",
+        &"people",
+        [sqlitew_index_col(&"city"), age_col], false),
+        &"create multi-col desc index");
+    var nulls_col = sqlitew_index_col(&"age");
+    nulls_col.nulls_first = 1;
+    expect(st, !sqlitew_create_index(&mut db,
+        &"idx_nulls_first", &"people", [nulls_col], false),
+        &"nulls first index rejected like SQLite");
+    r = sqlitew_insert(&mut db, &"people", [
+        sqlitew_text(&"Alice"), sqlitew_text(&"Cairo"),
+        sqlitew_int(30)]);
+    expect(st, r.ok, &"insert Alice");
+    r = sqlitew_insert(&mut db, &"people", [
+        sqlitew_text(&"aLICE"), sqlitew_text(&"Giza"),
+        sqlitew_int(25)]);
+    expect(st, !r.ok, &"nocase unique rejected");
+    println("nocase_error " + r.error);
+    var names = ["bob", "carol", "dave", "erin", "frank",
+        "grace", "heidi", "ivan", "judy", "karl"];
+    var i = 0;
+    while i < names.len() {
+        var age = sqlitew_int(20 + i);
+        if i % 3 == 0 {
+            age = sqlitew_null();
+        }
+        let rr = sqlitew_insert(&mut db, &"people", [
+            sqlitew_text(&names[i]),
+            sqlitew_text(&"Cairo"), age]);
+        expect(st, rr.ok, &"insert person");
+        i = i + 1;
+    }
+    // Weird quoted identifiers.
+    expect(st, sqlitew_create_table(&mut db, &"my table", [
+        sqlitew_column(&"select", &"TEXT"),
+        sqlitew_column(&"with\"quote", &"INTEGER")
+    ], []), &"create weird names table");
+    r = sqlitew_insert(&mut db, &"my table",
+        [sqlitew_text(&"v"), sqlitew_int(3)]);
+    expect(st, r.ok, &"insert weird names");
+    // Negative rowids + auto assignment + rowid pseudo-column.
+    expect(st, sqlitew_create_table(&mut db, &"neg", [
+        sqlitew_column(&"x", &"TEXT")
+    ], []), &"create neg");
+    r = sqlitew_insert_cols(&mut db, &"neg",
+        ["rowid", "x"],
+        [sqlitew_int(0 - 5), sqlitew_text(&"neg")]);
+    expect(st, r.ok && r.rowid == 0 - 5, &"negative rowid");
+    r = sqlitew_insert(&mut db, &"neg",
+        [sqlitew_text(&"next")]);
+    expect(st, r.ok && r.rowid == 0 - 4,
+        &"auto rowid after negative");
+    var d = sqlitew_delete_where(&mut db, &"neg",
+        &"x", DB_OP_NE, sqlitew_text(&"zzz"));
+    expect(st, d.ok && d.changes == 2, &"delete all neg");
+    r = sqlitew_insert(&mut db, &"neg",
+        [sqlitew_text(&"fresh")]);
+    expect(st, r.ok && r.rowid == 1,
+        &"auto rowid 1 after delete all");
+    // Defaults of every literal kind.
+    var dc1 = sqlitew_column(&"a", &"BLOB");
+    dc1.has_default = true;
+    dc1.default_value = sqlitew_blob(
+        &(byte_string(0) + byte_string(255)));
+    var dc2 = sqlitew_column(&"b", &"REAL");
+    dc2.has_default = true;
+    dc2.default_value = sqlitew_real(0.0 - 1.5);
+    var dc3 = sqlitew_column(&"c", &"TEXT");
+    dc3.has_default = true;
+    dc3.default_value = sqlitew_text(&"it's");
+    expect(st, sqlitew_create_table(&mut db, &"defaults_t",
+        [dc1, dc2, dc3], []), &"create defaults table");
+    r = sqlitew_insert_cols(&mut db, &"defaults_t",
+        [], []);
+    expect(st, r.ok, &"insert all defaults");
+    sqlitew_close(&mut db);
+    return finish(st, &"SCHEMA_VARIANTS");
+}
+
+fn scenario_errors(st: &mut TestState, path: &String) -> Int {
+    var db = sqlitew_create(path, 512);
+    expect_ok(st, &db, &"create errors db");
+    expect(st, sqlitew_create_table(&mut db, &"t", [
+        sqlitew_column(&"a", &"TEXT"),
+        sqlitew_column(&"b", &"INTEGER")
+    ], []), &"create t");
+    expect(st, !sqlitew_create_table(&mut db, &"t", [
+        sqlitew_column(&"a", &"TEXT")
+    ], []), &"duplicate table rejected");
+    expect(st, !sqlitew_create_table(&mut db, &"sqlite_evil", [
+        sqlitew_column(&"a", &"TEXT")
+    ], []), &"sqlite_ prefix rejected");
+    var r = sqlitew_insert(&mut db, &"missing",
+        [sqlitew_text(&"x")]);
+    expect(st, !r.ok, &"insert missing table rejected");
+    println("missing_error " + r.error);
+    r = sqlitew_insert(&mut db, &"t",
+        [sqlitew_text(&"only-one")]);
+    expect(st, !r.ok, &"wrong arity rejected");
+    println("arity_error " + r.error);
+    r = sqlitew_insert_cols(&mut db, &"t", ["nope"],
+        [sqlitew_int(1)]);
+    expect(st, !r.ok, &"unknown column rejected");
+    // insert_many atomicity.
+    expect(st, sqlitew_create_index(&mut db, &"idx_t_a", &"t",
+        [sqlitew_index_col(&"a")], true),
+        &"create unique index");
+    var rows: List<List<SqliteValue>> = [];
+    rows.push([sqlitew_text(&"one"), sqlitew_int(1)]);
+    rows.push([sqlitew_text(&"two"), sqlitew_int(2)]);
+    rows.push([sqlitew_text(&"one"), sqlitew_int(3)]);
+    r = sqlitew_insert_many(&mut db, &"t", rows);
+    expect(st, !r.ok, &"insert_many duplicate rejected");
+    expect(st, sqlitew_count(&mut db, &"t") == 0,
+        &"insert_many atomic");
+    // Autoindex cannot be dropped.
+    var u = sqlitew_column(&"u", &"TEXT");
+    u.unique = true;
+    expect(st, sqlitew_create_table(&mut db, &"ut", [u], []),
+        &"create ut");
+    expect(st, !sqlitew_drop_index(&mut db,
+        &"sqlite_autoindex_ut_1"), &"drop autoindex refused");
+    println("autoindex_error " + db.error);
+    // Bad page size / existing file.
+    var bad = sqlitew_create(&"/tmp/yev-sqlite-bad-pagesize.db",
+        1000);
+    expect(st, !bad.ok, &"bad page size rejected");
+    sqlitew_close(&mut db);
+    var again = sqlitew_create(path, 512);
+    expect(st, !again.ok, &"create over existing rejected");
+    return finish(st, &"ERRORS");
+}
+
+fn scenario_reader_back(st: &mut TestState,
+                         path: &String) -> Int {
+    // YEV reader (std/db.yev) over a YEV-written file.
+    var data = "";
+    match read_file(path) {
+        Ok(content) => { data = content; },
+        Err(e) => {
+            println("read failed: " + e);
+            expect(st, false, &"reader read file");
+            return finish(st, &"READER_BACK");
+        }
+    };
+    let header = sqlite_parse_header(&data);
+    expect(st, header.ok, &"reader header ok");
+    print("reader_page_size ");
+    println(header.page_size);
+    let schema = sqlite_schema_entries(&data);
+    print("reader_schema_entries ");
+    println(schema.len());
+    let root = sqlite_root_page(&data, &"users");
+    expect(st, root > 0, &"reader finds users root");
+    let rows = sqlite_table_rows(&data, root);
+    print("reader_users_rows ");
+    println(rows.len());
+    var ok_rows = 0;
+    var i = 0;
+    while i < rows.len() {
+        if rows[i].ok {
+            ok_rows = ok_rows + 1;
+        }
+        i = i + 1;
+    }
+    expect(st, ok_rows == rows.len(), &"reader rows all ok");
+    if rows.len() > 0 {
+        println("reader_first_name "
+            + rows[0].record.values[1].s);
+    }
+    return finish(st, &"READER_BACK");
+}
+
+fn scenario_wal_refusal(st: &mut TestState,
+                         path: &String) -> Int {
+    var db = sqlitew_open(path);
+    expect(st, !db.ok, &"WAL database refused");
+    println("wal_error " + db.error);
+    return finish(st, &"WAL_REFUSAL");
+}
+
+fn scenario_unit(st: &mut TestState) -> Int {
+    // Varint round-trips through the reader's decoder.
+    let varints = [0, 1, 127, 128, 300, 16383, 16384,
+        2097151, 268435455, 34359738367, 4398046511103,
+        562949953421311, 72057594037927935,
+        9223372036854775807, 0 - 1, 0 - 5,
+        0 - 9223372036854775807 - 1];
+    var i = 0;
+    while i < varints.len() {
+        let encoded = sqlitew_varint_bytes(varints[i]);
+        let decoded = sqlite_varint(&encoded, 0);
+        expect(st, decoded.ok && decoded.value == varints[i]
+            && decoded.length == encoded.len(),
+            &"varint roundtrip");
+        i = i + 1;
+    }
+    // Float64 BE round-trips through the reader's decoder.
+    let floats = [0.0, 0.0 - 0.0, 1.5, 0.0 - 2.25, 0.1,
+        1.0e300, 5.0e-324, 1.0 / 0.0, 0.0 - 1.0 / 0.0,
+        123456789.123456789];
+    i = 0;
+    while i < floats.len() {
+        let encoded = sqlitew_float64be_bytes(floats[i]);
+        let decoded = sqlite_float64be(&encoded, 0);
+        var same = decoded == floats[i];
+        if floats[i] == 0.0 {
+            same = (1.0 / decoded) == (1.0 / floats[i]);
+        }
+        expect(st, same, &"float64be roundtrip");
+        i = i + 1;
+    }
+    // Float-to-text matches SQLite %!.15g on known values.
+    expect(st, sqlitew_float_to_text(2.0) == "2.0",
+        &"float text 2.0");
+    expect(st, sqlitew_float_to_text(0.1) == "0.1",
+        &"float text 0.1");
+    expect(st, sqlitew_float_to_text(1.0e20) == "1.0e+20",
+        &"float text 1e20");
+    expect(st, sqlitew_float_to_text(1.0e14)
+        == "100000000000000.0", &"float text 1e14");
+    expect(st, sqlitew_float_to_text(1.0e15) == "1.0e+15",
+        &"float text 1e15");
+    expect(st, sqlitew_float_to_text(123456789.123456789)
+        == "123456789.123457", &"float text long");
+    expect(st, sqlitew_float_to_text(1.0e-5) == "1.0e-05",
+        &"float text 1e-5");
+    expect(st, sqlitew_float_to_text(0.0001) == "0.0001",
+        &"float text 0.0001");
+    expect(st, sqlitew_float_to_text(0.0 - 0.0) == "0.0",
+        &"float text -0.0");
+    expect(st, sqlitew_float_to_text(2.5) == "2.5",
+        &"float text 2.5");
+    // Exact decimal -> binary64 conversion (correctly
+    // rounded like SQLite, incl. subnormal/overflow edges).
+    expect(st, sqlitew_parse_number_text(
+        &"9223372036854775808").float_value
+        == 9223372036854775808.0, &"parse 2^63 exact");
+    expect(st, sqlitew_parse_number_text(&"0.1").float_value
+        == 0.1, &"parse 0.1 exact");
+    expect(st, sqlitew_parse_number_text(
+        &"1.7976931348623157e308").float_value
+        == 1.7976931348623157e308, &"parse max double");
+    expect(st, sqlitew_parse_number_text(
+        &"1.7976931348623159e308").float_value
+        == 1.0 / 0.0, &"parse overflow to inf");
+    expect(st, sqlitew_parse_number_text(&"5e-324").float_value
+        == 5.0e-324, &"parse min subnormal");
+    expect(st, sqlitew_parse_number_text(
+        &"2.4703282292062327e-324").float_value == 0.0,
+        &"parse below half subnormal rounds to zero");
+    expect(st, sqlitew_parse_number_text(
+        &"2.2250738585072014e-308").float_value
+        == 2.2250738585072014e-308, &"parse min normal");
+    expect(st, sqlitew_parse_number_text(
+        &"0.30000000000000004").float_value
+        == 0.30000000000000004, &"parse long decimal exact");
+    // Record encode -> reader decode.
+    var values: List<SqliteValue> = [];
+    values.push(sqlitew_null());
+    values.push(sqlitew_int(0 - 1234567890123));
+    values.push(sqlitew_real(3.25));
+    values.push(sqlitew_text(&"héllo"));
+    values.push(sqlitew_blob(&all_bytes()));
+    values.push(sqlitew_int(1));
+    values.push(sqlitew_int(0));
+    let payload = sqlitew_encode_record(&values);
+    let record = sqlite_parse_record(&payload, 0, payload.len());
+    expect(st, record.ok && record.values.len() == 7,
+        &"record roundtrip shape");
+    if record.ok && record.values.len() == 7 {
+        expect(st, record.values[1].i == 0 - 1234567890123,
+            &"record int value");
+        expect(st, record.values[2].f == 3.25,
+            &"record float value");
+        expect(st, &record.values[3].s == &"héllo",
+            &"record text value");
+        expect(st, record.values[4].s.len() == 256,
+            &"record blob length");
+        expect(st, record.serial_types[5] == 9
+            && record.serial_types[6] == 8,
+            &"serial types for 1 and 0");
+    }
+    // CREATE TABLE parsing variants.
+    let sql1 = "CREATE TABLE \"t\" (\"id\" INTEGER PRIMARY KEY "
+        + "AUTOINCREMENT, name VARCHAR(10) NOT NULL UNIQUE "
+        + "COLLATE NOCASE DEFAULT 'x', amount DECIMAL(10,2) "
+        + "DEFAULT -1.5, data BLOB DEFAULT X'00ff', "
+        + "created TEXT DEFAULT CURRENT_TIMESTAMP, "
+        + "CHECK (amount > 0))";
+    let parsed = sqlitew_parse_create_table(&sql1, 2);
+    expect(st, parsed.ok, &"parse create table variant");
+    if parsed.ok {
+        expect(st, parsed.ipk_index == 0, &"parsed ipk");
+        expect(st, parsed.columns.len() == 5,
+            &"parsed column count");
+        expect(st, parsed.has_check, &"parsed check flag");
+        expect(st, parsed.autoindexes.len() == 1,
+            &"parsed autoindex count");
+        expect(st, &parsed.columns[1].collate == &"NOCASE",
+            &"parsed collate");
+        expect(st, parsed.columns[4].default_expr.len() > 0,
+            &"parsed default expr");
+    }
+    let parsed2 = sqlitew_parse_create_table(
+        &"CREATE TABLE w (a INTEGER PRIMARY KEY DESC, b TEXT)",
+        2);
+    expect(st, parsed2.ok && parsed2.ipk_index == 0 - 1
+        && parsed2.autoindexes.len() == 1,
+        &"integer pk desc is not rowid alias");
+    let sql3 = "CREATE TABLE g (a INT, b INT GENERATED ALWAYS AS "
+        + "(a + 1) STORED, c INT REFERENCES other(id) "
+        + "ON DELETE CASCADE)";
+    let parsed3 = sqlitew_parse_create_table(&sql3, 2);
+    expect(st, parsed3.ok && parsed3.has_generated
+        && parsed3.has_fk, &"parsed generated + fk flags");
+    // Value ordering.
+    expect(st, sqlitew_value_compare(&sqlitew_null(),
+        &sqlitew_int(0 - 5), &"BINARY") < 0, &"null < int");
+    expect(st, sqlitew_value_compare(&sqlitew_int(2),
+        &sqlitew_real(2.0), &"BINARY") == 0, &"int == real");
+    expect(st, sqlitew_value_compare(
+        &sqlitew_int(9223372036854775807),
+        &sqlitew_real(9223372036854775808.0), &"BINARY") < 0,
+        &"i64 max < 2^63 real");
+    expect(st, sqlitew_value_compare(&sqlitew_text(&"z"),
+        &sqlitew_blob(&"a"), &"BINARY") < 0, &"text < blob");
+    expect(st, sqlitew_value_compare(&sqlitew_text(&"abc"),
+        &sqlitew_text(&"ABC"), &"NOCASE") == 0,
+        &"nocase equal");
+    expect(st, sqlitew_value_compare(&sqlitew_text(&"abc  "),
+        &sqlitew_text(&"abc"), &"RTRIM") == 0,
+        &"rtrim equal");
+    return finish(st, &"UNIT");
+}
+
+fn main() -> Int {
+    if arg_count() < 2 {
+        println("usage: sqlite_write_test <scenario> [path]");
+        return 2;
+    }
+    var st = TestState { checks: 0, failures: 0 };
+    let scenario = arg(1);
+    var path = "";
+    if arg_count() >= 3 {
+        path = arg(2);
+    }
+    if scenario == "basic" {
+        return scenario_basic(&mut st, &path);
+    }
+    if scenario == "types" {
+        return scenario_types(&mut st, &path);
+    }
+    if scenario == "big" {
+        return scenario_big(&mut st, &path);
+    }
+    if scenario == "txn" {
+        return scenario_txn(&mut st, &path);
+    }
+    if scenario == "txn_rollback_only" {
+        return scenario_txn_rollback_only(&mut st, &path);
+    }
+    if scenario == "crash_journal" {
+        return scenario_crash_journal(&mut st, &path);
+    }
+    if scenario == "recover_open" {
+        return scenario_recover_open(&mut st, &path);
+    }
+    if scenario == "modify" {
+        return scenario_modify(&mut st, &path);
+    }
+    if scenario == "drop_vacuum" {
+        return scenario_drop_vacuum(&mut st, &path);
+    }
+    if scenario == "schema_variants" {
+        return scenario_schema_variants(&mut st, &path);
+    }
+    if scenario == "errors" {
+        return scenario_errors(&mut st, &path);
+    }
+    if scenario == "reader_back" {
+        return scenario_reader_back(&mut st, &path);
+    }
+    if scenario == "wal_refusal" {
+        return scenario_wal_refusal(&mut st, &path);
+    }
+    if scenario == "unit" {
+        return scenario_unit(&mut st);
+    }
+    println("unknown scenario: " + scenario);
+    return 2;
+}

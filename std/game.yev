@@ -780,3 +780,2005 @@ fn game_line_of_sight(grid: &List<Int>, width: Int, height: Int,
     }
     return true;
 }
+
+// ---- wave4: physics response, steering, tilemap, weighted
+// pathfinding, camera, timing, persistence, broadphase
+// (docs/WAVE4_ENGINES.md) ----
+//
+// The core above moves entities and reports overlaps; a game
+// also needs the response (separation + impulse, swept tests so
+// fast entities do not tunnel), steering behaviours for NPCs,
+// tile-grid movement and raycasts, weighted/diagonal
+// pathfinding with flow fields, a camera, animation timing,
+// easing, save/load, and a broadphase whose pairs match the
+// brute-force ones. All deterministic; no rendering or input
+// (those stay with std/gfx.yev and the application).
+
+const GAME_PI: Float = 3.141592653589793;
+
+fn game_abs(x: Float) -> Float {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    return x;
+}
+fn game_is_nan(x: Float) -> Bool {
+    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+}
+fn game_clamp(x: Float, lo: Float, hi: Float) -> Float {
+    if game_is_nan(x) {
+        return x;
+    }
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+fn game_floor_int(x: Float) -> Int {
+    let i = toInt(x);
+    if toFloat(i) > x {
+        return i - 1;
+    }
+    return i;
+}
+fn game_sqrt(x: Float) -> Float {
+    if game_is_nan(x) {
+        return x;
+    }
+    if x < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 || x * 2.0 == x {
+        return x;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 20 {
+        let next = (guess + y / guess) / 2.0;
+        if next == guess {
+            i = 20;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return guess * scale;
+}
+fn game_reduce_angle(x: Float) -> Float {
+    let two_pi = 2.0 * GAME_PI;
+    var r = x;
+    if game_abs(r) > GAME_PI {
+        let turns = toFloat(toInt(r / two_pi));
+        r = r - turns * two_pi;
+        if r > GAME_PI {
+            r = r - two_pi;
+        }
+        if r < 0.0 - GAME_PI {
+            r = r + two_pi;
+        }
+    }
+    return r;
+}
+fn game_sin(x: Float) -> Float {
+    if game_is_nan(x) {
+        return x;
+    }
+    var r = game_reduce_angle(x);
+    var sign: Float = 1.0;
+    if r > GAME_PI / 2.0 {
+        r = GAME_PI - r;
+    } else if r < 0.0 - GAME_PI / 2.0 {
+        // sin(r) == sin(-pi - r) on [-pi, -pi/2): no sign flip.
+        // (Wave 4 fix: a sign flip here made sin/cos wrong for
+        // angles below -90 degrees, e.g. cos(179 degrees).)
+        r = 0.0 - GAME_PI - r;
+    }
+    let r2 = r * r;
+    var term = r;
+    var sum = r;
+    var n = 1;
+    while n <= 10 {
+        term = 0.0 - term * r2 / toFloat((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sign * sum;
+}
+fn game_cos(x: Float) -> Float {
+    return game_sin(x + GAME_PI / 2.0);
+}
+fn game_atan(x: Float) -> Float {
+    if game_is_nan(x) {
+        return x;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    var sign: Float = 1.0;
+    var v = x;
+    if v < 0.0 {
+        sign = 0.0 - 1.0;
+        v = 0.0 - v;
+    }
+    var flipped = false;
+    if v > 1.0 {
+        v = 1.0 / v;
+        flipped = true;
+    }
+    var doublings = 0;
+    while doublings < 2 {
+        v = v / (1.0 + game_sqrt(1.0 + v * v));
+        doublings = doublings + 1;
+    }
+    let v2 = v * v;
+    var term = v;
+    var sum = v;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * v2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    var result = sum * 4.0;
+    if flipped {
+        result = GAME_PI / 2.0 - result;
+    }
+    return sign * result;
+}
+fn game_atan2(y: Float, x: Float) -> Float {
+    if game_is_nan(y) || game_is_nan(x) {
+        return 0.0 / 0.0;
+    }
+    if x > 0.0 {
+        return game_atan(y / x);
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return game_atan(y / x) + GAME_PI;
+        }
+        return game_atan(y / x) - GAME_PI;
+    }
+    if y > 0.0 {
+        return GAME_PI / 2.0;
+    }
+    if y < 0.0 {
+        return 0.0 - GAME_PI / 2.0;
+    }
+    return 0.0;
+}
+
+// ---- vectors ----
+
+struct GameVec {
+    x: Float,
+    y: Float
+}
+fn game_vec(x: Float, y: Float) -> GameVec {
+    return GameVec { x: x, y: y };
+}
+fn game_vec_add(a: &GameVec, b: &GameVec) -> GameVec {
+    return GameVec { x: a.x + b.x, y: a.y + b.y };
+}
+fn game_vec_sub(a: &GameVec, b: &GameVec) -> GameVec {
+    return GameVec { x: a.x - b.x, y: a.y - b.y };
+}
+fn game_vec_scale(a: &GameVec, s: Float) -> GameVec {
+    return GameVec { x: a.x * s, y: a.y * s };
+}
+fn game_vec_dot(a: &GameVec, b: &GameVec) -> Float {
+    return a.x * b.x + a.y * b.y;
+}
+fn game_vec_length_sq(a: &GameVec) -> Float {
+    return a.x * a.x + a.y * a.y;
+}
+fn game_vec_length(a: &GameVec) -> Float {
+    return game_sqrt(game_vec_length_sq(a));
+}
+// Unit vector in the same direction; the zero vector stays zero
+// (never NaN), so steering code needs no special case.
+fn game_vec_normalized(a: &GameVec) -> GameVec {
+    let length = game_vec_length(a);
+    if length == 0.0 || game_is_nan(length) {
+        return GameVec { x: 0.0, y: 0.0 };
+    }
+    return GameVec { x: a.x / length, y: a.y / length };
+}
+fn game_vec_clamp_length(a: &GameVec, max_length: Float) -> GameVec {
+    if max_length < 0.0 {
+        return GameVec { x: 0.0, y: 0.0 };
+    }
+    let length = game_vec_length(a);
+    if length <= max_length || length == 0.0 {
+        return GameVec { x: a.x, y: a.y };
+    }
+    let s = max_length / length;
+    return GameVec { x: a.x * s, y: a.y * s };
+}
+fn game_vec_distance(a: &GameVec, b: &GameVec) -> Float {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    return game_sqrt(dx * dx + dy * dy);
+}
+// Direction of a vector in degrees, 0 = +x axis, increasing
+// toward +y (screen convention, y down). Zero vector gives 0.
+fn game_vec_angle_deg(a: &GameVec) -> Float {
+    return game_atan2(a.y, a.x) * 180.0 / GAME_PI;
+}
+fn game_vec_from_angle_deg(degrees: Float, length: Float) -> GameVec {
+    let rad = degrees * GAME_PI / 180.0;
+    return GameVec {
+        x: game_cos(rad) * length, y: game_sin(rad) * length
+    };
+}
+fn game_entity_center(e: &GameEntity) -> GameVec {
+    return GameVec { x: game_center_x(e), y: game_center_y(e) };
+}
+fn game_entity_velocity(e: &GameEntity) -> GameVec {
+    return GameVec { x: e.vx, y: e.vy };
+}
+
+// ---- physics response ----
+
+// Minimum translation vector that moves `a` out of `b` (zero
+// when they do not overlap). The axis of least penetration
+// wins; direction points from b's centre toward a's.
+fn game_aabb_penetration(a: &GameEntity, b: &GameEntity) -> GameVec {
+    if !game_aabb_overlap(a, b) {
+        return GameVec { x: 0.0, y: 0.0 };
+    }
+    let overlap_x = game_clamp(
+        (a.w + b.w) / 2.0
+            - game_abs(game_center_x(a) - game_center_x(b)),
+        0.0, 1.0 / 0.0);
+    let overlap_y = game_clamp(
+        (a.h + b.h) / 2.0
+            - game_abs(game_center_y(a) - game_center_y(b)),
+        0.0, 1.0 / 0.0);
+    if overlap_x < overlap_y {
+        var sign: Float = 1.0;
+        if game_center_x(a) < game_center_x(b) {
+            sign = 0.0 - 1.0;
+        }
+        return GameVec { x: sign * overlap_x, y: 0.0 };
+    }
+    var sign_y: Float = 1.0;
+    if game_center_y(a) < game_center_y(b) {
+        sign_y = 0.0 - 1.0;
+    }
+    return GameVec { x: 0.0, y: sign_y * overlap_y };
+}
+fn game_entity_mass(e: &GameEntity) -> Float {
+    let area = e.w * e.h;
+    if area <= 0.0 || game_is_nan(area) {
+        return 1.0;
+    }
+    return area;
+}
+// Resolve every overlapping alive pair once: positional
+// separation along the MTV (split by inverse mass) plus an
+// impulse with the given restitution (clamped to [0, 1]).
+// Walls (GAME_KIND_WALL) are immovable. Mass is the entity's
+// area (point entities mass 1), so equal-sized entities behave
+// like equal masses: head-on elastic collisions exchange
+// velocities and conserve momentum/energy. Returns how many
+// pairs were resolved. Call after game_step each tick; repeat
+// calls settle stacks progressively.
+fn game_resolve_collisions(world: &mut GameWorld,
+                           restitution: Float) -> Int {
+    let e_rest = game_clamp(restitution, 0.0, 1.0);
+    var resolved = 0;
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            var j = i + 1;
+            while j < world.entities.len() {
+                if world.entities[j].alive
+                    && game_aabb_overlap(&world.entities[i],
+                                         &world.entities[j]) {
+                    let mtv = game_aabb_penetration(
+                        &world.entities[i], &world.entities[j]);
+                    let depth = game_vec_length(&mtv);
+                    if depth > 0.0 {
+                        let normal = game_vec_normalized(&mtv);
+                        let wall_i = world.entities[i].kind
+                            == GAME_KIND_WALL;
+                        let wall_j = world.entities[j].kind
+                            == GAME_KIND_WALL;
+                        var inv_i: Float = 0.0;
+                        var inv_j: Float = 0.0;
+                        if !wall_i {
+                            inv_i = 1.0
+                                / game_entity_mass(
+                                    &world.entities[i]);
+                        }
+                        if !wall_j {
+                            inv_j = 1.0
+                                / game_entity_mass(
+                                    &world.entities[j]);
+                        }
+                        let inv_total = inv_i + inv_j;
+                        if inv_total > 0.0 {
+                            let share_i = depth * inv_i / inv_total;
+                            let share_j = depth * inv_j / inv_total;
+                            world.entities[i].x
+                                = world.entities[i].x
+                                + normal.x * share_i;
+                            world.entities[i].y
+                                = world.entities[i].y
+                                + normal.y * share_i;
+                            world.entities[j].x
+                                = world.entities[j].x
+                                - normal.x * share_j;
+                            world.entities[j].y
+                                = world.entities[j].y
+                                - normal.y * share_j;
+                            let rvx = world.entities[i].vx
+                                - world.entities[j].vx;
+                            let rvy = world.entities[i].vy
+                                - world.entities[j].vy;
+                            let vn = rvx * normal.x
+                                + rvy * normal.y;
+                            if vn < 0.0 {
+                                let impulse = 0.0
+                                    - (1.0 + e_rest) * vn
+                                    / inv_total;
+                                world.entities[i].vx
+                                    = world.entities[i].vx
+                                    + impulse * inv_i * normal.x;
+                                world.entities[i].vy
+                                    = world.entities[i].vy
+                                    + impulse * inv_i * normal.y;
+                                world.entities[j].vx
+                                    = world.entities[j].vx
+                                    - impulse * inv_j * normal.x;
+                                world.entities[j].vy
+                                    = world.entities[j].vy
+                                    - impulse * inv_j * normal.y;
+                            }
+                            resolved = resolved + 1;
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return resolved;
+}
+
+struct GameSweep {
+    hit: Bool,
+    toi: Float,
+    normal_x: Float,
+    normal_y: Float
+}
+// Swept AABB: does `mover`, displaced by (dx, dy), hit
+// `target`, and at what fraction toi in [0, 1] of the
+// displacement? The normal is the unit axis pointing back
+// toward the mover. Already-overlapping boxes hit at toi 0
+// with the MTV axis as normal. This is the anti-tunnelling
+// test for fast projectiles.
+fn game_swept_aabb(mover: &GameEntity, dx: Float, dy: Float,
+                   target: &GameEntity) -> GameSweep {
+    let miss = GameSweep {
+        hit: false, toi: 1.0, normal_x: 0.0, normal_y: 0.0
+    };
+    if game_is_nan(dx) || game_is_nan(dy) {
+        return miss;
+    }
+    if game_aabb_overlap(mover, target) {
+        let mtv = game_aabb_penetration(mover, target);
+        let normal = game_vec_normalized(&mtv);
+        return GameSweep {
+            hit: true, toi: 0.0,
+            normal_x: normal.x, normal_y: normal.y
+        };
+    }
+    // Slab test: shrink the mover to its top-left point and
+    // grow the target by the mover's size.
+    let min_x = target.x - mover.w;
+    let max_x = target.x + target.w;
+    let min_y = target.y - mover.h;
+    let max_y = target.y + target.h;
+    var t_enter: Float = 0.0;
+    var t_exit: Float = 1.0;
+    var normal_x: Float = 0.0;
+    var normal_y: Float = 0.0;
+    if dx == 0.0 {
+        if mover.x <= min_x || mover.x >= max_x {
+            return miss;
+        }
+    } else {
+        var t1 = (min_x - mover.x) / dx;
+        var t2 = (max_x - mover.x) / dx;
+        var sign: Float = 0.0 - 1.0;
+        if t1 > t2 {
+            let swap = t1;
+            t1 = t2;
+            t2 = swap;
+            sign = 1.0;
+        }
+        if t1 > t_enter {
+            t_enter = t1;
+            normal_x = sign;
+            normal_y = 0.0;
+        }
+        if t2 < t_exit {
+            t_exit = t2;
+        }
+        if t_enter > t_exit {
+            return miss;
+        }
+    }
+    if dy == 0.0 {
+        if mover.y <= min_y || mover.y >= max_y {
+            return miss;
+        }
+    } else {
+        var t1 = (min_y - mover.y) / dy;
+        var t2 = (max_y - mover.y) / dy;
+        var sign: Float = 0.0 - 1.0;
+        if t1 > t2 {
+            let swap = t1;
+            t1 = t2;
+            t2 = swap;
+            sign = 1.0;
+        }
+        if t1 > t_enter {
+            t_enter = t1;
+            normal_x = 0.0;
+            normal_y = sign;
+        }
+        if t2 < t_exit {
+            t_exit = t2;
+        }
+        if t_enter > t_exit {
+            return miss;
+        }
+    }
+    if t_enter < 0.0 || t_enter > 1.0 {
+        return miss;
+    }
+    return GameSweep {
+        hit: true, toi: t_enter,
+        normal_x: normal_x, normal_y: normal_y
+    };
+}
+
+// ---- steering behaviours (Reynolds) ----
+// Each returns a steering force (desired velocity minus current
+// velocity, clamped to max_force) to add to the entity's
+// velocity (scaled by dt / mass as the game prefers).
+
+fn game_steer_toward(pos: &GameVec, vel: &GameVec,
+                     desired: &GameVec,
+                     max_force: Float) -> GameVec {
+    let steer = game_vec_sub(desired, vel);
+    return game_vec_clamp_length(&steer, max_force);
+}
+fn game_steer_seek(pos: &GameVec, vel: &GameVec,
+                   target: &GameVec, max_speed: Float,
+                   max_force: Float) -> GameVec {
+    let to_target = game_vec_sub(target, pos);
+    let desired = game_vec_scale(
+        &game_vec_normalized(&to_target), max_speed);
+    return game_steer_toward(pos, vel, &desired, max_force);
+}
+fn game_steer_flee(pos: &GameVec, vel: &GameVec,
+                   threat: &GameVec, max_speed: Float,
+                   max_force: Float,
+                   panic_radius: Float) -> GameVec {
+    let away = game_vec_sub(pos, threat);
+    if panic_radius > 0.0
+        && game_vec_length(&away) > panic_radius {
+        return GameVec { x: 0.0, y: 0.0 };
+    }
+    let desired = game_vec_scale(
+        &game_vec_normalized(&away), max_speed);
+    return game_steer_toward(pos, vel, &desired, max_force);
+}
+// Seek that eases off inside slow_radius so the entity stops
+// on the target instead of orbiting it.
+fn game_steer_arrive(pos: &GameVec, vel: &GameVec,
+                     target: &GameVec, max_speed: Float,
+                     max_force: Float,
+                     slow_radius: Float) -> GameVec {
+    let to_target = game_vec_sub(target, pos);
+    let distance = game_vec_length(&to_target);
+    var speed = max_speed;
+    if slow_radius > 0.0 && distance < slow_radius {
+        speed = max_speed * distance / slow_radius;
+    }
+    let desired = game_vec_scale(
+        &game_vec_normalized(&to_target), speed);
+    return game_steer_toward(pos, vel, &desired, max_force);
+}
+fn game_steer_pursue(pos: &GameVec, vel: &GameVec,
+                     target_pos: &GameVec,
+                     target_vel: &GameVec, max_speed: Float,
+                     max_force: Float) -> GameVec {
+    let distance = game_vec_distance(pos, target_pos);
+    var look_ahead: Float = 0.0;
+    if max_speed > 0.0 {
+        look_ahead = distance / max_speed;
+    }
+    let predicted = game_vec_add(target_pos,
+        &game_vec_scale(target_vel, look_ahead));
+    return game_steer_seek(pos, vel, &predicted,
+        max_speed, max_force);
+}
+fn game_steer_evade(pos: &GameVec, vel: &GameVec,
+                    threat_pos: &GameVec,
+                    threat_vel: &GameVec, max_speed: Float,
+                    max_force: Float,
+                    panic_radius: Float) -> GameVec {
+    let distance = game_vec_distance(pos, threat_pos);
+    var look_ahead: Float = 0.0;
+    if max_speed > 0.0 {
+        look_ahead = distance / max_speed;
+    }
+    let predicted = game_vec_add(threat_pos,
+        &game_vec_scale(threat_vel, look_ahead));
+    return game_steer_flee(pos, vel, &predicted,
+        max_speed, max_force, panic_radius);
+}
+// Wander: a target on a circle ahead of the entity at a
+// deterministic random angle (world PRNG, so replays match).
+fn game_steer_wander(world: &mut GameWorld, pos: &GameVec,
+                     vel: &GameVec, max_speed: Float,
+                     max_force: Float, circle_distance: Float,
+                     circle_radius: Float) -> GameVec {
+    let heading = game_vec_normalized(vel);
+    let centre = game_vec_add(pos,
+        &game_vec_scale(&heading, circle_distance));
+    let angle = game_rand_float(world) * 360.0;
+    let offset = game_vec_from_angle_deg(angle, circle_radius);
+    let target = game_vec_add(&centre, &offset);
+    return game_steer_seek(pos, vel, &target,
+        max_speed, max_force);
+}
+// Boids flocking for one entity: weighted separation +
+// alignment + cohesion over alive neighbours within
+// perception_radius (centre distance). Weights are typically
+// separation > alignment/cohesion (e.g. 1.5 / 1.0 / 1.0).
+fn game_boids(world: &GameWorld, id: Int,
+              perception_radius: Float,
+              separation_weight: Float,
+              alignment_weight: Float,
+              cohesion_weight: Float, max_speed: Float,
+              max_force: Float) -> GameVec {
+    let zero = GameVec { x: 0.0, y: 0.0 };
+    let at = game_index_of(world, id);
+    if at < 0 || !world.entities[at].alive
+        || perception_radius <= 0.0 {
+        return zero;
+    }
+    let pos = game_entity_center(&world.entities[at]);
+    let vel = game_entity_velocity(&world.entities[at]);
+    var separation = GameVec { x: 0.0, y: 0.0 };
+    var alignment = GameVec { x: 0.0, y: 0.0 };
+    var cohesion = GameVec { x: 0.0, y: 0.0 };
+    var neighbours = 0;
+    var i = 0;
+    while i < world.entities.len() {
+        if i != at && world.entities[i].alive {
+            let other = game_entity_center(&world.entities[i]);
+            let diff = game_vec_sub(&pos, &other);
+            let distance = game_vec_length(&diff);
+            if distance > 0.0 && distance <= perception_radius {
+                separation = game_vec_add(&separation,
+                    &game_vec_scale(&diff,
+                        1.0 / (distance * distance)));
+                alignment = game_vec_add(&alignment,
+                    &game_entity_velocity(&world.entities[i]));
+                cohesion = game_vec_add(&cohesion, &other);
+                neighbours = neighbours + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if neighbours == 0 {
+        return zero;
+    }
+    let count = toFloat(neighbours);
+    var total = GameVec { x: 0.0, y: 0.0 };
+    if game_vec_length(&separation) > 0.0 {
+        let desired = game_vec_scale(
+            &game_vec_normalized(&separation), max_speed);
+        let steer = game_steer_toward(&pos, &vel, &desired,
+            max_force);
+        total = game_vec_add(&total,
+            &game_vec_scale(&steer, separation_weight));
+    }
+    let avg_vel = game_vec_scale(&alignment, 1.0 / count);
+    if game_vec_length(&avg_vel) > 0.0 {
+        let desired = game_vec_scale(
+            &game_vec_normalized(&avg_vel), max_speed);
+        let steer = game_steer_toward(&pos, &vel, &desired,
+            max_force);
+        total = game_vec_add(&total,
+            &game_vec_scale(&steer, alignment_weight));
+    }
+    let centre = game_vec_scale(&cohesion, 1.0 / count);
+    let steer = game_steer_seek(&pos, &vel, &centre,
+        max_speed, max_force);
+    total = game_vec_add(&total,
+        &game_vec_scale(&steer, cohesion_weight));
+    return game_vec_clamp_length(&total, max_force);
+}
+
+// ---- tilemap movement and raycast ----
+// Grid cells: 0 = free, non-zero = solid, row-major (same
+// convention as game_astar). Out-of-bounds cells are solid, so
+// entities cannot leave the map.
+
+// Is the tile at (tx, ty) solid? Out of bounds counts solid.
+fn game_tile_solid(grid: &List<Int>, width: Int, height: Int,
+                   tx: Int, ty: Int) -> Bool {
+    if tx < 0 || ty < 0 || tx >= width || ty >= height
+        || grid.len() < width * height {
+        return true;
+    }
+    return grid[ty * width + tx] != 0;
+}
+
+struct GameTileMove {
+    x: Float,
+    y: Float,
+    hit_x: Bool,
+    hit_y: Bool,
+    grounded: Bool
+}
+// Move an AABB (x, y, w, h) by (dx, dy) against the tile grid,
+// axis-separated (x first, then y) so it slides along walls.
+// The box is clamped flush against the first solid tile on
+// each axis; hit_x/hit_y report the clamp, and grounded means
+// it landed moving down (dy > 0) -- the platformer contract.
+// A box already inside a solid tile is left where it is on
+// that axis (no ejection guesswork).
+fn game_tile_move(grid: &List<Int>, width: Int, height: Int,
+                   tile_size: Float, x: Float, y: Float,
+                   w: Float, h: Float, dx: Float,
+                   dy: Float) -> GameTileMove {
+    var result = GameTileMove {
+        x: x, y: y, hit_x: false, hit_y: false, grounded: false
+    };
+    if tile_size <= 0.0 || width <= 0 || height <= 0
+        || game_is_nan(dx) || game_is_nan(dy) {
+        return result;
+    }
+    let epsilon: Float = 0.001;
+    // X axis: scan every column the leading edge crosses, so a
+    // fast entity cannot tunnel through a one-tile wall.
+    var new_x = x + dx;
+    if dx != 0.0 {
+        let top = game_floor_int(y / tile_size);
+        let bottom = game_floor_int((y + h - epsilon) / tile_size);
+        var blocked = false;
+        var limit_x = new_x;
+        if dx > 0.0 {
+            var tx = game_floor_int((x + w - epsilon) / tile_size);
+            let last_tx = game_floor_int(
+                (new_x + w - epsilon) / tile_size);
+            while tx <= last_tx && !blocked {
+                var ty = top;
+                while ty <= bottom && !blocked {
+                    if game_tile_solid(grid, width, height,
+                                       tx, ty) {
+                        limit_x = toFloat(tx) * tile_size - w;
+                        blocked = true;
+                    }
+                    ty = ty + 1;
+                }
+                tx = tx + 1;
+            }
+        } else {
+            var tx = game_floor_int(x / tile_size);
+            let last_tx = game_floor_int(new_x / tile_size);
+            while tx >= last_tx && !blocked {
+                var ty = top;
+                while ty <= bottom && !blocked {
+                    if game_tile_solid(grid, width, height,
+                                       tx, ty) {
+                        limit_x = toFloat(tx + 1) * tile_size;
+                        blocked = true;
+                    }
+                    ty = ty + 1;
+                }
+                tx = tx - 1;
+            }
+        }
+        if blocked {
+            if (dx > 0.0 && limit_x >= x)
+                || (dx < 0.0 && limit_x <= x) {
+                new_x = limit_x;
+            } else {
+                new_x = x;
+            }
+            result.hit_x = true;
+        }
+    }
+    result.x = new_x;
+    // Y axis (uses the resolved x), same swept scan.
+    var new_y = y + dy;
+    if dy != 0.0 {
+        let left = game_floor_int(new_x / tile_size);
+        let right = game_floor_int(
+            (new_x + w - epsilon) / tile_size);
+        var blocked = false;
+        var limit_y = new_y;
+        if dy > 0.0 {
+            var ty = game_floor_int((y + h - epsilon) / tile_size);
+            let last_ty = game_floor_int(
+                (new_y + h - epsilon) / tile_size);
+            while ty <= last_ty && !blocked {
+                var tx = left;
+                while tx <= right && !blocked {
+                    if game_tile_solid(grid, width, height,
+                                       tx, ty) {
+                        limit_y = toFloat(ty) * tile_size - h;
+                        blocked = true;
+                    }
+                    tx = tx + 1;
+                }
+                ty = ty + 1;
+            }
+        } else {
+            var ty = game_floor_int(y / tile_size);
+            let last_ty = game_floor_int(new_y / tile_size);
+            while ty >= last_ty && !blocked {
+                var tx = left;
+                while tx <= right && !blocked {
+                    if game_tile_solid(grid, width, height,
+                                       tx, ty) {
+                        limit_y = toFloat(ty + 1) * tile_size;
+                        blocked = true;
+                    }
+                    tx = tx + 1;
+                }
+                ty = ty - 1;
+            }
+        }
+        if blocked {
+            if (dy > 0.0 && limit_y >= y)
+                || (dy < 0.0 && limit_y <= y) {
+                new_y = limit_y;
+            } else {
+                new_y = y;
+            }
+            result.hit_y = true;
+            if dy > 0.0 {
+                result.grounded = true;
+            }
+        }
+    }
+    result.y = new_y;
+    return result;
+}
+
+struct GameRayHit {
+    hit: Bool,
+    distance: Float,
+    cell_x: Int,
+    cell_y: Int,
+    normal_x: Int,
+    normal_y: Int,
+    hit_x: Float,
+    hit_y: Float
+}
+// Raycast against the tile grid (Amanatides & Woo DDA). The
+// direction need not be normalised; distance is in world
+// units. max_distance <= 0 means unlimited (the ray still
+// stops at the map edge, which is solid). Starting inside a
+// solid cell hits at distance 0 with a zero normal.
+fn game_grid_raycast(grid: &List<Int>, width: Int, height: Int,
+                     tile_size: Float, origin_x: Float,
+                     origin_y: Float, dir_x: Float,
+                     dir_y: Float,
+                     max_distance: Float) -> GameRayHit {
+    var result = GameRayHit {
+        hit: false, distance: 0.0, cell_x: 0 - 1, cell_y: 0 - 1,
+        normal_x: 0, normal_y: 0, hit_x: origin_x, hit_y: origin_y
+    };
+    let length = game_sqrt(dir_x * dir_x + dir_y * dir_y);
+    if tile_size <= 0.0 || width <= 0 || height <= 0
+        || length == 0.0 || game_is_nan(length) {
+        return result;
+    }
+    let dx = dir_x / length;
+    let dy = dir_y / length;
+    var cell_x = game_floor_int(origin_x / tile_size);
+    var cell_y = game_floor_int(origin_y / tile_size);
+    if game_tile_solid(grid, width, height, cell_x, cell_y) {
+        result.hit = true;
+        result.cell_x = cell_x;
+        result.cell_y = cell_y;
+        return result;
+    }
+    var step_x = 1;
+    var step_y = 1;
+    var t_max_x: Float = 1.0 / 0.0;
+    var t_max_y: Float = 1.0 / 0.0;
+    var t_delta_x: Float = 1.0 / 0.0;
+    var t_delta_y: Float = 1.0 / 0.0;
+    if dx > 0.0 {
+        t_max_x = (toFloat(cell_x + 1) * tile_size - origin_x) / dx;
+        t_delta_x = tile_size / dx;
+    } else if dx < 0.0 {
+        step_x = 0 - 1;
+        t_max_x = (origin_x - toFloat(cell_x) * tile_size)
+            / (0.0 - dx);
+        t_delta_x = tile_size / (0.0 - dx);
+    }
+    if dy > 0.0 {
+        t_max_y = (toFloat(cell_y + 1) * tile_size - origin_y) / dy;
+        t_delta_y = tile_size / dy;
+    } else if dy < 0.0 {
+        step_y = 0 - 1;
+        t_max_y = (origin_y - toFloat(cell_y) * tile_size)
+            / (0.0 - dy);
+        t_delta_y = tile_size / (0.0 - dy);
+    }
+    var distance: Float = 0.0;
+    var normal_x = 0;
+    var normal_y = 0;
+    var steps = 0;
+    let steps_max = (width + height + 4) * 2;
+    while steps < steps_max {
+        if t_max_x < t_max_y {
+            distance = t_max_x;
+            t_max_x = t_max_x + t_delta_x;
+            cell_x = cell_x + step_x;
+            normal_x = 0 - step_x;
+            normal_y = 0;
+        } else {
+            distance = t_max_y;
+            t_max_y = t_max_y + t_delta_y;
+            cell_y = cell_y + step_y;
+            normal_x = 0;
+            normal_y = 0 - step_y;
+        }
+        if max_distance > 0.0 && distance > max_distance {
+            result.distance = max_distance;
+            result.hit_x = origin_x + dx * max_distance;
+            result.hit_y = origin_y + dy * max_distance;
+            return result;
+        }
+        if game_tile_solid(grid, width, height, cell_x, cell_y) {
+            result.hit = true;
+            result.distance = distance;
+            result.cell_x = cell_x;
+            result.cell_y = cell_y;
+            result.normal_x = normal_x;
+            result.normal_y = normal_y;
+            result.hit_x = origin_x + dx * distance;
+            result.hit_y = origin_y + dy * distance;
+            return result;
+        }
+        steps = steps + 1;
+    }
+    return result;
+}
+
+// ---- weighted pathfinding, flow field, flood fill ----
+
+// 8-directional A* over per-cell entry costs: costs[i] <= 0 or
+// NaN means blocked; entering a cell costs costs[cell] times
+// the step length (1 orthogonal, sqrt(2) diagonal). Diagonal
+// steps may not cut corners: both orthogonal neighbours must
+// be passable. Deterministic (lowest f, then lowest index).
+// Returns cell indices start..goal inclusive, empty when
+// unreachable or an endpoint is blocked/outside.
+fn game_astar_weighted(costs: &List<Float>, width: Int,
+                       height: Int, start: Int,
+                       goal: Int) -> List<Int> {
+    var path: List<Int> = [];
+    if width <= 0 || height <= 0
+        || costs.len() < width * height
+        || start < 0 || start >= width * height
+        || goal < 0 || goal >= width * height
+        || costs[start] <= 0.0 || game_is_nan(costs[start])
+        || costs[goal] <= 0.0 || game_is_nan(costs[goal]) {
+        var empty_path: List<Int> = [];
+        return empty_path;
+    }
+    let total = width * height;
+    let goal_x = goal % width;
+    let goal_y = goal / width;
+    // Admissible heuristic scale: cheapest passable cell.
+    var min_cost: Float = 1.0 / 0.0;
+    var scan = 0;
+    while scan < total {
+        if costs[scan] > 0.0 && !game_is_nan(costs[scan])
+            && costs[scan] < min_cost {
+            min_cost = costs[scan];
+        }
+        scan = scan + 1;
+    }
+    var g_score: List<Float> = [];
+    var came_from: List<Int> = [];
+    var closed: List<Bool> = [];
+    var i = 0;
+    while i < total {
+        g_score.push(0.0 - 1.0);
+        came_from.push(0 - 1);
+        closed.push(false);
+        i = i + 1;
+    }
+    g_score[start] = 0.0;
+    var open: List<Int> = [start];
+    var found = false;
+    while open.len() > 0 && !found {
+        var best_at = 0;
+        var best_f: Float = 0.0;
+        var k = 0;
+        while k < open.len() {
+            let cell = open[k];
+            var dx = cell % width - goal_x;
+            if dx < 0 {
+                dx = 0 - dx;
+            }
+            var dy = cell / width - goal_y;
+            if dy < 0 {
+                dy = 0 - dy;
+            }
+            let diag = if dx < dy { dx } else { dy };
+            let straight = dx + dy - 2 * diag;
+            let heuristic = min_cost
+                * (toFloat(straight)
+                    + toFloat(diag) * 1.4142135623730951);
+            let f = g_score[cell] + heuristic;
+            if k == 0 || f < best_f
+                || (f == best_f && cell < open[best_at]) {
+                best_at = k;
+                best_f = f;
+            }
+            k = k + 1;
+        }
+        let current = open[best_at];
+        open.remove(best_at);
+        if current == goal {
+            found = true;
+        } else if !closed[current] {
+            closed[current] = true;
+            let cx = current % width;
+            let cy = current / width;
+            var dir = 0;
+            while dir < 8 {
+                var nx = cx;
+                var ny = cy;
+                if dir == 0 { nx = cx + 1; }
+                if dir == 1 { nx = cx - 1; }
+                if dir == 2 { ny = cy + 1; }
+                if dir == 3 { ny = cy - 1; }
+                if dir == 4 { nx = cx + 1; ny = cy + 1; }
+                if dir == 5 { nx = cx + 1; ny = cy - 1; }
+                if dir == 6 { nx = cx - 1; ny = cy + 1; }
+                if dir == 7 { nx = cx - 1; ny = cy - 1; }
+                if nx >= 0 && ny >= 0 && nx < width
+                    && ny < height {
+                    let next = ny * width + nx;
+                    var passable = costs[next] > 0.0
+                        && !game_is_nan(costs[next])
+                        && !closed[next];
+                    var step: Float = 1.0;
+                    if dir >= 4 {
+                        step = 1.4142135623730951;
+                        let side_a = cy * width + nx;
+                        let side_b = ny * width + cx;
+                        if costs[side_a] <= 0.0
+                            || game_is_nan(costs[side_a])
+                            || costs[side_b] <= 0.0
+                            || game_is_nan(costs[side_b]) {
+                            passable = false;
+                        }
+                    }
+                    if passable {
+                        let tentative = g_score[current]
+                            + costs[next] * step;
+                        if g_score[next] < 0.0
+                            || tentative < g_score[next] {
+                            g_score[next] = tentative;
+                            came_from[next] = current;
+                            var present = false;
+                            var m = 0;
+                            while m < open.len() {
+                                if open[m] == next {
+                                    present = true;
+                                }
+                                m = m + 1;
+                            }
+                            if !present {
+                                open.push(next);
+                            }
+                        }
+                    }
+                }
+                dir = dir + 1;
+            }
+        }
+    }
+    if !found && start != goal {
+        var no_path: List<Int> = [];
+        return no_path;
+    }
+    var reversed: List<Int> = [];
+    var cur = goal;
+    var steps_left = 0;
+    while cur >= 0 && steps_left <= total {
+        reversed.push(cur);
+        if cur == start {
+            cur = 0 - 1;
+        } else {
+            cur = came_from[cur];
+        }
+        steps_left = steps_left + 1;
+    }
+    var j = reversed.len() - 1;
+    while j >= 0 {
+        path.push(reversed[j]);
+        j = j - 1;
+    }
+    if path.len() == 0 || path[0] != start {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    return path;
+}
+// Total cost of the weighted A* path, or -1 when unreachable.
+// (Start == goal costs 0: the start cell is never "entered".)
+fn game_astar_weighted_cost(costs: &List<Float>, width: Int,
+                            height: Int, start: Int,
+                            goal: Int) -> Float {
+    let path = game_astar_weighted(costs, width, height,
+        start, goal);
+    if path.len() == 0 {
+        return 0.0 - 1.0;
+    }
+    var total_cost: Float = 0.0;
+    var i = 1;
+    while i < path.len() {
+        let prev = path[i - 1];
+        let cell = path[i];
+        var step: Float = 1.0;
+        if prev % width != cell % width
+            && prev / width != cell / width {
+            step = 1.4142135623730951;
+        }
+        total_cost = total_cost + costs[cell] * step;
+        i = i + 1;
+    }
+    return total_cost;
+}
+// BFS distance field toward a goal cell (4-directional, grid
+// convention 0 = free): field[i] is the step distance from
+// cell i to the goal, -1 for blocked/unreachable cells. Many
+// agents can share one field instead of pathfinding each.
+fn game_flow_field(grid: &List<Int>, width: Int, height: Int,
+                   goal: Int) -> List<Int> {
+    var field: List<Int> = [];
+    if width <= 0 || height <= 0 {
+        var empty_field: List<Int> = [];
+        return empty_field;
+    }
+    let total = width * height;
+    var i = 0;
+    while i < total {
+        field.push(0 - 1);
+        i = i + 1;
+    }
+    if grid.len() < total || goal < 0 || goal >= total
+        || grid[goal] != 0 {
+        var invalid_field: List<Int> = [];
+        var fill_at = 0;
+        while fill_at < total {
+            invalid_field.push(0 - 1);
+            fill_at = fill_at + 1;
+        }
+        return invalid_field;
+    }
+    field[goal] = 0;
+    var queue: List<Int> = [goal];
+    var head = 0;
+    while head < queue.len() {
+        let current = queue[head];
+        head = head + 1;
+        let cx = current % width;
+        let cy = current / width;
+        var dir = 0;
+        while dir < 4 {
+            var nx = cx;
+            var ny = cy;
+            if dir == 0 { nx = cx + 1; }
+            if dir == 1 { nx = cx - 1; }
+            if dir == 2 { ny = cy + 1; }
+            if dir == 3 { ny = cy - 1; }
+            if nx >= 0 && ny >= 0 && nx < width && ny < height {
+                let next = ny * width + nx;
+                if grid[next] == 0 && field[next] < 0 {
+                    field[next] = field[current] + 1;
+                    queue.push(next);
+                }
+            }
+            dir = dir + 1;
+        }
+    }
+    return field;
+}
+// Unit direction from a cell toward the goal following a flow
+// field (toward the lowest-distance neighbour). Zero at the
+// goal, on blocked/unreachable cells, and for invalid input.
+fn game_flow_direction(field: &List<Int>, width: Int,
+                       height: Int, cell: Int) -> GameVec {
+    let zero = GameVec { x: 0.0, y: 0.0 };
+    if width <= 0 || height <= 0 || cell < 0
+        || cell >= width * height || field.len() < width * height
+        || field[cell] <= 0 {
+        return zero;
+    }
+    let cx = cell % width;
+    let cy = cell / width;
+    var best = field[cell];
+    var best_dir = zero;
+    var dir = 0;
+    while dir < 4 {
+        var nx = cx;
+        var ny = cy;
+        if dir == 0 { nx = cx + 1; }
+        if dir == 1 { nx = cx - 1; }
+        if dir == 2 { ny = cy + 1; }
+        if dir == 3 { ny = cy - 1; }
+        if nx >= 0 && ny >= 0 && nx < width && ny < height {
+            let next = ny * width + nx;
+            if field[next] >= 0 && field[next] < best {
+                best = field[next];
+                best_dir = GameVec {
+                    x: toFloat(nx - cx), y: toFloat(ny - cy)
+                };
+            }
+        }
+        dir = dir + 1;
+    }
+    return best_dir;
+}
+// All free cells reachable from start (4-directional), in BFS
+// order starting with start itself. Empty when start is
+// blocked or outside.
+fn game_flood_fill(grid: &List<Int>, width: Int, height: Int,
+                   start: Int) -> List<Int> {
+    var region: List<Int> = [];
+    if width <= 0 || height <= 0
+        || grid.len() < width * height
+        || start < 0 || start >= width * height
+        || grid[start] != 0 {
+        var empty_region: List<Int> = [];
+        return empty_region;
+    }
+    var seen: List<Bool> = [];
+    var i = 0;
+    while i < width * height {
+        seen.push(false);
+        i = i + 1;
+    }
+    seen[start] = true;
+    region.push(start);
+    var head = 0;
+    while head < region.len() {
+        let current = region[head];
+        head = head + 1;
+        let cx = current % width;
+        let cy = current / width;
+        var dir = 0;
+        while dir < 4 {
+            var nx = cx;
+            var ny = cy;
+            if dir == 0 { nx = cx + 1; }
+            if dir == 1 { nx = cx - 1; }
+            if dir == 2 { ny = cy + 1; }
+            if dir == 3 { ny = cy - 1; }
+            if nx >= 0 && ny >= 0 && nx < width && ny < height {
+                let next = ny * width + nx;
+                if grid[next] == 0 && !seen[next] {
+                    seen[next] = true;
+                    region.push(next);
+                }
+            }
+            dir = dir + 1;
+        }
+    }
+    return region;
+}
+
+// ---- camera ----
+
+struct GameCamera {
+    x: Float,
+    y: Float,
+    zoom: Float,
+    viewport_w: Float,
+    viewport_h: Float
+}
+// Camera centred on (x, y) in world units; zoom > 1 magnifies.
+// Non-positive zoom becomes 1.
+fn game_camera_new(x: Float, y: Float, zoom: Float,
+                   viewport_w: Float,
+                   viewport_h: Float) -> GameCamera {
+    var z = zoom;
+    if z <= 0.0 || game_is_nan(z) {
+        z = 1.0;
+    }
+    return GameCamera {
+        x: x, y: y, zoom: z,
+        viewport_w: viewport_w, viewport_h: viewport_h
+    };
+}
+fn game_camera_world_to_screen(cam: &GameCamera, wx: Float,
+                               wy: Float) -> GameVec {
+    return GameVec {
+        x: (wx - cam.x) * cam.zoom + cam.viewport_w / 2.0,
+        y: (wy - cam.y) * cam.zoom + cam.viewport_h / 2.0
+    };
+}
+fn game_camera_screen_to_world(cam: &GameCamera, sx: Float,
+                               sy: Float) -> GameVec {
+    return GameVec {
+        x: (sx - cam.viewport_w / 2.0) / cam.zoom + cam.x,
+        y: (sy - cam.viewport_h / 2.0) / cam.zoom + cam.y
+    };
+}
+
+struct GameRect {
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float
+}
+// World-space rectangle currently visible.
+fn game_camera_visible_rect(cam: &GameCamera) -> GameRect {
+    let w = cam.viewport_w / cam.zoom;
+    let h = cam.viewport_h / cam.zoom;
+    return GameRect {
+        x: cam.x - w / 2.0, y: cam.y - h / 2.0, w: w, h: h
+    };
+}
+// Follow a target: the camera only moves when the target
+// leaves the deadzone rectangle (deadzone_w x deadzone_h world
+// units around the centre), then eases toward keeping it at
+// the deadzone edge. smoothing in [0, 1]: 1 snaps, 0 never
+// moves, typical values 0.05..0.2 per frame.
+fn game_camera_follow(cam: &mut GameCamera, target_x: Float,
+                      target_y: Float, deadzone_w: Float,
+                      deadzone_h: Float,
+                      smoothing: Float) -> Unit {
+    let s = game_clamp(smoothing, 0.0, 1.0);
+    var desired_x = cam.x;
+    var desired_y = cam.y;
+    let half_w = game_abs(deadzone_w) / 2.0;
+    let half_h = game_abs(deadzone_h) / 2.0;
+    if target_x > cam.x + half_w {
+        desired_x = target_x - half_w;
+    } else if target_x < cam.x - half_w {
+        desired_x = target_x + half_w;
+    }
+    if target_y > cam.y + half_h {
+        desired_y = target_y - half_h;
+    } else if target_y < cam.y - half_h {
+        desired_y = target_y + half_h;
+    }
+    cam.x = cam.x + (desired_x - cam.x) * s;
+    cam.y = cam.y + (desired_y - cam.y) * s;
+}
+// Keep the visible rectangle inside the world; when the world
+// is smaller than the view on an axis, centre on that axis.
+fn game_camera_clamp_to_world(cam: &mut GameCamera,
+                              world_w: Float,
+                              world_h: Float) -> Unit {
+    let rect = game_camera_visible_rect(cam);
+    if rect.w >= world_w {
+        cam.x = world_w / 2.0;
+    } else {
+        cam.x = game_clamp(cam.x, rect.w / 2.0,
+            world_w - rect.w / 2.0);
+    }
+    if rect.h >= world_h {
+        cam.y = world_h / 2.0;
+    } else {
+        cam.y = game_clamp(cam.y, rect.h / 2.0,
+            world_h - rect.h / 2.0);
+    }
+}
+
+// ---- easing, animation, timers ----
+
+const GAME_EASE_LINEAR: Int = 0;
+const GAME_EASE_QUAD_IN: Int = 1;
+const GAME_EASE_QUAD_OUT: Int = 2;
+const GAME_EASE_QUAD_IN_OUT: Int = 3;
+const GAME_EASE_CUBIC_IN: Int = 4;
+const GAME_EASE_CUBIC_OUT: Int = 5;
+const GAME_EASE_CUBIC_IN_OUT: Int = 6;
+const GAME_EASE_QUART_OUT: Int = 7;
+const GAME_EASE_SINE_IN_OUT: Int = 8;
+const GAME_EASE_BACK_OUT: Int = 9;
+const GAME_EASE_BOUNCE_OUT: Int = 10;
+
+// Easing curve value at t (clamped to [0, 1]); every curve
+// maps 0 -> 0 and 1 -> 1 (back-out overshoots in between, by
+// design). Unknown kinds give linear.
+fn game_ease(kind: Int, t: Float) -> Float {
+    let x = game_clamp(t, 0.0, 1.0);
+    if game_is_nan(x) {
+        return 0.0;
+    }
+    if kind == GAME_EASE_QUAD_IN {
+        return x * x;
+    }
+    if kind == GAME_EASE_QUAD_OUT {
+        return 1.0 - (1.0 - x) * (1.0 - x);
+    }
+    if kind == GAME_EASE_QUAD_IN_OUT {
+        if x < 0.5 {
+            return 2.0 * x * x;
+        }
+        let u = 0.0 - 2.0 * x + 2.0;
+        return 1.0 - u * u / 2.0;
+    }
+    if kind == GAME_EASE_CUBIC_IN {
+        return x * x * x;
+    }
+    if kind == GAME_EASE_CUBIC_OUT {
+        let u = 1.0 - x;
+        return 1.0 - u * u * u;
+    }
+    if kind == GAME_EASE_CUBIC_IN_OUT {
+        if x < 0.5 {
+            return 4.0 * x * x * x;
+        }
+        let u = 0.0 - 2.0 * x + 2.0;
+        return 1.0 - u * u * u / 2.0;
+    }
+    if kind == GAME_EASE_QUART_OUT {
+        let u = 1.0 - x;
+        return 1.0 - u * u * u * u;
+    }
+    if kind == GAME_EASE_SINE_IN_OUT {
+        return 0.0 - (game_cos(GAME_PI * x) - 1.0) / 2.0;
+    }
+    if kind == GAME_EASE_BACK_OUT {
+        let c1: Float = 1.70158;
+        let c3 = c1 + 1.0;
+        let u = x - 1.0;
+        return 1.0 + c3 * u * u * u + c1 * u * u;
+    }
+    if kind == GAME_EASE_BOUNCE_OUT {
+        let n1: Float = 7.5625;
+        let d1: Float = 2.75;
+        if x < 1.0 / d1 {
+            return n1 * x * x;
+        }
+        if x < 2.0 / d1 {
+            let u = x - 1.5 / d1;
+            return n1 * u * u + 0.75;
+        }
+        if x < 2.5 / d1 {
+            let u = x - 2.25 / d1;
+            return n1 * u * u + 0.9375;
+        }
+        let u = x - 2.625 / d1;
+        return n1 * u * u + 0.984375;
+    }
+    return x;
+}
+// Interpolate with an easing curve: from + (to - from) * ease.
+fn game_ease_lerp(kind: Int, from: Float, to: Float,
+                   t: Float) -> Float {
+    return from + (to - from) * game_ease(kind, t);
+}
+
+const GAME_ANIM_LOOP: Int = 0;
+const GAME_ANIM_ONCE: Int = 1;
+const GAME_ANIM_PINGPONG: Int = 2;
+
+struct GameAnim {
+    frame_count: Int,
+    fps: Float,
+    mode: Int
+}
+fn game_anim_new(frame_count: Int, fps: Float,
+                 mode: Int) -> GameAnim {
+    var frames = frame_count;
+    if frames < 1 {
+        frames = 1;
+    }
+    var rate = fps;
+    if rate <= 0.0 || game_is_nan(rate) {
+        rate = 1.0;
+    }
+    return GameAnim { frame_count: frames, fps: rate, mode: mode };
+}
+// Frame index at time_s seconds into the animation. Loop wraps,
+// once clamps on the last frame, ping-pong plays forward then
+// backward without repeating the end frames. Negative time
+// gives frame 0.
+fn game_anim_frame(anim: &GameAnim, time_s: Float) -> Int {
+    if time_s <= 0.0 || game_is_nan(time_s)
+        || anim.frame_count <= 1 {
+        return 0;
+    }
+    let raw = game_floor_int(time_s * anim.fps);
+    if anim.mode == GAME_ANIM_ONCE {
+        if raw >= anim.frame_count {
+            return anim.frame_count - 1;
+        }
+        return raw;
+    }
+    if anim.mode == GAME_ANIM_PINGPONG {
+        let period = 2 * anim.frame_count - 2;
+        var at = raw % period;
+        if at >= anim.frame_count {
+            at = period - at;
+        }
+        return at;
+    }
+    return raw % anim.frame_count;
+}
+fn game_anim_finished(anim: &GameAnim, time_s: Float) -> Bool {
+    if anim.mode != GAME_ANIM_ONCE {
+        return false;
+    }
+    return time_s * anim.fps >= toFloat(anim.frame_count);
+}
+fn game_anim_duration(anim: &GameAnim) -> Float {
+    return toFloat(anim.frame_count) / anim.fps;
+}
+
+struct GameTimer {
+    duration: Float,
+    elapsed: Float,
+    running: Bool,
+    repeat: Bool
+}
+// Countdown/cooldown timer. Starts running; update returns
+// true on the tick it fires (and, for repeating timers, keeps
+// the overshoot so the period does not drift).
+fn game_timer_new(duration: Float, repeat: Bool) -> GameTimer {
+    var d = duration;
+    if d < 0.0 || game_is_nan(d) {
+        d = 0.0;
+    }
+    return GameTimer {
+        duration: d, elapsed: 0.0, running: true, repeat: repeat
+    };
+}
+fn game_timer_update(timer: &mut GameTimer, dt: Float) -> Bool {
+    if !timer.running || dt <= 0.0 || game_is_nan(dt) {
+        return false;
+    }
+    timer.elapsed = timer.elapsed + dt;
+    if timer.elapsed >= timer.duration {
+        if timer.repeat && timer.duration > 0.0 {
+            timer.elapsed = timer.elapsed
+                - toFloat(game_floor_int(
+                    timer.elapsed / timer.duration))
+                    * timer.duration;
+        } else {
+            timer.elapsed = timer.duration;
+            timer.running = false;
+        }
+        return true;
+    }
+    return false;
+}
+fn game_timer_progress(timer: &GameTimer) -> Float {
+    if timer.duration <= 0.0 {
+        return 1.0;
+    }
+    return game_clamp(timer.elapsed / timer.duration, 0.0, 1.0);
+}
+fn game_timer_remaining(timer: &GameTimer) -> Float {
+    let left = timer.duration - timer.elapsed;
+    if left < 0.0 {
+        return 0.0;
+    }
+    return left;
+}
+fn game_timer_reset(timer: &mut GameTimer) -> Unit {
+    timer.elapsed = 0.0;
+    timer.running = true;
+}
+
+// ---- world persistence ----
+// Text format (one record per line, space-separated):
+//   YEVGAME1
+//   world W H NEXT_ID TICK SCORE GRAVITY BOUNCE RESTITUTION
+//         RUNNING RNG_STATE
+//   entity ID KIND X Y VX VY W H HP ALIVE SCORE_VALUE   (xN)
+//   end
+// Floats are written with 9 decimal places, so values with at
+// most 9 decimal digits (and magnitude below ~9e9) round-trip
+// exactly. The parser validates structure, numeric fields,
+// unique positive entity ids, and next_id beyond every id.
+
+fn game_format_float9(value: Float) -> String {
+    if game_is_nan(value) {
+        return "nan";
+    }
+    if value * 2.0 == value && value != 0.0 {
+        if value > 0.0 {
+            return "inf";
+        }
+        return "-inf";
+    }
+    let scaled = toInt(game_abs(value) * 1000000000.0 + 0.5);
+    let whole = scaled / 1000000000;
+    var frac = scaled % 1000000000;
+    var digits: List<Int> = [];
+    var i = 0;
+    while i < 9 {
+        digits.push(frac % 10);
+        frac = frac / 10;
+        i = i + 1;
+    }
+    var out = "";
+    if value < 0.0 && scaled != 0 {
+        out += "-";
+    }
+    out += to_string(whole);
+    out += ".";
+    var j = 8;
+    while j >= 0 {
+        out += to_string(digits[j]);
+        j = j - 1;
+    }
+    return out;
+}
+fn game_world_serialize(world: &GameWorld) -> String {
+    var pieces: List<String> = [];
+    pieces.push("YEVGAME1\n");
+    pieces.push("world ");
+    pieces.push(game_format_float9(world.width));
+    pieces.push(" ");
+    pieces.push(game_format_float9(world.height));
+    pieces.push(" ");
+    pieces.push(to_string(world.next_id));
+    pieces.push(" ");
+    pieces.push(to_string(world.tick_count));
+    pieces.push(" ");
+    pieces.push(to_string(world.score));
+    pieces.push(" ");
+    pieces.push(game_format_float9(world.gravity));
+    pieces.push(if world.bounce { " 1 " } else { " 0 " });
+    pieces.push(game_format_float9(world.restitution));
+    pieces.push(if world.running { " 1 " } else { " 0 " });
+    pieces.push(to_string(world.rng_state));
+    pieces.push("\n");
+    var i = 0;
+    while i < world.entities.len() {
+        let e = game_copy_entity(&world.entities[i]);
+        pieces.push("entity ");
+        pieces.push(to_string(e.id));
+        pieces.push(" ");
+        pieces.push(to_string(e.kind));
+        pieces.push(" ");
+        pieces.push(game_format_float9(e.x));
+        pieces.push(" ");
+        pieces.push(game_format_float9(e.y));
+        pieces.push(" ");
+        pieces.push(game_format_float9(e.vx));
+        pieces.push(" ");
+        pieces.push(game_format_float9(e.vy));
+        pieces.push(" ");
+        pieces.push(game_format_float9(e.w));
+        pieces.push(" ");
+        pieces.push(game_format_float9(e.h));
+        pieces.push(" ");
+        pieces.push(to_string(e.hp));
+        pieces.push(if e.alive { " 1 " } else { " 0 " });
+        pieces.push(to_string(e.score_value));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    pieces.push("end\n");
+    return game_join_pieces(pieces);
+}
+
+struct GameParseInt {
+    value: Int,
+    ok: Bool
+}
+fn game_parse_int_token(token: &String) -> GameParseInt {
+    let bad = GameParseInt { value: 0, ok: false };
+    if token.len() == 0 {
+        return bad;
+    }
+    var i = 0;
+    var negative = false;
+    if token.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    } else if token.byte_at(0) == 43 {
+        i = 1;
+    }
+    if i >= token.len() {
+        return bad;
+    }
+    var value = 0;
+    while i < token.len() {
+        let b = token.byte_at(i);
+        if b < 48 || b > 57 {
+            return bad;
+        }
+        if value > (9223372036854775807 - (b - 48)) / 10 {
+            return bad;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    if negative {
+        value = 0 - value;
+    }
+    return GameParseInt { value: value, ok: true };
+}
+
+struct GameParseFloat {
+    value: Float,
+    ok: Bool
+}
+fn game_parse_float_token(token: &String) -> GameParseFloat {
+    let bad = GameParseFloat { value: 0.0, ok: false };
+    if token == &"nan" {
+        return GameParseFloat { value: 0.0 / 0.0, ok: true };
+    }
+    if token == &"inf" {
+        return GameParseFloat { value: 1.0 / 0.0, ok: true };
+    }
+    if token == &"-inf" {
+        return GameParseFloat { value: 0.0 - 1.0 / 0.0, ok: true };
+    }
+    var i = 0;
+    var negative = false;
+    if i < token.len() && token.byte_at(i) == 45 {
+        negative = true;
+        i = i + 1;
+    } else if i < token.len() && token.byte_at(i) == 43 {
+        i = i + 1;
+    }
+    var whole: Float = 0.0;
+    var digits = 0;
+    while i < token.len() && token.byte_at(i) >= 48
+        && token.byte_at(i) <= 57 {
+        whole = whole * 10.0 + toFloat(token.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    var fraction: Float = 0.0;
+    if i < token.len() && token.byte_at(i) == 46 {
+        i = i + 1;
+        var place: Float = 0.1;
+        while i < token.len() && token.byte_at(i) >= 48
+            && token.byte_at(i) <= 57 {
+            fraction = fraction
+                + toFloat(token.byte_at(i) - 48) * place;
+            place = place / 10.0;
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    if digits == 0 || i != token.len() {
+        return bad;
+    }
+    var value = whole + fraction;
+    if negative {
+        value = 0.0 - value;
+    }
+    return GameParseFloat { value: value, ok: true };
+}
+fn game_split_words(line: &String) -> List<String> {
+    var words: List<String> = [];
+    var i = 0;
+    while i < line.len() {
+        while i < line.len() && (line.byte_at(i) == 32
+            || line.byte_at(i) == 9 || line.byte_at(i) == 13) {
+            i = i + 1;
+        }
+        if i < line.len() {
+            let start = i;
+            while i < line.len() && line.byte_at(i) != 32
+                && line.byte_at(i) != 9
+                && line.byte_at(i) != 13 {
+                i = i + 1;
+            }
+            words.push(line.slice(start, i));
+        }
+    }
+    return words;
+}
+
+struct GameLoad {
+    world: GameWorld,
+    ok: Bool
+}
+fn game_load_fail() -> GameLoad {
+    return GameLoad { world: game_world_new(0.0, 0.0), ok: false };
+}
+// Parse game_world_serialize output. Any structural or numeric
+// defect gives ok=false (world is then a fresh empty world).
+fn game_world_deserialize(text: &String) -> GameLoad {
+    var world = game_world_new(0.0, 0.0);
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            if i > start {
+                lines.push(text.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if lines.len() < 3 || lines[0] != &"YEVGAME1"
+        || lines[lines.len() - 1] != &"end" {
+        return game_load_fail();
+    }
+    let head = game_split_words(&lines[1]);
+    if head.len() != 11 || head[0] != &"world" {
+        return game_load_fail();
+    }
+    let width = game_parse_float_token(&head[1]);
+    let height = game_parse_float_token(&head[2]);
+    let next_id = game_parse_int_token(&head[3]);
+    let tick = game_parse_int_token(&head[4]);
+    let score = game_parse_int_token(&head[5]);
+    let gravity = game_parse_float_token(&head[6]);
+    let bounce = game_parse_int_token(&head[7]);
+    let restitution = game_parse_float_token(&head[8]);
+    let running = game_parse_int_token(&head[9]);
+    let rng = game_parse_int_token(&head[10]);
+    if !width.ok || !height.ok || !next_id.ok || !tick.ok
+        || !score.ok || !gravity.ok || !bounce.ok
+        || !restitution.ok || !running.ok || !rng.ok
+        || next_id.value < 1
+        || (bounce.value != 0 && bounce.value != 1)
+        || (running.value != 0 && running.value != 1) {
+        return game_load_fail();
+    }
+    world.width = width.value;
+    world.height = height.value;
+    world.next_id = next_id.value;
+    world.tick_count = tick.value;
+    world.score = score.value;
+    world.gravity = gravity.value;
+    world.bounce = bounce.value == 1;
+    world.restitution = restitution.value;
+    world.running = running.value == 1;
+    world.rng_state = rng.value;
+    var max_id = 0;
+    var line_at = 2;
+    while line_at < lines.len() - 1 {
+        let words = game_split_words(&lines[line_at]);
+        if words.len() != 12 || words[0] != &"entity" {
+            return game_load_fail();
+        }
+        let id = game_parse_int_token(&words[1]);
+        let kind = game_parse_int_token(&words[2]);
+        let ex = game_parse_float_token(&words[3]);
+        let ey = game_parse_float_token(&words[4]);
+        let evx = game_parse_float_token(&words[5]);
+        let evy = game_parse_float_token(&words[6]);
+        let ew = game_parse_float_token(&words[7]);
+        let eh = game_parse_float_token(&words[8]);
+        let hp = game_parse_int_token(&words[9]);
+        let alive = game_parse_int_token(&words[10]);
+        let score_value = game_parse_int_token(&words[11]);
+        if !id.ok || !kind.ok || !ex.ok || !ey.ok || !evx.ok
+            || !evy.ok || !ew.ok || !eh.ok || !hp.ok
+            || !alive.ok || !score_value.ok || id.value < 1
+            || (alive.value != 0 && alive.value != 1)
+            || game_index_of(&world, id.value) >= 0 {
+            return game_load_fail();
+        }
+        if id.value > max_id {
+            max_id = id.value;
+        }
+        world.entities.push(GameEntity {
+            id: id.value, kind: kind.value, x: ex.value,
+            y: ey.value, vx: evx.value, vy: evy.value,
+            w: ew.value, h: eh.value, hp: hp.value,
+            alive: alive.value == 1,
+            score_value: score_value.value
+        });
+        line_at = line_at + 1;
+    }
+    if world.next_id <= max_id {
+        return game_load_fail();
+    }
+    return GameLoad { world: world, ok: true };
+}
+
+// ---- spatial-grid broadphase ----
+// Same result (same pairs, same order) as game_colliding_pairs,
+// but candidates come from a uniform grid over entity centres
+// instead of an O(n^2) scan. The effective cell size is at
+// least the largest entity dimension, which is what makes a
+// 3x3-cell neighbourhood sufficient. Falls back to the brute
+// force when the grid would be absurdly sparse/large.
+fn game_colliding_pairs_grid(world: &GameWorld,
+                             cell_size: Float) -> List<Int> {
+    var out: List<Int> = [];
+    var max_dim: Float = 0.0;
+    var count = 0;
+    var i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            count = count + 1;
+            if world.entities[i].w > max_dim {
+                max_dim = world.entities[i].w;
+            }
+            if world.entities[i].h > max_dim {
+                max_dim = world.entities[i].h;
+            }
+        }
+        i = i + 1;
+    }
+    if count < 2 {
+        var no_pairs: List<Int> = [];
+        return no_pairs;
+    }
+    var cell = cell_size;
+    if cell < max_dim {
+        cell = max_dim;
+    }
+    if cell <= 0.0 || game_is_nan(cell) {
+        cell = 1.0;
+    }
+    var cell_x: List<Int> = [];
+    var cell_y: List<Int> = [];
+    var min_cx = 0;
+    var max_cx = 0;
+    var min_cy = 0;
+    var max_cy = 0;
+    var first = true;
+    i = 0;
+    while i < world.entities.len() {
+        let cx = game_floor_int(
+            game_center_x(&world.entities[i]) / cell);
+        let cy = game_floor_int(
+            game_center_y(&world.entities[i]) / cell);
+        cell_x.push(cx);
+        cell_y.push(cy);
+        if world.entities[i].alive {
+            if first {
+                min_cx = cx;
+                max_cx = cx;
+                min_cy = cy;
+                max_cy = cy;
+                first = false;
+            } else {
+                if cx < min_cx { min_cx = cx; }
+                if cx > max_cx { max_cx = cx; }
+                if cy < min_cy { min_cy = cy; }
+                if cy > max_cy { max_cy = cy; }
+            }
+        }
+        i = i + 1;
+    }
+    let cols = max_cx - min_cx + 1;
+    let rows = max_cy - min_cy + 1;
+    if cols <= 0 || rows <= 0 || cols > 4096 || rows > 4096
+        || cols * rows > 1048576 {
+        return game_colliding_pairs(world);
+    }
+    // Counting sort of alive entity indices by cell.
+    var starts: List<Int> = [];
+    var c = 0;
+    while c < cols * rows + 1 {
+        starts.push(0);
+        c = c + 1;
+    }
+    i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            let at = (cell_y[i] - min_cy) * cols
+                + (cell_x[i] - min_cx);
+            starts[at + 1] = starts[at + 1] + 1;
+        }
+        i = i + 1;
+    }
+    c = 0;
+    while c < cols * rows {
+        starts[c + 1] = starts[c + 1] + starts[c];
+        c = c + 1;
+    }
+    var order: List<Int> = [];
+    var fill: List<Int> = [];
+    c = 0;
+    while c < count {
+        order.push(0);
+        c = c + 1;
+    }
+    c = 0;
+    while c < cols * rows {
+        fill.push(starts[c]);
+        c = c + 1;
+    }
+    i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            let at = (cell_y[i] - min_cy) * cols
+                + (cell_x[i] - min_cx);
+            order[fill[at]] = i;
+            fill[at] = fill[at] + 1;
+        }
+        i = i + 1;
+    }
+    // For each entity in spawn order, test higher-index
+    // neighbours in the 3x3 cells (sorted, so pair order
+    // matches the brute force exactly).
+    i = 0;
+    while i < world.entities.len() {
+        if world.entities[i].alive {
+            var candidates: List<Int> = [];
+            var gy = cell_y[i] - 1;
+            while gy <= cell_y[i] + 1 {
+                var gx = cell_x[i] - 1;
+                while gx <= cell_x[i] + 1 {
+                    if gx >= min_cx && gx <= max_cx
+                        && gy >= min_cy && gy <= max_cy {
+                        let at = (gy - min_cy) * cols
+                            + (gx - min_cx);
+                        var k = starts[at];
+                        while k < starts[at + 1] {
+                            if order[k] > i {
+                                candidates.push(order[k]);
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    gx = gx + 1;
+                }
+                gy = gy + 1;
+            }
+            var a = 1;
+            while a < candidates.len() {
+                var b = a;
+                while b > 0 && candidates[b] < candidates[b - 1] {
+                    let swap = candidates[b];
+                    candidates[b] = candidates[b - 1];
+                    candidates[b - 1] = swap;
+                    b = b - 1;
+                }
+                a = a + 1;
+            }
+            var k2 = 0;
+            while k2 < candidates.len() {
+                let j = candidates[k2];
+                if game_aabb_overlap(&world.entities[i],
+                                     &world.entities[j]) {
+                    out.push(world.entities[i].id);
+                    out.push(world.entities[j].id);
+                }
+                k2 = k2 + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}

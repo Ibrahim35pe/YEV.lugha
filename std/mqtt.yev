@@ -17,8 +17,11 @@
 // inbox and delivered by the next mqtt_recv_message, never
 // dropped.
 //
-// Honest limits: MQTT 3.1.1 only (no MQTT 5 properties), no TLS
-// (mqtts:// needs a TLS stack this runtime does not have), and
+// MQTT 5.0 lives in std/mqtt5.yev (client) and
+// std/mqtt_broker.yev (broker), built on this codec; this file
+// keeps the 3.1.1 API and behaviour unchanged. Honest limits
+// here: no TLS (mqtts:// needs a TLS stack this runtime does
+// not have), and
 // no background keep-alive thread -- the caller must call
 // mqtt_ping within the negotiated keep-alive interval, exactly
 // as with any single-threaded client. tcp_connect only reaches
@@ -38,6 +41,7 @@ const MQTT_UNSUBACK: Int = 11;
 const MQTT_PINGREQ: Int = 12;
 const MQTT_PINGRESP: Int = 13;
 const MQTT_DISCONNECT: Int = 14;
+const MQTT_AUTH: Int = 15;
 
 const MQTT_MAX_REMAINING: Int = 268435455;
 const MQTT_MAX_PACKET: Int = 16777216;
@@ -332,13 +336,14 @@ fn mqtt_packet_type_name(packet_type: Int) -> String {
     if packet_type == 12 { return "PINGREQ"; }
     if packet_type == 13 { return "PINGRESP"; }
     if packet_type == 14 { return "DISCONNECT"; }
+    if packet_type == 15 { return "AUTH"; }
     return "RESERVED";
 }
 // Fixed-header flag rules (section 2.2.2): PUBREL, SUBSCRIBE
 // and UNSUBSCRIBE must carry 0010; every type except PUBLISH
 // must carry 0000; PUBLISH QoS bits must not be 11.
 fn mqtt_flags_valid(packet_type: Int, flags: Int) -> Bool {
-    if packet_type < 1 || packet_type > 14
+    if packet_type < 1 || packet_type > 15
         || flags < 0 || flags > 15 {
         return false;
     }

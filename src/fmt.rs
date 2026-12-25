@@ -36,10 +36,16 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
         next_comment: 0,
     };
     let mut out = String::new();
-    for (i, item) in prog.items.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for item in prog.items.iter() {
+        // Synthetic class markers are not source code.
+        if matches!(item, Item::Const(c) if c.name.starts_with("$class$")) {
+            continue;
+        }
+        if !first {
             out.push('\n');
         }
+        first = false;
         fmt.take_comments_before(item_span(item).line, 0, &mut out);
         out.push_str(&fmt.format_item(item));
         out.push('\n');
@@ -66,6 +72,7 @@ fn item_span(item: &Item) -> crate::diag::Span {
         Item::Impl(im) => im.span,
         Item::Trait(t) => t.span,
         Item::TypeAlias(a) => a.span,
+        Item::Class(c) => c.span,
     }
 }
 
@@ -394,6 +401,111 @@ impl Formatter {
                             .replace('\n', "\n    "),
                     );
                     out.push('\n');
+                }
+                out.push('}');
+                out
+            }
+            Item::Class(c) => {
+                let mut out = String::new();
+                if c.is_abstract {
+                    out.push_str("abstract ");
+                }
+                if c.is_final {
+                    out.push_str("final ");
+                }
+                if c.is_sealed {
+                    out.push_str("sealed ");
+                }
+                out.push_str(&format!("class {}", c.name));
+                if let Some((parent, _)) = &c.parent {
+                    out.push_str(&format!(" extends {parent}"));
+                }
+                if !c.implements.is_empty() {
+                    out.push_str(&format!(
+                        " implements {}",
+                        c.implements
+                            .iter()
+                            .map(|(n, _)| n.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                out.push_str(" {\n");
+                for field in &c.fields {
+                    self.take_comments_before(field.span.line, 1, &mut out);
+                    out.push_str(&format!(
+                        "    {} {}: {}",
+                        field.vis.keyword(),
+                        field.name,
+                        ty(&field.ty)
+                    ));
+                    if let Some(default) = &field.default {
+                        out.push_str(&format!(" = {}", self.expr(default, 0)));
+                    }
+                    out.push_str(",\n");
+                }
+                for method in &c.methods {
+                    self.take_comments_before(method.decl.span.line, 1, &mut out);
+                    let mut prefix = format!("    {} ", method.vis.keyword());
+                    if method.is_abstract {
+                        prefix.push_str("abstract ");
+                    }
+                    if method.is_override {
+                        prefix.push_str("override ");
+                    }
+                    if method.is_final {
+                        prefix.push_str("final ");
+                    }
+                    let decl = &method.decl;
+                    if let Some(prop) = decl.name.strip_prefix("$get$") {
+                        if method.is_abstract {
+                            out.push_str(&format!("{prefix}get {prop} -> {};\n", ty(&decl.ret)));
+                        } else {
+                            out.push_str(&format!(
+                                "{prefix}get {prop} -> {} {}\n",
+                                ty(&decl.ret),
+                                self.block(&decl.body, 1)
+                            ));
+                        }
+                    } else if let Some(prop) = decl.name.strip_prefix("$set$") {
+                        let value_ty = decl
+                            .params
+                            .get(1)
+                            .map(|(_, t, _)| ty(t))
+                            .unwrap_or_else(|| "Int".to_string());
+                        let value_name = decl
+                            .params
+                            .get(1)
+                            .map(|(n, _, _)| n.clone())
+                            .unwrap_or_else(|| "value".to_string());
+                        if method.is_abstract {
+                            out.push_str(&format!(
+                                "{prefix}set {prop}({value_name}: {value_ty});\n"
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "{prefix}set {prop}({value_name}: {value_ty}) {}\n",
+                                self.block(&decl.body, 1)
+                            ));
+                        }
+                    } else if method.is_abstract {
+                        let params = decl
+                            .params
+                            .iter()
+                            .map(|(n, t, _)| format!("{n}: {}", ty(t)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        out.push_str(&format!(
+                            "{prefix}fn {}({params}) -> {};\n",
+                            decl.name,
+                            ty(&decl.ret)
+                        ));
+                    } else {
+                        let text = self.format_item(&Item::Fn(decl.clone()));
+                        out.push_str(&prefix);
+                        out.push_str(&text.replace('\n', "\n    "));
+                        out.push('\n');
+                    }
                 }
                 out.push('}');
                 out

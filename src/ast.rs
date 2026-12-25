@@ -74,6 +74,90 @@ pub enum Item {
     Impl(ImplDecl),
     Trait(TraitDecl),
     TypeAlias(TypeAliasDecl),
+    /// A class using any inheritance-era form (`extends`,
+    /// `implements`, `abstract`/`final`/`sealed`, a visibility
+    /// modifier, a field default, or an `abstract`/`final`/
+    /// `override` method). A plain `class Name { ... }` keeps
+    /// the historical desugaring to struct + impl (plus a
+    /// synthetic `$class$Name` marker constant so the checker
+    /// knows it is a class and may be extended); see
+    /// docs/INHERITANCE.md.
+    Class(ClassDecl),
+}
+
+/// Member visibility (specification chapter 9). The parser
+/// resolves defaults: fields of an extended class are `Private`
+/// unless written otherwise (the specification default), fields
+/// of a plain class stay `Public` for compatibility, and methods
+/// are `Public` unless written otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Public,
+    Protected,
+    Private,
+}
+
+impl Visibility {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Visibility::Public => "pub",
+            Visibility::Protected => "protected",
+            Visibility::Private => "private",
+        }
+    }
+    /// Restrictiveness rank: a larger rank is less visible. An
+    /// override may widen visibility, never narrow it.
+    pub fn rank(self) -> u8 {
+        match self {
+            Visibility::Public => 0,
+            Visibility::Protected => 1,
+            Visibility::Private => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassDecl {
+    pub name: String,
+    pub span: Span,
+    /// `extends Parent` (single inheritance, specification 9.2).
+    pub parent: Option<(String, Span)>,
+    /// `implements Trait, ...`: each named trait/interface must
+    /// be implemented for this class or inherited from an
+    /// ancestor (checked in the checker).
+    pub implements: Vec<(String, Span)>,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    /// `sealed`: abstract, and direct subclasses may only be
+    /// declared in the same source file.
+    pub is_sealed: bool,
+    pub fields: Vec<ClassField>,
+    pub methods: Vec<ClassMethod>,
+    /// Identity of the source file this declaration was parsed
+    /// from (one id per `parse_program` call), for `sealed`.
+    pub file_id: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassField {
+    pub name: String,
+    pub span: Span,
+    pub vis: Visibility,
+    pub ty: TypeExpr,
+    /// `field: Type = expr`: evaluated at each construction
+    /// that omits the field, in root-to-leaf declaration order.
+    pub default: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassMethod {
+    pub vis: Visibility,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub is_override: bool,
+    /// The declaration; an abstract method's body is an empty
+    /// block and is never checked or lowered.
+    pub decl: FnDecl,
 }
 
 #[derive(Clone, Debug)]

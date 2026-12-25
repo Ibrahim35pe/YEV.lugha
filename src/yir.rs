@@ -454,6 +454,9 @@ enum PreparedPlace {
         base_ty: Type,
         name: String,
         ty: Type,
+        /// `super.prop`: call the parent accessor directly,
+        /// without dynamic dispatch.
+        direct: bool,
     },
     Invalid,
 }
@@ -658,6 +661,25 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                         m,
                         &key,
                         Some(im.type_name.clone()),
+                        checker,
+                        &const_exprs,
+                        HashMap::new(),
+                        Vec::new(),
+                    );
+                    fns.push(f);
+                    fns.extend(lifted);
+                }
+            }
+            Item::Class(c) => {
+                for m in &c.methods {
+                    if m.is_abstract {
+                        continue;
+                    }
+                    let key = format!("{}${}", c.name, m.decl.name);
+                    let (f, lifted) = lower_fn(
+                        &m.decl,
+                        &key,
+                        Some(c.name.clone()),
                         checker,
                         &const_exprs,
                         HashMap::new(),
@@ -2092,6 +2114,8 @@ impl<'a> Lower<'a> {
                         base_ty,
                         name: field.clone(),
                         ty: sig.params.get(1).cloned().unwrap_or(Type::Error),
+                        direct: matches!(&base.kind, ExprKind::Name(n) if n == "super")
+                            && self.lookup("super").is_none(),
                     };
                 }
                 PreparedPlace::Invalid
@@ -2113,6 +2137,107 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The `super` receiver: the current object (`self` local)
+    /// viewed as its parent class. The parent layout is a
+    /// prefix of the subclass layout, so the pointer is used
+    /// unchanged. Returns (temp, parent reference type).
+    fn super_receiver(&mut self) -> Option<(Temp, Type)> {
+        let owner = self.self_type.clone()?;
+        let parent = self.checker.classes.get(&owner)?.parent.clone()?;
+        let v = self.lookup("self")?;
+        let t = self.temp(v.ty.clone());
+        self.emit(Inst::LoadLocal(t, v.id));
+        let ty = match &v.ty {
+            Type::Ref(m, _) => Type::Ref(*m, Box::new(Type::Named(parent))),
+            _ => Type::Named(parent),
+        };
+        self.temp_types.insert(t, ty.clone());
+        Some((t, ty))
+    }
+
+    fn is_super_base(&self, base: &Expr) -> bool {
+        matches!(&base.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none()
+    }
+
+    /// Dynamic dispatch for a virtual method/property call
+    /// through static class `static_owner`: load the hidden
+    /// `$vtable` class id (slot 0) and branch to the nearest
+    /// concrete implementation for the object's actual class.
+    /// The closed world (whole-program compilation) makes the
+    /// target set exact; the fallback is unreachable for
+    /// checked programs and panics rather than calling an
+    /// abstract or wrong implementation.
+    fn virtual_call(
+        &mut self,
+        static_owner: &str,
+        method: &str,
+        base_t: Temp,
+        arg_temps: Vec<Temp>,
+        ret: &Type,
+    ) -> (Temp, Type) {
+        let groups = self.checker.dispatch_targets(static_owner, method);
+        let id_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(id_t, base_t, 0, Type::Int));
+        let result = self.new_local(ret.clone());
+        let end_l = self.label("dispatch_end");
+        for (ids, decl_owner) in &groups {
+            let mut cond: Option<Temp> = None;
+            for id in ids {
+                let id_const = self.const_int(*id);
+                let eq = self.cmp(BinOp::Eq, id_t, id_const, &Type::Int);
+                cond = Some(match cond {
+                    None => eq,
+                    Some(prev) => {
+                        let t = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(t, BinOp::Or, prev, eq, Type::Bool));
+                        t
+                    }
+                });
+            }
+            let cond = cond.unwrap();
+            let call_l = self.label("dispatch_call");
+            let next_l = self.label("dispatch_next");
+            self.emit(Inst::BrCond(cond, call_l.clone(), next_l.clone()));
+            self.emit(Inst::Label(call_l));
+            let (key, sig) = self
+                .ensure_method_lowered(decl_owner, method, decl_owner)
+                .expect("dispatch target is a concrete method");
+            let mut call_args = vec![base_t];
+            call_args.extend(arg_temps.iter().copied());
+            let t = self.temp(sig.ret.clone());
+            self.emit(Inst::Call(
+                t,
+                key,
+                call_args,
+                sig.params.clone(),
+                sig.ret.clone(),
+            ));
+            self.emit(Inst::StoreLocal(result, t));
+            self.emit(Inst::Br(end_l.clone()));
+            self.emit(Inst::Label(next_l));
+        }
+        // Unreachable for a checked program: every concrete
+        // subclass in the closed world has a target above.
+        let msg_t = self.temp(Type::Str);
+        self.emit(Inst::ConstStr(
+            msg_t,
+            "dynamic dispatch failed: unknown class id".to_string(),
+        ));
+        let panic_t = self.temp(Type::Never);
+        self.emit(Inst::RtCall(
+            panic_t,
+            "yev_rt_panic",
+            vec![msg_t],
+            Type::Never,
+        ));
+        self.emit(Inst::StoreLocal(result, panic_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(ret.clone());
+        self.emit(Inst::LoadLocal(t, result));
+        (t, ret.clone())
+    }
+
     /// Call a computed property's getter (`value: None`) or setter.
     fn property_call(
         &mut self,
@@ -2122,8 +2247,59 @@ impl<'a> Lower<'a> {
         setter: bool,
         value: Option<Temp>,
     ) -> Option<(Temp, Type)> {
+        self.property_call_direct(base_t, base_ty, prop, setter, value, false)
+    }
+
+    fn property_call_direct(
+        &mut self,
+        base_t: Temp,
+        base_ty: &Type,
+        prop: &str,
+        setter: bool,
+        value: Option<Temp>,
+        direct: bool,
+    ) -> Option<(Temp, Type)> {
         let (decl_owner, concrete, _) = self.checker.property_sig(base_ty, prop, setter)?;
         let method = format!("${}${prop}", if setter { "set" } else { "get" });
+        // Virtual property: dispatch unless this is a `super`
+        // call or only one implementation exists in the world.
+        if !direct {
+            if let Type::Named(static_owner) = base_ty.deref_ty() {
+                if self.checker.needs_dispatch(&static_owner, &method) {
+                    let (_, sig) = self.ensure_method_lowered(&decl_owner, &method, &concrete)?;
+                    let args: Vec<Temp> = value.into_iter().collect();
+                    return Some(self.virtual_call(
+                        &static_owner,
+                        &method,
+                        base_t,
+                        args,
+                        &sig.ret.clone(),
+                    ));
+                }
+            }
+        }
+        // A single dispatch target (e.g. one concrete subclass
+        // implementing an abstract property) calls directly.
+        let decl_owner = if direct {
+            decl_owner
+        } else {
+            match base_ty.deref_ty() {
+                Type::Named(static_owner) => {
+                    let groups = self.checker.dispatch_targets(&static_owner, &method);
+                    if groups.len() == 1 {
+                        groups[0].1.clone()
+                    } else {
+                        decl_owner
+                    }
+                }
+                _ => decl_owner,
+            }
+        };
+        let concrete = if self.checker.classes.contains_key(&decl_owner) {
+            decl_owner.clone()
+        } else {
+            concrete
+        };
         let (key, sig) = self.ensure_method_lowered(&decl_owner, &method, &concrete)?;
         if let Some(self_ty) = sig.params.first() {
             self.temp_types.insert(base_t, self_ty.clone());
@@ -2160,8 +2336,9 @@ impl<'a> Lower<'a> {
                 base_t,
                 base_ty,
                 name,
+                direct,
                 ..
-            } => match self.property_call(*base_t, base_ty, name, false, None) {
+            } => match self.property_call_direct(*base_t, base_ty, name, false, None, *direct) {
                 Some((t, _)) => t,
                 None => {
                     let t = self.temp(Type::Int);
@@ -2224,9 +2401,10 @@ impl<'a> Lower<'a> {
                 base_t,
                 base_ty,
                 name,
+                direct,
                 ..
             } => {
-                self.property_call(*base_t, base_ty, name, true, Some(temp));
+                self.property_call_direct(*base_t, base_ty, name, true, Some(temp), *direct);
             }
             PreparedPlace::Index { base_t, idx_t, .. } => {
                 let t = self.temp(Type::Unit);
@@ -2367,6 +2545,11 @@ impl<'a> Lower<'a> {
     fn expr_borrowed(&mut self, e: &Expr) -> (Temp, Type) {
         match &e.kind {
             ExprKind::Name(name) => {
+                if name == "super" && self.lookup(name).is_none() {
+                    if let Some(result) = self.super_receiver() {
+                        return result;
+                    }
+                }
                 if let Some(v) = self.lookup(name) {
                     let t = self.temp(v.ty.clone());
                     self.emit(Inst::LoadLocal(t, v.id));
@@ -2400,7 +2583,10 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                if let Some(result) = self.property_call(base_t, &base_ty, field, false, None) {
+                let direct = self.is_super_base(base);
+                if let Some(result) =
+                    self.property_call_direct(base_t, &base_ty, field, false, None, direct)
+                {
                     return result;
                 }
                 self.expr(e, None)
@@ -2635,7 +2821,10 @@ impl<'a> Lower<'a> {
                 }
                 // Computed property: a getter call; the root is not
                 // moved (the value is freshly produced).
-                if let Some(result) = self.property_call(base_t, &base_ty, field, false, None) {
+                let direct = self.is_super_base(base);
+                if let Some(result) =
+                    self.property_call_direct(base_t, &base_ty, field, false, None, direct)
+                {
                     return result;
                 }
                 let t = self.temp(Type::Error);
@@ -2699,16 +2888,44 @@ impl<'a> Lower<'a> {
                 };
                 let info = self.checker.structs.get(&concrete).cloned().unwrap();
                 let mut values: Vec<(usize, Temp)> = Vec::new();
-                for (fname, value, _) in fields {
-                    if let Some((idx, (_, fty))) = info
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (n, _))| n == fname)
-                    {
+                if self.checker.classes.contains_key(&concrete) {
+                    // Class construction: initializers and field
+                    // defaults evaluate in flattened root-to-leaf
+                    // declaration order (base fields first), then
+                    // the hidden `$vtable` class id is stored.
+                    let class_id = self.checker.classes[&concrete].id;
+                    for (idx, (fname, fty)) in info.fields.iter().enumerate() {
+                        if fname == "$vtable" {
+                            let vt = self.const_int(class_id);
+                            values.push((idx, vt));
+                            continue;
+                        }
                         let fty = fty.clone();
-                        let (vt, _) = self.expr(value, Some(&fty));
-                        values.push((idx, vt));
+                        if let Some((_, value, _)) = fields.iter().find(|(n, _, _)| n == fname) {
+                            let value = value.clone();
+                            let (vt, _) = self.expr(&value, Some(&fty));
+                            values.push((idx, vt));
+                        } else if let Some(default) = self
+                            .checker
+                            .lookup_field(&concrete, fname)
+                            .and_then(|(_, f)| f.default)
+                        {
+                            let (vt, _) = self.expr(&default, Some(&fty));
+                            values.push((idx, vt));
+                        }
+                    }
+                } else {
+                    for (fname, value, _) in fields {
+                        if let Some((idx, (_, fty))) = info
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == fname)
+                        {
+                            let fty = fty.clone();
+                            let (vt, _) = self.expr(value, Some(&fty));
+                            values.push((idx, vt));
+                        }
                     }
                 }
                 let box_t = self.temp(Type::Named(concrete.clone()));
@@ -2732,9 +2949,22 @@ impl<'a> Lower<'a> {
                     vec![],
                     Type::List(Box::new(expected_elem.clone().unwrap_or(Type::Int))),
                 ));
-                // Element type comes from the expected type or from
-                // the first element's actual type — never a guess.
-                let mut elem_ty = expected_elem;
+                // Element type comes from the expected type, or
+                // the least upper bound of the elements (so
+                // `[Dog, Cat]` is a `List<Animal>`), or the first
+                // element's actual type.
+                let mut elem_ty = expected_elem.or_else(|| {
+                    let mut acc: Option<Type> = None;
+                    for elem in elems {
+                        if let Some(t) = self.guess_ty(elem) {
+                            acc = Some(match acc {
+                                None => t,
+                                Some(prev) => self.checker.lub_type(&prev, &t).unwrap_or(prev),
+                            });
+                        }
+                    }
+                    acc
+                });
                 for elem in elems {
                     let (vt, vty) = self.expr(elem, elem_ty.as_ref());
                     if elem_ty.is_none() {
@@ -2853,8 +3083,9 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::Label(end_l));
                 let result_ty = match expected {
                     Some(t) => t.clone(),
-                    None if then_ty != Type::Never => then_ty,
-                    None => else_ty,
+                    None if then_ty == Type::Never => else_ty,
+                    None if else_ty == Type::Never => then_ty,
+                    None => self.checker.lub_type(&then_ty, &else_ty).unwrap_or(then_ty),
                 };
                 self.locals[result_id] = result_ty.clone();
                 let t = self.temp(result_ty.clone());
@@ -2892,10 +3123,18 @@ impl<'a> Lower<'a> {
                 .lookup(name)
                 .map(|v| v.ty)
                 .or_else(|| self.checker.consts.get(name).cloned()),
-            ExprKind::ListLit(items) => items
-                .first()
-                .and_then(|i| self.guess_ty(i))
-                .map(|t| Type::List(Box::new(t))),
+            ExprKind::ListLit(items) => {
+                let mut acc: Option<Type> = None;
+                for item in items {
+                    if let Some(t) = self.guess_ty(item) {
+                        acc = Some(match acc {
+                            None => t,
+                            Some(prev) => self.checker.lub_type(&prev, &t).unwrap_or(prev),
+                        });
+                    }
+                }
+                acc.map(|t| Type::List(Box::new(t)))
+            }
             ExprKind::TupleLit(items) => {
                 let mut ts = Vec::new();
                 for i in items {
@@ -3308,6 +3547,21 @@ impl<'a> Lower<'a> {
         args: &[Expr],
         expected: Option<&Type>,
     ) -> (Temp, Type) {
+        // `super::make(...)` is the parent class's associated
+        // function.
+        let super_parts;
+        let parts = if parts[0] == "super" && parts.len() == 2 {
+            let parent = self
+                .self_type
+                .as_ref()
+                .and_then(|owner| self.checker.classes.get(owner))
+                .and_then(|info| info.parent.clone())
+                .unwrap_or_else(|| parts[0].clone());
+            super_parts = vec![parent, parts[1].clone()];
+            &super_parts
+        } else {
+            parts
+        };
         let (owner, variant) = (&parts[0], &parts[1]);
         if args.is_empty() {
             if let Some((ty, value)) = associated_const(owner, variant) {
@@ -3380,11 +3634,8 @@ impl<'a> Lower<'a> {
                 (box_t, ty)
             }
             _ => {
-                if self
-                    .checker
-                    .methods
-                    .contains_key(&(owner.clone(), variant.clone()))
-                {
+                if let Some((decl_owner, _, _)) = self.checker.lookup_method(owner, variant) {
+                    let owner = &decl_owner;
                     // An async associated fn's expected type is
                     // `Task<Owner<..>>`; unwrap for owner inference.
                     let expected_owned;
@@ -3801,6 +4052,131 @@ impl<'a> Lower<'a> {
         (t, ty)
     }
 
+    /// Runtime dynamic-type test shared by `is_a`/`downcast`:
+    /// compare the hidden `$vtable` class id against the target
+    /// class's subtree. A target that is the static class or an
+    /// ancestor always matches.
+    fn dynamic_type_matches(&mut self, value_t: Temp, source: &str, target: &str) -> Temp {
+        if self.checker.is_subclass(source, target) {
+            let t = self.temp(Type::Bool);
+            self.emit(Inst::ConstBool(t, true));
+            return t;
+        }
+        let id_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(id_t, value_t, 0, Type::Int));
+        let mut cond: Option<Temp> = None;
+        for class in self.checker.class_subtree(target) {
+            let id = self.checker.classes[&class].id;
+            let id_const = self.const_int(id);
+            let eq = self.cmp(BinOp::Eq, id_t, id_const, &Type::Int);
+            cond = Some(match cond {
+                None => eq,
+                Some(prev) => {
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(t, BinOp::Or, prev, eq, Type::Bool));
+                    t
+                }
+            });
+        }
+        cond.unwrap_or_else(|| {
+            let t = self.temp(Type::Bool);
+            self.emit(Inst::ConstBool(t, false));
+            t
+        })
+    }
+
+    fn cast_builtin(&mut self, name: &str, target: &Type, args: &[Expr]) -> (Temp, Type) {
+        let target_name = match target {
+            Type::Named(n) => n.clone(),
+            _ => String::new(),
+        };
+        if name == "is_a" {
+            let (value_t, value_ty) = self.expr_borrowed(&args[0]);
+            let source = match value_ty.deref_ty() {
+                Type::Named(n) => n,
+                _ => String::new(),
+            };
+            let cond = self.dynamic_type_matches(value_t, &source, &target_name);
+            return (cond, Type::Bool);
+        }
+        // downcast consumes the value; Err returns it unchanged.
+        let (value_t, value_ty) = self.expr(&args[0], None);
+        let source = match value_ty.deref_ty() {
+            Type::Named(n) => n,
+            _ => String::new(),
+        };
+        let ret = Type::Result(
+            Box::new(target.clone()),
+            Box::new(Type::Named(source.clone())),
+        );
+        let cond = self.dynamic_type_matches(value_t, &source, &target_name);
+        let result = self.new_local(ret.clone());
+        let ok_l = self.label("downcast_ok");
+        let err_l = self.label("downcast_err");
+        let end_l = self.label("downcast_end");
+        self.emit(Inst::BrCond(cond, ok_l.clone(), err_l.clone()));
+        self.emit(Inst::Label(ok_l));
+        let ok_box = self.tagged_box(0, Some(value_t), ret.clone());
+        self.emit(Inst::StoreLocal(result, ok_box));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(err_l));
+        let err_box = self.tagged_box(1, Some(value_t), ret.clone());
+        self.emit(Inst::StoreLocal(result, err_box));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(ret.clone());
+        self.emit(Inst::LoadLocal(t, result));
+        (t, ret)
+    }
+
+    /// `class_name(&value)`: the dynamic class name, selected
+    /// by the hidden `$vtable` id (the static name for a
+    /// standalone class with no hierarchy).
+    fn class_name_builtin(&mut self, args: &[Expr]) -> (Temp, Type) {
+        let (value_t, value_ty) = self.expr_borrowed(&args[0]);
+        let static_name = match value_ty.deref_ty() {
+            Type::Named(n) => n,
+            _ => String::new(),
+        };
+        let in_hierarchy = self
+            .checker
+            .classes
+            .get(&static_name)
+            .map(|c| c.in_hierarchy)
+            .unwrap_or(false);
+        if !in_hierarchy {
+            let t = self.temp(Type::Str);
+            self.emit(Inst::ConstStr(t, static_name));
+            return (t, Type::Str);
+        }
+        let id_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(id_t, value_t, 0, Type::Int));
+        let result = self.new_local(Type::Str);
+        let end_l = self.label("class_name_end");
+        for class in self.checker.class_subtree(&static_name) {
+            let id = self.checker.classes[&class].id;
+            let id_const = self.const_int(id);
+            let eq = self.cmp(BinOp::Eq, id_t, id_const, &Type::Int);
+            let hit_l = self.label("class_name_hit");
+            let next_l = self.label("class_name_next");
+            self.emit(Inst::BrCond(eq, hit_l.clone(), next_l.clone()));
+            self.emit(Inst::Label(hit_l));
+            let name_t = self.temp(Type::Str);
+            self.emit(Inst::ConstStr(name_t, class));
+            self.emit(Inst::StoreLocal(result, name_t));
+            self.emit(Inst::Br(end_l.clone()));
+            self.emit(Inst::Label(next_l));
+        }
+        let fallback = self.temp(Type::Str);
+        self.emit(Inst::ConstStr(fallback, static_name));
+        self.emit(Inst::StoreLocal(result, fallback));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(Type::Str);
+        self.emit(Inst::LoadLocal(t, result));
+        (t, Type::Str)
+    }
+
     fn generic_call(&mut self, span: Span, name: &str, args: &[Expr]) -> (Temp, Type) {
         let (template, arg_tys) = self
             .checker
@@ -3814,6 +4190,10 @@ impl<'a> Lower<'a> {
                 .map(|t| crate::checker::subst_type(t, &self.subst))
                 .unwrap_or(Type::Int);
             return self.channel_new(elem, args);
+        }
+        if template == "downcast" || template == "is_a" {
+            let target = arg_tys.first().cloned().unwrap_or(Type::Error);
+            return self.cast_builtin(&template, &target, args);
         }
         let concrete_tys: Vec<Type> = arg_tys
             .iter()
@@ -4247,32 +4627,35 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             if let Some(owner) = owner {
-                let base_owner = owner.split('$').next().unwrap_or(&owner).to_string();
-                let decl_owner = if self
-                    .checker
-                    .methods
-                    .contains_key(&(owner.clone(), method.clone()))
-                {
-                    Some(owner.clone())
-                } else if self
-                    .checker
-                    .methods
-                    .contains_key(&(base_owner.clone(), method.clone()))
-                {
-                    Some(base_owner)
-                } else {
-                    None
-                };
-                if let Some(decl_owner) = decl_owner {
-                    let (_, has_self) = self
-                        .checker
-                        .methods
-                        .get(&(decl_owner.clone(), method.clone()))
-                        .cloned()
-                        .unwrap();
+                // Resolution order: static class, then ancestors.
+                let found = self.checker.lookup_method(&owner, method);
+                if let Some((decl_owner, _, has_self)) = found {
+                    // One possible implementation in the closed
+                    // world calls directly, even when the static
+                    // declaration is abstract.
+                    let decl_owner = if self.is_super_base(base) {
+                        decl_owner
+                    } else {
+                        let groups = self.checker.dispatch_targets(&owner, method);
+                        if groups.len() == 1 {
+                            groups[0].1.clone()
+                        } else {
+                            decl_owner
+                        }
+                    };
                     if has_self {
+                        // An inherited class method lowers once,
+                        // under its declaring class (so `super`
+                        // inside it means the declaring class's
+                        // parent); generic owners instantiate per
+                        // concrete type as before.
+                        let concrete = if self.checker.classes.contains_key(&owner) {
+                            decl_owner.clone()
+                        } else {
+                            owner.clone()
+                        };
                         if let Some((key, sig)) =
-                            self.ensure_method_lowered(&decl_owner, method, &owner)
+                            self.ensure_method_lowered(&decl_owner, method, &concrete)
                         {
                             let self_ty = sig.params.first().cloned().unwrap_or(Type::Unit);
                             self.temp_types.insert(base_t, self_ty.clone());
@@ -4296,6 +4679,24 @@ impl<'a> Lower<'a> {
                                 return self.spawn_wrapped(captures, ret, |names| {
                                     direct_call_expr(&key, names)
                                 });
+                            }
+                            // Dynamic dispatch: a virtual call
+                            // through a base class selects the
+                            // override for the object's actual
+                            // class. `super.method(...)` and
+                            // single-implementation slots call
+                            // directly.
+                            if !self.is_super_base(base)
+                                && self.checker.needs_dispatch(&owner, method)
+                            {
+                                let rest: Vec<Temp> = arg_temps.iter().skip(1).copied().collect();
+                                return self.virtual_call(
+                                    &owner,
+                                    method,
+                                    base_t,
+                                    rest,
+                                    &sig.ret.clone(),
+                                );
                             }
                             let t = self.temp(sig.ret.clone());
                             self.emit(Inst::Call(
@@ -4746,6 +5147,9 @@ impl<'a> Lower<'a> {
                 return self.generic_call(span, name, args);
             }
             match name.as_str() {
+                "class_name" => {
+                    return self.class_name_builtin(args);
+                }
                 "to_string" => {
                     let (at, aty) = self.expr_borrowed(&args[0]);
                     let aty = aty.deref_ty();
@@ -5475,8 +5879,12 @@ impl<'a> Lower<'a> {
                 }
                 ArmBody::Block(b) => self.block_with_ty(b, result_ty.as_ref()),
             };
-            if result_ty.is_none() && arm_ty != Type::Never {
-                result_ty = Some(arm_ty);
+            if arm_ty != Type::Never {
+                result_ty = Some(match result_ty {
+                    None => arm_ty,
+                    Some(prev) if expected.is_some() => prev,
+                    Some(prev) => self.checker.lub_type(&prev, &arm_ty).unwrap_or(prev),
+                });
             }
             if let Some(t) = arm_temp {
                 self.emit(Inst::StoreLocal(result_id, t));

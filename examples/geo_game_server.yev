@@ -1,0 +1,94 @@
+// Outside-developer example for the wave-4 completed engines:
+// std/geo.yev, std/game.yev, std/server.yev used the way an
+// application developer would -- no internals, only the public
+// API documented in docs/WAVE4_ENGINES.md.
+// Run: ./target/debug/yevc build examples/geo_game_server.yev
+//        -o /tmp/geo_game_server && /tmp/geo_game_server
+import "../std/geo.yev";
+import "../std/game.yev";
+import "../std/server.yev";
+
+fn api_hello(req: ServerRequest) -> ServerResponse {
+    return server_json(200, &"{\"hello\":\"world\"}");
+}
+fn api_echo(req: ServerRequest) -> ServerResponse {
+    let name = server_form_param(&req, &"name");
+    return server_ok(&("hello " + name));
+}
+
+fn main() -> Int {
+    // --- Geo: WGS84 geodesic, geohash, DMS ---
+    let cairo = geo_point(30.0444, 31.2357);
+    let alex = geo_point(31.2001, 29.9187);
+    let route = geo_geodesic_inverse(&cairo, &alex);
+    print("geo: Cairo->Alexandria metres = ");
+    println(route.distance_m);
+    print("geo: initial bearing = ");
+    println(route.initial_bearing_deg);
+    print("geo: Cairo geohash = ");
+    println(geo_geohash_encode(&cairo, 8));
+    print("geo: Cairo latitude DMS = ");
+    println(geo_format_dms(cairo.lat, true));
+    let halfway = geo_interpolate(&cairo, &alex, 0.5);
+    print("geo: halfway point = ");
+    println(geo_point_to_string(&halfway));
+
+    // --- Game: physics response, steering, save/load ---
+    var world = game_world_new(800.0, 600.0);
+    game_world_seed(&mut world, 7);
+    let player = game_spawn(&mut world, GAME_KIND_PLAYER,
+        100.0, 100.0, 60.0, 0.0, 20.0, 20.0, 10);
+    let enemy = game_spawn(&mut world, GAME_KIND_ENEMY,
+        118.0, 100.0, 0.0, 0.0, 20.0, 20.0, 10);
+    game_resolve_collisions(&mut world, 0.8);
+    match game_get(&world, enemy) {
+        Some(e) => {
+            print("game: enemy knocked to vx = ");
+            println(e.vx);
+        },
+        None => {
+            println("game: enemy missing");
+        }
+    };
+    match game_get(&world, player) {
+        Some(e) => {
+            let steer = game_steer_arrive(
+                &game_entity_center(&e),
+                &game_entity_velocity(&e),
+                &game_vec(400.0, 300.0), 120.0, 300.0, 80.0);
+            print("game: player steering force x = ");
+            println(steer.x);
+        },
+        None => {
+            println("game: player missing");
+        }
+    };
+    let saved = game_world_serialize(&world);
+    let loaded = game_world_deserialize(&saved);
+    print("game: save/load round-trip ok = ");
+    println(loaded.ok);
+
+    // --- Server: routing, form parsing, dispatch (no socket) ---
+    var srv = server_new();
+    server_get(&mut srv, &"/hello", api_hello);
+    server_post(&mut srv, &"/echo", api_echo);
+    let form_req = ServerRequest {
+        method: "POST", path: "/echo", query: "",
+        body: "name=ibrahim",
+        headers_raw:
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+        param_names: [], param_values: []
+    };
+    let form_resp = server_dispatch(&srv, form_req);
+    print("server: form echo = ");
+    println(form_resp.body);
+    let options_req = ServerRequest {
+        method: "OPTIONS", path: "/hello", query: "", body: "",
+        headers_raw: "", param_names: [], param_values: []
+    };
+    let options_resp = server_dispatch(&srv, options_req);
+    print("server: OPTIONS status = ");
+    println(options_resp.status);
+    // To serve for real: server_serve(&srv, 8080);
+    return 0;
+}

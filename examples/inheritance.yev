@@ -1,0 +1,128 @@
+// Class inheritance: abstract/final/sealed classes, single
+// inheritance with `extends`, trait composition with
+// `implements`, virtual dispatch, `super`, visibility,
+// field defaults and checked downcasting.
+
+trait Drawable {
+    fn draw(self: &Self) -> String;
+}
+
+abstract class Shape implements Drawable {
+    protected name: String,
+    private id: Int = 1,
+
+    pub fn label(self: &Self) -> String {
+        return f"{self.name}#{self.id}";
+    }
+    abstract fn area(self: &Self) -> Int;
+    abstract fn draw(self: &Self) -> String;
+    pub final fn describe(self: &Self) -> String {
+        return f"{self.label()} area={self.area()} {self.draw()}";
+    }
+}
+
+final class Square extends Shape {
+    pub side: Int,
+
+    pub fn new(name: String, side: Int) -> Square {
+        return Square { name: name, side: side };
+    }
+    override fn area(self: &Self) -> Int {
+        return self.side * self.side;
+    }
+    override fn draw(self: &Self) -> String {
+        return "[square]";
+    }
+}
+
+class Circle extends Shape {
+    pub radius: Int = 1,
+
+    pub fn new(name: String, radius: Int) -> Circle {
+        return Circle { name: name, radius: radius };
+    }
+    override fn area(self: &Self) -> Int {
+        return 3 * self.radius * self.radius;
+    }
+    override fn draw(self: &Self) -> String {
+        return "(circle)";
+    }
+    pub fn grow(self: &mut Self) -> Unit {
+        self.radius += 1;
+    }
+}
+
+abstract class Employee {
+    protected name: String,
+    protected base: Int = 1000,
+
+    pub fn payslip(self: &Self) -> String {
+        return f"{self.name}: {self.pay()}";
+    }
+    abstract fn pay(self: &Self) -> Int;
+}
+
+class Manager extends Employee {
+    pub bonus: Int = 500,
+
+    pub fn new(name: String) -> Manager {
+        return Manager { name: name };
+    }
+    override fn pay(self: &Self) -> Int {
+        return self.base + self.bonus;
+    }
+}
+
+class Intern extends Employee {
+    pub fn new(name: String) -> Intern {
+        return Intern { name: name, base: 300 };
+    }
+    override fn pay(self: &Self) -> Int {
+        return self.base;
+    }
+}
+
+fn total_area(shapes: &List<Shape>) -> Int {
+    var total: Int = 0;
+    var i: Int = 0;
+    while i < shapes.len() {
+        total += shapes[i].area();
+        i += 1;
+    }
+    return total;
+}
+
+fn main() -> Int {
+    let shapes: List<Shape> = [
+        Square::new("sq", 4),
+        Circle::new("ci", 2),
+    ];
+    var i: Int = 0;
+    while i < shapes.len() {
+        println(shapes[i].describe());
+        i += 1;
+    }
+    println(f"total area {total_area(&shapes)}");
+
+    let staff: List<Employee> = [Manager::new("Mona"), Intern::new("Omar")];
+    var j: Int = 0;
+    while j < staff.len() {
+        println(staff[j].payslip());
+        j += 1;
+    }
+
+    let shape: Shape = Circle::new("big", 3);
+    println(class_name(&shape));
+    println(to_string(is_a::<Circle>(&shape)));
+    match downcast::<Circle>(shape) {
+        Ok(c) => {
+            var circle = c;
+            circle.grow();
+            println(circle.describe());
+        },
+        Err(other) => {
+            println(other.describe());
+        }
+    };
+    return 0;
+}

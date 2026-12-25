@@ -1,0 +1,2313 @@
+// YEV MQTT broker (written in YEV): MQTT 5.0 and 3.1.1 on
+// the same port, built on std/mqtt5.yev + std/mqtt.yev.
+//
+// Completion criteria (declared before implementation, from
+// OASIS MQTT 5.0 and competitor-broker parity -- Mosquitto,
+// HiveMQ, EMQX):
+//   * Both protocol versions, per-connection; v5 properties
+//     and reason codes, v3.1.1 plain forms for v3 clients.
+//   * Sessions: clean start, session expiry (with server
+//     cap), session present, persistent subscriptions,
+//     offline QoS 1/2 queueing with message expiry, inflight
+//     requeue on disconnect, client-id takeover (DISCONNECT
+//     0x8E to the old connection), assigned client identifier.
+//   * Will: will properties, will delay interval interacting
+//     with session expiry, DISCONNECT 0x04, no will on clean
+//     DISCONNECT, will on ungraceful close / keep-alive
+//     timeout (1.5x enforced) / protocol error.
+//   * Retained messages with message expiry, retain
+//     handling 0/1/2, Retain As Published, retain-available
+//     negotiation (DISCONNECT 0x9A), empty-payload clearing.
+//   * Subscriptions: wildcards, No Local, subscription
+//     identifiers on deliveries, shared subscriptions with
+//     round-robin group delivery, overlapping subscriptions
+//     merged to one copy carrying all identifiers,
+//     wildcard/shared/subscription-id availability
+//     negotiation with SUBACK reason codes 0xA2/0x9E/0xA1.
+//   * Flow control and limits: receive maximum advertised
+//     and respected for deliveries, maximum packet size
+//     advertised and enforced (DISCONNECT 0x95), topic alias
+//     maximum advertised, aliases accepted and assigned in
+//     both directions (DISCONNECT 0x94 on abuse), maximum
+//     QoS negotiation (DISCONNECT 0x9F), server keep alive
+//     override, request/response information.
+//   * Authentication: user name/password, enhanced
+//     authentication (AUTH challenge during CONNECT,
+//     re-authentication after), bad-method / not-authorized
+//     reason codes.
+//   * QoS 0/1/2 both directions, QoS 2 duplicate suppression,
+//     PUBACK/PUBREC 0x10 when no subscriber matches, payload
+//     format validation (0x99), reason strings/user
+//     properties forwarded on publishes.
+//
+// Architecture: one core thread owns all broker state;
+// a reader thread per connection forwards socket bytes over
+// a channel, so no locks and no shared mutable state. The
+// core ticks every 50 ms for keep-alive, will delay, session
+// and message expiry.
+//
+// Honest limits: no TLS listener, no persistence to disk
+// (sessions/retained live in memory), no ACLs beyond
+// authentication, no $SYS topics, no bridging/clustering,
+// offline queue unbounded, authentication is a single
+// configured method with a static challenge/expected
+// response (the AUTH packet flow is real; plugging in a
+// SCRAM verifier is application code).
+
+import "mqtt5.yev";
+
+struct MqttBrokerConfig {
+    receive_maximum: Int,
+    maximum_packet_size: Int,
+    topic_alias_maximum: Int,
+    maximum_qos: Int,
+    retain_available: Bool,
+    wildcard_available: Bool,
+    shared_available: Bool,
+    subscription_id_available: Bool,
+    session_expiry_maximum: Int,
+    server_keep_alive: Int,
+    response_information: String,
+    auth_method: String,
+    auth_challenge: String,
+    auth_expected_data: String,
+    username: String,
+    password: String
+}
+fn mqtt_broker_config() -> MqttBrokerConfig {
+    return MqttBrokerConfig {
+        receive_maximum: 20,
+        maximum_packet_size: 16777216,
+        topic_alias_maximum: 32,
+        maximum_qos: 2,
+        retain_available: true,
+        wildcard_available: true,
+        shared_available: true,
+        subscription_id_available: true,
+        session_expiry_maximum: 0 - 1,
+        server_keep_alive: 0 - 1,
+        response_information: "",
+        auth_method: "", auth_challenge: "",
+        auth_expected_data: "",
+        username: "", password: ""
+    };
+}
+fn mqtt_broker_clone_config(
+    config: &MqttBrokerConfig) -> MqttBrokerConfig {
+    return MqttBrokerConfig {
+        receive_maximum: config.receive_maximum,
+        maximum_packet_size: config.maximum_packet_size,
+        topic_alias_maximum: config.topic_alias_maximum,
+        maximum_qos: config.maximum_qos,
+        retain_available: config.retain_available,
+        wildcard_available: config.wildcard_available,
+        shared_available: config.shared_available,
+        subscription_id_available:
+            config.subscription_id_available,
+        session_expiry_maximum: config.session_expiry_maximum,
+        server_keep_alive: config.server_keep_alive,
+        response_information: config.response_information
+            .slice(0, config.response_information.len()),
+        auth_method: config.auth_method.slice(
+            0, config.auth_method.len()),
+        auth_challenge: config.auth_challenge.slice(
+            0, config.auth_challenge.len()),
+        auth_expected_data: config.auth_expected_data.slice(
+            0, config.auth_expected_data.len()),
+        username: config.username.slice(
+            0, config.username.len()),
+        password: config.password.slice(
+            0, config.password.len())
+    };
+}
+
+struct MqttBrokerSubscription {
+    filter: String,
+    full_filter: String,
+    group: String,
+    is_shared: Bool,
+    qos: Int,
+    no_local: Bool,
+    retain_as_published: Bool,
+    retain_handling: Int,
+    subscription_id: Int
+}
+struct MqttBrokerQueued {
+    topic: String,
+    payload: String,
+    qos: Int,
+    retain: Bool,
+    properties: Mqtt5Properties,
+    expiry_deadline_ms: Int,
+    from_client_id: String
+}
+struct MqttBrokerRetained {
+    topic: String,
+    payload: String,
+    qos: Int,
+    properties: Mqtt5Properties,
+    expiry_deadline_ms: Int,
+    from_client_id: String
+}
+struct MqttBrokerInflight {
+    packet_id: Int,
+    qos: Int,
+    state: Int,
+    message: MqttBrokerQueued
+}
+struct MqttBrokerClient {
+    gen: Int,
+    fd: Int,
+    established: Bool,
+    auth_pending: Bool,
+    version: Int,
+    client_id: String,
+    clean_start: Bool,
+    session_expiry: Int,
+    keep_alive: Int,
+    last_seen_ms: Int,
+    buffer: String,
+    username: String,
+    has_will: Bool,
+    will_topic: String,
+    will_payload: String,
+    will_qos: Int,
+    will_retain: Bool,
+    will_properties: Mqtt5Properties,
+    topic_alias_maximum: Int,
+    receive_maximum: Int,
+    maximum_packet_size: Int,
+    request_problem_info: Int,
+    request_response_info: Int,
+    alias_in: List<Mqtt5Alias>,
+    alias_out: List<Mqtt5Alias>,
+    next_alias: Int,
+    subscriptions: List<MqttBrokerSubscription>,
+    next_packet_id: Int,
+    inflight: List<MqttBrokerInflight>,
+    pending: List<MqttBrokerQueued>,
+    offline: List<MqttBrokerQueued>,
+    inbound_qos2: List<Int>,
+    disconnected: Bool,
+    session_deadline_ms: Int,
+    will_pending: Bool,
+    will_deadline_ms: Int
+}
+struct MqttBrokerSharedCounter {
+    key: String,
+    count: Int
+}
+struct MqttBrokerState {
+    config: MqttBrokerConfig,
+    clients: List<MqttBrokerClient>,
+    retained: List<MqttBrokerRetained>,
+    shared_counters: List<MqttBrokerSharedCounter>,
+    broken_gens: List<Int>
+}
+struct MqttBrokerEvent {
+    gen: Int,
+    fd: Int,
+    kind: Int,
+    data: String
+}
+
+fn mqtt_broker_new_client(gen: Int,
+                          fd: Int) -> MqttBrokerClient {
+    return MqttBrokerClient {
+        gen: gen, fd: fd, established: false,
+        auth_pending: false, version: 0, client_id: "",
+        clean_start: true, session_expiry: 0, keep_alive: 0,
+        last_seen_ms: time_ms(), buffer: "", username: "",
+        has_will: false, will_topic: "", will_payload: "",
+        will_qos: 0, will_retain: false,
+        will_properties: mqtt5_properties(),
+        topic_alias_maximum: 0, receive_maximum: 65535,
+        maximum_packet_size: 0 - 1, request_problem_info: 1,
+        request_response_info: 0,
+        alias_in: [], alias_out: [], next_alias: 1,
+        subscriptions: [], next_packet_id: 1,
+        inflight: [], pending: [], offline: [],
+        inbound_qos2: [], disconnected: false,
+        session_deadline_ms: 0, will_pending: false,
+        will_deadline_ms: 0
+    };
+}
+fn mqtt_broker_clone_queued(
+    message: &MqttBrokerQueued) -> MqttBrokerQueued {
+    return MqttBrokerQueued {
+        topic: message.topic.slice(0, message.topic.len()),
+        payload: message.payload.slice(
+            0, message.payload.len()),
+        qos: message.qos, retain: message.retain,
+        properties: mqtt5_clone_properties(
+            &message.properties),
+        expiry_deadline_ms: message.expiry_deadline_ms,
+        from_client_id: message.from_client_id.slice(
+            0, message.from_client_id.len())
+    };
+}
+fn mqtt_broker_clone_subscription(
+    sub: &MqttBrokerSubscription) -> MqttBrokerSubscription {
+    return MqttBrokerSubscription {
+        filter: sub.filter.slice(0, sub.filter.len()),
+        full_filter: sub.full_filter.slice(
+            0, sub.full_filter.len()),
+        group: sub.group.slice(0, sub.group.len()),
+        is_shared: sub.is_shared, qos: sub.qos,
+        no_local: sub.no_local,
+        retain_as_published: sub.retain_as_published,
+        retain_handling: sub.retain_handling,
+        subscription_id: sub.subscription_id
+    };
+}
+fn mqtt_broker_clone_retained(
+    retained: &MqttBrokerRetained) -> MqttBrokerRetained {
+    return MqttBrokerRetained {
+        topic: retained.topic.slice(0, retained.topic.len()),
+        payload: retained.payload.slice(
+            0, retained.payload.len()),
+        qos: retained.qos,
+        properties: mqtt5_clone_properties(
+            &retained.properties),
+        expiry_deadline_ms: retained.expiry_deadline_ms,
+        from_client_id: retained.from_client_id.slice(
+            0, retained.from_client_id.len())
+    };
+}
+fn mqtt_broker_client_index(state: &MqttBrokerState,
+                            gen: Int) -> Int {
+    var i = 0;
+    while i < state.clients.len() {
+        if state.clients[i].gen == gen {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn mqtt_broker_send(state: &mut MqttBrokerState, idx: Int,
+                    bytes: &String) -> Bool {
+    if idx < 0 || idx >= state.clients.len()
+        || state.clients[idx].disconnected
+        || state.clients[idx].fd < 0 || bytes.len() == 0 {
+        return false;
+    }
+    // Respect the client's maximum packet size: an oversized
+    // delivery is dropped, never sent truncated.
+    if state.clients[idx].maximum_packet_size > 0
+        && bytes.len()
+            > state.clients[idx].maximum_packet_size {
+        return false;
+    }
+    if !tcp_send(state.clients[idx].fd, bytes) {
+        state.broken_gens.push(state.clients[idx].gen);
+        return false;
+    }
+    return true;
+}
+fn mqtt_broker_allocate_id(state: &mut MqttBrokerState,
+                           idx: Int) -> Int {
+    var tries = 0;
+    while tries < 65535 {
+        let packet_id = state.clients[idx].next_packet_id;
+        state.clients[idx].next_packet_id =
+            state.clients[idx].next_packet_id + 1;
+        if state.clients[idx].next_packet_id > 65535 {
+            state.clients[idx].next_packet_id = 1;
+        }
+        var in_use = false;
+        var i = 0;
+        while i < state.clients[idx].inflight.len() {
+            if state.clients[idx].inflight[i].packet_id
+                == packet_id {
+                in_use = true;
+            }
+            i = i + 1;
+        }
+        if !in_use {
+            return packet_id;
+        }
+        tries = tries + 1;
+    }
+    return 0 - 1;
+}
+
+// Deliver one copy to one client (or queue it offline /
+// behind the receive-maximum window).
+fn mqtt_broker_deliver_to(state: &mut MqttBrokerState,
+                          idx: Int,
+                          message: &MqttBrokerQueued)
+    -> Unit {
+    let now = time_ms();
+    if message.expiry_deadline_ms > 0
+        && now >= message.expiry_deadline_ms {
+        return;
+    }
+    if state.clients[idx].disconnected
+        || !state.clients[idx].established {
+        if message.qos > 0 {
+            state.clients[idx].offline.push(
+                mqtt_broker_clone_queued(message));
+        }
+        return;
+    }
+    if message.qos > 0
+        && state.clients[idx].inflight.len()
+            >= state.clients[idx].receive_maximum {
+        state.clients[idx].pending.push(
+            mqtt_broker_clone_queued(message));
+        return;
+    }
+    var packet_id = 0;
+    if message.qos > 0 {
+        packet_id = mqtt_broker_allocate_id(state, idx);
+        if packet_id < 0 {
+            state.clients[idx].pending.push(
+                mqtt_broker_clone_queued(message));
+            return;
+        }
+    }
+    var packet = "";
+    if state.clients[idx].version == 5 {
+        var props = mqtt5_clone_properties(
+            &message.properties);
+        props.topic_alias = 0;
+        if message.expiry_deadline_ms > 0 {
+            let remaining_ms =
+                message.expiry_deadline_ms - now;
+            var remaining_s = (remaining_ms + 999) / 1000;
+            if remaining_s < 1 {
+                remaining_s = 1;
+            }
+            props.message_expiry = remaining_s;
+        } else {
+            props.message_expiry = 0 - 1;
+        }
+        var topic = message.topic.slice(
+            0, message.topic.len());
+        if state.clients[idx].topic_alias_maximum > 0 {
+            var found_alias = 0;
+            var i = 0;
+            while i < state.clients[idx].alias_out.len() {
+                if &state.clients[idx].alias_out[i].topic
+                    == &message.topic {
+                    found_alias =
+                        state.clients[idx].alias_out[i].alias;
+                }
+                i = i + 1;
+            }
+            if found_alias > 0 {
+                props.topic_alias = found_alias;
+                topic = "";
+            } else if state.clients[idx].alias_out.len()
+                < state.clients[idx].topic_alias_maximum {
+                let alias = state.clients[idx].next_alias;
+                state.clients[idx].next_alias = alias + 1;
+                state.clients[idx].alias_out.push(
+                    Mqtt5Alias {
+                        alias: alias,
+                        topic: message.topic.slice(
+                            0, message.topic.len())
+                    });
+                props.topic_alias = alias;
+            }
+        }
+        var options = mqtt5_publish_options(message.qos);
+        options.retain = message.retain;
+        options.packet_id = packet_id;
+        options.properties = props;
+        packet = mqtt5_publish_packet(&topic,
+            &message.payload, &options);
+    } else {
+        packet = mqtt_publish_packet(&message.topic,
+            &message.payload, message.qos, message.retain,
+            false, packet_id);
+    }
+    if packet.len() == 0 {
+        return;
+    }
+    let sent = mqtt_broker_send(state, idx, &packet);
+    if message.qos > 0 {
+        // Track even when the send failed: the broken-client
+        // teardown requeues inflight messages for the session.
+        state.clients[idx].inflight.push(
+            MqttBrokerInflight {
+                packet_id: packet_id, qos: message.qos,
+                state: 1,
+                message: mqtt_broker_clone_queued(message)
+            });
+    }
+    if !sent && message.qos == 0 {
+        // QoS 0 to a dead socket: nothing to requeue.
+    }
+}
+fn mqtt_broker_flush_pending(state: &mut MqttBrokerState,
+                             idx: Int) -> Unit {
+    while state.clients[idx].pending.len() > 0
+        && !state.clients[idx].disconnected
+        && state.clients[idx].inflight.len()
+            < state.clients[idx].receive_maximum {
+        var next = MqttBrokerQueued {
+            topic: "", payload: "", qos: 0, retain: false,
+            properties: mqtt5_properties(),
+            expiry_deadline_ms: 0, from_client_id: ""
+        };
+        match state.clients[idx].pending.remove(0) {
+            Some(message) => {
+                next = message;
+            },
+            None => {
+                return;
+            },
+        };
+        mqtt_broker_deliver_to(state, idx, &next);
+    }
+}
+
+struct MqttBrokerCandidate {
+    client_index: Int,
+    qos: Int,
+    retain: Bool,
+    subscription_ids: List<Int>
+}
+// Route a published message to matching subscriptions.
+// Returns how many subscriptions matched (for the
+// no-matching-subscribers ack reason).
+fn mqtt_broker_deliver(state: &mut MqttBrokerState,
+                       message: &MqttBrokerQueued) -> Int {
+    var matched = 0;
+    // Normal subscriptions, merged per client.
+    var candidates: List<MqttBrokerCandidate> = [];
+    var i = 0;
+    while i < state.clients.len() {
+        if state.clients[i].established
+            || state.clients[i].disconnected {
+            var best_qos = 0 - 1;
+            var retain_flag = false;
+            var sub_ids: List<Int> = [];
+            var j = 0;
+            while j < state.clients[i].subscriptions.len() {
+                let sub = mqtt_broker_clone_subscription(
+                    &state.clients[i].subscriptions[j]);
+                if !sub.is_shared
+                    && mqtt_topic_matches(&sub.filter,
+                        &message.topic) {
+                    let own = &state.clients[i].client_id
+                        == &message.from_client_id
+                        && message.from_client_id.len() > 0;
+                    if !(sub.no_local && own) {
+                        matched = matched + 1;
+                        var delivery_qos = message.qos;
+                        if sub.qos < delivery_qos {
+                            delivery_qos = sub.qos;
+                        }
+                        if delivery_qos > best_qos {
+                            best_qos = delivery_qos;
+                        }
+                        if message.retain
+                            && sub.retain_as_published {
+                            retain_flag = true;
+                        }
+                        if sub.subscription_id > 0 {
+                            sub_ids.push(
+                                sub.subscription_id);
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+            if best_qos >= 0 {
+                candidates.push(MqttBrokerCandidate {
+                    client_index: i, qos: best_qos,
+                    retain: retain_flag,
+                    subscription_ids: sub_ids
+                });
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < candidates.len() {
+        var copy = mqtt_broker_clone_queued(message);
+        copy.qos = candidates[i].qos;
+        copy.retain = candidates[i].retain;
+        copy.properties.subscription_identifiers = [];
+        var k = 0;
+        while k < candidates[i].subscription_ids.len() {
+            copy.properties.subscription_identifiers.push(
+                candidates[i].subscription_ids[k]);
+            k = k + 1;
+        }
+        mqtt_broker_deliver_to(state,
+            candidates[i].client_index, &copy);
+        i = i + 1;
+    }
+    // Shared subscriptions: one member per group+filter,
+    // round-robin.
+    var group_keys: List<String> = [];
+    i = 0;
+    while i < state.clients.len() {
+        var j = 0;
+        while j < state.clients[i].subscriptions.len() {
+            let sub = mqtt_broker_clone_subscription(
+                    &state.clients[i].subscriptions[j]);
+            if sub.is_shared
+                && mqtt_topic_matches(&sub.filter,
+                    &message.topic) {
+                let key = sub.group + "\n" + sub.filter;
+                var seen = false;
+                var k = 0;
+                while k < group_keys.len() {
+                    if &group_keys[k] == &key {
+                        seen = true;
+                    }
+                    k = k + 1;
+                }
+                if !seen {
+                    group_keys.push(key);
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var g = 0;
+    while g < group_keys.len() {
+        var members: List<MqttBrokerCandidate> = [];
+        i = 0;
+        while i < state.clients.len() {
+            if state.clients[i].established
+                || state.clients[i].disconnected {
+                var j = 0;
+                while j
+                    < state.clients[i].subscriptions.len() {
+                    let sub = mqtt_broker_clone_subscription(
+                        &state.clients[i].subscriptions[j]);
+                    if sub.is_shared
+                        && &(sub.group + "\n" + sub.filter)
+                            == &group_keys[g]
+                        && mqtt_topic_matches(&sub.filter,
+                            &message.topic) {
+                        matched = matched + 1;
+                        var delivery_qos = message.qos;
+                        if sub.qos < delivery_qos {
+                            delivery_qos = sub.qos;
+                        }
+                        var sub_ids: List<Int> = [];
+                        if sub.subscription_id > 0 {
+                            sub_ids.push(
+                                sub.subscription_id);
+                        }
+                        members.push(MqttBrokerCandidate {
+                            client_index: i,
+                            qos: delivery_qos,
+                            retain: message.retain
+                                && sub.retain_as_published,
+                            subscription_ids: sub_ids
+                        });
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if members.len() > 0 {
+            var counter_index = 0 - 1;
+            var k = 0;
+            while k < state.shared_counters.len() {
+                if &state.shared_counters[k].key
+                    == &group_keys[g] {
+                    counter_index = k;
+                }
+                k = k + 1;
+            }
+            if counter_index < 0 {
+                state.shared_counters.push(
+                    MqttBrokerSharedCounter {
+                        key: group_keys[g].slice(
+                            0, group_keys[g].len()),
+                        count: 0
+                    });
+                counter_index =
+                    state.shared_counters.len() - 1;
+            }
+            let pick = state.shared_counters[counter_index]
+                .count % members.len();
+            state.shared_counters[counter_index].count =
+                state.shared_counters[counter_index].count + 1;
+            var copy = mqtt_broker_clone_queued(message);
+            copy.qos = members[pick].qos;
+            copy.retain = members[pick].retain;
+            copy.properties.subscription_identifiers = [];
+            k = 0;
+            while k < members[pick].subscription_ids.len() {
+                copy.properties.subscription_identifiers
+                    .push(members[pick].subscription_ids[k]);
+                k = k + 1;
+            }
+            mqtt_broker_deliver_to(state,
+                members[pick].client_index, &copy);
+        }
+        g = g + 1;
+    }
+    return matched;
+}
+
+// Publish a client's will now (retained handling included).
+fn mqtt_broker_publish_will(state: &mut MqttBrokerState,
+                            topic: &String,
+                            payload: &String, qos: Int,
+                            retain: Bool,
+                            will_props: &Mqtt5Properties,
+                            from_client_id: &String)
+    -> Unit {
+    var props = mqtt5_properties();
+    props.payload_format = will_props.payload_format;
+    props.content_type = will_props.content_type.slice(
+        0, will_props.content_type.len());
+    props.response_topic = will_props.response_topic.slice(
+        0, will_props.response_topic.len());
+    props.correlation_data = will_props.correlation_data
+        .slice(0, will_props.correlation_data.len());
+    props.has_correlation_data =
+        will_props.has_correlation_data;
+    var i = 0;
+    while i < will_props.user_properties.len() {
+        props.user_properties.push(Mqtt5UserProperty {
+            key: will_props.user_properties[i].key.slice(
+                0, will_props.user_properties[i].key.len()),
+            value: will_props.user_properties[i].value.slice(
+                0, will_props.user_properties[i].value.len())
+        });
+        i = i + 1;
+    }
+    var deadline = 0;
+    if will_props.message_expiry >= 0 {
+        deadline = time_ms() + will_props.message_expiry * 1000;
+    }
+    let message = MqttBrokerQueued {
+        topic: topic.slice(0, topic.len()),
+        payload: payload.slice(0, payload.len()),
+        qos: qos, retain: retain, properties: props,
+        expiry_deadline_ms: deadline,
+        from_client_id: from_client_id.slice(
+            0, from_client_id.len())
+    };
+    if retain {
+        mqtt_broker_store_retained(state, &message);
+    }
+    mqtt_broker_deliver(state, &message);
+}
+fn mqtt_broker_store_retained(state: &mut MqttBrokerState,
+                              message: &MqttBrokerQueued)
+    -> Unit {
+    var i = 0;
+    while i < state.retained.len() {
+        if &state.retained[i].topic == &message.topic {
+            state.retained.remove(i);
+            i = state.retained.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if message.payload.len() > 0 {
+        state.retained.push(MqttBrokerRetained {
+            topic: message.topic.slice(0, message.topic.len()),
+            payload: message.payload.slice(
+                0, message.payload.len()),
+            qos: message.qos,
+            properties: mqtt5_clone_properties(
+                &message.properties),
+            expiry_deadline_ms: message.expiry_deadline_ms,
+            from_client_id: message.from_client_id.slice(
+                0, message.from_client_id.len())
+        });
+    }
+}
+
+// Tear down a connection. will_mode: 0 discard the will,
+// 1 fire it under will-delay/session-expiry rules, 2 fire
+// it now. The session record is kept (disconnected) when
+// the session expiry is non-zero; otherwise removed.
+fn mqtt_broker_teardown(state: &mut MqttBrokerState,
+                        idx: Int, will_mode: Int) -> Unit {
+    if idx < 0 || idx >= state.clients.len() {
+        return;
+    }
+    let now = time_ms();
+    let was_established = state.clients[idx].established;
+    let has_will = state.clients[idx].has_will
+        && was_established;
+    let will_topic = state.clients[idx].will_topic.slice(
+        0, state.clients[idx].will_topic.len());
+    let will_payload = state.clients[idx].will_payload.slice(
+        0, state.clients[idx].will_payload.len());
+    let will_qos = state.clients[idx].will_qos;
+    let will_retain = state.clients[idx].will_retain;
+    let will_props = mqtt5_clone_properties(
+        &state.clients[idx].will_properties);
+    let from_id = state.clients[idx].client_id.slice(
+        0, state.clients[idx].client_id.len());
+    let session_expiry = state.clients[idx].session_expiry;
+    if state.clients[idx].fd >= 0 {
+        tcp_close(state.clients[idx].fd);
+    }
+    state.clients[idx].fd = 0 - 1;
+    state.clients[idx].buffer = "";
+    state.clients[idx].alias_in = [];
+    state.clients[idx].alias_out = [];
+    state.clients[idx].next_alias = 1;
+    // Requeue unacknowledged deliveries ahead of the offline
+    // queue for the next connection of this session.
+    if state.clients[idx].inflight.len() > 0 {
+        var requeued: List<MqttBrokerQueued> = [];
+        var i = 0;
+        while i < state.clients[idx].inflight.len() {
+            requeued.push(mqtt_broker_clone_queued(
+                &state.clients[idx].inflight[i].message));
+            i = i + 1;
+        }
+        i = 0;
+        while i < state.clients[idx].pending.len() {
+            requeued.push(mqtt_broker_clone_queued(
+                &state.clients[idx].pending[i]));
+            i = i + 1;
+        }
+        i = 0;
+        while i < state.clients[idx].offline.len() {
+            requeued.push(mqtt_broker_clone_queued(
+                &state.clients[idx].offline[i]));
+            i = i + 1;
+        }
+        state.clients[idx].offline = requeued;
+        state.clients[idx].inflight = [];
+        state.clients[idx].pending = [];
+    } else if state.clients[idx].pending.len() > 0 {
+        var merged: List<MqttBrokerQueued> = [];
+        var i = 0;
+        while i < state.clients[idx].pending.len() {
+            merged.push(mqtt_broker_clone_queued(
+                &state.clients[idx].pending[i]));
+            i = i + 1;
+        }
+        i = 0;
+        while i < state.clients[idx].offline.len() {
+            merged.push(mqtt_broker_clone_queued(
+                &state.clients[idx].offline[i]));
+            i = i + 1;
+        }
+        state.clients[idx].offline = merged;
+        state.clients[idx].pending = [];
+    }
+    var fire_now = false;
+    var schedule_will = false;
+    if has_will && will_mode == 2 {
+        fire_now = true;
+    }
+    if has_will && will_mode == 1 {
+        let delay = if will_props.will_delay > 0 {
+            will_props.will_delay
+        } else {
+            0
+        };
+        if delay == 0 || session_expiry == 0 {
+            fire_now = true;
+        } else {
+            schedule_will = true;
+            var deadline = now + delay * 1000;
+            let session_end = now + session_expiry * 1000;
+            if session_end < deadline {
+                deadline = session_end;
+            }
+            state.clients[idx].will_pending = true;
+            state.clients[idx].will_deadline_ms = deadline;
+        }
+    }
+    if !schedule_will {
+        state.clients[idx].has_will = false;
+        state.clients[idx].will_pending = false;
+    }
+    if was_established && session_expiry > 0 {
+        state.clients[idx].disconnected = true;
+        state.clients[idx].established = false;
+        state.clients[idx].auth_pending = false;
+        state.clients[idx].session_deadline_ms =
+            now + session_expiry * 1000;
+    } else {
+        state.clients.remove(idx);
+    }
+    if fire_now {
+        mqtt_broker_publish_will(state, &will_topic,
+            &will_payload, will_qos, will_retain, &will_props,
+            &from_id);
+    }
+}
+// Server-initiated DISCONNECT (v5) then teardown.
+fn mqtt_broker_disconnect_client(state: &mut MqttBrokerState,
+                                 idx: Int, reason: Int,
+                                 will_mode: Int) -> Unit {
+    if idx >= 0 && idx < state.clients.len()
+        && state.clients[idx].version == 5
+        && state.clients[idx].established {
+        var props = mqtt5_properties();
+        if state.clients[idx].request_problem_info != 0 {
+            props.reason_string =
+                mqtt5_reason_name(reason);
+        }
+        mqtt_broker_send(state, idx,
+            &mqtt5_disconnect_packet(reason, &props));
+    }
+    mqtt_broker_teardown(state, idx, will_mode);
+}
+
+// ---- CONNECT / session establishment ----
+
+// Find a disconnected session record for a client id.
+fn mqtt_broker_session_index(state: &MqttBrokerState,
+                             client_id: &String,
+                             exclude_gen: Int) -> Int {
+    var i = 0;
+    while i < state.clients.len() {
+        if state.clients[i].gen != exclude_gen
+            && state.clients[i].disconnected
+            && &state.clients[i].client_id == client_id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Establish a connection whose CONNECT fields are already
+// stored in the client record: takeover, session resume,
+// CONNACK, offline-queue flush.
+fn mqtt_broker_establish(state: &mut MqttBrokerState,
+                         gen: Int) -> Unit {
+    var idx = mqtt_broker_client_index(state, gen);
+    if idx < 0 {
+        return;
+    }
+    let client_id = state.clients[idx].client_id.slice(
+        0, state.clients[idx].client_id.len());
+    let clean_start = state.clients[idx].clean_start;
+    // Client-id takeover: an established connection with the
+    // same id is disconnected (0x8E); its will is discarded
+    // because the client has reconnected.
+    if client_id.len() > 0 {
+        var i = 0;
+        while i < state.clients.len() {
+            if state.clients[i].gen != gen
+                && state.clients[i].established
+                && &state.clients[i].client_id == &client_id {
+                let old_gen = state.clients[i].gen;
+                mqtt_broker_disconnect_client(state, i,
+                    MQTT5_REASON_SESSION_TAKEN_OVER, 0);
+                i = state.clients.len();
+                idx = mqtt_broker_client_index(state, gen);
+                if idx < 0 {
+                    return;
+                }
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+    var session_present = false;
+    if client_id.len() > 0 {
+        let session_idx = mqtt_broker_session_index(
+            state, &client_id, gen);
+        if session_idx >= 0 {
+            if clean_start {
+                // Discard the old session, including any
+                // pending will (the client reconnected).
+                state.clients.remove(session_idx);
+            } else {
+                session_present = true;
+                idx = mqtt_broker_client_index(state, gen);
+                var subs: List<MqttBrokerSubscription> = [];
+                var j = 0;
+                while j < state.clients[session_idx]
+                    .subscriptions.len() {
+                    subs.push(mqtt_broker_clone_subscription(
+                        &state.clients[session_idx]
+                            .subscriptions[j]));
+                    j = j + 1;
+                }
+                var offline: List<MqttBrokerQueued> = [];
+                j = 0;
+                while j < state.clients[session_idx]
+                    .offline.len() {
+                    offline.push(mqtt_broker_clone_queued(
+                        &state.clients[session_idx]
+                            .offline[j]));
+                    j = j + 1;
+                }
+                var inbound: List<Int> = [];
+                j = 0;
+                while j < state.clients[session_idx]
+                    .inbound_qos2.len() {
+                    inbound.push(state.clients[session_idx]
+                        .inbound_qos2[j]);
+                    j = j + 1;
+                }
+                state.clients.remove(session_idx);
+                idx = mqtt_broker_client_index(state, gen);
+                if idx < 0 {
+                    return;
+                }
+                state.clients[idx].subscriptions = subs;
+                state.clients[idx].offline = offline;
+                state.clients[idx].inbound_qos2 = inbound;
+            }
+            idx = mqtt_broker_client_index(state, gen);
+            if idx < 0 {
+                return;
+            }
+        }
+    }
+    var assigned_id = "";
+    if state.clients[idx].client_id.len() == 0 {
+        assigned_id = "yev-" + to_string(gen);
+        state.clients[idx].client_id = assigned_id.slice(
+            0, assigned_id.len());
+    }
+    var session_expiry_capped = false;
+    if state.clients[idx].version == 5
+        && state.config.session_expiry_maximum >= 0
+        && state.clients[idx].session_expiry
+            > state.config.session_expiry_maximum {
+        state.clients[idx].session_expiry =
+            state.config.session_expiry_maximum;
+        session_expiry_capped = true;
+    }
+    if state.config.server_keep_alive >= 0 {
+        state.clients[idx].keep_alive =
+            state.config.server_keep_alive;
+    }
+    state.clients[idx].established = true;
+    state.clients[idx].auth_pending = false;
+    state.clients[idx].disconnected = false;
+    state.clients[idx].last_seen_ms = time_ms();
+    if state.clients[idx].version == 5 {
+        var props = mqtt5_properties();
+        props.receive_maximum = state.config.receive_maximum;
+        props.maximum_packet_size =
+            state.config.maximum_packet_size;
+        props.topic_alias_maximum =
+            state.config.topic_alias_maximum;
+        if state.config.maximum_qos < 2 {
+            props.maximum_qos = state.config.maximum_qos;
+        }
+        if !state.config.retain_available {
+            props.retain_available = 0;
+        }
+        if !state.config.wildcard_available {
+            props.wildcard_available = 0;
+        }
+        if !state.config.subscription_id_available {
+            props.subscription_id_available = 0;
+        }
+        if !state.config.shared_available {
+            props.shared_available = 0;
+        }
+        if assigned_id.len() > 0 {
+            props.assigned_client_id = assigned_id;
+        }
+        if state.config.server_keep_alive >= 0 {
+            props.server_keep_alive =
+                state.config.server_keep_alive;
+        }
+        if session_expiry_capped {
+            props.session_expiry =
+                state.clients[idx].session_expiry;
+        }
+        if state.clients[idx].request_response_info == 1
+            && state.config.response_information.len() > 0 {
+            props.response_information =
+                state.config.response_information.slice(
+                    0,
+                    state.config.response_information.len());
+        }
+        mqtt_broker_send(state, idx, &mqtt5_connack_packet(
+            session_present, 0, &props));
+    } else {
+        var body = byte_string(
+            if session_present { 1 } else { 0 })
+            + byte_string(0);
+        mqtt_broker_send(state, idx, &mqtt_build_packet(
+            MQTT_CONNACK, 0, &body));
+    }
+    // Flush the offline queue for a resumed session.
+    idx = mqtt_broker_client_index(state, gen);
+    if idx >= 0 && state.clients[idx].offline.len() > 0 {
+        var queued: List<MqttBrokerQueued> = [];
+        var j = 0;
+        while j < state.clients[idx].offline.len() {
+            queued.push(mqtt_broker_clone_queued(
+                &state.clients[idx].offline[j]));
+            j = j + 1;
+        }
+        state.clients[idx].offline = [];
+        j = 0;
+        while j < queued.len() {
+            mqtt_broker_deliver_to(state, idx, &queued[j]);
+            j = j + 1;
+        }
+    }
+}
+fn mqtt_broker_refuse_connect(state: &mut MqttBrokerState,
+                              idx: Int, version: Int,
+                              reason: Int) -> Unit {
+    if version == 5 {
+        var props = mqtt5_properties();
+        props.reason_string = mqtt5_reason_name(reason);
+        mqtt_broker_send(state, idx, &mqtt5_connack_packet(
+            false, reason, &props));
+    } else {
+        var code = 5;
+        if reason == MQTT5_REASON_BAD_USERNAME_OR_PASSWORD {
+            code = 4;
+        }
+        if reason
+            == MQTT5_REASON_UNSUPPORTED_PROTOCOL_VERSION {
+            code = 1;
+        }
+        if reason == MQTT5_REASON_CLIENT_ID_NOT_VALID {
+            code = 2;
+        }
+        if reason == MQTT5_REASON_SERVER_UNAVAILABLE {
+            code = 3;
+        }
+        let body = byte_string(0) + byte_string(code);
+        mqtt_broker_send(state, idx, &mqtt_build_packet(
+            MQTT_CONNACK, 0, &body));
+    }
+    // A refused CONNECT has no session and no will.
+    state.clients[idx].has_will = false;
+    state.clients[idx].session_expiry = 0;
+    mqtt_broker_teardown(state, idx, 0);
+}
+
+// Store CONNECT fields into the client record, run
+// authentication gates, then establish (or challenge).
+fn mqtt_broker_handle_connect(state: &mut MqttBrokerState,
+                              idx: Int,
+                              packet: &MqttPacket) -> Unit {
+    let gen = state.clients[idx].gen;
+    let (name, after_name) =
+        mqtt_read_utf8_field(&packet.body, 0);
+    if after_name < 0 || &name != &"MQTT"
+        || after_name + 4 > packet.body.len() {
+        mqtt_broker_teardown(state, idx, 0);
+        return;
+    }
+    let level = packet.body.byte_at(after_name);
+    if level != 4 && level != 5 {
+        mqtt_broker_refuse_connect(state, idx, 5,
+            MQTT5_REASON_UNSUPPORTED_PROTOCOL_VERSION);
+        return;
+    }
+    var options = mqtt5_connect_options(&"");
+    if level == 5 {
+        let parsed = mqtt5_parse_connect(packet);
+        if !parsed.ok {
+            mqtt_broker_teardown(state, idx, 0);
+            return;
+        }
+        options = mqtt5_clone_connect_options(
+            &parsed.options);
+    } else {
+        let flags = packet.body.byte_at(after_name + 1);
+        if (flags & 1) != 0 {
+            mqtt_broker_teardown(state, idx, 0);
+            return;
+        }
+        let has_username = (flags & 128) != 0;
+        let has_password = (flags & 64) != 0;
+        let will_retain = (flags & 32) != 0;
+        let will_qos = (flags >> 3) & 3;
+        let has_will = (flags & 4) != 0;
+        if will_qos == 3
+            || (!has_will && (will_qos != 0 || will_retain))
+            || (has_password && !has_username) {
+            mqtt_broker_teardown(state, idx, 0);
+            return;
+        }
+        options.clean_start = (flags & 2) != 0;
+        options.keep_alive = mqtt_read_u16(
+            &packet.body, after_name + 2);
+        var pos = after_name + 4;
+        let (client_id, after_id) =
+            mqtt_read_utf8_field(&packet.body, pos);
+        if after_id < 0 {
+            mqtt_broker_teardown(state, idx, 0);
+            return;
+        }
+        if client_id.len() == 0 && !options.clean_start {
+            mqtt_broker_refuse_connect(state, idx, 4,
+                MQTT5_REASON_CLIENT_ID_NOT_VALID);
+            return;
+        }
+        options.client_id = client_id;
+        pos = after_id;
+        if has_will {
+            let (will_topic, after_topic) =
+                mqtt_read_utf8_field(&packet.body, pos);
+            if after_topic < 0
+                || !mqtt_validate_publish_topic(&will_topic) {
+                mqtt_broker_teardown(state, idx, 0);
+                return;
+            }
+            options.will_topic = will_topic;
+            options.will_qos = will_qos;
+            options.will_retain = will_retain;
+            let (will_payload, after_payload) =
+                mqtt5_read_binary_field(&packet.body,
+                    after_topic);
+            if after_payload < 0 {
+                mqtt_broker_teardown(state, idx, 0);
+                return;
+            }
+            options.will_payload = will_payload;
+            pos = after_payload;
+        }
+        if has_username {
+            let (username, after_user) =
+                mqtt_read_utf8_field(&packet.body, pos);
+            if after_user < 0 {
+                mqtt_broker_teardown(state, idx, 0);
+                return;
+            }
+            options.username = username;
+            pos = after_user;
+        }
+        if has_password {
+            let (password, after_pass) =
+                mqtt5_read_binary_field(&packet.body, pos);
+            if after_pass < 0 {
+                mqtt_broker_teardown(state, idx, 0);
+                return;
+            }
+            options.password = password;
+            options.has_password = true;
+            pos = after_pass;
+        }
+        if pos != packet.body.len() {
+            mqtt_broker_teardown(state, idx, 0);
+            return;
+        }
+        options.session_expiry =
+            if options.clean_start { 0 } else { 4294967295 };
+    }
+    // Store into the record.
+    state.clients[idx].version = level;
+    state.clients[idx].client_id = options.client_id.slice(
+        0, options.client_id.len());
+    state.clients[idx].clean_start = options.clean_start;
+    state.clients[idx].keep_alive = options.keep_alive;
+    state.clients[idx].session_expiry =
+        if options.session_expiry >= 0 {
+            options.session_expiry
+        } else {
+            0
+        };
+    state.clients[idx].username = options.username.slice(
+        0, options.username.len());
+    state.clients[idx].topic_alias_maximum =
+        if options.topic_alias_maximum >= 0 {
+            options.topic_alias_maximum
+        } else {
+            0
+        };
+    state.clients[idx].receive_maximum =
+        if options.receive_maximum >= 0 {
+            options.receive_maximum
+        } else {
+            65535
+        };
+    state.clients[idx].maximum_packet_size =
+        options.maximum_packet_size;
+    state.clients[idx].request_problem_info =
+        if options.request_problem_info >= 0 {
+            options.request_problem_info
+        } else {
+            1
+        };
+    state.clients[idx].request_response_info =
+        if options.request_response_info >= 0 {
+            options.request_response_info
+        } else {
+            0
+        };
+    if options.will_topic.len() > 0 {
+        state.clients[idx].has_will = true;
+        state.clients[idx].will_topic =
+            options.will_topic.slice(
+                0, options.will_topic.len());
+        state.clients[idx].will_payload =
+            options.will_payload.slice(
+                0, options.will_payload.len());
+        state.clients[idx].will_qos = options.will_qos;
+        state.clients[idx].will_retain = options.will_retain;
+        var will_props = mqtt5_properties();
+        will_props.will_delay = options.will_delay;
+        will_props.payload_format =
+            options.will_payload_format;
+        will_props.message_expiry =
+            options.will_message_expiry;
+        will_props.content_type =
+            options.will_content_type.slice(
+                0, options.will_content_type.len());
+        will_props.response_topic =
+            options.will_response_topic.slice(
+                0, options.will_response_topic.len());
+        will_props.correlation_data =
+            options.will_correlation_data.slice(
+                0, options.will_correlation_data.len());
+        will_props.has_correlation_data =
+            options.has_will_correlation_data;
+        var i = 0;
+        while i < options.will_user_properties.len() {
+            will_props.user_properties.push(
+                Mqtt5UserProperty {
+                    key: options.will_user_properties[i].key
+                        .slice(0,
+                            options.will_user_properties[i]
+                                .key.len()),
+                    value: options.will_user_properties[i]
+                        .value.slice(0,
+                            options.will_user_properties[i]
+                                .value.len())
+                });
+            i = i + 1;
+        }
+        state.clients[idx].will_properties = will_props;
+    }
+    state.clients[idx].last_seen_ms = time_ms();
+    // User name / password authentication.
+    if state.config.username.len() > 0 {
+        if &options.username != &state.config.username
+            || !options.has_password
+            || &options.password != &state.config.password {
+            mqtt_broker_refuse_connect(state, idx, level,
+                MQTT5_REASON_BAD_USERNAME_OR_PASSWORD);
+            return;
+        }
+    }
+    // Enhanced authentication.
+    if level == 5 && state.config.auth_method.len() > 0 {
+        if &options.auth_method != &state.config.auth_method {
+            mqtt_broker_refuse_connect(state, idx, 5,
+                MQTT5_REASON_BAD_AUTH_METHOD);
+            return;
+        }
+        state.clients[idx].auth_pending = true;
+        var props = mqtt5_properties();
+        props.auth_method = state.config.auth_method.slice(
+            0, state.config.auth_method.len());
+        props.auth_data = state.config.auth_challenge.slice(
+            0, state.config.auth_challenge.len());
+        props.has_auth_data = true;
+        mqtt_broker_send(state, idx,
+            &mqtt5_auth_packet(24, &props));
+        return;
+    }
+    if level == 5 && options.auth_method.len() > 0 {
+        mqtt_broker_refuse_connect(state, idx, 5,
+            MQTT5_REASON_BAD_AUTH_METHOD);
+        return;
+    }
+    mqtt_broker_establish(state, gen);
+}
+
+// ---- packet handling ----
+
+fn mqtt_broker_handle_publish(state: &mut MqttBrokerState,
+                              start_idx: Int,
+                              packet: &MqttPacket) -> Unit {
+    var idx = start_idx;
+    let gen = state.clients[idx].gen;
+    var topic = "";
+    var payload = "";
+    var qos = 0;
+    var retain = false;
+    var packet_id = 0;
+    var props = mqtt5_properties();
+    if state.clients[idx].version == 5 {
+        let parsed = mqtt5_parse_publish(packet);
+        if !parsed.ok {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_MALFORMED_PACKET, 1);
+            return;
+        }
+        topic = parsed.message.topic.slice(
+            0, parsed.message.topic.len());
+        payload = parsed.message.payload.slice(
+            0, parsed.message.payload.len());
+        qos = parsed.message.qos;
+        retain = parsed.message.retain;
+        packet_id = parsed.message.packet_id;
+        props = mqtt5_clone_properties(
+            &parsed.message.properties);
+        if props.subscription_identifiers.len() > 0 {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_PROTOCOL_ERROR, 1);
+            return;
+        }
+        if props.response_topic.len() > 0
+            && !mqtt_validate_publish_topic(
+                &props.response_topic) {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_MALFORMED_PACKET, 1);
+            return;
+        }
+        let alias = props.topic_alias;
+        if alias > 0 {
+            if alias > state.config.topic_alias_maximum {
+                mqtt_broker_disconnect_client(state, idx,
+                    MQTT5_REASON_TOPIC_ALIAS_INVALID, 1);
+                return;
+            }
+            if topic.len() > 0 {
+                mqtt5_alias_register(
+                    &mut state.clients[idx].alias_in, alias,
+                    &topic);
+            } else {
+                let resolved = mqtt5_alias_lookup(
+                    &state.clients[idx].alias_in, alias);
+                if resolved.len() == 0 {
+                    mqtt_broker_disconnect_client(state, idx,
+                        MQTT5_REASON_TOPIC_ALIAS_INVALID, 1);
+                    return;
+                }
+                topic = resolved;
+            }
+        }
+    } else {
+        let parsed = mqtt_parse_publish(packet);
+        if !parsed.ok {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+        topic = parsed.message.topic.slice(
+            0, parsed.message.topic.len());
+        payload = parsed.message.payload.slice(
+            0, parsed.message.payload.len());
+        qos = parsed.message.qos;
+        retain = parsed.message.retain;
+        packet_id = parsed.message.packet_id;
+    }
+    if qos > state.config.maximum_qos {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_QOS_NOT_SUPPORTED, 1);
+        return;
+    }
+    if retain && !state.config.retain_available {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_RETAIN_NOT_SUPPORTED, 1);
+        return;
+    }
+    // Payload format indicator 1 = UTF-8 payload.
+    if props.payload_format == 1 && !mqtt_utf8_valid(&payload) {
+        if qos == 1 {
+            mqtt_broker_send(state, idx, &mqtt5_ack_packet(
+                MQTT_PUBACK, packet_id,
+                MQTT5_REASON_PAYLOAD_FORMAT_INVALID,
+                &mqtt5_properties()));
+        } else if qos == 2 {
+            mqtt_broker_send(state, idx, &mqtt5_ack_packet(
+                MQTT_PUBREC, packet_id,
+                MQTT5_REASON_PAYLOAD_FORMAT_INVALID,
+                &mqtt5_properties()));
+        } else {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_PAYLOAD_FORMAT_INVALID, 1);
+        }
+        return;
+    }
+    // QoS 2 duplicate suppression.
+    if qos == 2 {
+        var duplicate = false;
+        var i = 0;
+        while i < state.clients[idx].inbound_qos2.len() {
+            if state.clients[idx].inbound_qos2[i]
+                == packet_id {
+                duplicate = true;
+            }
+            i = i + 1;
+        }
+        if duplicate {
+            mqtt_broker_send(state, idx, &mqtt5_ack_packet(
+                MQTT_PUBREC, packet_id, 0,
+                &mqtt5_properties()));
+            return;
+        }
+        state.clients[idx].inbound_qos2.push(packet_id);
+    }
+    var forward_props = mqtt5_clone_properties(&props);
+    forward_props.topic_alias = 0;
+    forward_props.subscription_identifiers = [];
+    var deadline = 0;
+    if props.message_expiry >= 0 {
+        deadline = time_ms() + props.message_expiry * 1000;
+    }
+    let message = MqttBrokerQueued {
+        topic: topic.slice(0, topic.len()),
+        payload: payload.slice(0, payload.len()),
+        qos: qos, retain: retain,
+        properties: forward_props,
+        expiry_deadline_ms: deadline,
+        from_client_id: state.clients[idx].client_id.slice(
+            0, state.clients[idx].client_id.len())
+    };
+    if retain {
+        mqtt_broker_store_retained(state, &message);
+    }
+    let matched = mqtt_broker_deliver(state, &message);
+    idx = mqtt_broker_client_index(state, gen);
+    if idx < 0 {
+        return;
+    }
+    let ack_reason = if matched == 0 {
+        MQTT5_REASON_NO_MATCHING_SUBSCRIBERS
+    } else {
+        0
+    };
+    if qos == 1 {
+        if state.clients[idx].version == 5 {
+            mqtt_broker_send(state, idx, &mqtt5_ack_packet(
+                MQTT_PUBACK, packet_id, ack_reason,
+                &mqtt5_properties()));
+        } else {
+            mqtt_broker_send(state, idx, &mqtt_ack_packet(
+                MQTT_PUBACK, packet_id));
+        }
+    }
+    if qos == 2 {
+        if state.clients[idx].version == 5 {
+            mqtt_broker_send(state, idx, &mqtt5_ack_packet(
+                MQTT_PUBREC, packet_id, ack_reason,
+                &mqtt5_properties()));
+        } else {
+            mqtt_broker_send(state, idx, &mqtt_ack_packet(
+                MQTT_PUBREC, packet_id));
+        }
+    }
+}
+
+fn mqtt_broker_handle_subscribe(state: &mut MqttBrokerState,
+                                start_idx: Int,
+                                packet: &MqttPacket) -> Unit {
+    var idx = start_idx;
+    let gen = state.clients[idx].gen;
+    var packet_id = 0;
+    var subs: List<Mqtt5Subscription> = [];
+    var subscription_id = 0;
+    if state.clients[idx].version == 5 {
+        let parsed = mqtt5_parse_subscribe(packet);
+        if !parsed.ok {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_MALFORMED_PACKET, 1);
+            return;
+        }
+        packet_id = parsed.packet_id;
+        var i = 0;
+        while i < parsed.subscriptions.len() {
+            subs.push(Mqtt5Subscription {
+                filter: parsed.subscriptions[i].filter.slice(
+                    0, parsed.subscriptions[i].filter.len()),
+                qos: parsed.subscriptions[i].qos,
+                no_local: parsed.subscriptions[i].no_local,
+                retain_as_published: parsed.subscriptions[i]
+                    .retain_as_published,
+                retain_handling: parsed.subscriptions[i]
+                    .retain_handling
+            });
+            i = i + 1;
+        }
+        if parsed.properties.subscription_identifiers.len()
+            > 0 {
+            subscription_id =
+                parsed.properties.subscription_identifiers[0];
+        }
+    } else {
+        if packet.body.len() < 3 {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+        packet_id = mqtt_read_u16(&packet.body, 0);
+        if packet_id == 0 {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+        var pos = 2;
+        while pos < packet.body.len() {
+            let (filter, after_filter) =
+                mqtt_read_utf8_field(&packet.body, pos);
+            if after_filter < 0
+                || after_filter + 1 > packet.body.len() {
+                mqtt_broker_teardown(state, idx, 1);
+                return;
+            }
+            let options = packet.body.byte_at(after_filter);
+            if options > 2 {
+                mqtt_broker_teardown(state, idx, 1);
+                return;
+            }
+            subs.push(mqtt5_subscription(&filter, options));
+            pos = after_filter + 1;
+        }
+        if subs.len() == 0 {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+    }
+    // No Local on a shared subscription is a protocol error.
+    var i = 0;
+    while i < subs.len() {
+        let parsed_filter =
+            mqtt5_parse_shared_filter(&subs[i].filter);
+        if parsed_filter.ok && parsed_filter.is_shared
+            && subs[i].no_local {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_PROTOCOL_ERROR, 1);
+            return;
+        }
+        i = i + 1;
+    }
+    var reasons: List<Int> = [];
+    var retained_for: List<MqttBrokerSubscription> = [];
+    i = 0;
+    while i < subs.len() {
+        let parsed_filter =
+            mqtt5_parse_shared_filter(&subs[i].filter);
+        var reason = 0 - 1;
+        if subscription_id > 0
+            && !state.config.subscription_id_available {
+            reason = MQTT5_REASON_SUBSCRIPTION_ID_NOT_SUPPORTED;
+        } else if !parsed_filter.ok {
+            reason = MQTT5_REASON_TOPIC_FILTER_INVALID;
+        } else if parsed_filter.is_shared
+            && !state.config.shared_available {
+            reason = MQTT5_REASON_SHARED_NOT_SUPPORTED;
+        } else if mqtt5_filter_has_wildcard(&subs[i].filter)
+            && !state.config.wildcard_available {
+            reason = MQTT5_REASON_WILDCARD_NOT_SUPPORTED;
+        }
+        if reason >= 0 {
+            reasons.push(reason);
+        } else {
+            var granted = subs[i].qos;
+            if granted > state.config.maximum_qos {
+                granted = state.config.maximum_qos;
+            }
+            reasons.push(granted);
+            var existed = false;
+            var j = 0;
+            while j < state.clients[idx].subscriptions.len() {
+                if &state.clients[idx].subscriptions[j]
+                    .full_filter == &subs[i].filter {
+                    existed = true;
+                    state.clients[idx].subscriptions.remove(j);
+                    j = state.clients[idx]
+                        .subscriptions.len();
+                } else {
+                    j = j + 1;
+                }
+            }
+            let stored = MqttBrokerSubscription {
+                filter: parsed_filter.filter.slice(
+                    0, parsed_filter.filter.len()),
+                full_filter: subs[i].filter.slice(
+                    0, subs[i].filter.len()),
+                group: parsed_filter.group.slice(
+                    0, parsed_filter.group.len()),
+                is_shared: parsed_filter.is_shared,
+                qos: granted,
+                no_local: subs[i].no_local,
+                retain_as_published:
+                    subs[i].retain_as_published,
+                retain_handling: subs[i].retain_handling,
+                subscription_id: subscription_id
+            };
+            state.clients[idx].subscriptions.push(
+                mqtt_broker_clone_subscription(&stored));
+            if !parsed_filter.is_shared
+                && (subs[i].retain_handling == 0
+                    || (subs[i].retain_handling == 1
+                        && !existed)) {
+                retained_for.push(
+                    mqtt_broker_clone_subscription(&stored));
+            }
+        }
+        i = i + 1;
+    }
+    if state.clients[idx].version == 5 {
+        mqtt_broker_send(state, idx, &mqtt5_suback_packet(
+            packet_id, &reasons, &mqtt5_properties()));
+    } else {
+        var pieces: List<String> = [];
+        pieces.push(mqtt_u16be(packet_id));
+        i = 0;
+        while i < reasons.len() {
+            pieces.push(byte_string(
+                if reasons[i] <= 2 { reasons[i] } else { 128 }));
+            i = i + 1;
+        }
+        mqtt_broker_send(state, idx, &mqtt_build_packet(
+            MQTT_SUBACK, 0, &mqtt_join_pieces(&pieces)));
+    }
+    // Retained messages after SUBACK, never to shared
+    // subscriptions, respecting retain handling.
+    idx = mqtt_broker_client_index(state, gen);
+    if idx < 0 {
+        return;
+    }
+    let now = time_ms();
+    i = 0;
+    while i < retained_for.len() {
+        var j = 0;
+        while j < state.retained.len() {
+            let retained = mqtt_broker_clone_retained(
+                &state.retained[j]);
+            if (retained.expiry_deadline_ms == 0
+                    || now < retained.expiry_deadline_ms)
+                && mqtt_topic_matches(
+                    &retained_for[i].filter, &retained.topic) {
+                let own = &state.clients[idx].client_id
+                    == &retained.from_client_id
+                    && retained.from_client_id.len() > 0;
+                if !(retained_for[i].no_local && own) {
+                    var delivery_qos = retained.qos;
+                    if retained_for[i].qos < delivery_qos {
+                        delivery_qos = retained_for[i].qos;
+                    }
+                    var props = mqtt5_clone_properties(
+                        &retained.properties);
+                    props.subscription_identifiers = [];
+                    if retained_for[i].subscription_id > 0 {
+                        props.subscription_identifiers.push(
+                            retained_for[i].subscription_id);
+                    }
+                    let message = MqttBrokerQueued {
+                        topic: retained.topic.slice(
+                            0, retained.topic.len()),
+                        payload: retained.payload.slice(
+                            0, retained.payload.len()),
+                        qos: delivery_qos, retain: true,
+                        properties: props,
+                        expiry_deadline_ms:
+                            retained.expiry_deadline_ms,
+                        from_client_id: retained
+                            .from_client_id.slice(0,
+                                retained.from_client_id.len())
+                    };
+                    mqtt_broker_deliver_to(state, idx,
+                        &message);
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn mqtt_broker_handle_unsubscribe(state: &mut MqttBrokerState,
+                                  idx: Int,
+                                  packet: &MqttPacket)
+    -> Unit {
+    var packet_id = 0;
+    var filters: List<String> = [];
+    if state.clients[idx].version == 5 {
+        let parsed = mqtt5_parse_unsubscribe(packet);
+        if !parsed.ok {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_MALFORMED_PACKET, 1);
+            return;
+        }
+        packet_id = parsed.packet_id;
+        var i = 0;
+        while i < parsed.filters.len() {
+            filters.push(parsed.filters[i].slice(
+                0, parsed.filters[i].len()));
+            i = i + 1;
+        }
+    } else {
+        if packet.body.len() < 3 {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+        packet_id = mqtt_read_u16(&packet.body, 0);
+        if packet_id == 0 {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+        var pos = 2;
+        while pos < packet.body.len() {
+            let (filter, after_filter) =
+                mqtt_read_utf8_field(&packet.body, pos);
+            if after_filter < 0 {
+                mqtt_broker_teardown(state, idx, 1);
+                return;
+            }
+            filters.push(filter);
+            pos = after_filter;
+        }
+        if filters.len() == 0 {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+    }
+    var reasons: List<Int> = [];
+    var i = 0;
+    while i < filters.len() {
+        if !mqtt5_validate_subscribe_filter(&filters[i]) {
+            reasons.push(MQTT5_REASON_TOPIC_FILTER_INVALID);
+        } else {
+            var found = false;
+            var j = 0;
+            while j < state.clients[idx].subscriptions.len() {
+                if &state.clients[idx].subscriptions[j]
+                    .full_filter == &filters[i] {
+                    found = true;
+                    state.clients[idx].subscriptions.remove(j);
+                    j = state.clients[idx]
+                        .subscriptions.len();
+                } else {
+                    j = j + 1;
+                }
+            }
+            reasons.push(if found {
+                0
+            } else {
+                MQTT5_REASON_NO_SUBSCRIPTION_EXISTED
+            });
+        }
+        i = i + 1;
+    }
+    if state.clients[idx].version == 5 {
+        mqtt_broker_send(state, idx, &mqtt5_unsuback_packet(
+            packet_id, &reasons, &mqtt5_properties()));
+    } else {
+        mqtt_broker_send(state, idx, &mqtt_ack_packet(
+            MQTT_UNSUBACK, packet_id));
+    }
+}
+
+fn mqtt_broker_handle_ack(state: &mut MqttBrokerState,
+                          idx: Int,
+                          packet: &MqttPacket) -> Unit {
+    var packet_id = 0;
+    if state.clients[idx].version == 5 {
+        let ack = mqtt5_parse_ack(packet);
+        if !ack.ok {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_MALFORMED_PACKET, 1);
+            return;
+        }
+        packet_id = ack.packet_id;
+    } else {
+        packet_id = mqtt_parse_packet_id(packet);
+        if packet_id < 0 {
+            mqtt_broker_teardown(state, idx, 1);
+            return;
+        }
+    }
+    if packet.packet_type == MQTT_PUBREL {
+        // Inbound QoS 2 publish release.
+        var found = false;
+        var i = 0;
+        while i < state.clients[idx].inbound_qos2.len() {
+            if state.clients[idx].inbound_qos2[i]
+                == packet_id {
+                found = true;
+                state.clients[idx].inbound_qos2.remove(i);
+                i = state.clients[idx].inbound_qos2.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        if state.clients[idx].version == 5 {
+            mqtt_broker_send(state, idx, &mqtt5_ack_packet(
+                MQTT_PUBCOMP, packet_id,
+                if found {
+                    0
+                } else {
+                    MQTT5_REASON_PACKET_ID_NOT_FOUND
+                },
+                &mqtt5_properties()));
+        } else {
+            mqtt_broker_send(state, idx, &mqtt_ack_packet(
+                MQTT_PUBCOMP, packet_id));
+        }
+        return;
+    }
+    if packet.packet_type == MQTT_PUBREC {
+        var i = 0;
+        while i < state.clients[idx].inflight.len() {
+            if state.clients[idx].inflight[i].packet_id
+                == packet_id {
+                state.clients[idx].inflight[i].state = 2;
+            }
+            i = i + 1;
+        }
+        if state.clients[idx].version == 5 {
+            mqtt_broker_send(state, idx, &mqtt5_ack_packet(
+                MQTT_PUBREL, packet_id, 0,
+                &mqtt5_properties()));
+        } else {
+            mqtt_broker_send(state, idx, &mqtt_ack_packet(
+                MQTT_PUBREL, packet_id));
+        }
+        return;
+    }
+    // PUBACK / PUBCOMP complete a delivery.
+    var i = 0;
+    while i < state.clients[idx].inflight.len() {
+        if state.clients[idx].inflight[i].packet_id
+            == packet_id {
+            state.clients[idx].inflight.remove(i);
+            i = state.clients[idx].inflight.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    mqtt_broker_flush_pending(state, idx);
+}
+
+fn mqtt_broker_handle_auth(state: &mut MqttBrokerState,
+                           idx: Int,
+                           packet: &MqttPacket) -> Unit {
+    let gen = state.clients[idx].gen;
+    let auth = mqtt5_parse_auth(packet);
+    if !auth.ok {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_MALFORMED_PACKET, 1);
+        return;
+    }
+    if state.clients[idx].auth_pending {
+        if auth.reason != 24
+            || &auth.properties.auth_method
+                != &state.config.auth_method {
+            mqtt_broker_refuse_connect(state, idx, 5,
+                MQTT5_REASON_BAD_AUTH_METHOD);
+            return;
+        }
+        if !auth.properties.has_auth_data
+            || &auth.properties.auth_data
+                != &state.config.auth_expected_data {
+            mqtt_broker_refuse_connect(state, idx, 5,
+                MQTT5_REASON_NOT_AUTHORIZED);
+            return;
+        }
+        mqtt_broker_establish(state, gen);
+        return;
+    }
+    if !state.clients[idx].established {
+        mqtt_broker_teardown(state, idx, 0);
+        return;
+    }
+    // Re-authentication.
+    if auth.reason != 25 {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_PROTOCOL_ERROR, 1);
+        return;
+    }
+    if state.config.auth_method.len() == 0
+        || &auth.properties.auth_method
+            != &state.config.auth_method {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_BAD_AUTH_METHOD, 1);
+        return;
+    }
+    if !auth.properties.has_auth_data
+        || &auth.properties.auth_data
+            != &state.config.auth_expected_data {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_NOT_AUTHORIZED, 1);
+        return;
+    }
+    var props = mqtt5_properties();
+    props.auth_method = state.config.auth_method.slice(
+        0, state.config.auth_method.len());
+    mqtt_broker_send(state, idx, &mqtt5_auth_packet(0, &props));
+}
+
+fn mqtt_broker_handle_packet(state: &mut MqttBrokerState,
+                             idx: Int,
+                             packet: &MqttPacket) -> Unit {
+    state.clients[idx].last_seen_ms = time_ms();
+    if !state.clients[idx].established
+        && !state.clients[idx].auth_pending {
+        if packet.packet_type != MQTT_CONNECT {
+            mqtt_broker_teardown(state, idx, 0);
+            return;
+        }
+        mqtt_broker_handle_connect(state, idx, packet);
+        return;
+    }
+    if state.clients[idx].auth_pending {
+        if packet.packet_type != MQTT_AUTH {
+            mqtt_broker_refuse_connect(state, idx, 5,
+                MQTT5_REASON_PROTOCOL_ERROR);
+            return;
+        }
+        mqtt_broker_handle_auth(state, idx, packet);
+        return;
+    }
+    if packet.packet_type == MQTT_CONNECT {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_PROTOCOL_ERROR, 1);
+    } else if packet.packet_type == MQTT_PUBLISH {
+        mqtt_broker_handle_publish(state, idx, packet);
+    } else if packet.packet_type == MQTT_SUBSCRIBE {
+        mqtt_broker_handle_subscribe(state, idx, packet);
+    } else if packet.packet_type == MQTT_UNSUBSCRIBE {
+        mqtt_broker_handle_unsubscribe(state, idx, packet);
+    } else if packet.packet_type == MQTT_PUBACK
+        || packet.packet_type == MQTT_PUBREC
+        || packet.packet_type == MQTT_PUBREL
+        || packet.packet_type == MQTT_PUBCOMP {
+        mqtt_broker_handle_ack(state, idx, packet);
+    } else if packet.packet_type == MQTT_PINGREQ {
+        if packet.body.len() != 0 {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_MALFORMED_PACKET, 1);
+            return;
+        }
+        mqtt_broker_send(state, idx, &mqtt_pingresp_packet());
+    } else if packet.packet_type == MQTT_DISCONNECT {
+        if state.clients[idx].version == 5 {
+            let parsed = mqtt5_parse_disconnect(packet);
+            if !parsed.ok {
+                mqtt_broker_disconnect_client(state, idx,
+                    MQTT5_REASON_MALFORMED_PACKET, 1);
+                return;
+            }
+            if parsed.properties.session_expiry >= 0 {
+                if parsed.properties.session_expiry > 0
+                    && state.clients[idx].session_expiry
+                        == 0 {
+                    mqtt_broker_disconnect_client(state, idx,
+                        MQTT5_REASON_PROTOCOL_ERROR, 1);
+                    return;
+                }
+                state.clients[idx].session_expiry =
+                    parsed.properties.session_expiry;
+            }
+            mqtt_broker_teardown(state, idx,
+                if parsed.reason
+                    == MQTT5_REASON_DISCONNECT_WITH_WILL {
+                    2
+                } else {
+                    0
+                });
+        } else {
+            if packet.body.len() != 0 {
+                mqtt_broker_teardown(state, idx, 1);
+                return;
+            }
+            mqtt_broker_teardown(state, idx, 0);
+        }
+    } else if packet.packet_type == MQTT_AUTH
+        && state.clients[idx].version == 5 {
+        mqtt_broker_handle_auth(state, idx, packet);
+    } else {
+        mqtt_broker_disconnect_client(state, idx,
+            MQTT5_REASON_PROTOCOL_ERROR, 1);
+    }
+}
+
+// ---- core loop ----
+
+fn mqtt_broker_process_broken(state: &mut MqttBrokerState)
+    -> Unit {
+    while state.broken_gens.len() > 0 {
+        var gen = 0 - 1;
+        match state.broken_gens.remove(0) {
+            Some(value) => {
+                gen = value;
+            },
+            None => {
+                return;
+            },
+        };
+        let idx = mqtt_broker_client_index(state, gen);
+        if idx >= 0 && !state.clients[idx].disconnected {
+            mqtt_broker_teardown(state, idx, 1);
+        }
+    }
+}
+// Periodic work: keep-alive timeout, connect/auth timeout,
+// will delay, session expiry, retained/message expiry.
+fn mqtt_broker_tick(state: &mut MqttBrokerState) -> Unit {
+    let now = time_ms();
+    var gens: List<Int> = [];
+    var i = 0;
+    while i < state.clients.len() {
+        gens.push(state.clients[i].gen);
+        i = i + 1;
+    }
+    i = 0;
+    while i < gens.len() {
+        let idx = mqtt_broker_client_index(state, gens[i]);
+        if idx >= 0 {
+            if state.clients[idx].disconnected {
+                if state.clients[idx].will_pending
+                    && now >= state.clients[idx]
+                        .will_deadline_ms {
+                    let will_topic = state.clients[idx]
+                        .will_topic.slice(0, state.clients[idx]
+                            .will_topic.len());
+                    let will_payload = state.clients[idx]
+                        .will_payload.slice(0,
+                            state.clients[idx]
+                                .will_payload.len());
+                    let will_qos = state.clients[idx].will_qos;
+                    let will_retain =
+                        state.clients[idx].will_retain;
+                    let will_props = mqtt5_clone_properties(
+                        &state.clients[idx].will_properties);
+                    let from_id = state.clients[idx]
+                        .client_id.slice(0, state.clients[idx]
+                            .client_id.len());
+                    state.clients[idx].will_pending = false;
+                    state.clients[idx].has_will = false;
+                    mqtt_broker_publish_will(state, &will_topic,
+                        &will_payload, will_qos, will_retain,
+                        &will_props, &from_id);
+                }
+                let idx2 = mqtt_broker_client_index(
+                    state, gens[i]);
+                if idx2 >= 0
+                    && state.clients[idx2].disconnected
+                    && now >= state.clients[idx2]
+                        .session_deadline_ms {
+                    // Session expiry ends the session; a
+                    // still-pending will fires first (its
+                    // deadline is capped at session end, so
+                    // this is only a safety net).
+                    if state.clients[idx2].will_pending {
+                        let will_topic = state.clients[idx2]
+                            .will_topic.slice(0,
+                                state.clients[idx2]
+                                    .will_topic.len());
+                        let will_payload = state.clients[idx2]
+                            .will_payload.slice(0,
+                                state.clients[idx2]
+                                    .will_payload.len());
+                        let will_qos =
+                            state.clients[idx2].will_qos;
+                        let will_retain =
+                            state.clients[idx2].will_retain;
+                        let will_props =
+                            mqtt5_clone_properties(
+                                &state.clients[idx2]
+                                    .will_properties);
+                        let from_id = state.clients[idx2]
+                            .client_id.slice(0,
+                                state.clients[idx2]
+                                    .client_id.len());
+                        state.clients.remove(idx2);
+                        mqtt_broker_publish_will(state,
+                            &will_topic, &will_payload,
+                            will_qos, will_retain, &will_props,
+                            &from_id);
+                    } else {
+                        state.clients.remove(idx2);
+                    }
+                }
+            } else if state.clients[idx].established {
+                let keep_alive = state.clients[idx].keep_alive;
+                if keep_alive > 0
+                    && now - state.clients[idx].last_seen_ms
+                        > keep_alive * 1500 {
+                    mqtt_broker_disconnect_client(state, idx,
+                        MQTT5_REASON_KEEP_ALIVE_TIMEOUT, 1);
+                }
+            } else {
+                // CONNECT/AUTH phase timeout.
+                if now - state.clients[idx].last_seen_ms
+                    > 60000 {
+                    mqtt_broker_teardown(state, idx, 0);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Retained expiry.
+    i = 0;
+    while i < state.retained.len() {
+        if state.retained[i].expiry_deadline_ms > 0
+            && now >= state.retained[i].expiry_deadline_ms {
+            state.retained.remove(i);
+        } else {
+            i = i + 1;
+        }
+    }
+    // Offline/pending message expiry.
+    i = 0;
+    while i < state.clients.len() {
+        var j = 0;
+        while j < state.clients[i].offline.len() {
+            if state.clients[i].offline[j]
+                    .expiry_deadline_ms > 0
+                && now >= state.clients[i].offline[j]
+                    .expiry_deadline_ms {
+                state.clients[i].offline.remove(j);
+            } else {
+                j = j + 1;
+            }
+        }
+        j = 0;
+        while j < state.clients[i].pending.len() {
+            if state.clients[i].pending[j]
+                    .expiry_deadline_ms > 0
+                && now >= state.clients[i].pending[j]
+                    .expiry_deadline_ms {
+                state.clients[i].pending.remove(j);
+            } else {
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    mqtt_broker_process_broken(state);
+}
+fn mqtt_broker_handle_event(state: &mut MqttBrokerState,
+                            event: &MqttBrokerEvent) -> Unit {
+    if event.kind == 0 {
+        state.clients.push(mqtt_broker_new_client(
+            event.gen, event.fd));
+        return;
+    }
+    let idx = mqtt_broker_client_index(state, event.gen);
+    if idx < 0 || state.clients[idx].disconnected {
+        return;
+    }
+    if event.kind == 2 {
+        // Socket EOF: ungraceful close, will fires under
+        // will-delay rules.
+        mqtt_broker_teardown(state, idx, 1);
+        mqtt_broker_process_broken(state);
+        return;
+    }
+    state.clients[idx].buffer += event.data.slice(
+        0, event.data.len());
+    loop {
+        let current = mqtt_broker_client_index(state,
+            event.gen);
+        if current < 0
+            || state.clients[current].disconnected {
+            break;
+        }
+        if state.clients[current].buffer.len() >= 2 {
+            let (remaining, length_bytes) =
+                mqtt_decode_remaining_length(
+                    &state.clients[current].buffer, 1);
+            if remaining >= 0
+                && 1 + length_bytes + remaining
+                    > state.config.maximum_packet_size {
+                mqtt_broker_disconnect_client(state, current,
+                    MQTT5_REASON_PACKET_TOO_LARGE, 1);
+                break;
+            }
+        }
+        let packet = mqtt_decode_packet(
+            &state.clients[current].buffer);
+        if !packet.complete {
+            break;
+        }
+        if !packet.ok {
+            mqtt_broker_disconnect_client(state, current,
+                MQTT5_REASON_MALFORMED_PACKET, 1);
+            break;
+        }
+        state.clients[current].buffer =
+            state.clients[current].buffer.slice(
+                packet.consumed,
+                state.clients[current].buffer.len());
+        mqtt_broker_handle_packet(state, current, &packet);
+        mqtt_broker_process_broken(state);
+    }
+    mqtt_broker_process_broken(state);
+}
+fn mqtt_broker_core(events: Channel<MqttBrokerEvent>,
+                    config: MqttBrokerConfig) -> Int {
+    var state = MqttBrokerState {
+        config: mqtt_broker_clone_config(&config),
+        clients: [], retained: [], shared_counters: [],
+        broken_gens: []
+    };
+    loop {
+        select {
+            v = events.recv() => {
+                match v {
+                    Some(event) => {
+                        mqtt_broker_handle_event(&mut state,
+                            &event);
+                    },
+                    None => {
+                        return 0;
+                    },
+                };
+            },
+            timeout(50) => {
+                mqtt_broker_tick(&mut state);
+            },
+        }
+    }
+    return 0;
+}
+// Serve forever on `port`. Prints a ready line once
+// listening. Returns non-zero only when listen fails.
+fn mqtt_broker_serve(port: Int,
+                     config: &MqttBrokerConfig) -> Int {
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        eprintln("mqtt broker: listen failed on port "
+            + to_string(port));
+        return 1;
+    }
+    let events: Channel<MqttBrokerEvent> = channel(1024);
+    let core_events: Channel<MqttBrokerEvent> = events;
+    let core_config = mqtt_broker_clone_config(config);
+    spawn(|| -> Int {
+        return mqtt_broker_core(core_events, core_config);
+    });
+    println("MQTT BROKER READY " + to_string(port));
+    var gen = 0;
+    loop {
+        let fd: Int = tcp_accept(listener);
+        if fd < 0 {
+            sleep_ms(10);
+        } else {
+            gen = gen + 1;
+            let client_gen = gen;
+            let client_fd = fd;
+            events.send(MqttBrokerEvent {
+                gen: client_gen, fd: client_fd, kind: 0,
+                data: ""
+            });
+            let reader_events: Channel<MqttBrokerEvent> =
+                events;
+            spawn(|| -> Int {
+                loop {
+                    let chunk: String = tcp_recv(client_fd);
+                    if chunk.len() == 0 {
+                        reader_events.send(MqttBrokerEvent {
+                            gen: client_gen, fd: client_fd,
+                            kind: 2, data: ""
+                        });
+                        return 0;
+                    }
+                    reader_events.send(MqttBrokerEvent {
+                        gen: client_gen, fd: client_fd,
+                        kind: 1, data: chunk
+                    });
+                }
+                return 0;
+            });
+        }
+    }
+    return 0;
+}
