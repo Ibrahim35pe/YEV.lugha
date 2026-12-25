@@ -7,13 +7,14 @@ ANativeActivity_onCreate:
     mov x29, sp
     str x19, [sp, 16]
     mov x19, x0
-    # activity->callbacks = &yev_callbacks (static, zeroed then filled)
-    adrp x1, yev_callbacks
-    add x1, x1, :lo12:yev_callbacks
+    # Fill the framework-owned callback table in place:
+    # activity->callbacks->onNativeWindowCreated (offset 56).
+    # The NDK header forbids replacing activity->callbacks
+    # itself; the previous version did, which is undefined.
+    ldr x1, [x19]
     adrp x2, yev_on_window_created
     add x2, x2, :lo12:yev_on_window_created
     str x2, [x1, 56]
-    str x1, [x19]
     bl main
     mov x3, x0
     mov x0, 4
@@ -63,5 +64,3 @@ yev_on_window_created:
 .Ltag:        .asciz "YEV"
 .Lfmt_result: .asciz "YEV main returned %lld"
 
-    .section .bss
-yev_callbacks: .zero 128

@@ -1,0 +1,1026 @@
+// YEV Tasks «مهامي» — the Android reference app (wave 10).
+//
+// A real, usable Arabic RTL task manager written only in YEV:
+// declarative UI from std/mobile_ui.yev (AppBar, Input, Button,
+// TabBar, Checkbox rows, Switch, Toast, EmptyState), app model /
+// lifecycle / permission broker / deep-link validation from
+// std/mobile.yev, and durable state persisted to the app's
+// internal storage file (path supplied by the platform adapter)
+// with a versioned, checksummed format that survives process
+// death and rejects corruption instead of crashing.
+//
+// The Android platform adapter (android/yev_android_bridge.c, the
+// embedder — like Flutter's engine shell vs Dart) calls the
+// yev_android_* functions below. The contract is deliberately
+// narrow and documented in docs/deepen10-android.md: Int flags,
+// one String path in, one List<Int> RGB frame out. No Kotlin,
+// Java or Swift is written by the app developer (mobile spec
+// section 3.1); the adapter is toolchain-internal.
+//
+// main() is the host self-test: it drives the exact same
+// yev_android_* entry points the adapter calls (create, touch,
+// key, lifecycle, permission result, deep link, save, restart
+// restore, corrupt-state recovery) and prints one line per
+// check. On Android main() is never called by the adapter.
+
+import "../../std/mobile_ui.yev";
+import "../../std/mobile.yev";
+
+// Flag bits returned to the adapter.
+const YEV_FLAG_REDRAW: Int = 1;
+const YEV_FLAG_SHOW_KEYBOARD: Int = 2;
+const YEV_FLAG_HIDE_KEYBOARD: Int = 4;
+const YEV_FLAG_REQUEST_PERMISSION: Int = 8;
+const YEV_FLAG_SAVED: Int = 16;
+const YEV_FLAG_NOTIFY: Int = 32;
+const YEV_FLAG_HAPTIC: Int = 64;
+
+// Lifecycle event codes from the adapter (mapped to MOB_LC_*).
+const YEV_LC_START: Int = 1;
+const YEV_LC_RESUME: Int = 2;
+const YEV_LC_PAUSE: Int = 3;
+const YEV_LC_STOP: Int = 4;
+const YEV_LC_DESTROY: Int = 5;
+const YEV_LC_LOW_MEMORY: Int = 6;
+const YEV_LC_FOCUS_GAINED: Int = 7;
+const YEV_LC_FOCUS_LOST: Int = 8;
+const YEV_LC_CONFIG_CHANGED: Int = 9;
+
+// Touch actions from the adapter.
+const YEV_TOUCH_DOWN: Int = 0;
+const YEV_TOUCH_UP: Int = 1;
+const YEV_TOUCH_MOVE: Int = 2;
+
+const YEV_TASKS_MAX: Int = 500;
+const YEV_TASK_MAX_LEN: Int = 200;
+
+struct YevTasksApp {
+    ui: MuiApp,
+    model: MobApp,
+    lifecycle: MobLifecycle,
+    broker: MobPermissionBroker,
+    tasks: List<String>,
+    done: List<Int>,
+    tab: Int,
+    dark: Bool,
+    draft: String,
+    state_path: String,
+    screen_w_dp: Int,
+    screen_h_dp: Int,
+    density_milli: Int,
+    rtl: Bool,
+    restored: Int,
+    corrupt_recovered: Int,
+    saves: Int,
+    lifecycle_errors: Int,
+    input_id: Int,
+    add_id: Int,
+    tabbar_id: Int,
+    dark_id: Int,
+    notify_id: Int,
+    toast_id: Int,
+    row_ids: List<Int>,
+    row_task: List<Int>,
+    keyboard_open: Bool,
+    kb_ids: List<Int>,
+    kb_texts: List<String>,
+    kb_toggle_id: Int
+}
+
+fn yev_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn yev_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && s.byte_at(start) <= 32 {
+        start = start + 1;
+    }
+    while end > start && s.byte_at(end - 1) <= 32 {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+// ---- persistence: YEVTASKS1, length-prefixed, checksummed ----
+// Format (all lengths in bytes):
+//   YEVTASKS1\n<tab>\n<dark 0/1>\n<count>\n
+//   (<done 0/1> <len>\n<task bytes>\n)*
+//   #<mob_checksum of everything before '#'>
+// Length prefixes make arbitrary task text (newlines, '#',
+// Arabic UTF-8) safe without escaping.
+
+fn yev_serialize(app: &YevTasksApp) -> String {
+    var pieces: List<String> = [];
+    pieces.push("YEVTASKS1\n");
+    pieces.push(to_string(app.tab));
+    pieces.push("\n");
+    if app.dark {
+        pieces.push("1\n");
+    } else {
+        pieces.push("0\n");
+    }
+    pieces.push(to_string(app.tasks.len()));
+    pieces.push("\n");
+    var i = 0;
+    while i < app.tasks.len() {
+        pieces.push(to_string(app.done[i]));
+        pieces.push(" ");
+        pieces.push(to_string(app.tasks[i].len()));
+        pieces.push("\n");
+        pieces.push(yev_copy(&app.tasks[i]));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    let body = mob_join_pieces(pieces);
+    return body + "#" + to_string(mob_checksum(&body));
+}
+
+struct YevParse {
+    ok: Bool,
+    value: Int,
+    next: Int
+}
+
+fn yev_parse_uint(s: &String, at: Int) -> YevParse {
+    var i = at;
+    var value = 0;
+    var digits = 0;
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        value = value * 10 + (s.byte_at(i) - 48);
+        if value > 100000000 {
+            return YevParse { ok: false, value: 0, next: at };
+        }
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return YevParse { ok: false, value: 0, next: at };
+    }
+    return YevParse { ok: true, value: value, next: i };
+}
+
+fn yev_expect(s: &String, at: Int, byte: Int) -> Bool {
+    return at < s.len() && s.byte_at(at) == byte;
+}
+
+// Restore into app. Returns 1 restored, 0 no file / empty,
+// -1 corrupt (defaults kept, corrupt_recovered counted).
+fn yev_restore(app: &mut YevTasksApp) -> Int {
+    if app.state_path.len() == 0 || !file_exists(&app.state_path) {
+        return 0;
+    }
+    var text = "";
+    match read_file(&app.state_path) {
+        Ok(content) => {
+            text = content;
+        },
+        Err(_) => {
+        }
+    };
+    if text.len() == 0 {
+        return 0;
+    }
+    // Verify checksum first: last '#' separates body and sum.
+    var hash_at = 0 - 1;
+    var i = text.len() - 1;
+    while i >= 0 && hash_at < 0 {
+        if text.byte_at(i) == 35 {
+            hash_at = i;
+        }
+        i = i - 1;
+    }
+    if hash_at <= 0 {
+        app.corrupt_recovered = app.corrupt_recovered + 1;
+        return 0 - 1;
+    }
+    let body = text.slice(0, hash_at);
+    let sum = yev_parse_uint(&text, hash_at + 1);
+    if !sum.ok || sum.next != text.len()
+        || sum.value != mob_checksum(&body) {
+        app.corrupt_recovered = app.corrupt_recovered + 1;
+        return 0 - 1;
+    }
+    let header = "YEVTASKS1\n";
+    if body.len() < header.len()
+        || body.slice(0, header.len()) != header {
+        app.corrupt_recovered = app.corrupt_recovered + 1;
+        return 0 - 1;
+    }
+    var at = header.len();
+    let tab = yev_parse_uint(&body, at);
+    if !tab.ok || tab.value > 2 || !yev_expect(&body, tab.next, 10) {
+        app.corrupt_recovered = app.corrupt_recovered + 1;
+        return 0 - 1;
+    }
+    at = tab.next + 1;
+    let dark = yev_parse_uint(&body, at);
+    if !dark.ok || dark.value > 1
+        || !yev_expect(&body, dark.next, 10) {
+        app.corrupt_recovered = app.corrupt_recovered + 1;
+        return 0 - 1;
+    }
+    at = dark.next + 1;
+    let count = yev_parse_uint(&body, at);
+    if !count.ok || count.value > YEV_TASKS_MAX
+        || !yev_expect(&body, count.next, 10) {
+        app.corrupt_recovered = app.corrupt_recovered + 1;
+        return 0 - 1;
+    }
+    at = count.next + 1;
+    var tasks: List<String> = [];
+    var done: List<Int> = [];
+    var n = 0;
+    var valid = true;
+    while valid && n < count.value {
+        let d = yev_parse_uint(&body, at);
+        if !d.ok || d.value > 1 || !yev_expect(&body, d.next, 32) {
+            valid = false;
+        } else {
+            let len = yev_parse_uint(&body, d.next + 1);
+            if !len.ok || len.value > YEV_TASK_MAX_LEN * 4
+                || !yev_expect(&body, len.next, 10) {
+                valid = false;
+            } else {
+                let start = len.next + 1;
+                let stop = start + len.value;
+                if stop >= body.len()
+                    || body.byte_at(stop) != 10 {
+                    valid = false;
+                } else {
+                    done.push(d.value);
+                    tasks.push(body.slice(start, stop));
+                    at = stop + 1;
+                    n = n + 1;
+                }
+            }
+        }
+    }
+    if !valid || at != body.len() {
+        app.corrupt_recovered = app.corrupt_recovered + 1;
+        return 0 - 1;
+    }
+    app.tab = tab.value;
+    app.dark = dark.value == 1;
+    app.tasks = tasks;
+    app.done = done;
+    app.restored = count.value;
+    return 1;
+}
+
+fn yev_android_save(app: &mut YevTasksApp) -> Int {
+    if app.state_path.len() == 0 {
+        return 0;
+    }
+    let text = yev_serialize(app);
+    // Write-then-replace is not available as one builtin; write
+    // the temp file first so a crash mid-write leaves the last
+    // good state file intact, then write the real file.
+    let tmp = app.state_path + ".tmp";
+    if !write_file(&tmp, &text) {
+        return 0;
+    }
+    if !write_file(&app.state_path, &text) {
+        return 0;
+    }
+    let _removed = remove_file(&tmp);
+    app.saves = app.saves + 1;
+    return 1;
+}
+
+// ---- UI construction (rebuilt on every state change) ----
+
+fn yev_visible(app: &YevTasksApp, index: Int) -> Bool {
+    if app.tab == 1 {
+        return app.done[index] == 0;
+    }
+    if app.tab == 2 {
+        return app.done[index] == 1;
+    }
+    return true;
+}
+
+fn yev_counts(app: &YevTasksApp) -> (Int, Int) {
+    var open = 0;
+    var finished = 0;
+    var i = 0;
+    while i < app.tasks.len() {
+        if app.done[i] == 1 {
+            finished = finished + 1;
+        } else {
+            open = open + 1;
+        }
+        i = i + 1;
+    }
+    return (open, finished);
+}
+
+fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
+    var ui = mui_app_new(app.screen_w_dp, app.screen_h_dp);
+    mui_set_density_milli(&mut ui, app.density_milli);
+    mui_set_rtl(&mut ui, app.rtl);
+    mui_set_dark_mode(&mut ui, app.dark);
+    let root = mui_root(&ui);
+    let _bar = mui_app_bar(&mut ui, root, &"مهامي");
+    let (open, finished) = yev_counts(app);
+    let summary = "المتبقية: " + to_string(open)
+        + "   المنجزة: " + to_string(finished);
+    let _summary = mui_text(&mut ui, root, &summary);
+    let row = mui_row(&mut ui, root);
+    app.input_id = mui_input(&mut ui, row, &"مهمة جديدة",
+                             &"اكتب المهمة هنا");
+    mui_set_text(&mut ui, app.input_id, &app.draft);
+    app.add_id = mui_button(&mut ui, row, &"إضافة");
+    app.tabbar_id = mui_tab_bar(&mut ui, root);
+    let _t0 = mui_tab(&mut ui, app.tabbar_id, &"الكل",
+                      MUI_ICON_HOME);
+    let _t1 = mui_tab(&mut ui, app.tabbar_id, &"المتبقية",
+                      MUI_ICON_CLOCK);
+    let _t2 = mui_tab(&mut ui, app.tabbar_id, &"المنجزة",
+                      MUI_ICON_CHECK);
+    let _sel = mui_select_tab(&mut ui, app.tabbar_id, app.tab);
+    let scroll = mui_scroll(&mut ui, root);
+    app.row_ids = [];
+    app.row_task = [];
+    var shown = 0;
+    var i = 0;
+    while i < app.tasks.len() {
+        if yev_visible(app, i) {
+            let id = mui_checkbox(&mut ui, scroll, &app.tasks[i],
+                                  app.done[i] == 1);
+            app.row_ids.push(id);
+            app.row_task.push(i);
+            shown = shown + 1;
+        }
+        i = i + 1;
+    }
+    if shown == 0 {
+        let _empty = mui_empty_state(&mut ui, scroll,
+                                     &"لا مهام هنا",
+                                     &"أضف أول مهمة من الأعلى");
+    }
+    app.dark_id = mui_switch(&mut ui, root, &"الوضع الليلي",
+                             app.dark);
+    let perm_state = mob_perm_state(&app.broker,
+                                    &"notifications");
+    var perm_label = "تفعيل إشعارات التذكير";
+    if perm_state == MOB_PERM_GRANTED {
+        perm_label = "الإشعارات مفعّلة";
+    }
+    if perm_state == MOB_PERM_DENIED
+        || perm_state == MOB_PERM_DENIED_FOREVER {
+        perm_label = "الإشعارات مرفوضة — فعّلها من الإعدادات";
+    }
+    app.notify_id = mui_button(&mut ui, root, &perm_label);
+    app.kb_ids = [];
+    app.kb_texts = [];
+    if app.keyboard_open {
+        // In-YEV Arabic keyboard: NativeActivity has no
+        // InputConnection, so IME commit text cannot reach
+        // native code; this keyboard is the Arabic entry path
+        // and is fully host-testable.
+        let letters: List<String> = [
+            "ا", "ب", "ت", "ث", "ج", "ح", "خ", "د",
+            "ذ", "ر", "ز", "س", "ش", "ص", "ض", "ط",
+            "ظ", "ع", "غ", "ف", "ق", "ك", "ل", "م",
+            "ن", "ه", "و", "ي", "ة", "ى", "ؤ", "ئ"
+        ];
+        var r = 0;
+        while r < 4 {
+            let krow = mui_row(&mut ui, root);
+            var col = 0;
+            while col < 8 {
+                let letter = yev_copy(&letters[r * 8 + col]);
+                let id = mui_button(&mut ui, krow, &letter);
+                app.kb_ids.push(id);
+                app.kb_texts.push(yev_copy(&letter));
+                col = col + 1;
+            }
+            r = r + 1;
+        }
+        let krow2 = mui_row(&mut ui, root);
+        let space_id = mui_button(&mut ui, krow2, &"مسافة");
+        app.kb_ids.push(space_id);
+        app.kb_texts.push(" ");
+        let back_id = mui_button(&mut ui, krow2, &"حذف");
+        app.kb_ids.push(back_id);
+        app.kb_texts.push("");
+        app.kb_toggle_id = mui_button(&mut ui, krow2, &"تم");
+    } else {
+        app.kb_toggle_id = mui_button(&mut ui, root,
+                                      &"لوحة المفاتيح العربية");
+    }
+    app.toast_id = mui_toast(&mut ui, root);
+    mui_layout(&mut ui);
+    app.ui = ui;
+}
+
+fn yev_toast(app: &mut YevTasksApp, text: &String) -> Unit {
+    mui_show_toast(&mut app.ui, app.toast_id, text, 2500);
+    mui_announce(&mut app.ui, text);
+}
+
+// ---- adapter entry points ----
+
+fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
+                      density_milli: Int, rtl: Int,
+                      system_dark: Int) -> YevTasksApp {
+    var model = mob_app_new(&"com.yev.tasks", &"مهامي", 21);
+    let _s1 = mob_app_add_screen(&mut model, &"tasks",
+                                 &"/tasks", &"");
+    let _s2 = mob_app_add_screen(&mut model, &"reminders",
+                                 &"/reminders", &"notifications");
+    let _entry = mob_app_set_entry(&mut model, &"tasks");
+    var broker = mob_perm_broker_new();
+    let _declared = mob_perm_declare(
+        &mut broker, &"notifications", &"reminders",
+        &"Remind you about unfinished tasks");
+    var lifecycle = mob_lifecycle_new();
+    let _launch = mob_lifecycle_dispatch(&mut lifecycle,
+                                         MOB_LC_EVENT_LAUNCH);
+    var app = YevTasksApp {
+        ui: mui_app_new(360, 640),
+        model: model,
+        lifecycle: lifecycle,
+        broker: broker,
+        tasks: [],
+        done: [],
+        tab: 0,
+        dark: system_dark != 0,
+        draft: "",
+        state_path: yev_copy(state_path),
+        screen_w_dp: mui_max(w_dp, 1),
+        screen_h_dp: mui_max(h_dp, 1),
+        density_milli: density_milli,
+        rtl: rtl != 0,
+        restored: 0,
+        corrupt_recovered: 0,
+        saves: 0,
+        lifecycle_errors: 0,
+        input_id: 0 - 1,
+        add_id: 0 - 1,
+        tabbar_id: 0 - 1,
+        dark_id: 0 - 1,
+        notify_id: 0 - 1,
+        toast_id: 0 - 1,
+        row_ids: [],
+        row_task: [],
+        keyboard_open: false,
+        kb_ids: [],
+        kb_texts: [],
+        kb_toggle_id: 0 - 1
+    };
+    let _restored = yev_restore(&mut app);
+    if app.tasks.len() == 0 && app.restored == 0 {
+        app.tasks.push("جرّب إضافة مهمة جديدة");
+        app.done.push(0);
+        app.tasks.push("اضغط على مهمة لإنجازها");
+        app.done.push(0);
+    }
+    yev_rebuild(&mut app);
+    return app;
+}
+
+fn yev_android_resize(app: &mut YevTasksApp, w_dp: Int,
+                      h_dp: Int, density_milli: Int) -> Int {
+    app.screen_w_dp = mui_max(w_dp, 1);
+    app.screen_h_dp = mui_max(h_dp, 1);
+    if density_milli > 0 {
+        app.density_milli = density_milli;
+    }
+    app.draft = mui_get_text(&app.ui, app.input_id);
+    yev_rebuild(app);
+    return YEV_FLAG_REDRAW;
+}
+
+fn yev_add_task(app: &mut YevTasksApp) -> Int {
+    let text = yev_trim(&mui_get_text(&app.ui, app.input_id));
+    if text.len() == 0 {
+        yev_toast(app, &"اكتب نص المهمة أولًا");
+        return YEV_FLAG_REDRAW;
+    }
+    if app.tasks.len() >= YEV_TASKS_MAX {
+        yev_toast(app, &"وصلت للحد الأقصى للمهام");
+        return YEV_FLAG_REDRAW;
+    }
+    var stored = text;
+    if stored.len() > YEV_TASK_MAX_LEN {
+        stored = stored.slice(0, YEV_TASK_MAX_LEN);
+    }
+    app.tasks.push(stored);
+    app.done.push(0);
+    app.draft = "";
+    yev_rebuild(app);
+    yev_toast(app, &"أُضيفت المهمة");
+    let saved = yev_android_save(app);
+    var flags = YEV_FLAG_REDRAW + YEV_FLAG_HAPTIC;
+    if saved == 1 {
+        flags = flags + YEV_FLAG_SAVED;
+    }
+    return flags;
+}
+
+// One Arabic-keyboard tap. Empty text = backspace (removes the
+// last UTF-8 code point, not one byte).
+fn yev_kb_tap(app: &mut YevTasksApp, node_id: Int) -> Bool {
+    var i = 0;
+    while i < app.kb_ids.len() {
+        if app.kb_ids[i] == node_id {
+            let current = mui_get_text(&app.ui, app.input_id);
+            if app.kb_texts[i].len() == 0 {
+                var end = current.len();
+                if end > 0 {
+                    end = end - 1;
+                    while end > 0
+                        && current.byte_at(end) >= 128
+                        && current.byte_at(end) < 192 {
+                        end = end - 1;
+                    }
+                    app.draft = current.slice(0, end);
+                } else {
+                    app.draft = current;
+                }
+            } else {
+                app.draft = current + app.kb_texts[i];
+            }
+            yev_rebuild(app);
+            mui_set_focus(&mut app.ui, app.input_id);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Drain queued UI events and apply them to app state.
+fn yev_drain_events(app: &mut YevTasksApp) -> Int {
+    var flags = 0;
+    var done_draining = false;
+    while !done_draining {
+        match mui_poll_event(&mut app.ui) {
+            Some(ev) => {
+                if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.add_id {
+                    flags = flags | yev_add_task(app);
+                } else if ev.kind == MUI_EVENT_SUBMIT
+                    && ev.node_id == app.input_id {
+                    flags = flags | yev_add_task(app);
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.kb_toggle_id {
+                    app.keyboard_open = !app.keyboard_open;
+                    app.draft = mui_get_text(&app.ui,
+                                             app.input_id);
+                    yev_rebuild(app);
+                    flags = flags | YEV_FLAG_REDRAW;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && yev_kb_tap(app, ev.node_id) {
+                    flags = flags | YEV_FLAG_REDRAW;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.notify_id {
+                    let state = mob_perm_state(
+                        &app.broker, &"notifications");
+                    if state == MOB_PERM_GRANTED {
+                        yev_toast(app,
+                                  &"الإشعارات مفعّلة بالفعل");
+                        flags = flags | YEV_FLAG_REDRAW
+                            | YEV_FLAG_NOTIFY;
+                    } else if state == MOB_PERM_DENIED_FOREVER {
+                        yev_toast(
+                            app,
+                            &"فعّل الإشعارات من إعدادات النظام");
+                        flags = flags | YEV_FLAG_REDRAW;
+                    } else {
+                        // Ask at the moment of need, with the
+                        // declared reason (mobile spec 6.2). The
+                        // adapter shows the real OS prompt and
+                        // reports back via
+                        // yev_android_permission_result.
+                        flags = flags | YEV_FLAG_REDRAW
+                            | YEV_FLAG_REQUEST_PERMISSION;
+                    }
+                } else if ev.kind == MUI_EVENT_SELECT
+                    && ev.node_id == app.tabbar_id {
+                    if ev.value >= 0 && ev.value <= 2
+                        && ev.value != app.tab {
+                        app.tab = ev.value;
+                        app.draft = mui_get_text(&app.ui,
+                                                 app.input_id);
+                        yev_rebuild(app);
+                        let _saved = yev_android_save(app);
+                    }
+                    flags = flags | YEV_FLAG_REDRAW;
+                } else if ev.kind == MUI_EVENT_CHANGE
+                    && ev.node_id == app.dark_id {
+                    app.dark = mui_get_checked(&app.ui,
+                                               app.dark_id);
+                    app.draft = mui_get_text(&app.ui,
+                                             app.input_id);
+                    yev_rebuild(app);
+                    let _saved = yev_android_save(app);
+                    flags = flags | YEV_FLAG_REDRAW;
+                } else if ev.kind == MUI_EVENT_CHANGE {
+                    var r = 0;
+                    while r < app.row_ids.len() {
+                        if ev.node_id == app.row_ids[r] {
+                            let at = app.row_task[r];
+                            if app.done[at] == 1 {
+                                app.done[at] = 0;
+                            } else {
+                                app.done[at] = 1;
+                            }
+                            app.draft = mui_get_text(
+                                &app.ui, app.input_id);
+                            yev_rebuild(app);
+                            let _saved = yev_android_save(app);
+                            flags = flags | YEV_FLAG_REDRAW
+                                | YEV_FLAG_HAPTIC;
+                            r = app.row_ids.len();
+                        } else {
+                            r = r + 1;
+                        }
+                    }
+                } else if ev.kind == MUI_EVENT_FOCUS
+                    && ev.node_id == app.input_id {
+                    flags = flags | YEV_FLAG_SHOW_KEYBOARD
+                        | YEV_FLAG_REDRAW;
+                }
+            },
+            None => {
+                done_draining = true;
+            }
+        }
+    }
+    return flags;
+}
+
+fn yev_android_touch(app: &mut YevTasksApp, action: Int,
+                     x_dp: Int, y_dp: Int) -> Int {
+    if action == YEV_TOUCH_DOWN {
+        mui_touch_down(&mut app.ui, x_dp, y_dp);
+    } else if action == YEV_TOUCH_MOVE {
+        mui_touch_move(&mut app.ui, x_dp, y_dp);
+    } else if action == YEV_TOUCH_UP {
+        mui_touch_up(&mut app.ui, x_dp, y_dp);
+    } else {
+        return 0;
+    }
+    var flags = yev_drain_events(app);
+    if flags == 0 {
+        flags = YEV_FLAG_REDRAW;
+    }
+    return flags;
+}
+
+fn yev_android_key(app: &mut YevTasksApp, code: Int) -> Int {
+    // Printable ASCII and control keys go through the UI engine;
+    // Enter submits the form (add task).
+    mui_key(&mut app.ui, code);
+    var flags = yev_drain_events(app);
+    if code == MUI_KEY_ENTER {
+        flags = flags | YEV_FLAG_HIDE_KEYBOARD;
+    }
+    if flags == 0 {
+        flags = YEV_FLAG_REDRAW;
+    }
+    return flags;
+}
+
+// Text committed by the IME (UTF-8 bytes as a YEV String).
+fn yev_android_text(app: &mut YevTasksApp,
+                    text: &String) -> Int {
+    if mui_focused(&app.ui) != app.input_id {
+        mui_set_focus(&mut app.ui, app.input_id);
+    }
+    var i = 0;
+    while i < text.len() {
+        mui_insert_text(&mut app.ui, app.input_id,
+                        text.byte_at(i));
+        i = i + 1;
+    }
+    let _flags = yev_drain_events(app);
+    return YEV_FLAG_REDRAW;
+}
+
+fn yev_android_lifecycle(app: &mut YevTasksApp,
+                         event: Int) -> Int {
+    var mob_event = 0;
+    var flags = 0;
+    if event == YEV_LC_START || event == YEV_LC_RESUME
+        || event == YEV_LC_FOCUS_GAINED {
+        mob_event = MOB_LC_EVENT_BECAME_ACTIVE;
+    } else if event == YEV_LC_PAUSE
+        || event == YEV_LC_FOCUS_LOST {
+        mob_event = MOB_LC_EVENT_BECAME_INACTIVE;
+        // Save before the OS may kill the process (spec 8.1:
+        // never rely on a guaranteed termination callback).
+        if yev_android_save(app) == 1 {
+            flags = flags | YEV_FLAG_SAVED;
+        }
+    } else if event == YEV_LC_STOP {
+        mob_event = MOB_LC_EVENT_ENTER_BACKGROUND;
+        if yev_android_save(app) == 1 {
+            flags = flags | YEV_FLAG_SAVED;
+        }
+    } else if event == YEV_LC_LOW_MEMORY {
+        mob_event = MOB_LC_EVENT_MEMORY_PRESSURE;
+        mui_clear_events(&mut app.ui);
+    } else if event == YEV_LC_DESTROY {
+        mob_event = MOB_LC_EVENT_TERMINATE;
+        if yev_android_save(app) == 1 {
+            flags = flags | YEV_FLAG_SAVED;
+        }
+    } else if event == YEV_LC_CONFIG_CHANGED {
+        flags = flags | YEV_FLAG_REDRAW;
+    } else {
+        return 0;
+    }
+    if mob_event != 0 {
+        if !mob_lifecycle_dispatch(&mut app.lifecycle,
+                                   mob_event) {
+            app.lifecycle_errors = app.lifecycle_errors + 1;
+        }
+        let _kept = mob_lifecycle_save(
+            &mut app.lifecycle, &"tasks",
+            &to_string(app.tasks.len()));
+    }
+    return flags | YEV_FLAG_REDRAW;
+}
+
+// granted: 1 granted, 0 denied, 2 denied-forever (adapter
+// decides from shouldShowRequestPermissionRationale).
+fn yev_android_permission_result(app: &mut YevTasksApp,
+                                 granted: Int) -> Int {
+    var os_result = MOB_PERM_DENIED;
+    if granted == 1 {
+        os_result = MOB_PERM_GRANTED;
+    } else if granted == 2 {
+        os_result = MOB_PERM_DENIED_FOREVER;
+    }
+    let result = mob_perm_request(
+        &mut app.broker, &"notifications",
+        &"Remind you about unfinished tasks", os_result);
+    app.draft = mui_get_text(&app.ui, app.input_id);
+    yev_rebuild(app);
+    if result == MOB_PERM_GRANTED {
+        yev_toast(app, &"تم تفعيل إشعارات التذكير");
+        return YEV_FLAG_REDRAW | YEV_FLAG_NOTIFY;
+    }
+    // Denial disables only this feature, never the app (6.2).
+    yev_toast(app, &"بدون إشعارات — التطبيق يعمل كالمعتاد");
+    return YEV_FLAG_REDRAW;
+}
+
+// Deep link from the adapter (intent data URI). Validated by
+// std/mobile against the declared routes; unknown or malformed
+// links change nothing. Returns flags; -1 = rejected.
+fn yev_android_deep_link(app: &mut YevTasksApp,
+                         uri: &String) -> Int {
+    var router = mob_link_router_new();
+    let _scheme = mob_link_allow_scheme(&mut router,
+                                        &"yevtasks");
+    let _host = mob_link_allow_host(&mut router, &"app");
+    let _r0 = mob_link_add_route(&mut router, &"/tasks",
+                                 &"all", []);
+    let _r1 = mob_link_add_route(&mut router, &"/tasks/open",
+                                 &"open", []);
+    let _r2 = mob_link_add_route(&mut router, &"/tasks/done",
+                                 &"done", []);
+    let link = mob_link_parse(&router, uri);
+    if !link.valid {
+        return 0 - 1;
+    }
+    if link.screen == "all" {
+        app.tab = 0;
+    } else if link.screen == "open" {
+        app.tab = 1;
+    } else if link.screen == "done" {
+        app.tab = 2;
+    } else {
+        return 0 - 1;
+    }
+    app.draft = mui_get_text(&app.ui, app.input_id);
+    yev_rebuild(app);
+    return YEV_FLAG_REDRAW;
+}
+
+// Render one frame at exactly w_px x h_px; returns w*h RGB
+// pixels (0xRRGGBB) for the adapter to blit. The adapter caps
+// the frame size (see bridge) so a 4K panel cannot force an
+// unbounded allocation; layout still uses the real dp size.
+fn yev_android_frame(app: &mut YevTasksApp, w_px: Int,
+                     h_px: Int) -> List<Int> {
+    if w_px <= 0 || h_px <= 0 {
+        return [];
+    }
+    mui_tick(&mut app.ui, 16);
+    var canvas = gfx_canvas_new(w_px, h_px, 0);
+    mui_render(&mut app.ui, &mut canvas);
+    return canvas.pixels;
+}
+
+// Packed state for adapter logging / host checks:
+// tasks + open*1000 + done*1000000 + tab*1000000000.
+fn yev_android_state_info(app: &YevTasksApp) -> Int {
+    let (open, finished) = yev_counts(app);
+    return app.tasks.len() + open * 1000 + finished * 1000000
+        + app.tab * 1000000000;
+}
+
+fn yev_android_semantics(app: &mut YevTasksApp) -> String {
+    return mui_semantic_tree_text(&mut app.ui);
+}
+
+// ---- host self-test (main) ----
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+        println("ok - " + name);
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL - " + name);
+    }
+}
+
+fn tap_node(app: &mut YevTasksApp, id: Int) -> Int {
+    mui_layout(&mut app.ui);
+    let at = mui_index(&app.ui, id);
+    if at < 0 {
+        return 0;
+    }
+    let x = app.ui.nodes[at].x + app.ui.nodes[at].w / 2;
+    let y = app.ui.nodes[at].y + app.ui.nodes[at].h / 2;
+    let _down = yev_android_touch(app, YEV_TOUCH_DOWN, x, y);
+    return yev_android_touch(app, YEV_TOUCH_UP, x, y);
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let path = "/tmp/yev-tasks-host-state.txt";
+    let _clean = remove_file(&path);
+    var app = yev_android_create(&path, 360, 640, 2000, 1, 0);
+    check(&mut c, &"app model valid",
+          mob_app_is_valid(&app.model));
+    check(&mut c, &"seed tasks on first run",
+          app.tasks.len() == 2);
+    check(&mut c, &"rtl enabled", app.ui.rtl);
+    check(&mut c, &"permission declared, not yet granted",
+          mob_perm_state(&app.broker, &"notifications")
+              == MOB_PERM_UNKNOWN);
+    check(&mut c, &"reminder feature off before grant",
+          !mob_perm_feature_enabled(&app.broker, &"reminders"));
+
+    // Type a task (Arabic via IME text path) and add it.
+    let _focus = tap_node(&mut app, app.input_id);
+    let _typed = yev_android_text(&mut app, &"شراء حليب");
+    let add_flags = tap_node(&mut app, app.add_id);
+    check(&mut c, &"task added via UI tap",
+          app.tasks.len() == 3);
+    check(&mut c, &"arabic task text stored",
+          app.tasks[2] == "شراء حليب");
+    check(&mut c, &"add saved state",
+          (add_flags & YEV_FLAG_SAVED) != 0);
+    check(&mut c, &"state file exists", file_exists(&path));
+
+    // Empty add is refused with a toast, not a crash.
+    let _empty = tap_node(&mut app, app.add_id);
+    check(&mut c, &"empty task refused", app.tasks.len() == 3);
+
+    // Toggle first task done by tapping its checkbox row.
+    let _toggle = tap_node(&mut app, app.row_ids[0]);
+    check(&mut c, &"task toggled done", app.done[0] == 1);
+
+    // Tabs filter.
+    let _tab = yev_android_deep_link(&mut app,
+                                     &"yevtasks://app/tasks/done");
+    check(&mut c, &"deep link selects done tab", app.tab == 2);
+    check(&mut c, &"done tab shows one row",
+          app.row_ids.len() == 1);
+    check(&mut c, &"bad deep link rejected",
+          yev_android_deep_link(&mut app,
+                                &"yevtasks://evil/tasks") == 0 - 1);
+    check(&mut c, &"tab unchanged after bad link", app.tab == 2);
+    let _all = yev_android_deep_link(&mut app,
+                                     &"yevtasks://app/tasks");
+    check(&mut c, &"deep link back to all", app.tab == 0);
+
+    // Dark mode switch.
+    let _dark = tap_node(&mut app, app.dark_id);
+    check(&mut c, &"dark mode on", app.dark && app.ui.dark);
+
+    // Permission flow: request flag, then denial keeps app alive.
+    let req = tap_node(&mut app, app.notify_id);
+    check(&mut c, &"permission requested at moment of need",
+          (req & YEV_FLAG_REQUEST_PERMISSION) != 0);
+    let denied = yev_android_permission_result(&mut app, 0);
+    check(&mut c, &"denial recorded",
+          mob_perm_state(&app.broker, &"notifications")
+              == MOB_PERM_DENIED);
+    check(&mut c, &"denial does not notify",
+          (denied & YEV_FLAG_NOTIFY) == 0);
+    let granted = yev_android_permission_result(&mut app, 1);
+    check(&mut c, &"grant enables reminder feature",
+          mob_perm_feature_enabled(&app.broker, &"reminders"));
+    check(&mut c, &"grant asks adapter to notify",
+          (granted & YEV_FLAG_NOTIFY) != 0);
+
+    // Lifecycle: pause saves, resume works, low memory survives.
+    let pause = yev_android_lifecycle(&mut app, YEV_LC_PAUSE);
+    check(&mut c, &"pause saves state",
+          (pause & YEV_FLAG_SAVED) != 0);
+    let _resume = yev_android_lifecycle(&mut app, YEV_LC_RESUME);
+    let _low = yev_android_lifecycle(&mut app,
+                                     YEV_LC_LOW_MEMORY);
+    check(&mut c, &"lifecycle foreground after resume",
+          mob_lifecycle_is_foreground(&app.lifecycle));
+
+    // Frame render: exact size, non-blank, dark background.
+    let frame = yev_android_frame(&mut app, 360, 640);
+    check(&mut c, &"frame exact pixel count",
+          frame.len() == 360 * 640);
+    var distinct = 0;
+    var seen: List<Int> = [];
+    var i = 0;
+    while i < frame.len() {
+        var found = false;
+        var j = 0;
+        while j < seen.len() {
+            if seen[j] == frame[i] {
+                found = true;
+            }
+            j = j + 1;
+        }
+        if !found && seen.len() < 64 {
+            seen.push(frame[i]);
+            distinct = distinct + 1;
+        }
+        i = i + 997;
+    }
+    check(&mut c, &"frame is a real UI, not blank",
+          distinct >= 4);
+
+    // Semantics tree names the Arabic UI (accessibility).
+    let semantics = yev_android_semantics(&mut app);
+    check(&mut c, &"semantics tree non-empty",
+          semantics.len() > 100);
+
+    // Restart: a fresh app instance restores persisted state.
+    let _stop = yev_android_lifecycle(&mut app, YEV_LC_STOP);
+    var app2 = yev_android_create(&path, 360, 640, 2000, 1, 0);
+    check(&mut c, &"restart restores task count",
+          app2.tasks.len() == 3);
+    check(&mut c, &"restart restores arabic task",
+          app2.tasks[2] == "شراء حليب");
+    check(&mut c, &"restart restores done flag",
+          app2.done[0] == 1);
+    check(&mut c, &"restart restores dark mode", app2.dark);
+
+    // Corrupt state: recovered to defaults, counted, no crash.
+    let _bad = write_file(&path, &"YEVTASKS1\n9\n9\n9\n#1");
+    var app3 = yev_android_create(&path, 360, 640, 2000, 1, 0);
+    check(&mut c, &"corrupt state recovered",
+          app3.corrupt_recovered == 1);
+    check(&mut c, &"corrupt state falls back to seeds",
+          app3.tasks.len() == 2);
+
+    // Resize (rotation) keeps state and draft.
+    let _typed2 = yev_android_text(&mut app3, &"مسودة");
+    let _rot = yev_android_resize(&mut app3, 640, 360, 2000);
+    check(&mut c, &"rotation keeps tasks",
+          app3.tasks.len() == 2);
+    check(&mut c, &"rotation keeps draft",
+          mui_get_text(&app3.ui, app3.input_id) == "مسودة");
+
+    // Arabic on-screen keyboard: open, type, backspace, close.
+    let _kb_open = tap_node(&mut app3, app3.kb_toggle_id);
+    check(&mut c, &"arabic keyboard opens",
+          app3.keyboard_open && app3.kb_ids.len() == 34);
+    let _k1 = tap_node(&mut app3, app3.kb_ids[28]);
+    let _k2 = tap_node(&mut app3, app3.kb_ids[18]);
+    check(&mut c, &"keyboard appends arabic letters",
+          mui_get_text(&app3.ui, app3.input_id)
+              == "مسودة" + "ة" + "غ");
+    let _kback = tap_node(&mut app3, app3.kb_ids[33]);
+    check(&mut c, &"keyboard backspace removes code point",
+          mui_get_text(&app3.ui, app3.input_id)
+              == "مسودة" + "ة");
+    let _kb_close = tap_node(&mut app3, app3.kb_toggle_id);
+    check(&mut c, &"arabic keyboard closes",
+          !app3.keyboard_open);
+
+    print("CHECKS passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("YEV TASKS HOST TEST PASSED");
+        return 0;
+    }
+    return 1;
+}

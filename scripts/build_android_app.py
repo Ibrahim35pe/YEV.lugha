@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Build the YEV Tasks Android app: signed APK (+ AAB).
+
+The app is written only in YEV (android/app/yev_tasks.yev) and
+adapted by android/yev_android_bridge.c. This script is the
+reproducible release path (mobile spec 13.1 / 13.4):
+
+  yevc emit-asm-aarch64 / emit-asm   (YEV -> native, per ABI)
+  NDK clang -shared                  (libyev.so per ABI)
+  aapt2 compile + link               (resources, manifest, icon)
+  zipalign + apksigner               (signed APK, verified)
+  bundletool build-bundle/validate   (AAB for store channels,
+                                      when bundletool is present)
+
+ABIs: arm64-v8a (devices) and x86_64 (emulators). Reproducible:
+fixed zip timestamps, stripped native libs, no build paths or
+dates embedded; two runs from the same tree produce identical
+APK bytes (checked by scripts/check_deepen10_android.py).
+
+Usage:
+  build_android_app.py [--out-dir DIR] [--version-code N]
+                       [--version-name X] [--keystore PATH]
+                       [--no-aab]
+Signing reuses android/debug.keystore (stable debug key,
+password "android"); pass --keystore / $YEV_KEYSTORE with your
+own key for release. Requires Android SDK/NDK under ~/Android
+(override with ANDROID_HOME) and a built yevc (cargo build).
+"""
+import argparse
+import glob
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP_DIR = os.path.join(ROOT, "android", "app")
+YEVC = os.environ.get(
+    "YEVC",
+    os.path.join(os.environ.get("CARGO_TARGET_DIR",
+                                os.path.join(ROOT, "target")),
+                 "debug", "yevc"))
+ANDROID = os.environ.get("ANDROID_HOME",
+                         os.path.expanduser("~/Android/sdk"))
+NDK_BIN = os.path.join(
+    ANDROID, "ndk/26.3.11579264/toolchains/llvm/prebuilt/"
+             "linux-x86_64/bin")
+BUILD_TOOLS = os.path.join(ANDROID, "build-tools/34.0.0")
+ANDROID_JAR = os.path.join(ANDROID, "platforms/android-34/android.jar")
+JDK = os.path.expanduser("~/Android/jdk-17.0.21.1+2")
+KEYTOOL = os.path.join(JDK, "bin", "keytool")
+JAVA = os.path.join(JDK, "bin", "java")
+DEFAULT_KEYSTORE = os.path.join(ROOT, "android", "debug.keystore")
+FIXED_DATE = (1980, 1, 1, 0, 0, 0)
+
+# abi -> (yevc emit command, clang target prefix)
+ABIS = {
+    "arm64-v8a": ("emit-asm-aarch64", "aarch64-linux-android21-clang"),
+    "x86_64": ("emit-asm", "x86_64-linux-android21-clang"),
+}
+
+
+def run(cmd, **kw):
+    shown = " ".join(cmd)
+    print("+", shown if len(shown) < 300 else shown[:300] + " ...")
+    env = dict(os.environ)
+    env["ZERO_AR_DATE"] = "1"
+    env["SOURCE_DATE_EPOCH"] = "0"
+    if os.path.isdir(JDK):
+        env["JAVA_HOME"] = JDK
+        env["PATH"] = os.path.join(JDK, "bin") + ":" + env.get("PATH", "")
+    subprocess.run(cmd, check=True, env=env, **kw)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def bundletool_cmd():
+    """Command prefix for bundletool, or None if unavailable.
+
+    $BUNDLETOOL_JAR may point at the standalone fat jar. The
+    bundletool in a Gradle cache is a library jar (no main
+    manifest), so it is run by main class with the cache on the
+    classpath."""
+    jar = os.environ.get("BUNDLETOOL_JAR")
+    if jar and os.path.isfile(jar):
+        return [JAVA, "-jar", jar]
+    cache = os.path.expanduser(
+        "~/.gradle/caches/modules-2/files-2.1")
+    found = sorted(glob.glob(os.path.join(
+        cache, "com.android.tools.build/bundletool/*/*/"
+               "bundletool-*.jar")))
+    if not found:
+        return None
+    jars = [j for j in sorted(glob.glob(
+        os.path.join(cache, "**", "*.jar"), recursive=True))
+        if "sources" not in j]
+    return [JAVA, "-cp", ":".join(jars),
+            "com.android.tools.build.bundletool.BundleToolMain"]
+
+
+def ensure_keystore(path):
+    if os.path.isfile(path) and os.path.getsize(path) > 0:
+        print(f"reusing keystore: {path}")
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    print(f"generating stable debug keystore: {path}")
+    run([KEYTOOL, "-genkeypair", "-keystore", path,
+         "-storepass", "android", "-keypass", "android",
+         "-alias", "androiddebugkey", "-keyalg", "RSA",
+         "-keysize", "2048", "-validity", "10000",
+         "-dname", "CN=YEV Debug,O=YEV,C=EG"])
+
+
+def build_native_libs(td):
+    libs = {}
+    src = os.path.join(APP_DIR, "yev_tasks.yev")
+    bridge = os.path.join(ROOT, "android", "yev_android_bridge.c")
+    for abi, (emit, clang) in ABIS.items():
+        asm = os.path.join(td, f"yev-{abi}.s")
+        with open(asm, "w") as f:
+            subprocess.run([YEVC, emit, src], stdout=f, check=True)
+        lib = os.path.join(td, abi, "libyev.so")
+        os.makedirs(os.path.dirname(lib), exist_ok=True)
+        run([os.path.join(NDK_BIN, clang), "-shared", "-O2",
+             "-Wall", "-Wextra", "-Werror",
+             "-fno-ident", "-Wdate-time",
+             # The YEV runtime references its own writable
+             # globals PC-relative; bind them locally so the
+             # shared library links on x86_64 as well as arm64.
+             "-Wl,-Bsymbolic",
+             "-o", lib, asm, bridge, "-llog", "-landroid"])
+        run([os.path.join(NDK_BIN, "llvm-strip"), "--strip-all", lib])
+        libs[abi] = lib
+        print(f"native lib {abi}: {os.path.getsize(lib)} bytes")
+    return libs
+
+
+def compile_resources(td, proto=False):
+    res_dir = os.path.join(APP_DIR, "res")
+    flat = []
+    for dirpath, _dirs, files in os.walk(res_dir):
+        for name in sorted(files):
+            if name.endswith(".xml"):
+                flat.append(os.path.join(dirpath, name))
+    compiled = os.path.join(td, "compiled-res" + ("-proto" if proto else ""))
+    os.makedirs(compiled, exist_ok=True)
+    # --proto-format is a link-time option; compile is shared.
+    cmd = [os.path.join(BUILD_TOOLS, "aapt2"), "compile",
+           "-o", compiled]
+    cmd += flat
+    run(cmd)
+    return [os.path.join(compiled, n)
+            for n in sorted(os.listdir(compiled))]
+
+
+def link_apk(td, libs, version_code, version_name, proto=False):
+    with open(os.path.join(APP_DIR, "AndroidManifest.xml")) as f:
+        manifest = f.read()
+    manifest = re.sub(r'android:versionCode="[^"]*"',
+                      f'android:versionCode="{version_code}"', manifest)
+    manifest = re.sub(r'android:versionName="[^"]*"',
+                      f'android:versionName="{version_name}"', manifest)
+    manifest_path = os.path.join(td, "AndroidManifest.xml")
+    with open(manifest_path, "w") as f:
+        f.write(manifest)
+    unsigned = os.path.join(td, "unsigned-proto.apk" if proto
+                            else "unsigned.apk")
+    cmd = [os.path.join(BUILD_TOOLS, "aapt2"), "link",
+           "-o", unsigned, "-I", ANDROID_JAR,
+           "--manifest", manifest_path,
+           "--min-sdk-version", "21",
+           "--target-sdk-version", "34",
+           "--version-code", str(version_code),
+           "--version-name", version_name]
+    if proto:
+        cmd.append("--proto-format")
+    cmd += compile_resources(td, proto=proto)
+    run(cmd)
+    if not proto:
+        with zipfile.ZipFile(unsigned, "a",
+                             zipfile.ZIP_DEFLATED) as z:
+            for abi in sorted(libs):
+                info = zipfile.ZipInfo(
+                    f"lib/{abi}/libyev.so", date_time=FIXED_DATE)
+                info.external_attr = 0o644 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(libs[abi], "rb") as f:
+                    z.writestr(info, f.read())
+    return unsigned
+
+
+def build_aab(td, libs, version_code, version_name, keystore,
+              out_path):
+    """Assemble an Android App Bundle with bundletool."""
+    bundletool = bundletool_cmd()
+    if not bundletool:
+        print("note: bundletool not found; AAB skipped "
+              "(set BUNDLETOOL_JAR)")
+        return None
+    proto_apk = link_apk(td, libs, version_code, version_name,
+                         proto=True)
+    base = os.path.join(td, "bundle", "base")
+    os.makedirs(os.path.join(base, "manifest"), exist_ok=True)
+    with zipfile.ZipFile(proto_apk) as z:
+        for name in z.namelist():
+            if name == "AndroidManifest.xml":
+                target = os.path.join(base, "manifest",
+                                      "AndroidManifest.xml")
+            elif name == "resources.pb":
+                target = os.path.join(base, "resources.pb")
+            elif name.startswith("res/"):
+                target = os.path.join(base, name)
+            else:
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(z.read(name))
+    for abi, lib in libs.items():
+        dest = os.path.join(base, "lib", abi, "libyev.so")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(lib, dest)
+    module_zip = os.path.join(td, "base.zip")
+    with zipfile.ZipFile(module_zip, "w",
+                         zipfile.ZIP_DEFLATED) as z:
+        for dirpath, _dirs, files in os.walk(base):
+            for name in sorted(files):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, base)
+                info = zipfile.ZipInfo(rel, date_time=FIXED_DATE)
+                info.external_attr = 0o644 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(full, "rb") as f:
+                    z.writestr(info, f.read())
+    run(bundletool + ["build-bundle",
+         f"--modules={module_zip}", f"--output={out_path}",
+         "--overwrite"])
+    run(bundletool + ["validate",
+         f"--bundle={out_path}"])
+    # Sign the bundle (jarsigner, same key as the APK).
+    run([os.path.join(JDK, "bin", "jarsigner"),
+         "-keystore", keystore, "-storepass", "android",
+         "-keypass", "android", out_path, "androiddebugkey"])
+    print(f"built AAB: {out_path} ({os.path.getsize(out_path)} bytes)")
+    print(f"sha256: {sha256(out_path)}")
+    return out_path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-dir",
+                        default=os.path.join(APP_DIR, "build"))
+    parser.add_argument("--version-code", type=int, default=1)
+    parser.add_argument("--version-name", default="1.0.0")
+    parser.add_argument("--keystore",
+                        default=os.environ.get("YEV_KEYSTORE",
+                                               DEFAULT_KEYSTORE))
+    parser.add_argument("--no-aab", action="store_true")
+    args = parser.parse_args()
+    if args.version_code < 1:
+        parser.error("--version-code must be >= 1")
+    for tool in [YEVC, ANDROID_JAR,
+                 os.path.join(BUILD_TOOLS, "aapt2"),
+                 os.path.join(BUILD_TOOLS, "zipalign"),
+                 os.path.join(BUILD_TOOLS, "apksigner")]:
+        if not os.path.exists(tool):
+            print(f"error: required tool not found: {tool}",
+                  file=sys.stderr)
+            return 2
+    os.makedirs(args.out_dir, exist_ok=True)
+    ensure_keystore(args.keystore)
+    with tempfile.TemporaryDirectory() as td:
+        libs = build_native_libs(td)
+        unsigned = link_apk(td, libs, args.version_code,
+                            args.version_name)
+        aligned = os.path.join(td, "aligned.apk")
+        run([os.path.join(BUILD_TOOLS, "zipalign"),
+             "-f", "4", unsigned, aligned])
+        apk = os.path.join(args.out_dir, "yev-tasks.apk")
+        run([os.path.join(BUILD_TOOLS, "apksigner"), "sign",
+             "--ks", args.keystore, "--ks-pass", "pass:android",
+             "--key-pass", "pass:android",
+             "--out", apk, aligned])
+        run([os.path.join(BUILD_TOOLS, "apksigner"), "verify",
+             "--verbose", apk])
+        # v4 signature sidecar; not part of the deliverable.
+        idsig = apk + ".idsig"
+        if os.path.exists(idsig):
+            os.remove(idsig)
+        print(f"built APK: {apk} ({os.path.getsize(apk)} bytes)")
+        print(f"sha256: {sha256(apk)}")
+        if not args.no_aab:
+            build_aab(td, libs, args.version_code,
+                      args.version_name, args.keystore,
+                      os.path.join(args.out_dir, "yev-tasks.aab"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
