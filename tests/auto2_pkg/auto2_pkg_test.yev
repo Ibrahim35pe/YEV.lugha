@@ -51,6 +51,17 @@ fn a2_repeat(text: &String, count: Int) -> String {
     return mqtt_join_pieces(&pieces);
 }
 
+fn a2_jpeg_decode_none(data: &String) -> Bool {
+    match media_jpeg_decode_canvas(data) {
+        Some(canvas) => {
+            return false;
+        },
+        None => {
+            return true;
+        }
+    };
+}
+
 fn main() -> Int {
     var c = A2Checks { passed: 0, failed: 0 };
 
@@ -455,6 +466,73 @@ fn main() -> Int {
         media_jpeg_category(255), 8);
     a2_int(&mut c, &"jpeg category -256",
         media_jpeg_category(0 - 256), 9);
+
+    // ---- JPEG decoder (round-trip of the encoder above) ----
+    match media_jpeg_decode(&jpeg) {
+        Some(image) => {
+            a2_int(&mut c, &"jpeg decode width",
+                image.width, 24);
+            a2_int(&mut c, &"jpeg decode height",
+                image.height, 16);
+            a2_int(&mut c, &"jpeg decode components",
+                image.components, 3);
+            let pixel = image.canvas.pixels[8 * 24 + 12];
+            a2_check(&mut c, &"jpeg decode pixel near",
+                media_abs_int(gfx_red_of(pixel) - 120) <= 12
+                && media_abs_int(gfx_green_of(pixel) - 120)
+                    <= 12
+                && media_abs_int(gfx_blue_of(pixel) - 128)
+                    <= 12);
+        },
+        None => {
+            a2_check(&mut c, &"jpeg decode ok", false);
+        }
+    };
+    match media_jpeg_decode(&gray) {
+        Some(image) => {
+            a2_int(&mut c, &"jpeg decode gray components",
+                image.components, 1);
+            let pixel = image.canvas.pixels[8 * 24 + 12];
+            a2_check(&mut c, &"jpeg decode gray neutral",
+                gfx_red_of(pixel) == gfx_green_of(pixel)
+                && gfx_green_of(pixel) == gfx_blue_of(pixel));
+        },
+        None => {
+            a2_check(&mut c, &"jpeg decode gray ok", false);
+        }
+    };
+    a2_check(&mut c, &"jpeg decode truncated refused",
+        a2_jpeg_decode_none(
+            &jpeg.slice(0, jpeg.len() / 2)));
+    a2_check(&mut c, &"jpeg decode garbage refused",
+        a2_jpeg_decode_none(&"not a jpeg at all")
+            );
+    a2_check(&mut c, &"jpeg decode empty refused",
+        a2_jpeg_decode_none(&""));
+    // Mutate SOF0 to SOF2: progressive must be refused by name.
+    var sof_at = 0 - 1;
+    var scan_i = 0;
+    while scan_i + 1 < jpeg.len() && sof_at < 0 {
+        if jpeg.byte_at(scan_i) == 255
+            && jpeg.byte_at(scan_i + 1) == 192 {
+            sof_at = scan_i;
+        }
+        scan_i = scan_i + 1;
+    }
+    a2_check(&mut c, &"jpeg sof found", sof_at > 0);
+    let progressive = jpeg.slice(0, sof_at + 1)
+        + byte_string(194)
+        + jpeg.slice(sof_at + 2, jpeg.len());
+    match media_jpeg_decode_result(&progressive) {
+        Ok(image) => {
+            a2_check(&mut c,
+                &"jpeg progressive refused", false);
+        },
+        Err(e) => {
+            a2_check(&mut c,
+                &"jpeg progressive refused", e.len() > 0);
+        }
+    };
 
     // ---- WebSocket extensions ----
     a2_check(&mut c, &"ws close code 1000",

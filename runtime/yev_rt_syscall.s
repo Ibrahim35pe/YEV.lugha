@@ -1514,6 +1514,59 @@ yev_rt_time_ms:
     add rsp, 24
     ret
 
+    .globl yev_rt_os_random
+yev_rt_os_random:
+    # rdi = n -> String of n bytes from the OS CSPRNG
+    # (getrandom(2), flags=0: blocks until the pool is ready).
+    # n <= 0 or n > 1048576, or any getrandom failure, returns the
+    # empty string; callers MUST check the length before using the
+    # bytes as key material (std/crypto.yev does).
+    push rbx
+    push r12
+    push r13
+    cmp rdi, 0
+    jle .Losr_empty
+    cmp rdi, 1048576
+    jg .Losr_empty
+    mov rbx, rdi
+    call yev_rt_alloc_zero
+    mov r12, rax
+    xor r13, r13
+.Losr_loop:
+    cmp r13, rbx
+    jae .Losr_done
+    mov rax, 318
+    lea rdi, [r12 + r13]
+    mov rsi, rbx
+    sub rsi, r13
+    xor edx, edx
+    syscall
+    cmp rax, -4
+    je .Losr_loop
+    test rax, rax
+    jle .Losr_empty
+    add r13, rax
+    jmp .Losr_loop
+.Losr_done:
+    mov rdi, r12
+    mov rsi, rbx
+    call yev_rt_string_from
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Losr_empty:
+    lea rdi, [rip + .Losr_empty_str]
+    xor esi, esi
+    call yev_rt_string_from
+    pop r13
+    pop r12
+    pop rbx
+    ret
+    .section .rodata
+.Losr_empty_str: .asciz ""
+    .text
+
     .globl yev_rt_sleep_ms
 yev_rt_sleep_ms:
     test rdi, rdi

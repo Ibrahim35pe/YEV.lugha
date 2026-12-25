@@ -1,0 +1,135 @@
+// jpeg_decode_tool decode <in.jpg> <out.ppm>
+//   decode with media_jpeg_decode_result, write binary PPM
+//   (P6), print "width height components"; on failure print
+//   "DECODE ERROR: <message>" and exit 1
+// jpeg_decode_tool encode <out.jpg> <quality>
+//   known 61x43 pattern (odd size), colour JPEG
+// jpeg_decode_tool encode-gray <out.jpg> <quality>
+//   same pattern, grayscale JPEG
+import "../../std/media.yev";
+
+fn jd_pattern() -> GfxCanvas {
+    var canvas = gfx_canvas_new(61, 43, gfx_rgb(0, 0, 0));
+    var y = 0;
+    while y < 43 {
+        var x = 0;
+        while x < 61 {
+            var r = x * 4;
+            var g = y * 5;
+            var b = 128;
+            if x >= 31 && y < 22 {
+                r = 230;
+                g = 30;
+                b = 30;
+            }
+            if x < 31 && y >= 22 {
+                r = 30;
+                g = 200;
+                b = 60;
+            }
+            canvas.set_pixel(x, y, gfx_rgb(r, g, b));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return canvas;
+}
+fn jd_parse_int(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn jd_write_ppm(canvas: &GfxCanvas, path: &String) -> Bool {
+    var pieces: List<String> = [];
+    pieces.push("P6\n");
+    pieces.push(gfx_int_to_string(canvas.w));
+    pieces.push(" ");
+    pieces.push(gfx_int_to_string(canvas.h));
+    pieces.push("\n255\n");
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let pixel = canvas.pixels[i];
+        pieces.push(byte_string((pixel >> 16) & 255)
+            + byte_string((pixel >> 8) & 255)
+            + byte_string(pixel & 255));
+        i = i + 1;
+    }
+    return write_file(path, &media_join_pieces(pieces));
+}
+fn main() -> Int {
+    if arg_count() < 3 {
+        println("usage: jpeg_decode_tool decode <in> <out.ppm>"
+            + " | encode <out.jpg> <q>"
+            + " | encode-gray <out.jpg> <q>");
+        return 2;
+    }
+    let mode = arg(1);
+    if &mode == &"decode" {
+        if arg_count() < 4 {
+            println("usage: jpeg_decode_tool decode <in>"
+                + " <out.ppm>");
+            return 2;
+        }
+        match read_file(&arg(2)) {
+            Ok(content) => {
+                match media_jpeg_decode_result(&content) {
+                    Ok(image) => {
+                        if !jd_write_ppm(&image.canvas,
+                                &arg(3)) {
+                            println("ppm write failed");
+                            return 1;
+                        }
+                        print(image.width);
+                        print(" ");
+                        print(image.height);
+                        print(" ");
+                        println(image.components);
+                        println("JPEG DECODE OK");
+                        return 0;
+                    },
+                    Err(e) => {
+                        println("DECODE ERROR: " + e);
+                        return 1;
+                    }
+                };
+            },
+            Err(e) => {
+                println("read failed: " + e);
+                return 1;
+            }
+        };
+        return 1;
+    }
+    if &mode == &"encode" || &mode == &"encode-gray" {
+        if arg_count() < 4 {
+            println("usage: jpeg_decode_tool encode <out.jpg>"
+                + " <quality>");
+            return 2;
+        }
+        let quality = jd_parse_int(&arg(3));
+        let canvas = jd_pattern();
+        var ok = false;
+        if &mode == &"encode" {
+            ok = media_jpeg_save(&canvas, &arg(2), quality);
+        } else {
+            ok = media_jpeg_save_gray(&canvas, &arg(2),
+                quality);
+        }
+        if !ok {
+            println("jpeg write failed");
+            return 1;
+        }
+        println("JPEG ENCODE OK");
+        return 0;
+    }
+    println("unknown mode");
+    return 2;
+}

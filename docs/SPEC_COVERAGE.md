@@ -51,7 +51,7 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 | 12 | أخطاء واستثناءات وعقود | جزئي | Result/Option و`?` وpanic برسائل وخروج 101 | لا throws/try/catch، لا عقود pre/post/invariants |
 | 13 | تزامن ومهام وتدفقات | جزئي | `spawn`/`join`/`Task<T>`، `Channel<T>` MPMC محدودة (`tests/deep/07_channels.yev`) | لا actors/select/timeout/TaskGroup/Stream/Mutex/Atomic بمعنى الوثيقة؛ async/await وselect أضيفا في موجة الوثيقة ومتحقق منهما في الدمج |
 | 14 | ميتابرامجة وماكرو وانعكاس | جزئي | annotations مؤثرة وderive وmacros وreflection وقت ترجمة (`tests/meta/`) | لا procedural macros ولا reflection وقت تشغيل؛ macros/reflection نفس الملف فقط |
-| 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة | لا TLS ولا سجل إنترنت عام؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج؛ لا سياسة yank/ملكية كاملة |
+| 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة | عميل TLS 1.3 مكتوب بـYEV أضيف في موجة التعميق الثانية لكن السجل لم يُوصل به بعد ولا سجل إنترنت عام؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج؛ لا سياسة yank/ملكية كاملة |
 | 16 | مترجم وIR وتحسين | جزئي | lexer/parser/checker/YIR 0.1 نصي SSA مع verifier إلزامي (`docs/YIR.md`)، `--opt` طي ثوابت وفروع ميتة، backend x86-64 وAArch64 | لا تحسينات الوثيقة الكاملة (inlining/devirtualization/escape/vectorization/LTO/PGO)، لا أوضاع Profile/Sanitized/Reproducible |
 | 17 | نواة وruntime وإدارة موارد | جزئي | runtime syscall فقط بلا libc في المسار الرسمي، مخصص، خيوط/قنوات | لا بيئات Embedded/WASM/Plugin، لا وحدات ديناميكية، لا scheduler بمعنى الوثيقة |
 | 18 | محركات YEV المتخصصة | جزئي | انظر جدول المحركات أدناه | محركات كثيرة برمجية/جزئية، بعضها ناقص |
@@ -77,7 +77,7 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 | Runtime | جزئي | syscall فقط، خيوط وقنوات؛ بلا بيئات الوثيقة |
 | Memory | جزئي | ملكية/استعارة محافظة، تسريبات محافظة |
 | Task | جزئي | spawn/join/Channel؛ لا actors/TaskGroup |
-| Package | جزئي | محلي/HTTP ببصمات؛ لا عام/TLS |
+| Package | جزئي | محلي/HTTP ببصمات؛ لا عام، وTLS لم يُوصل بالسجل بعد |
 | Build | جزئي | `yevc build` ملف/مشروع، Android APK |
 | Diagnostics | جزئي | أكواد مجمدة، LSP تشخيص/hover/تعريف/إكمال |
 | Native Bridge | جزئي | Android NativeActivity؛ لا JVM/Apple |

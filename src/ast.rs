@@ -15,6 +15,16 @@ pub enum TypeExpr {
 #[derive(Clone, Debug)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// True when this file used a metaprogramming form the parser
+    /// expands away (annotation/`@derive`, macro definition or
+    /// invocation, reflection form, named argument, or a default
+    /// parameter value), so `items` no longer contains the source
+    /// form. Checking/codegen do not care; the formatter must
+    /// refuse such a file instead of printing the expansion
+    /// (which contains synthetic `$…` names that do not even
+    /// re-parse, and loses `@deprecated`/`@must_use` enforcement
+    /// and default-parameter signatures).
+    pub meta_expanded: bool,
 }
 
 /// A `@name` / `@name(args)` annotation (chapter 14, metaprogramming).

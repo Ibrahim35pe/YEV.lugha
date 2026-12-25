@@ -1,0 +1,1468 @@
+// YEV standard library: cryptographic primitives (written in YEV).
+//
+// What is here, each verified against its published test vectors
+// in tests/tls/ (see scripts/check_tls.py):
+//   * X25519 key agreement (RFC 7748), including the all-zero
+//     shared-secret rejection RFC 8446 section 7.4.2 requires.
+//   * ChaCha20 stream cipher (RFC 8439 section 2.4) and
+//     Poly1305 one-time authenticator (RFC 8439 section 2.5),
+//     combined as the ChaCha20-Poly1305 AEAD (RFC 8439 2.8).
+//   * HKDF extract/expand over HMAC-SHA256 (RFC 5869); the
+//     one-shot form already lives in std/hash.yev as
+//     hash_hkdf_sha256.
+//   * A 16-bit-limb bignum (Knuth Algorithm D division) plus
+//     RSA verification (RSASSA-PKCS1-v1_5 and RSASSA-PSS with
+//     MGF1-SHA256, RFC 8017) and ECDSA verification over NIST
+//     P-256 (FIPS 186-4). Verification only: there is no RSA or
+//     ECDSA signing here, and no AES (so no AES-GCM suite).
+//   * crypto_os_random: bytes from the operating system CSPRNG
+//     via the os_random builtin (getrandom(2)). It returns None
+//     when the OS cannot supply the bytes; there is deliberately
+//     no fallback to the statistical PRNG in std/random.yev,
+//     which must never be used for key material.
+//
+// Byte strings are List<Int> with every element in 0..255; the
+// functions below return Option::None on malformed input (wrong
+// key/nonce lengths, out-of-range bytes, bad tags) instead of
+// guessing. Int is a signed 64-bit integer whose arithmetic
+// aborts on overflow, so every intermediate below is kept well
+// inside 2^63 by construction (the bounds are noted per part).
+//
+// Side channels: the X25519 ladder and the tag comparison are
+// written without secret-dependent branches, but the Stage-0
+// compiler and runtime have not been audited for constant-time
+// code generation, and the bignum division is variable-time.
+// Treat this as a correct, interoperable implementation, not a
+// hardened one.
+
+import "hash.yev";
+import "encoding.yev";
+
+// ---------- byte helpers ----------
+
+fn crypto_bytes_of(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        out.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+// Caller guarantees every element is in 0..255 (all producers in
+// this file and std/tls.yev maintain that).
+fn crypto_string_of(bytes: &List<Int>) -> String {
+    return hash_bytes_to_string(bytes);
+}
+fn crypto_bytes_valid(bytes: &List<Int>) -> Bool {
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn crypto_hex(bytes: &List<Int>) -> String {
+    return match hex_encode_bytes(bytes) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn crypto_unhex(text: &String) -> Option<List<Int>> {
+    return hex_decode_bytes(text);
+}
+// Hex constant known at authoring time; a malformed constant is a
+// programming error in this file, caught by the vector tests.
+fn crypto_const_hex(text: &String) -> List<Int> {
+    return match hex_decode_bytes(text) {
+        Some(bytes) => bytes,
+        None => []
+    };
+}
+fn crypto_concat(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.len() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn crypto_slice(bytes: &List<Int>, start: Int, length: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < length {
+        out.push(bytes[start + i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn crypto_zeros(n: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < n {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+// Constant-time equality for equal-length inputs (the length
+// itself is not secret). Different lengths are simply unequal.
+fn crypto_ct_equal(a: &List<Int>, b: &List<Int>) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < a.len() {
+        diff = diff | (a[i] ^ b[i]);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+fn crypto_is_all_zero(bytes: &List<Int>) -> Bool {
+    var acc = 0;
+    var i = 0;
+    while i < bytes.len() {
+        acc = acc | bytes[i];
+        i = i + 1;
+    }
+    return acc == 0;
+}
+// n bytes from the OS CSPRNG, or None when unavailable or n is
+// outside 1..1048576. Never falls back to a weaker source.
+fn crypto_os_random(n: Int) -> Option<List<Int>> {
+    if n < 1 || n > 1048576 {
+        return Option::None;
+    }
+    let raw = os_random(n);
+    if raw.len() != n {
+        return Option::None;
+    }
+    return Option::Some(crypto_bytes_of(&raw));
+}
+
+// ---------- HKDF (RFC 5869, HMAC-SHA256) ----------
+
+// HKDF-Extract(salt, IKM). An empty salt means HashLen zeros,
+// per RFC 5869 section 2.2.
+fn crypto_hkdf_extract(salt: &List<Int>, ikm: &List<Int>) -> List<Int> {
+    var effective = crypto_slice(salt, 0, salt.len());
+    if effective.len() == 0 {
+        effective = crypto_zeros(32);
+    }
+    let salt_text = crypto_string_of(&effective);
+    let ikm_text = crypto_string_of(ikm);
+    return hmac_sha256_digest(&salt_text, &ikm_text);
+}
+// HKDF-Expand(PRK, info, L), L in 1..8160 (255 * HashLen).
+fn crypto_hkdf_expand(prk: &List<Int>, info: &List<Int>,
+        length: Int) -> Option<List<Int>> {
+    if prk.len() != 32 || length < 1 || length > 8160 {
+        return Option::None;
+    }
+    let prk_text = crypto_string_of(prk);
+    var out: List<Int> = [];
+    var previous: List<Int> = [];
+    var counter = 1;
+    while out.len() < length {
+        var input = crypto_concat(&previous, info);
+        input.push(counter);
+        let input_text = crypto_string_of(&input);
+        previous = hmac_sha256_digest(&prk_text, &input_text);
+        var k = 0;
+        while k < 32 && out.len() < length {
+            out.push(previous[k]);
+            k = k + 1;
+        }
+        counter = counter + 1;
+    }
+    return Option::Some(out);
+}
+
+// ---------- ChaCha20 (RFC 8439 section 2.4) ----------
+
+fn crypto_load32le(bytes: &List<Int>, at: Int) -> Int {
+    return bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16)
+        | (bytes[at + 3] << 24);
+}
+fn crypto_store32le(out: &mut List<Int>, at: Int, word: Int) -> Unit {
+    out[at] = word & 255;
+    out[at + 1] = (word >> 8) & 255;
+    out[at + 2] = (word >> 16) & 255;
+    out[at + 3] = (word >> 24) & 255;
+}
+fn crypto_rotl32(word: Int, bits: Int) -> Int {
+    return ((word << bits) & 4294967295) | (word >> (32 - bits));
+}
+fn crypto_quarter_round(state: &mut List<Int>, a: Int, b: Int,
+        c: Int, d: Int) -> Unit {
+    state[a] = (state[a] + state[b]) & 4294967295;
+    state[d] = crypto_rotl32(state[d] ^ state[a], 16);
+    state[c] = (state[c] + state[d]) & 4294967295;
+    state[b] = crypto_rotl32(state[b] ^ state[c], 12);
+    state[a] = (state[a] + state[b]) & 4294967295;
+    state[d] = crypto_rotl32(state[d] ^ state[a], 8);
+    state[c] = (state[c] + state[d]) & 4294967295;
+    state[b] = crypto_rotl32(state[b] ^ state[c], 7);
+}
+// One 64-byte ChaCha20 block. Key 32 bytes, nonce 12 bytes,
+// counter is the 32-bit block counter (taken modulo 2^32).
+fn chacha20_block(key: &List<Int>, nonce: &List<Int>,
+        counter: Int) -> Option<List<Int>> {
+    if key.len() != 32 || nonce.len() != 12
+        || !crypto_bytes_valid(key) || !crypto_bytes_valid(nonce) {
+        return Option::None;
+    }
+    var state: List<Int> = [
+        1634760805, 857760878, 2036477234, 1797285236,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ];
+    var i = 0;
+    while i < 8 {
+        state[4 + i] = crypto_load32le(key, i * 4);
+        i = i + 1;
+    }
+    state[12] = counter & 4294967295;
+    i = 0;
+    while i < 3 {
+        state[13 + i] = crypto_load32le(nonce, i * 4);
+        i = i + 1;
+    }
+    var work: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        work.push(state[i]);
+        i = i + 1;
+    }
+    var round = 0;
+    while round < 10 {
+        crypto_quarter_round(&mut work, 0, 4, 8, 12);
+        crypto_quarter_round(&mut work, 1, 5, 9, 13);
+        crypto_quarter_round(&mut work, 2, 6, 10, 14);
+        crypto_quarter_round(&mut work, 3, 7, 11, 15);
+        crypto_quarter_round(&mut work, 0, 5, 10, 15);
+        crypto_quarter_round(&mut work, 1, 6, 11, 12);
+        crypto_quarter_round(&mut work, 2, 7, 8, 13);
+        crypto_quarter_round(&mut work, 3, 4, 9, 14);
+        round = round + 1;
+    }
+    var out = crypto_zeros(64);
+    i = 0;
+    while i < 16 {
+        let word = (work[i] + state[i]) & 4294967295;
+        crypto_store32le(&mut out, i * 4, word);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+// ChaCha20 encryption/decryption (the same XOR) starting at the
+// given block counter. The counter must not wrap past 2^32-1
+// inside one call; inputs that would wrap are rejected.
+fn chacha20_xor(key: &List<Int>, nonce: &List<Int>, counter: Int,
+        data: &List<Int>) -> Option<List<Int>> {
+    if counter < 0 || counter > 4294967295 || !crypto_bytes_valid(data) {
+        return Option::None;
+    }
+    let blocks = (data.len() + 63) / 64;
+    if blocks > 0 && counter + blocks - 1 > 4294967295 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var at = 0;
+    var block_counter = counter;
+    while at < data.len() {
+        let keystream = match chacha20_block(key, nonce, block_counter) {
+            Some(bytes) => bytes,
+            None => { return Option::None; }
+        };
+        var i = 0;
+        while i < 64 && at + i < data.len() {
+            out.push(data[at + i] ^ keystream[i]);
+            i = i + 1;
+        }
+        at = at + 64;
+        block_counter = block_counter + 1;
+    }
+    return Option::Some(out);
+}
+
+// ---------- Poly1305 (RFC 8439 section 2.5) ----------
+//
+// 26-bit limb form (the poly1305-donna-32 layout): r and h are
+// five limbs; products of a 27-bit h limb by a 26-bit r limb,
+// times the small factor 5 on wrapped terms, summed five deep,
+// stay below 2^59, safely inside signed 64-bit.
+
+fn crypto_poly1305_clamp_r(key: &List<Int>) -> List<Int> {
+    // r = le128(key[0..16]) with the RFC clamp applied through
+    // the limb masks below (equivalent to r &= 0x0ffffffc...).
+    let t0 = crypto_load32le(key, 0);
+    let t1 = crypto_load32le(key, 4);
+    let t2 = crypto_load32le(key, 8);
+    let t3 = crypto_load32le(key, 12);
+    var r: List<Int> = [0, 0, 0, 0, 0];
+    r[0] = t0 & 67108863;
+    r[1] = ((t0 >> 26) | (t1 << 6)) & 67108611;
+    r[2] = ((t1 >> 20) | (t2 << 12)) & 67092735;
+    r[3] = ((t2 >> 14) | (t3 << 18)) & 66076671;
+    r[4] = (t3 >> 8) & 1048575;
+    return r;
+}
+fn poly1305_mac(message: &List<Int>,
+        key: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 32 || !crypto_bytes_valid(message)
+        || !crypto_bytes_valid(key) {
+        return Option::None;
+    }
+    let r = crypto_poly1305_clamp_r(key);
+    let s1 = r[1] * 5;
+    let s2 = r[2] * 5;
+    let s3 = r[3] * 5;
+    let s4 = r[4] * 5;
+    var h: List<Int> = [0, 0, 0, 0, 0];
+    var at = 0;
+    while at < message.len() {
+        var block = crypto_zeros(16);
+        var n = 0;
+        while n < 16 && at + n < message.len() {
+            block[n] = message[at + n];
+            n = n + 1;
+        }
+        // The appended 1 byte: at position n inside the block,
+        // or the 2^128 hibit for a full block.
+        var hibit = 0;
+        if n == 16 {
+            hibit = 16777216;
+        } else {
+            block[n] = 1;
+        }
+        let t0 = crypto_load32le(&block, 0);
+        let t1 = crypto_load32le(&block, 4);
+        let t2 = crypto_load32le(&block, 8);
+        let t3 = crypto_load32le(&block, 12);
+        h[0] = h[0] + (t0 & 67108863);
+        h[1] = h[1] + (((t0 >> 26) | (t1 << 6)) & 67108863);
+        h[2] = h[2] + (((t1 >> 20) | (t2 << 12)) & 67108863);
+        h[3] = h[3] + (((t2 >> 14) | (t3 << 18)) & 67108863);
+        h[4] = h[4] + ((t3 >> 8) | hibit);
+        // h = h * r mod 2^130 - 5
+        var d0 = h[0] * r[0] + h[1] * s4 + h[2] * s3 + h[3] * s2
+            + h[4] * s1;
+        var d1 = h[0] * r[1] + h[1] * r[0] + h[2] * s4 + h[3] * s3
+            + h[4] * s2;
+        var d2 = h[0] * r[2] + h[1] * r[1] + h[2] * r[0] + h[3] * s4
+            + h[4] * s3;
+        var d3 = h[0] * r[3] + h[1] * r[2] + h[2] * r[1] + h[3] * r[0]
+            + h[4] * s4;
+        var d4 = h[0] * r[4] + h[1] * r[3] + h[2] * r[2] + h[3] * r[1]
+            + h[4] * r[0];
+        // Partial carry propagation; h limbs return below 2^27.
+        var carry = d0 >> 26;
+        h[0] = d0 & 67108863;
+        d1 = d1 + carry;
+        carry = d1 >> 26;
+        h[1] = d1 & 67108863;
+        d2 = d2 + carry;
+        carry = d2 >> 26;
+        h[2] = d2 & 67108863;
+        d3 = d3 + carry;
+        carry = d3 >> 26;
+        h[3] = d3 & 67108863;
+        d4 = d4 + carry;
+        carry = d4 >> 26;
+        h[4] = d4 & 67108863;
+        h[0] = h[0] + carry * 5;
+        carry = h[0] >> 26;
+        h[0] = h[0] & 67108863;
+        h[1] = h[1] + carry;
+        at = at + 16;
+    }
+    // Full carry propagation.
+    var carry = h[1] >> 26;
+    h[1] = h[1] & 67108863;
+    h[2] = h[2] + carry;
+    carry = h[2] >> 26;
+    h[2] = h[2] & 67108863;
+    h[3] = h[3] + carry;
+    carry = h[3] >> 26;
+    h[3] = h[3] & 67108863;
+    h[4] = h[4] + carry;
+    carry = h[4] >> 26;
+    h[4] = h[4] & 67108863;
+    h[0] = h[0] + carry * 5;
+    carry = h[0] >> 26;
+    h[0] = h[0] & 67108863;
+    h[1] = h[1] + carry;
+    // Compute h + -p and select h if h < p, else h - p,
+    // without a branch on the comparison result's timing.
+    var g: List<Int> = [0, 0, 0, 0, 0];
+    carry = 5;
+    var i = 0;
+    while i < 5 {
+        // g[i] = h[i] + carry, then carry folds the top bits:
+        // adding 5 at limb 0 and propagating is h + 5, and
+        // h - p = h + 5 - 2^130, so the final carry out of
+        // limb 4 tells whether h >= p.
+        let total = h[i] + carry;
+        g[i] = total & 67108863;
+        carry = total >> 26;
+        i = i + 1;
+    }
+    // carry is 1 exactly when h >= p. mask = -carry (all ones)
+    // selects g; mask 0 keeps h.
+    let mask = 0 - carry;
+    let not_mask = 0 - 1 - mask;
+    i = 0;
+    while i < 5 {
+        h[i] = (h[i] & not_mask) | (g[i] & mask);
+        i = i + 1;
+    }
+    // Serialize h mod 2^128 and add s = key[16..32] mod 2^128.
+    var words: List<Int> = [0, 0, 0, 0];
+    words[0] = (h[0] | (h[1] << 26)) & 4294967295;
+    words[1] = ((h[1] >> 6) | (h[2] << 20)) & 4294967295;
+    words[2] = ((h[2] >> 12) | (h[3] << 14)) & 4294967295;
+    words[3] = ((h[3] >> 18) | (h[4] << 8)) & 4294967295;
+    var out = crypto_zeros(16);
+    var add_carry = 0;
+    i = 0;
+    while i < 4 {
+        let s_word = crypto_load32le(key, 16 + i * 4);
+        let total = words[i] + s_word + add_carry;
+        add_carry = total >> 32;
+        crypto_store32le(&mut out, i * 4, total & 4294967295);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+
+// ---------- ChaCha20-Poly1305 AEAD (RFC 8439 section 2.8) ----------
+
+fn crypto_aead_mac_data(aad: &List<Int>,
+        ciphertext: &List<Int>) -> List<Int> {
+    var data = crypto_concat(aad, &crypto_zeros((16 - aad.len() % 16) % 16));
+    data = crypto_concat(&data, ciphertext);
+    data = crypto_concat(&data,
+        &crypto_zeros((16 - ciphertext.len() % 16) % 16));
+    var i = 0;
+    while i < 8 {
+        data.push((aad.len() >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        data.push((ciphertext.len() >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    return data;
+}
+// Returns ciphertext || 16-byte tag.
+fn chacha20_poly1305_encrypt(key: &List<Int>, nonce: &List<Int>,
+        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if !crypto_bytes_valid(aad) {
+        return Option::None;
+    }
+    let block0 = match chacha20_block(key, nonce, 0) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let poly_key = crypto_slice(&block0, 0, 32);
+    let ciphertext = match chacha20_xor(key, nonce, 1, plaintext) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let mac_data = crypto_aead_mac_data(aad, &ciphertext);
+    let tag = match poly1305_mac(&mac_data, &poly_key) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    return Option::Some(crypto_concat(&ciphertext, &tag));
+}
+// Input is ciphertext || 16-byte tag. The tag is verified
+// (constant-time compare) before any plaintext is produced;
+// None on any mismatch or malformed input.
+fn chacha20_poly1305_decrypt(key: &List<Int>, nonce: &List<Int>,
+        ciphertext_and_tag: &List<Int>,
+        aad: &List<Int>) -> Option<List<Int>> {
+    if ciphertext_and_tag.len() < 16 || !crypto_bytes_valid(aad)
+        || !crypto_bytes_valid(ciphertext_and_tag) {
+        return Option::None;
+    }
+    let ct_len = ciphertext_and_tag.len() - 16;
+    let ciphertext = crypto_slice(ciphertext_and_tag, 0, ct_len);
+    let tag = crypto_slice(ciphertext_and_tag, ct_len, 16);
+    let block0 = match chacha20_block(key, nonce, 0) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let poly_key = crypto_slice(&block0, 0, 32);
+    let mac_data = crypto_aead_mac_data(aad, &ciphertext);
+    let expected = match poly1305_mac(&mac_data, &poly_key) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    if !crypto_ct_equal(&expected, &tag) {
+        return Option::None;
+    }
+    return chacha20_xor(key, nonce, 1, &ciphertext);
+}
+
+// ---------- X25519 (RFC 7748) ----------
+//
+// Field elements mod p = 2^255 - 19 as sixteen 16-bit limbs,
+// little-endian, always fully reduced (0 <= x < p) between
+// operations. A product limb sums sixteen products of 16-bit
+// limbs (< 2^36); folding the high half multiplies by 38
+// (2^256 = 38 mod p), staying below 2^42. The ladder follows
+// RFC 7748 section 5 with a24 = 121665 and mask-based
+// conditional swaps.
+
+fn crypto_fe_p() -> List<Int> {
+    // 2^255 - 19 in 16-bit limbs.
+    return [65517, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
+        65535, 65535, 65535, 65535, 65535, 65535, 65535, 32767];
+}
+fn crypto_fe_zero() -> List<Int> {
+    return crypto_zeros(16);
+}
+fn crypto_fe_one() -> List<Int> {
+    var out = crypto_zeros(16);
+    out[0] = 1;
+    return out;
+}
+// Carry-normalize sixteen limbs whose values may be negative or
+// far above 2^16 (bounds per caller), folding any carry out of
+// the top limb back in as carry * 38, then conditionally
+// subtract p twice. Input value must be congruent to the result
+// mod p and, after folding, below 3p; every caller ensures it.
+fn crypto_fe_freeze(limbs: &List<Int>) -> List<Int> {
+    var x: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        x.push(limbs[i]);
+        i = i + 1;
+    }
+    var rounds = 0;
+    var carry = 1;
+    while carry != 0 && rounds < 8 {
+        carry = 0;
+        i = 0;
+        while i < 16 {
+            let total = x[i] + carry;
+            var q = 0;
+            if total >= 0 {
+                q = total / 65536;
+            } else {
+                q = 0 - ((0 - total + 65535) / 65536);
+            }
+            x[i] = total - q * 65536;
+            carry = q;
+            i = i + 1;
+        }
+        if carry != 0 {
+            x[0] = x[0] + carry * 38;
+        }
+        rounds = rounds + 1;
+    }
+    // Conditional subtract p, twice, selected by mask: diff =
+    // x - p computed limbwise with borrow; borrow out of the
+    // top means x < p and the original is kept.
+    let p = crypto_fe_p();
+    var attempt = 0;
+    while attempt < 2 {
+        var diff: List<Int> = [];
+        var borrow = 0;
+        i = 0;
+        while i < 16 {
+            var limb = x[i] - p[i] - borrow;
+            if limb < 0 {
+                limb = limb + 65536;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            diff.push(limb);
+            i = i + 1;
+        }
+        // borrow == 0 -> take diff; borrow == 1 -> keep x.
+        let mask = borrow - 1;
+        let not_mask = 0 - 1 - mask;
+        i = 0;
+        while i < 16 {
+            x[i] = (x[i] & not_mask) | (diff[i] & mask);
+            i = i + 1;
+        }
+        attempt = attempt + 1;
+    }
+    return x;
+}
+fn crypto_fe_add(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var sum: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        sum.push(a[i] + b[i]);
+        i = i + 1;
+    }
+    return crypto_fe_freeze(&sum);
+}
+fn crypto_fe_sub(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    // a + 2p - b, where 2p = 2^256 - 38 has limbs
+    // [65498, 65535 x14, 65535]; the value lands in (p, 3p).
+    var diff: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        var two_p = 65535;
+        if i == 0 {
+            two_p = 65498;
+        }
+        diff.push(a[i] + two_p - b[i]);
+        i = i + 1;
+    }
+    return crypto_fe_freeze(&diff);
+}
+fn crypto_fe_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var wide = crypto_zeros(32);
+    var i = 0;
+    while i < 16 {
+        var j = 0;
+        while j < 16 {
+            wide[i + j] = wide[i + j] + a[i] * b[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var folded: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        folded.push(wide[i] + 38 * wide[i + 16]);
+        i = i + 1;
+    }
+    return crypto_fe_freeze(&folded);
+}
+fn crypto_fe_mul_small(a: &List<Int>, m: Int) -> List<Int> {
+    var scaled: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        scaled.push(a[i] * m);
+        i = i + 1;
+    }
+    return crypto_fe_freeze(&scaled);
+}
+fn crypto_fe_cswap(a: &mut List<Int>, b: &mut List<Int>,
+        swap: Int) -> Unit {
+    let mask = 0 - swap;
+    var i = 0;
+    while i < 16 {
+        let t = mask & (a[i] ^ b[i]);
+        a[i] = a[i] ^ t;
+        b[i] = b[i] ^ t;
+        i = i + 1;
+    }
+}
+fn crypto_fe_from_bytes(bytes: &List<Int>) -> List<Int> {
+    var limbs: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        limbs.push(bytes[i * 2] | (bytes[i * 2 + 1] << 8));
+        i = i + 1;
+    }
+    // Mask bit 255 as RFC 7748 requires for received u values;
+    // freeze also reduces non-canonical inputs >= p.
+    limbs[15] = limbs[15] & 32767;
+    return crypto_fe_freeze(&limbs);
+}
+fn crypto_fe_to_bytes(x: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        out.push(x[i] & 255);
+        out.push((x[i] >> 8) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+fn crypto_fe_invert(x: &List<Int>) -> List<Int> {
+    // x^(p-2); p - 2 = 2^255 - 21, bits 254..8 all set, low
+    // byte 0xEB.
+    var result = crypto_fe_one();
+    var bit = 254;
+    while bit >= 0 {
+        result = crypto_fe_mul(&result, &result);
+        var set = 1;
+        if bit < 8 {
+            set = (235 >> bit) & 1;
+        }
+        if set == 1 {
+            result = crypto_fe_mul(&result, x);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+// The RFC 7748 X25519 function: scalar is clamped inside, the
+// u-coordinate's top bit is masked. Both inputs 32 bytes.
+// This raw form returns the all-zero output for small-order
+// inputs exactly as the RFC specifies; callers doing key
+// agreement must use x25519_shared, which rejects it.
+fn x25519_raw(scalar: &List<Int>, u: &List<Int>) -> Option<List<Int>> {
+    if scalar.len() != 32 || u.len() != 32
+        || !crypto_bytes_valid(scalar) || !crypto_bytes_valid(u) {
+        return Option::None;
+    }
+    var k = crypto_slice(scalar, 0, 32);
+    k[0] = k[0] & 248;
+    k[31] = (k[31] & 127) | 64;
+    let x1 = crypto_fe_from_bytes(u);
+    var x2 = crypto_fe_one();
+    var z2 = crypto_fe_zero();
+    var x3 = crypto_slice(&x1, 0, 16);
+    var z3 = crypto_fe_one();
+    var swap = 0;
+    var t = 254;
+    while t >= 0 {
+        let bit = (k[t / 8] >> (t % 8)) & 1;
+        swap = swap ^ bit;
+        crypto_fe_cswap(&mut x2, &mut x3, swap);
+        crypto_fe_cswap(&mut z2, &mut z3, swap);
+        swap = bit;
+        let a = crypto_fe_add(&x2, &z2);
+        let aa = crypto_fe_mul(&a, &a);
+        let b = crypto_fe_sub(&x2, &z2);
+        let bb = crypto_fe_mul(&b, &b);
+        let e = crypto_fe_sub(&aa, &bb);
+        let c = crypto_fe_add(&x3, &z3);
+        let d = crypto_fe_sub(&x3, &z3);
+        let da = crypto_fe_mul(&d, &a);
+        let cb = crypto_fe_mul(&c, &b);
+        let da_plus_cb = crypto_fe_add(&da, &cb);
+        x3 = crypto_fe_mul(&da_plus_cb, &da_plus_cb);
+        let da_minus_cb = crypto_fe_sub(&da, &cb);
+        let squared = crypto_fe_mul(&da_minus_cb, &da_minus_cb);
+        z3 = crypto_fe_mul(&x1, &squared);
+        x2 = crypto_fe_mul(&aa, &bb);
+        let a24_e = crypto_fe_mul_small(&e, 121665);
+        let aa_plus = crypto_fe_add(&aa, &a24_e);
+        z2 = crypto_fe_mul(&e, &aa_plus);
+        t = t - 1;
+    }
+    crypto_fe_cswap(&mut x2, &mut x3, swap);
+    crypto_fe_cswap(&mut z2, &mut z3, swap);
+    let z2_inv = crypto_fe_invert(&z2);
+    let result = crypto_fe_mul(&x2, &z2_inv);
+    return Option::Some(crypto_fe_to_bytes(&result));
+}
+fn x25519_public_key(private_key: &List<Int>) -> Option<List<Int>> {
+    var basepoint = crypto_zeros(32);
+    basepoint[0] = 9;
+    return x25519_raw(private_key, &basepoint);
+}
+// Key agreement with the contributory-behaviour check: an
+// all-zero shared secret (small-order peer public key) is
+// rejected, as RFC 8446 section 7.4.2 requires for TLS.
+fn x25519_shared(private_key: &List<Int>,
+        peer_public: &List<Int>) -> Option<List<Int>> {
+    let shared = match x25519_raw(private_key, peer_public) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    if crypto_is_all_zero(&shared) {
+        return Option::None;
+    }
+    return Option::Some(shared);
+}
+
+// ---------- bignum (16-bit limbs) ----------
+//
+// Non-negative integers as little-endian 16-bit limbs,
+// normalized: no leading zero limbs, zero is [0]. Division is
+// Knuth's Algorithm D (TAOCP 4.3.1) in base 2^16, where every
+// intermediate stays below 2^33. This exists to verify RSA and
+// ECDSA signatures; it is variable-time and not for secrets.
+
+fn crypto_bn_trim(x: &List<Int>) -> List<Int> {
+    var n = x.len();
+    while n > 1 && x[n - 1] == 0 {
+        n = n - 1;
+    }
+    if n == 0 {
+        return [0];
+    }
+    return crypto_slice(x, 0, n);
+}
+fn crypto_bn_zero() -> List<Int> {
+    return [0];
+}
+fn crypto_bn_one() -> List<Int> {
+    return [1];
+}
+fn crypto_bn_is_zero(x: &List<Int>) -> Bool {
+    return x.len() == 1 && x[0] == 0;
+}
+fn crypto_bn_from_bytes_be(bytes: &List<Int>) -> List<Int> {
+    var limbs: List<Int> = [];
+    var i = bytes.len();
+    while i >= 2 {
+        limbs.push((bytes[i - 2] << 8) | bytes[i - 1]);
+        i = i - 2;
+    }
+    if i == 1 {
+        limbs.push(bytes[0]);
+    }
+    if limbs.len() == 0 {
+        return [0];
+    }
+    return crypto_bn_trim(&limbs);
+}
+// Exactly length bytes, big-endian; None when x does not fit.
+fn crypto_bn_to_bytes_be(x: &List<Int>, length: Int) -> Option<List<Int>> {
+    var out = crypto_zeros(length);
+    var i = 0;
+    while i < x.len() {
+        let lo = x[i] & 255;
+        let hi = (x[i] >> 8) & 255;
+        if length - 1 - i * 2 < 0 {
+            if lo != 0 || hi != 0 {
+                return Option::None;
+            }
+        } else {
+            out[length - 1 - i * 2] = lo;
+            if length - 2 - i * 2 >= 0 {
+                out[length - 2 - i * 2] = hi;
+            } else if hi != 0 {
+                return Option::None;
+            }
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn crypto_bn_cmp(a: &List<Int>, b: &List<Int>) -> Int {
+    if a.len() != b.len() {
+        if a.len() > b.len() {
+            return 1;
+        }
+        return 0 - 1;
+    }
+    var i = a.len() - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] > b[i] {
+                return 1;
+            }
+            return 0 - 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+fn crypto_bn_add(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var carry = 0;
+    var i = 0;
+    while i < a.len() || i < b.len() {
+        var total = carry;
+        if i < a.len() {
+            total = total + a[i];
+        }
+        if i < b.len() {
+            total = total + b[i];
+        }
+        out.push(total & 65535);
+        carry = total >> 16;
+        i = i + 1;
+    }
+    if carry != 0 {
+        out.push(carry);
+    }
+    return crypto_bn_trim(&out);
+}
+// a - b; caller guarantees a >= b.
+fn crypto_bn_sub(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var borrow = 0;
+    var i = 0;
+    while i < a.len() {
+        var limb = a[i] - borrow;
+        if i < b.len() {
+            limb = limb - b[i];
+        }
+        if limb < 0 {
+            limb = limb + 65536;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        out.push(limb);
+        i = i + 1;
+    }
+    return crypto_bn_trim(&out);
+}
+fn crypto_bn_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    if crypto_bn_is_zero(a) || crypto_bn_is_zero(b) {
+        return [0];
+    }
+    var wide = crypto_zeros(a.len() + b.len());
+    var i = 0;
+    while i < a.len() {
+        var carry = 0;
+        var j = 0;
+        while j < b.len() {
+            let total = wide[i + j] + a[i] * b[j] + carry;
+            wide[i + j] = total & 65535;
+            carry = total >> 16;
+            j = j + 1;
+        }
+        wide[i + b.len()] = wide[i + b.len()] + carry;
+        i = i + 1;
+    }
+    return crypto_bn_trim(&wide);
+}
+fn crypto_bn_shl_bits(x: &List<Int>, bits: Int) -> List<Int> {
+    if bits == 0 {
+        return crypto_bn_trim(x);
+    }
+    var out: List<Int> = [];
+    var carry = 0;
+    var i = 0;
+    while i < x.len() {
+        let total = (x[i] << bits) | carry;
+        out.push(total & 65535);
+        carry = total >> 16;
+        i = i + 1;
+    }
+    if carry != 0 {
+        out.push(carry);
+    }
+    return crypto_bn_trim(&out);
+}
+fn crypto_bn_shr_bits(x: &List<Int>, bits: Int) -> List<Int> {
+    if bits == 0 {
+        return crypto_bn_trim(x);
+    }
+    var out = crypto_zeros(x.len());
+    var i = x.len() - 1;
+    var carry = 0;
+    while i >= 0 {
+        let total = (carry << 16) | x[i];
+        out[i] = total >> bits;
+        carry = total & ((1 << bits) - 1);
+        i = i - 1;
+    }
+    return crypto_bn_trim(&out);
+}
+struct CryptoDivMod {
+    quotient: List<Int>,
+    remainder: List<Int>
+}
+// Knuth Algorithm D. None when the divisor is zero.
+fn crypto_bn_divmod(a: &List<Int>,
+        b: &List<Int>) -> Option<CryptoDivMod> {
+    if crypto_bn_is_zero(b) {
+        return Option::None;
+    }
+    if crypto_bn_cmp(a, b) < 0 {
+        return Option::Some(CryptoDivMod {
+            quotient: [0],
+            remainder: crypto_bn_trim(a)
+        });
+    }
+    if b.len() == 1 {
+        var quotient = crypto_zeros(a.len());
+        var remainder = 0;
+        var i = a.len() - 1;
+        while i >= 0 {
+            let total = (remainder << 16) | a[i];
+            quotient[i] = total / b[0];
+            remainder = total % b[0];
+            i = i - 1;
+        }
+        return Option::Some(CryptoDivMod {
+            quotient: crypto_bn_trim(&quotient),
+            remainder: [remainder]
+        });
+    }
+    // Normalize so the divisor's top limb has its high bit set.
+    var shift = 0;
+    var top = b[b.len() - 1];
+    while top < 32768 {
+        top = top << 1;
+        shift = shift + 1;
+    }
+    let v = crypto_bn_shl_bits(b, shift);
+    var u = crypto_bn_shl_bits(a, shift);
+    let n = v.len();
+    // u gets one extra limb of headroom.
+    while u.len() < a.len() + 1 {
+        u.push(0);
+    }
+    let m = u.len() - n - 1;
+    var quotient = crypto_zeros(m + 1);
+    var j = m;
+    while j >= 0 {
+        let numerator = (u[j + n] << 16) | u[j + n - 1];
+        var qhat = numerator / v[n - 1];
+        var rhat = numerator % v[n - 1];
+        var done = false;
+        while !done {
+            if qhat >= 65536
+                || qhat * v[n - 2] > ((rhat << 16) | u[j + n - 2]) {
+                qhat = qhat - 1;
+                rhat = rhat + v[n - 1];
+                if rhat < 65536 {
+                    done = false;
+                } else {
+                    done = true;
+                }
+            } else {
+                done = true;
+            }
+        }
+        // u[j..j+n] -= qhat * v
+        var borrow = 0;
+        var carry = 0;
+        var i = 0;
+        while i < n {
+            let product = qhat * v[i] + carry;
+            carry = product >> 16;
+            var limb = u[j + i] - borrow - (product & 65535);
+            if limb < 0 {
+                limb = limb + 65536;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            u[j + i] = limb;
+            i = i + 1;
+        }
+        var top_limb = u[j + n] - borrow - carry;
+        if top_limb < 0 {
+            // qhat was one too large (rare): add v back.
+            u[j + n] = top_limb + 65536;
+            qhat = qhat - 1;
+            var add_carry = 0;
+            i = 0;
+            while i < n {
+                let total = u[j + i] + v[i] + add_carry;
+                u[j + i] = total & 65535;
+                add_carry = total >> 16;
+                i = i + 1;
+            }
+            u[j + n] = (u[j + n] + add_carry) & 65535;
+        } else {
+            u[j + n] = top_limb;
+        }
+        quotient[j] = qhat;
+        j = j - 1;
+    }
+    let remainder_wide = crypto_slice(&u, 0, n);
+    let remainder = crypto_bn_shr_bits(&remainder_wide, shift);
+    return Option::Some(CryptoDivMod {
+        quotient: crypto_bn_trim(&quotient),
+        remainder: remainder
+    });
+}
+fn crypto_bn_mod(a: &List<Int>, modulus: &List<Int>) -> List<Int> {
+    return match crypto_bn_divmod(a, modulus) {
+        Some(parts) => parts.remainder,
+        None => [0]
+    };
+}
+fn crypto_bn_modmul(a: &List<Int>, b: &List<Int>,
+        modulus: &List<Int>) -> List<Int> {
+    return crypto_bn_mod(&crypto_bn_mul(a, b), modulus);
+}
+fn crypto_bn_modadd(a: &List<Int>, b: &List<Int>,
+        modulus: &List<Int>) -> List<Int> {
+    let sum = crypto_bn_add(a, b);
+    if crypto_bn_cmp(&sum, modulus) >= 0 {
+        return crypto_bn_sub(&sum, modulus);
+    }
+    return sum;
+}
+fn crypto_bn_modsub(a: &List<Int>, b: &List<Int>,
+        modulus: &List<Int>) -> List<Int> {
+    if crypto_bn_cmp(a, b) >= 0 {
+        return crypto_bn_sub(a, b);
+    }
+    return crypto_bn_sub(&crypto_bn_add(a, modulus), b);
+}
+fn crypto_bn_bit_len(x: &List<Int>) -> Int {
+    if crypto_bn_is_zero(x) {
+        return 0;
+    }
+    var bits = (x.len() - 1) * 16;
+    var top = x[x.len() - 1];
+    while top > 0 {
+        bits = bits + 1;
+        top = top >> 1;
+    }
+    return bits;
+}
+fn crypto_bn_bit(x: &List<Int>, bit: Int) -> Int {
+    let limb = bit / 16;
+    if limb >= x.len() {
+        return 0;
+    }
+    return (x[limb] >> (bit % 16)) & 1;
+}
+// base^exponent mod modulus (square-and-multiply, MSB first).
+fn crypto_bn_modexp(base: &List<Int>, exponent: &List<Int>,
+        modulus: &List<Int>) -> List<Int> {
+    var result = crypto_bn_mod(&crypto_bn_one(), modulus);
+    let reduced = crypto_bn_mod(base, modulus);
+    var bit = crypto_bn_bit_len(exponent) - 1;
+    while bit >= 0 {
+        result = crypto_bn_modmul(&result, &result, modulus);
+        if crypto_bn_bit(exponent, bit) == 1 {
+            result = crypto_bn_modmul(&result, &reduced, modulus);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+// Inverse modulo a prime (Fermat). Caller guarantees modulus
+// is prime and a is not a multiple of it.
+fn crypto_bn_modinv_prime(a: &List<Int>,
+        prime: &List<Int>) -> List<Int> {
+    let exponent = crypto_bn_sub(prime, &[2]);
+    return crypto_bn_modexp(a, &exponent, prime);
+}
+
+// ---------- RSA verification (RFC 8017, SHA-256) ----------
+
+fn crypto_sha256_bytes(data: &List<Int>) -> List<Int> {
+    let text = crypto_string_of(data);
+    return sha256_digest(&text);
+}
+fn crypto_mgf1_sha256(seed: &List<Int>, length: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var counter = 0;
+    while out.len() < length {
+        var input = crypto_slice(seed, 0, seed.len());
+        input.push((counter >> 24) & 255);
+        input.push((counter >> 16) & 255);
+        input.push((counter >> 8) & 255);
+        input.push(counter & 255);
+        let digest = crypto_sha256_bytes(&input);
+        var i = 0;
+        while i < 32 && out.len() < length {
+            out.push(digest[i]);
+            i = i + 1;
+        }
+        counter = counter + 1;
+    }
+    return out;
+}
+// RSASSA-PSS-VERIFY with SHA-256 / MGF1-SHA256. When
+// required_salt_len >= 0 the recovered salt must have exactly
+// that length (TLS 1.3 requires salt length == hash length);
+// pass -1 to accept the salt length encoded in the padding
+// (certificate signatures). modulus/exponent are bignums.
+fn rsa_pss_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
+        message: &List<Int>, signature: &List<Int>,
+        required_salt_len: Int) -> Bool {
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if mod_bits < 2048 {
+        return false;
+    }
+    let em_len = (mod_bits - 2) / 8 + 1;
+    if signature.len() != (mod_bits + 7) / 8 {
+        return false;
+    }
+    let sig_int = crypto_bn_from_bytes_be(signature);
+    if crypto_bn_cmp(&sig_int, modulus) >= 0 {
+        return false;
+    }
+    let em_int = crypto_bn_modexp(&sig_int, exponent, modulus);
+    let em = match crypto_bn_to_bytes_be(&em_int, em_len) {
+        Some(bytes) => bytes,
+        None => { return false; }
+    };
+    if em[em_len - 1] != 188 {
+        return false;
+    }
+    let db_len = em_len - 32 - 1;
+    if db_len < 34 {
+        return false;
+    }
+    let masked_db = crypto_slice(&em, 0, db_len);
+    let hash = crypto_slice(&em, db_len, 32);
+    // Top bits of maskedDB beyond emBits must be zero.
+    let unused_bits = 8 * em_len - (mod_bits - 1);
+    if unused_bits > 0 && (masked_db[0] >> (8 - unused_bits)) != 0 {
+        return false;
+    }
+    let mask = crypto_mgf1_sha256(&hash, db_len);
+    var db: List<Int> = [];
+    var i = 0;
+    while i < db_len {
+        db.push(masked_db[i] ^ mask[i]);
+        i = i + 1;
+    }
+    if unused_bits > 0 {
+        db[0] = db[0] & (255 >> unused_bits);
+    }
+    // DB = PS (zeros) || 0x01 || salt
+    var at = 0;
+    while at < db_len && db[at] == 0 {
+        at = at + 1;
+    }
+    if at >= db_len || db[at] != 1 {
+        return false;
+    }
+    let salt = crypto_slice(&db, at + 1, db_len - at - 1);
+    if required_salt_len >= 0 && salt.len() != required_salt_len {
+        return false;
+    }
+    var m_prime = crypto_zeros(8);
+    m_prime = crypto_concat(&m_prime, &crypto_sha256_bytes(message));
+    m_prime = crypto_concat(&m_prime, &salt);
+    let expected = crypto_sha256_bytes(&m_prime);
+    return crypto_ct_equal(&expected, &hash);
+}
+// RSASSA-PKCS1-v1_5-VERIFY with SHA-256 (certificate chain
+// signatures; TLS 1.3 itself does not use this scheme).
+fn rsa_pkcs1_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
+        message: &List<Int>, signature: &List<Int>) -> Bool {
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if mod_bits < 2048 {
+        return false;
+    }
+    let k = (mod_bits + 7) / 8;
+    if signature.len() != k {
+        return false;
+    }
+    let sig_int = crypto_bn_from_bytes_be(signature);
+    if crypto_bn_cmp(&sig_int, modulus) >= 0 {
+        return false;
+    }
+    let em_int = crypto_bn_modexp(&sig_int, exponent, modulus);
+    let em = match crypto_bn_to_bytes_be(&em_int, k) {
+        Some(bytes) => bytes,
+        None => { return false; }
+    };
+    // EM = 0x00 || 0x01 || PS (0xFF..) || 0x00 || DigestInfo
+    let prefix_hex = "3031300d060960864801650304020105000420";
+    let prefix = crypto_const_hex(&prefix_hex);
+    let digest = crypto_sha256_bytes(message);
+    let tail_len = prefix.len() + 32;
+    if k < tail_len + 11 {
+        return false;
+    }
+    if em[0] != 0 || em[1] != 1 {
+        return false;
+    }
+    let ps_len = k - tail_len - 3;
+    var i = 0;
+    while i < ps_len {
+        if em[2 + i] != 255 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if em[2 + ps_len] != 0 {
+        return false;
+    }
+    let tail = crypto_slice(&em, 3 + ps_len, tail_len);
+    let expected = crypto_concat(&prefix, &digest);
+    return crypto_ct_equal(&tail, &expected);
+}
+
+// ---------- ECDSA over NIST P-256 (FIPS 186-4), verify only ----------
+
+fn crypto_p256_p() -> List<Int> {
+    let hex = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+fn crypto_p256_n() -> List<Int> {
+    let hex = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+fn crypto_p256_b() -> List<Int> {
+    let hex = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+struct P256Point {
+    x: List<Int>,
+    y: List<Int>,
+    z: List<Int>
+}
+fn crypto_p256_generator() -> P256Point {
+    let gx_hex = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+    let gy_hex = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    return P256Point {
+        x: crypto_bn_from_bytes_be(&crypto_const_hex(&gx_hex)),
+        y: crypto_bn_from_bytes_be(&crypto_const_hex(&gy_hex)),
+        z: crypto_bn_one()
+    };
+}
+fn crypto_p256_infinity() -> P256Point {
+    return P256Point {
+        x: crypto_bn_zero(),
+        y: crypto_bn_one(),
+        z: crypto_bn_zero()
+    };
+}
+fn crypto_p256_is_infinity(point: &P256Point) -> Bool {
+    return crypto_bn_is_zero(&point.z);
+}
+// Is (x, y) on the curve y^2 = x^3 - 3x + b (mod p), with both
+// coordinates in [0, p)? Required before trusting a public key
+// from a certificate.
+fn p256_point_on_curve(x: &List<Int>, y: &List<Int>) -> Bool {
+    let p = crypto_p256_p();
+    if crypto_bn_cmp(x, &p) >= 0 || crypto_bn_cmp(y, &p) >= 0 {
+        return false;
+    }
+    let left = crypto_bn_modmul(y, y, &p);
+    let x_cubed = crypto_bn_modmul(&crypto_bn_modmul(x, x, &p), x, &p);
+    let three_x = crypto_bn_modmul(&[3], x, &p);
+    let right = crypto_bn_modadd(
+        &crypto_bn_modsub(&x_cubed, &three_x, &p),
+        &crypto_p256_b(), &p);
+    return crypto_bn_cmp(&left, &right) == 0;
+}
+fn crypto_p256_double(point: &P256Point) -> P256Point {
+    let p = crypto_p256_p();
+    if crypto_p256_is_infinity(point)
+        || crypto_bn_is_zero(&point.y) {
+        return crypto_p256_infinity();
+    }
+    // Jacobian doubling for a = -3 (explicit formulas database,
+    // "dbl-2001-b").
+    let delta = crypto_bn_modmul(&point.z, &point.z, &p);
+    let gamma = crypto_bn_modmul(&point.y, &point.y, &p);
+    let beta = crypto_bn_modmul(&point.x, &gamma, &p);
+    let x_minus = crypto_bn_modsub(&point.x, &delta, &p);
+    let x_plus = crypto_bn_modadd(&point.x, &delta, &p);
+    let alpha = crypto_bn_modmul(&[3],
+        &crypto_bn_modmul(&x_minus, &x_plus, &p), &p);
+    let alpha_sq = crypto_bn_modmul(&alpha, &alpha, &p);
+    let eight_beta = crypto_bn_modmul(&[8], &beta, &p);
+    let x3 = crypto_bn_modsub(&alpha_sq, &eight_beta, &p);
+    let y_plus_z = crypto_bn_modadd(&point.y, &point.z, &p);
+    let y_plus_z_sq = crypto_bn_modmul(&y_plus_z, &y_plus_z, &p);
+    let z3 = crypto_bn_modsub(
+        &crypto_bn_modsub(&y_plus_z_sq, &gamma, &p), &delta, &p);
+    let four_beta = crypto_bn_modmul(&[4], &beta, &p);
+    let gamma_sq = crypto_bn_modmul(&gamma, &gamma, &p);
+    let eight_gamma_sq = crypto_bn_modmul(&[8], &gamma_sq, &p);
+    let y3 = crypto_bn_modsub(
+        &crypto_bn_modmul(&alpha,
+            &crypto_bn_modsub(&four_beta, &x3, &p), &p),
+        &eight_gamma_sq, &p);
+    return P256Point { x: x3, y: y3, z: z3 };
+}
+fn crypto_p256_add(a: &P256Point, b: &P256Point) -> P256Point {
+    let p = crypto_p256_p();
+    if crypto_p256_is_infinity(a) {
+        return P256Point {
+            x: crypto_slice(&b.x, 0, b.x.len()),
+            y: crypto_slice(&b.y, 0, b.y.len()),
+            z: crypto_slice(&b.z, 0, b.z.len())
+        };
+    }
+    if crypto_p256_is_infinity(b) {
+        return P256Point {
+            x: crypto_slice(&a.x, 0, a.x.len()),
+            y: crypto_slice(&a.y, 0, a.y.len()),
+            z: crypto_slice(&a.z, 0, a.z.len())
+        };
+    }
+    // Jacobian + Jacobian ("add-2007-bl").
+    let z1z1 = crypto_bn_modmul(&a.z, &a.z, &p);
+    let z2z2 = crypto_bn_modmul(&b.z, &b.z, &p);
+    let u1 = crypto_bn_modmul(&a.x, &z2z2, &p);
+    let u2 = crypto_bn_modmul(&b.x, &z1z1, &p);
+    let s1 = crypto_bn_modmul(&a.y,
+        &crypto_bn_modmul(&b.z, &z2z2, &p), &p);
+    let s2 = crypto_bn_modmul(&b.y,
+        &crypto_bn_modmul(&a.z, &z1z1, &p), &p);
+    if crypto_bn_cmp(&u1, &u2) == 0 {
+        if crypto_bn_cmp(&s1, &s2) != 0 {
+            return crypto_p256_infinity();
+        }
+        return crypto_p256_double(a);
+    }
+    let h = crypto_bn_modsub(&u2, &u1, &p);
+    let two_h = crypto_bn_modadd(&h, &h, &p);
+    let i = crypto_bn_modmul(&two_h, &two_h, &p);
+    let j = crypto_bn_modmul(&h, &i, &p);
+    let r = crypto_bn_modmul(&[2],
+        &crypto_bn_modsub(&s2, &s1, &p), &p);
+    let v = crypto_bn_modmul(&u1, &i, &p);
+    let r_sq = crypto_bn_modmul(&r, &r, &p);
+    let two_v = crypto_bn_modadd(&v, &v, &p);
+    let x3 = crypto_bn_modsub(
+        &crypto_bn_modsub(&r_sq, &j, &p), &two_v, &p);
+    let y3 = crypto_bn_modsub(
+        &crypto_bn_modmul(&r, &crypto_bn_modsub(&v, &x3, &p), &p),
+        &crypto_bn_modmul(&[2],
+            &crypto_bn_modmul(&s1, &j, &p), &p), &p);
+    let z_sum = crypto_bn_modadd(&a.z, &b.z, &p);
+    let z3 = crypto_bn_modmul(
+        &crypto_bn_modsub(
+            &crypto_bn_modsub(
+                &crypto_bn_modmul(&z_sum, &z_sum, &p), &z1z1, &p),
+            &z2z2, &p),
+        &h, &p);
+    return P256Point { x: x3, y: y3, z: z3 };
+}
+fn crypto_p256_scalar_mul(scalar: &List<Int>,
+        point: &P256Point) -> P256Point {
+    var result = crypto_p256_infinity();
+    var bit = crypto_bn_bit_len(scalar) - 1;
+    while bit >= 0 {
+        result = crypto_p256_double(&result);
+        if crypto_bn_bit(scalar, bit) == 1 {
+            result = crypto_p256_add(&result, point);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+// ECDSA verification with SHA-256: signature is the DER pair
+// (r, s) already decoded into bignums by the caller (std/x509
+// parses the DER). Public key (qx, qy) must be on the curve.
+fn ecdsa_p256_sha256_verify(qx: &List<Int>, qy: &List<Int>,
+        message: &List<Int>, r: &List<Int>, s: &List<Int>) -> Bool {
+    let n = crypto_p256_n();
+    if crypto_bn_is_zero(r) || crypto_bn_cmp(r, &n) >= 0
+        || crypto_bn_is_zero(s) || crypto_bn_cmp(s, &n) >= 0 {
+        return false;
+    }
+    if !p256_point_on_curve(qx, qy) {
+        return false;
+    }
+    let digest = crypto_sha256_bytes(message);
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let w = crypto_bn_modinv_prime(s, &n);
+    let u1 = crypto_bn_modmul(&e, &w, &n);
+    let u2 = crypto_bn_modmul(r, &w, &n);
+    let generator = crypto_p256_generator();
+    let public_point = P256Point {
+        x: crypto_slice(qx, 0, qx.len()),
+        y: crypto_slice(qy, 0, qy.len()),
+        z: crypto_bn_one()
+    };
+    let sum = crypto_p256_add(
+        &crypto_p256_scalar_mul(&u1, &generator),
+        &crypto_p256_scalar_mul(&u2, &public_point));
+    if crypto_p256_is_infinity(&sum) {
+        return false;
+    }
+    let p = crypto_p256_p();
+    let z_inv = crypto_bn_modinv_prime(&sum.z, &p);
+    let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
+    let affine_x = crypto_bn_modmul(&sum.x, &z_inv_sq, &p);
+    let v = crypto_bn_mod(&affine_x, &n);
+    return crypto_bn_cmp(&v, r) == 0;
+}

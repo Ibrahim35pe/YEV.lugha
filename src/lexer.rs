@@ -194,7 +194,7 @@ pub struct Token {
     pub span: Span,
 }
 
-const RESERVED_LATER: &[&str] = &["actor", "module", "pub", "unsafe", "throws", "try"];
+const RESERVED_LATER: &[&str] = &["module", "pub", "unsafe", "throws", "try"];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let chars: Vec<char> = src.chars().collect();

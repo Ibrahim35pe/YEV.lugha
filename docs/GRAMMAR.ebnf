@@ -389,3 +389,74 @@ param_ext      = ident ":" type [ "=" expr ] ;  (* free fn only *)
 named_arg      = ident ":" expr ;
 call_args_ext  = "(" [ ( expr | named_arg )
                        { "," ( expr | named_arg ) } [ "," ] ] ")" ;
+
+(* ---- Language-deepening wave (2026-12-25): lazy generators,
+   actors, cooperative cancellation. Full semantics and honest
+   limits in docs/LANG_WAVE.md; acceptance tests in
+   tests/lang_wave/lang_wave.py (scripts/check_lang_wave.py).
+
+   `lazy` and `actor` are contextual keywords: only the
+   declaration forms below claim them, so both stay usable as
+   ordinary identifiers elsewhere. `actor` is no longer in the
+   reserved-for-later list. The eager `generator fn` (returns
+   List<T>) is unchanged.
+
+   Lazy generators: `lazy generator fn f(...) -> T` returns
+   Generator<T>, a pull iterator. The producer body runs on its
+   own OS thread with a capacity-1 channel (thread-backed, not a
+   stackless coroutine; it may run ahead by one buffered value).
+   `yield v;` blocks until the consumer takes v; closing the
+   generator makes the yield fail and the producer return, running
+   its defers. Consumer API: next() -> Option<T> (needs `var` or
+   &mut), take(n)/collect() -> List<T> (consume), close() -> Bool
+   (idempotent), is_closed() -> Bool, and `for x in gen` (consumes;
+   non-Copy elements allowed). Break/return/`?`/scope-exit drop/
+   reassignment of a local close and join the producer.
+   `yield from expr;` delegates to another Generator<T> (or a List
+   of Copy elements); `yield from;`, `yield from + 1;`,
+   `yield from.field;`, `yield from(x);` still yield the variable
+   named `from`. Borrowed parameters/receiver, contracts and
+   `async` on a lazy generator are E002; Generator<&T> is E203;
+   Generator without a type argument and struct-literal
+   construction are E102; the builtin methods cannot be redefined
+   (E101), but `impl Generator` may add methods.
+
+   Actors: `actor Name { fields..., handler methods... }`. State
+   is confined to the actor thread; handlers take `self: &Self` or
+   `self: &mut Self`. A Unit handler is a tell (handle method
+   returns Bool: enqueued, blocking while the bounded mailbox is
+   full, or false when stopped); a T handler is an ask (handle
+   method returns T, blocking for the reply; asking a stopped
+   actor panics). `Name::spawn(capacity, initial_fields...)`
+   returns (Name, Task<State>); the handle is Copy (copies share
+   the mailbox). Generated handle methods stop/is_stopped/
+   mailbox_len/mailbox_capacity are reserved handler names.
+   stop() drains queued messages gracefully, then join yields the
+   final state (its generated type can be inferred and its fields
+   read, not written in an annotation). Generic actors, async/
+   generator/contract/property/annotation handlers and borrowed
+   message parameters are E002. No supervision/restart.
+
+   Cooperative cancellation: cancel_token() -> CancelToken
+   (Copy, shared state), token.cancel() -> Bool,
+   token.is_cancelled() -> Bool; `impl CancelToken` may add
+   methods but not redefine the builtins. Channel methods
+   recv_cancellable(token) -> Option<T> (a queued value wins over
+   cancellation) and send_cancellable(token, v) ->
+   Result<Unit, T> (Err returns the value), sleep_cancellable(
+   token, ms) -> Bool, and spawn_cancellable(token, closure) ->
+   Task<Option<T>> (None when cancelled before/during the body;
+   the body's defers run on its early return). Blocking
+   cancellable operations poll every 1ms. Cancellation is
+   cooperative only: a body that ignores the token is not
+   preempted. *)
+lazy_generator_decl = "lazy" "generator" "fn" ident [ type_params ]
+                      "(" [ param { "," param } ] ")" "->" type block ;
+yield_stmt          = "yield" expr ";" ;
+yield_from_stmt     = "yield" "from" expr ";" ;
+generator_type      = "Generator" "<" type ">" ;
+actor_decl          = "actor" ident "{" { actor_field | actor_method } "}" ;
+actor_field         = ident ":" type [ "," ] ;
+actor_method        = "fn" ident "(" ( "self" ":" ( "&" | "&mut" ) "Self" )
+                      { "," param } ")" "->" type block ;
+cancel_token_type   = "CancelToken" ;

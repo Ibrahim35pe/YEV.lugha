@@ -565,7 +565,10 @@ fn frontend_opts(path: &str, src: &str, require_main: bool) -> Result<Frontend, 
         .unwrap_or_else(|_| absolute_normalized(root));
     let mut loader = Loader::new();
     let items = loader.load(path, &canonical, Some(src))?;
-    let prog = ast::Program { items };
+    let prog = ast::Program {
+        items,
+        meta_expanded: false,
+    };
     let mut checker = checker::Checker::new();
     let errors: Vec<FileDiag> = checker
         .check_program(&prog)
@@ -1214,6 +1217,13 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if prog.meta_expanded {
+        // Never print the expansion: it contains synthetic `$…`
+        // names that do not re-parse and loses annotation
+        // enforcement / default-parameter signatures.
+        eprintln!("yevc: {path}: {}", fmt::META_REFUSAL);
+        return ExitCode::from(1);
+    }
     let formatted = fmt::format_program_with_source(&prog, &src);
     if check {
         if formatted == src {

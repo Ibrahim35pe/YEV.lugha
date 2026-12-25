@@ -2425,10 +2425,10 @@ fn media_png_load(path: &String) -> Option<MediaPngImage> {
 // Files written here decode in other tools (verified against
 // Pillow in tests/auto2_pkg).
 //
-// Honest limits: encoder only -- there is no JPEG decoder
-// here, media_jpeg_info only walks the marker structure.
-// No progressive, arithmetic, lossless, restart markers, EXIF
-// or embedded thumbnail.
+// Honest limits (encoder): 4:4:4 colour or grayscale only,
+// no progressive, arithmetic, lossless, restart markers, EXIF
+// or embedded thumbnail. The decoder below is a separate
+// appended section; media_jpeg_info only walks markers.
 
 fn media_jpeg_zigzag() -> List<Int> {
     return [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11,
@@ -3140,4 +3140,1172 @@ fn media_jpeg_info(data: &String) -> MediaJpegInfo {
 }
 fn media_jpeg_is_jpeg(data: &String) -> Bool {
     return media_jpeg_info(data).ok;
+}
+
+// ---- JPEG baseline decoder (appended) ----
+//
+// Real JFIF/JPEG (ITU T.81) sequential DCT decoding written
+// in YEV: marker walk (APPn/COM skipped, Adobe APP14 colour
+// transform honoured), 8-bit and 16-bit quantization tables,
+// arbitrary Huffman tables from DHT (not just Annex K),
+// restart markers (DRI/RSTn, DC predictors reset), chroma
+// subsampling with bilinear (triangle) upsampling -- 4:4:4,
+// 4:2:2, 4:2:0, 4:1:1 and any other H/V sampling factors
+// 1..4 -- grayscale, YCbCr and RGB three-component frames,
+// and Adobe CMYK/YCCK four-component frames. Interleaved
+// scans (all components in one SOS) and non-interleaved
+// single-component scans (several SOS segments) both decode.
+// SOF0 (baseline) and SOF1 (extended sequential, Huffman)
+// frames are accepted; the entropy decoding is identical.
+// Partial edge MCUs/blocks are decoded into padded component
+// planes and cropped to the frame size, so odd dimensions
+// work. Corrupt or truncated input returns an error result
+// (Result::Err with a message, Option::None from the Option
+// wrappers); it never crashes or allocates without bound
+// (frame size is capped like gfx canvases).
+//
+// Honest limits: no progressive (SOF2), arithmetic-coded
+// (SOF9/SOF10/DAC), lossless (SOF3), hierarchical (DHP),
+// 12-bit precision, or DNL-defined height frames -- each is
+// refused with a named error, not silently mis-decoded.
+// Partial interleaved scans (a subset of components, more
+// than one, in a single SOS) are refused; single-component
+// and all-component scans cover what encoders emit for
+// sequential frames. Upsampling is bilinear, not libjpeg's
+// exact fancy triangle filter, so subsampled chroma edges
+// can differ from libjpeg/Pillow by a few units. EXIF/ICC
+// segments are skipped, not interpreted (no orientation or
+// colour-profile application).
+
+struct MediaJpegImage {
+    canvas: GfxCanvas,
+    width: Int,
+    height: Int,
+    components: Int
+}
+struct MediaJpegHuff {
+    present: Bool,
+    counts: List<Int>,
+    symbols: List<Int>,
+    mincode: List<Int>,
+    maxcode: List<Int>,
+    valptr: List<Int>
+}
+struct MediaJpegQuant {
+    present: Bool,
+    values: List<Int>
+}
+struct MediaJpegBitReader {
+    pos: Int,
+    accumulator: Int,
+    bits: Int,
+    marker: Int,
+    error: Bool,
+    message: String
+}
+struct MediaJpegDecoder {
+    width: Int,
+    height: Int,
+    components: Int,
+    hmax: Int,
+    vmax: Int,
+    restart_interval: Int,
+    adobe_transform: Int,
+    comp_id: List<Int>,
+    comp_h: List<Int>,
+    comp_v: List<Int>,
+    comp_tq: List<Int>,
+    comp_dc: List<Int>,
+    comp_ac: List<Int>,
+    comp_width: List<Int>,
+    comp_height: List<Int>,
+    comp_plane_w: List<Int>,
+    comp_offset: List<Int>,
+    samples: List<Int>,
+    dc_pred: List<Int>,
+    scanned: List<Int>,
+    quant_tables: List<MediaJpegQuant>,
+    dc_tables: List<MediaJpegHuff>,
+    ac_tables: List<MediaJpegHuff>,
+    cos_table: List<Float>,
+    zigzag: List<Int>
+}
+fn media_jpeg_huff_empty() -> MediaJpegHuff {
+    var counts: List<Int> = [];
+    var mincode: List<Int> = [];
+    var maxcode: List<Int> = [];
+    var valptr: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        counts.push(0);
+        mincode.push(0);
+        maxcode.push(0 - 1);
+        valptr.push(0);
+        i = i + 1;
+    }
+    return MediaJpegHuff {
+        present: false, counts: counts, symbols: [],
+        mincode: mincode, maxcode: maxcode, valptr: valptr
+    };
+}
+fn media_jpeg_quant_empty() -> MediaJpegQuant {
+    var values: List<Int> = [];
+    var i = 0;
+    while i < 64 {
+        values.push(1);
+        i = i + 1;
+    }
+    return MediaJpegQuant { present: false, values: values };
+}
+// Build a canonical Huffman decoding table. present=false
+// when the counts/symbols are not a valid prefix code.
+fn media_jpeg_huff_build(counts: &List<Int>,
+                         symbols: &List<Int>) -> MediaJpegHuff {
+    var table = media_jpeg_huff_empty();
+    if counts.len() != 16 || symbols.len() > 256 {
+        return media_jpeg_huff_empty();
+    }
+    var total = 0;
+    var i = 0;
+    while i < 16 {
+        if counts[i] < 0 {
+            return media_jpeg_huff_empty();
+        }
+        total = total + counts[i];
+        i = i + 1;
+    }
+    if total == 0 || total != symbols.len() {
+        return media_jpeg_huff_empty();
+    }
+    var code = 0;
+    var k = 0;
+    var length = 1;
+    while length <= 16 {
+        let count = counts[length - 1];
+        table.counts[length - 1] = count;
+        if count > 0 {
+            if code + count > (1 << length) {
+                return media_jpeg_huff_empty();
+            }
+            table.valptr[length - 1] = k;
+            table.mincode[length - 1] = code;
+            table.maxcode[length - 1] = code + count - 1;
+            k = k + count;
+            code = code + count;
+        }
+        code = code << 1;
+        length = length + 1;
+    }
+    i = 0;
+    while i < symbols.len() {
+        table.symbols.push(symbols[i]);
+        i = i + 1;
+    }
+    table.present = true;
+    return table;
+}
+fn media_jpeg_br_fail(r: &mut MediaJpegBitReader,
+                      message: &String) -> Unit {
+    if !r.error {
+        r.error = true;
+        r.message = message.slice(0, message.len());
+    }
+}
+// Load entropy bytes until at least `want` bits are buffered
+// (want <= 24), a marker is reached, or the data runs out.
+// FF 00 is a stuffed data FF; FF FF is fill; any other FF xx
+// is a marker: it is consumed, remembered in r.marker, and
+// no bits are fed from it. Bits already buffered stay valid,
+// so a prefetched marker only takes effect once they drain.
+fn media_jpeg_br_fill(data: &String,
+                      r: &mut MediaJpegBitReader,
+                      want: Int) -> Unit {
+    // marker -2 means the data simply ran out (EOF); the
+    // buffered bits are still valid, and running dry later
+    // (or the missing EOI) is what reports truncation.
+    while r.bits < want && r.marker == 0 - 1 && !r.error {
+        if r.pos >= data.len() {
+            r.marker = 0 - 2;
+        } else {
+            let byte = data.byte_at(r.pos);
+            if byte == 255 {
+                if r.pos + 1 >= data.len() {
+                    r.pos = data.len();
+                    r.marker = 0 - 2;
+                } else {
+                    let next = data.byte_at(r.pos + 1);
+                    if next == 0 {
+                        r.accumulator =
+                            (r.accumulator << 8) + 255;
+                        r.bits = r.bits + 8;
+                        r.pos = r.pos + 2;
+                    } else if next == 255 {
+                        r.pos = r.pos + 1;
+                    } else {
+                        r.marker = next;
+                        r.pos = r.pos + 2;
+                    }
+                }
+            } else {
+                r.accumulator = (r.accumulator << 8) + byte;
+                r.bits = r.bits + 8;
+                r.pos = r.pos + 1;
+            }
+        }
+    }
+}
+fn media_jpeg_br_bit(data: &String,
+                     r: &mut MediaJpegBitReader) -> Int {
+    if r.bits == 0 {
+        media_jpeg_br_fill(data, r, 16);
+        if r.bits == 0 {
+            media_jpeg_br_fail(r,
+                &"entropy scan ended early");
+            return 1;
+        }
+    }
+    let bit = (r.accumulator >> (r.bits - 1)) & 1;
+    r.bits = r.bits - 1;
+    r.accumulator = r.accumulator & ((1 << r.bits) - 1);
+    return bit;
+}
+fn media_jpeg_br_bits(data: &String,
+                      r: &mut MediaJpegBitReader,
+                      count: Int) -> Int {
+    if count == 0 {
+        return 0;
+    }
+    if r.bits < count {
+        media_jpeg_br_fill(data, r, count);
+        if r.bits < count {
+            media_jpeg_br_fail(r,
+                &"entropy scan ended early");
+            return 0;
+        }
+    }
+    let value = (r.accumulator >> (r.bits - count))
+        & ((1 << count) - 1);
+    r.bits = r.bits - count;
+    r.accumulator = r.accumulator & ((1 << r.bits) - 1);
+    return value;
+}
+// One Huffman symbol, or -1 on error (r.error is set).
+fn media_jpeg_huff_decode(data: &String,
+                          r: &mut MediaJpegBitReader,
+                          table: &MediaJpegHuff) -> Int {
+    var code = media_jpeg_br_bit(data, r);
+    var length = 1;
+    var found = 0 - 1;
+    while length <= 16 && found < 0 && !r.error {
+        if table.maxcode[length - 1] >= 0
+            && code <= table.maxcode[length - 1] {
+            let index = table.valptr[length - 1]
+                + code - table.mincode[length - 1];
+            if index >= 0 && index < table.symbols.len() {
+                found = table.symbols[index];
+            } else {
+                media_jpeg_br_fail(r,
+                    &"invalid Huffman code");
+            }
+        } else if length < 16 {
+            code = (code << 1) + media_jpeg_br_bit(data, r);
+        }
+        length = length + 1;
+    }
+    if found < 0 && !r.error {
+        media_jpeg_br_fail(r, &"invalid Huffman code");
+    }
+    return found;
+}
+// RECEIVE + EXTEND (ITU T.81 F.12): size magnitude bits,
+// negative values stored ones'-complement style.
+fn media_jpeg_receive_extend(data: &String,
+                             r: &mut MediaJpegBitReader,
+                             size: Int) -> Int {
+    if size == 0 {
+        return 0;
+    }
+    let value = media_jpeg_br_bits(data, r, size);
+    if r.error {
+        return 0;
+    }
+    if value < (1 << (size - 1)) {
+        return value - ((1 << size) - 1);
+    }
+    return value;
+}
+// Separable float IDCT of one dequantized block (64 raster
+// coefficients) into the component plane at block (bx, by),
+// with level shift, rounding and clamping to 0..255.
+fn media_jpeg_idct_block(dec: &mut MediaJpegDecoder,
+                         coeffs: &List<Int>, comp: Int,
+                         bx: Int, by: Int) -> Unit {
+    var tmp: List<Float> = [];
+    var i = 0;
+    while i < 64 {
+        tmp.push(0.0);
+        i = i + 1;
+    }
+    var u = 0;
+    while u < 8 {
+        var y = 0;
+        while y < 8 {
+            var sum: Float = 0.0;
+            var v = 0;
+            while v < 8 {
+                let cv = if v == 0 {
+                    0.7071067811865476
+                } else {
+                    1.0
+                };
+                sum = sum + cv * toFloat(coeffs[v * 8 + u])
+                    * dec.cos_table[v * 8 + y];
+                v = v + 1;
+            }
+            tmp[y * 8 + u] = 0.5 * sum;
+            y = y + 1;
+        }
+        u = u + 1;
+    }
+    let plane_w = dec.comp_plane_w[comp];
+    let offset = dec.comp_offset[comp];
+    var y = 0;
+    while y < 8 {
+        var x = 0;
+        while x < 8 {
+            var sum: Float = 0.0;
+            var uu = 0;
+            while uu < 8 {
+                let cu = if uu == 0 {
+                    0.7071067811865476
+                } else {
+                    1.0
+                };
+                sum = sum + cu * tmp[y * 8 + uu]
+                    * dec.cos_table[uu * 8 + x];
+                uu = uu + 1;
+            }
+            let sample = media_jpeg_clamp_byte(
+                media_jpeg_round(0.5 * sum) + 128);
+            dec.samples[offset + (by * 8 + y) * plane_w
+                + bx * 8 + x] = sample;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+// Entropy-decode one 8x8 block of component `comp`.
+fn media_jpeg_decode_block(data: &String,
+                           dec: &mut MediaJpegDecoder,
+                           r: &mut MediaJpegBitReader,
+                           comp: Int, bx: Int,
+                           by: Int) -> Bool {
+    let tq = dec.comp_tq[comp];
+    if !dec.quant_tables[tq].present {
+        media_jpeg_br_fail(r,
+            &"scan uses undefined quantization table");
+        return false;
+    }
+    if !dec.dc_tables[dec.comp_dc[comp]].present
+        || !dec.ac_tables[dec.comp_ac[comp]].present {
+        media_jpeg_br_fail(r,
+            &"scan uses undefined Huffman table");
+        return false;
+    }
+    var coeffs: List<Int> = [];
+    var i = 0;
+    while i < 64 {
+        coeffs.push(0);
+        i = i + 1;
+    }
+    let category = media_jpeg_huff_decode(data, r,
+        &dec.dc_tables[dec.comp_dc[comp]]);
+    if category < 0 || category > 11 {
+        if !r.error {
+            media_jpeg_br_fail(r, &"bad DC category");
+        }
+        return false;
+    }
+    let diff = media_jpeg_receive_extend(data, r, category);
+    if r.error {
+        return false;
+    }
+    dec.dc_pred[comp] = dec.dc_pred[comp] + diff;
+    coeffs[0] = dec.dc_pred[comp]
+        * dec.quant_tables[tq].values[0];
+    var k = 1;
+    while k < 64 {
+        let rs = media_jpeg_huff_decode(data, r,
+            &dec.ac_tables[dec.comp_ac[comp]]);
+        if rs < 0 {
+            return false;
+        }
+        let run = rs >> 4;
+        let size = rs & 15;
+        if size == 0 {
+            if run == 15 {
+                k = k + 16;
+                if k > 64 {
+                    media_jpeg_br_fail(r,
+                        &"AC run overruns block");
+                    return false;
+                }
+            } else {
+                k = 64;
+            }
+        } else {
+            if size > 10 {
+                media_jpeg_br_fail(r, &"bad AC size");
+                return false;
+            }
+            k = k + run;
+            if k > 63 {
+                media_jpeg_br_fail(r,
+                    &"AC run overruns block");
+                return false;
+            }
+            let value = media_jpeg_receive_extend(data, r,
+                size);
+            if r.error {
+                return false;
+            }
+            let at = dec.zigzag[k];
+            coeffs[at] = value
+                * dec.quant_tables[tq].values[at];
+            k = k + 1;
+        }
+    }
+    media_jpeg_idct_block(dec, &coeffs, comp, bx, by);
+    return true;
+}
+// Take the next marker at a restart boundary: either the one
+// the bit reader already prefetched, or read it from the
+// data. Returns the marker byte, or -1 with r.error set.
+fn media_jpeg_take_marker(data: &String,
+                          r: &mut MediaJpegBitReader) -> Int {
+    r.accumulator = 0;
+    r.bits = 0;
+    if r.marker >= 0 {
+        let marker = r.marker;
+        r.marker = 0 - 1;
+        return marker;
+    }
+    if r.pos + 2 > data.len() {
+        media_jpeg_br_fail(r, &"truncated before marker");
+        return 0 - 1;
+    }
+    if data.byte_at(r.pos) != 255 {
+        media_jpeg_br_fail(r, &"expected restart marker");
+        return 0 - 1;
+    }
+    var marker = data.byte_at(r.pos + 1);
+    r.pos = r.pos + 2;
+    while marker == 255 {
+        if r.pos >= data.len() {
+            media_jpeg_br_fail(r, &"truncated marker");
+            return 0 - 1;
+        }
+        marker = data.byte_at(r.pos);
+        r.pos = r.pos + 1;
+    }
+    if marker == 0 {
+        media_jpeg_br_fail(r, &"expected restart marker");
+        return 0 - 1;
+    }
+    return marker;
+}
+// Decode one scan (interleaved all-component, or a single
+// component). "" on success, an error message otherwise.
+// On success r.pos/r.marker describe where the marker walk
+// resumes.
+fn media_jpeg_decode_scan(data: &String,
+                          dec: &mut MediaJpegDecoder,
+                          r: &mut MediaJpegBitReader,
+                          scan_comps: &List<Int>) -> String {
+    let interleaved = scan_comps.len() > 1;
+    var mcus_x = 0;
+    var mcus_y = 0;
+    if interleaved {
+        mcus_x = (dec.width + 8 * dec.hmax - 1)
+            / (8 * dec.hmax);
+        mcus_y = (dec.height + 8 * dec.vmax - 1)
+            / (8 * dec.vmax);
+    } else {
+        let comp = scan_comps[0];
+        mcus_x = (dec.comp_width[comp] + 7) / 8;
+        mcus_y = (dec.comp_height[comp] + 7) / 8;
+    }
+    var i = 0;
+    while i < scan_comps.len() {
+        dec.dc_pred[scan_comps[i]] = 0;
+        i = i + 1;
+    }
+    var expected_rst = 0;
+    var mcu = 0;
+    let total = mcus_x * mcus_y;
+    while mcu < total {
+        if dec.restart_interval > 0 && mcu > 0
+            && mcu % dec.restart_interval == 0 {
+            let marker = media_jpeg_take_marker(data, r);
+            if marker < 0 {
+                return r.message.slice(0, r.message.len());
+            }
+            if marker != 208 + expected_rst {
+                return "bad restart marker";
+            }
+            expected_rst = (expected_rst + 1) % 8;
+            i = 0;
+            while i < scan_comps.len() {
+                dec.dc_pred[scan_comps[i]] = 0;
+                i = i + 1;
+            }
+        }
+        let mcu_x = mcu % mcus_x;
+        let mcu_y = mcu / mcus_x;
+        i = 0;
+        while i < scan_comps.len() {
+            let comp = scan_comps[i];
+            var blocks_h = 1;
+            var blocks_v = 1;
+            if interleaved {
+                blocks_h = dec.comp_h[comp];
+                blocks_v = dec.comp_v[comp];
+            }
+            var by = 0;
+            while by < blocks_v {
+                var bx = 0;
+                while bx < blocks_h {
+                    var block_x = mcu_x;
+                    var block_y = mcu_y;
+                    if interleaved {
+                        block_x = mcu_x * blocks_h + bx;
+                        block_y = mcu_y * blocks_v + by;
+                    }
+                    if !media_jpeg_decode_block(data, dec, r,
+                            comp, block_x, block_y) {
+                        return r.message.slice(0,
+                            r.message.len());
+                    }
+                    bx = bx + 1;
+                }
+                by = by + 1;
+            }
+            i = i + 1;
+        }
+        mcu = mcu + 1;
+    }
+    return "";
+}
+// One component sample at frame pixel (x, y), bilinearly
+// upsampled when the component is subsampled. Sample
+// centres are aligned the JFIF way (a subsampled sample
+// covers the centre of its frame-pixel footprint).
+fn media_jpeg_sample_at(dec: &MediaJpegDecoder, comp: Int,
+                        x: Int, y: Int) -> Int {
+    let offset = dec.comp_offset[comp];
+    let plane_w = dec.comp_plane_w[comp];
+    if dec.comp_h[comp] == dec.hmax
+        && dec.comp_v[comp] == dec.vmax {
+        return dec.samples[offset + y * plane_w + x];
+    }
+    var fx = (toFloat(x) + 0.5) * toFloat(dec.comp_h[comp])
+        / toFloat(dec.hmax) - 0.5;
+    if dec.hmax == 2 * dec.comp_h[comp]
+        && dec.comp_width[comp] <= 2 {
+        // libjpeg/Pillow fall back to box (nearest) horizontal
+        // upsampling for such narrow chroma planes; matching
+        // that keeps tiny subsampled images exact.
+        fx = toFloat(x / 2);
+    }
+    var fy = (toFloat(y) + 0.5) * toFloat(dec.comp_v[comp])
+        / toFloat(dec.vmax) - 0.5;
+    if dec.hmax == 2 * dec.comp_h[comp]
+        && dec.comp_width[comp] <= 2
+        && dec.vmax == 2 * dec.comp_v[comp] {
+        // Same narrow-plane fallback, vertical axis (4:2:0
+        // with a two-sample-wide chroma plane).
+        fy = toFloat(y / 2);
+    }
+    var x0 = toInt(fx);
+    if toFloat(x0) > fx {
+        x0 = x0 - 1;
+    }
+    var y0 = toInt(fy);
+    if toFloat(y0) > fy {
+        y0 = y0 - 1;
+    }
+    let tx = fx - toFloat(x0);
+    let ty = fy - toFloat(y0);
+    let max_x = dec.comp_width[comp] - 1;
+    let max_y = dec.comp_height[comp] - 1;
+    var xa = x0;
+    var xb = x0 + 1;
+    var ya = y0;
+    var yb = y0 + 1;
+    if xa < 0 {
+        xa = 0;
+    }
+    if xa > max_x {
+        xa = max_x;
+    }
+    if xb < 0 {
+        xb = 0;
+    }
+    if xb > max_x {
+        xb = max_x;
+    }
+    if ya < 0 {
+        ya = 0;
+    }
+    if ya > max_y {
+        ya = max_y;
+    }
+    if yb < 0 {
+        yb = 0;
+    }
+    if yb > max_y {
+        yb = max_y;
+    }
+    let s00 = toFloat(dec.samples[offset + ya * plane_w + xa]);
+    let s10 = toFloat(dec.samples[offset + ya * plane_w + xb]);
+    let s01 = toFloat(dec.samples[offset + yb * plane_w + xa]);
+    let s11 = toFloat(dec.samples[offset + yb * plane_w + xb]);
+    let top = s00 + (s10 - s00) * tx;
+    let bottom = s01 + (s11 - s01) * tx;
+    return media_jpeg_clamp_byte(
+        media_jpeg_round(top + (bottom - top) * ty));
+}
+fn media_jpeg_ceil_div(a: Int, b: Int) -> Int {
+    return (a + b - 1) / b;
+}
+// Decode a JPEG byte string to an RGB canvas, with a named
+// error for anything unsupported or corrupt.
+fn media_jpeg_decode_result(data: &String)
+        -> Result<MediaJpegImage, String> {
+    if data.len() < 2 || data.byte_at(0) != 255
+        || data.byte_at(1) != 216 {
+        return Result::Err("missing SOI marker");
+    }
+    if data.len() < 4 {
+        return Result::Err("truncated before EOI");
+    }
+    var dec = MediaJpegDecoder {
+        width: 0, height: 0, components: 0, hmax: 1, vmax: 1,
+        restart_interval: 0, adobe_transform: 0 - 1,
+        comp_id: [], comp_h: [], comp_v: [], comp_tq: [],
+        comp_dc: [], comp_ac: [], comp_width: [],
+        comp_height: [], comp_plane_w: [], comp_offset: [],
+        samples: [], dc_pred: [], scanned: [],
+        quant_tables: [], dc_tables: [], ac_tables: [],
+        cos_table: media_jpeg_cos_table(),
+        zigzag: media_jpeg_zigzag()
+    };
+    var t = 0;
+    while t < 16 {
+        dec.quant_tables.push(media_jpeg_quant_empty());
+        dec.dc_tables.push(media_jpeg_huff_empty());
+        dec.ac_tables.push(media_jpeg_huff_empty());
+        t = t + 1;
+    }
+    var saw_frame = false;
+    var pos = 2;
+    var pending = 0 - 1;
+    var done = false;
+    while !done {
+        var marker = 0;
+        if pending == 0 - 2 {
+            return Result::Err("truncated before EOI");
+        } else if pending >= 0 {
+            marker = pending;
+            pending = 0 - 1;
+        } else {
+            if pos + 2 > data.len() {
+                return Result::Err("truncated before EOI");
+            }
+            if data.byte_at(pos) != 255 {
+                return Result::Err("expected marker");
+            }
+            marker = data.byte_at(pos + 1);
+            pos = pos + 2;
+            while marker == 255 {
+                if pos >= data.len() {
+                    return Result::Err("truncated marker");
+                }
+                marker = data.byte_at(pos);
+                pos = pos + 1;
+            }
+            if marker == 0 {
+                return Result::Err("unexpected stuffed byte");
+            }
+        }
+        if marker == 217 {
+            if !saw_frame {
+                return Result::Err("EOI before any frame");
+            }
+            var c = 0;
+            while c < dec.components {
+                if dec.scanned[c] == 0 {
+                    return Result::Err(
+                        "frame component never scanned");
+                }
+                c = c + 1;
+            }
+            done = true;
+        } else if marker == 216 {
+            return Result::Err("unexpected second SOI");
+        } else if marker == 1 {
+            // TEM: standalone, no payload.
+        } else if marker >= 208 && marker <= 215 {
+            return Result::Err("restart marker outside scan");
+        } else {
+            if pos + 2 > data.len() {
+                return Result::Err("truncated segment");
+            }
+            let length = (data.byte_at(pos) << 8)
+                + data.byte_at(pos + 1);
+            if length < 2 || pos + length > data.len() {
+                return Result::Err("segment overruns file");
+            }
+            let seg = pos + 2;
+            let seg_end = pos + length;
+            if marker == 219 {
+                // DQT: one or more tables.
+                var p = seg;
+                while p < seg_end {
+                    let pq = data.byte_at(p) >> 4;
+                    let tq = data.byte_at(p) & 15;
+                    p = p + 1;
+                    var table = media_jpeg_quant_empty();
+                    if pq == 0 {
+                        if p + 64 > seg_end {
+                            return Result::Err("short DQT");
+                        }
+                        var i = 0;
+                        while i < 64 {
+                            let value = data.byte_at(p + i);
+                            if value == 0 {
+                                return Result::Err(
+                                    "zero quantizer value");
+                            }
+                            table.values[dec.zigzag[i]] = value;
+                            i = i + 1;
+                        }
+                        p = p + 64;
+                    } else if pq == 1 {
+                        if p + 128 > seg_end {
+                            return Result::Err("short DQT");
+                        }
+                        var i = 0;
+                        while i < 64 {
+                            let value =
+                                (data.byte_at(p + 2 * i) << 8)
+                                + data.byte_at(p + 2 * i + 1);
+                            if value == 0 {
+                                return Result::Err(
+                                    "zero quantizer value");
+                            }
+                            table.values[dec.zigzag[i]] = value;
+                            i = i + 1;
+                        }
+                        p = p + 128;
+                    } else {
+                        return Result::Err(
+                            "bad DQT precision");
+                    }
+                    table.present = true;
+                    dec.quant_tables[tq] = table;
+                }
+            } else if marker == 196 {
+                // DHT: one or more tables.
+                var p = seg;
+                while p < seg_end {
+                    if p + 17 > seg_end {
+                        return Result::Err("short DHT");
+                    }
+                    let tc = data.byte_at(p) >> 4;
+                    let th = data.byte_at(p) & 15;
+                    if tc > 1 {
+                        return Result::Err("bad DHT class");
+                    }
+                    var counts: List<Int> = [];
+                    var total = 0;
+                    var i = 0;
+                    while i < 16 {
+                        let count = data.byte_at(p + 1 + i);
+                        counts.push(count);
+                        total = total + count;
+                        i = i + 1;
+                    }
+                    if p + 17 + total > seg_end {
+                        return Result::Err("short DHT");
+                    }
+                    var symbols: List<Int> = [];
+                    i = 0;
+                    while i < total {
+                        symbols.push(data.byte_at(p + 17 + i));
+                        i = i + 1;
+                    }
+                    let table = media_jpeg_huff_build(&counts,
+                        &symbols);
+                    if !table.present {
+                        return Result::Err(
+                            "invalid Huffman table");
+                    }
+                    if tc == 0 {
+                        dec.dc_tables[th] = table;
+                    } else {
+                        dec.ac_tables[th] = table;
+                    }
+                    p = p + 17 + total;
+                }
+            } else if marker == 221 {
+                // DRI.
+                if length != 4 {
+                    return Result::Err("bad DRI segment");
+                }
+                dec.restart_interval =
+                    (data.byte_at(seg) << 8)
+                    + data.byte_at(seg + 1);
+            } else if marker == 204 {
+                return Result::Err(
+                    "arithmetic coding unsupported");
+            } else if marker == 220 {
+                return Result::Err(
+                    "DNL-defined height unsupported");
+            } else if media_jpeg_is_sof(marker) {
+                if saw_frame {
+                    return Result::Err(
+                        "second frame unsupported");
+                }
+                if marker == 194 {
+                    return Result::Err(
+                        "progressive JPEG unsupported");
+                }
+                if marker == 195 {
+                    return Result::Err(
+                        "lossless JPEG unsupported");
+                }
+                if marker != 192 && marker != 193 {
+                    return Result::Err(
+                        "unsupported frame type (arithmetic"
+                        + " or differential)");
+                }
+                if length < 8 {
+                    return Result::Err("short SOF segment");
+                }
+                let precision = data.byte_at(seg);
+                if precision != 8 {
+                    return Result::Err(
+                        "only 8-bit precision supported");
+                }
+                dec.height = (data.byte_at(seg + 1) << 8)
+                    + data.byte_at(seg + 2);
+                dec.width = (data.byte_at(seg + 3) << 8)
+                    + data.byte_at(seg + 4);
+                dec.components = data.byte_at(seg + 5);
+                if dec.height == 0 {
+                    return Result::Err(
+                        "DNL-defined height unsupported");
+                }
+                if dec.width < 1 || dec.height < 1
+                    || dec.width > GFX_MAX_SIDE
+                    || dec.height > GFX_MAX_SIDE
+                    || dec.width > GFX_MAX_PIXELS / dec.height {
+                    return Result::Err(
+                        "frame size out of range");
+                }
+                if dec.components < 1 || dec.components > 4
+                    || length != 8 + dec.components * 3 {
+                    return Result::Err("bad SOF fields");
+                }
+                dec.hmax = 1;
+                dec.vmax = 1;
+                var c = 0;
+                var sampling_sum = 0;
+                while c < dec.components {
+                    let at = seg + 6 + c * 3;
+                    let id = data.byte_at(at);
+                    let hv = data.byte_at(at + 1);
+                    let h = hv >> 4;
+                    let v = hv & 15;
+                    let tq = data.byte_at(at + 2) & 15;
+                    if h < 1 || h > 4 || v < 1 || v > 4 {
+                        return Result::Err(
+                            "bad sampling factor");
+                    }
+                    var dup = 0;
+                    while dup < c {
+                        if dec.comp_id[dup] == id {
+                            return Result::Err(
+                                "duplicate component id");
+                        }
+                        dup = dup + 1;
+                    }
+                    sampling_sum = sampling_sum + h * v;
+                    if h > dec.hmax {
+                        dec.hmax = h;
+                    }
+                    if v > dec.vmax {
+                        dec.vmax = v;
+                    }
+                    dec.comp_id.push(id);
+                    dec.comp_h.push(h);
+                    dec.comp_v.push(v);
+                    dec.comp_tq.push(tq);
+                    dec.comp_dc.push(0);
+                    dec.comp_ac.push(0);
+                    dec.dc_pred.push(0);
+                    dec.scanned.push(0);
+                    c = c + 1;
+                }
+                if sampling_sum > 10 {
+                    return Result::Err(
+                        "sampling factors exceed MCU limit");
+                }
+                // Component planes are padded to whole blocks
+                // and to whole interleaved MCUs, whichever is
+                // larger, so edge blocks always have a home.
+                var offset = 0;
+                c = 0;
+                while c < dec.components {
+                    let cw = media_jpeg_ceil_div(
+                        dec.width * dec.comp_h[c], dec.hmax);
+                    let ch = media_jpeg_ceil_div(
+                        dec.height * dec.comp_v[c], dec.vmax);
+                    var blocks_x = media_jpeg_ceil_div(cw, 8);
+                    var blocks_y = media_jpeg_ceil_div(ch, 8);
+                    let mcu_blocks_x = media_jpeg_ceil_div(
+                        dec.width, 8 * dec.hmax)
+                        * dec.comp_h[c];
+                    let mcu_blocks_y = media_jpeg_ceil_div(
+                        dec.height, 8 * dec.vmax)
+                        * dec.comp_v[c];
+                    if mcu_blocks_x > blocks_x {
+                        blocks_x = mcu_blocks_x;
+                    }
+                    if mcu_blocks_y > blocks_y {
+                        blocks_y = mcu_blocks_y;
+                    }
+                    dec.comp_width.push(cw);
+                    dec.comp_height.push(ch);
+                    dec.comp_plane_w.push(blocks_x * 8);
+                    dec.comp_offset.push(offset);
+                    offset = offset
+                        + blocks_x * 8 * blocks_y * 8;
+                    c = c + 1;
+                }
+                var s = 0;
+                while s < offset {
+                    dec.samples.push(128);
+                    s = s + 1;
+                }
+                saw_frame = true;
+            } else if marker == 218 {
+                // SOS + entropy scan.
+                if !saw_frame {
+                    return Result::Err("scan before any frame");
+                }
+                if length < 6 {
+                    return Result::Err("short SOS segment");
+                }
+                let ns = data.byte_at(seg);
+                if ns < 1 || ns > 4
+                    || length != 6 + ns * 2 {
+                    return Result::Err("bad SOS fields");
+                }
+                if ns > 1 && ns != dec.components {
+                    return Result::Err(
+                        "partial interleaved scan unsupported");
+                }
+                var scan_comps: List<Int> = [];
+                var i = 0;
+                while i < ns {
+                    let cs = data.byte_at(seg + 1 + i * 2);
+                    let tt = data.byte_at(seg + 2 + i * 2);
+                    var comp = 0 - 1;
+                    var c = 0;
+                    while c < dec.components {
+                        if dec.comp_id[c] == cs {
+                            comp = c;
+                        }
+                        c = c + 1;
+                    }
+                    if comp < 0 {
+                        return Result::Err(
+                            "scan of unknown component");
+                    }
+                    if dec.scanned[comp] != 0 {
+                        return Result::Err(
+                            "component scanned twice");
+                    }
+                    var dup = 0;
+                    while dup < scan_comps.len() {
+                        if scan_comps[dup] == comp {
+                            return Result::Err(
+                                "component twice in one scan");
+                        }
+                        dup = dup + 1;
+                    }
+                    dec.comp_dc[comp] = tt >> 4;
+                    dec.comp_ac[comp] = tt & 15;
+                    scan_comps.push(comp);
+                    i = i + 1;
+                }
+                let ss = data.byte_at(seg + 1 + ns * 2);
+                let se = data.byte_at(seg + 2 + ns * 2);
+                let ahal = data.byte_at(seg + 3 + ns * 2);
+                if ss != 0 || se != 63 || ahal != 0 {
+                    return Result::Err(
+                        "spectral-selection scan unsupported"
+                        + " (progressive)");
+                }
+                var reader = MediaJpegBitReader {
+                    pos: seg_end, accumulator: 0, bits: 0,
+                    marker: 0 - 1, error: false, message: ""
+                };
+                let scan_error = media_jpeg_decode_scan(data,
+                    &mut dec, &mut reader, &scan_comps);
+                if scan_error.len() > 0 {
+                    return Result::Err(scan_error);
+                }
+                i = 0;
+                while i < scan_comps.len() {
+                    dec.scanned[scan_comps[i]] = 1;
+                    i = i + 1;
+                }
+                pos = reader.pos;
+                pending = reader.marker;
+            } else if marker == 238 {
+                // APP14 Adobe: colour transform byte.
+                if length >= 14
+                    && data.byte_at(seg) == 65
+                    && data.byte_at(seg + 1) == 100
+                    && data.byte_at(seg + 2) == 111
+                    && data.byte_at(seg + 3) == 98
+                    && data.byte_at(seg + 4) == 101 {
+                    dec.adobe_transform =
+                        data.byte_at(seg + 11);
+                }
+                pos = seg_end;
+            } else {
+                // APPn, COM and anything else: skip payload.
+                pos = seg_end;
+            }
+            if marker != 218 {
+                pos = seg_end;
+            }
+        }
+    }
+    // Colour conversion to an RGB canvas.
+    var canvas = gfx_canvas_new(dec.width, dec.height, 0);
+    if canvas.w != dec.width || canvas.h != dec.height {
+        return Result::Err("frame size out of range");
+    }
+    let rgb_ids = dec.components == 3
+        && dec.comp_id[0] == 82 && dec.comp_id[1] == 71
+        && dec.comp_id[2] == 66;
+    var y = 0;
+    while y < dec.height {
+        var x = 0;
+        while x < dec.width {
+            var r = 0;
+            var g = 0;
+            var b = 0;
+            if dec.components == 1 {
+                let gray = media_jpeg_sample_at(&dec, 0, x, y);
+                r = gray;
+                g = gray;
+                b = gray;
+            } else if dec.components == 3
+                && (dec.adobe_transform == 0 || rgb_ids) {
+                r = media_jpeg_sample_at(&dec, 0, x, y);
+                g = media_jpeg_sample_at(&dec, 1, x, y);
+                b = media_jpeg_sample_at(&dec, 2, x, y);
+            } else if dec.components == 3
+                || dec.components == 4 {
+                // YCbCr (3) or YCCK (4, Adobe transform 2).
+                // Four-component Adobe frames store inverted
+                // samples; transform 0 is plain CMYK.
+                var yy = media_jpeg_sample_at(&dec, 0, x, y);
+                var cb = media_jpeg_sample_at(&dec, 1, x, y);
+                var cr = media_jpeg_sample_at(&dec, 2, x, y);
+                if dec.components == 4
+                    && dec.adobe_transform == 0 {
+                    let cc = 255 - yy;
+                    let mm = 255 - cb;
+                    let ym = 255 - cr;
+                    let kk = 255
+                        - media_jpeg_sample_at(&dec, 3, x, y);
+                    r = (255 - cc) * (255 - kk) / 255;
+                    g = (255 - mm) * (255 - kk) / 255;
+                    b = (255 - ym) * (255 - kk) / 255;
+                } else {
+                    if dec.components == 4 {
+                        yy = 255 - yy;
+                        cb = 255 - cb;
+                        cr = 255 - cr;
+                    }
+                    let yf = toFloat(yy);
+                    let cbf = toFloat(cb - 128);
+                    let crf = toFloat(cr - 128);
+                    r = media_jpeg_clamp_byte(
+                        media_jpeg_round(yf + 1.402 * crf));
+                    g = media_jpeg_clamp_byte(
+                        media_jpeg_round(yf
+                            - 0.344136 * cbf
+                            - 0.714136 * crf));
+                    b = media_jpeg_clamp_byte(
+                        media_jpeg_round(yf + 1.772 * cbf));
+                    if dec.components == 4 {
+                        let kk = media_jpeg_sample_at(&dec, 3,
+                            x, y);
+                        r = r * kk / 255;
+                        g = g * kk / 255;
+                        b = b * kk / 255;
+                    }
+                }
+            } else {
+                return Result::Err(
+                    "unsupported component count");
+            }
+            canvas.pixels[y * dec.width + x] = gfx_rgb(r, g, b);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return Result::Ok(MediaJpegImage {
+        canvas: canvas, width: dec.width, height: dec.height,
+        components: dec.components
+    });
+}
+fn media_jpeg_decode(data: &String) -> Option<MediaJpegImage> {
+    match media_jpeg_decode_result(data) {
+        Ok(image) => {
+            return Option::Some(image);
+        },
+        Err(e) => {
+            return Option::None;
+        },
+    };
+}
+fn media_jpeg_decode_canvas(data: &String)
+        -> Option<GfxCanvas> {
+    match media_jpeg_decode(data) {
+        Some(image) => {
+            return Option::Some(image.canvas);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+fn media_jpeg_load(path: &String) -> Option<MediaJpegImage> {
+    match read_file(path) {
+        Ok(data) => {
+            return media_jpeg_decode(&data);
+        },
+        Err(e) => {
+            return Option::None;
+        },
+    };
 }

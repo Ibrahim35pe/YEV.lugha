@@ -1,0 +1,77 @@
+// TLS 1.3 client probe for run_tls.py.
+// Usage: tls_client <port> <server_name> <ca_pem_path> [alpn]
+// Connects to 127.0.0.1:<port> with full certificate + hostname
+// verification against the CA PEM file, sends one line, prints
+// the echo, closes. Exit 0 only on a verified echo round-trip;
+// handshake/verification failures print "TLS FAILED: <reason>"
+// and exit 1. There is no skip-verify mode.
+import "../../std/tls.yev";
+
+fn parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn main() -> Int {
+    if arg_count() < 4 {
+        println("usage: tls_client <port> <server_name> <ca_pem>");
+        return 2;
+    }
+    let port = parse_port(&arg(1));
+    let server_name = arg(2);
+    let ca_pem = match read_file(&arg(3)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    let alpn = if arg_count() >= 5 { arg(4) } else { "" };
+    if port <= 0 || ca_pem.len() == 0 {
+        println("TLS FAILED: bad port or unreadable CA file");
+        return 1;
+    }
+    var result = tls_connect(&"127.0.0.1", port, &server_name,
+        &ca_pem, &alpn);
+    var client = match result {
+        Ok(connected) => connected,
+        Err(reason) => {
+            println("TLS FAILED: " + reason);
+            return 1;
+        }
+    };
+    println("TLS CONNECTED alpn=" + tls_negotiated_alpn(&client));
+    if !tls_send(&mut client, &"ping-from-yev\n") {
+        println("TLS FAILED: send: " + tls_last_error(&client));
+        tls_close(&mut client);
+        return 1;
+    }
+    var received = "";
+    var rounds = 0;
+    while rounds < 10 {
+        let chunk = tls_recv(&mut client);
+        if chunk.len() == 0 {
+            break;
+        }
+        received = received + chunk;
+        if received.len() >= 14 {
+            break;
+        }
+        rounds = rounds + 1;
+    }
+    print("TLS ECHO: ");
+    print(received);
+    tls_close(&mut client);
+    if &received == &"ping-from-yev\n" {
+        println("TLS CLIENT OK");
+        return 0;
+    }
+    println("TLS FAILED: unexpected echo");
+    return 1;
+}

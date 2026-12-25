@@ -934,6 +934,60 @@ yev_rt_time_ms:
     ldp x29, x30, [sp], 32
     ret
 
+    .globl yev_rt_os_random
+yev_rt_os_random:
+    // x0 = n -> String of n bytes from the OS CSPRNG
+    // (getrandom syscall 278 on AArch64 Linux/Android, flags=0).
+    // n <= 0 or n > 1048576, or any failure, returns the empty
+    // string; callers MUST check the length (std/crypto.yev does).
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    cmp x0, 0
+    b.le .La64_osr_empty
+    mov x1, 1048576
+    cmp x0, x1
+    b.gt .La64_osr_empty
+    mov x19, x0
+    bl yev_rt_alloc_zero
+    mov x20, x0
+    mov x21, 0
+.La64_osr_loop:
+    cmp x21, x19
+    b.hs .La64_osr_done
+    add x0, x20, x21
+    sub x1, x19, x21
+    mov x2, 0
+    mov x8, 278
+    svc 0
+    cmn x0, 4
+    b.eq .La64_osr_loop
+    cmp x0, 0
+    b.le .La64_osr_empty
+    add x21, x21, x0
+    b .La64_osr_loop
+.La64_osr_done:
+    mov x0, x20
+    mov x1, x19
+    bl yev_rt_string_from
+    b .La64_osr_ret
+.La64_osr_empty:
+    adrp x0, .La64_osr_empty_str
+    add x0, x0, :lo12:.La64_osr_empty_str
+    mov x1, 0
+    bl yev_rt_string_from
+.La64_osr_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
+    ret
+    .section .rodata
+.La64_osr_empty_str: .asciz ""
+    .text
+
     .globl yev_rt_sleep_ms
 yev_rt_sleep_ms:
     stp x29, x30, [sp, -32]!

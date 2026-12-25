@@ -4169,7 +4169,10 @@ pub fn instrument_program(
         traced.push(f.name.clone());
     }
     Instrumented {
-        prog: Program { items },
+        prog: Program {
+            items,
+            meta_expanded: false,
+        },
         traced,
         skipped,
     }

@@ -121,6 +121,7 @@ impl YirModule {
             "yev_rt_tcp_send",
             "yev_rt_tcp_recv",
             "yev_rt_tcp_close",
+            "yev_rt_os_random",
             "yev_rt_write_file",
             "yev_rt_arg_count",
             "yev_rt_arg",
@@ -423,6 +424,13 @@ struct Lower<'a> {
     /// body block). A labeled break/continue targets the matching
     /// entry; its defer depth makes inner scopes' defers run too.
     loops: Vec<(Option<String>, String, String, usize)>,
+    /// Generator for-each loops currently being lowered:
+    /// (index into `loops`, generator box local, element type).
+    /// A `break`/`return`/`?` that leaves such a loop must close
+    /// and join its producer; a `continue` that leaves it (to an
+    /// outer loop) must too, but continuing the generator loop
+    /// itself must not.
+    gen_loops: Vec<(usize, Local, Type)>,
     /// Deferred blocks per enclosing block scope, in registration
     /// order; they run LIFO at every exit of that scope.
     defers: Vec<Vec<Block>>,
@@ -460,6 +468,90 @@ fn direct_call_expr(key: &str, names: &[String]) -> Expr {
     }
 }
 
+/// Body of a `spawn_cancellable` wrapper: a token cancelled
+/// before the body starts skips the body entirely, and a token
+/// cancelled by the time the body returns discards its result —
+/// either way `join()` yields `None`. The body itself stops
+/// early by polling the token it captured (or by waiting with
+/// `recv_cancellable`/`sleep_cancellable`); its defers run on
+/// that normal early return, which is the cleanup guarantee.
+fn cancellable_body_expr(token: &str, closure: &str) -> Expr {
+    fn name(n: &str) -> Expr {
+        Expr {
+            kind: ExprKind::Name(n.to_string()),
+            span: Span::default(),
+        }
+    }
+    fn is_cancelled(token: &str) -> Expr {
+        Expr {
+            kind: ExprKind::Call(
+                Box::new(Expr {
+                    kind: ExprKind::Field(Box::new(name(token)), "is_cancelled".to_string()),
+                    span: Span::default(),
+                }),
+                Vec::new(),
+            ),
+            span: Span::default(),
+        }
+    }
+    fn none_expr() -> Expr {
+        Expr {
+            kind: ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+            span: Span::default(),
+        }
+    }
+    fn block(stmts: Vec<Stmt>, tail: Expr) -> Block {
+        Block {
+            stmts,
+            tail: Some(Box::new(tail)),
+            span: Span::default(),
+        }
+    }
+    let inner = Expr {
+        kind: ExprKind::If(
+            Box::new(is_cancelled(token)),
+            block(Vec::new(), none_expr()),
+            block(
+                Vec::new(),
+                Expr {
+                    kind: ExprKind::Call(
+                        Box::new(Expr {
+                            kind: ExprKind::Qualified(vec![
+                                "Option".to_string(),
+                                "Some".to_string(),
+                            ]),
+                            span: Span::default(),
+                        }),
+                        vec![name("$cancel_result")],
+                    ),
+                    span: Span::default(),
+                },
+            ),
+        ),
+        span: Span::default(),
+    };
+    Expr {
+        kind: ExprKind::If(
+            Box::new(is_cancelled(token)),
+            block(Vec::new(), none_expr()),
+            block(
+                vec![Stmt::Let {
+                    name: "$cancel_result".to_string(),
+                    span: Span::default(),
+                    mutable: false,
+                    ty: None,
+                    value: Expr {
+                        kind: ExprKind::Call(Box::new(name(closure)), Vec::new()),
+                        span: Span::default(),
+                    },
+                }],
+                inner,
+            ),
+        ),
+        span: Span::default(),
+    }
+}
+
 pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
     let const_exprs: HashMap<String, Expr> = prog
         .items
@@ -490,7 +582,12 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                     || checker.enum_templates.contains_key(&im.type_name)
                     || im.type_name == "Channel"
                     || im.type_name == "Task"
+                    || im.type_name == "Generator"
                 {
+                    // `CancelToken` is concrete (not generic), so a
+                    // user `impl CancelToken` lowers here like any
+                    // other impl; only the generic builtin owners
+                    // above are instantiated on demand.
                     continue;
                 }
                 for m in &im.methods {
@@ -564,6 +661,7 @@ fn lower_fn(
         ret_ty: sig.ret.clone(),
         self_type,
         loops: Vec::new(),
+        gen_loops: Vec::new(),
         defers: Vec::new(),
         emitting_defer: false,
         async_counter: 0,
@@ -707,7 +805,7 @@ impl<'a> Lower<'a> {
         locals.sort_by_key(|v| std::cmp::Reverse(v.id));
         for v in locals {
             if v.drop_owned && !v.moved && !self.checker.is_copy(&v.ty) {
-                self.emit(Inst::DropLocal(v.id, v.ty.clone()));
+                self.emit_drop_local(v.id, &v.ty.clone());
             }
         }
     }
@@ -723,10 +821,387 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 if v.drop_owned && !v.moved && !self.checker.is_copy(&v.ty) {
-                    self.emit(Inst::DropLocal(v.id, v.ty.clone()));
+                    self.emit_drop_local(v.id, &v.ty.clone());
                 }
             }
         }
+    }
+
+    fn const_int(&mut self, v: i64) -> Temp {
+        let t = self.temp(Type::Int);
+        self.emit(Inst::ConstInt(t, v));
+        t
+    }
+
+    fn const_bool(&mut self, v: bool) -> Temp {
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::ConstBool(t, v));
+        t
+    }
+
+    /// A tagged Option/Result box: slot 0 is the tag, slot 1 the
+    /// payload (zero when there is none).
+    fn tagged_box(&mut self, tag: i64, payload: Option<Temp>, ty: Type) -> Temp {
+        let box_t = self.temp(ty);
+        self.emit(Inst::AllocBox(box_t, 2));
+        let tag_t = self.const_int(tag);
+        self.emit(Inst::FieldStore(box_t, 0, tag_t));
+        let payload_t = payload.unwrap_or_else(|| self.const_int(0));
+        self.emit(Inst::FieldStore(box_t, 1, payload_t));
+        box_t
+    }
+
+    /// Drop one owned local. A `Generator<T>` local is closed and
+    /// its producer joined first (RAII cleanup: forgetting a
+    /// generator cannot leave its producer blocked on `yield`
+    /// forever); other types keep the plain shallow box drop.
+    fn emit_drop_local(&mut self, id: Local, ty: &Type) {
+        if let Type::Named(name) = ty {
+            if let Some(elem) = crate::checker::Checker::generator_elem(name) {
+                let elem = crate::checker::subst_type(&elem, &self.subst);
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(box_t, id));
+                self.generator_close_box(box_t, &elem);
+            }
+        }
+        self.emit(Inst::DropLocal(id, ty.clone()));
+    }
+
+    /// `Generator::close` on a box temp: idempotent. The first
+    /// close that finds the producer channel still open closes it
+    /// (waking a producer blocked in `yield`, which then returns
+    /// and runs its defers), joins the producer task, and returns
+    /// true; a close after natural exhaustion or an earlier close
+    /// returns false. Joining is cooperative: a producer blocked
+    /// somewhere other than `yield` (a channel recv, a sleep, a
+    /// long computation) delays the close until it yields or
+    /// returns — there is no preemption.
+    fn generator_close_box(&mut self, box_t: Temp, _elem: &Type) -> Temp {
+        let result_id = self.new_local(Type::Bool);
+        let false_t = self.const_bool(false);
+        self.emit(Inst::StoreLocal(result_id, false_t));
+        let closed_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(closed_t, box_t, 2, Type::Int));
+        let zero = self.const_int(0);
+        let open_t = self.temp(Type::Bool);
+        self.emit(Inst::Bin(open_t, BinOp::Eq, closed_t, zero, Type::Int));
+        let do_l = self.label("gen_close");
+        let end_l = self.label("gen_close_end");
+        self.emit(Inst::BrCond(open_t, do_l.clone(), end_l.clone()));
+        self.emit(Inst::Label(do_l));
+        let one = self.const_int(1);
+        self.emit(Inst::FieldStore(box_t, 2, one));
+        let chan_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(chan_t, box_t, 0, Type::Int));
+        let closed_now = self.temp(Type::Bool);
+        self.emit(Inst::RtCall(
+            closed_now,
+            "yev_rt_channel_close",
+            vec![chan_t],
+            Type::Bool,
+        ));
+        self.emit(Inst::StoreLocal(result_id, closed_now));
+        let task_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(task_t, box_t, 1, Type::Int));
+        let handle_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(handle_t, task_t, 0, Type::Int));
+        let joined = self.temp(Type::Unit);
+        self.emit(Inst::RtCall(
+            joined,
+            "yev_rt_join",
+            vec![handle_t],
+            Type::Unit,
+        ));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::LoadLocal(t, result_id));
+        t
+    }
+
+    /// `Generator::next` on a box temp: `Some(value)` for the next
+    /// yielded value, `None` once the producer has finished (or
+    /// the generator was closed). Observing exhaustion joins the
+    /// producer, so its defers have run before `None` is seen
+    /// (they run before the producer closes its channel) and the
+    /// thread is reaped.
+    fn generator_next_box(&mut self, box_t: Temp, elem: &Type) -> Temp {
+        let opt_ty = Type::Option(Box::new(elem.clone()));
+        let result_id = self.new_local(opt_ty.clone());
+        let none_t = self.tagged_box(0, None, opt_ty.clone());
+        self.emit(Inst::StoreLocal(result_id, none_t));
+        let closed_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(closed_t, box_t, 2, Type::Int));
+        let zero = self.const_int(0);
+        let open_t = self.temp(Type::Bool);
+        self.emit(Inst::Bin(open_t, BinOp::Eq, closed_t, zero, Type::Int));
+        let recv_l = self.label("gen_next_recv");
+        let end_l = self.label("gen_next_end");
+        self.emit(Inst::BrCond(open_t, recv_l.clone(), end_l.clone()));
+        self.emit(Inst::Label(recv_l));
+        let chan_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(chan_t, box_t, 0, Type::Int));
+        let val_t = self.temp(opt_ty.clone());
+        self.emit(Inst::RtCall(
+            val_t,
+            "yev_rt_channel_recv",
+            vec![chan_t],
+            opt_ty.clone(),
+        ));
+        self.emit(Inst::StoreLocal(result_id, val_t));
+        let tag_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(tag_t, val_t, 0, Type::Int));
+        let one = self.const_int(1);
+        let is_some = self.temp(Type::Bool);
+        self.emit(Inst::Bin(is_some, BinOp::Eq, tag_t, one, Type::Int));
+        let done_l = self.label("gen_next_done");
+        self.emit(Inst::BrCond(is_some, end_l.clone(), done_l.clone()));
+        self.emit(Inst::Label(done_l));
+        let one2 = self.const_int(1);
+        self.emit(Inst::FieldStore(box_t, 2, one2));
+        let task_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(task_t, box_t, 1, Type::Int));
+        let handle_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(handle_t, task_t, 0, Type::Int));
+        let joined = self.temp(Type::Unit);
+        self.emit(Inst::RtCall(
+            joined,
+            "yev_rt_join",
+            vec![handle_t],
+            Type::Unit,
+        ));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(opt_ty);
+        self.emit(Inst::LoadLocal(t, result_id));
+        t
+    }
+
+    /// Close the generator loops selected by `want` (innermost
+    /// first). Used on `break`/`continue`/`return`/`?` exits that
+    /// leave a generator for-each loop.
+    fn close_gen_loops(&mut self, want: impl Fn(usize) -> bool) {
+        let entries: Vec<(usize, Local, Type)> = self
+            .gen_loops
+            .iter()
+            .rev()
+            .filter(|(idx, _, _)| want(*idx))
+            .cloned()
+            .collect();
+        for (_, local, elem) in entries {
+            let box_t = self.temp(Type::Int);
+            self.emit(Inst::LoadLocal(box_t, local));
+            self.generator_close_box(box_t, &elem);
+        }
+    }
+
+    fn token_cancelled(&mut self, token_t: Temp) -> Temp {
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::RtCall(
+            t,
+            "yev_rt_channel_is_closed",
+            vec![token_t],
+            Type::Bool,
+        ));
+        t
+    }
+
+    fn sleep_1ms(&mut self) {
+        let one = self.const_int(1);
+        let slept = self.temp(Type::Unit);
+        self.emit(Inst::RtCall(
+            slept,
+            "yev_rt_sleep_ms",
+            vec![one],
+            Type::Unit,
+        ));
+    }
+
+    /// `ch.recv_cancellable(token)`: poll with `try_recv` (the
+    /// same 1ms polling `select` uses). A queued value wins over
+    /// a cancellation observed after it; otherwise cancellation
+    /// or a closed, drained channel yields `None`.
+    fn channel_recv_cancellable(&mut self, chan_t: Temp, token_t: Temp, elem: &Type) -> Temp {
+        let opt_ty = Type::Option(Box::new(elem.clone()));
+        let result_id = self.new_local(opt_ty.clone());
+        let none_t = self.tagged_box(0, None, opt_ty.clone());
+        self.emit(Inst::StoreLocal(result_id, none_t));
+        let poll_l = self.label("recv_cancel_poll");
+        let end_l = self.label("recv_cancel_end");
+        self.emit(Inst::Br(poll_l.clone()));
+        self.emit(Inst::Label(poll_l.clone()));
+        let val_t = self.temp(opt_ty.clone());
+        self.emit(Inst::RtCall(
+            val_t,
+            "yev_rt_channel_try_recv",
+            vec![chan_t],
+            opt_ty.clone(),
+        ));
+        let tag_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(tag_t, val_t, 0, Type::Int));
+        let one = self.const_int(1);
+        let is_some = self.temp(Type::Bool);
+        self.emit(Inst::Bin(is_some, BinOp::Eq, tag_t, one, Type::Int));
+        let some_l = self.label("recv_cancel_some");
+        let wait_l = self.label("recv_cancel_wait");
+        self.emit(Inst::BrCond(is_some, some_l.clone(), wait_l.clone()));
+        self.emit(Inst::Label(some_l));
+        self.emit(Inst::StoreLocal(result_id, val_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(wait_l));
+        let cancelled = self.token_cancelled(token_t);
+        let closed_l = self.label("recv_cancel_closed_check");
+        self.emit(Inst::BrCond(cancelled, end_l.clone(), closed_l.clone()));
+        self.emit(Inst::Label(closed_l));
+        let closed_t = self.temp(Type::Bool);
+        self.emit(Inst::RtCall(
+            closed_t,
+            "yev_rt_channel_is_closed",
+            vec![chan_t],
+            Type::Bool,
+        ));
+        let recheck_l = self.label("recv_cancel_recheck");
+        let sleep_l = self.label("recv_cancel_sleep");
+        self.emit(Inst::BrCond(closed_t, recheck_l.clone(), sleep_l.clone()));
+        self.emit(Inst::Label(recheck_l));
+        // A value sent just before the close must still drain.
+        let val2_t = self.temp(opt_ty.clone());
+        self.emit(Inst::RtCall(
+            val2_t,
+            "yev_rt_channel_try_recv",
+            vec![chan_t],
+            opt_ty.clone(),
+        ));
+        self.emit(Inst::StoreLocal(result_id, val2_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(sleep_l));
+        self.sleep_1ms();
+        self.emit(Inst::Br(poll_l));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(opt_ty);
+        self.emit(Inst::LoadLocal(t, result_id));
+        t
+    }
+
+    /// `ch.send_cancellable(token, value)`: cancellation is
+    /// checked before each attempt, so a pre-cancelled token
+    /// never enqueues; while the channel is full the send polls
+    /// with `try_send`, and cancellation or close returns the
+    /// value as `Err(value)`.
+    fn channel_send_cancellable(
+        &mut self,
+        chan_t: Temp,
+        token_t: Temp,
+        value_t: Temp,
+        elem: &Type,
+    ) -> Temp {
+        let res_ty = Type::Result(Box::new(Type::Unit), Box::new(elem.clone()));
+        let value_id = self.new_local(elem.clone());
+        self.emit(Inst::StoreLocal(value_id, value_t));
+        let result_id = self.new_local(res_ty.clone());
+        let poll_l = self.label("send_cancel_poll");
+        let err_l = self.label("send_cancel_err");
+        let end_l = self.label("send_cancel_end");
+        self.emit(Inst::Br(poll_l.clone()));
+        self.emit(Inst::Label(poll_l.clone()));
+        let cancelled = self.token_cancelled(token_t);
+        let try_l = self.label("send_cancel_try");
+        self.emit(Inst::BrCond(cancelled, err_l.clone(), try_l.clone()));
+        self.emit(Inst::Label(try_l));
+        let cur_t = self.temp(elem.clone());
+        self.emit(Inst::LoadLocal(cur_t, value_id));
+        let rt = if *elem == Type::Float {
+            "yev_rt_channel_try_send_float"
+        } else {
+            "yev_rt_channel_try_send"
+        };
+        let res_t = self.temp(res_ty.clone());
+        self.emit(Inst::RtCall(res_t, rt, vec![chan_t, cur_t], res_ty.clone()));
+        let tag_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(tag_t, res_t, 0, Type::Int));
+        let zero = self.const_int(0);
+        let is_ok = self.temp(Type::Bool);
+        self.emit(Inst::Bin(is_ok, BinOp::Eq, tag_t, zero, Type::Int));
+        let ok_l = self.label("send_cancel_ok");
+        let full_l = self.label("send_cancel_full");
+        self.emit(Inst::BrCond(is_ok, ok_l.clone(), full_l.clone()));
+        self.emit(Inst::Label(ok_l));
+        self.emit(Inst::StoreLocal(result_id, res_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(full_l));
+        let back_t = self.temp(elem.clone());
+        self.emit(Inst::FieldLoad(back_t, res_t, 1, elem.clone()));
+        self.emit(Inst::StoreLocal(value_id, back_t));
+        let closed_t = self.temp(Type::Bool);
+        self.emit(Inst::RtCall(
+            closed_t,
+            "yev_rt_channel_is_closed",
+            vec![chan_t],
+            Type::Bool,
+        ));
+        let sleep_l = self.label("send_cancel_sleep");
+        self.emit(Inst::BrCond(closed_t, err_l.clone(), sleep_l.clone()));
+        self.emit(Inst::Label(sleep_l));
+        self.sleep_1ms();
+        self.emit(Inst::Br(poll_l));
+        self.emit(Inst::Label(err_l));
+        let cur2_t = self.temp(elem.clone());
+        self.emit(Inst::LoadLocal(cur2_t, value_id));
+        let err_t = self.tagged_box(1, Some(cur2_t), res_ty.clone());
+        self.emit(Inst::StoreLocal(result_id, err_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(res_ty);
+        self.emit(Inst::LoadLocal(t, result_id));
+        t
+    }
+
+    /// `sleep_cancellable(token, ms)`: true when the full sleep
+    /// elapsed, false when cancellation cut it short (checked
+    /// every millisecond, and once at entry — a pre-cancelled
+    /// token returns false even for `ms <= 0`).
+    fn sleep_cancellable(&mut self, token_t: Temp, ms_t: Temp) -> Temp {
+        let remaining_id = self.new_local(Type::Int);
+        self.emit(Inst::StoreLocal(remaining_id, ms_t));
+        let result_id = self.new_local(Type::Bool);
+        let poll_l = self.label("sleep_cancel_poll");
+        let end_l = self.label("sleep_cancel_end");
+        self.emit(Inst::Br(poll_l.clone()));
+        self.emit(Inst::Label(poll_l.clone()));
+        let cancelled = self.token_cancelled(token_t);
+        let check_l = self.label("sleep_cancel_check");
+        let false_l = self.label("sleep_cancel_false");
+        self.emit(Inst::BrCond(cancelled, false_l.clone(), check_l.clone()));
+        self.emit(Inst::Label(false_l));
+        let false_t = self.const_bool(false);
+        self.emit(Inst::StoreLocal(result_id, false_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(check_l));
+        let remaining_t = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(remaining_t, remaining_id));
+        let zero = self.const_int(0);
+        let positive = self.temp(Type::Bool);
+        self.emit(Inst::Bin(positive, BinOp::Gt, remaining_t, zero, Type::Int));
+        let sleep_l = self.label("sleep_cancel_sleep");
+        let true_l = self.label("sleep_cancel_true");
+        self.emit(Inst::BrCond(positive, sleep_l.clone(), true_l.clone()));
+        self.emit(Inst::Label(true_l));
+        let true_t = self.const_bool(true);
+        self.emit(Inst::StoreLocal(result_id, true_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(sleep_l));
+        self.sleep_1ms();
+        let remaining2_t = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(remaining2_t, remaining_id));
+        let one = self.const_int(1);
+        let next_t = self.temp(Type::Int);
+        self.emit(Inst::Bin(next_t, BinOp::Sub, remaining2_t, one, Type::Int));
+        self.emit(Inst::StoreLocal(remaining_id, next_t));
+        self.emit(Inst::Br(poll_l));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::LoadLocal(t, result_id));
+        t
     }
 
     /// Emit the deferred blocks of frames `from..`, innermost frame
@@ -803,14 +1278,26 @@ impl<'a> Lower<'a> {
         &self,
         label: &Option<String>,
     ) -> Option<(Option<String>, String, String, usize)> {
+        self.loop_target_idx(label).map(|(_, target)| target)
+    }
+
+    fn loop_target_idx(
+        &self,
+        label: &Option<String>,
+    ) -> Option<(usize, (Option<String>, String, String, usize))> {
         match label {
             Some(name) => self
                 .loops
                 .iter()
+                .enumerate()
                 .rev()
-                .find(|(l, _, _, _)| l.as_deref() == Some(name.as_str()))
-                .cloned(),
-            None => self.loops.last().cloned(),
+                .find(|(_, (l, _, _, _))| l.as_deref() == Some(name.as_str()))
+                .map(|(idx, target)| (idx, target.clone())),
+            None => self
+                .loops
+                .last()
+                .cloned()
+                .map(|target| (self.loops.len() - 1, target)),
         }
     }
 
@@ -885,7 +1372,10 @@ impl<'a> Lower<'a> {
                     self.expr(e, Some(&expected)).0
                 });
                 // Return value computed; defers run before drops.
+                // Leaving a generator for-each loop by `return`
+                // closes and joins its producer first.
                 self.run_all_defers();
+                self.close_gen_loops(|_| true);
                 self.drop_all_scopes(except.as_deref());
                 self.emit(Inst::Ret(temp, self.ret_ty.clone()));
                 // dead block after return so following code has a label
@@ -893,16 +1383,24 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::Label(l));
             }
             Stmt::Break(label, _) => {
-                if let Some((_, _, brk, defer_depth)) = self.loop_target(label) {
+                if let Some((target_idx, (_, _, brk, defer_depth))) = self.loop_target_idx(label) {
                     self.run_defers_from(defer_depth);
+                    // Breaking out of a generator for-each loop
+                    // (or an outer loop from inside one) closes
+                    // and joins the producer(s) being left.
+                    self.close_gen_loops(|idx| idx >= target_idx);
                     self.emit(Inst::Br(brk));
                     let l = self.label("after_break");
                     self.emit(Inst::Label(l));
                 }
             }
             Stmt::Continue(label, _) => {
-                if let Some((_, cont, _, defer_depth)) = self.loop_target(label) {
+                if let Some((target_idx, (_, cont, _, defer_depth))) = self.loop_target_idx(label) {
                     self.run_defers_from(defer_depth);
+                    // Continuing an outer loop leaves any inner
+                    // generator loop; continuing the generator
+                    // loop itself keeps its producer running.
+                    self.close_gen_loops(|idx| idx > target_idx);
                     self.emit(Inst::Br(cont));
                     let l = self.label("after_cont");
                     self.emit(Inst::Label(l));
@@ -1043,83 +1541,92 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let (iter_t, iter_ty) = self.expr_borrowed(iter);
-                let (elem_ty, is_string) = match iter_ty.deref_ty() {
-                    Type::List(e) => (*e, false),
-                    Type::Str => (Type::Int, true),
-                    _ => (Type::Error, false),
+                let generator_elem = match iter_ty.deref_ty() {
+                    Type::Named(ref n) => crate::checker::Checker::generator_elem(n)
+                        .map(|elem| crate::checker::subst_type(&elem, &self.subst)),
+                    _ => None,
                 };
-                let idx_id = self.new_local(Type::Int);
-                let zero = self.temp(Type::Int);
-                self.emit(Inst::ConstInt(zero, 0));
-                self.emit(Inst::StoreLocal(idx_id, zero));
-                let cond_l = self.label("foreach_cond");
-                let body_l = self.label("foreach_body");
-                let inc_l = self.label("foreach_inc");
-                let end_l = self.label("foreach_end");
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(cond_l.clone()));
-                let len_t = self.temp(Type::Int);
-                self.emit(Inst::RtCall(
-                    len_t,
-                    if is_string {
-                        "yev_rt_string_len"
-                    } else {
-                        "yev_rt_list_len"
-                    },
-                    vec![iter_t],
-                    Type::Int,
-                ));
-                let idx_t = self.temp(Type::Int);
-                self.emit(Inst::LoadLocal(idx_t, idx_id));
-                let c = self.temp(Type::Bool);
-                self.emit(Inst::Bin(c, BinOp::Lt, idx_t, len_t, Type::Int));
-                self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
-                self.emit(Inst::Label(body_l));
-                let idx_t2 = self.temp(Type::Int);
-                self.emit(Inst::LoadLocal(idx_t2, idx_id));
-                let elem_t = self.temp(elem_ty.clone());
-                self.emit(Inst::RtCall(
-                    elem_t,
-                    if is_string {
-                        "yev_rt_string_byte_at"
-                    } else {
-                        "yev_rt_list_get"
-                    },
-                    vec![iter_t, idx_t2],
-                    elem_ty.clone(),
-                ));
-                let elem_id = self.new_local(elem_ty.clone());
-                self.emit(Inst::StoreLocal(elem_id, elem_t));
-                self.scopes.push(HashMap::new());
-                self.scopes.last_mut().unwrap().insert(
-                    name.clone(),
-                    LocalInfo {
-                        id: elem_id,
-                        ty: elem_ty,
-                        moved: false,
-                        drop_owned: false,
-                    },
-                );
-                self.loops.push((
-                    label.clone(),
-                    inc_l.clone(),
-                    end_l.clone(),
-                    self.defers.len(),
-                ));
-                self.block(body, None);
-                self.loops.pop();
-                self.scopes.pop();
-                self.emit(Inst::Br(inc_l.clone()));
-                self.emit(Inst::Label(inc_l));
-                let cur = self.temp(Type::Int);
-                self.emit(Inst::LoadLocal(cur, idx_id));
-                let one = self.temp(Type::Int);
-                self.emit(Inst::ConstInt(one, 1));
-                let next = self.temp(Type::Int);
-                self.emit(Inst::Bin(next, BinOp::Add, cur, one, Type::Int));
-                self.emit(Inst::StoreLocal(idx_id, next));
-                self.emit(Inst::Br(cond_l));
-                self.emit(Inst::Label(end_l));
+                if let Some(elem) = generator_elem {
+                    self.foreach_generator(name, iter, body, label, iter_t, &elem);
+                } else {
+                    let (elem_ty, is_string) = match iter_ty.deref_ty() {
+                        Type::List(e) => (*e, false),
+                        Type::Str => (Type::Int, true),
+                        _ => (Type::Error, false),
+                    };
+                    let idx_id = self.new_local(Type::Int);
+                    let zero = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(zero, 0));
+                    self.emit(Inst::StoreLocal(idx_id, zero));
+                    let cond_l = self.label("foreach_cond");
+                    let body_l = self.label("foreach_body");
+                    let inc_l = self.label("foreach_inc");
+                    let end_l = self.label("foreach_end");
+                    self.emit(Inst::Br(cond_l.clone()));
+                    self.emit(Inst::Label(cond_l.clone()));
+                    let len_t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(
+                        len_t,
+                        if is_string {
+                            "yev_rt_string_len"
+                        } else {
+                            "yev_rt_list_len"
+                        },
+                        vec![iter_t],
+                        Type::Int,
+                    ));
+                    let idx_t = self.temp(Type::Int);
+                    self.emit(Inst::LoadLocal(idx_t, idx_id));
+                    let c = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(c, BinOp::Lt, idx_t, len_t, Type::Int));
+                    self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
+                    self.emit(Inst::Label(body_l));
+                    let idx_t2 = self.temp(Type::Int);
+                    self.emit(Inst::LoadLocal(idx_t2, idx_id));
+                    let elem_t = self.temp(elem_ty.clone());
+                    self.emit(Inst::RtCall(
+                        elem_t,
+                        if is_string {
+                            "yev_rt_string_byte_at"
+                        } else {
+                            "yev_rt_list_get"
+                        },
+                        vec![iter_t, idx_t2],
+                        elem_ty.clone(),
+                    ));
+                    let elem_id = self.new_local(elem_ty.clone());
+                    self.emit(Inst::StoreLocal(elem_id, elem_t));
+                    self.scopes.push(HashMap::new());
+                    self.scopes.last_mut().unwrap().insert(
+                        name.clone(),
+                        LocalInfo {
+                            id: elem_id,
+                            ty: elem_ty,
+                            moved: false,
+                            drop_owned: false,
+                        },
+                    );
+                    self.loops.push((
+                        label.clone(),
+                        inc_l.clone(),
+                        end_l.clone(),
+                        self.defers.len(),
+                    ));
+                    self.block(body, None);
+                    self.loops.pop();
+                    self.scopes.pop();
+                    self.emit(Inst::Br(inc_l.clone()));
+                    self.emit(Inst::Label(inc_l));
+                    let cur = self.temp(Type::Int);
+                    self.emit(Inst::LoadLocal(cur, idx_id));
+                    let one = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(one, 1));
+                    let next = self.temp(Type::Int);
+                    self.emit(Inst::Bin(next, BinOp::Add, cur, one, Type::Int));
+                    self.emit(Inst::StoreLocal(idx_id, next));
+                    self.emit(Inst::Br(cond_l));
+                    self.emit(Inst::Label(end_l));
+                }
             }
             Stmt::LetTuple {
                 names,
@@ -1184,6 +1691,87 @@ impl<'a> Lower<'a> {
     /// Channel and timeout expressions are evaluated once on entry.
     /// `break`/`continue` inside an arm still target the enclosing
     /// loop (the poll loop is not pushed on the loops stack).
+    /// `for x in generator { ... }`: drive `next()` until `None`.
+    /// The generator is consumed. Normal exhaustion, `break`,
+    /// `return` and `?` all close and join the producer (the
+    /// break/return/`?` paths emit the close at the exit point
+    /// via `close_gen_loops`; the cleanup label here covers
+    /// exhaustion and is idempotent after an early break).
+    fn foreach_generator(
+        &mut self,
+        name: &str,
+        iter: &Expr,
+        body: &Block,
+        label: &Option<String>,
+        iter_t: Temp,
+        elem: &Type,
+    ) {
+        if let Some(root) = crate::checker::root_name(iter) {
+            self.mark_moved(&root);
+        }
+        let gen_ty = crate::checker::generator_type_of(elem);
+        let gen_id = self.new_local(gen_ty);
+        self.emit(Inst::StoreLocal(gen_id, iter_t));
+        let cond_l = self.label("gen_foreach_cond");
+        let body_l = self.label("gen_foreach_body");
+        let cleanup_l = self.label("gen_foreach_cleanup");
+        let end_l = self.label("gen_foreach_end");
+        self.emit(Inst::Br(cond_l.clone()));
+        self.emit(Inst::Label(cond_l.clone()));
+        let box_t = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(box_t, gen_id));
+        let val_t = self.generator_next_box(box_t, elem);
+        let tag_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(tag_t, val_t, 0, Type::Int));
+        let one = self.const_int(1);
+        let is_some = self.temp(Type::Bool);
+        self.emit(Inst::Bin(is_some, BinOp::Eq, tag_t, one, Type::Int));
+        self.emit(Inst::BrCond(is_some, body_l.clone(), cleanup_l.clone()));
+        self.emit(Inst::Label(body_l));
+        let elem_t = self.temp(elem.clone());
+        self.emit(Inst::FieldLoad(elem_t, val_t, 1, elem.clone()));
+        let elem_id = self.new_local(elem.clone());
+        self.emit(Inst::StoreLocal(elem_id, elem_t));
+        self.scopes.push(HashMap::new());
+        self.scopes.last_mut().unwrap().insert(
+            name.to_string(),
+            LocalInfo {
+                id: elem_id,
+                ty: elem.clone(),
+                moved: false,
+                drop_owned: true,
+            },
+        );
+        self.loops.push((
+            label.clone(),
+            cond_l.clone(),
+            cleanup_l.clone(),
+            self.defers.len(),
+        ));
+        self.gen_loops
+            .push((self.loops.len() - 1, gen_id, elem.clone()));
+        self.block(body, None);
+        self.gen_loops.pop();
+        self.loops.pop();
+        let elem_moved = self
+            .scopes
+            .last()
+            .and_then(|s| s.get(name))
+            .map(|v| v.moved)
+            .unwrap_or(false);
+        if !elem_moved && !self.checker.is_copy(elem) {
+            self.emit_drop_local(elem_id, elem);
+        }
+        self.scopes.pop();
+        self.emit(Inst::Br(cond_l));
+        self.emit(Inst::Label(cleanup_l));
+        let box2_t = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(box2_t, gen_id));
+        self.generator_close_box(box2_t, elem);
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+    }
+
     fn select_stmt(&mut self, arms: &[SelectArm]) {
         struct ArmInfo {
             chan_local: Option<Local>,
@@ -1549,7 +2137,7 @@ impl<'a> Lower<'a> {
                 // dropping here would double-free.
                 let now_moved = self.lookup(name).map(|v| v.moved).unwrap_or(*moved);
                 if *drop_owned && !now_moved && !self.checker.is_copy(ty) {
-                    self.emit(Inst::DropLocal(*id, ty.clone()));
+                    self.emit_drop_local(*id, ty);
                 }
                 self.emit(Inst::StoreLocal(*id, temp));
                 if let Some((env_id, cap_map)) = self.capture_env.clone() {
@@ -1674,6 +2262,28 @@ impl<'a> Lower<'a> {
                             .unwrap_or_else(|| Type::Param("E".to_string())),
                     ),
                 );
+            }
+            "Generator" => {
+                let elem = self
+                    .subst
+                    .get("T")
+                    .cloned()
+                    .unwrap_or_else(|| Type::Param("T".to_string()));
+                return crate::checker::generator_type_of(&elem);
+            }
+            "Channel" | "Task" => {
+                let elem = self
+                    .subst
+                    .get("T")
+                    .cloned()
+                    .unwrap_or_else(|| Type::Param("T".to_string()));
+                let encoded = format!("{}${}", name, crate::checker::type_code(&elem));
+                crate::checker::register_generic_instance(
+                    &encoded,
+                    name,
+                    std::slice::from_ref(&elem),
+                );
+                return Type::Named(encoded);
             }
             _ => {}
         }
@@ -2127,6 +2737,7 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::FieldStore(box_t, 1, payload));
                 }
                 self.run_all_defers();
+                self.close_gen_loops(|_| true);
                 self.drop_all_scopes(None);
                 self.emit(Inst::Ret(Some(box_t), ret_ty));
                 self.emit(Inst::Label(ok_l));
@@ -2361,6 +2972,34 @@ impl<'a> Lower<'a> {
                         {
                             Some(Type::Int)
                         }
+                        (Type::Named(name), "recv_cancellable") if name.starts_with("Channel$") => {
+                            crate::checker::Checker::channel_elem(name)
+                                .map(|elem| Type::Option(Box::new(elem)))
+                        }
+                        (Type::Named(name), "send_cancellable") if name.starts_with("Channel$") => {
+                            crate::checker::Checker::channel_elem(name)
+                                .map(|elem| Type::Result(Box::new(Type::Unit), Box::new(elem)))
+                        }
+                        (Type::Named(name), "next") if name.starts_with("Generator$") => {
+                            crate::checker::Checker::generator_elem(name)
+                                .map(|elem| Type::Option(Box::new(elem)))
+                        }
+                        (Type::Named(name), "take") | (Type::Named(name), "collect")
+                            if name.starts_with("Generator$") =>
+                        {
+                            crate::checker::Checker::generator_elem(name)
+                                .map(|elem| Type::List(Box::new(elem)))
+                        }
+                        (Type::Named(name), "close") | (Type::Named(name), "is_closed")
+                            if name.starts_with("Generator$") =>
+                        {
+                            Some(Type::Bool)
+                        }
+                        (Type::Named(name), "cancel") | (Type::Named(name), "is_cancelled")
+                            if name == "CancelToken" =>
+                        {
+                            Some(Type::Bool)
+                        }
                         (Type::List(elem), "pop")
                         | (Type::List(elem), "get")
                         | (Type::List(elem), "remove") => Some(Type::Option(elem.clone())),
@@ -2381,7 +3020,7 @@ impl<'a> Lower<'a> {
                     }
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" => Some(Type::Str),
+                        | "tcp_recv" | "os_random" => Some(Type::Str),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
@@ -2389,6 +3028,8 @@ impl<'a> Lower<'a> {
                         "read_file" => Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str))),
                         "env" => Some(Type::Option(Box::new(Type::Str))),
                         "toFloat" => Some(Type::Float),
+                        "cancel_token" => Some(Type::Named("CancelToken".to_string())),
+                        "sleep_cancellable" => Some(Type::Bool),
                         _ => self.checker.fns.get(name).map(|s| {
                             if s.is_async {
                                 crate::checker::task_type_of(&s.ret)
@@ -3318,6 +3959,161 @@ impl<'a> Lower<'a> {
                             self.emit(Inst::RtCall(t, rt, vec![base_t], Type::Int));
                             return (t, Type::Int);
                         }
+                        "recv_cancellable" => {
+                            let token_ty = Type::Named("CancelToken".to_string());
+                            let (token_t, _) = self.expr(&args[0], Some(&token_ty));
+                            let ty = Type::Option(Box::new(elem.clone()));
+                            let t = self.channel_recv_cancellable(base_t, token_t, &elem);
+                            return (t, ty);
+                        }
+                        "send_cancellable" => {
+                            let token_ty = Type::Named("CancelToken".to_string());
+                            let (token_t, _) = self.expr(&args[0], Some(&token_ty));
+                            let (vt, _) = self.expr(&args[1], Some(&elem));
+                            let ty = Type::Result(Box::new(Type::Unit), Box::new(elem.clone()));
+                            let t = self.channel_send_cancellable(base_t, token_t, vt, &elem);
+                            return (t, ty);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Lazy generator methods (builtin; `impl Generator`
+            // cannot redefine these names).
+            if let Type::Named(owner_name) = base_ty.deref_ty() {
+                if let Some(elem) = crate::checker::Checker::generator_elem(&owner_name) {
+                    let elem = crate::checker::subst_type(&elem, &self.subst);
+                    match method.as_str() {
+                        "next" => {
+                            let ty = Type::Option(Box::new(elem.clone()));
+                            let t = self.generator_next_box(base_t, &elem);
+                            return (t, ty);
+                        }
+                        "close" => {
+                            let t = self.generator_close_box(base_t, &elem);
+                            return (t, Type::Bool);
+                        }
+                        "is_closed" => {
+                            let closed_t = self.temp(Type::Int);
+                            self.emit(Inst::FieldLoad(closed_t, base_t, 2, Type::Int));
+                            let zero = self.const_int(0);
+                            let flag_t = self.temp(Type::Bool);
+                            self.emit(Inst::Bin(flag_t, BinOp::NotEq, closed_t, zero, Type::Int));
+                            let chan_t = self.temp(Type::Int);
+                            self.emit(Inst::FieldLoad(chan_t, base_t, 0, Type::Int));
+                            let chan_closed = self.temp(Type::Bool);
+                            self.emit(Inst::RtCall(
+                                chan_closed,
+                                "yev_rt_channel_is_closed",
+                                vec![chan_t],
+                                Type::Bool,
+                            ));
+                            let t = self.temp(Type::Bool);
+                            self.emit(Inst::Bin(t, BinOp::Or, flag_t, chan_closed, Type::Bool));
+                            return (t, Type::Bool);
+                        }
+                        "take" | "collect" => {
+                            if let Some(root) = crate::checker::root_name(base) {
+                                self.mark_moved(&root);
+                            }
+                            let limit_id = if method == "take" {
+                                let (limit_t, _) = self.expr(&args[0], Some(&Type::Int));
+                                let id = self.new_local(Type::Int);
+                                self.emit(Inst::StoreLocal(id, limit_t));
+                                Some(id)
+                            } else {
+                                None
+                            };
+                            let list_ty = Type::List(Box::new(elem.clone()));
+                            let list_t = self.temp(list_ty.clone());
+                            self.emit(Inst::RtCall(
+                                list_t,
+                                "yev_rt_list_new",
+                                vec![],
+                                list_ty.clone(),
+                            ));
+                            let list_id = self.new_local(list_ty.clone());
+                            self.emit(Inst::StoreLocal(list_id, list_t));
+                            let count_id = self.new_local(Type::Int);
+                            let zero = self.const_int(0);
+                            self.emit(Inst::StoreLocal(count_id, zero));
+                            let cond_l = self.label("gen_take_cond");
+                            let body_l = self.label("gen_take_body");
+                            let end_l = self.label("gen_take_end");
+                            self.emit(Inst::Br(cond_l.clone()));
+                            self.emit(Inst::Label(cond_l.clone()));
+                            if let Some(limit_id) = limit_id {
+                                let count_t = self.temp(Type::Int);
+                                self.emit(Inst::LoadLocal(count_t, count_id));
+                                let limit_t = self.temp(Type::Int);
+                                self.emit(Inst::LoadLocal(limit_t, limit_id));
+                                let more_t = self.temp(Type::Bool);
+                                self.emit(Inst::Bin(
+                                    more_t,
+                                    BinOp::Lt,
+                                    count_t,
+                                    limit_t,
+                                    Type::Int,
+                                ));
+                                let next_l = self.label("gen_take_next");
+                                self.emit(Inst::BrCond(more_t, next_l.clone(), end_l.clone()));
+                                self.emit(Inst::Label(next_l));
+                            }
+                            let val_t = self.generator_next_box(base_t, &elem);
+                            let tag_t = self.temp(Type::Int);
+                            self.emit(Inst::FieldLoad(tag_t, val_t, 0, Type::Int));
+                            let one = self.const_int(1);
+                            let is_some = self.temp(Type::Bool);
+                            self.emit(Inst::Bin(is_some, BinOp::Eq, tag_t, one, Type::Int));
+                            self.emit(Inst::BrCond(is_some, body_l.clone(), end_l.clone()));
+                            self.emit(Inst::Label(body_l));
+                            let elem_t = self.temp(elem.clone());
+                            self.emit(Inst::FieldLoad(elem_t, val_t, 1, elem.clone()));
+                            let cur_list_t = self.temp(list_ty.clone());
+                            self.emit(Inst::LoadLocal(cur_list_t, list_id));
+                            let pushed = self.temp(Type::Unit);
+                            self.emit(Inst::RtCall(
+                                pushed,
+                                "yev_rt_list_push",
+                                vec![cur_list_t, elem_t],
+                                Type::Unit,
+                            ));
+                            let count_t = self.temp(Type::Int);
+                            self.emit(Inst::LoadLocal(count_t, count_id));
+                            let one2 = self.const_int(1);
+                            let next_count = self.temp(Type::Int);
+                            self.emit(Inst::Bin(next_count, BinOp::Add, count_t, one2, Type::Int));
+                            self.emit(Inst::StoreLocal(count_id, next_count));
+                            self.emit(Inst::Br(cond_l));
+                            self.emit(Inst::Label(end_l));
+                            // `take`/`collect` consume the
+                            // generator: close and join the
+                            // producer even when `take` stopped
+                            // early (or asked for zero items).
+                            self.generator_close_box(base_t, &elem);
+                            let t = self.temp(list_ty.clone());
+                            self.emit(Inst::LoadLocal(t, list_id));
+                            return (t, list_ty);
+                        }
+                        _ => {}
+                    }
+                }
+                if owner_name == "CancelToken" {
+                    match method.as_str() {
+                        "cancel" => {
+                            let t = self.temp(Type::Bool);
+                            self.emit(Inst::RtCall(
+                                t,
+                                "yev_rt_channel_close",
+                                vec![base_t],
+                                Type::Bool,
+                            ));
+                            return (t, Type::Bool);
+                        }
+                        "is_cancelled" => {
+                            let t = self.token_cancelled(base_t);
+                            return (t, Type::Bool);
+                        }
                         _ => {}
                     }
                 }
@@ -3663,13 +4459,15 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::RtCall(t, "yev_rt_env", vec![at], ty.clone()));
                     return (t, ty);
                 }
-                "sleep_ms" | "tcp_listen" | "tcp_accept" | "char_string" | "byte_string" => {
+                "sleep_ms" | "tcp_listen" | "tcp_accept" | "char_string" | "byte_string"
+                | "os_random" => {
                     let at = self.expr(&args[0], Some(&Type::Int)).0;
                     let (rt, ty) = match name.as_str() {
                         "sleep_ms" => ("yev_rt_sleep_ms", Type::Unit),
                         "tcp_listen" => ("yev_rt_tcp_listen", Type::Int),
                         "tcp_accept" => ("yev_rt_tcp_accept", Type::Int),
                         "byte_string" => ("yev_rt_byte_string", Type::Str),
+                        "os_random" => ("yev_rt_os_random", Type::Str),
                         _ => ("yev_rt_char_string", Type::Str),
                     };
                     let t = self.temp(ty.clone());
@@ -3708,6 +4506,60 @@ impl<'a> Lower<'a> {
                         _ => Type::Int,
                     };
                     return self.spawn_box(ct, ret);
+                }
+                "cancel_token" => {
+                    // A token is a capacity-1 channel that is only
+                    // ever closed; no value is ever sent on it.
+                    let ty = self.checker.cancel_token_type();
+                    let cap_t = self.const_int(1);
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_channel_new",
+                        vec![cap_t],
+                        ty.clone(),
+                    ));
+                    return (t, ty);
+                }
+                "sleep_cancellable" => {
+                    let token_ty = Type::Named("CancelToken".to_string());
+                    let (token_t, _) = self.expr(&args[0], Some(&token_ty));
+                    let (ms_t, _) = self.expr(&args[1], Some(&Type::Int));
+                    let t = self.sleep_cancellable(token_t, ms_t);
+                    return (t, Type::Bool);
+                }
+                "spawn_cancellable" => {
+                    let token_ty = Type::Named("CancelToken".to_string());
+                    let (token_t, _) = self.expr(&args[0], Some(&token_ty));
+                    let (ct, cty) = self.expr(&args[1], None);
+                    let ret = match cty.clone() {
+                        Type::Fn(_, _, r) => *r,
+                        _ => Type::Int,
+                    };
+                    let opt_ty = Type::Option(Box::new(ret));
+                    let captures = vec![(token_t, token_ty), (ct, cty)];
+                    return self.spawn_wrapped(captures, opt_ty, |names| {
+                        cancellable_body_expr(&names[0], &names[1])
+                    });
+                }
+                "$generator_new" => {
+                    let (chan_t, chan_ty) = self.expr(&args[0], None);
+                    let elem = match chan_ty.deref_ty() {
+                        Type::Named(ref n) => crate::checker::Checker::channel_elem(n)
+                            .map(|elem| crate::checker::subst_type(&elem, &self.subst))
+                            .unwrap_or(Type::Int),
+                        _ => Type::Int,
+                    };
+                    let task_ty = self.checker.task_type(&Type::Unit);
+                    let (task_t, _) = self.expr(&args[1], Some(&task_ty));
+                    let ty = self.checker.generator_type(&elem);
+                    let box_t = self.temp(ty.clone());
+                    self.emit(Inst::AllocBox(box_t, 3));
+                    self.emit(Inst::FieldStore(box_t, 0, chan_t));
+                    self.emit(Inst::FieldStore(box_t, 1, task_t));
+                    let zero = self.const_int(0);
+                    self.emit(Inst::FieldStore(box_t, 2, zero));
+                    return (box_t, ty);
                 }
                 "append_file" => {
                     let a = self.expr_borrowed(&args[0]).0;

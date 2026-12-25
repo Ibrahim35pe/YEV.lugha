@@ -51,6 +51,35 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   وحدات yaml/markdown/template/ini/mqtt/smtp فصارت 70 وحدة
   `std/`، ZIP بـDEFLATE وJPEG وpermessage-deflate. الحالة في
   `docs/AUTO2_WAVE.md`، والتحقق `python3 scripts/check_auto2.py`.
+- موجة التعميق الثانية (أربعة مسارات): TLS 1.3 وتشفير بـYEV،
+  مولّدات كسولة وactors وإلغاء تعاوني، مفكّك JPEG، وLSP أعمق
+  مع إصلاح منسّق ملفات الميتا. الحالة والحدود بصراحة في
+  `docs/DEEPEN2_WAVE.md`.
+- مفكّك JPEG أساسي مكتوب بـYEV في `std/media.yev`: ‏4:4:4/
+  4:2:2/4:2:0، علامات إعادة تشغيل، رمادي وملون وCMYK،
+  موثّق ضد Pillow (أسوأ خطأ 3). الحالة في
+  `docs/JPEG_DECODE.md`، والتحقق
+  `python3 scripts/check_jpeg_decode.py`.
+- موجة TLS/التشفير: وحدات crypto/x509/tls مكتوبة بـYEV نفسها
+  فصارت 73 وحدة `std/` — X25519 وChaCha20-Poly1305 وHKDF
+  بمتجهات RFC، تحقق X.509 كامل، وعميل TLS 1.3
+  (ChaCha20-Poly1305) بتحقق شهادة واسم مضيف إلزامي بلا وضع
+  تخطٍّ، مختبَر ضد `openssl s_server` محليًا. الحالة والحدود
+  في `docs/TLS_WAVE.md`، والتحقق `python3 scripts/check_tls.py`.
+- موجة تعميق اللغة: مولّدات كسولة `lazy generator fn` ترجع
+  `Generator<T>` (لا نهائية مع `take`، تنظيف مضمون عند `break`،
+  `yield from`)، و`actor` بصندوق بريد مكتوب الأنواع (tell/ask/
+  stop رشيق/حالة نهائية)، وإلغاء تعاوني `CancelToken` مع
+  قنوات/نوم/spawn قابلة للإلغاء. الحالة والحدود بصراحة في
+  `docs/LANG_WAVE.md`، والتحقق `python3 scripts/check_lang_wave.py`
+  (60 فحصًا).
+- موجة الأدوات: LSP أعمق (document symbols وreferences وrename
+  وتنسيق وsemantic tokens وworkspace symbols)، والمنسّق يرفض
+  ملفات الميتا (`@derive`/macros/انعكاس/وسائط مسماة/قيم
+  افتراضية) بدل طباعة توسيع لا يُعاد تحليله، مع مسح ثبات
+  وتنسيق على كل ملفات `.yev` الـ200. الحالة في
+  `docs/TOOLS_WAVE.md`، والتحقق
+  `python3 tests/tools_wave/run_all.py`.
 - `yevc check|emit-yir|emit-asm <file.yev>` و`yevc build <file.yev> -o <output>` ينتج ملفًا تنفيذيًا ثابتًا x86-64 Linux بمجمّع ورابط YEV، بلا libc ولا أدوات لغة أخرى في مسار البناء (`--linker=cc` مسار انتقالي اختياري).
 
 ## وثائق M0

@@ -204,6 +204,16 @@ pub fn task_type_of(inner: &Type) -> Type {
     Type::Named(encoded)
 }
 
+/// `Generator<inner>` type (a lazy generator handle), registering
+/// the generic instance. Usable from read-only guessing code;
+/// `Checker::generator_type` also registers the hidden struct
+/// entry describing the box layout.
+pub fn generator_type_of(inner: &Type) -> Type {
+    let encoded = format!("Generator${}", type_code(inner));
+    register_generic_instance(&encoded, "Generator", std::slice::from_ref(inner));
+    Type::Named(encoded)
+}
+
 #[derive(Clone, Debug)]
 pub struct StructInfo {
     pub fields: Vec<(String, Type)>,
@@ -397,6 +407,20 @@ impl Checker {
                     // so a second join is a use-after-move.
                     if name.starts_with("Task$") {
                         return false;
+                    }
+                    // A Generator handle owns its producer task:
+                    // not Copy, so `take`/`collect`/for-each move
+                    // it and a second consumer is a use-after-move.
+                    // (`next`/`close` borrow it mutably instead.)
+                    if name.starts_with("Generator$") {
+                        return false;
+                    }
+                    // A CancelToken is a shared, internally
+                    // synchronized flag (backed by a channel that
+                    // is only ever closed): copying it shares the
+                    // same cancellation state, like Channel.
+                    if name == "CancelToken" {
+                        continue;
                     }
                     // A Channel handle is a shared, internally
                     // synchronized MPMC endpoint: copying it shares
@@ -615,10 +639,21 @@ impl Checker {
             "Float" => Type::Float,
             "String" => Type::Str,
             "Unit" => Type::Unit,
+            "CancelToken" => self.cancel_token_type(),
+            "Generator" => {
+                self.err(
+                    span,
+                    "E102",
+                    "`Generator` needs a type argument, e.g. `Generator<Int>`",
+                );
+                Type::Error
+            }
             "Self" => match self.current_impl.clone() {
                 Some(owner) if owner == "Self" => Type::Param("Self".to_string()),
                 Some(owner) => {
-                    if owner == "Channel" || owner == "Task" {
+                    if owner == "CancelToken" {
+                        self.cancel_token_type()
+                    } else if owner == "Channel" || owner == "Task" || owner == "Generator" {
                         // `Self` inside `impl Channel` is `Channel<T>`.
                         self.instantiate_named(&owner, &[Type::Param("T".to_string())], span)
                     } else if owner == "List" {
@@ -728,6 +763,50 @@ impl Checker {
         }
     }
 
+    /// The `Generator<T>` type for element type `elem`. The value
+    /// is a heap box with three hidden slots: the producer's
+    /// `Channel<T>` (capacity 1), the producer `Task<Unit>`, and a
+    /// closed/joined flag. The `$`-field names cannot be written
+    /// in user code, so the layout is not user-visible.
+    pub fn generator_type(&mut self, elem: &Type) -> Type {
+        let ty = generator_type_of(elem);
+        if let Type::Named(encoded) = &ty {
+            let channel = self.channel_type(elem);
+            let task = self.task_type(&Type::Unit);
+            self.structs.entry(encoded.clone()).or_insert(StructInfo {
+                fields: vec![
+                    ("$channel".to_string(), channel),
+                    ("$task".to_string(), task),
+                    ("$closed".to_string(), Type::Int),
+                ],
+            });
+        }
+        ty
+    }
+
+    /// Element type of a `Generator<T>` named type, if it is one.
+    pub fn generator_elem(name: &str) -> Option<Type> {
+        if !name.starts_with("Generator$") {
+            return None;
+        }
+        match generic_instance(name) {
+            Some((base, tys)) if base == "Generator" && tys.len() == 1 => Some(tys[0].clone()),
+            _ => None,
+        }
+    }
+
+    /// The `CancelToken` type: a shared cooperative-cancellation
+    /// flag. The value is a direct pointer to a runtime channel
+    /// that is only ever closed (`cancel` closes it,
+    /// `is_cancelled` reads the closed flag); the empty struct
+    /// entry only marks the name as a known named type.
+    pub fn cancel_token_type(&mut self) -> Type {
+        self.structs
+            .entry("CancelToken".to_string())
+            .or_insert(StructInfo { fields: Vec::new() });
+        Type::Named("CancelToken".to_string())
+    }
+
     /// What a call to a function with this signature evaluates to:
     /// `Task<ret>` for async, `ret` otherwise.
     pub fn call_result(&mut self, sig: &FnSig) -> Type {
@@ -814,6 +893,47 @@ impl Checker {
                 fields: vec![("handle".to_string(), Type::Int)],
             });
             return Type::Named(encoded);
+        }
+        if name == "Generator" {
+            if arg_tys.len() != 1 {
+                self.err(
+                    span,
+                    "E102",
+                    format!("`Generator` takes 1 type argument, found {}", arg_tys.len()),
+                );
+                return Type::Error;
+            }
+            // Yielded values travel through the producer channel,
+            // so the element rules are the channel rules.
+            if self.contains_ref(&arg_tys[0]) {
+                self.err(
+                    span,
+                    "E203",
+                    format!(
+                        "`Generator<{}>` cannot yield a borrowed value; yielded values move from the producer thread to the consumer",
+                        arg_tys[0].display()
+                    ),
+                );
+            }
+            if arg_tys[0] == Type::Never {
+                self.err(
+                    span,
+                    "E102",
+                    "`Generator<Never>` is not a usable generator type",
+                );
+            }
+            return self.generator_type(&arg_tys[0]);
+        }
+        if name == "CancelToken" {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "`CancelToken` takes no type arguments, found {}",
+                    arg_tys.len()
+                ),
+            );
+            return Type::Error;
         }
         let encoded = format!(
             "{}${}",
@@ -962,6 +1082,7 @@ impl Checker {
                 "Float" => Some(Type::Float),
                 "String" => Some(Type::Str),
                 "Unit" => Some(Type::Unit),
+                "CancelToken" => Some(Type::Named("CancelToken".to_string())),
                 "Self" => self.current_impl.as_ref().and_then(|owner| {
                     if owner == "Self" {
                         Some(Type::Param("Self".into()))
@@ -1035,7 +1156,9 @@ impl Checker {
                 for a in args {
                     arg_tys.push(self.resolve_type_clone_params(a, extra_params)?);
                 }
-                if (name == "Task" || name == "Channel") && arg_tys.len() == 1 {
+                if (name == "Task" || name == "Channel" || name == "Generator")
+                    && arg_tys.len() == 1
+                {
                     let encoded = format!("{}${}", name, type_code(&arg_tys[0]));
                     register_generic_instance(&encoded, name, &arg_tys);
                     return Some(Type::Named(encoded));
@@ -1257,7 +1380,7 @@ impl Checker {
                     }
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" => Some(Type::Str),
+                        | "tcp_recv" | "os_random" => Some(Type::Str),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
@@ -1280,6 +1403,21 @@ impl Checker {
                                 _ => None,
                             }
                         }
+                        "cancel_token" => Some(Type::Named("CancelToken".to_string())),
+                        "sleep_cancellable" => Some(Type::Bool),
+                        "spawn_cancellable" => {
+                            let t = self.guess_type(args.get(1)?)?;
+                            match t {
+                                Type::Fn(false, _, ret) => Some(task_type_of(&Type::Option(ret))),
+                                _ => None,
+                            }
+                        }
+                        "$generator_new" => match self.guess_type(args.first()?)?.deref() {
+                            Type::Named(name) => {
+                                Self::channel_elem(&name).map(|elem| generator_type_of(&elem))
+                            }
+                            _ => None,
+                        },
                         _ => self.fns.get(name).map(|s| {
                             if s.is_async {
                                 task_type_of(&s.ret)
@@ -1429,6 +1567,31 @@ impl Checker {
             {
                 Some(Type::Int)
             }
+            (Type::Named(name), "send_cancellable") if name.starts_with("Channel$") => {
+                Self::channel_elem(name)
+                    .map(|elem| Type::Result(Box::new(Type::Unit), Box::new(elem)))
+            }
+            (Type::Named(name), "recv_cancellable") if name.starts_with("Channel$") => {
+                Self::channel_elem(name).map(|elem| Type::Option(Box::new(elem)))
+            }
+            (Type::Named(name), "next") if name.starts_with("Generator$") => {
+                Self::generator_elem(name).map(|elem| Type::Option(Box::new(elem)))
+            }
+            (Type::Named(name), "take") | (Type::Named(name), "collect")
+                if name.starts_with("Generator$") =>
+            {
+                Self::generator_elem(name).map(|elem| Type::List(Box::new(elem)))
+            }
+            (Type::Named(name), "close") | (Type::Named(name), "is_closed")
+                if name.starts_with("Generator$") =>
+            {
+                Some(Type::Bool)
+            }
+            (Type::Named(name), "cancel") | (Type::Named(name), "is_cancelled")
+                if name == "CancelToken" =>
+            {
+                Some(Type::Bool)
+            }
             (Type::List(elem), "pop")
             | (Type::List(elem), "get")
             | (Type::List(elem), "remove") => Some(Type::Option(elem.clone())),
@@ -1453,8 +1616,20 @@ impl Checker {
 
     pub fn check_program(&mut self, prog: &Program) -> Vec<Diagnostic> {
         const RESERVED_TYPES: &[&str] = &[
-            "Int", "Float", "Bool", "String", "Unit", "Option", "Result", "List", "Task",
-            "Channel", "Self", "Never",
+            "Int",
+            "Float",
+            "Bool",
+            "String",
+            "Unit",
+            "Option",
+            "Result",
+            "List",
+            "Task",
+            "Channel",
+            "Self",
+            "Never",
+            "Generator",
+            "CancelToken",
         ];
         const BUILTINS: &[&str] = &[
             "print",
@@ -1485,8 +1660,12 @@ impl Checker {
             "sleep_ms",
             "char_string",
             "byte_string",
+            "os_random",
             "spawn",
             "channel",
+            "cancel_token",
+            "sleep_cancellable",
+            "spawn_cancellable",
         ];
         // Chapter 14 annotation records (synthetic `$meta$…`
         // constants emitted by the parser; they travel with imports,
@@ -1811,6 +1990,7 @@ impl Checker {
     fn impl_type_params(&self, type_name: &str) -> Vec<(String, Option<String>)> {
         if type_name == "Channel"
             || type_name == "Task"
+            || type_name == "Generator"
             || type_name == "List"
             || type_name == "Option"
         {
@@ -1926,8 +2106,20 @@ impl Checker {
 
     fn check_impl_decl(&mut self, im: &ImplDecl) {
         const BUILTIN_OWNERS: &[&str] = &[
-            "String", "Int", "Float", "Bool", "List", "Option", "Result", "Tuple", "Fn", "Unit",
-            "Task", "Channel",
+            "String",
+            "Int",
+            "Float",
+            "Bool",
+            "List",
+            "Option",
+            "Result",
+            "Tuple",
+            "Fn",
+            "Unit",
+            "Task",
+            "Channel",
+            "Generator",
+            "CancelToken",
         ];
         let known_type = BUILTIN_OWNERS.contains(&im.type_name.as_str())
             || self.structs.contains_key(&im.type_name)
@@ -2025,11 +2217,18 @@ impl Checker {
                         | "try_send"
                         | "recv"
                         | "try_recv"
+                        | "send_cancellable"
+                        | "recv_cancellable"
                         | "close"
                         | "is_closed"
                         | "len"
                         | "capacity"
                 ),
+                "Generator" => matches!(
+                    m.name.as_str(),
+                    "next" | "take" | "collect" | "close" | "is_closed"
+                ),
+                "CancelToken" => matches!(m.name.as_str(), "cancel" | "is_cancelled"),
                 _ => false,
             };
             if builtin_collision {
@@ -2634,14 +2833,28 @@ impl Checker {
 
     fn block_always_returns(&self, block: &Block) -> bool {
         block.stmts.iter().any(|s| self.stmt_always_returns(s))
-            || matches!(
-                block.tail.as_ref().map(|t| &t.kind),
-                Some(ExprKind::Match(_, arms))
-                    if arms.iter().all(|a| match &a.body {
-                        ArmBody::Block(b) => self.block_always_returns(b),
-                        ArmBody::Expr(_) => false,
-                    })
-            )
+            || block
+                .tail
+                .as_ref()
+                .is_some_and(|t| self.expr_always_returns(t))
+    }
+
+    /// An expression that never falls through: `panic(...)` /
+    /// `exit(...)` (type `Never`), a `match` whose every arm
+    /// diverges, or a block that always returns.
+    fn expr_always_returns(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call(callee, _) => matches!(
+                &callee.kind,
+                ExprKind::Name(name) if name == "panic" || name == "exit"
+            ),
+            ExprKind::Match(_, arms) => arms.iter().all(|a| match &a.body {
+                ArmBody::Block(b) => self.block_always_returns(b),
+                ArmBody::Expr(e) => self.expr_always_returns(e),
+            }),
+            ExprKind::Block(b) => self.block_always_returns(b),
+            _ => false,
+        }
     }
 
     fn stmt_always_returns(&self, stmt: &Stmt) -> bool {
@@ -2657,13 +2870,7 @@ impl Checker {
                         None => false,
                     }
             }
-            Stmt::Expr(e) => match &e.kind {
-                ExprKind::Match(_, arms) => arms.iter().all(|a| match &a.body {
-                    ArmBody::Block(b) => self.block_always_returns(b),
-                    ArmBody::Expr(_) => false,
-                }),
-                _ => false,
-            },
+            Stmt::Expr(e) => self.expr_always_returns(e),
             _ => false,
         }
     }
@@ -3615,10 +3822,15 @@ impl Checker {
                 label,
             } => {
                 let it = self.check_expr_borrowed(iter);
+                let generator_elem = match it.deref() {
+                    Type::Named(ref n) => Self::generator_elem(n),
+                    _ => None,
+                };
                 let elem = match it.deref() {
                     Type::List(e) => *e,
                     Type::Str => Type::Int,
                     Type::Error => Type::Error,
+                    _ if generator_elem.is_some() => generator_elem.clone().unwrap(),
                     other => {
                         self.err(
                             *span,
@@ -3628,7 +3840,45 @@ impl Checker {
                         Type::Error
                     }
                 };
-                let is_task = matches!(&elem, Type::Named(n) if n.starts_with("Task$"));
+                if generator_elem.is_some() {
+                    // Iterating a lazy generator consumes it: the
+                    // loop drives `next()` to exhaustion, or
+                    // closes and joins the producer on an early
+                    // `break`/`return`. Elements are owned values
+                    // fresh from `next()`, so they need not be Copy.
+                    if matches!(it, Type::Ref(_, _)) {
+                        self.err(
+                            *span,
+                            "E202",
+                            "cannot iterate a generator through a borrowed value; iterate the owned generator (or drive it with `next()` through `&mut`)",
+                        );
+                    }
+                    if let Some(root) = root_name(iter) {
+                        if let Some(v) = self.lookup(&root) {
+                            if v.captured {
+                                self.err(
+                                    *span,
+                                    "E201",
+                                    format!(
+                                        "cannot move captured generator `{root}` out of a closure"
+                                    ),
+                                );
+                            }
+                            if self.active_borrows().contains_key(&root) {
+                                self.err(
+                                    *span,
+                                    "E202",
+                                    format!("cannot iterate `{root}` while it is borrowed"),
+                                );
+                            }
+                        }
+                        if let Some(v) = self.lookup_mut(&root) {
+                            v.moved = true;
+                        }
+                    }
+                }
+                let is_task = generator_elem.is_none()
+                    && matches!(&elem, Type::Named(n) if n.starts_with("Task$"));
                 if is_task {
                     if matches!(it, Type::Ref(_, _)) {
                         self.err(
@@ -3642,8 +3892,8 @@ impl Checker {
                             v.moved = true;
                         }
                     }
-                } else if !self.is_copy(&elem) && elem != Type::Error {
-                    self.err(*span, "E201", "for-each element must be Copy in this version; iterate by index to move elements");
+                } else if generator_elem.is_none() && !self.is_copy(&elem) && elem != Type::Error {
+                    self.err(*span, "E201", "for-each element must be Copy in this version; iterate by index to move elements (a `Generator<T>` yields owned elements and has no such restriction)");
                 }
                 self.loop_depth += 1;
                 self.push_loop_label(label, *span);
@@ -4325,6 +4575,22 @@ impl Checker {
                 }
             }
             ExprKind::StructLit(name, fields) => {
+                if matches!(
+                    name.as_str(),
+                    "Generator" | "CancelToken" | "Channel" | "Task"
+                ) {
+                    self.err(
+                        e.span,
+                        "E102",
+                        format!(
+                            "`{name}` is a builtin handle type and cannot be constructed with a struct literal"
+                        ),
+                    );
+                    for (_, v, _) in fields {
+                        self.check_expr(v, None);
+                    }
+                    return Type::Error;
+                }
                 if name == "$named" {
                     self.err(
                         e.span,
@@ -5898,7 +6164,8 @@ impl Checker {
                     }
                     return Type::Option(Box::new(Type::Str));
                 }
-                "sleep_ms" | "tcp_listen" | "tcp_accept" | "char_string" | "byte_string" => {
+                "sleep_ms" | "tcp_listen" | "tcp_accept" | "char_string" | "byte_string"
+                | "os_random" => {
                     if args.len() != 1 {
                         self.err(span, "E102", format!("`{name}` takes exactly one argument"));
                     }
@@ -5907,7 +6174,8 @@ impl Checker {
                     }
                     return if name == "sleep_ms" {
                         Type::Unit
-                    } else if name == "char_string" || name == "byte_string" {
+                    } else if name == "char_string" || name == "byte_string" || name == "os_random"
+                    {
                         Type::Str
                     } else {
                         Type::Int
@@ -5924,6 +6192,118 @@ impl Checker {
                 }
                 "channel" => {
                     return self.check_channel_ctor(span, None, args, expected);
+                }
+                "cancel_token" => {
+                    if !args.is_empty() {
+                        self.err(span, "E102", "`cancel_token` takes no arguments");
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                    }
+                    return self.cancel_token_type();
+                }
+                "sleep_cancellable" => {
+                    if args.len() != 2 {
+                        self.err(
+                            span,
+                            "E102",
+                            "`sleep_cancellable` takes a `CancelToken` and a millisecond count, e.g. `sleep_cancellable(token, 100)`",
+                        );
+                    }
+                    if let Some(a) = args.first() {
+                        let token = self.cancel_token_type();
+                        self.check_arg(a, &token);
+                    }
+                    if let Some(a) = args.get(1) {
+                        self.check_arg(a, &Type::Int);
+                    }
+                    for arg in args.iter().skip(2) {
+                        self.check_expr(arg, None);
+                    }
+                    return Type::Bool;
+                }
+                "spawn_cancellable" => {
+                    if args.len() != 2 {
+                        self.err(
+                            span,
+                            "E102",
+                            "`spawn_cancellable` takes a `CancelToken` and a closure, e.g. `spawn_cancellable(token, || -> Int { ... })`",
+                        );
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                        return Type::Error;
+                    }
+                    let token = self.cancel_token_type();
+                    self.check_arg(&args[0], &token);
+                    if matches!(
+                        args[1].kind,
+                        ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. }
+                    ) {
+                        self.allow_capture_move = true;
+                    }
+                    let t = self.check_expr(&args[1], None);
+                    self.allow_capture_move = false;
+                    match t {
+                        Type::Fn(true, _, _) => {
+                            self.err(
+                                span,
+                                "E102",
+                                "`spawn_cancellable` takes a plain `fn() -> T` closure; an async closure already returns `Task<T>` when called, so call it directly",
+                            );
+                            return Type::Error;
+                        }
+                        Type::Fn(false, params, ret) if params.is_empty() => {
+                            // `None` from `join()` means the token
+                            // was cancelled before the body started
+                            // or by the time it returned; the body
+                            // stops early by polling the token (or
+                            // `recv_cancellable`/`sleep_cancellable`).
+                            let opt = Type::Option(ret);
+                            return self.task_type(&opt);
+                        }
+                        other => {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "`spawn_cancellable` needs a fn() -> T closure, found {}",
+                                    other.display()
+                                ),
+                            );
+                            return Type::Error;
+                        }
+                    }
+                }
+                "$generator_new" => {
+                    // Synthetic constructor emitted by the parser
+                    // for a `lazy generator fn` wrapper: wraps the
+                    // producer channel and task in a Generator<T>
+                    // box. User code cannot write `$` names.
+                    if args.len() != 2 {
+                        self.err(span, "E102", "internal generator constructor arity");
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                        return Type::Error;
+                    }
+                    let chan_ty = self.check_expr(&args[0], None);
+                    let elem = match chan_ty.deref() {
+                        Type::Named(ref n) => Self::channel_elem(n),
+                        _ => None,
+                    };
+                    let Some(elem) = elem else {
+                        self.err(
+                            span,
+                            "E102",
+                            "internal generator constructor needs a channel",
+                        );
+                        self.check_expr(&args[1], None);
+                        return Type::Error;
+                    };
+                    let task = self.task_type(&Type::Unit);
+                    self.check_arg(&args[1], &task);
+                    return self.generator_type(&elem);
                 }
                 "spawn" => {
                     if args.len() != 1 {
@@ -6385,6 +6765,150 @@ impl Checker {
                     }
                 }
                 Type::Int
+            }
+            // Cancellable channel waits: like `recv`/`send`, but a
+            // cancelled token wakes the wait. `recv_cancellable`
+            // returns `None` on cancellation (as on a closed,
+            // drained channel; check `token.is_cancelled()` to
+            // tell them apart) and `send_cancellable` returns the
+            // value as `Err(value)`. A value that is already
+            // queued / a slot that is already free wins over a
+            // cancellation that races it.
+            (Type::Named(name), "recv_cancellable") if name.starts_with("Channel$") => {
+                let elem = Self::channel_elem(name).unwrap_or(Type::Error);
+                if args.len() != 1 {
+                    self.err(
+                        span,
+                        "E102",
+                        "`recv_cancellable` takes exactly one `CancelToken` argument",
+                    );
+                }
+                for arg in args {
+                    let token = self.cancel_token_type();
+                    self.check_arg(arg, &token);
+                }
+                Type::Option(Box::new(elem))
+            }
+            (Type::Named(name), "send_cancellable") if name.starts_with("Channel$") => {
+                let elem = Self::channel_elem(name).unwrap_or(Type::Error);
+                if args.len() != 2 {
+                    self.err(
+                        span,
+                        "E102",
+                        "`send_cancellable` takes a `CancelToken` and a value, e.g. `ch.send_cancellable(token, value)`",
+                    );
+                }
+                if let Some(a) = args.first() {
+                    let token = self.cancel_token_type();
+                    self.check_arg(a, &token);
+                }
+                if let Some(a) = args.get(1) {
+                    self.check_arg(a, &elem);
+                }
+                for arg in args.iter().skip(2) {
+                    self.check_expr(arg, None);
+                }
+                Type::Result(Box::new(Type::Unit), Box::new(elem))
+            }
+            // Lazy generators: `next`/`close` borrow the handle
+            // mutably (declare it with `var`, or pass `&mut`);
+            // `take`/`collect` consume it like `join` consumes a
+            // task. `close` is idempotent and joins the producer,
+            // so its defers have run when `close` returns.
+            (Type::Named(name), "next") if name.starts_with("Generator$") => {
+                let elem = Self::generator_elem(name).unwrap_or(Type::Error);
+                if !args.is_empty() {
+                    self.err(span, "E102", "`next` takes no arguments");
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                }
+                self.check_mutable_base(span, base, &bt, "call `next` on a generator");
+                Type::Option(Box::new(elem))
+            }
+            (Type::Named(name), "close") if name.starts_with("Generator$") => {
+                if !args.is_empty() {
+                    self.err(span, "E102", "`close` takes no arguments");
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                }
+                self.check_mutable_base(span, base, &bt, "call `close` on a generator");
+                Type::Bool
+            }
+            (Type::Named(name), "is_closed") if name.starts_with("Generator$") => {
+                if !args.is_empty() {
+                    self.err(span, "E102", "`is_closed` takes no arguments");
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                }
+                Type::Bool
+            }
+            (Type::Named(name), "take") | (Type::Named(name), "collect")
+                if name.starts_with("Generator$") =>
+            {
+                let elem = Self::generator_elem(name).unwrap_or(Type::Error);
+                let want = if method == "take" { 1 } else { 0 };
+                if args.len() != want {
+                    self.err(
+                        span,
+                        "E102",
+                        if method == "take" {
+                            "`take` takes exactly one count argument"
+                        } else {
+                            "`collect` takes no arguments"
+                        },
+                    );
+                }
+                for arg in args {
+                    self.check_arg(arg, &Type::Int);
+                }
+                if matches!(bt, Type::Ref(_, _)) {
+                    self.err(
+                        span,
+                        "E202",
+                        format!(
+                            "cannot `{method}` a generator through a borrowed value; `{method}` consumes the generator"
+                        ),
+                    );
+                } else if self.place_property(base).is_none() {
+                    if let Some(root) = root_name(base) {
+                        if let Some(v) = self.lookup(&root) {
+                            if v.captured {
+                                self.err(
+                                    span,
+                                    "E201",
+                                    format!(
+                                        "cannot move captured generator `{root}` out of a closure"
+                                    ),
+                                );
+                            }
+                        }
+                        if self.active_borrows().contains_key(&root) {
+                            self.err(
+                                span,
+                                "E202",
+                                format!("cannot `{method}` `{root}` while it is borrowed"),
+                            );
+                        }
+                        if let Some(v) = self.lookup_mut(&root) {
+                            v.moved = true;
+                        }
+                    }
+                }
+                Type::List(Box::new(elem))
+            }
+            (Type::Named(name), "cancel") | (Type::Named(name), "is_cancelled")
+                if name == "CancelToken" =>
+            {
+                if !args.is_empty() {
+                    self.err(span, "E102", format!("`{method}` takes no arguments"));
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                }
+                Type::Bool
             }
             (Type::Named(name), "join") if name.starts_with("Task$") => {
                 if !args.is_empty() {

@@ -4,8 +4,25 @@
 //! indent, just before the next item/statement that follows it in the
 //! source. A comment trailing the last statement of a block therefore
 //! moves to just before the next top-level item (its text is kept,
-//! its exact position is not). Formatting is idempotent.
+//! its exact position is not). Formatting is idempotent:
+//! `fmt(fmt(x)) == fmt(x)` byte for byte, verified over every
+//! `.yev` file in the repository by `tests/tools_wave/run_all.py`.
+//!
+//! One honest refusal: a file using a metaprogramming form the
+//! parser expands away (annotation/`@derive`, macro, reflection,
+//! named argument, default parameter) is NOT formatted, because
+//! the AST no longer holds the source form and printing the
+//! expansion would emit synthetic `$…` names that do not
+//! re-parse and would drop `@deprecated`/`@must_use` enforcement
+//! and default-parameter signatures. Callers check
+//! `Program::meta_expanded` and report `META_REFUSAL` instead of
+//! destroying the source. Preserving those forms needs source
+//! nodes in the AST, which is future work.
 use crate::ast::*;
+
+/// Why formatting was refused for a metaprogramming file; shared
+/// by `yevc fmt` and LSP `textDocument/formatting`.
+pub const META_REFUSAL: &str = "formatting refused: this file uses a metaprogramming form (annotation/@derive, macro, reflection, named argument, or default parameter) that the parser expands away, so the formatter cannot reproduce the source form; the file was left unchanged";
 
 pub fn format_program(prog: &Program) -> String {
     format_program_with_source(prog, "")
@@ -151,7 +168,7 @@ impl Formatter {
     }
 }
 
-fn ty(t: &TypeExpr) -> String {
+pub(crate) fn ty(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Named(n, _) => n.clone(),
         TypeExpr::Option(inner, _) => format!("Option<{}>", ty(inner)),

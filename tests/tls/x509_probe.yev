@@ -1,0 +1,62 @@
+// X.509 path-validation probe for run_tls.py.
+// Usage: x509_probe <chain_pem> <roots_pem> <hostname> <now_epoch>
+// Prints "X509 OK" (exit 0) or "X509 REJECTED: <reason>" (exit 1).
+// Lets the driver test validity-window rejection at a future
+// time without needing an already-expired certificate.
+import "../../std/x509.yev";
+
+fn parse_int(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn read_pem(path: &String) -> String {
+    return match read_file(path) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+}
+
+fn main() -> Int {
+    if arg_count() < 5 {
+        println("usage: x509_probe <chain> <roots> <host> <epoch>");
+        return 2;
+    }
+    let chain = match x509_parse_pem_all(&read_pem(&arg(1))) {
+        Some(certs) => certs,
+        None => {
+            println("X509 REJECTED: chain PEM does not parse");
+            return 1;
+        }
+    };
+    let roots = match x509_parse_pem_all(&read_pem(&arg(2))) {
+        Some(certs) => certs,
+        None => {
+            println("X509 REJECTED: roots PEM does not parse");
+            return 1;
+        }
+    };
+    let hostname = arg(3);
+    let now_epoch = parse_int(&arg(4));
+    match x509_verify_chain(&chain, &roots, &hostname, now_epoch) {
+        Ok(length) => {
+            print("X509 OK chain=");
+            println(length);
+            return 0;
+        },
+        Err(reason) => {
+            println("X509 REJECTED: " + reason);
+            return 1;
+        }
+    };
+    return 1;
+}

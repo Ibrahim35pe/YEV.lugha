@@ -18,12 +18,20 @@ pub struct Parser {
     /// Positive while parsing a `generator fn` body (reset inside a
     /// closure body, where `yield` is not allowed).
     in_generator: usize,
+    /// True while parsing an `actor` body, where `async`/
+    /// `generator`/contract methods are rejected with an
+    /// actor-specific diagnostic (the handler runs on the actor
+    /// thread; see `parse_actor`).
+    in_actor: bool,
     /// Nesting depth of pattern `let`s whose continuation (the
     /// rest of the block) is still being parsed. Each one nests
     /// a `match` around everything that follows, so this is
     /// capped well below the general depth limit to keep the
     /// checker/lowering/drop recursion on the nested AST safe.
     let_pattern_depth: usize,
+    /// Set when a metaprogramming form is expanded away; see
+    /// `Program::meta_expanded`.
+    meta_expanded: bool,
 }
 
 /// A macro definition: `macro name(a, b) => template;`. The
@@ -79,7 +87,9 @@ impl Parser {
             macros: Vec::new(),
             fn_sigs: std::collections::HashMap::new(),
             in_generator: 0,
+            in_actor: false,
             let_pattern_depth: 0,
+            meta_expanded: false,
         }
     }
 
@@ -189,10 +199,12 @@ impl Parser {
                 self.parse_macro_decl()?;
             } else if *self.peek() == Tok::Class {
                 items.extend(self.parse_class(anns)?);
-            } else if self.at_generator_decl() {
-                let (decl, meta, inner) = self.parse_fn(None, anns, false)?;
+            } else if self.at_actor_decl() {
+                items.extend(self.parse_actor(anns)?);
+            } else if self.at_generator_decl() || self.at_lazy_generator_decl() {
+                let (decl, meta, extra) = self.parse_fn(None, anns, false)?;
                 items.push(Item::Fn(decl));
-                if let Some(inner) = inner {
+                for inner in extra {
                     items.push(Item::Fn(inner));
                 }
                 items.extend(meta);
@@ -201,7 +213,10 @@ impl Parser {
             }
         }
         let items = self.expand_program(items)?;
-        Ok(Program { items })
+        Ok(Program {
+            items,
+            meta_expanded: self.meta_expanded,
+        })
     }
 
     /// `macro` is a contextual keyword: only `macro name(` at item
@@ -221,6 +236,25 @@ impl Parser {
             && matches!(self.peek2(), Tok::Fn | Tok::Async)
     }
 
+    /// `lazy` is contextual: only `lazy generator fn` at
+    /// declaration position starts a lazy generator, so `lazy`
+    /// stays usable as an ordinary identifier everywhere else.
+    fn at_lazy_generator_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "lazy")
+            && matches!(self.peek2(), Tok::Ident(n) if n == "generator")
+            && matches!(self.peek_at(2), Tok::Fn | Tok::Async)
+    }
+
+    /// `actor` is contextual: only `actor Name { ... }` (or the
+    /// rejected generic form `actor Name<...> { ... }`) at item
+    /// position starts an actor declaration, so `actor` stays
+    /// usable as an ordinary identifier everywhere else.
+    fn at_actor_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "actor")
+            && matches!(self.peek2(), Tok::Ident(_))
+            && matches!(self.peek_at(2), Tok::LBrace | Tok::Lt)
+    }
+
     /// `get`/`set` are contextual inside `impl`/`class`:
     /// `get name -> T { ... }` / `set name(v: T) { ... }` declare
     /// a computed property. A field named `get`/`set` (`get: Int`)
@@ -231,6 +265,7 @@ impl Parser {
     }
 
     fn parse_macro_decl(&mut self) -> PResult<()> {
+        self.meta_expanded = true;
         let span = self.bump().span; // `macro`
         let (name, _) = self.ident()?;
         self.expect(&Tok::LParen, "`(` after macro name")?;
@@ -310,6 +345,9 @@ impl Parser {
             }
             anns.push(Annotation { name, args, span });
         }
+        if !anns.is_empty() {
+            self.meta_expanded = true;
+        }
         Ok(anns)
     }
 
@@ -325,12 +363,13 @@ impl Parser {
         let mut extra = Vec::new();
         while *self.peek() != Tok::RBrace {
             let manns = self.parse_annotations()?;
-            if matches!(self.peek(), Tok::Fn | Tok::Async) || self.at_generator_decl() {
-                let (method, meta, inner) = self.parse_fn(Some(&name), manns, false)?;
+            if matches!(self.peek(), Tok::Fn | Tok::Async)
+                || self.at_generator_decl()
+                || self.at_lazy_generator_decl()
+            {
+                let (method, meta, extra_methods) = self.parse_fn(Some(&name), manns, false)?;
                 methods.push(method);
-                if let Some(inner) = inner {
-                    methods.push(inner);
-                }
+                methods.extend(extra_methods);
                 extra.extend(meta);
             } else if self.at_property_decl() {
                 let (method, meta) = self.parse_property(&name, manns)?;
@@ -369,6 +408,713 @@ impl Parser {
         Ok(items)
     }
 
+    /// `actor Name { fields..., fn methods... }` declares an actor:
+    /// a state value confined to its own OS thread, reached only
+    /// through a typed mailbox. It desugars here into ordinary
+    /// items, so the checker/YIR/codegen see plain code:
+    ///
+    /// - `$Name$State`: struct holding the fields; the written
+    ///   methods become its impl, so `self` in a handler is the
+    ///   state and `self.other()` is a direct synchronous call on
+    ///   the actor thread (never a mailbox round-trip, so a handler
+    ///   cannot deadlock asking itself).
+    /// - `$Name$Msg`: enum with one variant per method carrying
+    ///   the argument values (plus a reply `Channel<T>` for ask
+    ///   methods), and a dummy variant so a methodless actor still
+    ///   has a non-empty message type.
+    /// - `Name`: the handle struct, one hidden field
+    ///   `$mailbox: Channel<$Name$Msg>`. It is Copy like a channel
+    ///   handle: copies share the same mailbox, like an actor
+    ///   reference. Its impl carries one method per handler plus
+    ///   `stop`/`is_stopped`/`mailbox_len`/`mailbox_capacity` and
+    ///   the associated `spawn`.
+    /// - `$Name$run(state, mailbox) -> $Name$State`: the actor
+    ///   loop. Messages are handled one at a time, in mailbox
+    ///   (enqueue) order. Closing the mailbox (`stop`) is
+    ///   graceful: queued messages are still handled, then the
+    ///   loop returns the final state, which `spawn`'s
+    ///   `Task<$Name$State>` yields on `join`.
+    ///
+    /// A handler returning `Unit` is a tell: the handle method
+    /// returns `Bool` (`true` = enqueued, blocking while the
+    /// bounded mailbox is full; `false` = actor already stopped,
+    /// payload dropped). A handler returning `T` is an ask: the
+    /// handle method returns `T`, blocking for the reply; asking a
+    /// stopped actor panics, because the declared return type has
+    /// no room for "no answer". There is no supervision/restart,
+    /// and a handler that blocks forever blocks the actor (and
+    /// `join`): `stop` drains, it does not preempt.
+    fn parse_actor(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        reject_annotations(&anns, "an `actor` declaration")?;
+        let span = self.bump().span; // `actor`
+        let (name, _) = self.ident()?;
+        if *self.peek() == Tok::Lt {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                format!(
+                    "generic actors are not supported yet: write `actor {name} {{ ... }}` with concrete field types"
+                ),
+            ));
+        }
+        self.expect(&Tok::LBrace, "`{` after actor name")?;
+        let state_name = format!("${name}$State");
+        let msg_name = format!("${name}$Msg");
+        let run_name = format!("${name}$run");
+        let mut fields: Vec<(String, TypeExpr, Span)> = Vec::new();
+        let mut methods: Vec<FnDecl> = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let manns = self.parse_annotations()?;
+            if matches!(self.peek(), Tok::Fn | Tok::Async)
+                || self.at_generator_decl()
+                || self.at_lazy_generator_decl()
+            {
+                if !manns.is_empty() {
+                    return Err(Diagnostic::new(
+                        manns[0].span,
+                        "E205",
+                        "annotations are not supported on actor methods",
+                    ));
+                }
+                let saved_actor = self.in_actor;
+                self.in_actor = true;
+                let parsed = self.parse_fn(Some(&state_name), Vec::new(), false);
+                self.in_actor = saved_actor;
+                let (method, _meta, extra_methods) = parsed?;
+                methods.push(method);
+                methods.extend(extra_methods);
+            } else if self.at_property_decl() {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "E002",
+                    "an actor cannot declare a computed property (`get`/`set`); write a handler method instead",
+                ));
+            } else {
+                if !manns.is_empty() {
+                    return Err(Diagnostic::new(
+                        manns[0].span,
+                        "E205",
+                        "annotations are not supported on actor fields",
+                    ));
+                }
+                let (fname, fspan) = self.ident()?;
+                self.expect(&Tok::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                fields.push((fname, ty, fspan));
+                self.eat(&Tok::Comma);
+            }
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+
+        // ---- validate fields and handlers ----
+        for (i, (fname, _, fspan)) in fields.iter().enumerate() {
+            if fname == "self" {
+                return Err(Diagnostic::new(
+                    *fspan,
+                    "E002",
+                    "an actor field cannot be named `self`",
+                ));
+            }
+            if fields[..i].iter().any(|(n, _, _)| n == fname) {
+                return Err(Diagnostic::new(
+                    *fspan,
+                    "E002",
+                    format!("duplicate field `{fname}` in actor `{name}`"),
+                ));
+            }
+        }
+        const RESERVED: &[&str] = &[
+            "spawn",
+            "stop",
+            "is_stopped",
+            "mailbox_len",
+            "mailbox_capacity",
+        ];
+        for (i, method) in methods.iter().enumerate() {
+            if RESERVED.contains(&method.name.as_str()) {
+                return Err(Diagnostic::new(
+                    method.span,
+                    "E002",
+                    format!(
+                        "`{}` is generated for every actor handle; rename this handler",
+                        method.name
+                    ),
+                ));
+            }
+            if methods[..i].iter().any(|m| m.name == method.name) {
+                return Err(Diagnostic::new(
+                    method.span,
+                    "E002",
+                    format!("duplicate method `{}` in actor `{name}`", method.name),
+                ));
+            }
+            if !method.type_params.is_empty() {
+                return Err(Diagnostic::new(
+                    method.span,
+                    "E002",
+                    "generic actor methods are not supported; the mailbox message type must be concrete",
+                ));
+            }
+            let receiver_ok = matches!(
+                method.params.first(),
+                Some((pname, TypeExpr::Ref(_, inner, _), _))
+                    if pname == "self"
+                        && matches!(&**inner, TypeExpr::Named(n, _) if n == "Self")
+            );
+            if !receiver_ok {
+                return Err(Diagnostic::new(
+                    method.span,
+                    "E002",
+                    format!(
+                        "actor method `{}` must take `self: &Self` (read state) or `self: &mut Self` (mutate state) as its first parameter",
+                        method.name
+                    ),
+                ));
+            }
+            for (pname, pty, pspan) in &method.params[1..] {
+                if matches!(pty, TypeExpr::Ref(..)) {
+                    return Err(Diagnostic::new(
+                        *pspan,
+                        "E002",
+                        format!(
+                            "actor method parameter `{pname}` cannot be a reference: the message crosses to the actor thread, so pass an owned value"
+                        ),
+                    ));
+                }
+            }
+            if matches!(&method.ret, TypeExpr::Named(n, _) if n == "Never") {
+                return Err(Diagnostic::new(
+                    method.span,
+                    "E002",
+                    format!(
+                        "actor method `{}` cannot return `Never`: a handler replies with its return value (use `Unit` for a tell message)",
+                        method.name
+                    ),
+                ));
+            }
+        }
+        let is_tell = |m: &FnDecl| matches!(&m.ret, TypeExpr::Named(n, _) if n == "Unit");
+
+        // ---- message enum ----
+        let mut variants: Vec<(String, Vec<TypeExpr>, Span)> =
+            vec![("$actor$noop".to_string(), Vec::new(), span)];
+        for method in &methods {
+            let mut payload: Vec<TypeExpr> = method.params[1..]
+                .iter()
+                .map(|(_, ty, _)| ty.clone())
+                .collect();
+            if !is_tell(method) {
+                payload.push(TypeExpr::Generic(
+                    "Channel".to_string(),
+                    vec![method.ret.clone()],
+                    span,
+                ));
+            }
+            variants.push((format!("$msg${}", method.name), payload, method.span));
+        }
+
+        // ---- handle methods ----
+        let self_ref = |span: Span| {
+            (
+                "self".to_string(),
+                TypeExpr::Ref(false, Box::new(named_ty("Self", span)), span),
+                span,
+            )
+        };
+        let mailbox = |span: Span| field_ex(name_ex("self", span), "$mailbox", span);
+        let mut handle_methods: Vec<FnDecl> = Vec::new();
+        for method in &methods {
+            let mspan = method.span;
+            let mut params = vec![self_ref(mspan)];
+            params.extend(method.params[1..].iter().cloned());
+            let mut msg_args: Vec<Expr> = method.params[1..]
+                .iter()
+                .map(|(pname, _, pspan)| name_ex(pname, *pspan))
+                .collect();
+            let variant = format!("$msg${}", method.name);
+            let msg_expr = |args: Vec<Expr>| {
+                call_ex(
+                    ex(
+                        ExprKind::Qualified(vec![msg_name.clone(), variant.clone()]),
+                        mspan,
+                    ),
+                    args,
+                    mspan,
+                )
+            };
+            if is_tell(method) {
+                let body = Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(ex(
+                        ExprKind::Match(
+                            Box::new(method_ex(
+                                mailbox(mspan),
+                                "send",
+                                vec![msg_expr(msg_args)],
+                                mspan,
+                            )),
+                            vec![
+                                Arm {
+                                    pattern: Pattern::Variant(
+                                        "Ok".to_string(),
+                                        vec!["$sent".to_string()],
+                                    ),
+                                    guard: None,
+                                    body: ArmBody::Expr(ex(ExprKind::Bool(true), mspan)),
+                                    span: mspan,
+                                },
+                                Arm {
+                                    pattern: Pattern::Variant(
+                                        "Err".to_string(),
+                                        vec!["$rejected".to_string()],
+                                    ),
+                                    guard: None,
+                                    body: ArmBody::Expr(ex(ExprKind::Bool(false), mspan)),
+                                    span: mspan,
+                                },
+                            ],
+                        ),
+                        mspan,
+                    ))),
+                    span: mspan,
+                };
+                handle_methods.push(FnDecl {
+                    name: method.name.clone(),
+                    is_async: false,
+                    span: mspan,
+                    type_params: Vec::new(),
+                    params,
+                    ret: named_ty("Bool", mspan),
+                    body,
+                });
+            } else {
+                msg_args.push(name_ex("$reply", mspan));
+                let stopped = format!("actor `{name}` stopped before answering `{}`", method.name);
+                let panic_stmt = |span: Span| {
+                    Stmt::Expr(call_ex(
+                        name_ex("panic", span),
+                        vec![ex(
+                            ExprKind::Unary(UnOp::Ref, Box::new(str_ex(&stopped, span))),
+                            span,
+                        )],
+                        span,
+                    ))
+                };
+                let body = Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "$reply".to_string(),
+                            span: mspan,
+                            mutable: false,
+                            ty: Some(TypeExpr::Generic(
+                                "Channel".to_string(),
+                                vec![method.ret.clone()],
+                                mspan,
+                            )),
+                            value: call_ex(
+                                name_ex("channel", mspan),
+                                vec![ex(ExprKind::Int(1), mspan)],
+                                mspan,
+                            ),
+                        },
+                        Stmt::Expr(ex(
+                            ExprKind::Match(
+                                Box::new(method_ex(
+                                    mailbox(mspan),
+                                    "send",
+                                    vec![msg_expr(msg_args)],
+                                    mspan,
+                                )),
+                                vec![
+                                    Arm {
+                                        pattern: Pattern::Variant(
+                                            "Ok".to_string(),
+                                            vec!["$sent".to_string()],
+                                        ),
+                                        guard: None,
+                                        body: ArmBody::Block(Block {
+                                            stmts: vec![Stmt::Expr(ex(
+                                                ExprKind::Match(
+                                                    Box::new(method_ex(
+                                                        name_ex("$reply", mspan),
+                                                        "recv",
+                                                        Vec::new(),
+                                                        mspan,
+                                                    )),
+                                                    vec![
+                                                        Arm {
+                                                            pattern: Pattern::Variant(
+                                                                "Some".to_string(),
+                                                                vec!["$value".to_string()],
+                                                            ),
+                                                            guard: None,
+                                                            body: ArmBody::Block(Block {
+                                                                stmts: vec![Stmt::Return(
+                                                                    Some(name_ex("$value", mspan)),
+                                                                    mspan,
+                                                                )],
+                                                                tail: None,
+                                                                span: mspan,
+                                                            }),
+                                                            span: mspan,
+                                                        },
+                                                        Arm {
+                                                            pattern: Pattern::Variant(
+                                                                "None".to_string(),
+                                                                Vec::new(),
+                                                            ),
+                                                            guard: None,
+                                                            body: ArmBody::Block(Block {
+                                                                stmts: vec![panic_stmt(mspan)],
+                                                                tail: None,
+                                                                span: mspan,
+                                                            }),
+                                                            span: mspan,
+                                                        },
+                                                    ],
+                                                ),
+                                                mspan,
+                                            ))],
+                                            tail: None,
+                                            span: mspan,
+                                        }),
+                                        span: mspan,
+                                    },
+                                    Arm {
+                                        pattern: Pattern::Variant(
+                                            "Err".to_string(),
+                                            vec!["$rejected".to_string()],
+                                        ),
+                                        guard: None,
+                                        body: ArmBody::Block(Block {
+                                            stmts: vec![panic_stmt(mspan)],
+                                            tail: None,
+                                            span: mspan,
+                                        }),
+                                        span: mspan,
+                                    },
+                                ],
+                            ),
+                            mspan,
+                        )),
+                        panic_stmt(mspan),
+                    ],
+                    tail: None,
+                    span: mspan,
+                };
+                handle_methods.push(FnDecl {
+                    name: method.name.clone(),
+                    is_async: false,
+                    span: mspan,
+                    type_params: Vec::new(),
+                    params,
+                    ret: method.ret.clone(),
+                    body,
+                });
+            }
+        }
+        // Lifecycle methods on the handle.
+        for (lname, channel_method, ret_name) in [
+            ("stop", "close", "Bool"),
+            ("is_stopped", "is_closed", "Bool"),
+            ("mailbox_len", "len", "Int"),
+            ("mailbox_capacity", "capacity", "Int"),
+        ] {
+            handle_methods.push(FnDecl {
+                name: lname.to_string(),
+                is_async: false,
+                span,
+                type_params: Vec::new(),
+                params: vec![self_ref(span)],
+                ret: named_ty(ret_name, span),
+                body: Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(method_ex(
+                        mailbox(span),
+                        channel_method,
+                        Vec::new(),
+                        span,
+                    ))),
+                    span,
+                },
+            });
+        }
+        // Associated `spawn(capacity, field...) -> (Name, Task<State>)`.
+        let mut spawn_params: Vec<(String, TypeExpr, Span)> =
+            vec![("$capacity".to_string(), named_ty("Int", span), span)];
+        spawn_params.extend(fields.iter().cloned());
+        let state_lit = ex(
+            ExprKind::StructLit(
+                state_name.clone(),
+                fields
+                    .iter()
+                    .map(|(fname, _, fspan)| (fname.clone(), name_ex(fname, *fspan), *fspan))
+                    .collect(),
+            ),
+            span,
+        );
+        handle_methods.push(FnDecl {
+            name: "spawn".to_string(),
+            is_async: false,
+            span,
+            type_params: Vec::new(),
+            params: spawn_params,
+            ret: TypeExpr::Tuple(
+                vec![
+                    named_ty(&name, span),
+                    TypeExpr::Generic("Task".to_string(), vec![named_ty(&state_name, span)], span),
+                ],
+                span,
+            ),
+            body: Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "$mailbox".to_string(),
+                        span,
+                        mutable: false,
+                        ty: Some(TypeExpr::Generic(
+                            "Channel".to_string(),
+                            vec![named_ty(&msg_name, span)],
+                            span,
+                        )),
+                        value: call_ex(
+                            name_ex("channel", span),
+                            vec![name_ex("$capacity", span)],
+                            span,
+                        ),
+                    },
+                    Stmt::Let {
+                        name: "$state".to_string(),
+                        span,
+                        mutable: false,
+                        ty: None,
+                        value: state_lit,
+                    },
+                    Stmt::Let {
+                        name: "$task".to_string(),
+                        span,
+                        mutable: false,
+                        ty: None,
+                        value: call_ex(
+                            name_ex("spawn", span),
+                            vec![ex(
+                                ExprKind::Lambda {
+                                    params: Vec::new(),
+                                    ret: Some(named_ty(&state_name, span)),
+                                    body: Box::new(ex(
+                                        ExprKind::Block(Block {
+                                            stmts: Vec::new(),
+                                            tail: Some(Box::new(call_ex(
+                                                name_ex(&run_name, span),
+                                                vec![
+                                                    name_ex("$state", span),
+                                                    name_ex("$mailbox", span),
+                                                ],
+                                                span,
+                                            ))),
+                                            span,
+                                        }),
+                                        span,
+                                    )),
+                                },
+                                span,
+                            )],
+                            span,
+                        ),
+                    },
+                    Stmt::Return(
+                        Some(ex(
+                            ExprKind::TupleLit(vec![
+                                ex(
+                                    ExprKind::StructLit(
+                                        name.clone(),
+                                        vec![(
+                                            "$mailbox".to_string(),
+                                            name_ex("$mailbox", span),
+                                            span,
+                                        )],
+                                    ),
+                                    span,
+                                ),
+                                name_ex("$task", span),
+                            ]),
+                            span,
+                        )),
+                        span,
+                    ),
+                ],
+                tail: None,
+                span,
+            },
+        });
+
+        // ---- actor loop ----
+        let mut arms: Vec<Arm> = vec![Arm {
+            pattern: Pattern::Variant("$actor$noop".to_string(), Vec::new()),
+            guard: None,
+            body: ArmBody::Block(Block {
+                stmts: Vec::new(),
+                tail: None,
+                span,
+            }),
+            span,
+        }];
+        for method in &methods {
+            let mspan = method.span;
+            let mut bindings: Vec<String> = (0..method.params.len() - 1)
+                .map(|i| format!("$arg{i}"))
+                .collect();
+            let call_args: Vec<Expr> = bindings.iter().map(|b| name_ex(b, mspan)).collect();
+            let handler_call =
+                method_ex(name_ex("$current", mspan), &method.name, call_args, mspan);
+            let arm_stmts = if is_tell(method) {
+                vec![Stmt::Expr(handler_call)]
+            } else {
+                bindings.push("$reply".to_string());
+                vec![Stmt::Expr(method_ex(
+                    name_ex("$reply", mspan),
+                    "send",
+                    vec![handler_call],
+                    mspan,
+                ))]
+            };
+            arms.push(Arm {
+                pattern: Pattern::Variant(format!("$msg${}", method.name), bindings),
+                guard: None,
+                body: ArmBody::Block(Block {
+                    stmts: arm_stmts,
+                    tail: None,
+                    span: mspan,
+                }),
+                span: mspan,
+            });
+        }
+        let run_fn = FnDecl {
+            name: run_name,
+            is_async: false,
+            span,
+            type_params: Vec::new(),
+            params: vec![
+                ("$state".to_string(), named_ty(&state_name, span), span),
+                (
+                    "$mailbox".to_string(),
+                    TypeExpr::Generic("Channel".to_string(), vec![named_ty(&msg_name, span)], span),
+                    span,
+                ),
+            ],
+            ret: named_ty(&state_name, span),
+            body: Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "$current".to_string(),
+                        span,
+                        mutable: true,
+                        ty: None,
+                        value: name_ex("$state", span),
+                    },
+                    Stmt::While {
+                        cond: ex(ExprKind::Bool(true), span),
+                        body: Block {
+                            stmts: vec![Stmt::Expr(ex(
+                                ExprKind::Match(
+                                    Box::new(method_ex(
+                                        name_ex("$mailbox", span),
+                                        "recv",
+                                        Vec::new(),
+                                        span,
+                                    )),
+                                    vec![
+                                        Arm {
+                                            pattern: Pattern::Variant(
+                                                "Some".to_string(),
+                                                vec!["$msg".to_string()],
+                                            ),
+                                            guard: None,
+                                            body: ArmBody::Block(Block {
+                                                stmts: vec![Stmt::Expr(ex(
+                                                    ExprKind::Match(
+                                                        Box::new(name_ex("$msg", span)),
+                                                        arms,
+                                                    ),
+                                                    span,
+                                                ))],
+                                                tail: None,
+                                                span,
+                                            }),
+                                            span,
+                                        },
+                                        Arm {
+                                            pattern: Pattern::Variant(
+                                                "None".to_string(),
+                                                Vec::new(),
+                                            ),
+                                            guard: None,
+                                            body: ArmBody::Block(Block {
+                                                stmts: vec![Stmt::Break(None, span)],
+                                                tail: None,
+                                                span,
+                                            }),
+                                            span,
+                                        },
+                                    ],
+                                ),
+                                span,
+                            ))],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                        label: None,
+                    },
+                ],
+                tail: Some(Box::new(name_ex("$current", span))),
+                span,
+            },
+        };
+
+        Ok(vec![
+            Item::Struct(StructDecl {
+                name: state_name.clone(),
+                span,
+                type_params: Vec::new(),
+                fields,
+            }),
+            Item::Enum(EnumDecl {
+                name: msg_name,
+                span,
+                type_params: Vec::new(),
+                variants,
+            }),
+            Item::Struct(StructDecl {
+                name: name.clone(),
+                span,
+                type_params: Vec::new(),
+                fields: vec![(
+                    "$mailbox".to_string(),
+                    TypeExpr::Generic(
+                        "Channel".to_string(),
+                        vec![named_ty(&format!("${name}$Msg"), span)],
+                        span,
+                    ),
+                    span,
+                )],
+            }),
+            Item::Impl(ImplDecl {
+                type_name: state_name,
+                trait_name: None,
+                span,
+                methods,
+            }),
+            Item::Impl(ImplDecl {
+                type_name: name,
+                trait_name: None,
+                span,
+                methods: handle_methods,
+            }),
+            Item::Fn(run_fn),
+        ])
+    }
+
     fn parse_item(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
         match self.peek() {
             Tok::Import => {
@@ -384,9 +1130,9 @@ impl Parser {
                 }
             }
             Tok::Fn | Tok::Async => {
-                let (decl, meta, inner) = self.parse_fn(None, anns, false)?;
+                let (decl, meta, extra) = self.parse_fn(None, anns, false)?;
                 let mut items = vec![Item::Fn(decl)];
-                if let Some(inner) = inner {
+                for inner in extra {
                     items.push(Item::Fn(inner));
                 }
                 items.extend(meta);
@@ -408,7 +1154,7 @@ impl Parser {
                 Ok(vec![Item::TypeAlias(self.parse_type_alias()?)])
             }
             _ => Err(self.err_expected(
-                "`fn`, `async fn`, `struct`, `enum`, `const`, `impl`, `type`, `macro` or `import`",
+                "`fn`, `async fn`, `generator fn`, `lazy generator fn`, `actor`, `struct`, `enum`, `const`, `impl`, `type`, `macro` or `import`",
             )),
         }
     }
@@ -446,22 +1192,52 @@ impl Parser {
     /// `generator fn f(...) -> T { yield x; }` is rewritten here
     /// into an ordinary function returning `List<T>`: the body
     /// accumulates yielded values eagerly, in order, and `return;`
-    /// finishes early with what was yielded so far. It is NOT a
-    /// lazy iterator: the whole body runs at call time, so an
-    /// infinite generator never returns and side effects all
-    /// happen before the caller sees the first value.
+    /// finishes early with what was yielded so far.
+    ///
+    /// `lazy generator fn f(...) -> T { yield x; }` is rewritten
+    /// into a function returning `Generator<T>` plus a synthetic
+    /// `$lazy$f` producer declaration (the extra declaration in
+    /// the returned vector). The wrapper spawns the producer on
+    /// its own OS thread with a capacity-1 channel; each `yield`
+    /// sends one value and blocks until the consumer takes it
+    /// (or closes the generator, which makes the send fail and
+    /// the producer return, running its `defer`s). It is a real
+    /// pull iterator — an infinite lazy generator works with
+    /// `take(n)` — but it is thread-backed, not a stackless
+    /// coroutine: the producer may run ahead by one buffered
+    /// value and its side effects happen concurrently.
     fn parse_fn(
         &mut self,
         owner: Option<&str>,
         anns: Vec<Annotation>,
         in_trait_impl: bool,
-    ) -> PResult<(FnDecl, Vec<Item>, Option<FnDecl>)> {
+    ) -> PResult<(FnDecl, Vec<Item>, Vec<FnDecl>)> {
+        let is_lazy = if self.at_lazy_generator_decl() {
+            self.bump(); // `lazy`
+            true
+        } else {
+            false
+        };
         let is_generator = if self.at_generator_decl() {
             self.bump(); // `generator`
             true
         } else {
             false
         };
+        if self.in_actor && is_generator {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                "an actor method cannot be a `generator fn` or `lazy generator fn`; the handler runs on the actor thread and replies with its return value",
+            ));
+        }
+        if in_trait_impl && is_lazy {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                "a `lazy generator fn` cannot implement a trait method; declare it as an inherent method or a free function",
+            ));
+        }
         // `async fn name(...) -> T` and the specification form
         // `fn name(...) async -> T` are the same declaration.
         let async_prefix = self.eat(&Tok::Async);
@@ -486,6 +1262,7 @@ impl Parser {
                         ));
                     }
                     seen_default = true;
+                    self.meta_expanded = true;
                     Some(self.parse_expr()?)
                 } else {
                     if seen_default {
@@ -541,14 +1318,58 @@ impl Parser {
             }
         }
         let is_async = async_prefix || async_postfix;
+        if self.in_actor && is_async {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "an actor method cannot be `async fn`; the handler runs on the actor thread and replies with its return value",
+            ));
+        }
         if is_generator && is_async {
             return Err(Diagnostic::new(
                 span,
                 "E002",
-                "`generator async fn` is not supported; a generator runs eagerly and returns `List<T>`",
+                if is_lazy {
+                    "`lazy generator async fn` is not supported; a lazy generator already runs its producer on its own thread and returns `Generator<T>`"
+                } else {
+                    "`generator async fn` is not supported; a generator runs eagerly and returns `List<T>` (write `lazy generator fn` for a pull iterator returning `Generator<T>`)"
+                },
             ));
         }
+        if is_lazy {
+            // The producer thread may outlive the call that created
+            // the generator, so nothing it captures may be borrowed.
+            for (pname, pty, pspan) in &params {
+                if matches!(pty, TypeExpr::Ref(..)) {
+                    return Err(Diagnostic::new(
+                        *pspan,
+                        "E002",
+                        if pname == "self" {
+                            "a `lazy generator fn` method cannot borrow `self` (`&self`/`&mut self`): the producer thread may outlive the call; take `self: Self` by value".to_string()
+                        } else {
+                            format!(
+                                "a `lazy generator fn` parameter cannot be a reference (`{pname}`): the producer thread may outlive the call; pass an owned value"
+                            )
+                        },
+                    ));
+                }
+            }
+        }
         if !requires.is_empty() || !ensures.is_empty() {
+            if self.in_actor {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "contract clauses (`requires`/`ensures`) are not supported on actor methods; check inside the handler body",
+                ));
+            }
+            if is_lazy {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body",
+                ));
+            }
             if is_async {
                 return Err(Diagnostic::new(
                     span,
@@ -578,10 +1399,31 @@ impl Parser {
         let body = self.parse_block();
         self.in_generator = saved_generator;
         let mut body = body?;
-        if is_generator {
+        let mut extra: Vec<FnDecl> = Vec::new();
+        if is_generator && !is_lazy {
             let elem = ret.clone();
             ret = TypeExpr::List(Box::new(elem.clone()), span);
             body = generator_body(body, &elem, span)?;
+        } else if is_lazy {
+            let elem = ret.clone();
+            ret = TypeExpr::Generic("Generator".to_string(), vec![elem.clone()], span);
+            let producer_name = format!("$lazy${name}");
+            let mut producer_params = params.clone();
+            producer_params.push((
+                "$out".to_string(),
+                TypeExpr::Generic("Channel".to_string(), vec![elem.clone()], span),
+                span,
+            ));
+            extra.push(FnDecl {
+                name: producer_name.clone(),
+                is_async: false,
+                span,
+                type_params: type_params.clone(),
+                params: producer_params,
+                ret: named_ty("Unit", span),
+                body: lazy_generator_body(body, span)?,
+            });
+            body = lazy_generator_wrapper(owner, &producer_name, &params, &elem, span);
         }
         if owner.is_none() {
             self.fn_sigs.entry(name.clone()).or_insert(defaults);
@@ -601,7 +1443,7 @@ impl Parser {
             body,
         };
         if requires.is_empty() && ensures.is_empty() {
-            return Ok((decl, meta, None));
+            return Ok((decl, meta, extra));
         }
         let (wrapper, inner) = contract_wrap(
             decl,
@@ -613,7 +1455,8 @@ impl Parser {
             &ret,
             span,
         )?;
-        Ok((wrapper, meta, Some(inner)))
+        extra.push(inner);
+        Ok((wrapper, meta, extra))
     }
 
     /// `get name -> T { ... }` / `set name(v: T) { ... }` inside
@@ -858,12 +1701,10 @@ impl Parser {
                 extra.extend(meta);
                 continue;
             }
-            let (method, meta, inner) =
+            let (method, meta, extra_methods) =
                 self.parse_fn(Some(&type_name), anns, trait_name.is_some())?;
             methods.push(method);
-            if let Some(inner) = inner {
-                methods.push(inner);
-            }
+            methods.extend(extra_methods);
             extra.extend(meta);
         }
         self.expect(&Tok::RBrace, "`}`")?;
@@ -1179,6 +2020,42 @@ impl Parser {
                                 ))
                             }
                         }
+                    }
+                    // `yield from expr;` delegates to another
+                    // generator (or a `List` of Copy elements):
+                    // every value it produces is yielded here, in
+                    // order, and closing this generator closes the
+                    // inner one (the desugared `for` does that).
+                    // `from` is contextual: `yield from;`,
+                    // `yield from + 1;`, `yield from.field;` and
+                    // `yield from(x);` still yield the variable
+                    // named `from`.
+                    if matches!(self.peek(), Tok::Ident(n) if n == "yield")
+                        && matches!(self.peek2(), Tok::Ident(n) if n == "from")
+                        && matches!(self.peek_at(2), Tok::Ident(_) | Tok::LBracket)
+                    {
+                        let sp = self.bump().span; // `yield`
+                        self.bump(); // `from`
+                        let iter = self.parse_expr()?;
+                        self.expect(&Tok::Semi, "`;` after `yield from` expression")?;
+                        stmts.push(Stmt::ForEach {
+                            name: "$yield_from_value".to_string(),
+                            span: sp,
+                            iter,
+                            body: Block {
+                                stmts: vec![Stmt::Expr(Expr {
+                                    kind: ExprKind::Yield(Box::new(name_ex(
+                                        "$yield_from_value",
+                                        sp,
+                                    ))),
+                                    span: sp,
+                                })],
+                                tail: None,
+                                span: sp,
+                            },
+                            label: None,
+                        });
+                        continue;
                     }
                     // `yield expr;` (generator bodies; elsewhere the
                     // checker rejects it as misplaced). `yield` stays
@@ -2204,6 +3081,7 @@ impl Parser {
         if *self.peek() != Tok::RParen {
             loop {
                 if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon {
+                    self.meta_expanded = true;
                     let (aname, aspan) = self.ident()?;
                     self.bump(); // `:`
                     let value = self.parse_expr()?;
@@ -2502,6 +3380,7 @@ impl Parser {
             Tok::Ident(name) => {
                 // macro / reflection invocation: name!(args)
                 if *self.peek2() == Tok::Bang && *self.peek_at(2) == Tok::LParen {
+                    self.meta_expanded = true;
                     self.bump(); // name
                     self.bump(); // !
                     let args = self.parse_call_args()?;
@@ -3327,7 +4206,7 @@ fn generator_body(mut body: Block, elem: &TypeExpr, span: Span) -> PResult<Block
             "a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early",
         ));
     }
-    gen_transform_block(&mut body, false)?;
+    gen_transform_block(&mut body, false, false)?;
     let mut stmts = vec![Stmt::Let {
         name: "$yielded".to_string(),
         span,
@@ -3344,9 +4223,143 @@ fn generator_body(mut body: Block, elem: &TypeExpr, span: Span) -> PResult<Block
     })
 }
 
-fn gen_transform_block(block: &mut Block, in_defer: bool) -> PResult<()> {
+/// Body of a `lazy generator fn` producer (`$lazy$<name>`): the
+/// written body with each `yield` turned into a blocking send on
+/// the `$out` channel. The first statement registers a `defer`
+/// closing `$out`, so the consumer observes exhaustion only after
+/// the producer's own `defer`s have run (defers are LIFO and the
+/// user's are registered later). `return;` finishes early; the
+/// defer still closes the channel.
+fn lazy_generator_body(mut body: Block, span: Span) -> PResult<Block> {
+    if body.tail.is_some() {
+        return Err(Diagnostic::new(
+            span,
+            "E002",
+            "a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early",
+        ));
+    }
+    gen_transform_block(&mut body, false, true)?;
+    let mut stmts = vec![Stmt::Expr(ex(
+        ExprKind::Defer(Block {
+            stmts: vec![Stmt::Expr(method_ex(
+                name_ex("$out", span),
+                "close",
+                Vec::new(),
+                span,
+            ))],
+            tail: None,
+            span,
+        }),
+        span,
+    ))];
+    stmts.extend(body.stmts);
+    Ok(Block {
+        stmts,
+        tail: None,
+        span: body.span,
+    })
+}
+
+/// Wrapper body of a `lazy generator fn`: create the capacity-1
+/// channel, spawn the producer thread, and hand both to the
+/// synthetic `$generator_new` builtin, which packs them into the
+/// `Generator<T>` box the consumer drives with `next()`.
+fn lazy_generator_wrapper(
+    owner: Option<&str>,
+    producer_name: &str,
+    params: &[(String, TypeExpr, Span)],
+    elem: &TypeExpr,
+    span: Span,
+) -> Block {
+    let has_receiver =
+        owner.is_some() && params.first().map(|(n, _, _)| n.as_str()) == Some("self");
+    let mut call_args: Vec<Expr> = params
+        .iter()
+        .skip(if has_receiver { 1 } else { 0 })
+        .map(|(pname, _, pspan)| name_ex(pname, *pspan))
+        .collect();
+    call_args.push(name_ex("$ch", span));
+    let producer_call = if has_receiver {
+        method_ex(name_ex("self", span), producer_name, call_args, span)
+    } else if let Some(owner) = owner {
+        // Associated lazy generator (no receiver): call the
+        // producer through the owner type.
+        ex(
+            ExprKind::Call(
+                Box::new(ex(
+                    ExprKind::Qualified(vec![owner.to_string(), producer_name.to_string()]),
+                    span,
+                )),
+                call_args,
+            ),
+            span,
+        )
+    } else {
+        call_ex(name_ex(producer_name, span), call_args, span)
+    };
+    Block {
+        stmts: vec![
+            Stmt::Let {
+                name: "$ch".to_string(),
+                span,
+                mutable: false,
+                ty: Some(TypeExpr::Generic(
+                    "Channel".to_string(),
+                    vec![elem.clone()],
+                    span,
+                )),
+                value: call_ex(
+                    name_ex("channel", span),
+                    vec![ex(ExprKind::Int(1), span)],
+                    span,
+                ),
+            },
+            Stmt::Let {
+                name: "$task".to_string(),
+                span,
+                mutable: false,
+                ty: Some(TypeExpr::Generic(
+                    "Task".to_string(),
+                    vec![named_ty("Unit", span)],
+                    span,
+                )),
+                value: call_ex(
+                    name_ex("spawn", span),
+                    vec![ex(
+                        ExprKind::Lambda {
+                            params: Vec::new(),
+                            ret: Some(named_ty("Unit", span)),
+                            body: Box::new(ex(
+                                ExprKind::Block(Block {
+                                    stmts: vec![Stmt::Expr(producer_call)],
+                                    tail: None,
+                                    span,
+                                }),
+                                span,
+                            )),
+                        },
+                        span,
+                    )],
+                    span,
+                ),
+            },
+            Stmt::Return(
+                Some(call_ex(
+                    name_ex("$generator_new", span),
+                    vec![name_ex("$ch", span), name_ex("$task", span)],
+                    span,
+                )),
+                span,
+            ),
+        ],
+        tail: None,
+        span,
+    }
+}
+
+fn gen_transform_block(block: &mut Block, in_defer: bool, lazy: bool) -> PResult<()> {
     for stmt in &mut block.stmts {
-        gen_transform_stmt(stmt, in_defer)?;
+        gen_transform_stmt(stmt, in_defer, lazy)?;
     }
     // Statements after an unconditional `return` in the same block
     // are unreachable; dropping them keeps a `yield` after
@@ -3360,12 +4373,12 @@ fn gen_transform_block(block: &mut Block, in_defer: bool) -> PResult<()> {
         block.tail = None;
     }
     if let Some(tail) = &mut block.tail {
-        gen_transform_expr(tail, in_defer)?;
+        gen_transform_expr(tail, in_defer, lazy)?;
     }
     Ok(())
 }
 
-fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool) -> PResult<()> {
+fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()> {
     match stmt {
         Stmt::Expr(e) if matches!(e.kind, ExprKind::Yield(_)) => {
             if in_defer {
@@ -3381,13 +4394,55 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool) -> PResult<()> {
                 _ => unreachable!(),
             };
             let mut value = value;
-            gen_transform_expr(&mut value, in_defer)?;
-            *stmt = Stmt::Expr(method_ex(
-                name_ex("$yielded", span),
-                "push",
-                vec![value],
-                span,
-            ));
+            gen_transform_expr(&mut value, in_defer, lazy)?;
+            if lazy {
+                // `yield v;` in a lazy producer sends one value to
+                // the consumer and blocks until it is taken. If
+                // the consumer closed the generator the send fails
+                // and the producer returns, running its `defer`s;
+                // the rejected value is dropped with the match.
+                *stmt = Stmt::Expr(ex(
+                    ExprKind::Match(
+                        Box::new(method_ex(name_ex("$out", span), "send", vec![value], span)),
+                        vec![
+                            Arm {
+                                pattern: Pattern::Variant(
+                                    "Ok".to_string(),
+                                    vec!["$sent".to_string()],
+                                ),
+                                guard: None,
+                                body: ArmBody::Block(Block {
+                                    stmts: Vec::new(),
+                                    tail: None,
+                                    span,
+                                }),
+                                span,
+                            },
+                            Arm {
+                                pattern: Pattern::Variant(
+                                    "Err".to_string(),
+                                    vec!["$rejected".to_string()],
+                                ),
+                                guard: None,
+                                body: ArmBody::Block(Block {
+                                    stmts: vec![Stmt::Return(None, span)],
+                                    tail: None,
+                                    span,
+                                }),
+                                span,
+                            },
+                        ],
+                    ),
+                    span,
+                ));
+            } else {
+                *stmt = Stmt::Expr(method_ex(
+                    name_ex("$yielded", span),
+                    "push",
+                    vec![value],
+                    span,
+                ));
+            }
             Ok(())
         }
         Stmt::Return(value, span) => {
@@ -3401,50 +4456,52 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool) -> PResult<()> {
                     "a generator cannot `return` a value; use `yield expr;` to produce values and `return;` to finish early",
                 )),
                 None => {
-                    *value = Some(name_ex("$yielded", *span));
+                    if !lazy {
+                        *value = Some(name_ex("$yielded", *span));
+                    }
                     Ok(())
                 }
             }
         }
         Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
-            gen_transform_expr(value, in_defer)
+            gen_transform_expr(value, in_defer, lazy)
         }
         Stmt::Assign { place, value, .. } => {
-            gen_transform_expr(place, in_defer)?;
-            gen_transform_expr(value, in_defer)
+            gen_transform_expr(place, in_defer, lazy)?;
+            gen_transform_expr(value, in_defer, lazy)
         }
         Stmt::If {
             cond, then, els, ..
         } => {
-            gen_transform_expr(cond, in_defer)?;
-            gen_transform_block(then, in_defer)?;
+            gen_transform_expr(cond, in_defer, lazy)?;
+            gen_transform_block(then, in_defer, lazy)?;
             match els {
                 Some(e) => match &mut **e {
-                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer),
-                    StmtOrBlock::If(s) => gen_transform_stmt(s, in_defer),
+                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer, lazy),
+                    StmtOrBlock::If(s) => gen_transform_stmt(s, in_defer, lazy),
                 },
                 None => Ok(()),
             }
         }
         Stmt::While { cond, body, .. } => {
-            gen_transform_expr(cond, in_defer)?;
-            gen_transform_block(body, in_defer)
+            gen_transform_expr(cond, in_defer, lazy)?;
+            gen_transform_block(body, in_defer, lazy)
         }
         Stmt::For { from, to, body, .. } => {
-            gen_transform_expr(from, in_defer)?;
-            gen_transform_expr(to, in_defer)?;
-            gen_transform_block(body, in_defer)
+            gen_transform_expr(from, in_defer, lazy)?;
+            gen_transform_expr(to, in_defer, lazy)?;
+            gen_transform_block(body, in_defer, lazy)
         }
         Stmt::ForEach { iter, body, .. } => {
-            gen_transform_expr(iter, in_defer)?;
-            gen_transform_block(body, in_defer)
+            gen_transform_expr(iter, in_defer, lazy)?;
+            gen_transform_block(body, in_defer, lazy)
         }
-        Stmt::Expr(e) => gen_transform_expr(e, in_defer),
+        Stmt::Expr(e) => gen_transform_expr(e, in_defer, lazy),
         Stmt::Break(_, _) | Stmt::Continue(_, _) => Ok(()),
     }
 }
 
-fn gen_transform_expr(e: &mut Expr, in_defer: bool) -> PResult<()> {
+fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
     match &mut e.kind {
         ExprKind::Yield(_) => Err(Diagnostic::new(
             e.span,
@@ -3454,65 +4511,67 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool) -> PResult<()> {
         // A closure is a new function: `yield` inside it is left
         // for the checker to reject as misplaced.
         ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. } => Ok(()),
-        ExprKind::Defer(block) => gen_transform_block(block, true),
+        ExprKind::Defer(block) => gen_transform_block(block, true, lazy),
         ExprKind::Select(arms) => {
             for arm in arms {
                 match &mut arm.kind {
-                    SelectArmKind::Recv { channel, .. } => gen_transform_expr(channel, in_defer)?,
-                    SelectArmKind::Timeout(ms) => gen_transform_expr(ms, in_defer)?,
+                    SelectArmKind::Recv { channel, .. } => {
+                        gen_transform_expr(channel, in_defer, lazy)?
+                    }
+                    SelectArmKind::Timeout(ms) => gen_transform_expr(ms, in_defer, lazy)?,
                     SelectArmKind::Default => {}
                 }
-                gen_transform_block(&mut arm.body, in_defer)?;
+                gen_transform_block(&mut arm.body, in_defer, lazy)?;
             }
             Ok(())
         }
         ExprKind::Guard { cond, els } => {
-            gen_transform_expr(cond, in_defer)?;
-            gen_transform_block(els, in_defer)
+            gen_transform_expr(cond, in_defer, lazy)?;
+            gen_transform_block(els, in_defer, lazy)
         }
         ExprKind::If(cond, then, els) => {
-            gen_transform_expr(cond, in_defer)?;
-            gen_transform_block(then, in_defer)?;
-            gen_transform_block(els, in_defer)
+            gen_transform_expr(cond, in_defer, lazy)?;
+            gen_transform_block(then, in_defer, lazy)?;
+            gen_transform_block(els, in_defer, lazy)
         }
         ExprKind::Match(scrut, arms) => {
-            gen_transform_expr(scrut, in_defer)?;
+            gen_transform_expr(scrut, in_defer, lazy)?;
             for arm in arms {
                 if let Some(g) = &mut arm.guard {
-                    gen_transform_expr(g, in_defer)?;
+                    gen_transform_expr(g, in_defer, lazy)?;
                 }
                 match &mut arm.body {
-                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer)?,
-                    ArmBody::Block(b) => gen_transform_block(b, in_defer)?,
+                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer, lazy)?,
+                    ArmBody::Block(b) => gen_transform_block(b, in_defer, lazy)?,
                 }
             }
             Ok(())
         }
-        ExprKind::Block(block) => gen_transform_block(block, in_defer),
+        ExprKind::Block(block) => gen_transform_block(block, in_defer, lazy),
         ExprKind::Unary(_, inner)
         | ExprKind::Try(inner)
         | ExprKind::Await(inner)
-        | ExprKind::Field(inner, _) => gen_transform_expr(inner, in_defer),
+        | ExprKind::Field(inner, _) => gen_transform_expr(inner, in_defer, lazy),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            gen_transform_expr(a, in_defer)?;
-            gen_transform_expr(b, in_defer)
+            gen_transform_expr(a, in_defer, lazy)?;
+            gen_transform_expr(b, in_defer, lazy)
         }
         ExprKind::Call(callee, args) => {
-            gen_transform_expr(callee, in_defer)?;
+            gen_transform_expr(callee, in_defer, lazy)?;
             for a in args {
-                gen_transform_expr(a, in_defer)?;
+                gen_transform_expr(a, in_defer, lazy)?;
             }
             Ok(())
         }
         ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
             for a in args {
-                gen_transform_expr(a, in_defer)?;
+                gen_transform_expr(a, in_defer, lazy)?;
             }
             Ok(())
         }
         ExprKind::StructLit(_, fields) => {
             for (_, v, _) in fields {
-                gen_transform_expr(v, in_defer)?;
+                gen_transform_expr(v, in_defer, lazy)?;
             }
             Ok(())
         }
