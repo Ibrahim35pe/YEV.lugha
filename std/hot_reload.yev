@@ -1,0 +1,381 @@
+// YEV hot-reload decision layer (written in YEV): protocol
+// negotiation, change classification, state preservation and
+// failure rollback for development-time hot reload. Codes
+// mirror android/yev_android_logic.h (yev_hr_*).
+//
+// Honest scope and hard rules:
+//   * DEV ONLY. A release build refuses every reload, and the
+//     shipped Android bridge contains no reload transport at
+//     all (compile-time gate YEV_HOT_RELOAD_DEV, default off;
+//     scripts/check_deepen12_android.py asserts its absence
+//     from the APK). Hot reload must never become a code-
+//     delivery channel in a store build.
+//   * The transport is authenticated: loopback, or a paired
+//     token. An unauthenticated bundle is refused even in dev.
+//   * Generations are monotonic. A replayed/older bundle is
+//     stale even if authentic.
+//   * Code/asset changes reload in place; native-bridge/ABI
+//     and manifest/permission changes require restart/reinstall
+//     and are never faked as reloads.
+//   * State is preserved through a versioned, bounded,
+//     checksummed snapshot. A snapshot that fails validation
+//     is discarded whole (cold start), never partially
+//     restored. Breaking state-schema changes are refused.
+//   * After applying, a verify window runs: any crash, or
+//     health not proven by window end, rolls back to the
+//     last-good generation and quarantines the bad one so it
+//     is not retried in a loop.
+
+const HR_PROTOCOL_VERSION: Int = 1;
+
+const HR_CHANGE_CODE: Int = 1;
+const HR_CHANGE_ASSETS: Int = 2;
+const HR_CHANGE_STATE_SCHEMA: Int = 3;
+const HR_CHANGE_NATIVE: Int = 4;
+const HR_CHANGE_MANIFEST: Int = 5;
+
+const HR_APPLY: Int = 0;
+const HR_RESTART_REQUIRED: Int = 1;
+const HR_REFUSE_RELEASE: Int = 2;
+const HR_REFUSE_UNAUTH: Int = 3;
+const HR_REFUSE_STALE: Int = 4;
+const HR_REFUSE_SCHEMA: Int = 5;
+const HR_REFUSE_PROTOCOL: Int = 6;
+
+const HR_KEEP: Int = 0;
+const HR_WAIT: Int = 1;
+const HR_ROLLBACK: Int = 2;
+
+// Schema compatibility of preserved state.
+const HR_SCHEMA_SAME: Int = 0;
+const HR_SCHEMA_ADDITIVE: Int = 1;
+const HR_SCHEMA_BREAKING: Int = 2;
+
+const HR_STATE_MAX_BYTES: Int = 1048576;
+const HR_VERIFY_WINDOW_MS: Int = 10000;
+
+// Session states.
+const HR_SESS_IDLE: Int = 0;
+const HR_SESS_NEGOTIATING: Int = 1;
+const HR_SESS_APPLYING: Int = 2;
+const HR_SESS_VERIFYING: Int = 3;
+const HR_SESS_ROLLED_BACK: Int = 4;
+const HR_SESS_FAILED: Int = 5;
+
+fn hr_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// FNV-1a 32-bit over the snapshot bytes, kept in Int range by
+// masking each step. Integrity against corruption/truncation,
+// not a signature -- authenticity is the transport's job.
+fn hr_checksum(data: &String) -> Int {
+    var hash = 2166136261;
+    var i = 0;
+    while i < data.len() {
+        hash = hash ^ data.byte_at(i);
+        hash = (hash * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return hash;
+}
+
+// Preserved-state snapshot: "HR1|<schema>|<generation>|<body>"
+// with a trailing "#<checksum>" over everything before it.
+// Validation is whole-or-nothing.
+fn hr_snapshot_make(schema_version: Int, generation: Int,
+                    body: &String) -> String {
+    let head = "HR1|" + to_string(schema_version) + "|"
+        + to_string(generation) + "|" + hr_copy(body);
+    return head + "#" + to_string(hr_checksum(&head));
+}
+
+struct HrSnapshot {
+    ok: Bool,
+    schema_version: Int,
+    generation: Int,
+    body: String
+}
+
+fn hr_snapshot_bad() -> HrSnapshot {
+    return HrSnapshot {
+        ok: false,
+        schema_version: 0,
+        generation: 0,
+        body: ""
+    };
+}
+
+fn hr_parse_uint(s: &String, start: Int, end: Int) -> Int {
+    if start >= end {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = start;
+    while i < end {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn hr_snapshot_parse(snapshot: &String) -> HrSnapshot {
+    if snapshot.len() == 0
+        || snapshot.len() > HR_STATE_MAX_BYTES {
+        return hr_snapshot_bad();
+    }
+    // Trailing "#<digits>" checksum.
+    var hash_at = 0 - 1;
+    var i = snapshot.len() - 1;
+    while i >= 0 {
+        if snapshot.byte_at(i) == 35 {
+            hash_at = i;
+            i = 0 - 1;
+        } else {
+            i = i - 1;
+        }
+    }
+    if hash_at <= 0 {
+        return hr_snapshot_bad();
+    }
+    let claimed = hr_parse_uint(snapshot, hash_at + 1,
+                                snapshot.len());
+    if claimed < 0 {
+        return hr_snapshot_bad();
+    }
+    let head = snapshot.slice(0, hash_at);
+    if hr_checksum(&head) != claimed {
+        return hr_snapshot_bad();
+    }
+    // "HR1|<schema>|<generation>|<body>"
+    if head.len() < 8 || head.slice(0, 4) != "HR1|" {
+        return hr_snapshot_bad();
+    }
+    var sep1 = 0 - 1;
+    var sep2 = 0 - 1;
+    var j = 4;
+    while j < head.len() {
+        if head.byte_at(j) == 124 {
+            if sep1 < 0 {
+                sep1 = j;
+            } else if sep2 < 0 {
+                sep2 = j;
+            }
+        }
+        j = j + 1;
+    }
+    if sep1 < 0 || sep2 < 0 {
+        return hr_snapshot_bad();
+    }
+    let schema = hr_parse_uint(&head, 4, sep1);
+    let generation = hr_parse_uint(&head, sep1 + 1, sep2);
+    if schema < 1 || generation < 1 {
+        return hr_snapshot_bad();
+    }
+    return HrSnapshot {
+        ok: true,
+        schema_version: schema,
+        generation: generation,
+        body: head.slice(sep2 + 1, head.len())
+    };
+}
+
+// May preserved state at `snapshot_schema` be restored into
+// code expecting `code_schema`? Same or additive-forward only;
+// a newer snapshot into older code (rollback across a schema
+// bump) is refused -- the app cold-starts on last-good state
+// instead of misreading fields.
+fn hr_schema_compat(snapshot_schema: Int, code_schema: Int)
+                    -> Int {
+    if snapshot_schema == code_schema {
+        return HR_SCHEMA_SAME;
+    }
+    if snapshot_schema < code_schema {
+        return HR_SCHEMA_ADDITIVE;
+    }
+    return HR_SCHEMA_BREAKING;
+}
+
+// The reload decision. Order matters: release gate first (no
+// information leaks about protocol/auth to a store build),
+// then protocol, auth, staleness, restart-class changes,
+// schema.
+fn hr_decide(debug_build: Bool, transport_loopback: Bool,
+             token_ok: Bool, protocol_version: Int,
+             change_kind: Int, schema_compat: Int,
+             generation: Int, current_generation: Int) -> Int {
+    if !debug_build {
+        return HR_REFUSE_RELEASE;
+    }
+    if protocol_version != HR_PROTOCOL_VERSION {
+        return HR_REFUSE_PROTOCOL;
+    }
+    if !transport_loopback && !token_ok {
+        return HR_REFUSE_UNAUTH;
+    }
+    if generation <= current_generation {
+        return HR_REFUSE_STALE;
+    }
+    if change_kind == HR_CHANGE_NATIVE
+        || change_kind == HR_CHANGE_MANIFEST {
+        return HR_RESTART_REQUIRED;
+    }
+    if change_kind == HR_CHANGE_STATE_SCHEMA
+        && schema_compat >= HR_SCHEMA_BREAKING {
+        return HR_REFUSE_SCHEMA;
+    }
+    if change_kind < HR_CHANGE_CODE
+        || change_kind > HR_CHANGE_MANIFEST {
+        return HR_REFUSE_PROTOCOL;
+    }
+    return HR_APPLY;
+}
+
+// Verify-window decision after applying.
+fn hr_verify_decide(crashes: Int, health_ok: Bool,
+                    elapsed_ms: Int, window_ms: Int) -> Int {
+    if crashes > 0 {
+        return HR_ROLLBACK;
+    }
+    if health_ok {
+        return HR_KEEP;
+    }
+    if elapsed_ms >= window_ms {
+        return HR_ROLLBACK;
+    }
+    return HR_WAIT;
+}
+
+struct HrSession {
+    state: Int,
+    current_generation: Int,
+    last_good_generation: Int,
+    pending_generation: Int,
+    quarantined_generation: Int,
+    applied: Int,
+    rollbacks: Int,
+    refused: Int,
+    verify_started_ms: Int,
+    verify_crashes: Int
+}
+
+fn hr_session_new(generation: Int) -> HrSession {
+    return HrSession {
+        state: HR_SESS_IDLE,
+        current_generation: generation,
+        last_good_generation: generation,
+        pending_generation: 0,
+        quarantined_generation: 0,
+        applied: 0,
+        rollbacks: 0,
+        refused: 0,
+        verify_started_ms: 0,
+        verify_crashes: 0
+    };
+}
+
+// Offer a bundle. Returns the hr_decide verdict; on APPLY the
+// session enters VERIFYING (the caller swaps code, restores
+// the preserved snapshot, then reports health/crashes). A
+// quarantined generation is refused as stale forever.
+fn hr_offer(s: &mut HrSession, debug_build: Bool,
+            transport_loopback: Bool, token_ok: Bool,
+            protocol_version: Int, change_kind: Int,
+            schema_compat: Int, generation: Int,
+            now_ms: Int) -> Int {
+    if s.state == HR_SESS_VERIFYING
+        || s.state == HR_SESS_APPLYING {
+        s.refused = s.refused + 1;
+        return HR_REFUSE_PROTOCOL;
+    }
+    if generation == s.quarantined_generation
+        && generation > 0 {
+        s.refused = s.refused + 1;
+        return HR_REFUSE_STALE;
+    }
+    let verdict = hr_decide(debug_build, transport_loopback,
+                            token_ok, protocol_version,
+                            change_kind, schema_compat,
+                            generation,
+                            s.current_generation);
+    if verdict != HR_APPLY {
+        s.refused = s.refused + 1;
+        return verdict;
+    }
+    s.state = HR_SESS_VERIFYING;
+    s.pending_generation = generation;
+    s.verify_started_ms = now_ms;
+    s.verify_crashes = 0;
+    return HR_APPLY;
+}
+
+// Report verify progress. Returns HR_KEEP / HR_WAIT /
+// HR_ROLLBACK and settles the session: KEEP promotes the
+// pending generation to last-good; ROLLBACK restores
+// last-good as current and quarantines the bad generation.
+fn hr_verify(s: &mut HrSession, crashed: Bool,
+             health_ok: Bool, now_ms: Int) -> Int {
+    if s.state != HR_SESS_VERIFYING {
+        return HR_WAIT;
+    }
+    if crashed {
+        s.verify_crashes = s.verify_crashes + 1;
+    }
+    let elapsed = now_ms - s.verify_started_ms;
+    let verdict = hr_verify_decide(s.verify_crashes,
+                                   health_ok, elapsed,
+                                   HR_VERIFY_WINDOW_MS);
+    if verdict == HR_KEEP {
+        s.current_generation = s.pending_generation;
+        s.last_good_generation = s.pending_generation;
+        s.pending_generation = 0;
+        s.applied = s.applied + 1;
+        s.state = HR_SESS_IDLE;
+    } else if verdict == HR_ROLLBACK {
+        s.quarantined_generation = s.pending_generation;
+        s.current_generation = s.last_good_generation;
+        s.pending_generation = 0;
+        s.rollbacks = s.rollbacks + 1;
+        s.state = HR_SESS_ROLLED_BACK;
+    }
+    return verdict;
+}
+
+// Acknowledge a rollback (developer saw the report); the
+// session can accept a fixed, higher generation afterwards.
+fn hr_ack_rollback(s: &mut HrSession) -> Bool {
+    if s.state != HR_SESS_ROLLED_BACK {
+        return false;
+    }
+    s.state = HR_SESS_IDLE;
+    return true;
+}
+
+fn hr_verdict_name(verdict: Int) -> String {
+    if verdict == HR_APPLY {
+        return "apply";
+    }
+    if verdict == HR_RESTART_REQUIRED {
+        return "restart-required";
+    }
+    if verdict == HR_REFUSE_RELEASE {
+        return "refuse-release";
+    }
+    if verdict == HR_REFUSE_UNAUTH {
+        return "refuse-unauthenticated";
+    }
+    if verdict == HR_REFUSE_STALE {
+        return "refuse-stale";
+    }
+    if verdict == HR_REFUSE_SCHEMA {
+        return "refuse-schema";
+    }
+    if verdict == HR_REFUSE_PROTOCOL {
+        return "refuse-protocol";
+    }
+    return "unknown";
+}

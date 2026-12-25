@@ -1,0 +1,682 @@
+// YEV device-adapter decision layer (written in YEV): the
+// platform-independent policy for the camera, location, audio
+// (record/playback) and biometric adapters -- permission flows,
+// capability checks, session state machines, OS error mapping
+// and privacy gates. Codes mirror android/yev_android_logic.h
+// exactly, so the Android bridge and YEV app code decide
+// identically; std/camera.yev, std/location.yev, std/audio.yev
+// and std/biometric.yev remain the per-engine models this layer
+// feeds.
+//
+// Honest scope: no hardware is touched here. The platform
+// adapter supplies facts (hasSystemFeature, checkSelfPermission,
+// SDK level, provider/enrollment state, OS error codes); this
+// layer decides what may be attempted, which permission step
+// comes next, and what an OS error means. In particular:
+//   * a permission is requested only at the moment of need,
+//     with rationale before a re-request, and never again after
+//     denied-forever (system Settings is the only path);
+//   * hardware/SDK absence never triggers a permission prompt;
+//   * a coarse/limited location grant is never upgraded --
+//     precision delivered is capped by the grant;
+//   * background location is requested only after foreground;
+//   * mic/camera capture requires foreground (or a foreground
+//     service of the matching type);
+//   * biometrics: NO raw biometric data exists in this layer
+//     or may reach app code -- the OS prompt returns a verdict
+//     (and optionally a CryptoObject-bound key use), nothing
+//     else. Sensitive operations require STRONG + crypto
+//     binding; a bare verdict is low-risk unlock only.
+//   * manifest declarations are least-privilege: an app
+//     declares exactly the permissions/features of the adapters
+//     it opts into (the reference app opts into none of these).
+
+const ADP_CAMERA: Int = 1;
+const ADP_LOCATION: Int = 2;
+const ADP_AUDIO_RECORD: Int = 3;
+const ADP_BIOMETRIC: Int = 4;
+const ADP_AUDIO_PLAYBACK: Int = 5;
+
+const ADP_LOC_COARSE: Int = 0;
+const ADP_LOC_FINE: Int = 1;
+const ADP_LOC_BACKGROUND: Int = 2;
+
+// Permission states mirror std/mobile.yev MOB_PERM_*.
+const ADP_PERM_UNKNOWN: Int = 0;
+const ADP_PERM_GRANTED: Int = 1;
+const ADP_PERM_DENIED: Int = 2;
+const ADP_PERM_DENIED_FOREVER: Int = 3;
+const ADP_PERM_LIMITED: Int = 4;
+const ADP_PERM_UNAVAILABLE: Int = 5;
+const ADP_PERM_NEEDS_SETTINGS: Int = 6;
+const ADP_PERM_CANCELLED: Int = 7;
+
+// Next permission-flow step.
+const ADP_ACT_READY: Int = 0;
+const ADP_ACT_SHOW_RATIONALE: Int = 1;
+const ADP_ACT_REQUEST: Int = 2;
+const ADP_ACT_OPEN_SETTINGS: Int = 3;
+const ADP_ACT_USE_LIMITED: Int = 4;
+const ADP_ACT_UNAVAILABLE: Int = 5;
+const ADP_ACT_ASK_LATER: Int = 6;
+
+// Capability verdicts.
+const ADP_CAP_READY: Int = 0;
+const ADP_CAP_NO_HARDWARE: Int = 1;
+const ADP_CAP_UNSUPPORTED_SDK: Int = 2;
+const ADP_CAP_OS_DISABLED: Int = 3;
+const ADP_CAP_NEEDS_PERMISSION: Int = 4;
+const ADP_CAP_DENIED_FOREVER: Int = 5;
+const ADP_CAP_LIMITED_READY: Int = 6;
+
+// Unified adapter outcomes (CAM_*/LOC_* numbering where they
+// overlap; 9/10 adapter-level).
+const ADP_OK: Int = 1;
+const ADP_DENIED: Int = 2;
+const ADP_CANCELLED: Int = 3;
+const ADP_UNAVAILABLE: Int = 4;
+const ADP_INVALID: Int = 5;
+const ADP_BUSY: Int = 6;
+const ADP_ERROR: Int = 7;
+const ADP_NOT_READY: Int = 8;
+const ADP_LOCKED_OUT: Int = 9;
+const ADP_TIMEOUT: Int = 10;
+
+// Session states / events.
+const ADP_SESS_IDLE: Int = 0;
+const ADP_SESS_OPENING: Int = 1;
+const ADP_SESS_ACTIVE: Int = 2;
+const ADP_SESS_PAUSED: Int = 3;
+const ADP_SESS_CLOSING: Int = 4;
+const ADP_SESS_ERROR: Int = 5;
+const ADP_EV_OPEN: Int = 1;
+const ADP_EV_OPENED: Int = 2;
+const ADP_EV_PAUSE: Int = 3;
+const ADP_EV_RESUME: Int = 4;
+const ADP_EV_CLOSE: Int = 5;
+const ADP_EV_CLOSED: Int = 6;
+const ADP_EV_ERROR: Int = 7;
+const ADP_EV_RESET: Int = 8;
+
+// Capability fact bits probed by the bridge
+// (yev_android_adapter_facts). Facts, not verdicts.
+const ADP_FACT_CAMERA_HW: Int = 1;
+const ADP_FACT_CAMERA_PERM: Int = 2;
+const ADP_FACT_LOCATION_HW: Int = 4;
+const ADP_FACT_GPS_HW: Int = 8;
+const ADP_FACT_COARSE_PERM: Int = 16;
+const ADP_FACT_FINE_PERM: Int = 32;
+const ADP_FACT_MIC_HW: Int = 64;
+const ADP_FACT_MIC_PERM: Int = 128;
+const ADP_FACT_FINGERPRINT_HW: Int = 256;
+const ADP_FACT_FACE_HW: Int = 512;
+const ADP_FACT_VULKAN_HW: Int = 1024;
+
+fn adp_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// Android permission an opted-in app must declare, or "" when
+// the adapter needs none. USE_BIOMETRIC is a normal
+// (install-time) permission from API 28; the deprecated
+// USE_FINGERPRINT is never declared alongside it.
+fn adp_permission(adapter: Int, variant: Int) -> String {
+    if adapter == ADP_CAMERA {
+        return "android.permission.CAMERA";
+    }
+    if adapter == ADP_LOCATION {
+        if variant == ADP_LOC_FINE {
+            return "android.permission.ACCESS_FINE_LOCATION";
+        }
+        if variant == ADP_LOC_BACKGROUND {
+            return "android.permission.ACCESS_BACKGROUND_LOCATION";
+        }
+        return "android.permission.ACCESS_COARSE_LOCATION";
+    }
+    if adapter == ADP_AUDIO_RECORD {
+        return "android.permission.RECORD_AUDIO";
+    }
+    if adapter == ADP_BIOMETRIC {
+        return "android.permission.USE_BIOMETRIC";
+    }
+    return "";
+}
+
+// PackageManager.hasSystemFeature() string, or "".
+fn adp_feature(adapter: Int, variant: Int) -> String {
+    if adapter == ADP_CAMERA {
+        return "android.hardware.camera.any";
+    }
+    if adapter == ADP_LOCATION {
+        if variant == ADP_LOC_FINE {
+            return "android.hardware.location.gps";
+        }
+        return "android.hardware.location";
+    }
+    if adapter == ADP_AUDIO_RECORD {
+        return "android.hardware.microphone";
+    }
+    if adapter == ADP_BIOMETRIC {
+        if variant == 1 {
+            return "android.hardware.biometrics.face";
+        }
+        return "android.hardware.fingerprint";
+    }
+    return "";
+}
+
+fn adp_min_sdk(adapter: Int) -> Int {
+    if adapter == ADP_BIOMETRIC {
+        return 28;
+    }
+    if adapter >= ADP_CAMERA && adapter <= ADP_AUDIO_PLAYBACK {
+        return 21;
+    }
+    return 0;
+}
+
+// Runtime (dangerous) permission on this SDK?
+fn adp_permission_is_runtime(adapter: Int, sdk: Int) -> Bool {
+    if adapter == ADP_BIOMETRIC
+        || adapter == ADP_AUDIO_PLAYBACK {
+        return false;
+    }
+    if adp_permission(adapter, 0) == "" {
+        return false;
+    }
+    return sdk >= 23;
+}
+
+// Permission-flow state machine. Never prompt passively, never
+// re-prompt after denied-forever, rationale before re-request,
+// a limited grant is used rather than nagging past it.
+fn adp_perm_flow_next(state: Int, rationale: Bool,
+                      asked_before: Bool, limited_ok: Bool,
+                      user_initiated: Bool) -> Int {
+    if state == ADP_PERM_GRANTED {
+        return ADP_ACT_READY;
+    }
+    if state == ADP_PERM_LIMITED {
+        if limited_ok || !user_initiated {
+            return ADP_ACT_USE_LIMITED;
+        }
+        return ADP_ACT_REQUEST;
+    }
+    if state == ADP_PERM_DENIED_FOREVER
+        || state == ADP_PERM_NEEDS_SETTINGS {
+        if user_initiated {
+            return ADP_ACT_OPEN_SETTINGS;
+        }
+        return ADP_ACT_ASK_LATER;
+    }
+    if state == ADP_PERM_UNAVAILABLE {
+        return ADP_ACT_UNAVAILABLE;
+    }
+    if state == ADP_PERM_DENIED
+        || state == ADP_PERM_CANCELLED {
+        if !user_initiated {
+            return ADP_ACT_ASK_LATER;
+        }
+        if rationale {
+            return ADP_ACT_SHOW_RATIONALE;
+        }
+        return ADP_ACT_REQUEST;
+    }
+    // Unknown (or unrecognised): first ask only at need.
+    if !user_initiated {
+        return ADP_ACT_ASK_LATER;
+    }
+    if asked_before && rationale {
+        return ADP_ACT_SHOW_RATIONALE;
+    }
+    return ADP_ACT_REQUEST;
+}
+
+// Capability verdict from platform facts. Order is deliberate:
+// SDK/hardware/OS-disabled facts are not the user's fault and
+// must not trigger a permission prompt.
+fn adp_capability(adapter: Int, sdk: Int, has_hardware: Bool,
+                  os_enabled: Bool, perm_state: Int) -> Int {
+    let min_sdk = adp_min_sdk(adapter);
+    if min_sdk == 0 {
+        return ADP_CAP_NO_HARDWARE;
+    }
+    if sdk < min_sdk {
+        return ADP_CAP_UNSUPPORTED_SDK;
+    }
+    if !has_hardware {
+        return ADP_CAP_NO_HARDWARE;
+    }
+    if !os_enabled {
+        return ADP_CAP_OS_DISABLED;
+    }
+    if adapter == ADP_BIOMETRIC
+        || adapter == ADP_AUDIO_PLAYBACK {
+        return ADP_CAP_READY;
+    }
+    if perm_state == ADP_PERM_GRANTED {
+        return ADP_CAP_READY;
+    }
+    if perm_state == ADP_PERM_LIMITED {
+        return ADP_CAP_LIMITED_READY;
+    }
+    if perm_state == ADP_PERM_DENIED_FOREVER
+        || perm_state == ADP_PERM_NEEDS_SETTINGS {
+        return ADP_CAP_DENIED_FOREVER;
+    }
+    if perm_state == ADP_PERM_UNAVAILABLE {
+        return ADP_CAP_OS_DISABLED;
+    }
+    return ADP_CAP_NEEDS_PERMISSION;
+}
+
+// ---- OS error mapping (unknown codes are ERROR, never OK) ----
+
+// CameraDevice.StateCallback.onError codes 1..5.
+fn adp_camera2_error(error: Int) -> Int {
+    if error == 1 || error == 2 {
+        return ADP_BUSY;
+    }
+    if error == 3 {
+        return ADP_DENIED;
+    }
+    if error == 5 {
+        return ADP_UNAVAILABLE;
+    }
+    return ADP_ERROR;
+}
+
+// BiometricPrompt error codes. The verdict is all the app
+// receives -- no template, sample or embedding exists here.
+fn adp_biometric_error(error: Int) -> Int {
+    if error == 1 || error == 12 || error == 15 {
+        return ADP_UNAVAILABLE;
+    }
+    if error == 3 {
+        return ADP_TIMEOUT;
+    }
+    if error == 5 || error == 10 || error == 13 {
+        return ADP_CANCELLED;
+    }
+    if error == 7 || error == 9 {
+        return ADP_LOCKED_OUT;
+    }
+    if error == 11 || error == 14 {
+        return ADP_NOT_READY;
+    }
+    return ADP_ERROR;
+}
+
+// AudioRecord/AudioTrack error codes.
+fn adp_audio_error(error: Int) -> Int {
+    if error == 0 {
+        return ADP_OK;
+    }
+    if error == 0 - 2 {
+        return ADP_INVALID;
+    }
+    if error == 0 - 3 || error == 0 - 20 {
+        return ADP_NOT_READY;
+    }
+    if error == 0 - 6 {
+        return ADP_UNAVAILABLE;
+    }
+    return ADP_ERROR;
+}
+
+// Location provider facts. Disabled provider (user can enable
+// it) is UNAVAILABLE; missing permission is DENIED; the two
+// must not be conflated in UI copy.
+fn adp_location_outcome(perm_state: Int,
+                        provider_enabled: Bool,
+                        has_provider: Bool) -> Int {
+    if !has_provider {
+        return ADP_UNAVAILABLE;
+    }
+    if perm_state == ADP_PERM_DENIED_FOREVER
+        || perm_state == ADP_PERM_DENIED {
+        return ADP_DENIED;
+    }
+    if perm_state != ADP_PERM_GRANTED
+        && perm_state != ADP_PERM_LIMITED {
+        return ADP_NOT_READY;
+    }
+    if !provider_enabled {
+        return ADP_UNAVAILABLE;
+    }
+    return ADP_OK;
+}
+
+// ---- privacy gates ----
+
+// Precision actually delivered: 0 none, 1 coarse, 2 fine. A
+// coarse/limited grant caps delivery; the adapter fuzzes
+// (std loc_fuzz_coarse) and reports coarse.
+fn adp_location_precision(perm_state: Int,
+                          fine_granted: Bool) -> Int {
+    if perm_state == ADP_PERM_GRANTED {
+        if fine_granted {
+            return 2;
+        }
+        return 1;
+    }
+    if perm_state == ADP_PERM_LIMITED {
+        return 1;
+    }
+    return 0;
+}
+
+// Background location only after foreground is granted
+// (API 29+; separate settings grant from API 30). Requesting
+// both at once is refused by the OS and by this layer.
+fn adp_background_location_may_request(sdk: Int,
+                                       foreground_state: Int,
+                                       background_state: Int)
+                                       -> Bool {
+    if sdk < 29 {
+        return false;
+    }
+    if background_state == ADP_PERM_GRANTED {
+        return false;
+    }
+    return foreground_state == ADP_PERM_GRANTED
+        || foreground_state == ADP_PERM_LIMITED;
+}
+
+// Mic/camera capture gate: granted + foreground, or a
+// foreground service of the matching type. The OS privacy
+// indicator (API 31+) does not replace the app's own visible
+// recording state.
+fn adp_capture_may_start(perm_state: Int, in_foreground: Bool,
+                         fgs_of_type_running: Bool) -> Bool {
+    if perm_state != ADP_PERM_GRANTED {
+        return false;
+    }
+    return in_foreground || fgs_of_type_running;
+}
+
+// Biometric binding: sensitive operations require STRONG
+// (std BIO_STRENGTH_STRONG = 2) bound to a CryptoObject --
+// key use is the proof. A bare verdict is low-risk only.
+fn adp_biometric_binding_ok(strength: Int, crypto_bound: Bool,
+                            sensitive: Bool) -> Bool {
+    if strength <= 0 {
+        return false;
+    }
+    if !sensitive {
+        return true;
+    }
+    return strength == 2 && crypto_bound;
+}
+
+// ---- session state machine ----
+// Shared shape; a biometric prompt cannot pause, location
+// pause means stop updates. Invalid transitions return -1 and
+// change nothing (the session counts the rejection).
+fn adp_session_transition(adapter: Int, state: Int,
+                          event: Int) -> Int {
+    if state == ADP_SESS_IDLE {
+        if event == ADP_EV_OPEN {
+            return ADP_SESS_OPENING;
+        }
+        return 0 - 1;
+    }
+    if state == ADP_SESS_OPENING {
+        if event == ADP_EV_OPENED {
+            return ADP_SESS_ACTIVE;
+        }
+        if event == ADP_EV_CLOSE {
+            return ADP_SESS_CLOSING;
+        }
+        if event == ADP_EV_ERROR {
+            return ADP_SESS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == ADP_SESS_ACTIVE {
+        if event == ADP_EV_PAUSE {
+            if adapter == ADP_BIOMETRIC {
+                return 0 - 1;
+            }
+            return ADP_SESS_PAUSED;
+        }
+        if event == ADP_EV_CLOSE {
+            return ADP_SESS_CLOSING;
+        }
+        if event == ADP_EV_ERROR {
+            return ADP_SESS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == ADP_SESS_PAUSED {
+        if event == ADP_EV_RESUME {
+            return ADP_SESS_ACTIVE;
+        }
+        if event == ADP_EV_CLOSE {
+            return ADP_SESS_CLOSING;
+        }
+        if event == ADP_EV_ERROR {
+            return ADP_SESS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == ADP_SESS_CLOSING {
+        if event == ADP_EV_CLOSED {
+            return ADP_SESS_IDLE;
+        }
+        if event == ADP_EV_ERROR {
+            return ADP_SESS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == ADP_SESS_ERROR {
+        if event == ADP_EV_RESET {
+            return ADP_SESS_IDLE;
+        }
+        if event == ADP_EV_CLOSE {
+            return ADP_SESS_CLOSING;
+        }
+        return 0 - 1;
+    }
+    return 0 - 1;
+}
+
+struct AdpSession {
+    adapter: Int,
+    state: Int,
+    rejected: Int,
+    last_outcome: Int,
+    opens: Int
+}
+
+fn adp_session_new(adapter: Int) -> AdpSession {
+    return AdpSession {
+        adapter: adapter,
+        state: ADP_SESS_IDLE,
+        rejected: 0,
+        last_outcome: ADP_OK,
+        opens: 0
+    };
+}
+
+// Apply an event; returns the new state, or -1 (rejected,
+// state unchanged). Permission/capability are checked by the
+// caller via adp_capability before EV_OPEN -- opening without
+// a READY/LIMITED_READY verdict is itself rejected here when
+// `capability` says so.
+fn adp_session_event(s: &mut AdpSession, event: Int,
+                     capability: Int) -> Int {
+    if event == ADP_EV_OPEN
+        && capability != ADP_CAP_READY
+        && capability != ADP_CAP_LIMITED_READY {
+        s.rejected = s.rejected + 1;
+        if capability == ADP_CAP_DENIED_FOREVER
+            || capability == ADP_CAP_NEEDS_PERMISSION {
+            s.last_outcome = ADP_DENIED;
+        } else {
+            s.last_outcome = ADP_UNAVAILABLE;
+        }
+        return 0 - 1;
+    }
+    let next = adp_session_transition(s.adapter, s.state, event);
+    if next < 0 {
+        s.rejected = s.rejected + 1;
+        return 0 - 1;
+    }
+    s.state = next;
+    if event == ADP_EV_OPENED {
+        s.opens = s.opens + 1;
+        s.last_outcome = ADP_OK;
+    }
+    return next;
+}
+
+// Revocation while active (user toggled the permission off in
+// Settings, or one-time grant expired): the session must stop
+// capturing immediately, not at next open. Returns true when
+// the caller must tear the hardware session down now.
+fn adp_revocation_forces_stop(s: &mut AdpSession,
+                              perm_state: Int) -> Bool {
+    if perm_state == ADP_PERM_GRANTED
+        || perm_state == ADP_PERM_LIMITED {
+        return false;
+    }
+    if s.adapter == ADP_BIOMETRIC
+        || s.adapter == ADP_AUDIO_PLAYBACK {
+        return false;
+    }
+    if s.state == ADP_SESS_ACTIVE
+        || s.state == ADP_SESS_PAUSED
+        || s.state == ADP_SESS_OPENING {
+        s.state = ADP_SESS_ERROR;
+        s.last_outcome = ADP_DENIED;
+        return true;
+    }
+    return false;
+}
+
+// ---- manifest declaration planning (least privilege) ----
+// Permissions an app must declare for the adapters it opts
+// into (adapter ids; location variant chosen separately).
+// An app opting into none declares none -- that is the
+// reference app's audited state.
+fn adp_manifest_permissions(adapters: &List<Int>,
+                            location_variant: Int)
+                            -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < adapters.len() {
+        var variant = 0;
+        if adapters[i] == ADP_LOCATION {
+            variant = location_variant;
+        }
+        let perm = adp_permission(adapters[i], variant);
+        if perm != "" {
+            var seen = false;
+            var j = 0;
+            while j < out.len() {
+                if out[j] == perm {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                out.push(adp_copy(&perm));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Features to declare required=false (the app must still work
+// without the hardware and report it honestly).
+fn adp_manifest_features(adapters: &List<Int>,
+                         location_variant: Int)
+                         -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < adapters.len() {
+        var variant = 0;
+        if adapters[i] == ADP_LOCATION {
+            variant = location_variant;
+        }
+        let feature = adp_feature(adapters[i], variant);
+        if feature != "" {
+            var seen = false;
+            var j = 0;
+            while j < out.len() {
+                if out[j] == feature {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                out.push(adp_copy(&feature));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Audit: declared permissions that no opted-in adapter needs
+// (over-declaration), as a count. INTERNET is never justified
+// by these adapters.
+fn adp_overdeclared_count(declared: &List<String>,
+                          adapters: &List<Int>,
+                          location_variant: Int) -> Int {
+    let needed = adp_manifest_permissions(adapters,
+                                          location_variant);
+    var extra = 0;
+    var i = 0;
+    while i < declared.len() {
+        var ok = false;
+        var j = 0;
+        while j < needed.len() {
+            if declared[i] == needed[j] {
+                ok = true;
+            }
+            j = j + 1;
+        }
+        if !ok {
+            extra = extra + 1;
+        }
+        i = i + 1;
+    }
+    return extra;
+}
+
+fn adp_outcome_name(outcome: Int) -> String {
+    if outcome == ADP_OK {
+        return "ok";
+    }
+    if outcome == ADP_DENIED {
+        return "denied";
+    }
+    if outcome == ADP_CANCELLED {
+        return "cancelled";
+    }
+    if outcome == ADP_UNAVAILABLE {
+        return "unavailable";
+    }
+    if outcome == ADP_INVALID {
+        return "invalid";
+    }
+    if outcome == ADP_BUSY {
+        return "busy";
+    }
+    if outcome == ADP_ERROR {
+        return "error";
+    }
+    if outcome == ADP_NOT_READY {
+        return "not-ready";
+    }
+    if outcome == ADP_LOCKED_OUT {
+        return "locked-out";
+    }
+    if outcome == ADP_TIMEOUT {
+        return "timeout";
+    }
+    return "unknown";
+}

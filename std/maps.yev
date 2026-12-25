@@ -133,7 +133,14 @@ fn maps_outcome_name(outcome: Int) -> String {
 // ---- float helpers (self-contained) ----
 
 fn maps_is_nan(x: Float) -> Bool {
-    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+    return x != x;
+}
+// Finite = not NaN and not +/-infinity. (The old is_nan also
+// tried to classify -inf; infinity is a distinct, named case:
+// every public entry point below rejects non-finite input
+// explicitly instead of looping or panicking on conversion.)
+fn maps_is_finite(x: Float) -> Bool {
+    return x == x && x * 2.0 != x || x == 0.0;
 }
 fn maps_abs(x: Float) -> Float {
     if x < 0.0 {
@@ -187,8 +194,10 @@ fn maps_sqrt(x: Float) -> Float {
     return guess * scale;
 }
 fn maps_sin(x: Float) -> Float {
-    if maps_is_nan(x) {
-        return x;
+    if !maps_is_finite(x) || maps_abs(x) > 1000000000000000.0 {
+        // Beyond 1e15 rad the reduced angle has no meaningful
+        // precision left; NaN, not a conversion-overflow panic.
+        return 0.0 / 0.0;
     }
     let two_pi = 2.0 * MAPS_PI;
     var r = x;
@@ -226,6 +235,10 @@ fn maps_cos(x: Float) -> Float {
 fn maps_atan(x: Float) -> Float {
     if maps_is_nan(x) {
         return x;
+    }
+    if !maps_is_finite(x) {
+        if x > 0.0 { return MAPS_PI / 2.0; }
+        return 0.0 - MAPS_PI / 2.0;
     }
     if x == 0.0 {
         return x;
@@ -291,6 +304,9 @@ fn maps_ln(x: Float) -> Float {
     if x == 0.0 {
         return 0.0 - (1.0 / 0.0);
     }
+    if !maps_is_finite(x) {
+        return x;
+    }
     var v = x;
     var k = 0;
     while v >= 2.0 {
@@ -320,6 +336,12 @@ fn maps_log2(x: Float) -> Float {
 fn maps_exp(x: Float) -> Float {
     if maps_is_nan(x) {
         return x;
+    }
+    if x > 709.0 {
+        return 1.0 / 0.0;
+    }
+    if x < 0.0 - 745.0 {
+        return 0.0;
     }
     var k = toInt(x / 0.6931471805599453);
     if x < 0.0 && toFloat(k) * 0.6931471805599453 > x {
@@ -356,8 +378,8 @@ fn maps_rad_to_deg(rad: Float) -> Float {
     return rad * 180.0 / MAPS_PI;
 }
 fn maps_normalize_lon(lon: Float) -> Float {
-    if maps_is_nan(lon) {
-        return lon;
+    if !maps_is_finite(lon) {
+        return 0.0 / 0.0;
     }
     var v = lon;
     if maps_abs(v) >= 360.0 {
@@ -375,11 +397,14 @@ fn maps_point(lat: Float, lon: Float) -> MapsPoint {
     return MapsPoint { lat: lat, lon: lon };
 }
 fn maps_point_is_valid(p: &MapsPoint) -> Bool {
-    return !maps_is_nan(p.lat) && !maps_is_nan(p.lon)
+    return maps_is_finite(p.lat) && maps_is_finite(p.lon)
         && p.lat >= 0.0 - 90.0 && p.lat <= 90.0
         && p.lon >= 0.0 - 180.0 && p.lon <= 180.0;
 }
 fn maps_distance_m(a: &MapsPoint, b: &MapsPoint) -> Float {
+    if !maps_point_is_valid(a) || !maps_point_is_valid(b) {
+        return 0.0 / 0.0;
+    }
     let dlat = maps_deg_to_rad(b.lat - a.lat);
     let dlon = maps_deg_to_rad(maps_normalize_lon(b.lon - a.lon));
     let lat1 = maps_deg_to_rad(a.lat);
@@ -452,7 +477,8 @@ fn maps_tile_y(lat: Float, zoom: Int) -> Int {
 }
 // Longitude of a tile column's west edge.
 fn maps_tile_lon(x: Int, zoom: Int) -> Float {
-    if !maps_zoom_is_valid(zoom) {
+    if !maps_zoom_is_valid(zoom) || x < 0
+        || x > maps_tiles_per_side(zoom) {
         return 0.0 / 0.0;
     }
     return toFloat(x) / toFloat(maps_tiles_per_side(zoom)) * 360.0
@@ -460,7 +486,8 @@ fn maps_tile_lon(x: Int, zoom: Int) -> Float {
 }
 // Latitude of a tile row's north edge (inverse Mercator).
 fn maps_tile_lat(y: Int, zoom: Int) -> Float {
-    if !maps_zoom_is_valid(zoom) {
+    if !maps_zoom_is_valid(zoom) || y < 0
+        || y > maps_tiles_per_side(zoom) {
         return 0.0 / 0.0;
     }
     let n = toFloat(maps_tiles_per_side(zoom));
@@ -486,7 +513,11 @@ fn maps_fit_zoom(min_lat: Float, max_lat: Float, min_lon: Float,
                  viewport_h_px: Int, padding_px: Int) -> Int {
     if viewport_w_px <= 0 || viewport_h_px <= 0 || padding_px < 0
         || maps_is_nan(min_lat) || maps_is_nan(max_lat)
-        || maps_is_nan(min_lon) || maps_is_nan(max_lon)
+        || !maps_is_finite(min_lat) || !maps_is_finite(max_lat)
+        || !maps_is_finite(min_lon) || !maps_is_finite(max_lon)
+        || min_lat < 0.0 - 90.0 || max_lat > 90.0
+        || min_lon < 0.0 - 180.0 || min_lon > 180.0
+        || max_lon < 0.0 - 180.0 || max_lon > 180.0
         || max_lat < min_lat {
         return 0 - 1;
     }
@@ -543,9 +574,10 @@ fn maps_camera_new(lat: Float, lon: Float, zoom: Float,
     };
 }
 fn maps_camera_is_valid(c: &MapsCamera) -> Bool {
-    if maps_is_nan(c.lat) || maps_is_nan(c.lon)
-        || maps_is_nan(c.zoom) || maps_is_nan(c.bearing_deg)
-        || maps_is_nan(c.tilt_deg) {
+    if !maps_is_finite(c.lat) || !maps_is_finite(c.lon)
+        || !maps_is_finite(c.zoom)
+        || !maps_is_finite(c.bearing_deg)
+        || !maps_is_finite(c.tilt_deg) {
         return false;
     }
     return c.lat >= 0.0 - 90.0 && c.lat <= 90.0
@@ -558,6 +590,14 @@ fn maps_camera_is_valid(c: &MapsCamera) -> Bool {
 // Mercator limit, longitude wrapped, zoom 0..22, bearing wrapped
 // into [0, 360), tilt 0..60 (past 60 the horizon eats the map).
 fn maps_camera_clamp(c: &MapsCamera) -> MapsCamera {
+    // Non-finite fields sanitize to a north-up world view
+    // rather than propagating NaN into the renderer.
+    if !maps_is_finite(c.lat) || !maps_is_finite(c.lon)
+        || !maps_is_finite(c.zoom)
+        || !maps_is_finite(c.bearing_deg)
+        || !maps_is_finite(c.tilt_deg) {
+        return maps_camera_new(0.0, 0.0, 0.0, 0.0, 0.0);
+    }
     var bearing = c.bearing_deg;
     if maps_abs(bearing) >= 360.0 {
         bearing = bearing
@@ -584,8 +624,17 @@ fn maps_camera_clamp(c: &MapsCamera) -> MapsCamera {
 // antimeridian.
 fn maps_visible_bbox(c: &MapsCamera, viewport_w_px: Int,
                      viewport_h_px: Int) -> MapsBBox {
-    let zoom = toInt(maps_clamp(c.zoom, 0.0, 22.0));
-    let mpp = maps_meters_per_pixel(c.lat, zoom);
+    if viewport_w_px <= 0 || viewport_h_px <= 0
+        || !maps_camera_is_valid(c) {
+        // Invalid input is a NaN box (maps_bbox_is_valid
+        // refuses it), never an inverted plausible-looking box.
+        let nan = 0.0 / 0.0;
+        return MapsBBox { min_lat: nan, max_lat: nan,
+                          min_lon: nan, max_lon: nan };
+    }
+    // Exact fractional zoom, not truncated to the integer below
+    // (truncation overstated the visible area by up to 2x).
+    let mpp = maps_meters_per_pixel_zoom(c.lat, c.zoom);
     let half_w_m = toFloat(viewport_w_px) / 2.0 * mpp;
     let half_h_m = toFloat(viewport_h_px) / 2.0 * mpp;
     let dlat = half_h_m / 110540.0;
@@ -615,18 +664,46 @@ fn maps_visible_bbox(c: &MapsCamera, viewport_w_px: Int,
         min_lon: min_lon, max_lon: max_lon
     };
 }
+fn maps_bbox_is_valid(box: &MapsBBox) -> Bool {
+    return maps_is_finite(box.min_lat)
+        && maps_is_finite(box.max_lat)
+        && maps_is_finite(box.min_lon)
+        && maps_is_finite(box.max_lon)
+        && box.min_lat >= 0.0 - 90.0 && box.max_lat <= 90.0
+        && box.min_lat <= box.max_lat
+        && box.min_lon >= 0.0 - 180.0 && box.min_lon <= 180.0
+        && box.max_lon >= 0.0 - 180.0 && box.max_lon <= 180.0;
+}
 fn maps_bbox_contains(box: &MapsBBox, p: &MapsPoint) -> Bool {
-    if !maps_point_is_valid(p) {
+    if !maps_point_is_valid(p) || !maps_bbox_is_valid(box) {
         return false;
     }
     if p.lat < box.min_lat || p.lat > box.max_lat {
         return false;
     }
-    let lon = maps_normalize_lon(p.lon);
-    if box.min_lon <= box.max_lon {
-        return lon >= box.min_lon && lon <= box.max_lon;
+    // lon 180 and -180 are the same meridian: a box ending at
+    // 180 contains a point reported as -180 and vice versa.
+    // (Normalizing 180 to -180 alone made [170,180] miss it.)
+    var lon = p.lon;
+    var tries = 0;
+    while tries < 2 {
+        if box.min_lon <= box.max_lon {
+            if lon >= box.min_lon && lon <= box.max_lon {
+                return true;
+            }
+        } else if lon >= box.min_lon || lon <= box.max_lon {
+            return true;
+        }
+        if lon == 180.0 {
+            lon = 0.0 - 180.0;
+        } else if lon == 0.0 - 180.0 {
+            lon = 180.0;
+        } else {
+            tries = 2;
+        }
+        tries = tries + 1;
     }
-    return lon >= box.min_lon || lon <= box.max_lon;
+    return false;
 }
 
 // ---- map + markers ----
@@ -644,8 +721,27 @@ fn maps_map_new(attribution: &String) -> MapsMap {
 // A map is fit to show when it carries its data attribution and a
 // valid camera.
 fn maps_map_is_valid(m: &MapsMap) -> Bool {
-    return !maps_is_blank(&m.attribution)
-        && maps_camera_is_valid(&m.camera);
+    if maps_is_blank(&m.attribution)
+        || !maps_camera_is_valid(&m.camera) {
+        return false;
+    }
+    var i = 0;
+    while i < m.markers.len() {
+        if maps_is_blank(&m.markers[i].id)
+            || !maps_point_is_valid(&maps_point(
+                   m.markers[i].lat, m.markers[i].lon)) {
+            return false;
+        }
+        var j = i + 1;
+        while j < m.markers.len() {
+            if m.markers[j].id == m.markers[i].id {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
 }
 fn maps_marker_new(id: &String, title: &String, lat: Float,
                    lon: Float) -> MapsMarker {
@@ -738,6 +834,11 @@ fn maps_cluster_sizes(m: &MapsMap, zoom: Int,
     var cell_y: List<Int> = [];
     var i = 0;
     while i < m.markers.len() {
+        if !maps_point_is_valid(&maps_point(m.markers[i].lat,
+                                            m.markers[i].lon)) {
+            i = i + 1;
+            continue;
+        }
         let px = (maps_normalize_lon(m.markers[i].lon) + 180.0)
             / 360.0 * world_px;
         let py = maps_mercator_y_fraction(m.markers[i].lat)
@@ -924,11 +1025,20 @@ fn maps_route_steps_valid(steps: &List<MapsRouteStep>) -> Bool {
     }
     return true;
 }
+fn maps_saturating_add(a: Int, b: Int) -> Int {
+    if b > 0 && a > 9223372036854775807 - b {
+        return 9223372036854775807;
+    }
+    if b < 0 && a < 0 - 9223372036854775807 - 1 - b {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a + b;
+}
 fn maps_route_total_distance_m(steps: &List<MapsRouteStep>) -> Int {
     var total = 0;
     var i = 0;
     while i < steps.len() {
-        total = total + steps[i].distance_m;
+        total = maps_saturating_add(total, steps[i].distance_m);
         i = i + 1;
     }
     return total;
@@ -937,7 +1047,7 @@ fn maps_route_total_duration_s(steps: &List<MapsRouteStep>) -> Int {
     var total = 0;
     var i = 0;
     while i < steps.len() {
-        total = total + steps[i].duration_s;
+        total = maps_saturating_add(total, steps[i].duration_s);
         i = i + 1;
     }
     return total;
@@ -968,11 +1078,13 @@ fn maps_eta_seconds(distance_m: Int, mode: Int) -> Int {
         return 0;
     }
     // Ceil: an ETA of "0 seconds" for a real distance is a lie.
-    let milli_seconds = distance_m * 1000000 / speed;
-    var seconds = milli_seconds / 1000;
-    if milli_seconds % 1000 != 0 {
-        seconds = seconds + 1;
-    }
+    // Decomposed so distance*1000000 cannot overflow-panic:
+    // seconds = ceil(distance*1000 / speed_milli_mps).
+    let whole = distance_m / speed;
+    let rem = distance_m % speed;
+    var seconds = maps_saturating_add(
+        maps_saturating_mul_cap(whole, 1000),
+        (rem * 1000 + speed - 1) / speed);
     return seconds;
 }
 
@@ -982,7 +1094,12 @@ fn maps_eta_seconds(distance_m: Int, mode: Int) -> Int {
 fn maps_tile_count_at_zoom(min_lat: Float, max_lat: Float,
                            min_lon: Float, max_lon: Float,
                            zoom: Int) -> Int {
-    if !maps_zoom_is_valid(zoom) || max_lat < min_lat {
+    if !maps_zoom_is_valid(zoom) || max_lat < min_lat
+        || !maps_is_finite(min_lat) || !maps_is_finite(max_lat)
+        || !maps_is_finite(min_lon) || !maps_is_finite(max_lon)
+        || min_lat < 0.0 - 90.0 || max_lat > 90.0
+        || min_lon < 0.0 - 180.0 || min_lon > 180.0
+        || max_lon < 0.0 - 180.0 || max_lon > 180.0 {
         return 0 - 1;
     }
     let y_top = maps_tile_y(max_lat, zoom);
@@ -1012,8 +1129,8 @@ fn maps_offline_estimate(min_lat: Float, max_lat: Float,
     };
     if !maps_zoom_is_valid(min_zoom) || !maps_zoom_is_valid(max_zoom)
         || max_zoom < min_zoom || max_lat < min_lat
-        || maps_is_nan(min_lat) || maps_is_nan(max_lat)
-        || maps_is_nan(min_lon) || maps_is_nan(max_lon) {
+        || maps_tile_count_at_zoom(min_lat, max_lat, min_lon,
+                                   max_lon, min_zoom) < 0 {
         return estimate;
     }
     var tiles = 0;
@@ -1039,7 +1156,7 @@ fn maps_offline_estimate(min_lat: Float, max_lat: Float,
 // Bing-style quadkey for a tile: interleaved x/y bits, one digit
 // per zoom level. "" for invalid tile/zoom (zoom 0 -> "").
 fn maps_quadkey(tile_x: Int, tile_y: Int, zoom: Int) -> String {
-    if zoom < 0 || zoom > 23 { return ""; }
+    if !maps_zoom_is_valid(zoom) { return ""; }
     let n = maps_tiles_per_side(zoom);
     if tile_x < 0 || tile_y < 0 || tile_x >= n || tile_y >= n {
         return "";
@@ -1062,7 +1179,7 @@ fn maps_quadkey(tile_x: Int, tile_y: Int, zoom: Int) -> String {
 fn maps_tile_neighbors(tile_x: Int, tile_y: Int,
                         zoom: Int) -> List<Int> {
     var out: List<Int> = [];
-    if zoom < 0 || zoom > 23 { return []; }
+    if !maps_zoom_is_valid(zoom) { return []; }
     let n = maps_tiles_per_side(zoom);
     if tile_x < 0 || tile_y < 0 || tile_x >= n || tile_y >= n {
         return [];
@@ -1077,8 +1194,23 @@ fn maps_tile_neighbors(tile_x: Int, tile_y: Int,
                     var nx = tile_x + dx;
                     if nx < 0 { nx = nx + n; }
                     if nx >= n { nx = nx - n; }
-                    out.push(nx);
-                    out.push(ny);
+                    // At zoom 0/1 wrapping maps neighbours onto
+                    // the tile itself or onto each other; a tile
+                    // is never its own neighbour, listed once.
+                    if nx != tile_x || ny != tile_y {
+                        var seen = false;
+                        var q = 0;
+                        while q < out.len() {
+                            if out[q] == nx && out[q + 1] == ny {
+                                seen = true;
+                            }
+                            q = q + 2;
+                        }
+                        if !seen {
+                            out.push(nx);
+                            out.push(ny);
+                        }
+                    }
                 }
             }
             dx = dx + 1;
@@ -1093,6 +1225,16 @@ fn maps_tile_neighbors(tile_x: Int, tile_y: Int,
 fn maps_simplify_path(points: &List<MapsPoint>,
                       tolerance_m: Float) -> List<MapsPoint> {
     var out: List<MapsPoint> = [];
+    if !maps_is_finite(tolerance_m) || tolerance_m < 0.0 {
+        return [];
+    }
+    var v = 0;
+    while v < points.len() {
+        if !maps_point_is_valid(&points[v]) {
+            return [];
+        }
+        v = v + 1;
+    }
     var keep: List<Bool> = [];
     var k = 0;
     while k < points.len() { keep.push(false); k = k + 1; }
@@ -1155,6 +1297,10 @@ fn maps_simplify_path(points: &List<MapsPoint>,
 // local projection around a).
 fn maps_point_segment_m(p: &MapsPoint, a: &MapsPoint,
                         b: &MapsPoint) -> Float {
+    if !maps_point_is_valid(p) || !maps_point_is_valid(a)
+        || !maps_point_is_valid(b) {
+        return 0.0 / 0.0;
+    }
     let lat0 = maps_deg_to_rad(a.lat);
     let kx = 6371008.8 * maps_cos(lat0);
     let ax: Float = 0.0;
@@ -1175,4 +1321,1490 @@ fn maps_point_segment_m(p: &MapsPoint, a: &MapsPoint,
     let cx = ax + t * dx - px;
     let cy = ay + t * dy - py;
     return maps_sqrt(cx * cx + cy * cy);
+}
+
+// ---- deepen12: geodesy, overlays, provider, picker, offline ----
+// Completes the decision/state/computation layer against the
+// Mobile Extensions Maps row (display, markers, routes, pick a
+// location; provider/key/terms noted) + main spec MapView /
+// yev.geo, at competitor parity (Google Maps / MapKit /
+// MapLibre): geodesic math, polygons/circles/overlays,
+// clustering centres, camera animation, tile-provider model,
+// place picking, offline packs, GeoJSON, geohash, DMS.
+// Rendering, tile fetching, routing/geocoding services and the
+// provider key remain the adapter's (externally blocked).
+
+fn maps_saturating_mul_cap(a: Int, b: Int) -> Int {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    if a > 0 && b > 0 && a > 9223372036854775807 / b {
+        return 9223372036854775807;
+    }
+    if a < 0 && b < 0
+        && a < 9223372036854775807 / b {
+        return 9223372036854775807;
+    }
+    return a * b;
+}
+// Metres per pixel at a fractional zoom.
+fn maps_meters_per_pixel_zoom(lat: Float, zoom: Float) -> Float {
+    if !maps_is_finite(lat) || !maps_is_finite(zoom)
+        || zoom < 0.0 || zoom > 22.0 {
+        return 0.0 / 0.0;
+    }
+    let clamped = maps_clamp(lat, 0.0 - MAPS_MAX_MERCATOR_LAT,
+                             MAPS_MAX_MERCATOR_LAT);
+    return 156543.03392 * maps_cos(maps_deg_to_rad(clamped))
+        / maps_exp(zoom * 0.6931471805599453);
+}
+fn maps_tan(x: Float) -> Float {
+    return maps_sin(x) / maps_cos(x);
+}
+fn maps_asin(x: Float) -> Float {
+    if !maps_is_finite(x) || x < 0.0 - 1.0 || x > 1.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 1.0 { return MAPS_PI / 2.0; }
+    if x == 0.0 - 1.0 { return 0.0 - MAPS_PI / 2.0; }
+    return maps_atan(x / maps_sqrt(1.0 - x * x));
+}
+fn maps_acos(x: Float) -> Float {
+    if !maps_is_finite(x) || x < 0.0 - 1.0 || x > 1.0 {
+        return 0.0 / 0.0;
+    }
+    return MAPS_PI / 2.0 - maps_asin(x);
+}
+fn maps_normalize_bearing(deg: Float) -> Float {
+    if !maps_is_finite(deg) {
+        return 0.0 / 0.0;
+    }
+    var v = deg;
+    if maps_abs(v) >= 360.0 {
+        v = v - toFloat(toInt(v / 360.0)) * 360.0;
+    }
+    while v >= 360.0 { v = v - 360.0; }
+    while v < 0.0 { v = v + 360.0; }
+    return v;
+}
+// Initial great-circle bearing a->b, degrees [0,360). NaN for
+// invalid or identical points (bearing is undefined there).
+fn maps_bearing_deg(a: &MapsPoint, b: &MapsPoint) -> Float {
+    if !maps_point_is_valid(a) || !maps_point_is_valid(b)
+        || (a.lat == b.lat && a.lon == b.lon) {
+        return 0.0 / 0.0;
+    }
+    let lat1 = maps_deg_to_rad(a.lat);
+    let lat2 = maps_deg_to_rad(b.lat);
+    let dlon = maps_deg_to_rad(maps_normalize_lon(b.lon - a.lon));
+    let y = maps_sin(dlon) * maps_cos(lat2);
+    let x = maps_cos(lat1) * maps_sin(lat2)
+        - maps_sin(lat1) * maps_cos(lat2) * maps_cos(dlon);
+    return maps_normalize_bearing(
+        maps_rad_to_deg(maps_atan2(y, x)));
+}
+// Bearing on arrival at b (reverse bearing + 180, normalized).
+fn maps_final_bearing_deg(a: &MapsPoint, b: &MapsPoint) -> Float {
+    let back = maps_bearing_deg(b, a);
+    if maps_is_nan(back) {
+        return back;
+    }
+    return maps_normalize_bearing(back + 180.0);
+}
+// Destination from a along bearing for distance_m (spherical).
+fn maps_destination(a: &MapsPoint, bearing_deg: Float,
+                    distance_m: Float) -> MapsPoint {
+    if !maps_point_is_valid(a) || !maps_is_finite(bearing_deg)
+        || !maps_is_finite(distance_m) || distance_m < 0.0 {
+        return maps_point(0.0 / 0.0, 0.0 / 0.0);
+    }
+    let delta = distance_m / MAPS_EARTH_RADIUS_M;
+    let theta = maps_deg_to_rad(bearing_deg);
+    let lat1 = maps_deg_to_rad(a.lat);
+    let lon1 = maps_deg_to_rad(a.lon);
+    let sin_lat2 = maps_sin(lat1) * maps_cos(delta)
+        + maps_cos(lat1) * maps_sin(delta) * maps_cos(theta);
+    let lat2 = maps_asin(maps_clamp(sin_lat2, 0.0 - 1.0, 1.0));
+    let lon2 = lon1 + maps_atan2(
+        maps_sin(theta) * maps_sin(delta) * maps_cos(lat1),
+        maps_cos(delta) - maps_sin(lat1) * maps_sin(lat2));
+    return maps_point(maps_rad_to_deg(lat2),
+                      maps_normalize_lon(maps_rad_to_deg(lon2)));
+}
+fn maps_midpoint(a: &MapsPoint, b: &MapsPoint) -> MapsPoint {
+    if !maps_point_is_valid(a) || !maps_point_is_valid(b) {
+        return maps_point(0.0 / 0.0, 0.0 / 0.0);
+    }
+    let lat1 = maps_deg_to_rad(a.lat);
+    let lat2 = maps_deg_to_rad(b.lat);
+    let dlon = maps_deg_to_rad(maps_normalize_lon(b.lon - a.lon));
+    let bx = maps_cos(lat2) * maps_cos(dlon);
+    let by = maps_cos(lat2) * maps_sin(dlon);
+    let lat3 = maps_atan2(maps_sin(lat1) + maps_sin(lat2),
+        maps_sqrt((maps_cos(lat1) + bx) * (maps_cos(lat1) + bx)
+                  + by * by));
+    let lon3 = maps_deg_to_rad(a.lon)
+        + maps_atan2(by, maps_cos(lat1) + bx);
+    return maps_point(maps_rad_to_deg(lat3),
+                      maps_normalize_lon(maps_rad_to_deg(lon3)));
+}
+// Signed cross-track distance of p from great circle a->b
+// (positive = right of travel), and along-track distance of
+// the projection from a. NaN on invalid input.
+fn maps_cross_track_m(p: &MapsPoint, a: &MapsPoint,
+                      b: &MapsPoint) -> Float {
+    let d13 = maps_distance_m(a, p) / MAPS_EARTH_RADIUS_M;
+    let t13 = maps_deg_to_rad(maps_bearing_deg(a, p));
+    let t12 = maps_deg_to_rad(maps_bearing_deg(a, b));
+    if maps_is_nan(d13) || maps_is_nan(t13) || maps_is_nan(t12) {
+        return 0.0 / 0.0;
+    }
+    return maps_asin(maps_clamp(
+        maps_sin(d13) * maps_sin(t13 - t12),
+        0.0 - 1.0, 1.0)) * MAPS_EARTH_RADIUS_M;
+}
+fn maps_along_track_m(p: &MapsPoint, a: &MapsPoint,
+                      b: &MapsPoint) -> Float {
+    let d13 = maps_distance_m(a, p) / MAPS_EARTH_RADIUS_M;
+    let xt = maps_cross_track_m(p, a, b) / MAPS_EARTH_RADIUS_M;
+    if maps_is_nan(d13) || maps_is_nan(xt) {
+        return 0.0 / 0.0;
+    }
+    let ratio = maps_cos(d13) / maps_cos(xt);
+    return maps_acos(maps_clamp(ratio, 0.0 - 1.0, 1.0))
+        * MAPS_EARTH_RADIUS_M;
+}
+// Rhumb-line (constant bearing) distance/bearing: what a
+// compass course actually sails; differs from great-circle.
+fn maps_rhumb_bearing_deg(a: &MapsPoint,
+                          b: &MapsPoint) -> Float {
+    if !maps_point_is_valid(a) || !maps_point_is_valid(b) {
+        return 0.0 / 0.0;
+    }
+    let dlon = maps_deg_to_rad(maps_normalize_lon(b.lon - a.lon));
+    // Mercator latitude difference, poles clamped away.
+    let c1 = maps_clamp(a.lat, 0.0 - 89.9, 89.9);
+    let c2 = maps_clamp(b.lat, 0.0 - 89.9, 89.9);
+    let dpsi = maps_ln(maps_tan(MAPS_PI / 4.0
+                                + maps_deg_to_rad(c2) / 2.0)
+                       / maps_tan(MAPS_PI / 4.0
+                                  + maps_deg_to_rad(c1) / 2.0));
+    if maps_abs(dpsi) < 0.000000000001
+        && maps_abs(dlon) < 0.000000000001 {
+        return 0.0 / 0.0;
+    }
+    return maps_normalize_bearing(
+        maps_rad_to_deg(maps_atan2(dlon, dpsi)));
+}
+fn maps_rhumb_distance_m(a: &MapsPoint, b: &MapsPoint) -> Float {
+    if !maps_point_is_valid(a) || !maps_point_is_valid(b) {
+        return 0.0 / 0.0;
+    }
+    let lat1 = maps_deg_to_rad(a.lat);
+    let lat2 = maps_deg_to_rad(b.lat);
+    let dlat = lat2 - lat1;
+    let dlon = maps_deg_to_rad(maps_normalize_lon(b.lon - a.lon));
+    let c1 = maps_clamp(a.lat, 0.0 - 89.9, 89.9);
+    let c2 = maps_clamp(b.lat, 0.0 - 89.9, 89.9);
+    let dpsi = maps_ln(maps_tan(MAPS_PI / 4.0
+                                + maps_deg_to_rad(c2) / 2.0)
+                       / maps_tan(MAPS_PI / 4.0
+                                  + maps_deg_to_rad(c1) / 2.0));
+    var q = maps_cos(lat1);
+    if maps_abs(dpsi) > 0.000000000001 {
+        q = dlat / dpsi;
+    }
+    return maps_sqrt(dlat * dlat + q * q * dlon * dlon)
+        * MAPS_EARTH_RADIUS_M;
+}
+// Great-circle interpolation, fraction_milli 0..1000.
+fn maps_interpolate(a: &MapsPoint, b: &MapsPoint,
+                    fraction_milli: Int) -> MapsPoint {
+    if !maps_point_is_valid(a) || !maps_point_is_valid(b)
+        || fraction_milli < 0 || fraction_milli > 1000 {
+        return maps_point(0.0 / 0.0, 0.0 / 0.0);
+    }
+    let f = toFloat(fraction_milli) / 1000.0;
+    let dist = maps_distance_m(a, b);
+    if dist == 0.0 {
+        return maps_point(a.lat, a.lon);
+    }
+    return maps_destination(a, maps_bearing_deg(a, b),
+                            dist * f);
+}
+
+// ---- bounding boxes ----
+
+// Smallest box containing all points, antimeridian-aware: the
+// longitude span is the complement of the largest empty gap,
+// so points at 179 and -179 span 2 degrees, not 358. Empty or
+// invalid input is a NaN box.
+fn maps_bbox_of_points(points: &List<MapsPoint>) -> MapsBBox {
+    let nan = 0.0 / 0.0;
+    if points.len() == 0 {
+        return MapsBBox { min_lat: nan, max_lat: nan,
+                          min_lon: nan, max_lon: nan };
+    }
+    var min_lat = points[0].lat;
+    var max_lat = points[0].lat;
+    var lons: List<Float> = [];
+    var i = 0;
+    while i < points.len() {
+        if !maps_point_is_valid(&points[i]) {
+            return MapsBBox { min_lat: nan, max_lat: nan,
+                              min_lon: nan, max_lon: nan };
+        }
+        if points[i].lat < min_lat { min_lat = points[i].lat; }
+        if points[i].lat > max_lat { max_lat = points[i].lat; }
+        lons.push(maps_normalize_lon(points[i].lon));
+        i = i + 1;
+    }
+    var a = 1;
+    while a < lons.len() {
+        var b = a;
+        while b > 0 && lons[b] < lons[b - 1] {
+            let tmp = lons[b];
+            lons[b] = lons[b - 1];
+            lons[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var best_gap: Float = 0.0 - 1.0;
+    var gap_after = lons.len() - 1;
+    var k = 0;
+    while k < lons.len() {
+        var next = lons[0] + 360.0;
+        if k + 1 < lons.len() {
+            next = lons[k + 1];
+        }
+        let gap = next - lons[k];
+        if gap > best_gap {
+            best_gap = gap;
+            gap_after = k;
+        }
+        k = k + 1;
+    }
+    var min_lon = lons[0];
+    var max_lon = lons[lons.len() - 1];
+    if gap_after < lons.len() - 1 {
+        min_lon = lons[gap_after + 1];
+        max_lon = lons[gap_after];
+    }
+    return MapsBBox { min_lat: min_lat, max_lat: max_lat,
+                      min_lon: min_lon, max_lon: max_lon };
+}
+fn maps_bbox_center(box: &MapsBBox) -> MapsPoint {
+    if !maps_bbox_is_valid(box) {
+        return maps_point(0.0 / 0.0, 0.0 / 0.0);
+    }
+    var span = box.max_lon - box.min_lon;
+    if span < 0.0 { span = span + 360.0; }
+    return maps_point((box.min_lat + box.max_lat) / 2.0,
+        maps_normalize_lon(box.min_lon + span / 2.0));
+}
+fn maps_bbox_expand_m(box: &MapsBBox, metres: Float) -> MapsBBox {
+    if !maps_bbox_is_valid(box) || !maps_is_finite(metres)
+        || metres < 0.0 {
+        let nan = 0.0 / 0.0;
+        return MapsBBox { min_lat: nan, max_lat: nan,
+                          min_lon: nan, max_lon: nan };
+    }
+    let dlat = maps_rad_to_deg(metres / MAPS_EARTH_RADIUS_M);
+    let centre_lat = (box.min_lat + box.max_lat) / 2.0;
+    var cos_lat = maps_cos(maps_deg_to_rad(
+        maps_clamp(centre_lat, 0.0 - 89.0, 89.0)));
+    if cos_lat < 0.01 { cos_lat = 0.01; }
+    let dlon = dlat / cos_lat;
+    var min_lat = box.min_lat - dlat;
+    var max_lat = box.max_lat + dlat;
+    if min_lat < 0.0 - 90.0 { min_lat = 0.0 - 90.0; }
+    if max_lat > 90.0 { max_lat = 90.0; }
+    var span = box.max_lon - box.min_lon;
+    if span < 0.0 { span = span + 360.0; }
+    if span + 2.0 * dlon >= 360.0 {
+        return MapsBBox { min_lat: min_lat, max_lat: max_lat,
+                          min_lon: 0.0 - 180.0, max_lon: 180.0 };
+    }
+    return MapsBBox {
+        min_lat: min_lat, max_lat: max_lat,
+        min_lon: maps_normalize_lon(box.min_lon - dlon),
+        max_lon: maps_normalize_lon(box.max_lon + dlon)
+    };
+}
+fn maps_bbox_intersects(a: &MapsBBox, b: &MapsBBox) -> Bool {
+    if !maps_bbox_is_valid(a) || !maps_bbox_is_valid(b) {
+        return false;
+    }
+    if a.max_lat < b.min_lat || b.max_lat < a.min_lat {
+        return false;
+    }
+    // Sample the four longitude edges through the contains
+    // test, which already handles the antimeridian and 180.
+    let mid_lat = maps_clamp((a.min_lat + a.max_lat) / 2.0,
+                             b.min_lat, b.max_lat);
+    if maps_bbox_contains(b, &maps_point(mid_lat, a.min_lon))
+        || maps_bbox_contains(b, &maps_point(mid_lat, a.max_lon))
+        || maps_bbox_contains(a, &maps_point(mid_lat, b.min_lon))
+        || maps_bbox_contains(a, &maps_point(mid_lat, b.max_lon)) {
+        return true;
+    }
+    // One box may span the other's whole longitude range
+    // without an edge inside it (full-world box).
+    var span_a = a.max_lon - a.min_lon;
+    if span_a < 0.0 { span_a = span_a + 360.0; }
+    var span_b = b.max_lon - b.min_lon;
+    if span_b < 0.0 { span_b = span_b + 360.0; }
+    return span_a >= 360.0 || span_b >= 360.0;
+}
+
+// ---- polygons, circles, overlays ----
+
+fn maps_polygon_perimeter_m(points: &List<MapsPoint>) -> Float {
+    if points.len() < 3 {
+        return 0.0 / 0.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < points.len() {
+        let next = (i + 1) % points.len();
+        let d = maps_distance_m(&points[i], &points[next]);
+        if maps_is_nan(d) {
+            return d;
+        }
+        total = total + d;
+        i = i + 1;
+    }
+    return total;
+}
+// Spherical polygon area (Chamberlain-Duquette), m^2, always
+// positive; ring need not repeat the first point.
+fn maps_polygon_area_m2(points: &List<MapsPoint>) -> Float {
+    if points.len() < 3 {
+        return 0.0 / 0.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < points.len() {
+        let p1 = &points[i];
+        let p2 = &points[(i + 1) % points.len()];
+        if !maps_point_is_valid(p1) || !maps_point_is_valid(p2) {
+            return 0.0 / 0.0;
+        }
+        let dlon = maps_deg_to_rad(
+            maps_normalize_lon(p2.lon - p1.lon));
+        total = total + dlon * (2.0
+            + maps_sin(maps_deg_to_rad(p1.lat))
+            + maps_sin(maps_deg_to_rad(p2.lat)));
+        i = i + 1;
+    }
+    return maps_abs(total) * MAPS_EARTH_RADIUS_M
+        * MAPS_EARTH_RADIUS_M / 2.0;
+}
+// Ray casting in lon/lat with longitudes unwrapped relative to
+// the first vertex, so a polygon crossing the antimeridian
+// tests correctly. Boundary counts as inside.
+fn maps_point_in_polygon(p: &MapsPoint,
+                         points: &List<MapsPoint>) -> Bool {
+    if !maps_point_is_valid(p) || points.len() < 3 {
+        return false;
+    }
+    var i = 0;
+    while i < points.len() {
+        if !maps_point_is_valid(&points[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let origin = points[0].lon;
+    let px = maps_normalize_lon(p.lon - origin);
+    let py = p.lat;
+    var inside = false;
+    var j = points.len() - 1;
+    i = 0;
+    while i < points.len() {
+        let xi = maps_normalize_lon(points[i].lon - origin);
+        let yi = points[i].lat;
+        let xj = maps_normalize_lon(points[j].lon - origin);
+        let yj = points[j].lat;
+        if (yi > py) != (yj > py) {
+            let x_cross = xi + (py - yi) * (xj - xi) / (yj - yi);
+            if px < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+        i = i + 1;
+    }
+    return inside;
+}
+struct MapsCircle {
+    lat: Float,
+    lon: Float,
+    radius_m: Float
+}
+fn maps_circle_is_valid(c: &MapsCircle) -> Bool {
+    return maps_point_is_valid(&maps_point(c.lat, c.lon))
+        && maps_is_finite(c.radius_m) && c.radius_m > 0.0
+        && c.radius_m <= 20037508.0;
+}
+fn maps_circle_contains(c: &MapsCircle, p: &MapsPoint) -> Bool {
+    if !maps_circle_is_valid(c) {
+        return false;
+    }
+    let d = maps_distance_m(&maps_point(c.lat, c.lon), p);
+    return !maps_is_nan(d) && d <= c.radius_m;
+}
+fn maps_circles_intersect(a: &MapsCircle,
+                          b: &MapsCircle) -> Bool {
+    if !maps_circle_is_valid(a) || !maps_circle_is_valid(b) {
+        return false;
+    }
+    let d = maps_distance_m(&maps_point(a.lat, a.lon),
+                            &maps_point(b.lat, b.lon));
+    return !maps_is_nan(d) && d <= a.radius_m + b.radius_m;
+}
+fn maps_circle_bbox(c: &MapsCircle) -> MapsBBox {
+    if !maps_circle_is_valid(c) {
+        let nan = 0.0 / 0.0;
+        return MapsBBox { min_lat: nan, max_lat: nan,
+                          min_lon: nan, max_lon: nan };
+    }
+    let box = MapsBBox { min_lat: c.lat, max_lat: c.lat,
+                         min_lon: c.lon, max_lon: c.lon };
+    return maps_bbox_expand_m(&box, c.radius_m);
+}
+// Overlay style shared by polyline/polygon/circle: ARGB colour
+// (alpha in the top byte), stroke width px, z-index.
+struct MapsOverlayStyle {
+    stroke_argb: Int,
+    fill_argb: Int,
+    width_px: Int,
+    z_index: Int
+}
+fn maps_overlay_style_is_valid(s: &MapsOverlayStyle) -> Bool {
+    return s.stroke_argb >= 0 && s.stroke_argb <= 4294967295
+        && s.fill_argb >= 0 && s.fill_argb <= 4294967295
+        && s.width_px >= 1 && s.width_px <= 64
+        && s.z_index >= 0 - 1000 && s.z_index <= 1000;
+}
+fn maps_polyline_overlay_is_valid(points: &List<MapsPoint>,
+        style: &MapsOverlayStyle) -> Bool {
+    if points.len() < 2 || !maps_overlay_style_is_valid(style) {
+        return false;
+    }
+    var i = 0;
+    while i < points.len() {
+        if !maps_point_is_valid(&points[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn maps_polygon_overlay_is_valid(points: &List<MapsPoint>,
+        style: &MapsOverlayStyle) -> Bool {
+    return points.len() >= 3
+        && maps_polyline_overlay_is_valid(points, style)
+        && maps_polygon_area_m2(points) > 0.0;
+}
+
+// ---- clustering centres, marker queries ----
+
+struct MapsCluster {
+    lat: Float,
+    lon: Float,
+    count: Int
+}
+// Grid clusters with centroid centres (longitude averaged on
+// the circle, so a cluster at the antimeridian centres there,
+// not at 0). Largest first.
+fn maps_clusters(m: &MapsMap, zoom: Int,
+                 cell_px: Int) -> List<MapsCluster> {
+    var out: List<MapsCluster> = [];
+    if !maps_zoom_is_valid(zoom) || cell_px <= 0 {
+        return [];
+    }
+    let world_px = toFloat(MAPS_TILE_PX
+                           * maps_tiles_per_side(zoom));
+    var cell_x: List<Int> = [];
+    var cell_y: List<Int> = [];
+    var sum_lat: List<Float> = [];
+    var sum_sin: List<Float> = [];
+    var sum_cos: List<Float> = [];
+    var counts: List<Int> = [];
+    var i = 0;
+    while i < m.markers.len() {
+        let marker = &m.markers[i];
+        if maps_point_is_valid(&maps_point(marker.lat,
+                                           marker.lon)) {
+            let px = (maps_normalize_lon(marker.lon) + 180.0)
+                / 360.0 * world_px;
+            let py = maps_mercator_y_fraction(marker.lat)
+                * world_px;
+            let cx = toInt(px) / cell_px;
+            let cy = toInt(py) / cell_px;
+            var found = 0 - 1;
+            var j = 0;
+            while j < cell_x.len() {
+                if cell_x[j] == cx && cell_y[j] == cy {
+                    found = j;
+                }
+                j = j + 1;
+            }
+            let lon_rad = maps_deg_to_rad(marker.lon);
+            if found >= 0 {
+                sum_lat[found] = sum_lat[found] + marker.lat;
+                sum_sin[found] = sum_sin[found]
+                    + maps_sin(lon_rad);
+                sum_cos[found] = sum_cos[found]
+                    + maps_cos(lon_rad);
+                counts[found] = counts[found] + 1;
+            } else {
+                cell_x.push(cx);
+                cell_y.push(cy);
+                sum_lat.push(marker.lat);
+                sum_sin.push(maps_sin(lon_rad));
+                sum_cos.push(maps_cos(lon_rad));
+                counts.push(1);
+            }
+        }
+        i = i + 1;
+    }
+    var k = 0;
+    while k < counts.len() {
+        out.push(MapsCluster {
+            lat: sum_lat[k] / toFloat(counts[k]),
+            lon: maps_normalize_lon(maps_rad_to_deg(
+                maps_atan2(sum_sin[k], sum_cos[k]))),
+            count: counts[k]
+        });
+        k = k + 1;
+    }
+    var a = 1;
+    while a < out.len() {
+        var b = a;
+        while b > 0 && out[b].count > out[b - 1].count {
+            let tmp_lat = out[b].lat;
+            let tmp_lon = out[b].lon;
+            let tmp_count = out[b].count;
+            out[b].lat = out[b - 1].lat;
+            out[b].lon = out[b - 1].lon;
+            out[b].count = out[b - 1].count;
+            out[b - 1].lat = tmp_lat;
+            out[b - 1].lon = tmp_lon;
+            out[b - 1].count = tmp_count;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+fn maps_move_marker(m: &mut MapsMap, id: &String,
+                    lat: Float, lon: Float) -> Int {
+    let at = maps_find_marker(m, id);
+    if at < 0 {
+        return MAPS_NOT_FOUND;
+    }
+    if !maps_point_is_valid(&maps_point(lat, lon)) {
+        return MAPS_INVALID;
+    }
+    m.markers[at].lat = lat;
+    m.markers[at].lon = lon;
+    return MAPS_OK;
+}
+// Marker ids ordered nearest-first from a point.
+fn maps_markers_by_distance(m: &MapsMap, lat: Float,
+                            lon: Float) -> List<String> {
+    var ids: List<String> = [];
+    var dists: List<Float> = [];
+    let target = maps_point(lat, lon);
+    if !maps_point_is_valid(&target) {
+        return [];
+    }
+    var i = 0;
+    while i < m.markers.len() {
+        let d = maps_distance_m(
+            &maps_point(m.markers[i].lat, m.markers[i].lon),
+            &target);
+        if !maps_is_nan(d) {
+            ids.push(maps_copy(&m.markers[i].id));
+            dists.push(d);
+        }
+        i = i + 1;
+    }
+    var a = 1;
+    while a < ids.len() {
+        var b = a;
+        while b > 0 && dists[b] < dists[b - 1] {
+            let td = dists[b];
+            dists[b] = dists[b - 1];
+            dists[b - 1] = td;
+            let ti = maps_copy(&ids[b]);
+            ids[b] = maps_copy(&ids[b - 1]);
+            ids[b - 1] = ti;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return ids;
+}
+
+// ---- camera animation / framing / scale ----
+
+// Interpolate cameras for animation: position along the great
+// circle, zoom linear, bearing along the shortest arc (350 ->
+// 10 passes through 0, not backwards through 180), tilt linear.
+fn maps_camera_interpolate(a: &MapsCamera, b: &MapsCamera,
+                           fraction_milli: Int) -> MapsCamera {
+    if !maps_camera_is_valid(a) || !maps_camera_is_valid(b)
+        || fraction_milli < 0 || fraction_milli > 1000 {
+        return maps_camera_new(0.0 / 0.0, 0.0 / 0.0,
+                               0.0 / 0.0, 0.0 / 0.0, 0.0 / 0.0);
+    }
+    let f = toFloat(fraction_milli) / 1000.0;
+    let pos = maps_interpolate(&maps_point(a.lat, a.lon),
+                               &maps_point(b.lat, b.lon),
+                               fraction_milli);
+    var dbearing = maps_normalize_lon(b.bearing_deg
+                                     - a.bearing_deg);
+    return maps_camera_new(pos.lat, pos.lon,
+        a.zoom + (b.zoom - a.zoom) * f,
+        maps_normalize_bearing(a.bearing_deg + dbearing * f),
+        a.tilt_deg + (b.tilt_deg - a.tilt_deg) * f);
+}
+// Camera framing a box in a viewport (centre + fit zoom).
+fn maps_camera_for_bbox(box: &MapsBBox, viewport_w_px: Int,
+                        viewport_h_px: Int,
+                        padding_px: Int) -> MapsCamera {
+    let zoom = maps_fit_zoom(box.min_lat, box.max_lat,
+        box.min_lon, box.max_lon, viewport_w_px,
+        viewport_h_px, padding_px);
+    if zoom < 0 || !maps_bbox_is_valid(box) {
+        return maps_camera_new(0.0 / 0.0, 0.0 / 0.0,
+                               0.0 / 0.0, 0.0 / 0.0, 0.0 / 0.0);
+    }
+    let centre = maps_bbox_center(box);
+    return maps_camera_new(centre.lat, centre.lon,
+                           toFloat(zoom), 0.0, 0.0);
+}
+// Largest zoom at which a circle of radius_m still fits the
+// smaller viewport side.
+fn maps_zoom_for_radius(lat: Float, radius_m: Float,
+                         viewport_px: Int) -> Int {
+    if !maps_is_finite(lat) || !maps_is_finite(radius_m)
+        || radius_m <= 0.0 || viewport_px <= 0 {
+        return 0 - 1;
+    }
+    var zoom = MAPS_MAX_ZOOM;
+    while zoom > MAPS_MIN_ZOOM {
+        let mpp = maps_meters_per_pixel(lat, zoom);
+        if 2.0 * radius_m <= toFloat(viewport_px) * mpp {
+            return zoom;
+        }
+        zoom = zoom - 1;
+    }
+    return MAPS_MIN_ZOOM;
+}
+struct MapsScaleBar {
+    metres: Int,
+    width_px: Int
+}
+// A "nice" scale bar: 1/2/5 x 10^n metres, the largest that
+// fits max_width_px at this latitude/zoom.
+fn maps_scale_bar(lat: Float, zoom: Float,
+                  max_width_px: Int) -> MapsScaleBar {
+    let mpp = maps_meters_per_pixel_zoom(lat, zoom);
+    if maps_is_nan(mpp) || max_width_px <= 0 {
+        return MapsScaleBar { metres: 0, width_px: 0 };
+    }
+    let max_metres = toFloat(max_width_px) * mpp;
+    var power: Float = 1.0;
+    var best: Float = 1.0;
+    var rounds = 0;
+    while rounds < 9 {
+        let steps = [1.0, 2.0, 5.0];
+        var s = 0;
+        while s < 3 {
+            let candidate = steps[s] * power;
+            if candidate <= max_metres && candidate > best {
+                best = candidate;
+            }
+            s = s + 1;
+        }
+        power = power * 10.0;
+        rounds = rounds + 1;
+    }
+    if best > max_metres {
+        return MapsScaleBar { metres: 0, width_px: 0 };
+    }
+    return MapsScaleBar {
+        metres: toInt(best),
+        width_px: toInt(best / mpp + 0.5)
+    };
+}
+
+// ---- map types, gestures, permission decisions ----
+
+const MAPS_TYPE_NORMAL: Int = 1;
+const MAPS_TYPE_SATELLITE: Int = 2;
+const MAPS_TYPE_TERRAIN: Int = 3;
+const MAPS_TYPE_HYBRID: Int = 4;
+const MAPS_TYPE_NONE: Int = 5;
+fn maps_type_name(map_type: Int) -> String {
+    if map_type == MAPS_TYPE_NORMAL { return "normal"; }
+    if map_type == MAPS_TYPE_SATELLITE { return "satellite"; }
+    if map_type == MAPS_TYPE_TERRAIN { return "terrain"; }
+    if map_type == MAPS_TYPE_HYBRID { return "hybrid"; }
+    if map_type == MAPS_TYPE_NONE { return "none"; }
+    return "unknown";
+}
+struct MapsGestures {
+    scroll: Bool,
+    zoom: Bool,
+    rotate: Bool,
+    tilt: Bool,
+    compass: Bool,
+    my_location_button: Bool
+}
+// Permission states, mirroring the Mobile Extensions broker
+// (granted / limited / denied / denied-forever / unavailable).
+const MAPS_PERM_GRANTED: Int = 1;
+const MAPS_PERM_LIMITED: Int = 2;
+const MAPS_PERM_DENIED: Int = 3;
+const MAPS_PERM_DENIED_FOREVER: Int = 4;
+const MAPS_PERM_UNAVAILABLE: Int = 5;
+// May the my-location layer show? Limited (approximate)
+// permission shows a coarse dot only: outcome OK with
+// `coarse` set by maps_location_is_coarse.
+fn maps_location_layer_decision(permission: Int,
+                                provider_available: Bool) -> Int {
+    if !provider_available
+        || permission == MAPS_PERM_UNAVAILABLE {
+        return MAPS_UNAVAILABLE;
+    }
+    if permission == MAPS_PERM_GRANTED
+        || permission == MAPS_PERM_LIMITED {
+        return MAPS_OK;
+    }
+    if permission == MAPS_PERM_DENIED
+        || permission == MAPS_PERM_DENIED_FOREVER {
+        return MAPS_DENIED;
+    }
+    return MAPS_INVALID;
+}
+fn maps_location_is_coarse(permission: Int) -> Bool {
+    return permission == MAPS_PERM_LIMITED;
+}
+// Place-picker decision (spec: "choose a location"): the
+// picked point must be valid and inside the allowed radius of
+// the anchor when one is declared (radius_m <= 0 = anywhere).
+fn maps_place_pick_decision(permission: Int,
+                            picked: &MapsPoint,
+                            anchor: &MapsPoint,
+                            radius_m: Float) -> Int {
+    let layer = maps_location_layer_decision(permission, true);
+    if layer != MAPS_OK {
+        return layer;
+    }
+    if !maps_point_is_valid(picked)
+        || !maps_is_finite(radius_m) {
+        return MAPS_INVALID;
+    }
+    if radius_m > 0.0 {
+        if !maps_point_is_valid(anchor) {
+            return MAPS_INVALID;
+        }
+        let d = maps_distance_m(anchor, picked);
+        if maps_is_nan(d) || d > radius_m {
+            return MAPS_TOO_LARGE;
+        }
+    }
+    return MAPS_OK;
+}
+// Directions/geocoding are provider services: without an
+// available provider, its key, and connectivity the honest
+// outcome is UNAVAILABLE, decided before any request is made.
+fn maps_service_decision(provider_available: Bool,
+                         has_api_key: Bool,
+                         online: Bool) -> Int {
+    if !provider_available || !has_api_key || !online {
+        return MAPS_UNAVAILABLE;
+    }
+    return MAPS_OK;
+}
+
+// ---- tile provider model ----
+
+// A tile source as data: URL template with {z}/{x}/{y} (and
+// optional {s} subdomain), attribution (required, as on the
+// map itself), zoom range, TMS y-flip. The adapter fetches;
+// this validates the contract and expands URLs exactly.
+struct MapsTileProvider {
+    url_template: String,
+    attribution: String,
+    subdomains: String,
+    min_zoom: Int,
+    max_zoom: Int,
+    tms: Bool,
+    requires_key: Bool
+}
+fn maps_count_occurrences(s: &String, needle: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i + needle.len() <= s.len() {
+        if s.slice(i, i + needle.len()) == needle {
+            count = count + 1;
+            i = i + needle.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    return count;
+}
+fn maps_tile_provider_problem(p: &MapsTileProvider) -> String {
+    if maps_is_blank(&p.attribution) {
+        return "attribution-required";
+    }
+    if !p.url_template.starts_with(&"https://") {
+        return "https-required";
+    }
+    if maps_count_occurrences(&p.url_template, &"{z}") != 1
+        || maps_count_occurrences(&p.url_template, &"{x}") != 1
+        || maps_count_occurrences(&p.url_template, &"{y}") != 1 {
+        return "template-placeholders";
+    }
+    if maps_count_occurrences(&p.url_template, &"{s}") > 1 {
+        return "template-subdomain";
+    }
+    if maps_count_occurrences(&p.url_template, &"{s}") == 1
+        && p.subdomains.len() == 0 {
+        return "subdomains-missing";
+    }
+    // A key embedded in the template would leak into logs and
+    // the repo; keys are supplied by the adapter at fetch time.
+    if p.url_template.contains(&"key=")
+        || p.url_template.contains(&"api_key")
+        || p.url_template.contains(&"token=") {
+        return "embedded-key";
+    }
+    if p.min_zoom < MAPS_MIN_ZOOM || p.max_zoom > MAPS_MAX_ZOOM
+        || p.max_zoom < p.min_zoom {
+        return "zoom-range";
+    }
+    return "";
+}
+fn maps_replace_all(s: &String, needle: &String,
+                    replacement: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        if i + needle.len() <= s.len()
+            && s.slice(i, i + needle.len()) == needle {
+            out = out + replacement;
+            i = i + needle.len();
+        } else {
+            out = out + s.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+// Expand one tile URL; "" when provider/tile/zoom invalid.
+// Subdomain rotates deterministically by (x + y).
+fn maps_tile_url(p: &MapsTileProvider, tile_x: Int,
+                 tile_y: Int, zoom: Int) -> String {
+    if maps_tile_provider_problem(p).len() > 0
+        || zoom < p.min_zoom || zoom > p.max_zoom {
+        return "";
+    }
+    let n = maps_tiles_per_side(zoom);
+    if tile_x < 0 || tile_y < 0 || tile_x >= n || tile_y >= n {
+        return "";
+    }
+    var y = tile_y;
+    if p.tms {
+        y = n - 1 - tile_y;
+    }
+    var url = maps_copy(&p.url_template);
+    if p.subdomains.len() > 0 {
+        let at = (tile_x + tile_y) % p.subdomains.len();
+        url = maps_replace_all(&url, &"{s}",
+                               &p.subdomains.slice(at, at + 1));
+    }
+    url = maps_replace_all(&url, &"{z}", &to_string(zoom));
+    url = maps_replace_all(&url, &"{x}", &to_string(tile_x));
+    url = maps_replace_all(&url, &"{y}", &to_string(y));
+    return url;
+}
+
+// ---- offline pack lifecycle ----
+
+const MAPS_PACK_PLANNED: Int = 0;
+const MAPS_PACK_DOWNLOADING: Int = 1;
+const MAPS_PACK_PAUSED: Int = 2;
+const MAPS_PACK_COMPLETE: Int = 3;
+const MAPS_PACK_FAILED: Int = 4;
+const MAPS_PACK_EXPIRED: Int = 5;
+struct MapsOfflinePack {
+    state: Int,
+    tiles_total: Int,
+    tiles_done: Int,
+    bytes_estimated: Int,
+    created_ms: Int,
+    expires_ms: Int
+}
+fn maps_pack_new(estimate: &MapsOfflineEstimate,
+                 now_ms: Int, ttl_ms: Int) -> MapsOfflinePack {
+    var state = MAPS_PACK_PLANNED;
+    if estimate.outcome != MAPS_OK || estimate.tiles <= 0
+        || ttl_ms <= 0 {
+        state = MAPS_PACK_FAILED;
+    }
+    return MapsOfflinePack {
+        state: state,
+        tiles_total: estimate.tiles,
+        tiles_done: 0,
+        bytes_estimated: estimate.bytes,
+        created_ms: now_ms,
+        expires_ms: maps_saturating_add(now_ms, ttl_ms)
+    };
+}
+// Start/resume: on a metered connection a large pack needs the
+// user's explicit allowance, decided here, not discovered on
+// the bill. Threshold: 50 MiB.
+fn maps_pack_start(pack: &mut MapsOfflinePack, now_ms: Int,
+                   metered: Bool,
+                   metered_allowed: Bool) -> Int {
+    if pack.state == MAPS_PACK_COMPLETE {
+        return MAPS_OK;
+    }
+    if pack.state != MAPS_PACK_PLANNED
+        && pack.state != MAPS_PACK_PAUSED
+        && pack.state != MAPS_PACK_FAILED {
+        return MAPS_INVALID;
+    }
+    if now_ms >= pack.expires_ms {
+        pack.state = MAPS_PACK_EXPIRED;
+        return MAPS_UNAVAILABLE;
+    }
+    if metered && !metered_allowed
+        && pack.bytes_estimated > 52428800 {
+        return MAPS_DENIED;
+    }
+    pack.state = MAPS_PACK_DOWNLOADING;
+    return MAPS_OK;
+}
+fn maps_pack_progress(pack: &mut MapsOfflinePack,
+                      tiles_done: Int) -> Int {
+    if pack.state != MAPS_PACK_DOWNLOADING {
+        return MAPS_INVALID;
+    }
+    if tiles_done < pack.tiles_done
+        || tiles_done > pack.tiles_total {
+        return MAPS_INVALID;
+    }
+    pack.tiles_done = tiles_done;
+    if tiles_done == pack.tiles_total {
+        pack.state = MAPS_PACK_COMPLETE;
+    }
+    return MAPS_OK;
+}
+fn maps_pack_pause(pack: &mut MapsOfflinePack) -> Int {
+    if pack.state != MAPS_PACK_DOWNLOADING {
+        return MAPS_INVALID;
+    }
+    pack.state = MAPS_PACK_PAUSED;
+    return MAPS_OK;
+}
+fn maps_pack_fail(pack: &mut MapsOfflinePack) -> Int {
+    if pack.state == MAPS_PACK_COMPLETE {
+        return MAPS_INVALID;
+    }
+    pack.state = MAPS_PACK_FAILED;
+    return MAPS_OK;
+}
+fn maps_pack_is_usable(pack: &MapsOfflinePack,
+                       now_ms: Int) -> Bool {
+    return pack.state == MAPS_PACK_COMPLETE
+        && now_ms < pack.expires_ms;
+}
+fn maps_pack_progress_milli(pack: &MapsOfflinePack) -> Int {
+    if pack.tiles_total <= 0 {
+        return 0;
+    }
+    return pack.tiles_done * 1000 / pack.tiles_total;
+}
+
+// ---- route summary / nearest point ----
+
+struct MapsRouteSummary {
+    outcome: Int,
+    distance_m: Int,
+    duration_s: Int,
+    arrival_ms: Int
+}
+fn maps_mode_name(mode: Int) -> String {
+    if mode == MAPS_MODE_WALK { return "walk"; }
+    if mode == MAPS_MODE_BIKE { return "bike"; }
+    if mode == MAPS_MODE_DRIVE { return "drive"; }
+    if mode == MAPS_MODE_TRANSIT { return "transit"; }
+    return "unknown";
+}
+// Waypoints for a directions request: origin, up to 23
+// intermediate stops, destination (provider-typical cap).
+fn maps_waypoints_valid(points: &List<MapsPoint>) -> Bool {
+    if points.len() < 2 || points.len() > 25 {
+        return false;
+    }
+    var i = 0;
+    while i < points.len() {
+        if !maps_point_is_valid(&points[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn maps_route_summary(steps: &List<MapsRouteStep>, mode: Int,
+                      depart_ms: Int) -> MapsRouteSummary {
+    var summary = MapsRouteSummary {
+        outcome: MAPS_INVALID, distance_m: 0,
+        duration_s: 0, arrival_ms: depart_ms
+    };
+    if steps.len() == 0 || !maps_route_steps_valid(steps)
+        || maps_mode_speed_milli_mps(mode) < 0 {
+        return summary;
+    }
+    summary.distance_m = maps_route_total_distance_m(steps);
+    summary.duration_s = maps_route_total_duration_s(steps);
+    summary.arrival_ms = maps_saturating_add(depart_ms,
+        maps_saturating_mul_cap(summary.duration_s, 1000));
+    summary.outcome = MAPS_OK;
+    return summary;
+}
+struct MapsNearestOnPath {
+    ok: Bool,
+    segment: Int,
+    distance_m: Float,
+    along_m: Float
+}
+// Closest approach of p to a path: segment index, distance to
+// it, and distance along the path to the projection.
+fn maps_nearest_on_path(p: &MapsPoint,
+                        points: &List<MapsPoint>)
+        -> MapsNearestOnPath {
+    var result = MapsNearestOnPath {
+        ok: false, segment: 0 - 1,
+        distance_m: 0.0 / 0.0, along_m: 0.0 / 0.0
+    };
+    if !maps_point_is_valid(p) || points.len() < 2 {
+        return result;
+    }
+    var along: Float = 0.0;
+    var i = 0;
+    while i + 1 < points.len() {
+        let seg_len = maps_distance_m(&points[i],
+                                      &points[i + 1]);
+        let d = maps_point_segment_m(p, &points[i],
+                                     &points[i + 1]);
+        if maps_is_nan(seg_len) || maps_is_nan(d) {
+            return result;
+        }
+        if !result.ok || d < result.distance_m {
+            var t: Float = 0.0;
+            if seg_len > 0.0 {
+                let at = maps_along_track_m(p, &points[i],
+                                            &points[i + 1]);
+                if !maps_is_nan(at) {
+                    t = at;
+                    if t > seg_len { t = seg_len; }
+                }
+            }
+            result.ok = true;
+            result.segment = i;
+            result.distance_m = d;
+            result.along_m = along + t;
+        }
+        along = along + seg_len;
+        i = i + 1;
+    }
+    return result;
+}
+
+// ---- coordinate text: decimal, DMS, geohash, GeoJSON ----
+
+fn maps_format_fixed(value: Float, decimals: Int) -> String {
+    if !maps_is_finite(value) || decimals < 0 || decimals > 9 {
+        return "";
+    }
+    var scale: Float = 1.0;
+    var i = 0;
+    while i < decimals {
+        scale = scale * 10.0;
+        i = i + 1;
+    }
+    var scaled = value * scale;
+    var sign = "";
+    if scaled < 0.0 {
+        sign = "-";
+        scaled = 0.0 - scaled;
+    }
+    let rounded = toInt(scaled + 0.5);
+    var digits = to_string(rounded);
+    if decimals == 0 {
+        return sign + digits;
+    }
+    while digits.len() <= decimals {
+        digits = "0" + digits;
+    }
+    let split = digits.len() - decimals;
+    return sign + digits.slice(0, split) + "."
+        + digits.slice(split, digits.len());
+}
+fn maps_format_point(p: &MapsPoint) -> String {
+    if !maps_point_is_valid(p) {
+        return "";
+    }
+    return maps_format_fixed(p.lat, 6) + ","
+        + maps_format_fixed(p.lon, 6);
+}
+// Degrees-minutes-seconds, e.g. 30°02'39.8"N. The degree sign
+// is emitted as its UTF-8 bytes.
+fn maps_format_dms(value: Float, is_lat: Bool) -> String {
+    if !maps_is_finite(value) {
+        return "";
+    }
+    if is_lat && maps_abs(value) > 90.0 {
+        return "";
+    }
+    if !is_lat && maps_abs(value) > 180.0 {
+        return "";
+    }
+    var hemi = "N";
+    if is_lat && value < 0.0 { hemi = "S"; }
+    if !is_lat && value < 0.0 { hemi = "W"; }
+    if !is_lat && value >= 0.0 { hemi = "E"; }
+    let abs_v = maps_abs(value);
+    var deg = toInt(abs_v);
+    let minutes_full = (abs_v - toFloat(deg)) * 60.0;
+    var min = toInt(minutes_full);
+    var sec = (minutes_full - toFloat(min)) * 60.0;
+    // Rounding seconds to 0.1 can carry into minutes/degrees.
+    sec = toFloat(toInt(sec * 10.0 + 0.5)) / 10.0;
+    if sec >= 60.0 {
+        sec = 0.0;
+        min = min + 1;
+    }
+    if min >= 60 {
+        min = 0;
+        deg = deg + 1;
+    }
+    var min_text = to_string(min);
+    if min < 10 { min_text = "0" + min_text; }
+    var sec_text = maps_format_fixed(sec, 1);
+    if sec < 10.0 { sec_text = "0" + sec_text; }
+    return to_string(deg) + byte_string(194) + byte_string(176)
+        + min_text + "'" + sec_text + "\"" + hemi;
+}
+// Geohash (base32, lon bits first). Precision 1..12.
+fn maps_geohash_encode(p: &MapsPoint, precision: Int) -> String {
+    if !maps_point_is_valid(p) || precision < 1
+        || precision > 12 {
+        return "";
+    }
+    let alphabet = "0123456789bcdefghjkmnpqrstuvwxyz";
+    var lat_lo: Float = 0.0 - 90.0;
+    var lat_hi: Float = 90.0;
+    var lon_lo: Float = 0.0 - 180.0;
+    var lon_hi: Float = 180.0;
+    var out = "";
+    var bits = 0;
+    var value = 0;
+    var even = true;
+    while out.len() < precision {
+        if even {
+            let mid = (lon_lo + lon_hi) / 2.0;
+            if p.lon >= mid {
+                value = value * 2 + 1;
+                lon_lo = mid;
+            } else {
+                value = value * 2;
+                lon_hi = mid;
+            }
+        } else {
+            let mid = (lat_lo + lat_hi) / 2.0;
+            if p.lat >= mid {
+                value = value * 2 + 1;
+                lat_lo = mid;
+            } else {
+                value = value * 2;
+                lat_hi = mid;
+            }
+        }
+        even = !even;
+        bits = bits + 1;
+        if bits == 5 {
+            out = out + alphabet.slice(value, value + 1);
+            bits = 0;
+            value = 0;
+        }
+    }
+    return out;
+}
+struct MapsGeohashCell {
+    ok: Bool,
+    centre: MapsPoint,
+    lat_err: Float,
+    lon_err: Float
+}
+fn maps_geohash_decode(hash: &String) -> MapsGeohashCell {
+    var cell = MapsGeohashCell {
+        ok: false, centre: maps_point(0.0, 0.0),
+        lat_err: 0.0, lon_err: 0.0
+    };
+    if hash.len() < 1 || hash.len() > 12 {
+        return cell;
+    }
+    let alphabet = "0123456789bcdefghjkmnpqrstuvwxyz";
+    var lat_lo: Float = 0.0 - 90.0;
+    var lat_hi: Float = 90.0;
+    var lon_lo: Float = 0.0 - 180.0;
+    var lon_hi: Float = 180.0;
+    var even = true;
+    var i = 0;
+    while i < hash.len() {
+        var value = 0 - 1;
+        var k = 0;
+        while k < alphabet.len() {
+            if alphabet.byte_at(k) == hash.byte_at(i) {
+                value = k;
+            }
+            k = k + 1;
+        }
+        if value < 0 {
+            return cell;
+        }
+        var bit = 16;
+        while bit >= 1 {
+            let set = (value & bit) != 0;
+            if even {
+                let mid = (lon_lo + lon_hi) / 2.0;
+                if set { lon_lo = mid; } else { lon_hi = mid; }
+            } else {
+                let mid = (lat_lo + lat_hi) / 2.0;
+                if set { lat_lo = mid; } else { lat_hi = mid; }
+            }
+            even = !even;
+            bit = bit / 2;
+        }
+        i = i + 1;
+    }
+    cell.ok = true;
+    cell.centre = maps_point((lat_lo + lat_hi) / 2.0,
+                             (lon_lo + lon_hi) / 2.0);
+    cell.lat_err = (lat_hi - lat_lo) / 2.0;
+    cell.lon_err = (lon_hi - lon_lo) / 2.0;
+    return cell;
+}
+// GeoJSON (RFC 7946): positions are [lon, lat]. Export for
+// Point/LineString/Polygon; import scans the coordinates
+// array of a geometry/feature and validates every position.
+fn maps_geojson_point(p: &MapsPoint) -> String {
+    if !maps_point_is_valid(p) {
+        return "";
+    }
+    return "{\"type\":\"Point\",\"coordinates\":["
+        + maps_format_fixed(p.lon, 6) + ","
+        + maps_format_fixed(p.lat, 6) + "]}";
+}
+fn maps_geojson_positions(points: &List<MapsPoint>) -> String {
+    var out = "";
+    var i = 0;
+    while i < points.len() {
+        if !maps_point_is_valid(&points[i]) {
+            return "";
+        }
+        if i > 0 { out = out + ","; }
+        out = out + "[" + maps_format_fixed(points[i].lon, 6)
+            + "," + maps_format_fixed(points[i].lat, 6) + "]";
+        i = i + 1;
+    }
+    return out;
+}
+fn maps_geojson_linestring(points: &List<MapsPoint>) -> String {
+    if points.len() < 2 {
+        return "";
+    }
+    let positions = maps_geojson_positions(points);
+    if positions.len() == 0 {
+        return "";
+    }
+    return "{\"type\":\"LineString\",\"coordinates\":["
+        + positions + "]}";
+}
+fn maps_geojson_polygon(points: &List<MapsPoint>) -> String {
+    if points.len() < 3 {
+        return "";
+    }
+    var ring: List<MapsPoint> = [];
+    var i = 0;
+    while i < points.len() {
+        ring.push(maps_point(points[i].lat, points[i].lon));
+        i = i + 1;
+    }
+    // RFC 7946 rings are closed: first == last position.
+    if ring[0].lat != ring[ring.len() - 1].lat
+        || ring[0].lon != ring[ring.len() - 1].lon {
+        ring.push(maps_point(ring[0].lat, ring[0].lon));
+    }
+    let positions = maps_geojson_positions(&ring);
+    if positions.len() == 0 {
+        return "";
+    }
+    return "{\"type\":\"Polygon\",\"coordinates\":[["
+        + positions + "]]}";
+}
+struct MapsParseNumber {
+    ok: Bool,
+    value: Float,
+    next: Int
+}
+fn maps_parse_number(s: &String, at: Int) -> MapsParseNumber {
+    var result = MapsParseNumber {
+        ok: false, value: 0.0, next: at
+    };
+    var i = at;
+    var sign: Float = 1.0;
+    if i < s.len() && s.byte_at(i) == 45 {
+        sign = 0.0 - 1.0;
+        i = i + 1;
+    }
+    var value: Float = 0.0;
+    var digits = 0;
+    while i < s.len() && s.byte_at(i) >= 48
+        && s.byte_at(i) <= 57 {
+        value = value * 10.0 + toFloat(s.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return result;
+    }
+    if i < s.len() && s.byte_at(i) == 46 {
+        i = i + 1;
+        var place: Float = 0.1;
+        var frac_digits = 0;
+        while i < s.len() && s.byte_at(i) >= 48
+            && s.byte_at(i) <= 57 {
+            value = value + toFloat(s.byte_at(i) - 48) * place;
+            place = place / 10.0;
+            frac_digits = frac_digits + 1;
+            i = i + 1;
+        }
+        if frac_digits == 0 {
+            return result;
+        }
+    }
+    if i < s.len()
+        && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_sign = 1;
+        if i < s.len() && s.byte_at(i) == 45 {
+            exp_sign = 0 - 1;
+            i = i + 1;
+        } else if i < s.len() && s.byte_at(i) == 43 {
+            i = i + 1;
+        }
+        var exponent = 0;
+        var exp_digits = 0;
+        while i < s.len() && s.byte_at(i) >= 48
+            && s.byte_at(i) <= 57 {
+            exponent = exponent * 10 + (s.byte_at(i) - 48);
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+            if exponent > 400 {
+                return result;
+            }
+        }
+        if exp_digits == 0 {
+            return result;
+        }
+        value = value * maps_exp(toFloat(exp_sign * exponent)
+                                 * 2.302585092994046);
+    }
+    result.ok = true;
+    result.value = sign * value;
+    result.next = i;
+    return result;
+}
+// Parse positions out of a GeoJSON geometry/feature text: the
+// numbers inside "coordinates" are read as [lon, lat] pairs in
+// order (Point 1, LineString n, Polygon ring n). Anything
+// malformed or out of range is ok=false with no points.
+fn maps_geojson_parse_points(text: &String)
+        -> MapsPolylineResult {
+    
+    let key = "\"coordinates\"";
+    var at = 0 - 1;
+    var i = 0;
+    while i + key.len() <= text.len() {
+        if text.slice(i, i + key.len()) == key {
+            at = i + key.len();
+            i = text.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if at < 0 {
+        return MapsPolylineResult { ok: false, points: [] };
+    }
+    var numbers: List<Float> = [];
+    var depth = 0;
+    var started = false;
+    var pos = at;
+    while pos < text.len() {
+        let b = text.byte_at(pos);
+        if b == 91 {
+            depth = depth + 1;
+            started = true;
+            pos = pos + 1;
+        } else if b == 93 {
+            depth = depth - 1;
+            pos = pos + 1;
+            if started && depth == 0 {
+                pos = text.len();
+            }
+        } else if started && (b == 45 || (b >= 48 && b <= 57)) {
+            let parsed = maps_parse_number(text, pos);
+            if !parsed.ok {
+                return MapsPolylineResult { ok: false, points: [] };
+            }
+            numbers.push(parsed.value);
+            pos = parsed.next;
+        } else if started && (b == 44 || b == 32 || b == 9
+                   || b == 10 || b == 13) {
+            pos = pos + 1;
+        } else if !started && (b == 58 || b == 32 || b == 9
+                   || b == 10 || b == 13) {
+            pos = pos + 1;
+        } else {
+            return MapsPolylineResult { ok: false, points: [] };
+        }
+    }
+    if !started || depth != 0 || numbers.len() == 0
+        || numbers.len() % 2 != 0 {
+        return MapsPolylineResult { ok: false, points: [] };
+    }
+    var points: List<MapsPoint> = [];
+    var k = 0;
+    while k < numbers.len() {
+        let point = maps_point(numbers[k + 1], numbers[k]);
+        if !maps_point_is_valid(&point) {
+            return MapsPolylineResult { ok: false, points: [] };
+        }
+        points.push(point);
+        k = k + 2;
+    }
+    return MapsPolylineResult { ok: true, points: points };
 }

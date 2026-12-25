@@ -5114,9 +5114,9 @@ impl Parser {
         Ok(Pattern::Or(alts))
     }
 
-    /// One integer bound of a range pattern (or a negative
-    /// integer literal pattern): `-`? integer literal, plain or
-    /// suffixed (`-5`, `255u8`, `-128i8`).
+    /// One bound of a range pattern (or a negative integer
+    /// literal pattern): `-`? integer literal, plain or suffixed
+    /// (`-5`, `255u8`, `-128i8`), or a Char literal (`'a'`).
     fn parse_pattern_bound(&mut self) -> PResult<RangeBound> {
         let neg = self.eat(&Tok::Minus);
         let span = self.span();
@@ -5126,10 +5126,25 @@ impl Parser {
                 Ok(RangeBound {
                     value: if neg { -(n as i128) } else { n as i128 },
                     suffix: None,
+                    is_char: false,
                 })
             }
             Tok::Num(v) => {
                 self.bump();
+                if let NumValue::Char(c) = v {
+                    if neg {
+                        return Err(Diagnostic::new(
+                            span,
+                            "E002",
+                            "a Char pattern bound cannot be negated",
+                        ));
+                    }
+                    return Ok(RangeBound {
+                        value: c as i128,
+                        suffix: None,
+                        is_char: true,
+                    });
+                }
                 let Some(magnitude) = v.int_value() else {
                     return Err(Diagnostic::new(
                         span,
@@ -5158,6 +5173,7 @@ impl Parser {
                 Ok(RangeBound {
                     value,
                     suffix: Some(sfx),
+                    is_char: false,
                 })
             }
             Tok::IntMag(n, sfx) => {
@@ -5180,9 +5196,10 @@ impl Parser {
                     } else {
                         Some(sfx)
                     },
+                    is_char: false,
                 })
             }
-            _ => Err(self.err_expected("integer pattern bound")),
+            _ => Err(self.err_expected("integer or Char pattern bound")),
         }
     }
 
@@ -5231,13 +5248,6 @@ impl Parser {
                 })
             }
             Tok::Int(_) | Tok::Num(_) | Tok::IntMag(..) | Tok::Minus => {
-                // A Char literal pattern stands alone (no ranges).
-                if let Tok::Num(NumValue::Char(_)) = self.peek() {
-                    let Tok::Num(v) = self.bump().tok else {
-                        unreachable!()
-                    };
-                    return Ok(Pattern::Literal(LitPat::Num(v)));
-                }
                 let lo = self.parse_pattern_bound()?;
                 if *self.peek() == Tok::DotDot || *self.peek() == Tok::DotDotEq {
                     let inclusive = *self.peek() == Tok::DotDotEq;
@@ -5249,7 +5259,7 @@ impl Parser {
                     ) {
                         Some(self.parse_pattern_bound()?)
                     } else if inclusive {
-                        return Err(self.err_expected("integer bound after `..=`"));
+                        return Err(self.err_expected("integer or Char bound after `..=`"));
                     } else {
                         None
                     };
@@ -5258,6 +5268,10 @@ impl Parser {
                         hi,
                         inclusive,
                     })
+                } else if lo.is_char {
+                    let c =
+                        char::from_u32(lo.value as u32).expect("Char literal is a scalar value");
+                    Ok(Pattern::Literal(LitPat::Num(NumValue::Char(c))))
                 } else {
                     Ok(Pattern::Literal(match lo.suffix {
                         None => LitPat::Int(lo.value as i64),
@@ -9886,8 +9900,8 @@ mod tests {
                     && matches!(
                         **inner,
                         Pattern::Range {
-                            lo: Some(RangeBound { value: 1, suffix: None }),
-                            hi: Some(RangeBound { value: 9, suffix: None }),
+                            lo: Some(RangeBound { value: 1, suffix: None, is_char: false }),
+                            hi: Some(RangeBound { value: 9, suffix: None, is_char: false }),
                             inclusive: true
                         }
                     )
@@ -9898,7 +9912,8 @@ mod tests {
                 lo: None,
                 hi: Some(RangeBound {
                     value: 0,
-                    suffix: None
+                    suffix: None,
+                    is_char: false
                 }),
                 inclusive: false
             }
@@ -9908,7 +9923,8 @@ mod tests {
             Pattern::Range {
                 lo: Some(RangeBound {
                     value: 10,
-                    suffix: None
+                    suffix: None,
+                    is_char: false
                 }),
                 hi: None,
                 inclusive: false

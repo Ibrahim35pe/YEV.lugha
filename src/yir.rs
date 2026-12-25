@@ -191,9 +191,58 @@ impl YirModule {
             "yev_rt_udp_local_port",
             "yev_rt_tcp_set_timeout",
             "yev_rt_udp_set_timeout",
+            "yev_rt_net_resolve",
+            "yev_rt_net_parse_ip",
+            "yev_rt_net_last_error",
+            "yev_rt_net_error_string",
+            "yev_rt_net_hostname",
+            "yev_rt_tcp_connect_timeout",
+            "yev_rt_tcp_listen_addr",
+            "yev_rt_tcp_listen6",
+            "yev_rt_tcp_accept_timeout",
+            "yev_rt_tcp_peer_host",
+            "yev_rt_tcp_peer_port",
+            "yev_rt_tcp_local_host",
+            "yev_rt_tcp_local_port",
+            "yev_rt_tcp_recv_n",
+            "yev_rt_tcp_shutdown",
+            "yev_rt_tcp_set_read_timeout",
+            "yev_rt_tcp_set_write_timeout",
+            "yev_rt_udp_set_read_timeout",
+            "yev_rt_udp_set_write_timeout",
+            "yev_rt_tcp_set_nodelay",
+            "yev_rt_tcp_get_nodelay",
+            "yev_rt_tcp_set_keepalive",
+            "yev_rt_tcp_get_keepalive",
+            "yev_rt_tcp_set_keepalive_params",
+            "yev_rt_udp_bind_addr",
+            "yev_rt_udp_bind6",
+            "yev_rt_udp_bind_reuse_addr",
+            "yev_rt_udp_local_host",
+            "yev_rt_udp_disconnect",
+            "yev_rt_udp_peek",
+            "yev_rt_udp_set_broadcast",
+            "yev_rt_udp_get_broadcast",
+            "yev_rt_udp_set_ttl",
+            "yev_rt_udp_get_ttl",
+            "yev_rt_udp_set_multicast_ttl",
+            "yev_rt_udp_set_multicast_loop",
+            "yev_rt_udp_join_multicast",
+            "yev_rt_udp_leave_multicast",
+            "yev_rt_sock_set_recv_buffer",
+            "yev_rt_sock_set_send_buffer",
+            "yev_rt_sock_get_recv_buffer",
+            "yev_rt_sock_get_send_buffer",
+            "yev_rt_sock_set_reuseaddr",
+            "yev_rt_sock_get_reuseaddr",
             "yev_rt_rename_file",
             "yev_rt_fsync_file",
             "yev_rt_fsync_dir",
+            "yev_rt_list_dir",
+            "yev_rt_is_dir",
+            "yev_rt_is_symlink",
+            "yev_rt_make_dir",
+            "yev_rt_remove_dir",
             "yev_rt_file_try_lock",
             "yev_rt_file_unlock",
             "yev_rt_list_pop",
@@ -1631,6 +1680,24 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::ConstInt(one, 1));
                 let next = self.temp(var_ty.clone());
                 self.emit(Inst::Bin(next, BinOp::Add, cur2, one, var_ty.clone()));
+                if var_ty == Type::Char {
+                    // Char iteration steps over Unicode scalar
+                    // values only: U+D7FF is followed by U+E000,
+                    // never a surrogate codepoint.
+                    let gap = self.temp(Type::Char);
+                    self.emit(Inst::ConstInt(gap, 0xD800));
+                    let is_gap = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(is_gap, BinOp::Eq, next, gap, Type::Char));
+                    let fix_l = self.label("for_char_gap");
+                    let store_l = self.label("for_char_store");
+                    self.emit(Inst::BrCond(is_gap, fix_l.clone(), store_l.clone()));
+                    self.emit(Inst::Label(fix_l));
+                    let after_gap = self.temp(Type::Char);
+                    self.emit(Inst::ConstInt(after_gap, 0xE000));
+                    self.emit(Inst::StoreLocal(var_id, after_gap));
+                    self.emit(Inst::Br(cond_l.clone()));
+                    self.emit(Inst::Label(store_l));
+                }
                 self.emit(Inst::StoreLocal(var_id, next));
                 self.emit(Inst::Br(cond_l));
                 self.emit(Inst::Label(end_l));
@@ -3362,18 +3429,71 @@ impl<'a> Lower<'a> {
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
                         | "tcp_recv" | "os_random" | "udp_recv" | "udp_recv_from"
-                        | "udp_peer_host" => Some(Type::Str),
-                        "udp_connect" | "udp_send" | "udp_send_to" | "udp_close"
-                        | "tcp_set_timeout" | "udp_set_timeout" | "rename_file" | "fsync_file"
-                        | "fsync_dir" | "file_unlock" => Some(Type::Bool),
-                        "udp_bind" | "udp_peer_port" | "udp_local_port" | "file_try_lock" => {
-                            Some(Type::Int)
-                        }
+                        | "udp_peer_host" | "net_resolve" | "net_parse_ip" | "net_error_string"
+                        | "net_hostname" | "tcp_peer_host" | "tcp_local_host" | "tcp_recv_n"
+                        | "udp_local_host" | "udp_peek" => Some(Type::Str),
+                        "udp_connect"
+                        | "udp_send"
+                        | "udp_send_to"
+                        | "udp_close"
+                        | "tcp_set_timeout"
+                        | "udp_set_timeout"
+                        | "rename_file"
+                        | "fsync_file"
+                        | "fsync_dir"
+                        | "file_unlock"
+                        | "tcp_shutdown"
+                        | "tcp_set_read_timeout"
+                        | "tcp_set_write_timeout"
+                        | "udp_set_read_timeout"
+                        | "udp_set_write_timeout"
+                        | "tcp_set_nodelay"
+                        | "tcp_set_keepalive"
+                        | "tcp_set_keepalive_params"
+                        | "udp_disconnect"
+                        | "udp_set_broadcast"
+                        | "udp_set_ttl"
+                        | "udp_set_multicast_ttl"
+                        | "udp_set_multicast_loop"
+                        | "udp_join_multicast"
+                        | "udp_leave_multicast"
+                        | "sock_set_recv_buffer"
+                        | "sock_set_send_buffer"
+                        | "sock_set_reuseaddr"
+                        | "is_dir"
+                        | "is_symlink"
+                        | "make_dir"
+                        | "remove_dir" => Some(Type::Bool),
+                        "udp_bind"
+                        | "udp_peer_port"
+                        | "udp_local_port"
+                        | "file_try_lock"
+                        | "net_last_error"
+                        | "tcp_connect_timeout"
+                        | "tcp_listen_addr"
+                        | "tcp_listen6"
+                        | "tcp_accept_timeout"
+                        | "tcp_peer_port"
+                        | "tcp_local_port"
+                        | "tcp_get_nodelay"
+                        | "tcp_get_keepalive"
+                        | "udp_bind_addr"
+                        | "udp_bind6"
+                        | "udp_bind_reuse_addr"
+                        | "udp_get_broadcast"
+                        | "udp_get_ttl"
+                        | "sock_get_recv_buffer"
+                        | "sock_get_send_buffer"
+                        | "sock_get_reuseaddr" => Some(Type::Int),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
                         "panic" | "exit" => Some(Type::Never),
                         "read_file" => Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str))),
+                        "list_dir" => Some(Type::Result(
+                            Box::new(Type::List(Box::new(Type::Str))),
+                            Box::new(Type::Str),
+                        )),
                         "env" => Some(Type::Option(Box::new(Type::Str))),
                         "toFloat" => Some(Type::Float),
                         "toInt8" => Some(Type::Int8),
@@ -5539,15 +5659,43 @@ impl<'a> Lower<'a> {
                     ));
                     return (t, Type::Bool);
                 }
-                "fsync_file" | "fsync_dir" | "file_try_lock" => {
+                "fsync_file" | "fsync_dir" | "file_try_lock" | "list_dir" | "is_dir"
+                | "is_symlink" | "make_dir" | "remove_dir" => {
                     let a = self.expr_borrowed(&args[0]).0;
                     let (rt, ty) = match name.as_str() {
                         "fsync_file" => ("yev_rt_fsync_file", Type::Bool),
                         "fsync_dir" => ("yev_rt_fsync_dir", Type::Bool),
+                        "list_dir" => (
+                            "yev_rt_list_dir",
+                            Type::Result(
+                                Box::new(Type::List(Box::new(Type::Str))),
+                                Box::new(Type::Str),
+                            ),
+                        ),
+                        "is_dir" => ("yev_rt_is_dir", Type::Bool),
+                        "is_symlink" => ("yev_rt_is_symlink", Type::Bool),
+                        "make_dir" => ("yev_rt_make_dir", Type::Bool),
+                        "remove_dir" => ("yev_rt_remove_dir", Type::Bool),
                         _ => ("yev_rt_file_try_lock", Type::Int),
                     };
                     let t = self.temp(ty.clone());
                     self.emit(Inst::RtCall(t, rt, vec![a], ty.clone()));
+                    return (t, ty);
+                }
+                _ if crate::checker::net12_builtin(name).is_some() => {
+                    let (kinds, ret, rt) = crate::checker::net12_builtin(name).expect("guarded");
+                    let mut arg_temps = Vec::new();
+                    for (arg, kind) in args.iter().zip(kinds.chars()) {
+                        let at = match kind {
+                            'S' => self.expr_borrowed(arg).0,
+                            'B' => self.expr(arg, Some(&Type::Bool)).0,
+                            _ => self.expr(arg, Some(&Type::Int)).0,
+                        };
+                        arg_temps.push(at);
+                    }
+                    let ty = crate::checker::net12_ret_type(ret);
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, rt, arg_temps, ty.clone()));
                     return (t, ty);
                 }
                 "append_file" => {

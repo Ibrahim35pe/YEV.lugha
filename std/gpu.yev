@@ -1,0 +1,328 @@
+// YEV GPU decision layer (written in YEV): capability tiers,
+// fallback chain, frame-budget accounting and adaptive
+// quality. Codes mirror android/yev_android_logic.h (yev_gpu_*).
+//
+// Honest scope: this layer renders nothing. The current
+// Android renderer is software (an RGB frame from YEV); this
+// layer decides which tier a device should use, how failure
+// falls back, and how frame time maps to quality steps, so
+// the GLES/Vulkan renderers plug into tested policy instead
+// of ad-hoc checks. No fps claim is made for any device:
+// budgets are arithmetic, proof needs a real device.
+//
+// Rules:
+//   * Vulkan only with a new-enough API and enough RAM for
+//     driver + pipeline cache; GLES3 is the safe accelerated
+//     tier; GLES2 below that; software always works.
+//   * Fallback is strictly down the chain and a failed tier
+//     is never retried in the same session (init failure,
+//     device lost and shader-compile failure all count).
+//   * Quality steps down fast (over-budget EMA, thermal
+//     pressure, battery saver) and up slow (well under
+//     budget plus a cooldown) -- hysteresis, no oscillation.
+//   * Texture caps per tier are respected before allocation.
+
+const GPU_SOFTWARE: Int = 0;
+const GPU_GLES2: Int = 1;
+const GPU_GLES3: Int = 2;
+const GPU_VULKAN: Int = 3;
+
+// Thermal states (android.os.PowerManager thermal status
+// family, collapsed): 0 none, 1 light, 2 moderate, 3 severe+.
+const GPU_THERMAL_NONE: Int = 0;
+const GPU_THERMAL_LIGHT: Int = 1;
+const GPU_THERMAL_MODERATE: Int = 2;
+const GPU_THERMAL_SEVERE: Int = 3;
+
+// Quality levels 0 (lowest) .. GPU_QUALITY_MAX.
+const GPU_QUALITY_MAX: Int = 3;
+const GPU_QUALITY_COOLDOWN_FRAMES: Int = 240;
+
+struct GpuDevice {
+    gles_milli: Int,
+    vulkan_x10: Int,
+    ram_mb: Int,
+    refresh_hz: Int
+}
+
+fn gpu_device_new(gles_milli: Int, vulkan_x10: Int,
+                  ram_mb: Int, refresh_hz: Int) -> GpuDevice {
+    return GpuDevice {
+        gles_milli: gles_milli,
+        vulkan_x10: vulkan_x10,
+        ram_mb: ram_mb,
+        refresh_hz: refresh_hz
+    };
+}
+
+// Highest tier the facts justify. gles_milli: 2000/3000/3100;
+// vulkan_x10: 0 none, 10 = 1.0, 11 = 1.1, 13 = 1.3.
+fn gpu_tier_from_facts(gles_milli: Int, vulkan_x10: Int,
+                       ram_mb: Int) -> Int {
+    if vulkan_x10 >= 11 && ram_mb >= 2048 {
+        return GPU_VULKAN;
+    }
+    if gles_milli >= 3000 {
+        return GPU_GLES3;
+    }
+    if gles_milli >= 2000 {
+        return GPU_GLES2;
+    }
+    return GPU_SOFTWARE;
+}
+
+fn gpu_fallback_next(tier: Int) -> Int {
+    if tier > GPU_SOFTWARE {
+        return tier - 1;
+    }
+    return GPU_SOFTWARE;
+}
+
+fn gpu_tier_name(tier: Int) -> String {
+    if tier == GPU_VULKAN {
+        return "vulkan";
+    }
+    if tier == GPU_GLES3 {
+        return "gles3";
+    }
+    if tier == GPU_GLES2 {
+        return "gles2";
+    }
+    return "software";
+}
+
+// Frame budget in microseconds for a target refresh rate,
+// clamped to sane display rates.
+fn gpu_frame_budget_us(fps: Int) -> Int {
+    var rate = fps;
+    if rate <= 0 {
+        rate = 60;
+    }
+    if rate > 240 {
+        rate = 240;
+    }
+    return 1000000 / rate;
+}
+
+// Jank class: 0 within budget, 1 over (<2x), 2 dropped
+// frame (>=2x), 3 severe (>=4x).
+fn gpu_jank_class(frame_us: Int, fps: Int) -> Int {
+    let budget = gpu_frame_budget_us(fps);
+    if frame_us <= budget {
+        return 0;
+    }
+    if frame_us < budget * 2 {
+        return 1;
+    }
+    if frame_us < budget * 4 {
+        return 2;
+    }
+    return 3;
+}
+
+fn gpu_max_texture(tier: Int) -> Int {
+    if tier == GPU_VULKAN {
+        return 8192;
+    }
+    if tier == GPU_GLES3 {
+        return 4096;
+    }
+    if tier == GPU_GLES2 {
+        return 2048;
+    }
+    return 1024;
+}
+
+// RGBA8 bytes after clamping to the tier cap; 0 for invalid
+// dimensions (refused, not silently allocated).
+fn gpu_texture_bytes(width: Int, height: Int, tier: Int)
+                     -> Int {
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    let cap = gpu_max_texture(tier);
+    var w = width;
+    var h = height;
+    if w > cap {
+        w = cap;
+    }
+    if h > cap {
+        h = cap;
+    }
+    return w * h * 4;
+}
+
+// Starting quality for a tier: accelerated tiers start high,
+// software starts low (CPU fill rate is the bottleneck).
+fn gpu_initial_quality(tier: Int) -> Int {
+    if tier == GPU_VULKAN {
+        return 3;
+    }
+    if tier == GPU_GLES3 {
+        return 2;
+    }
+    if tier == GPU_GLES2 {
+        return 1;
+    }
+    return 0;
+}
+
+// Adaptive quality step: -1 down, 0 hold, +1 up.
+fn gpu_quality_step(quality: Int, max_quality: Int,
+                    ema_frame_us: Int, fps: Int,
+                    thermal: Int, battery_saver: Bool,
+                    frames_since_change: Int) -> Int {
+    let budget = gpu_frame_budget_us(fps);
+    if quality > 0
+        && (ema_frame_us > budget
+            || thermal >= GPU_THERMAL_MODERATE
+            || battery_saver) {
+        return 0 - 1;
+    }
+    if quality < max_quality && thermal == GPU_THERMAL_NONE
+        && !battery_saver
+        && frames_since_change >= GPU_QUALITY_COOLDOWN_FRAMES
+        && ema_frame_us * 5 < budget * 3 {
+        return 1;
+    }
+    return 0;
+}
+
+// Renderer session: chosen tier, failed tiers (never retried
+// this session), frame-time EMA and jank accounting, quality.
+struct GpuSession {
+    tier: Int,
+    failed_mask: Int,
+    quality: Int,
+    max_quality: Int,
+    fps: Int,
+    ema_frame_us: Int,
+    frames: Int,
+    jank_over: Int,
+    jank_dropped: Int,
+    jank_severe: Int,
+    frames_since_change: Int,
+    fallbacks: Int
+}
+
+fn gpu_session_new(device: &GpuDevice) -> GpuSession {
+    let tier = gpu_tier_from_facts(device.gles_milli,
+                                   device.vulkan_x10,
+                                   device.ram_mb);
+    var fps = device.refresh_hz;
+    if fps <= 0 {
+        fps = 60;
+    }
+    return GpuSession {
+        tier: tier,
+        failed_mask: 0,
+        quality: gpu_initial_quality(tier),
+        max_quality: GPU_QUALITY_MAX,
+        fps: fps,
+        ema_frame_us: 0,
+        frames: 0,
+        jank_over: 0,
+        jank_dropped: 0,
+        jank_severe: 0,
+        frames_since_change: GPU_QUALITY_COOLDOWN_FRAMES,
+        fallbacks: 0
+    };
+}
+
+// Record a rendered frame; returns its jank class. EMA is
+// 1/8-weighted integer arithmetic (exact, no float drift).
+fn gpu_record_frame(s: &mut GpuSession, frame_us: Int) -> Int {
+    var us = frame_us;
+    if us < 0 {
+        us = 0;
+    }
+    if s.frames == 0 {
+        s.ema_frame_us = us;
+    } else {
+        s.ema_frame_us = s.ema_frame_us
+            + (us - s.ema_frame_us) / 8;
+    }
+    s.frames = s.frames + 1;
+    s.frames_since_change = s.frames_since_change + 1;
+    let class_code = gpu_jank_class(us, s.fps);
+    if class_code == 1 {
+        s.jank_over = s.jank_over + 1;
+    } else if class_code == 2 {
+        s.jank_dropped = s.jank_dropped + 1;
+    } else if class_code == 3 {
+        s.jank_severe = s.jank_severe + 1;
+    }
+    return class_code;
+}
+
+// Apply adaptive quality for current conditions; returns the
+// step taken. A step resets the cooldown.
+fn gpu_adapt(s: &mut GpuSession, thermal: Int,
+             battery_saver: Bool) -> Int {
+    let step = gpu_quality_step(s.quality, s.max_quality,
+                                s.ema_frame_us, s.fps,
+                                thermal, battery_saver,
+                                s.frames_since_change);
+    if step != 0 {
+        s.quality = s.quality + step;
+        if s.quality < 0 {
+            s.quality = 0;
+        }
+        if s.quality > s.max_quality {
+            s.quality = s.max_quality;
+        }
+        s.frames_since_change = 0;
+    }
+    return step;
+}
+
+// The current tier failed (init/device-lost/shader). Fall
+// back strictly down, skipping tiers already failed this
+// session; software is terminal and cannot fail this way.
+// Returns the new tier.
+fn gpu_tier_failed(s: &mut GpuSession) -> Int {
+    s.failed_mask = s.failed_mask | (1 << s.tier);
+    var next = gpu_fallback_next(s.tier);
+    while next > GPU_SOFTWARE
+        && (s.failed_mask & (1 << next)) != 0 {
+        next = gpu_fallback_next(next);
+    }
+    if next != s.tier {
+        s.fallbacks = s.fallbacks + 1;
+    }
+    s.tier = next;
+    let start = gpu_initial_quality(next);
+    if s.quality > start {
+        s.quality = start;
+    }
+    s.frames_since_change = 0;
+    return next;
+}
+
+// Render scale (per-mille of native resolution) for a quality
+// level -- the main lever adaptive quality pulls.
+fn gpu_render_scale_milli(quality: Int) -> Int {
+    if quality >= 3 {
+        return 1000;
+    }
+    if quality == 2 {
+        return 850;
+    }
+    if quality == 1 {
+        return 700;
+    }
+    return 500;
+}
+
+// Scaled dimension, at least 1px, exact integer math.
+fn gpu_scaled_dimension(pixels: Int, quality: Int) -> Int {
+    if pixels <= 0 {
+        return 0;
+    }
+    let scaled = pixels * gpu_render_scale_milli(quality)
+        / 1000;
+    if scaled < 1 {
+        return 1;
+    }
+    return scaled;
+}

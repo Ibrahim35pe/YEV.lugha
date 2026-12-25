@@ -46,6 +46,14 @@
 // enumerated in docs/deepen11-dns.md (classification PARTIAL:
 // no Ed448/GOST/DSA, no mDNS/DNS-SD, no TSIG, no iterative
 // recursion from the root, no platform resolver integration).
+// Wave 12 adds Ed448 verification (algorithm 16, SHAKE256),
+// TSIG sign/verify (RFC 8945, hmac-md5/sha1/sha224/256/384/
+// 512, response and multi-message chaining via prior MAC),
+// the DoQ message layer (RFC 9250 framing/validation; no
+// QUIC transport in std yet), and mDNS/DNS-SD (RFC 6762/
+// 6763 codec, probing, known-answer suppression, unicast
+// .local resolution; multicast needs runtime socket
+// options). See docs/deepen12-regexdns.md.
 
 import "tls.yev";
 import "http.yev";
@@ -111,70 +119,101 @@ fn dns_read_u32(msg: &String, offset: Int) -> Int {
 }
 
 // A name we are willing to put on the wire: labels of 1..63
-// letters/digits/hyphen/underscore, total wire length <= 255,
-// one optional trailing dot. "." (the root) is valid.
+// bytes, total wire length <= 255, one optional trailing
+// dot. "." (the root) is valid. Unescaped label bytes are
+// letters/digits/hyphen/underscore; RFC 1035 presentation
+// escapes (\., \\, \ , \DDD) carry any other byte, which
+// DNS-SD instance names need (spaces, dots in the instance
+// label). This is the exact inverse of dns_escape_label.
 fn dns_validate_name(name: &String) -> Bool {
-    if name.len() == 0 || name.len() > 254 {
-        return false;
-    }
-    if &name.slice(0, name.len()) == &"." {
-        return true;
-    }
-    var label_start = 0;
-    var wire_len = 1;
-    var i = 0;
-    while i <= name.len() {
-        if i == name.len() || name.byte_at(i) == 46 {
-            let label_len = i - label_start;
-            if label_len == 0 {
-                // Only the empty label after a trailing dot.
-                if i != name.len() || i == 0 {
-                    return false;
-                }
-            } else {
-                if label_len > 63 {
-                    return false;
-                }
-                if name.byte_at(label_start) == 45
-                    || name.byte_at(i - 1) == 45 {
-                    return false;
-                }
-                wire_len = wire_len + label_len + 1;
-            }
-            label_start = i + 1;
-        } else {
-            let b = name.byte_at(i);
-            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-                || (b >= 48 && b <= 57) || b == 45 || b == 95;
-            if !ok {
-                return false;
-            }
-        }
-        i = i + 1;
-    }
-    return wire_len <= 255;
+    return dns_encode_name(name).len() > 0;
 }
-// Wire form of a name (length-prefixed labels, zero terminator),
-// "" when invalid.
+// Wire form of a name (length-prefixed labels, zero
+// terminator), "" when invalid.
 fn dns_encode_name(name: &String) -> String {
-    if !dns_validate_name(name) {
+    if name.len() == 0 || name.len() > 1024 {
         return "";
     }
     if &name.slice(0, name.len()) == &"." {
         return byte_string(0);
     }
     var pieces: List<String> = [];
-    var label_start = 0;
+    var label = "";
+    var wire_len = 1;
     var i = 0;
-    while i <= name.len() {
-        if i == name.len() || name.byte_at(i) == 46 {
-            if i > label_start {
-                pieces.push(byte_string(i - label_start));
-                pieces.push(name.slice(label_start, i));
+    var labels_done = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b == 92 {
+            // Escape: \DDD (three digits) or \<char>.
+            if i + 1 >= name.len() {
+                return "";
             }
-            label_start = i + 1;
+            var value = 0;
+            if i + 3 < name.len()
+                && name.byte_at(i + 1) >= 48
+                && name.byte_at(i + 1) <= 57
+                && name.byte_at(i + 2) >= 48
+                && name.byte_at(i + 2) <= 57
+                && name.byte_at(i + 3) >= 48
+                && name.byte_at(i + 3) <= 57 {
+                value = (name.byte_at(i + 1) - 48) * 100
+                    + (name.byte_at(i + 2) - 48) * 10
+                    + (name.byte_at(i + 3) - 48);
+                if value > 255 {
+                    return "";
+                }
+                i = i + 4;
+            } else {
+                value = name.byte_at(i + 1);
+                i = i + 2;
+            }
+            label += byte_string(value);
+        } else if b == 46 {
+            if label.len() == 0 {
+                // Only the empty label after a trailing dot.
+                if i != name.len() - 1 || labels_done == 0 {
+                    return "";
+                }
+            } else {
+                if label.len() > 63
+                    || label.byte_at(0) == 45
+                    || label.byte_at(label.len() - 1) == 45 {
+                    return "";
+                }
+                pieces.push(byte_string(label.len()));
+                pieces.push(label.slice(0, label.len()));
+                wire_len = wire_len + label.len() + 1;
+                labels_done = labels_done + 1;
+                label = "";
+            }
+            i = i + 1;
+        } else {
+            let ok = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95;
+            if !ok {
+                return "";
+            }
+            label += name.slice(i, i + 1);
+            i = i + 1;
         }
-        i = i + 1;
+        if label.len() > 63 {
+            return "";
+        }
+    }
+    if label.len() > 0 {
+        if label.byte_at(0) == 45
+            || label.byte_at(label.len() - 1) == 45 {
+            return "";
+        }
+        pieces.push(byte_string(label.len()));
+        pieces.push(label.slice(0, label.len()));
+        wire_len = wire_len + label.len() + 1;
+        labels_done = labels_done + 1;
+    }
+    if labels_done == 0 || wire_len > 255 {
+        return "";
     }
     pieces.push(byte_string(0));
     return dns_join_pieces(&pieces);
@@ -986,13 +1025,15 @@ fn dns_rcode_name(rcode: Int) -> String {
     if rcode == 8 { return "NXRRSET"; }
     if rcode == 9 { return "NOTAUTH"; }
     if rcode == 10 { return "NOTZONE"; }
+    // Extended RCODE registry (RFC 6895): 16 is BADVERS in
+    // EDNS context and BADSIG in TSIG context.
     if rcode == 16 { return "BADVERS"; }
-    if rcode == 17 { return "BADSIG"; }
-    if rcode == 18 { return "BADKEY"; }
-    if rcode == 19 { return "BADTIME"; }
-    if rcode == 20 { return "BADMODE"; }
-    if rcode == 21 { return "BADNAME"; }
-    if rcode == 22 { return "BADALG"; }
+    if rcode == 17 { return "BADKEY"; }
+    if rcode == 18 { return "BADTIME"; }
+    if rcode == 19 { return "BADMODE"; }
+    if rcode == 20 { return "BADNAME"; }
+    if rcode == 21 { return "BADALG"; }
+    if rcode == 22 { return "BADTRUNC"; }
     if rcode == 23 { return "BADCOOKIE"; }
     return "RCODE" + to_string(rcode);
 }
@@ -3481,7 +3522,7 @@ fn dns_dnssec_algorithm_supported(algorithm: Int) -> Bool {
     return algorithm == 5 || algorithm == 7
         || algorithm == 8 || algorithm == 10
         || algorithm == 13 || algorithm == 14
-        || algorithm == 15;
+        || algorithm == 15 || algorithm == 16;
 }
 fn dns_dnssec_algorithm_name(algorithm: Int) -> String {
     if algorithm == 1 { return "RSAMD5"; }
@@ -4116,6 +4157,10 @@ fn dns_dnssec_verify_signature(algorithm: Int,
     if algorithm == 15 {
         return dns_ed25519_verify(public_key, message,
                                   signature);
+    }
+    if algorithm == 16 {
+        return dns_ed448_verify(public_key, message,
+                                signature);
     }
     return false;
 }
@@ -6360,6 +6405,1630 @@ fn dns_lookup_svcb(server: &String, port: Int,
         i = i + 1;
     }
     return out;
+}
+
+
+// ---- Wave 12: Ed448 (DNSSEC algorithm 16), TSIG, DoQ
+// message layer, mDNS/DNS-SD. See docs/deepen12-regexdns.md.
+
+// SHAKE256 (FIPS 202): Keccak-f[1600], rate 136 bytes,
+// suffix 0x1F, pad10*1. Lanes are 64-bit patterns held in
+// signed Ints (shifts wrap as bit patterns, as in hash.yev).
+fn dns_keccak_rotl(x: Int, n: Int) -> Int {
+    if n == 0 {
+        return x;
+    }
+    return (x << n) | ((x >> (64 - n)) & ((1 << n) - 1));
+}
+fn dns_keccak_f1600(state: &mut List<Int>) -> Unit {
+    // Rotation offsets r[x][y], flattened x + 5*y.
+    let rot: List<Int> = [
+        0, 1, 62, 28, 27,
+        36, 44, 6, 55, 20,
+        3, 10, 43, 25, 39,
+        41, 45, 15, 21, 8,
+        18, 2, 61, 56, 14];
+    // Round constants as signed 64-bit patterns.
+    let rc: List<Int> = [
+        1, 32898, 0 - 9223372036854742902,
+        0 - 9223372034707259392, 32907, 2147483649,
+        0 - 9223372034707259263, 0 - 9223372036854743031,
+        138, 136, 2147516425, 2147483658, 2147516555,
+        0 - 9223372036854775669, 0 - 9223372036854742903,
+        0 - 9223372036854743037, 0 - 9223372036854743038,
+        0 - 9223372036854775680, 32778,
+        0 - 9223372034707292150, 0 - 9223372034707259263,
+        0 - 9223372036854742912, 2147483649,
+        0 - 9223372034707259384];
+    var round = 0;
+    while round < 24 {
+        // theta
+        var c: List<Int> = [];
+        var x = 0;
+        while x < 5 {
+            c.push(state[x] ^ state[x + 5] ^ state[x + 10]
+                ^ state[x + 15] ^ state[x + 20]);
+            x = x + 1;
+        }
+        x = 0;
+        while x < 5 {
+            let d = c[(x + 4) % 5]
+                ^ dns_keccak_rotl(c[(x + 1) % 5], 1);
+            var y = 0;
+            while y < 5 {
+                state[x + 5 * y] = state[x + 5 * y] ^ d;
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+        // rho and pi
+        var b: List<Int> = [];
+        var i = 0;
+        while i < 25 {
+            b.push(0);
+            i = i + 1;
+        }
+        x = 0;
+        while x < 5 {
+            var y = 0;
+            while y < 5 {
+                b[y + 5 * ((2 * x + 3 * y) % 5)]
+                    = dns_keccak_rotl(state[x + 5 * y],
+                                      rot[x + 5 * y]);
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+        // chi
+        x = 0;
+        while x < 5 {
+            var y = 0;
+            while y < 5 {
+                state[x + 5 * y] = b[x + 5 * y]
+                    ^ ((b[(x + 1) % 5 + 5 * y] ^ (0 - 1))
+                        & b[(x + 2) % 5 + 5 * y]);
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+        // iota
+        state[0] = state[0] ^ rc[round];
+        round = round + 1;
+    }
+}
+// SHAKE256 of data, out_len bytes ("" when out_len <= 0).
+fn dns_shake256(data: &String, out_len: Int) -> String {
+    if out_len <= 0 {
+        return "";
+    }
+    let rate = 136;
+    var state: List<Int> = [];
+    var i = 0;
+    while i < 25 {
+        state.push(0);
+        i = i + 1;
+    }
+    var pos = 0;
+    var absorbing = true;
+    while absorbing {
+        var block_len = data.len() - pos;
+        var last = false;
+        if block_len >= rate {
+            block_len = rate;
+        } else {
+            last = true;
+        }
+        var j = 0;
+        while j < block_len {
+            let byte = data.byte_at(pos + j);
+            let lane = j / 8;
+            state[lane] = state[lane]
+                ^ (byte << (8 * (j % 8)));
+            j = j + 1;
+        }
+        if last {
+            // Suffix 1111 (0x1F) then pad10*1 final bit.
+            let lane = block_len / 8;
+            state[lane] = state[lane]
+                ^ (31 << (8 * (block_len % 8)));
+            state[(rate - 1) / 8] = state[(rate - 1) / 8]
+                ^ (128 << (8 * ((rate - 1) % 8)));
+        }
+        dns_keccak_f1600(&mut state);
+        pos = pos + block_len;
+        if last {
+            absorbing = false;
+        }
+    }
+    var pieces: List<String> = [];
+    var produced = 0;
+    while produced < out_len {
+        var j = 0;
+        while j < rate && produced < out_len {
+            let lane = state[j / 8];
+            pieces.push(byte_string(
+                (lane >> (8 * (j % 8))) & 255));
+            produced = produced + 1;
+            j = j + 1;
+        }
+        if produced < out_len {
+            dns_keccak_f1600(&mut state);
+        }
+    }
+    return dns_join_pieces(&pieces);
+}
+
+// Ed448 (RFC 8032 section 5.2, DNSSEC RFC 8080): curve
+// x^2 + y^2 = 1 + d x^2 y^2 over p = 2^448 - 2^224 - 1,
+// d = -39081, cofactor 4. Field elements are crypto_bn
+// values (base 2^16 limbs) reduced mod p; multiplication
+// uses the Solinas form 2^448 = 2^224 + 1 (mod p) instead
+// of generic division. Verification only (DNSSEC needs no
+// signing); variable-time, like the other verifiers here.
+fn dns448_p() -> List<Int> {
+    return dns_bn_hex(&"fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+}
+fn dns448_order() -> List<Int> {
+    return dns_bn_hex(&"3fffffffffffffffffffffffffffffffffffffffffffffffffffffff7cca23e9c44edb49aed63690216cc2728dc58f552378c292ab5844f3");
+}
+fn dns448_fe_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var x = crypto_bn_mul(a, b);
+    while crypto_bn_bit_len(&x) > 448 {
+        var lo: List<Int> = [];
+        var i = 0;
+        while i < 28 && i < x.len() {
+            lo.push(x[i]);
+            i = i + 1;
+        }
+        // hi = x >> 448 (drop 28 limbs); hi << 224 is
+        // 14 zero limbs prepended. (crypto_bn shifts are
+        // sub-limb only.)
+        var hi: List<Int> = [];
+        i = 28;
+        while i < x.len() {
+            hi.push(x[i]);
+            i = i + 1;
+        }
+        hi = crypto_bn_trim(&hi);
+        var hi_shifted: List<Int> = [];
+        i = 0;
+        while i < 14 {
+            hi_shifted.push(0);
+            i = i + 1;
+        }
+        i = 0;
+        while i < hi.len() {
+            hi_shifted.push(hi[i]);
+            i = i + 1;
+        }
+        x = crypto_bn_add(
+            &crypto_bn_add(&crypto_bn_trim(&lo), &hi),
+            &crypto_bn_trim(&hi_shifted));
+    }
+    let p = dns448_p();
+    while crypto_bn_cmp(&x, &p) >= 0 {
+        x = crypto_bn_sub(&x, &p);
+    }
+    return crypto_bn_trim(&x);
+}
+fn dns448_fe_add(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    return crypto_bn_modadd(a, b, &dns448_p());
+}
+fn dns448_fe_sub(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    return crypto_bn_modsub(a, b, &dns448_p());
+}
+fn dns448_fe_neg(a: &List<Int>) -> List<Int> {
+    if crypto_bn_is_zero(a) {
+        return crypto_bn_zero();
+    }
+    return crypto_bn_sub(&dns448_p(), a);
+}
+fn dns448_fe_equal(a: &List<Int>, b: &List<Int>) -> Bool {
+    return crypto_bn_cmp(a, b) == 0;
+}
+fn dns448_fe_pow(base: &List<Int>,
+                 exponent: &List<Int>) -> List<Int> {
+    var result = crypto_bn_one();
+    var bit = crypto_bn_bit_len(exponent) - 1;
+    while bit >= 0 {
+        result = dns448_fe_mul(&result, &result);
+        if crypto_bn_bit(exponent, bit) == 1 {
+            result = dns448_fe_mul(&result, base);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+struct DnsEd448Point {
+    x: List<Int>,
+    y: List<Int>,
+    z: List<Int>,
+    t: List<Int>
+}
+fn dns448_identity() -> DnsEd448Point {
+    return DnsEd448Point {
+        x: crypto_bn_zero(), y: crypto_bn_one(),
+        z: crypto_bn_one(), t: crypto_bn_zero()
+    };
+}
+fn dns448_clone(point: &DnsEd448Point) -> DnsEd448Point {
+    return DnsEd448Point {
+        x: crypto_slice(&point.x, 0, point.x.len()),
+        y: crypto_slice(&point.y, 0, point.y.len()),
+        z: crypto_slice(&point.z, 0, point.z.len()),
+        t: crypto_slice(&point.t, 0, point.t.len())
+    };
+}
+// Projective addition for a = 1: with A = Z1 Z2, C = X1 X2,
+// D = Y1 Y2, E = d C D, the affine sums
+// x3 = (x1 y2 + x2 y1) / (1 + d x1 x2 y1 y2),
+// y3 = (y1 y2 - x1 x2) / (1 - d x1 x2 y1 y2) become
+// X3 = (X1 Y2 + X2 Y1) A (A^2 - E),
+// Y3 = (D - C) A (A^2 + E), Z3 = A^4 - E^2.
+fn dns448_add(a: &DnsEd448Point,
+              b: &DnsEd448Point) -> DnsEd448Point {
+    let d = dns_bn_hex(&"fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffff6756");
+    let a_val = dns448_fe_mul(&a.z, &b.z);
+    let a2 = dns448_fe_mul(&a_val, &a_val);
+    let c_val = dns448_fe_mul(&a.x, &b.x);
+    let d_val = dns448_fe_mul(&a.y, &b.y);
+    let e_val = dns448_fe_mul(&d,
+        &dns448_fe_mul(&c_val, &d_val));
+    let cross = dns448_fe_add(
+        &dns448_fe_mul(&a.x, &b.y),
+        &dns448_fe_mul(&b.x, &a.y));
+    let x3 = dns448_fe_mul(
+        &dns448_fe_mul(&cross, &a_val),
+        &dns448_fe_sub(&a2, &e_val));
+    let y3 = dns448_fe_mul(
+        &dns448_fe_mul(
+            &dns448_fe_sub(&d_val, &c_val), &a_val),
+        &dns448_fe_add(&a2, &e_val));
+    let z3 = dns448_fe_sub(
+        &dns448_fe_mul(&a2, &a2),
+        &dns448_fe_mul(&e_val, &e_val));
+    return DnsEd448Point {
+        x: x3, y: y3, z: z3, t: crypto_bn_zero()
+    };
+}
+fn dns448_scalar_mul(scalar: &List<Int>,
+                     point: &DnsEd448Point) -> DnsEd448Point {
+    var result = dns448_identity();
+    var addend = dns448_clone(point);
+    let bits = crypto_bn_bit_len(scalar);
+    var i = 0;
+    while i < bits {
+        if crypto_bn_bit(scalar, i) == 1 {
+            result = dns448_add(&result, &addend);
+        }
+        addend = dns448_add(&addend, &addend);
+        i = i + 1;
+    }
+    return result;
+}
+struct DnsEd448Decoded {
+    ok: Bool,
+    point: DnsEd448Point
+}
+// Decode a 57-byte compressed point (RFC 8032 5.2.2):
+// y little-endian in 56 bytes, sign of x in the top bit of
+// byte 56, all other bits of byte 56 zero. Rejects
+// non-canonical y >= p and encodings with no square root.
+fn dns448_decode(encoded: &String) -> DnsEd448Decoded {
+    if encoded.len() != 57 {
+        return DnsEd448Decoded {
+            ok: false, point: dns448_identity()
+        };
+    }
+    let top = encoded.byte_at(56);
+    if top != 0 && top != 128 {
+        return DnsEd448Decoded {
+            ok: false, point: dns448_identity()
+        };
+    }
+    let sign = top >> 7;
+    var y_bytes: List<Int> = [];
+    var i = 55;
+    while i >= 0 {
+        y_bytes.push(encoded.byte_at(i));
+        i = i - 1;
+    }
+    let y = crypto_bn_from_bytes_be(&y_bytes);
+    if crypto_bn_cmp(&y, &dns448_p()) >= 0 {
+        return DnsEd448Decoded {
+            ok: false, point: dns448_identity()
+        };
+    }
+    let y2 = dns448_fe_mul(&y, &y);
+    let d = dns_bn_hex(&"fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffff6756");
+    let u = dns448_fe_sub(&crypto_bn_one(), &y2);
+    let v = dns448_fe_sub(&crypto_bn_one(),
+                          &dns448_fe_mul(&d, &y2));
+    if crypto_bn_is_zero(&v) {
+        return DnsEd448Decoded {
+            ok: false, point: dns448_identity()
+        };
+    }
+    // x^2 = u/v; p = 3 (mod 4), so sqrt(w) = w^((p+1)/4)
+    // when w is a quadratic residue.
+    let v_inv = dns448_fe_pow(&v, &dns_bn_hex(
+        &"fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffd"));
+    let x2 = dns448_fe_mul(&u, &v_inv);
+    var x = dns448_fe_pow(&x2, &dns_bn_hex(
+        &"3fffffffffffffffffffffffffffffffffffffffffffffffffffffffc0000000000000000000000000000000000000000000000000000000"));
+    if !dns448_fe_equal(&dns448_fe_mul(&x, &x), &x2) {
+        return DnsEd448Decoded {
+            ok: false, point: dns448_identity()
+        };
+    }
+    if crypto_bn_is_zero(&x) && sign == 1 {
+        return DnsEd448Decoded {
+            ok: false, point: dns448_identity()
+        };
+    }
+    if crypto_bn_bit(&x, 0) != sign {
+        x = dns448_fe_neg(&x);
+    }
+    return DnsEd448Decoded {
+        ok: true,
+        point: DnsEd448Point {
+            x: crypto_slice(&x, 0, x.len()),
+            y: crypto_slice(&y, 0, y.len()),
+            z: crypto_bn_one(),
+            t: dns448_fe_mul(&x, &y)
+        }
+    };
+}
+fn dns448_is_identity(point: &DnsEd448Point) -> Bool {
+    return crypto_bn_is_zero(&point.x)
+        && dns448_fe_equal(&point.y, &point.z);
+}
+fn dns448_small_order(point: &DnsEd448Point) -> Bool {
+    let four = dns448_scalar_mul(&dns_bn_hex(&"04"), point);
+    return dns448_is_identity(&four);
+}
+fn dns448_le_to_bn(data: &String) -> List<Int> {
+    var bytes: List<Int> = [];
+    var i = data.len() - 1;
+    while i >= 0 {
+        bytes.push(data.byte_at(i));
+        i = i - 1;
+    }
+    return crypto_bn_from_bytes_be(&bytes);
+}
+// Ed448 verification (RFC 8032 5.2.7, cofactorless):
+// [S]B = R + [k]A with k = SHAKE256(dom4(0, "") || R || A
+// || M, 114) mod L, dom4 = "SigEd448" || 0x00 || 0x00.
+// Small-order A or R and S >= L are rejected.
+fn dns_ed448_verify(public_key: &String,
+                    message: &String,
+                    signature: &String) -> Bool {
+    if public_key.len() != 57 || signature.len() != 114 {
+        return false;
+    }
+    let a_decoded = dns448_decode(public_key);
+    if !a_decoded.ok || dns448_small_order(&a_decoded.point) {
+        return false;
+    }
+    let r_encoded = signature.slice(0, 57);
+    let r_decoded = dns448_decode(&r_encoded);
+    if !r_decoded.ok || dns448_small_order(&r_decoded.point) {
+        return false;
+    }
+    let s = dns448_le_to_bn(&signature.slice(57, 114));
+    let order = dns448_order();
+    if crypto_bn_cmp(&s, &order) >= 0 {
+        return false;
+    }
+    var dom = "SigEd448";
+    dom += byte_string(0);
+    dom += byte_string(0);
+    let hash = dns_shake256(
+        &(dom + r_encoded + dns_copy_str(public_key)
+            + dns_copy_str(message)), 114);
+    let k = crypto_bn_mod(&dns448_le_to_bn(&hash), &order);
+    // Base point encoding (RFC 8032 5.2.1).
+    var base_encoded = "";
+    let base_hex = "14fa30f25b790898adc8d74e2c13bdfdc4397ce61cffd33ad7c2a0051e9c78874098a36c7373ea4b62c7c9563720768824bcb66e71463f6900";
+    match hex_decode_bytes(&base_hex) {
+        Some(bytes) => {
+            base_encoded = crypto_string_of(&bytes);
+        },
+        None => {
+            return false;
+        }
+    };
+    let base = dns448_decode(&base_encoded);
+    if !base.ok {
+        return false;
+    }
+    let left = dns448_scalar_mul(&s, &base.point);
+    let right = dns448_add(&r_decoded.point,
+        &dns448_scalar_mul(&k, &a_decoded.point));
+    return dns448_fe_equal(
+            &dns448_fe_mul(&left.x, &right.z),
+            &dns448_fe_mul(&right.x, &left.z))
+        && dns448_fe_equal(
+            &dns448_fe_mul(&left.y, &right.z),
+            &dns448_fe_mul(&right.y, &left.z));
+}
+
+
+// MD5 (RFC 1321), needed only for legacy TSIG hmac-md5;
+// not used for DNSSEC. 32-bit words in Ints, masked.
+fn dns_md5_rotl(x: Int, n: Int) -> Int {
+    return ((x << n) | (x >> (32 - n))) & 4294967295;
+}
+fn dns_md5_digest(data: &String) -> String {
+    let shifts: List<Int> = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        6, 10, 15, 21];
+    let table: List<Int> = [
+        3614090360, 3905402710, 606105819, 3250441966,
+        4118548399, 1200080426, 2821735955, 4249261313,
+        1770035416, 2336552879, 4294925233, 2304563134,
+        1804603682, 4254626195, 2792965006, 1236535329,
+        4129170786, 3225465664, 643717713, 3921069994,
+        3593408605, 38016083, 3634488961, 3889429448,
+        568446438, 3275163606, 4107603335, 1163531501,
+        2850285829, 4243563512, 1735328473, 2368359562,
+        4294588738, 2272392833, 1839030562, 4259657740,
+        2763975236, 1272893353, 4139469664, 3200236656,
+        681279174, 3936430074, 3572445317, 76029189,
+        3654602809, 3873151461, 530742520, 3299628645,
+        4096336452, 1126891415, 2878612391, 4237533241,
+        1700485571, 2399980690, 4293915773, 2240044497,
+        1873313359, 4264355552, 2734768916, 1309151649,
+        4149444226, 3174756917, 718787259, 3951481745];
+    var padded: List<Int> = [];
+    var i = 0;
+    while i < data.len() {
+        padded.push(data.byte_at(i));
+        i = i + 1;
+    }
+    let bit_len = data.len() * 8;
+    padded.push(128);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    i = 0;
+    while i < 8 {
+        padded.push((bit_len >> (8 * i)) & 255);
+        i = i + 1;
+    }
+    var a0 = 1732584193;
+    var b0 = 4023233417;
+    var c0 = 2562383102;
+    var d0 = 271733878;
+    var block = 0;
+    while block < padded.len() {
+        var words: List<Int> = [];
+        i = 0;
+        while i < 16 {
+            let at = block + 4 * i;
+            words.push(padded[at] | (padded[at + 1] << 8)
+                | (padded[at + 2] << 16)
+                | (padded[at + 3] << 24));
+            i = i + 1;
+        }
+        var a = a0;
+        var b = b0;
+        var c = c0;
+        var d = d0;
+        i = 0;
+        while i < 64 {
+            var f = 0;
+            var g = 0;
+            if i < 16 {
+                f = (b & c) | ((b ^ 4294967295) & d);
+                g = i;
+            } else if i < 32 {
+                f = (d & b) | ((d ^ 4294967295) & c);
+                g = (5 * i + 1) % 16;
+            } else if i < 48 {
+                f = b ^ c ^ d;
+                g = (3 * i + 5) % 16;
+            } else {
+                f = c ^ (b | (d ^ 4294967295));
+                g = (7 * i) % 16;
+            }
+            let sum = (a + f + table[i] + words[g])
+                & 4294967295;
+            a = d;
+            d = c;
+            c = b;
+            b = (b + dns_md5_rotl(sum, shifts[i]))
+                & 4294967295;
+            i = i + 1;
+        }
+        a0 = (a0 + a) & 4294967295;
+        b0 = (b0 + b) & 4294967295;
+        c0 = (c0 + c) & 4294967295;
+        d0 = (d0 + d) & 4294967295;
+        block = block + 64;
+    }
+    var pieces: List<String> = [];
+    let state: List<Int> = [a0, b0, c0, d0];
+    i = 0;
+    while i < 4 {
+        var j = 0;
+        while j < 4 {
+            pieces.push(byte_string(
+                (state[i] >> (8 * j)) & 255));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+// Digest by TSIG algorithm base name; "" when unsupported.
+fn dns_digest_by_name(algorithm: &String,
+                      data: &String) -> String {
+    if &algorithm == &"hmac-md5" {
+        return dns_md5_digest(data);
+    }
+    if &algorithm == &"hmac-sha1" {
+        return crypto_string_of(&sha1_digest(data));
+    }
+    if &algorithm == &"hmac-sha224" {
+        return crypto_string_of(&sha224_digest(data));
+    }
+    if &algorithm == &"hmac-sha256" {
+        return crypto_string_of(&sha256_digest(data));
+    }
+    if &algorithm == &"hmac-sha384" {
+        return crypto_string_of(&sha384_digest(data));
+    }
+    if &algorithm == &"hmac-sha512" {
+        return crypto_string_of(&sha512_digest(data));
+    }
+    return "";
+}
+// Normalize a TSIG algorithm name to its base form
+// ("hmac-sha256"), accepting the legacy
+// "hmac-md5.sig-alg.reg.int" spelling; "" when unsupported.
+fn dns_tsig_algorithm_base(algorithm: &String) -> String {
+    var name = "";
+    var i = 0;
+    while i < algorithm.len() {
+        var b = algorithm.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        name += byte_string(b);
+        i = i + 1;
+    }
+    if name.len() > 0
+        && name.byte_at(name.len() - 1) == 46 {
+        name = name.slice(0, name.len() - 1);
+    }
+    let suffix = ".sig-alg.reg.int";
+    if name.len() > suffix.len()
+        && &name.slice(name.len() - suffix.len(),
+                       name.len()) == &suffix {
+        name = name.slice(0, name.len() - suffix.len());
+    }
+    if &name == &"hmac-md5" || &name == &"hmac-sha1"
+        || &name == &"hmac-sha224" || &name == &"hmac-sha256"
+        || &name == &"hmac-sha384" || &name == &"hmac-sha512" {
+        return name;
+    }
+    return "";
+}
+fn dns_tsig_algorithm_supported(algorithm: &String) -> Bool {
+    return dns_tsig_algorithm_base(algorithm).len() > 0;
+}
+// HMAC (RFC 2104) with a TSIG algorithm; "" when unsupported.
+fn dns_hmac_digest(algorithm: &String, key: &String,
+                   data: &String) -> String {
+    let base = dns_tsig_algorithm_base(algorithm);
+    if base.len() == 0 {
+        return "";
+    }
+    var block_size = 64;
+    if &base == &"hmac-sha384" || &base == &"hmac-sha512" {
+        block_size = 128;
+    }
+    var key_bytes = dns_copy_str(key);
+    if key_bytes.len() > block_size {
+        key_bytes = dns_digest_by_name(&base, &key_bytes);
+    }
+    var inner = "";
+    var outer = "";
+    var i = 0;
+    while i < block_size {
+        var kb = 0;
+        if i < key_bytes.len() {
+            kb = key_bytes.byte_at(i);
+        }
+        inner += byte_string(kb ^ 54);
+        outer += byte_string(kb ^ 92);
+        i = i + 1;
+    }
+    let inner_hash = dns_digest_by_name(
+        &base, &(inner + dns_copy_str(data)));
+    return dns_digest_by_name(
+        &base, &(outer + inner_hash));
+}
+
+// TSIG (RFC 8945): transaction signatures. A TSIG RR is the
+// last additional record, class ANY, TTL 0. The MAC covers
+// [prior MAC size+MAC, when chaining/responding] || DNS
+// message without the TSIG RR and with ARCOUNT decremented
+// || TSIG variables (key name, class ANY, TTL 0, algorithm
+// name, time signed, fudge, error, other length, other).
+struct DnsTsigInfo {
+    ok: Bool,
+    error: String,
+    present: Bool,
+    key_name: String,
+    algorithm: String,
+    time_signed: Int,
+    fudge: Int,
+    mac: String,
+    original_id: Int,
+    tsig_error: Int,
+    other: String,
+    unsigned_message: String
+}
+fn dns_tsig_info_error(message: &String) -> DnsTsigInfo {
+    return DnsTsigInfo {
+        ok: false, error: dns_copy_str(message),
+        present: false, key_name: "", algorithm: "",
+        time_signed: 0, fudge: 0, mac: "",
+        original_id: 0, tsig_error: 0, other: "",
+        unsigned_message: ""
+    };
+}
+// Locate and parse the TSIG RR of a message. ok=true with
+// present=false when there is none; ok=false when the
+// message is malformed or the TSIG is misplaced (not last,
+// not in additional, duplicated, compressed names inside).
+fn dns_tsig_parse(msg: &String) -> DnsTsigInfo {
+    if msg.len() < 12 {
+        return dns_tsig_info_error(
+            &"message shorter than DNS header");
+    }
+    let counts: List<Int> = [
+        dns_read_u16(msg, 4), dns_read_u16(msg, 6),
+        dns_read_u16(msg, 8), dns_read_u16(msg, 10)];
+    var pos = 12;
+    var q = 0;
+    while q < counts[0] {
+        let name = dns_decode_labels(msg, pos, true);
+        if !name.ok {
+            return dns_tsig_info_error(&name.error);
+        }
+        pos = name.next_offset + 4;
+        if pos > msg.len() {
+            return dns_tsig_info_error(
+                &"truncated question");
+        }
+        q = q + 1;
+    }
+    var tsig_start = 0 - 1;
+    var tsig_count = 0;
+    var section = 0;
+    while section < 3 {
+        var i = 0;
+        while i < counts[section + 1] {
+            let record_start = pos;
+            let owner = dns_decode_labels(msg, pos, true);
+            if !owner.ok {
+                return dns_tsig_info_error(&owner.error);
+            }
+            pos = owner.next_offset;
+            if pos + 10 > msg.len() {
+                return dns_tsig_info_error(
+                    &"truncated resource record");
+            }
+            let rtype = dns_read_u16(msg, pos);
+            let rclass = dns_read_u16(msg, pos + 2);
+            let ttl = dns_read_u32(msg, pos + 4);
+            let rdlen = dns_read_u16(msg, pos + 8);
+            pos = pos + 10;
+            if pos + rdlen > msg.len() {
+                return dns_tsig_info_error(
+                    &"rdata runs past end of message");
+            }
+            if rtype == DNS_TYPE_TSIG {
+                tsig_count = tsig_count + 1;
+                if section != 2 {
+                    return dns_tsig_info_error(
+                        &"TSIG outside additional section");
+                }
+                if i != counts[3] - 1
+                    || pos + rdlen != msg.len() {
+                    return dns_tsig_info_error(
+                        &"TSIG is not the last record");
+                }
+                if rclass != DNS_CLASS_ANY || ttl != 0 {
+                    return dns_tsig_info_error(
+                        &"TSIG class/TTL must be ANY/0");
+                }
+                tsig_start = record_start;
+                // Parse RDATA: algorithm name (uncompressed),
+                // time 48, fudge, MAC size+MAC, original ID,
+                // error, other length+other; exact fit.
+                let alg = dns_decode_labels(msg, pos, false);
+                if !alg.ok {
+                    return dns_tsig_info_error(&alg.error);
+                }
+                var at = alg.next_offset;
+                if at + 10 > pos + rdlen {
+                    return dns_tsig_info_error(
+                        &"truncated TSIG rdata");
+                }
+                var time_signed = 0;
+                var ti = 0;
+                while ti < 6 {
+                    time_signed = time_signed * 256
+                        + msg.byte_at(at + ti);
+                    ti = ti + 1;
+                }
+                let fudge = dns_read_u16(msg, at + 6);
+                let mac_size = dns_read_u16(msg, at + 8);
+                at = at + 10;
+                if at + mac_size + 6 > pos + rdlen {
+                    return dns_tsig_info_error(
+                        &"truncated TSIG MAC");
+                }
+                let mac = msg.slice(at, at + mac_size);
+                at = at + mac_size;
+                let original_id = dns_read_u16(msg, at);
+                let tsig_error = dns_read_u16(msg, at + 2);
+                let other_len = dns_read_u16(msg, at + 4);
+                at = at + 6;
+                if at + other_len != pos + rdlen {
+                    return dns_tsig_info_error(
+                        &"TSIG other data length mismatch");
+                }
+                let other = msg.slice(at, at + other_len);
+                var unsigned = msg.slice(0, tsig_start);
+                // ARCOUNT decremented to exclude the TSIG.
+                let ar = counts[3] - 1;
+                unsigned = unsigned.slice(0, 10)
+                    + dns_u16be(ar)
+                    + unsigned.slice(12, unsigned.len());
+                return DnsTsigInfo {
+                    ok: true, error: "", present: true,
+                    key_name: dns_labels_presentation(
+                        &owner.labels),
+                    algorithm: dns_labels_presentation(
+                        &alg.labels),
+                    time_signed: time_signed,
+                    fudge: fudge, mac: mac,
+                    original_id: original_id,
+                    tsig_error: tsig_error, other: other,
+                    unsigned_message: unsigned
+                };
+            }
+            pos = pos + rdlen;
+            i = i + 1;
+        }
+        section = section + 1;
+    }
+    if tsig_count > 0 {
+        return dns_tsig_info_error(&"misplaced TSIG");
+    }
+    if pos != msg.len() {
+        return dns_tsig_info_error(
+            &"trailing bytes after message");
+    }
+    return DnsTsigInfo {
+        ok: true, error: "", present: false,
+        key_name: "", algorithm: "", time_signed: 0,
+        fudge: 0, mac: "", original_id: 0, tsig_error: 0,
+        other: "", unsigned_message: dns_copy_str(msg)
+    };
+}
+fn dns_tsig_variables(key_name: &String,
+                      algorithm: &String,
+                      time_signed: Int, fudge: Int,
+                      tsig_error: Int,
+                      other: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push(dns_canonical_wire(key_name));
+    pieces.push(dns_u16be(DNS_CLASS_ANY));
+    pieces.push(dns_u16be(0));
+    pieces.push(dns_u16be(0));
+    pieces.push(dns_canonical_wire(algorithm));
+    var shift = 40;
+    while shift >= 0 {
+        pieces.push(byte_string(
+            (time_signed >> shift) & 255));
+        shift = shift - 8;
+    }
+    pieces.push(dns_u16be(fudge & 65535));
+    pieces.push(dns_u16be(tsig_error & 65535));
+    pieces.push(dns_u16be(other.len() & 65535));
+    pieces.push(dns_copy_str(other));
+    return dns_join_pieces(&pieces);
+}
+fn dns_tsig_mac_input(unsigned_message: &String,
+                      key_name: &String,
+                      algorithm: &String,
+                      time_signed: Int, fudge: Int,
+                      tsig_error: Int, other: &String,
+                      prior_mac: &String) -> String {
+    var prefix = "";
+    if prior_mac.len() > 0 {
+        prefix = dns_u16be(prior_mac.len())
+            + dns_copy_str(prior_mac);
+    }
+    return prefix + dns_copy_str(unsigned_message)
+        + dns_tsig_variables(key_name, algorithm,
+                             time_signed, fudge,
+                             tsig_error, other);
+}
+// Sign a message. prior_mac is "" for a request, the
+// request MAC for a response, or the previous message MAC
+// in a multi-message (AXFR) chain where every message
+// carries a TSIG. "" when inputs are invalid or the message
+// already carries a TSIG.
+fn dns_tsig_sign_ex(message: &String, key_name: &String,
+                    algorithm: &String, secret: &String,
+                    time_signed: Int, fudge: Int,
+                    original_id: Int, tsig_error: Int,
+                    other: &String,
+                    prior_mac: &String) -> String {
+    let base = dns_tsig_algorithm_base(algorithm);
+    if base.len() == 0 || secret.len() == 0
+        || dns_canonical_wire(key_name).len() == 0
+        || fudge < 0 || fudge > 65535
+        || other.len() > 65535 {
+        return "";
+    }
+    let parsed = dns_tsig_parse(message);
+    if !parsed.ok || parsed.present {
+        return "";
+    }
+    if dns_read_u16(message, 10) >= 65535 {
+        return "";
+    }
+    // The algorithm name on the wire: legacy spelling for
+    // hmac-md5 when the caller asked for it, else the base.
+    var wire_algorithm = dns_copy_str(&base);
+    var lowered = "";
+    var i = 0;
+    while i < algorithm.len() {
+        var b = algorithm.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        lowered += byte_string(b);
+        i = i + 1;
+    }
+    if &lowered == &"hmac-md5.sig-alg.reg.int"
+        || &lowered == &"hmac-md5.sig-alg.reg.int." {
+        wire_algorithm = "hmac-md5.sig-alg.reg.int";
+    }
+    let mac = dns_hmac_digest(&base, secret,
+        &dns_tsig_mac_input(message, key_name,
+                            &wire_algorithm, time_signed,
+                            fudge, tsig_error, other,
+                            prior_mac));
+    if mac.len() == 0 {
+        return "";
+    }
+    var rdata_pieces: List<String> = [];
+    rdata_pieces.push(dns_canonical_wire(&wire_algorithm));
+    var shift = 40;
+    while shift >= 0 {
+        rdata_pieces.push(byte_string(
+            (time_signed >> shift) & 255));
+        shift = shift - 8;
+    }
+    rdata_pieces.push(dns_u16be(fudge));
+    rdata_pieces.push(dns_u16be(mac.len()));
+    rdata_pieces.push(mac);
+    rdata_pieces.push(dns_u16be(original_id & 65535));
+    rdata_pieces.push(dns_u16be(tsig_error & 65535));
+    rdata_pieces.push(dns_u16be(other.len()));
+    rdata_pieces.push(dns_copy_str(other));
+    let rdata = dns_join_pieces(&rdata_pieces);
+    let record = dns_canonical_wire(key_name)
+        + dns_u16be(DNS_TYPE_TSIG)
+        + dns_u16be(DNS_CLASS_ANY)
+        + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(rdata.len()) + rdata;
+    let ar = dns_read_u16(message, 10) + 1;
+    return message.slice(0, 10) + dns_u16be(ar)
+        + message.slice(12, message.len()) + record;
+}
+fn dns_tsig_sign(message: &String, key_name: &String,
+                 algorithm: &String, secret: &String,
+                 time_signed: Int, fudge: Int,
+                 prior_mac: &String) -> String {
+    if message.len() < 12 {
+        return "";
+    }
+    return dns_tsig_sign_ex(message, key_name, algorithm,
+        secret, time_signed, fudge,
+        dns_read_u16(message, 0), 0, &"", prior_mac);
+}
+struct DnsTsigResult {
+    ok: Bool,
+    mac_valid: Bool,
+    error_code: Int,
+    reason: String,
+    key_name: String,
+    algorithm: String,
+    time_signed: Int,
+    fudge: Int,
+    mac: String,
+    original_id: Int,
+    tsig_error: Int,
+    other: String,
+    unsigned_message: String
+}
+fn dns_tsig_error_name(code: Int) -> String {
+    if code == 16 { return "BADSIG"; }
+    if code == 17 { return "BADKEY"; }
+    if code == 18 { return "BADTIME"; }
+    if code == 21 { return "BADALG"; }
+    if code == 22 { return "BADTRUNC"; }
+    return dns_rcode_name(code);
+}
+// Verify a TSIG-signed message against one key. now is the
+// verifier epoch seconds (0 skips the time check; callers
+// should pass real time). prior_mac as in dns_tsig_sign.
+// Truncated MACs are accepted only at or above the RFC
+// 8945 floor: at least 10 bytes and at least half the
+// digest. error_code is 0, a TSIG error (16/17/18/21), or
+// the TSIG error field carried by a validly signed error
+// response (ok then reports mac+time validity and
+// tsig_error names the failure).
+fn dns_tsig_result(info: &DnsTsigInfo, ok: Bool,
+                   mac_valid: Bool, error_code: Int,
+                   reason: &String) -> DnsTsigResult {
+    return DnsTsigResult {
+        ok: ok, mac_valid: mac_valid,
+        error_code: error_code,
+        reason: dns_copy_str(reason),
+        key_name: dns_copy_str(&info.key_name),
+        algorithm: dns_copy_str(&info.algorithm),
+        time_signed: info.time_signed, fudge: info.fudge,
+        mac: dns_copy_str(&info.mac),
+        original_id: info.original_id,
+        tsig_error: info.tsig_error,
+        other: dns_copy_str(&info.other),
+        unsigned_message: dns_copy_str(
+            &info.unsigned_message)
+    };
+}
+fn dns_tsig_verify(message: &String, key_name: &String,
+                   secret: &String, now: Int,
+                   prior_mac: &String) -> DnsTsigResult {
+    let info = dns_tsig_parse(message);
+    if !info.ok {
+        return dns_tsig_result(&info, false, false, 16,
+                               &info.error);
+    }
+    if !info.present {
+        return dns_tsig_result(&info, false, false, 16,
+                               &"no TSIG record");
+    }
+    if !dns_names_equal(&info.key_name, key_name) {
+        return dns_tsig_result(&info, false, false, 17,
+                               &"unknown key name");
+    }
+    let base = dns_tsig_algorithm_base(&info.algorithm);
+    if base.len() == 0 {
+        return dns_tsig_result(
+            &info, false, false, 21,
+            &"unsupported TSIG algorithm");
+    }
+    let expected = dns_hmac_digest(&base, secret,
+        &dns_tsig_mac_input(&info.unsigned_message,
+                            &info.key_name, &info.algorithm,
+                            info.time_signed, info.fudge,
+                            info.tsig_error, &info.other,
+                            prior_mac));
+    let floor = if expected.len() / 2 > 10 {
+        expected.len() / 2
+    } else {
+        10
+    };
+    if info.mac.len() < floor
+        || info.mac.len() > expected.len() {
+        return dns_tsig_result(
+            &info, false, false, 22,
+            &"TSIG MAC truncated below floor");
+    }
+    if !crypto_ct_equal(
+        &crypto_bytes_of(&info.mac),
+        &crypto_bytes_of(
+            &expected.slice(0, info.mac.len()))) {
+        return dns_tsig_result(&info, false, false, 16,
+                               &"TSIG MAC mismatch");
+    }
+    if now > 0 {
+        var skew = now - info.time_signed;
+        if skew < 0 {
+            skew = 0 - skew;
+        }
+        if skew > info.fudge {
+            return dns_tsig_result(
+                &info, false, true, 18,
+                &"TSIG time outside fudge");
+        }
+    }
+    return dns_tsig_result(&info, true, true,
+                           info.tsig_error, &"");
+}
+
+// DNS over QUIC (RFC 9250) message layer. The QUIC
+// transport itself (handshake, streams, congestion control)
+// is not in std -- there is no QUIC engine to run this over
+// yet; what is implemented is everything above the stream:
+// the two-byte length-prefixed framing on a client-initiated
+// bidirectional stream, Message ID 0, query construction
+// with EDNS padding, stream decoding (including partial
+// trailing data), response validation, and the DoQ error
+// code registry. ALPN token is "doq", port 853.
+const DNS_DOQ_PORT: Int = 853;
+fn dns_doq_alpn() -> String {
+    return "doq";
+}
+fn dns_doq_error_name(code: Int) -> String {
+    if code == 0 { return "DOQ_NO_ERROR"; }
+    if code == 1 { return "DOQ_INTERNAL_ERROR"; }
+    if code == 2 { return "DOQ_PROTOCOL_ERROR"; }
+    if code == 3 { return "DOQ_REQUEST_CANCELLED"; }
+    if code == 4 { return "DOQ_EXCESSIVE_LOAD"; }
+    if code == 5 { return "DOQ_UNSPECIFIED_ERROR"; }
+    return "DOQ_ERROR_" + to_string(code);
+}
+// Frame one DNS message for a DoQ stream: two-byte length
+// prefix + message. "" when the message is malformed, over
+// 65535 bytes, or its Message ID is not 0 (RFC 9250 4.2:
+// the ID MUST be 0; stream identity replaces it).
+fn dns_doq_encode(message: &String) -> String {
+    if message.len() < 12 || message.len() > 65535 {
+        return "";
+    }
+    if dns_read_u16(message, 0) != 0 {
+        return "";
+    }
+    if !dns_parse_message_raw(message).ok {
+        return "";
+    }
+    return dns_u16be(message.len())
+        + dns_copy_str(message);
+}
+// Build a framed DoQ query. pad_to > 0 pads the DNS
+// message with an EDNS PADDING option to at least pad_to
+// bytes (RFC 9250 4.3 recommends padding queries; 128 is
+// the usual target). "" on invalid input.
+fn dns_doq_build_query(name: &String, qtype: Int,
+                       do_bit: Bool,
+                       pad_to: Int) -> String {
+    var options: List<DnsEdnsOption> = [];
+    var query = dns_build_query_edns(
+        0, name, qtype, true, false, 1232, do_bit,
+        &options);
+    if query.len() == 0 {
+        return "";
+    }
+    if pad_to > query.len() {
+        // Padding option overhead is 4 bytes; the OPT RR
+        // itself is already present in the unpadded query.
+        let pad_len = pad_to - query.len() - 4;
+        if pad_len >= 0 {
+            options.push(dns_edns_option_padding(pad_len));
+            query = dns_build_query_edns(
+                0, name, qtype, true, false, 1232, do_bit,
+                &options);
+        }
+    }
+    return dns_doq_encode(&query);
+}
+struct DnsDoqStream {
+    ok: Bool,
+    error: String,
+    messages: List<String>,
+    consumed: Int
+}
+// Decode every complete framed message in stream data.
+// A partial trailing frame is not an error: consumed stops
+// before it so the caller can append more stream bytes.
+// A zero-length or malformed message is a protocol error
+// (DOQ_PROTOCOL_ERROR territory).
+fn dns_clone_strings(values: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < values.len() {
+        out.push(dns_copy_str(&values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn dns_doq_decode_stream(data: &String) -> DnsDoqStream {
+    var messages: List<String> = [];
+    var pos = 0;
+    while pos + 2 <= data.len() {
+        let len = dns_read_u16(data, pos);
+        if len == 0 {
+            return DnsDoqStream {
+                ok: false,
+                error: "zero-length DoQ message",
+                messages: dns_clone_strings(&messages),
+                consumed: pos
+            };
+        }
+        if pos + 2 + len > data.len() {
+            break;
+        }
+        let message = data.slice(pos + 2, pos + 2 + len);
+        if !dns_parse_message_raw(&message).ok {
+            return DnsDoqStream {
+                ok: false,
+                error: "malformed DNS message in DoQ stream",
+                messages: dns_clone_strings(&messages),
+                consumed: pos
+            };
+        }
+        if dns_read_u16(&message, 0) != 0 {
+            return DnsDoqStream {
+                ok: false,
+                error: "DoQ message ID is not 0",
+                messages: dns_clone_strings(&messages),
+                consumed: pos
+            };
+        }
+        messages.push(message);
+        pos = pos + 2 + len;
+    }
+    return DnsDoqStream {
+        ok: true, error: "", messages: messages,
+        consumed: pos
+    };
+}
+// Validate a DoQ response against its query: ID 0, QR set,
+// same question. "" when valid, else the reason.
+fn dns_doq_validate_response(query: &String,
+                             response: &String) -> String {
+    let q = dns_parse_message_raw(query);
+    let r = dns_parse_message_raw(response);
+    if !q.ok {
+        return "malformed query";
+    }
+    if !r.ok {
+        return "malformed response";
+    }
+    if r.id != 0 {
+        return "response ID is not 0";
+    }
+    if !r.is_response {
+        return "response QR bit not set";
+    }
+    if q.question_name_wire.len() > 0
+        && (&q.question_name_wire != &r.question_name_wire
+            || q.question_type != r.question_type
+            || q.question_class != r.question_class) {
+        return "response question does not match query";
+    }
+    return "";
+}
+
+// mDNS (RFC 6762) and DNS-SD (RFC 6763). Implemented: the
+// .local name logic, query construction (ID 0, no RD, QU
+// unicast-response bit, multiple questions), response /
+// announcement construction (AA bit, cache-flush bit),
+// known-answer suppression, probing with proposed records
+// in the authority section and the lexicographic
+// tie-breaking comparison, DNS-SD service instance naming,
+// and a unicast .local resolver/responder over the UDP
+// runtime for loopback/legacy-unicast use. Multicast group
+// membership (224.0.0.251 / ff02::fb, TTL 255, interface
+// selection) needs runtime socket options that do not
+// exist yet, so true multicast send/receive is named as
+// remaining in docs/deepen12-regexdns.md, not faked.
+const DNS_MDNS_PORT: Int = 5353;
+fn dns_mdns_multicast_ipv4() -> String {
+    return "224.0.0.251";
+}
+fn dns_mdns_multicast_ipv6() -> String {
+    return "ff02::fb";
+}
+// True for names under .local (case-insensitive, trailing
+// dot optional). The bare "local." TLD itself counts.
+fn dns_mdns_is_local(name: &String) -> Bool {
+    var lowered = "";
+    var i = 0;
+    while i < name.len() {
+        var b = name.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        lowered += byte_string(b);
+        i = i + 1;
+    }
+    if lowered.len() > 0
+        && lowered.byte_at(lowered.len() - 1) == 46 {
+        lowered = lowered.slice(0, lowered.len() - 1);
+    }
+    if &lowered == &"local" {
+        return true;
+    }
+    return lowered.len() > 6
+        && &lowered.slice(lowered.len() - 6,
+                          lowered.len()) == &".local";
+}
+// One mDNS query: ID 0, RD clear, QU bit per
+// unicast_response. "" when the name is invalid.
+fn dns_mdns_build_query(name: &String, qtype: Int,
+                        unicast_response: Bool) -> String {
+    var names: List<String> = [dns_copy_str(name)];
+    var qtypes: List<Int> = [qtype];
+    var qu: List<Bool> = [unicast_response];
+    return dns_mdns_build_query_multi(&names, &qtypes, &qu);
+}
+fn dns_mdns_build_query_multi(names: &List<String>,
+                              qtypes: &List<Int>,
+                              unicast_response: &List<Bool>)
+        -> String {
+    if names.len() == 0 || names.len() != qtypes.len()
+        || names.len() != unicast_response.len() {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push(dns_u16be(0));
+    pieces.push(dns_u16be(0));
+    pieces.push(dns_u16be(names.len()));
+    pieces.push(dns_u16be(0));
+    pieces.push(dns_u16be(0));
+    pieces.push(dns_u16be(0));
+    var i = 0;
+    while i < names.len() {
+        let wire = dns_encode_name(&names[i]);
+        if wire.len() == 0 || qtypes[i] < 1
+            || qtypes[i] > 65535 {
+            return "";
+        }
+        var qclass = DNS_CLASS_IN;
+        if unicast_response[i] {
+            qclass = qclass | 32768;
+        }
+        pieces.push(wire);
+        pieces.push(dns_u16be(qtypes[i]));
+        pieces.push(dns_u16be(qclass));
+        i = i + 1;
+    }
+    let message = dns_join_pieces(&pieces);
+    if message.len() > 65535 {
+        return "";
+    }
+    return message;
+}
+// Copy of a record with the cache-flush bit set (unique
+// record, RFC 6762 10.2) or cleared (shared record).
+fn dns_mdns_record_cache_flush(record: &DnsRawRecord,
+                               flush: Bool) -> DnsRawRecord {
+    var copy = dns_clone_raw_record(record);
+    if flush {
+        copy.rclass = (copy.rclass & 32767) | 32768;
+    } else {
+        copy.rclass = copy.rclass & 32767;
+    }
+    return copy;
+}
+fn dns_mdns_record_is_cache_flush(
+        record: &DnsRawRecord) -> Bool {
+    return (record.rclass & 32768) != 0;
+}
+// mDNS response/announcement: ID 0, QR+AA set, no question
+// (RFC 6762 6: responses carry no question section; the
+// records are the answer), answers + additionals as given.
+// Cache-flush bits are the caller's, via
+// dns_mdns_record_cache_flush. "" on invalid records.
+fn dns_mdns_build_response(
+        answers: &List<DnsRawRecord>,
+        additionals: &List<DnsRawRecord>) -> String {
+    var authorities: List<DnsRawRecord> = [];
+    // flags: QR (32768) + AA (1024)
+    return dns_build_message(0, 33792, &"", 0, 0,
+                             answers, &authorities,
+                             additionals);
+}
+// Known-answer suppression (RFC 6762 7.1): drop records the
+// querier already knows, when the known TTL is at least
+// half the record's TTL.
+fn dns_mdns_filter_known(
+        records: &List<DnsRawRecord>,
+        known: &List<DnsRawRecord>) -> List<DnsRawRecord> {
+    var out: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < records.len() {
+        var suppressed = false;
+        var j = 0;
+        while j < known.len() && !suppressed {
+            if &records[i].name_wire
+                    == &known[j].name_wire
+                && records[i].rtype == known[j].rtype
+                && (records[i].rclass & 32767)
+                    == (known[j].rclass & 32767)
+                && &records[i].rdata_canonical
+                    == &known[j].rdata_canonical
+                && known[j].ttl * 2 >= records[i].ttl {
+                suppressed = true;
+            }
+            j = j + 1;
+        }
+        if !suppressed {
+            out.push(dns_clone_raw_record(&records[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Probe query (RFC 6762 8.1): question for the name with
+// the proposed records in the authority section, QU bit set
+// so conflicts come back unicast during probing.
+fn dns_mdns_build_probe(
+        name: &String, qtype: Int,
+        proposed: &List<DnsRawRecord>) -> String {
+    var answers: List<DnsRawRecord> = [];
+    var additionals: List<DnsRawRecord> = [];
+    return dns_build_message(
+        0, 0, name, qtype, DNS_CLASS_IN | 32768,
+        &answers, proposed, &additionals);
+}
+// Lexicographic record comparison for simultaneous-probe
+// tie-breaking (RFC 6762 8.2): compare class (without the
+// cache-flush bit), then type, then canonical RDATA as a
+// byte string. Negative/zero/positive like a comparator.
+fn dns_mdns_record_compare(a: &DnsRawRecord,
+                           b: &DnsRawRecord) -> Int {
+    let class_a = a.rclass & 32767;
+    let class_b = b.rclass & 32767;
+    if class_a != class_b {
+        return class_a - class_b;
+    }
+    if a.rtype != b.rtype {
+        return a.rtype - b.rtype;
+    }
+    return dns_bytes_compare(&a.rdata_canonical,
+                             &b.rdata_canonical);
+}
+// Simultaneous probe tie-break: true when our proposed set
+// wins (is lexicographically later than) the rival set,
+// comparing the sorted record lists element by element; a
+// strict prefix loses to the longer list. Equal sets are a
+// real conflict (false: rename).
+fn dns_mdns_probe_wins(ours: &List<DnsRawRecord>,
+                       theirs: &List<DnsRawRecord>) -> Bool {
+    var a: List<DnsRawRecord> = [];
+    var b: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < ours.len() {
+        a.push(dns_clone_raw_record(&ours[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < theirs.len() {
+        b.push(dns_clone_raw_record(&theirs[i]));
+        i = i + 1;
+    }
+    // Insertion sort by the tie-break order (sets are small).
+    i = 1;
+    while i < a.len() {
+        var j = i;
+        while j > 0
+            && dns_mdns_record_compare(&a[j], &a[j - 1]) < 0 {
+            let tmp = dns_clone_raw_record(&a[j]);
+            a[j] = dns_clone_raw_record(&a[j - 1]);
+            a[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    i = 1;
+    while i < b.len() {
+        var j = i;
+        while j > 0
+            && dns_mdns_record_compare(&b[j], &b[j - 1]) < 0 {
+            let tmp = dns_clone_raw_record(&b[j]);
+            b[j] = dns_clone_raw_record(&b[j - 1]);
+            b[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var k = 0;
+    while k < a.len() && k < b.len() {
+        let cmp = dns_mdns_record_compare(&a[k], &b[k]);
+        if cmp != 0 {
+            return cmp > 0;
+        }
+        k = k + 1;
+    }
+    return a.len() > b.len();
+}
+// DNS-SD service instance name (RFC 6763 4.1):
+// "<Instance>.<Service>.<Domain>" with dots and backslashes
+// in the instance escaped. service is like "_http._tcp".
+fn dns_mdns_service_name(instance: &String,
+                         service: &String,
+                         domain: &String) -> String {
+    if instance.len() == 0 || service.len() == 0
+        || domain.len() == 0 {
+        return "";
+    }
+    var dom = dns_copy_str(domain);
+    if dom.byte_at(dom.len() - 1) == 46 {
+        dom = dom.slice(0, dom.len() - 1);
+    }
+    let name = dns_escape_label(instance) + "."
+        + dns_copy_str(service) + "." + dom + ".";
+    if dns_encode_name(&name).len() == 0 {
+        return "";
+    }
+    return name;
+}
+// Service enumeration name (RFC 6763 9):
+// "_services._dns-sd._udp.<Domain>".
+fn dns_mdns_enumeration_name(domain: &String) -> String {
+    var dom = dns_copy_str(domain);
+    if dom.len() > 0
+        && dom.byte_at(dom.len() - 1) == 46 {
+        dom = dom.slice(0, dom.len() - 1);
+    }
+    if dom.len() == 0 {
+        return "";
+    }
+    return "_services._dns-sd._udp." + dom + ".";
+}
+// Unicast .local resolution against one responder (legacy
+// unicast / QU-bit path, RFC 6762 5.5 and 6.7): sends an
+// mDNS query over connected UDP and waits for a response
+// carrying the queried name. This is the loopback-testable
+// path; multicast querying needs runtime socket options.
+fn dns_mdns_resolve_unicast(server: &String, port: Int,
+                            name: &String, qtype: Int,
+                            timeout_ms: Int)
+        -> DnsRawMessage {
+    if !dns_mdns_is_local(name) {
+        return dns_raw_message_error(
+            &"not a .local name");
+    }
+    let query = dns_mdns_build_query(name, qtype, true);
+    if query.len() == 0 {
+        return dns_raw_message_error(&"invalid mDNS query");
+    }
+    let fd = dns_rt_udp_bind(0);
+    if fd < 0 {
+        return dns_raw_message_error(&"udp bind failed");
+    }
+    if !dns_rt_udp_connect(fd, server, port) {
+        dns_rt_udp_close(fd);
+        return dns_raw_message_error(
+            &"udp connect failed");
+    }
+    if timeout_ms > 0 {
+        dns_rt_udp_set_timeout(fd, timeout_ms);
+    }
+    if !dns_rt_udp_send(fd, &query) {
+        dns_rt_udp_close(fd);
+        return dns_raw_message_error(&"udp send failed");
+    }
+    let deadline = time_ms() + timeout_ms;
+    var result = dns_raw_message_error(&"mDNS timeout");
+    var done = false;
+    while !done {
+        let packet = dns_rt_udp_recv(fd);
+        if packet.len() == 0 {
+            done = true;
+        } else {
+            let message = dns_parse_message_raw(&packet);
+            if message.ok && message.is_response
+                && message.id == 0 {
+                result = message;
+                done = true;
+            } else if timeout_ms > 0
+                && time_ms() >= deadline {
+                done = true;
+            }
+        }
+    }
+    dns_rt_udp_close(fd);
+    return result;
+}
+// Answer one mDNS query from a fixed record set: records
+// matching a question (name + type, or ANY) go in answers,
+// other records for the same names in additionals. Returns
+// "" when nothing matches (mDNS responders stay silent).
+fn dns_mdns_answer_query(query: &String,
+                         records: &List<DnsRawRecord>)
+        -> String {
+    let parsed = dns_parse_message_raw(query);
+    if !parsed.ok || parsed.is_response {
+        return "";
+    }
+    // Collect every question (raw parse keeps only the
+    // first; mDNS queries commonly carry several).
+    var qnames: List<String> = [];
+    var qtypes: List<Int> = [];
+    var pos = 12;
+    var q = 0;
+    let qd = dns_read_u16(query, 4);
+    while q < qd {
+        let name = dns_decode_labels(query, pos, true);
+        if !name.ok {
+            return "";
+        }
+        pos = name.next_offset;
+        if pos + 4 > query.len() {
+            return "";
+        }
+        qnames.push(dns_labels_canonical_wire(&name.labels));
+        qtypes.push(dns_read_u16(query, pos));
+        pos = pos + 4;
+        q = q + 1;
+    }
+    var answers: List<DnsRawRecord> = [];
+    var additionals: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < records.len() {
+        var is_answer = false;
+        var same_name = false;
+        var j = 0;
+        while j < qnames.len() {
+            if &records[i].name_wire == &qnames[j] {
+                same_name = true;
+                if qtypes[j] == DNS_TYPE_ANY
+                    || qtypes[j] == records[i].rtype {
+                    is_answer = true;
+                }
+            }
+            j = j + 1;
+        }
+        if is_answer {
+            answers.push(dns_clone_raw_record(&records[i]));
+        } else if same_name {
+            additionals.push(
+                dns_clone_raw_record(&records[i]));
+        }
+        i = i + 1;
+    }
+    if answers.len() == 0 {
+        return "";
+    }
+    return dns_mdns_build_response(&answers, &additionals);
+}
+// Serve one mDNS query over UDP on port (unicast reply to
+// the querier). True when a response was sent or the query
+// legitimately had no answer; false on socket failure.
+fn dns_mdns_serve_once_udp(port: Int,
+                           records: &List<DnsRawRecord>)
+        -> Bool {
+    let fd = dns_rt_udp_bind(port);
+    if fd < 0 {
+        return false;
+    }
+    let query = dns_rt_udp_recv_from(fd);
+    if query.len() < 12 {
+        dns_rt_udp_close(fd);
+        return false;
+    }
+    let peer_host = dns_rt_udp_peer_host(fd);
+    let peer_port = dns_rt_udp_peer_port(fd);
+    let response = dns_mdns_answer_query(&query, records);
+    var served = true;
+    if response.len() > 0 {
+        if dns_rt_udp_connect(fd, &peer_host, peer_port) {
+            served = dns_rt_udp_send(fd, &response);
+        } else {
+            served = false;
+        }
+    }
+    dns_rt_udp_close(fd);
+    return served;
 }
 
 // WAVE11-RUNTIME-BEGIN

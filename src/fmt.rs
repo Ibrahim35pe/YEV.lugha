@@ -458,6 +458,10 @@ fn annotation_text(ann: &Annotation) -> String {
 }
 
 fn render_bound(b: crate::ast::RangeBound) -> String {
+    if b.is_char {
+        let c = char::from_u32(b.value as u32).expect("Char bound is a scalar value");
+        return crate::ast::render_char_literal(c);
+    }
     match b.suffix {
         Some(sfx) => format!("{}{}", b.value, sfx.text()),
         None => b.value.to_string(),

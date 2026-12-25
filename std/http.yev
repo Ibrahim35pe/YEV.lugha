@@ -2314,3 +2314,39 @@ fn http_etag_matches(if_none_match: &String, etag: &String) -> Bool {
     }
     return false;
 }
+
+// ---- wave 12: client round-trip with timeouts ----
+// Host may be a hostname, an IPv4 literal, or an IPv6
+// literal with or without brackets; resolution and address
+// fallback are the runtime's (std/net.yev documents them).
+// timeout_ms bounds the connect and each read/write wait;
+// 0 means no timeout. Returns "" on any failure, like
+// http_client_roundtrip.
+fn http_client_roundtrip_timeout(host: &String, port: Int,
+                                 request: &String,
+                                 timeout_ms: Int) -> String {
+    let fd: Int = tcp_connect_timeout(host, port, timeout_ms);
+    if fd < 0 { return ""; }
+    if timeout_ms > 0 {
+        tcp_set_timeout(fd, timeout_ms);
+    }
+    if !tcp_send(fd, request) {
+        tcp_close(fd);
+        return "";
+    }
+    var chunks: List<String> = [];
+    var done = false;
+    while !done {
+        let chunk: String = tcp_recv(fd);
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            chunks.push(chunk);
+            if http_join_chunks(&chunks).len() > 16777216 {
+                done = true;
+            }
+        }
+    }
+    tcp_close(fd);
+    return http_join_chunks(&chunks);
+}

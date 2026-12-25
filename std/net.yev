@@ -1,0 +1,517 @@
+// YEV network library (yev.net, spec 20.7; written in YEV).
+//
+// Typed surface over the runtime socket builtins: hostname
+// resolution (IPv4/IPv6 literals, localhost, /etc/hosts and
+// DNS on x86-64; the platform resolver on AArch64), TCP dial
+// with connect timeout and retry/backoff, dual-stack and
+// address-specific listeners, UDP connected and unconnected
+// datagrams with broadcast/multicast, socket options
+// (timeouts, Nagle, keepalive, buffers, TTL), shutdown
+// halves, peer/local addresses and errno reporting.
+//
+// A failed dial/listen/bind returns a struct whose fd is -1;
+// net_last_error_info() then carries the errno and its text.
+// recv returns "" on EOF, timeout or error (the builtin
+// convention); net_last_error() distinguishes a timeout
+// (EAGAIN, 11) from a clean EOF (0 / unchanged) only when the
+// caller clears it first -- see tcp_conn_recv_exact for the
+// common read-until-N loop. TLS is std/tls.yev /
+// std/https.yev, on by default there with mandatory
+// certificate verification (spec 20.7); this unit is the
+// plain transport underneath.
+
+struct NetError {
+    code: Int,
+    message: String,
+}
+
+struct NetHostPort {
+    ok: Bool,
+    host: String,
+    port: Int,
+}
+
+struct TcpConn {
+    fd: Int,
+}
+
+struct TcpListener {
+    fd: Int,
+}
+
+struct UdpConn {
+    fd: Int,
+}
+
+struct UdpPacket {
+    data: String,
+    host: String,
+    port: Int,
+}
+
+fn net_last_error_info() -> NetError {
+    let code = net_last_error();
+    return NetError { code: code, message: net_error_string(code) };
+}
+
+// All addresses for a host, resolver order (IPv6 first for
+// localhost/DNS where both exist). Empty when unresolvable.
+fn net_resolve_host(host: &String) -> List<String> {
+    let joined = net_resolve(host);
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= joined.len() {
+        if i == joined.len() || joined.byte_at(i) == 32 {
+            if i > start {
+                out.push(joined.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Canonical form of an IP literal, "" when not a literal.
+fn net_canonical_ip(host: &String) -> String {
+    return net_parse_ip(host);
+}
+
+fn net_is_ipv4(host: &String) -> Bool {
+    let canonical = net_parse_ip(host);
+    if canonical.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < canonical.len() {
+        if canonical.byte_at(i) == 58 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn net_is_ipv6(host: &String) -> Bool {
+    let canonical = net_parse_ip(host);
+    var i = 0;
+    while i < canonical.len() {
+        if canonical.byte_at(i) == 58 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn net_is_ip(host: &String) -> Bool {
+    return net_parse_ip(host).len() > 0;
+}
+
+// "host:port", "[v6]:port" and bare "host" (port -1).
+// A bare IPv6 literal without brackets is a host, not a
+// host:port pair (Go's SplitHostPort rule).
+fn net_split_host_port(text: &String) -> NetHostPort {
+    if text.len() == 0 {
+        return NetHostPort { ok: false, host: "", port: 0 - 1 };
+    }
+    if text.byte_at(0) == 91 {
+        var close = 0 - 1;
+        var i = 1;
+        while i < text.len() {
+            if text.byte_at(i) == 93 {
+                close = i;
+            }
+            i = i + 1;
+        }
+        if close < 0 {
+            return NetHostPort { ok: false, host: "", port: 0 - 1 };
+        }
+        let host = text.slice(1, close);
+        if close + 1 == text.len() {
+            return NetHostPort { ok: true, host: text.slice(1, close), port: 0 - 1 };
+        }
+        if text.byte_at(close + 1) != 58 {
+            return NetHostPort { ok: false, host: "", port: 0 - 1 };
+        }
+        let port = net_parse_port(&text.slice(close + 2, text.len()));
+        if port < 0 {
+            return NetHostPort { ok: false, host: "", port: 0 - 1 };
+        }
+        return NetHostPort { ok: true, host: host, port: port };
+    }
+    var colons = 0;
+    var last_colon = 0 - 1;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 58 {
+            colons = colons + 1;
+            last_colon = i;
+        }
+        i = i + 1;
+    }
+    if colons == 0 {
+        return NetHostPort { ok: true, host: text.slice(0, text.len()), port: 0 - 1 };
+    }
+    if colons > 1 {
+        // Bare IPv6 literal (or garbage the resolver rejects).
+        return NetHostPort { ok: true, host: text.slice(0, text.len()), port: 0 - 1 };
+    }
+    let host2 = text.slice(0, last_colon);
+    let port = net_parse_port(&text.slice(last_colon + 1, text.len()));
+    if host2.len() == 0 || port < 0 {
+        return NetHostPort { ok: false, host: "", port: 0 - 1 };
+    }
+    return NetHostPort { ok: true, host: host2, port: port };
+}
+
+fn net_parse_port(text: &String) -> Int {
+    if text.len() == 0 || text.len() > 5 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    if value > 65535 {
+        return 0 - 1;
+    }
+    return value;
+}
+
+fn net_join_host_port(host: &String, port: Int) -> String {
+    var needs_brackets = false;
+    var i = 0;
+    while i < host.len() {
+        if host.byte_at(i) == 58 {
+            needs_brackets = true;
+        }
+        i = i + 1;
+    }
+    if needs_brackets {
+        return "[" + (&host.slice(0, host.len())) + "]:" + (&to_string(port));
+    }
+    return host.slice(0, host.len()) + ":" + (&to_string(port));
+}
+
+// Exponential backoff with a cap (mobile 7.3): attempt 0 is
+// base, doubling per attempt, never above cap. Jitter is the
+// caller's to add; net_dial_retry adds a small time-based
+// jitter so fleets do not retry in lockstep.
+fn net_backoff_ms(attempt: Int, base_ms: Int, cap_ms: Int) -> Int {
+    if base_ms <= 0 {
+        return 0;
+    }
+    var value = base_ms;
+    var i = 0;
+    while i < attempt && value < cap_ms {
+        value = value * 2;
+        i = i + 1;
+    }
+    if value > cap_ms {
+        return cap_ms;
+    }
+    return value;
+}
+
+// ---- TCP ----
+
+// Dial host:port. timeout_ms 0 blocks until the OS gives
+// up; a positive timeout bounds each address attempt.
+// Every resolved address is tried in order.
+fn tcp_dial(host: &String, port: Int, timeout_ms: Int) -> TcpConn {
+    return TcpConn { fd: tcp_connect_timeout(host, port, timeout_ms) };
+}
+
+// Dial with considered retry (mobile 7.3): up to `attempts`
+// tries, exponential backoff from base_ms capped at cap_ms,
+// plus up to 50 ms of jitter.
+fn tcp_dial_retry(host: &String, port: Int, timeout_ms: Int, attempts: Int, base_ms: Int, cap_ms: Int) -> TcpConn {
+    var attempt = 0;
+    var conn = TcpConn { fd: 0 - 1 };
+    while attempt < attempts {
+        conn = tcp_dial(host, port, timeout_ms);
+        if conn.fd >= 0 {
+            return conn;
+        }
+        attempt = attempt + 1;
+        if attempt < attempts {
+            let jitter = time_ms() % 50;
+            sleep_ms(net_backoff_ms(attempt - 1, base_ms, cap_ms) + jitter);
+        }
+    }
+    return conn;
+}
+
+fn tcp_conn_ok(conn: &TcpConn) -> Bool {
+    return conn.fd >= 0;
+}
+
+fn tcp_conn_send(conn: &TcpConn, data: &String) -> Bool {
+    return tcp_send(conn.fd, data);
+}
+
+fn tcp_conn_recv(conn: &TcpConn) -> String {
+    return tcp_recv(conn.fd);
+}
+
+fn tcp_conn_recv_n(conn: &TcpConn, max_bytes: Int) -> String {
+    return tcp_recv_n(conn.fd, max_bytes);
+}
+
+// Read until exactly n bytes, EOF, or a receive timeout /
+// error (then fewer). n <= 0 reads nothing.
+fn tcp_conn_recv_exact(conn: &TcpConn, n: Int) -> String {
+    var out = "";
+    while out.len() < n {
+        let chunk = tcp_recv_n(conn.fd, n - out.len());
+        if chunk.len() == 0 {
+            return out;
+        }
+        out += chunk;
+    }
+    return out;
+}
+
+// Read to EOF (peer shutdown/close or timeout).
+fn tcp_conn_recv_all(conn: &TcpConn) -> String {
+    var out = "";
+    var done = false;
+    while !done {
+        let chunk = tcp_recv(conn.fd);
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            out += chunk;
+        }
+    }
+    return out;
+}
+
+fn tcp_conn_close(conn: &TcpConn) -> Bool {
+    return tcp_close(conn.fd);
+}
+
+// how: 0 = read half, 1 = write half, 2 = both. Shutting
+// down the read half wakes a blocked recv in another task
+// with "" (the cancellation path for a blocked reader).
+fn tcp_conn_shutdown(conn: &TcpConn, how: Int) -> Bool {
+    return tcp_shutdown(conn.fd, how);
+}
+
+fn tcp_conn_set_timeout(conn: &TcpConn, timeout_ms: Int) -> Bool {
+    return tcp_set_timeout(conn.fd, timeout_ms);
+}
+
+fn tcp_conn_set_read_timeout(conn: &TcpConn, timeout_ms: Int) -> Bool {
+    return tcp_set_read_timeout(conn.fd, timeout_ms);
+}
+
+fn tcp_conn_set_write_timeout(conn: &TcpConn, timeout_ms: Int) -> Bool {
+    return tcp_set_write_timeout(conn.fd, timeout_ms);
+}
+
+fn tcp_conn_set_nodelay(conn: &TcpConn, on: Bool) -> Bool {
+    return tcp_set_nodelay(conn.fd, on);
+}
+
+fn tcp_conn_set_keepalive(conn: &TcpConn, on: Bool) -> Bool {
+    return tcp_set_keepalive(conn.fd, on);
+}
+
+fn tcp_conn_peer_addr(conn: &TcpConn) -> String {
+    let host = tcp_peer_host(conn.fd);
+    if host.len() == 0 {
+        return "";
+    }
+    return net_join_host_port(&host, tcp_peer_port(conn.fd));
+}
+
+fn tcp_conn_local_addr(conn: &TcpConn) -> String {
+    let host = tcp_local_host(conn.fd);
+    if host.len() == 0 {
+        return "";
+    }
+    return net_join_host_port(&host, tcp_local_port(conn.fd));
+}
+
+// Listen on host:port. "" is dual-stack any (IPv6 with
+// IPv4-mapped peers, IPv4 fallback); "::" is IPv6-only any;
+// "0.0.0.0" IPv4-only any; a literal/hostname binds its
+// first resolved address.
+fn tcp_listen_on(host: &String, port: Int) -> TcpListener {
+    return TcpListener { fd: tcp_listen_addr(host, port) };
+}
+
+// Dual-stack listener on any address.
+fn tcp_listen_any(port: Int) -> TcpListener {
+    return TcpListener { fd: tcp_listen(port) };
+}
+
+fn tcp_listener_ok(listener: &TcpListener) -> Bool {
+    return listener.fd >= 0;
+}
+
+// Accept one connection; timeout_ms 0 polls once, a
+// positive value bounds the wait, and the fd<0 result with
+// net_last_error() == 110 means the wait timed out. Use
+// tcp_accept (blocking) when no bound is wanted.
+fn tcp_listener_accept(listener: &TcpListener, timeout_ms: Int) -> TcpConn {
+    return TcpConn { fd: tcp_accept_timeout(listener.fd, timeout_ms) };
+}
+
+fn tcp_listener_accept_blocking(listener: &TcpListener) -> TcpConn {
+    return TcpConn { fd: tcp_accept(listener.fd) };
+}
+
+fn tcp_listener_local_addr(listener: &TcpListener) -> String {
+    let host = tcp_local_host(listener.fd);
+    if host.len() == 0 {
+        return "";
+    }
+    return net_join_host_port(&host, tcp_local_port(listener.fd));
+}
+
+fn tcp_listener_port(listener: &TcpListener) -> Int {
+    return tcp_local_port(listener.fd);
+}
+
+fn tcp_listener_close(listener: &TcpListener) -> Bool {
+    return tcp_close(listener.fd);
+}
+
+// ---- UDP ----
+
+// Connected UDP socket to host:port: the socket family
+// follows the first resolved address, the kernel filters
+// other senders, and udp_conn_send needs no address.
+fn udp_dial(host: &String, port: Int) -> UdpConn {
+    let addresses = net_resolve_host(host);
+    if addresses.len() == 0 {
+        return UdpConn { fd: 0 - 1 };
+    }
+    var fd = 0 - 1;
+    if net_is_ipv6(&addresses[0]) {
+        fd = udp_bind6(0);
+    } else {
+        fd = udp_bind_addr(&"0.0.0.0", 0);
+    }
+    if fd < 0 {
+        return UdpConn { fd: 0 - 1 };
+    }
+    if !udp_connect(fd, host, port) {
+        udp_close(fd);
+        return UdpConn { fd: 0 - 1 };
+    }
+    return UdpConn { fd: fd };
+}
+
+// Bound UDP socket on host:port ("" dual-stack any).
+// reuse sets SO_REUSEADDR+SO_REUSEPORT before bind, the
+// multicast/broadcast listener shape.
+fn udp_listen_on(host: &String, port: Int, reuse: Bool) -> UdpConn {
+    if reuse {
+        return UdpConn { fd: udp_bind_reuse_addr(host, port) };
+    }
+    return UdpConn { fd: udp_bind_addr(host, port) };
+}
+
+fn udp_conn_ok(conn: &UdpConn) -> Bool {
+    return conn.fd >= 0;
+}
+
+fn udp_conn_send(conn: &UdpConn, data: &String) -> Bool {
+    return udp_send(conn.fd, data);
+}
+
+fn udp_conn_send_to(conn: &UdpConn, host: &String, port: Int, data: &String) -> Bool {
+    return udp_send_to(conn.fd, host, port, data);
+}
+
+fn udp_conn_recv(conn: &UdpConn) -> String {
+    return udp_recv(conn.fd);
+}
+
+// One datagram with its sender. A zero-length datagram has
+// data "" but a real host/port; a timeout/error has host "".
+fn udp_conn_recv_from(conn: &UdpConn) -> UdpPacket {
+    let data = udp_recv_from(conn.fd);
+    return UdpPacket { data: data, host: udp_peer_host(conn.fd), port: udp_peer_port(conn.fd) };
+}
+
+// Next datagram without consuming it.
+fn udp_conn_peek(conn: &UdpConn) -> UdpPacket {
+    let data = udp_peek(conn.fd);
+    return UdpPacket { data: data, host: udp_peer_host(conn.fd), port: udp_peer_port(conn.fd) };
+}
+
+fn udp_conn_connect(conn: &UdpConn, host: &String, port: Int) -> Bool {
+    return udp_connect(conn.fd, host, port);
+}
+
+fn udp_conn_disconnect(conn: &UdpConn) -> Bool {
+    return udp_disconnect(conn.fd);
+}
+
+fn udp_conn_set_timeout(conn: &UdpConn, timeout_ms: Int) -> Bool {
+    return udp_set_timeout(conn.fd, timeout_ms);
+}
+
+fn udp_conn_set_read_timeout(conn: &UdpConn, timeout_ms: Int) -> Bool {
+    return udp_set_read_timeout(conn.fd, timeout_ms);
+}
+
+fn udp_conn_set_write_timeout(conn: &UdpConn, timeout_ms: Int) -> Bool {
+    return udp_set_write_timeout(conn.fd, timeout_ms);
+}
+
+fn udp_conn_set_broadcast(conn: &UdpConn, on: Bool) -> Bool {
+    return udp_set_broadcast(conn.fd, on);
+}
+
+fn udp_conn_set_ttl(conn: &UdpConn, ttl: Int) -> Bool {
+    return udp_set_ttl(conn.fd, ttl);
+}
+
+fn udp_conn_join_multicast(conn: &UdpConn, group: &String) -> Bool {
+    return udp_join_multicast(conn.fd, group);
+}
+
+fn udp_conn_leave_multicast(conn: &UdpConn, group: &String) -> Bool {
+    return udp_leave_multicast(conn.fd, group);
+}
+
+fn udp_conn_set_multicast_ttl(conn: &UdpConn, ttl: Int) -> Bool {
+    return udp_set_multicast_ttl(conn.fd, ttl);
+}
+
+fn udp_conn_set_multicast_loop(conn: &UdpConn, on: Bool) -> Bool {
+    return udp_set_multicast_loop(conn.fd, on);
+}
+
+fn udp_conn_local_addr(conn: &UdpConn) -> String {
+    let host = udp_local_host(conn.fd);
+    if host.len() == 0 {
+        return "";
+    }
+    return net_join_host_port(&host, udp_local_port(conn.fd));
+}
+
+fn udp_conn_peer_addr(conn: &UdpConn) -> String {
+    let host = udp_peer_host(conn.fd);
+    if host.len() == 0 {
+        return "";
+    }
+    return net_join_host_port(&host, udp_peer_port(conn.fd));
+}
+
+fn udp_conn_close(conn: &UdpConn) -> Bool {
+    return udp_close(conn.fd);
+}
