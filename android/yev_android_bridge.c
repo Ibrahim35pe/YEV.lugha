@@ -28,6 +28,15 @@
  * pickers, and haptic patterns honoring user settings.
  * Pure mapping/policy logic lives in yev_android_logic.h and
  * is host-tested; this file supplies the platform facts.
+ *
+ * Wave 12 adds the camera/location/audio/biometric adapter
+ * decision layer, hot-reload and GPU decision layers
+ * (docs/deepen12-android.md): this file probes adapter/GPU
+ * capability facts (hasSystemFeature, permission state, GLES
+ * version) and hands them to YEV; it starts no camera, mic,
+ * location or biometric session, and the app declares none
+ * of those permissions. There is no reload transport in a
+ * release build (YEV_HOT_RELOAD_DEV gate, default off).
  */
 #include <android/configuration.h>
 #include <android/input.h>
@@ -107,6 +116,11 @@ extern int64_t _YEVyev__android__sensor__capabilities(void* app,
 extern int64_t _YEVyev__android__sensor__status(void* app,
                                                 int64_t type,
                                                 int64_t outcome);
+/* Wave 12 contract (docs/deepen12-android.md). */
+extern int64_t _YEVyev__android__adapter__facts(void* app,
+                                                int64_t facts,
+                                                int64_t gles_milli,
+                                                int64_t sdk);
 extern int64_t _YEVyev__android__sensor__event(
     void* app, int64_t type, int64_t x_milli, int64_t y_milli,
     int64_t z_milli, int64_t accuracy);
@@ -793,6 +807,141 @@ static void push_sensor_capabilities(void) {
     pthread_mutex_unlock(&g.mutex);
 }
 
+/* ---- wave 12: adapter/GPU capability probe ----
+ * Facts only (YEV_FACT_* in yev_android_logic.h): hardware
+ * presence via PackageManager.hasSystemFeature, current
+ * permission grants via checkSelfPermission, GLES version via
+ * ActivityManager. Probing starts nothing and requests
+ * nothing; the tasks app declares none of these permissions,
+ * so the permission bits read 0 until a future opted-in
+ * feature declares and is granted them. Decision logic
+ * (capability verdicts, permission flow, privacy gates,
+ * error mapping) is pure and host-tested in the logic header
+ * / std/device_adapters.yev. */
+static int has_system_feature(JNIEnv* env, const char* feature) {
+    jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
+    jmethodID get_pm = (*env)->GetMethodID(
+        env, cls, "getPackageManager",
+        "()Landroid/content/pm/PackageManager;");
+    if (!get_pm || jni_clear_exception(env)) return 0;
+    jobject pm = (*env)->CallObjectMethod(env, g.activity->clazz,
+                                          get_pm);
+    if (!pm || jni_clear_exception(env)) return 0;
+    jclass pm_cls = (*env)->GetObjectClass(env, pm);
+    jmethodID has = (*env)->GetMethodID(
+        env, pm_cls, "hasSystemFeature",
+        "(Ljava/lang/String;)Z");
+    if (!has || jni_clear_exception(env)) return 0;
+    jstring name = (*env)->NewStringUTF(env, feature);
+    jboolean result = (*env)->CallBooleanMethod(env, pm, has,
+                                                name);
+    (*env)->DeleteLocalRef(env, name);
+    (*env)->DeleteLocalRef(env, pm);
+    if (jni_clear_exception(env)) return 0;
+    return result == JNI_TRUE;
+}
+
+static int gles_version_milli(JNIEnv* env) {
+    /* ActivityManager.getDeviceConfigurationInfo()
+     * .reqGlEsVersion: packed 0xMMMMmmmm (major<<16|minor). */
+    jclass cls = (*env)->GetObjectClass(env, g.activity->clazz);
+    jmethodID get_svc = (*env)->GetMethodID(
+        env, cls, "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;");
+    if (!get_svc || jni_clear_exception(env)) return 0;
+    jstring svc_name = (*env)->NewStringUTF(env, "activity");
+    jobject am = (*env)->CallObjectMethod(env, g.activity->clazz,
+                                          get_svc, svc_name);
+    (*env)->DeleteLocalRef(env, svc_name);
+    if (!am || jni_clear_exception(env)) return 0;
+    jclass am_cls = (*env)->GetObjectClass(env, am);
+    jmethodID get_info = (*env)->GetMethodID(
+        env, am_cls, "getDeviceConfigurationInfo",
+        "()Landroid/content/pm/ConfigurationInfo;");
+    if (!get_info || jni_clear_exception(env)) return 0;
+    jobject info = (*env)->CallObjectMethod(env, am, get_info);
+    (*env)->DeleteLocalRef(env, am);
+    if (!info || jni_clear_exception(env)) return 0;
+    jclass info_cls = (*env)->GetObjectClass(env, info);
+    jfieldID field = (*env)->GetFieldID(env, info_cls,
+                                        "reqGlEsVersion", "I");
+    if (!field || jni_clear_exception(env)) return 0;
+    jint packed = (*env)->GetIntField(env, info, field);
+    (*env)->DeleteLocalRef(env, info);
+    if (jni_clear_exception(env)) return 0;
+    int major = (packed >> 16) & 0xffff;
+    int minor = packed & 0xffff;
+    return major * 1000 + minor * 100;
+}
+
+static void push_adapter_facts(void) {
+    if (!g.app || !g.activity) return;
+    JNIEnv* env = jni_env();
+    if (!env) return;
+    int facts = 0;
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_CAMERA, 0)))
+        facts |= YEV_FACT_CAMERA_HW;
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_LOCATION, 0)))
+        facts |= YEV_FACT_LOCATION_HW;
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_LOCATION,
+                                YEV_LOC_VARIANT_FINE)))
+        facts |= YEV_FACT_GPS_HW;
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_AUDIO_RECORD, 0)))
+        facts |= YEV_FACT_MIC_HW;
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_BIOMETRIC, 0)))
+        facts |= YEV_FACT_FINGERPRINT_HW;
+    if (has_system_feature(env,
+            yev_adapter_feature(YEV_ADAPTER_BIOMETRIC, 1)))
+        facts |= YEV_FACT_FACE_HW;
+    if (has_system_feature(env, "android.hardware.vulkan.level"))
+        facts |= YEV_FACT_VULKAN_HW;
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_CAMERA, 0)) == 0)
+        facts |= YEV_FACT_CAMERA_PERM;
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_LOCATION, YEV_LOC_VARIANT_COARSE)) == 0)
+        facts |= YEV_FACT_COARSE_PERM;
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_LOCATION, YEV_LOC_VARIANT_FINE)) == 0)
+        facts |= YEV_FACT_FINE_PERM;
+    if (check_permission(env, yev_adapter_permission(
+            YEV_ADAPTER_AUDIO_RECORD, 0)) == 0)
+        facts |= YEV_FACT_MIC_PERM;
+    int gles = gles_version_milli(env);
+    int tier = yev_gpu_tier_from_facts(gles,
+                    (facts & YEV_FACT_VULKAN_HW) ? 11 : 0,
+                    0 /* RAM unknown here: never claim Vulkan
+                         tier on feature presence alone */);
+    LOGI("adapter facts=%d gles_milli=%d gpu_tier<=%d sdk=%d",
+         facts, gles, tier, g.activity->sdkVersion);
+    pthread_mutex_lock(&g.mutex);
+    _YEVyev__android__adapter__facts(g.app, facts, gles,
+                                     g.activity->sdkVersion);
+    pthread_mutex_unlock(&g.mutex);
+}
+
+#ifdef YEV_HOT_RELOAD_DEV
+/* Dev-only reload decision entry. The transport (loopback
+ * socket + pairing token, bundle swap, state snapshot) is
+ * deliberately not in the release bridge: defining this gate
+ * is a local development build, never a store build. The
+ * decision itself is yev_hr_decide (logic header) /
+ * std/hot_reload.yev, host-tested. */
+static int __attribute__((used)) yev_hot_reload_dev_decide(int loopback, int token_ok,
+                                     int change_kind,
+                                     int schema_compat,
+                                     int64_t generation,
+                                     int64_t current) {
+    return yev_hr_decide(1, loopback, token_ok, 1, change_kind,
+                         schema_compat, generation, current);
+}
+#endif /* YEV_HOT_RELOAD_DEV */
+
 static int sensor_callback(int fd, int events, void* data) {
     (void)fd;
     (void)events;
@@ -926,6 +1075,7 @@ static void refresh_sensors(void) {
     int wanted = (int)_YEVyev__android__sensors__wanted(g.app);
     pthread_mutex_unlock(&g.mutex);
     push_sensor_capabilities();
+    push_adapter_facts();
     if (wanted == 0) {
         stop_sensors();
         g.sensors_wanted_mask = 0;
@@ -2009,6 +2159,7 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state,
     }
 
     push_sensor_capabilities();
+    push_adapter_facts();
     if (g.has_pending_os) {
         g.has_pending_os = 0;
         pthread_mutex_lock(&g.mutex);

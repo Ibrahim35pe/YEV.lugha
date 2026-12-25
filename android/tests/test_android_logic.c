@@ -141,6 +141,204 @@ int main(void) {
           yev_permission_outcome(0, 1) == 0 &&
           yev_permission_outcome(0, 0) == 2);
 
+
+    /* ---- wave 12: adapter decision layer ---- */
+    CHECK("adapter permissions exact",
+          strcmp(yev_adapter_permission(YEV_ADAPTER_CAMERA, 0),
+                 "android.permission.CAMERA") == 0 &&
+          strcmp(yev_adapter_permission(YEV_ADAPTER_LOCATION, 2),
+                 "android.permission.ACCESS_BACKGROUND_LOCATION")
+              == 0 &&
+          strcmp(yev_adapter_permission(YEV_ADAPTER_AUDIO_RECORD,
+                                        0),
+                 "android.permission.RECORD_AUDIO") == 0 &&
+          strcmp(yev_adapter_permission(YEV_ADAPTER_BIOMETRIC, 0),
+                 "android.permission.USE_BIOMETRIC") == 0 &&
+          yev_adapter_permission(YEV_ADAPTER_AUDIO_PLAYBACK, 0)
+              == NULL);
+    CHECK("adapter features exact",
+          strcmp(yev_adapter_feature(YEV_ADAPTER_CAMERA, 0),
+                 "android.hardware.camera.any") == 0 &&
+          strcmp(yev_adapter_feature(YEV_ADAPTER_LOCATION, 1),
+                 "android.hardware.location.gps") == 0 &&
+          strcmp(yev_adapter_feature(YEV_ADAPTER_BIOMETRIC, 1),
+                 "android.hardware.biometrics.face") == 0);
+    CHECK("biometric permission not runtime, camera is",
+          yev_adapter_permission_is_runtime(YEV_ADAPTER_BIOMETRIC,
+                                            34) == 0 &&
+          yev_adapter_permission_is_runtime(YEV_ADAPTER_CAMERA,
+                                            34) == 1 &&
+          yev_adapter_permission_is_runtime(YEV_ADAPTER_CAMERA,
+                                            22) == 0);
+    CHECK("perm flow: no passive prompt",
+          yev_perm_flow_next(YEV_PERM_UNKNOWN, 0, 0, 0, 0)
+              == YEV_PERM_ACT_ASK_LATER &&
+          yev_perm_flow_next(YEV_PERM_UNKNOWN, 0, 0, 0, 1)
+              == YEV_PERM_ACT_REQUEST);
+    CHECK("perm flow: rationale before re-request",
+          yev_perm_flow_next(YEV_PERM_DENIED, 1, 1, 0, 1)
+              == YEV_PERM_ACT_SHOW_RATIONALE);
+    CHECK("perm flow: denied-forever goes to settings only",
+          yev_perm_flow_next(YEV_PERM_DENIED_FOREVER, 0, 1, 0, 1)
+              == YEV_PERM_ACT_OPEN_SETTINGS &&
+          yev_perm_flow_next(YEV_PERM_DENIED_FOREVER, 0, 1, 0, 0)
+              == YEV_PERM_ACT_ASK_LATER);
+    CHECK("perm flow: limited grant used, not nagged",
+          yev_perm_flow_next(YEV_PERM_LIMITED, 0, 1, 1, 1)
+              == YEV_PERM_ACT_USE_LIMITED &&
+          yev_perm_flow_next(YEV_PERM_GRANTED, 0, 1, 0, 0)
+              == YEV_PERM_ACT_READY);
+    CHECK("capability: hardware/sdk before permission",
+          yev_adapter_capability(YEV_ADAPTER_CAMERA, 34, 0, 1,
+                                 YEV_PERM_UNKNOWN)
+              == YEV_CAP_NO_HARDWARE &&
+          yev_adapter_capability(YEV_ADAPTER_BIOMETRIC, 27, 1, 1,
+                                 YEV_PERM_GRANTED)
+              == YEV_CAP_UNSUPPORTED_SDK &&
+          yev_adapter_capability(YEV_ADAPTER_LOCATION, 34, 1, 0,
+                                 YEV_PERM_GRANTED)
+              == YEV_CAP_OS_DISABLED);
+    CHECK("capability: permission verdicts",
+          yev_adapter_capability(YEV_ADAPTER_CAMERA, 34, 1, 1,
+                                 YEV_PERM_UNKNOWN)
+              == YEV_CAP_NEEDS_PERMISSION &&
+          yev_adapter_capability(YEV_ADAPTER_LOCATION, 34, 1, 1,
+                                 YEV_PERM_LIMITED)
+              == YEV_CAP_LIMITED_READY &&
+          yev_adapter_capability(YEV_ADAPTER_BIOMETRIC, 34, 1, 1,
+                                 YEV_PERM_UNKNOWN)
+              == YEV_CAP_READY);
+    CHECK("camera2 error mapping",
+          yev_camera2_error_to_outcome(1) == YEV_AD_BUSY &&
+          yev_camera2_error_to_outcome(3) == YEV_AD_DENIED &&
+          yev_camera2_error_to_outcome(5) == YEV_AD_UNAVAILABLE &&
+          yev_camera2_error_to_outcome(99) == YEV_AD_ERROR);
+    CHECK("biometric error mapping, no raw data",
+          yev_biometric_error_to_outcome(7) == YEV_AD_LOCKED_OUT &&
+          yev_biometric_error_to_outcome(9) == YEV_AD_LOCKED_OUT &&
+          yev_biometric_error_to_outcome(10) == YEV_AD_CANCELLED &&
+          yev_biometric_error_to_outcome(11) == YEV_AD_NOT_READY &&
+          yev_biometric_error_to_outcome(12)
+              == YEV_AD_UNAVAILABLE &&
+          yev_biometric_error_to_outcome(0) == YEV_AD_ERROR);
+    CHECK("audio error mapping",
+          yev_audio_error_to_outcome(0) == YEV_AD_OK &&
+          yev_audio_error_to_outcome(-2) == YEV_AD_INVALID &&
+          yev_audio_error_to_outcome(-3) == YEV_AD_NOT_READY &&
+          yev_audio_state_to_outcome(0) == YEV_AD_NOT_READY);
+    CHECK("location outcome distinguishes denied vs disabled",
+          yev_location_outcome(YEV_PERM_DENIED, 1, 1)
+              == YEV_AD_DENIED &&
+          yev_location_outcome(YEV_PERM_GRANTED, 0, 1)
+              == YEV_AD_UNAVAILABLE &&
+          yev_location_outcome(YEV_PERM_LIMITED, 1, 1)
+              == YEV_AD_OK);
+    CHECK("privacy: precision capped by grant",
+          yev_location_precision(YEV_PERM_LIMITED, 1) == 1 &&
+          yev_location_precision(YEV_PERM_GRANTED, 1) == 2 &&
+          yev_location_precision(YEV_PERM_DENIED, 1) == 0);
+    CHECK("privacy: background location sequencing",
+          yev_background_location_may_request(
+              34, YEV_PERM_GRANTED, YEV_PERM_UNKNOWN) == 1 &&
+          yev_background_location_may_request(
+              34, YEV_PERM_UNKNOWN, YEV_PERM_UNKNOWN) == 0 &&
+          yev_background_location_may_request(
+              28, YEV_PERM_GRANTED, YEV_PERM_UNKNOWN) == 0);
+    CHECK("privacy: capture needs foreground or FGS",
+          yev_capture_may_start(YEV_PERM_GRANTED, 1, 0) == 1 &&
+          yev_capture_may_start(YEV_PERM_GRANTED, 0, 0) == 0 &&
+          yev_capture_may_start(YEV_PERM_GRANTED, 0, 1) == 1 &&
+          yev_capture_may_start(YEV_PERM_DENIED, 1, 1) == 0);
+    CHECK("privacy: sensitive biometric needs strong+crypto",
+          yev_biometric_binding_ok(2, 1, 1) == 1 &&
+          yev_biometric_binding_ok(2, 0, 1) == 0 &&
+          yev_biometric_binding_ok(1, 1, 1) == 0 &&
+          yev_biometric_binding_ok(1, 0, 0) == 1);
+    CHECK("session machine valid path",
+          yev_adapter_session_transition(
+              YEV_ADAPTER_CAMERA, YEV_SESS_IDLE, YEV_SESS_EV_OPEN)
+              == YEV_SESS_OPENING &&
+          yev_adapter_session_transition(
+              YEV_ADAPTER_CAMERA, YEV_SESS_ACTIVE,
+              YEV_SESS_EV_PAUSE) == YEV_SESS_PAUSED &&
+          yev_adapter_session_transition(
+              YEV_ADAPTER_CAMERA, YEV_SESS_ERROR,
+              YEV_SESS_EV_RESET) == YEV_SESS_IDLE);
+    CHECK("session machine rejects invalid + biometric pause",
+          yev_adapter_session_transition(
+              YEV_ADAPTER_CAMERA, YEV_SESS_IDLE,
+              YEV_SESS_EV_PAUSE) == -1 &&
+          yev_adapter_session_transition(
+              YEV_ADAPTER_BIOMETRIC, YEV_SESS_ACTIVE,
+              YEV_SESS_EV_PAUSE) == -1);
+
+    /* ---- wave 12: hot reload decisions ---- */
+    CHECK("hot reload: release build refuses everything",
+          yev_hr_decide(0, 1, 1, 1, YEV_HR_CHANGE_CODE, 0, 2, 1)
+              == YEV_HR_REFUSE_RELEASE);
+    CHECK("hot reload: auth + staleness",
+          yev_hr_decide(1, 0, 0, 1, YEV_HR_CHANGE_CODE, 0, 2, 1)
+              == YEV_HR_REFUSE_UNAUTH &&
+          yev_hr_decide(1, 1, 0, 1, YEV_HR_CHANGE_CODE, 0, 1, 1)
+              == YEV_HR_REFUSE_STALE &&
+          yev_hr_decide(1, 0, 1, 1, YEV_HR_CHANGE_CODE, 0, 2, 1)
+              == YEV_HR_APPLY);
+    CHECK("hot reload: native/manifest need restart",
+          yev_hr_decide(1, 1, 0, 1, YEV_HR_CHANGE_NATIVE, 0, 2, 1)
+              == YEV_HR_RESTART_REQUIRED &&
+          yev_hr_decide(1, 1, 0, 1, YEV_HR_CHANGE_MANIFEST, 0,
+                        2, 1) == YEV_HR_RESTART_REQUIRED);
+    CHECK("hot reload: breaking schema refused, additive ok",
+          yev_hr_decide(1, 1, 0, 1, YEV_HR_CHANGE_STATE_SCHEMA,
+                        2, 2, 1) == YEV_HR_REFUSE_SCHEMA &&
+          yev_hr_decide(1, 1, 0, 1, YEV_HR_CHANGE_STATE_SCHEMA,
+                        1, 2, 1) == YEV_HR_APPLY);
+    CHECK("hot reload: verify window rollback logic",
+          yev_hr_verify_decide(1, 1, 0, 10000) == YEV_HR_ROLLBACK &&
+          yev_hr_verify_decide(0, 1, 0, 10000) == YEV_HR_KEEP &&
+          yev_hr_verify_decide(0, 0, 5000, 10000) == YEV_HR_WAIT &&
+          yev_hr_verify_decide(0, 0, 10000, 10000)
+              == YEV_HR_ROLLBACK);
+    CHECK("hot reload: state snapshot gate",
+          yev_hr_state_snapshot_ok(1, 1024, 1) == 1 &&
+          yev_hr_state_snapshot_ok(1, 1024, 0) == 0 &&
+          yev_hr_state_snapshot_ok(1, YEV_HR_STATE_MAX_BYTES + 1,
+                                   1) == 0);
+
+    /* ---- wave 12: GPU decisions ---- */
+    CHECK("gpu tier from facts",
+          yev_gpu_tier_from_facts(3200, 13, 4096)
+              == YEV_GPU_VULKAN &&
+          yev_gpu_tier_from_facts(3200, 13, 1024)
+              == YEV_GPU_GLES3 &&
+          yev_gpu_tier_from_facts(2000, 0, 4096)
+              == YEV_GPU_GLES2 &&
+          yev_gpu_tier_from_facts(0, 0, 4096)
+              == YEV_GPU_SOFTWARE);
+    CHECK("gpu fallback chain is strict, software terminal",
+          yev_gpu_fallback_next(YEV_GPU_VULKAN) == YEV_GPU_GLES3 &&
+          yev_gpu_fallback_next(YEV_GPU_GLES2) == YEV_GPU_SOFTWARE &&
+          yev_gpu_fallback_next(YEV_GPU_SOFTWARE)
+              == YEV_GPU_SOFTWARE);
+    CHECK("gpu frame budget + jank classes",
+          yev_gpu_frame_budget_us(60) == 16666 &&
+          yev_gpu_frame_budget_us(120) == 8333 &&
+          yev_gpu_jank_class(16000, 60) == 0 &&
+          yev_gpu_jank_class(20000, 60) == 1 &&
+          yev_gpu_jank_class(34000, 60) == 2 &&
+          yev_gpu_jank_class(70000, 60) == 3);
+    CHECK("gpu quality: down fast, up slow with cooldown",
+          yev_gpu_quality_step(2, 3, 20000, 60, 0, 0, 999) == -1 &&
+          yev_gpu_quality_step(2, 3, 8000, 60, 2, 0, 999) == -1 &&
+          yev_gpu_quality_step(2, 3, 8000, 60, 0, 0, 100) == 0 &&
+          yev_gpu_quality_step(2, 3, 8000, 60, 0, 0, 240) == 1 &&
+          yev_gpu_quality_step(0, 3, 99999, 60, 3, 1, 0) == 0);
+    CHECK("gpu texture caps per tier",
+          yev_gpu_max_texture(YEV_GPU_GLES2) == 2048 &&
+          yev_gpu_texture_bytes(8192, 8192, YEV_GPU_GLES2)
+              == 2048 * 2048 * 4 &&
+          yev_gpu_texture_bytes(0, 10, YEV_GPU_VULKAN) == 0);
+
     printf("CHECKS passed=%d failed=%d\n", passed, failed);
     if (failed == 0) {
         printf("ANDROID LOGIC HOST TEST PASSED\n");

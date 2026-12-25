@@ -167,7 +167,10 @@ struct YevTasksApp {
     shake_cooldown: Int,
     secure_outcome: Int,
     file_outcome: Int,
-    imported_count: Int
+    imported_count: Int,
+    adapter_facts: Int,
+    adapter_gles_milli: Int,
+    adapter_sdk: Int
 }
 
 fn yev_copy(s: &String) -> String {
@@ -643,7 +646,10 @@ fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
         shake_cooldown: 0,
         secure_outcome: 0 - 1,
         file_outcome: 0 - 1,
-        imported_count: 0
+        imported_count: 0,
+        adapter_facts: 0,
+        adapter_gles_milli: 0,
+        adapter_sdk: 0
     };
     let _restored = yev_restore(&mut app);
     if app.tasks.len() == 0 && app.restored == 0 {
@@ -1667,6 +1673,21 @@ fn yev_android_sensor_capabilities(app: &mut YevTasksApp,
     return 0;
 }
 
+// Wave 12 adapter facts from the bridge probe: hardware and
+// permission fact bits (ADP_FACT_* in std/device_adapters.yev),
+// GLES version in milli-units (3000 = ES 3.0) and SDK level.
+// Facts only -- this app opts into none of the camera/location/
+// mic/biometric adapters and declares none of their permissions;
+// the facts let YEV code decide capability honestly if a future
+// feature opts in. Recording them changes no UI.
+fn yev_android_adapter_facts(app: &mut YevTasksApp, facts: Int,
+                             gles_milli: Int, sdk: Int) -> Int {
+    app.adapter_facts = facts;
+    app.adapter_gles_milli = gles_milli;
+    app.adapter_sdk = sdk;
+    return 0;
+}
+
 fn yev_android_sensor_status(app: &mut YevTasksApp,
                              sensor_type: Int,
                              outcome: Int) -> Int {
@@ -2128,6 +2149,17 @@ fn main() -> Int {
     check(&mut c, &"haptic pattern is a known preset",
           yev_android_haptic_pattern(&app4) >= 0
               && yev_android_haptic_pattern(&app4) <= 10);
+
+    // Wave 12 adapter facts are recorded, not acted on: the
+    // app declares no camera/location/mic/biometric permission.
+    let _facts = yev_android_adapter_facts(
+        &mut app4, 1 | 4 | 64 | 256 | 1024, 3200, 34);
+    check(&mut c, &"adapter facts recorded",
+          app4.adapter_facts == (1 | 4 | 64 | 256 | 1024)
+              && app4.adapter_gles_milli == 3200
+              && app4.adapter_sdk == 34);
+    check(&mut c, &"no adapter permission bit implied",
+          (app4.adapter_facts & (2 | 16 | 32 | 128)) == 0);
 
     print("CHECKS passed=");
     print(c.passed);

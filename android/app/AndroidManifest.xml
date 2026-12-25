@@ -14,7 +14,15 @@
      Sensors (accelerometer/light/proximity), the system file
      pickers, share sheet and Android Keystore need no
      permission and declare none. No INTERNET permission:
-     the app is fully offline. -->
+     the app is fully offline.
+     Wave 12: camera/location/microphone/biometric adapter
+     decision layer exists (std/device_adapters.yev) but this
+     app opts into none of them, so it declares NONE of
+     CAMERA / ACCESS_*_LOCATION / RECORD_AUDIO / USE_BIOMETRIC.
+     The hardware features below are required=false so the app
+     installs everywhere and reports capability honestly; an
+     app that opts into an adapter declares exactly that
+     adapter's permission (adp_manifest_permissions). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.yev.tasks"
     android:versionCode="1"
@@ -31,6 +39,18 @@
     <uses-feature android:name="android.hardware.sensor.light"
         android:required="false" />
     <uses-feature android:name="android.hardware.sensor.proximity"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.location"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.microphone"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.fingerprint"
+        android:required="false" />
+    <uses-feature android:name="android.hardware.biometrics.face"
         android:required="false" />
     <application
         android:label="@string/app_name"

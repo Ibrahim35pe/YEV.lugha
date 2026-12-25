@@ -515,3 +515,22 @@ actor_field         = ident ":" type [ "," ] ;
 actor_method        = "fn" ident "(" ( "self" ":" ( "&" | "&mut" ) "Self" )
                       { "," param } ")" "->" type block ;
 cancel_token_type   = "CancelToken" ;
+
+(* ---- Char range patterns and iteration (wave 12, 2026-12-25) ----
+   Range patterns and `for` ranges accept Char as well as every
+   integer type (docs/NUMERIC_TYPES.md): `'a'..='c'`, `'a'..'c'`,
+   `..='z'`, `'d'..`, and `for c in 'a'..='c' { ... }`. A bound
+   written as a Char literal only matches a Char scrutinee
+   (E102 otherwise); an unsuffixed integer bound adopts the
+   scrutinee type, including Char when it is a codepoint range
+   end (0..=0x10FFFF), so `97..=99` and `'a'..=99` both match a
+   Char. A suffixed bound must match the scrutinee type exactly.
+   An empty range (`'c'..='a'`, `'b'..'b'`) is E102. Char
+   iteration steps over Unicode scalar values only: U+D7FF is
+   followed by U+E000, never a surrogate. A match on Char is
+   exhaustive when its arms jointly cover every scalar value,
+   e.g. `..='\u{D7FF}'` together with `'\u{E000}'..`. *)
+char_range_pattern = char_lit ( ".." | "..=" ) char_lit
+                   | char_lit ".." | ".." char_lit | "..=" char_lit ;
+char_for_stmt      = "for" ident "in" expr ( ".." | "..=" ) expr block ;
+                   (* both range ends Char *)
