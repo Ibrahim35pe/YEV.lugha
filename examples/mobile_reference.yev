@@ -1,0 +1,42 @@
+// YEV mobile reference app (spec 17.1): one YEV source combining
+// AppModel, lifecycle, permission broker and diagnostics from
+// std/mobile.yev. The platform adapter (Android/iOS) feeds OS
+// outcomes in; nothing here pretends to be the OS.
+import "../std/mobile.yev";
+
+fn main() -> Int {
+    var app = mob_app_new(&"com.example.shop", &"Shop", 12);
+    let a = mob_app_add_screen(&mut app, &"home", &"/home", &"");
+    let b = mob_app_add_screen(&mut app, &"scan", &"/scan", &"camera");
+    let c = mob_app_add_screen(&mut app, &"map", &"/map", &"location");
+    let e = mob_app_set_entry(&mut app, &"home");
+    if !(a && b && c && e && mob_app_is_valid(&app)) {
+        println("app model invalid");
+        return 1;
+    }
+    print("screens: ");
+    println(mob_app_screen_count(&app));
+
+    var broker = mob_perm_broker_new();
+    let d = mob_perm_declare(&mut broker, &"camera", &"scan",
+                             &"Scan product barcodes at checkout");
+    if !d {
+        println("permission declare failed");
+        return 1;
+    }
+    println("camera feature before grant: disabled until granted");
+
+    var eng = mob_lifecycle_new();
+    let l1 = mob_lifecycle_dispatch(&mut eng, MOB_LC_EVENT_LAUNCH);
+    let l2 = mob_lifecycle_dispatch(&mut eng,
+                                    MOB_LC_EVENT_BECAME_ACTIVE);
+    let s = mob_lifecycle_save(&mut eng, &"draft", &"cart:3 items");
+    if !(l1 && l2 && s && mob_lifecycle_is_foreground(&eng)) {
+        println("lifecycle failed");
+        return 1;
+    }
+    println(mob_diag_event(&"app",
+                           &"started for user@example.com token=abc123"));
+    println("mobile reference app ok");
+    return 0;
+}

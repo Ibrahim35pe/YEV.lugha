@@ -1,0 +1,2492 @@
+// YEV mobile engine (written in YEV): the platform-independent core
+// of the YEV Mobile Extensions Specification 0.1 -- AppModel,
+// LifecycleEngine, PermissionBroker, CapabilityRegistry,
+// BackgroundScheduler, Notifications + DeepLinks, OfflineSync and
+// Diagnostics redaction.
+//
+// Honest scope: this is the decision/model layer an app and a
+// platform adapter share. It does NOT talk to Android/iOS: there is
+// no OS permission prompt, no real background execution, no push
+// delivery and no network here. The platform adapter feeds real
+// events/results in (lifecycle events, the OS permission outcome,
+// device conditions, server conflict versions) and acts on the
+// verdicts this layer returns. That split is deliberate: the spec
+// forbids hiding platform differences behind a fake unified API, so
+// every place the OS decides is an explicit input, and nothing here
+// promises what only the OS can grant (see
+// mob_bg_execution_guarantee: always "none-best-effort").
+//
+// Rules enforced here, straight from the spec:
+//   * lifecycle moves only through valid transitions; an invalid
+//     event changes nothing and is counted, never silently applied.
+//   * a permission is requested only with a declared, human reason;
+//     denial disables that feature only, never the whole app.
+//   * capability answers name WHY something is unavailable
+//     (platform / OS version / device class), and differences
+//     between two devices are listable, not hidden.
+//   * background work is best-effort with declared constraints
+//     (network / charging / battery / window); no false promise.
+//   * notification text carrying sensitive data (email, phone,
+//     secret-looking words) is rejected before it can reach a
+//     lock screen; deep-link parameters are validated per route.
+//   * offline sync conflict policy is explicit PER MODEL. There is
+//     deliberately no global "latest wins": registering that (or
+//     enqueueing for a model with no policy) is refused.
+//   * diagnostics text is redacted (secrets, emails, phones)
+//     before it is stored or shown.
+
+// ---- platforms ----
+const MOB_PLATFORM_UNKNOWN: Int = 0;
+const MOB_PLATFORM_ANDROID: Int = 1;
+const MOB_PLATFORM_IOS: Int = 2;
+
+// ---- shared string helpers (self-contained) ----
+
+fn mob_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn mob_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+fn mob_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+fn mob_is_alpha(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+fn mob_is_alnum(b: Int) -> Bool {
+    return mob_is_alpha(b) || mob_is_digit(b);
+}
+fn mob_lower_byte(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+// True when the string is empty or only whitespace.
+fn mob_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        if !mob_is_space(s.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn mob_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && mob_is_space(s.byte_at(start)) {
+        start = start + 1;
+    }
+    while end > start && mob_is_space(s.byte_at(end - 1)) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+fn mob_starts_with(s: &String, prefix: &String) -> Bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn mob_index_of(s: &String, needle: &String) -> Int {
+    if needle.len() == 0 {
+        return 0;
+    }
+    if needle.len() > s.len() {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i + needle.len() <= s.len() {
+        var j = 0;
+        var same = true;
+        while j < needle.len() {
+            if s.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn mob_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(mob_copy(&cur[i]));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return mob_copy(&cur[0]);
+}
+fn mob_split(s: &String, sep: &String) -> List<String> {
+    var out: List<String> = [];
+    if sep.len() == 0 {
+        out.push(mob_copy(s));
+    } else {
+    var start = 0;
+    var i = 0;
+    while i + sep.len() <= s.len() {
+        var j = 0;
+        var same = true;
+        while j < sep.len() {
+            if s.byte_at(i + j) != sep.byte_at(j) {
+                same = false;
+                j = sep.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            out.push(s.slice(start, i));
+            i = i + sep.len();
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    out.push(s.slice(start, s.len()));
+    }
+    return out;
+}
+fn mob_int_str(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    var neg = false;
+    var v = n;
+    if v < 0 {
+        neg = true;
+        v = 0 - v;
+    }
+    var digits: List<String> = [];
+    while v > 0 {
+        digits.push(byte_string(48 + (v % 10)));
+        v = v / 10;
+    }
+    var pieces: List<String> = [];
+    if neg {
+        pieces.push("-");
+    }
+    var i = digits.len() - 1;
+    while i >= 0 {
+        pieces.push(mob_copy(&digits[i]));
+        i = i - 1;
+    }
+    return mob_join_pieces(pieces);
+}
+// Case-insensitive match of `word` (given lowercase) at position i,
+// requiring word boundaries on both sides so "pin" does not fire
+// inside "shipping" and "token" not inside "tokenizer".
+fn mob_word_at(s: &String, i: Int, word: &String) -> Bool {
+    if i < 0 || i + word.len() > s.len() {
+        return false;
+    }
+    if i > 0 {
+        let before = s.byte_at(i - 1);
+        if mob_is_alnum(before) || before == 95 {
+            return false;
+        }
+    }
+    let after_at = i + word.len();
+    if after_at < s.len() {
+        let after = s.byte_at(after_at);
+        if mob_is_alnum(after) || after == 95 {
+            return false;
+        }
+    }
+    var j = 0;
+    while j < word.len() {
+        if mob_lower_byte(s.byte_at(i + j)) != word.byte_at(j) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+fn mob_contains_word_ci(s: &String, word: &String) -> Bool {
+    var i = 0;
+    while i + word.len() <= s.len() {
+        if mob_word_at(s, i, word) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn mob_list_contains(xs: &List<String>, v: &String) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- sensitive-data detection + diagnostics redaction ----
+// Conservative by design: a 9+ digit run is treated as a phone
+// number even if it might be an order id. Redacting too much in a
+// diagnostic log is safe; leaking a real phone number is not.
+
+fn mob_secret_keywords() -> List<String> {
+    return ["password", "passwd", "api_key", "apikey",
+            "authorization", "secret", "token", "otp", "pin"];
+}
+struct MobSpan {
+    found: Bool,
+    start: Int,
+    end: Int
+}
+fn mob_no_span() -> MobSpan {
+    return MobSpan { found: false, start: 0 - 1, end: 0 - 1 };
+}
+// Span [start, end) of the first email-looking token.
+fn mob_email_span(s: &String) -> MobSpan {
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 64 {
+            var left = i;
+            var expanding = true;
+            while expanding && left > 0 {
+                let b = s.byte_at(left - 1);
+                if mob_is_alnum(b) || b == 46 || b == 95 || b == 37
+                    || b == 43 || b == 45 {
+                    left = left - 1;
+                } else {
+                    expanding = false;
+                }
+            }
+            var right = i + 1;
+            var saw_dot = false;
+            var last_dot = 0 - 1;
+            while right < s.len() {
+                let b = s.byte_at(right);
+                if mob_is_alnum(b) || b == 45 {
+                    right = right + 1;
+                } else if b == 46 {
+                    saw_dot = true;
+                    last_dot = right;
+                    right = right + 1;
+                } else {
+                    break;
+                }
+            }
+            // Trim trailing dots/dashes from the domain part.
+            var trimmed = right;
+            while trimmed > i + 1
+                && (s.byte_at(trimmed - 1) == 46
+                    || s.byte_at(trimmed - 1) == 45) {
+                trimmed = trimmed - 1;
+            }
+            let local_ok = left < i;
+            let domain_ok = saw_dot && last_dot > i + 1
+                && trimmed - last_dot >= 3;
+            if local_ok && domain_ok {
+                return MobSpan { found: true, start: left,
+                                 end: trimmed };
+            }
+        }
+        i = i + 1;
+    }
+    return mob_no_span();
+}
+// Span of the first phone-looking run: 9..15 digits, allowing a
+// leading '+' and single space/dash separators between digits.
+fn mob_phone_span(s: &String) -> MobSpan {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let starts = mob_is_digit(b)
+            || (b == 43 && i + 1 < s.len()
+                && mob_is_digit(s.byte_at(i + 1)));
+        let prev_ok = i == 0 || !mob_is_digit(s.byte_at(i - 1));
+        if starts && prev_ok {
+            var j = i;
+            var digits = 0;
+            if s.byte_at(j) == 43 {
+                j = j + 1;
+            }
+            while j < s.len() {
+                let c = s.byte_at(j);
+                if mob_is_digit(c) {
+                    digits = digits + 1;
+                    j = j + 1;
+                } else if (c == 32 || c == 45) && j + 1 < s.len()
+                    && mob_is_digit(s.byte_at(j + 1)) {
+                    j = j + 1;
+                } else {
+                    break;
+                }
+            }
+            if digits >= 9 && digits <= 15 {
+                return MobSpan { found: true, start: i, end: j };
+            }
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    return mob_no_span();
+}
+fn mob_has_secret_word(s: &String) -> Bool {
+    let words = mob_secret_keywords();
+    var i = 0;
+    while i < words.len() {
+        if mob_contains_word_ci(s, &words[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return mob_contains_word_ci(s, &"bearer")
+        || mob_contains_word_ci(s, &"verification code");
+}
+// True when text looks like it carries an email, a phone number or
+// secret material. Used to keep such text off lock screens and out
+// of logs.
+fn mob_contains_sensitive(s: &String) -> Bool {
+    if mob_email_span(s).found {
+        return true;
+    }
+    if mob_phone_span(s).found {
+        return true;
+    }
+    return mob_has_secret_word(s);
+}
+fn mob_redact_spans(s: &String, email: Bool) -> String {
+    var cur = mob_copy(s);
+    var iterations = 0;
+    var searching = true;
+    while searching && iterations < 1000 {
+        var span = mob_no_span();
+        if email {
+            span = mob_email_span(&cur);
+        } else {
+            span = mob_phone_span(&cur);
+        }
+        if span.found {
+            var replacement = "[phone]";
+            if email {
+                replacement = "[email]";
+            }
+            cur = cur.slice(0, span.start) + replacement
+                + cur.slice(span.end, cur.len());
+            iterations = iterations + 1;
+        } else {
+            searching = false;
+        }
+    }
+    return cur;
+}
+// Redact "keyword = value" / "keyword: value" assignments and
+// "Bearer <token>". The keyword itself stays (it is not secret);
+// only the value is replaced.
+fn mob_redact_assignments(s: &String) -> String {
+    let words = mob_secret_keywords();
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        var matched = 0 - 1;
+        var w = 0;
+        while w < words.len() && matched < 0 {
+            if mob_word_at(s, i, &words[w]) {
+                matched = w;
+            }
+            w = w + 1;
+        }
+        let is_bearer = matched < 0
+            && mob_word_at(s, i, &"bearer");
+        if matched >= 0 || is_bearer {
+            var word_len = 6;
+            if matched >= 0 {
+                word_len = words[matched].len();
+            }
+            var j = i + word_len;
+            while j < s.len() && mob_is_space(s.byte_at(j)) {
+                j = j + 1;
+            }
+            var value_at = 0 - 1;
+            if is_bearer {
+                if j > i + word_len && j < s.len() {
+                    value_at = j;
+                }
+            } else if j < s.len()
+                && (s.byte_at(j) == 61 || s.byte_at(j) == 58) {
+                var k = j + 1;
+                while k < s.len() && mob_is_space(s.byte_at(k)) {
+                    k = k + 1;
+                }
+                value_at = k;
+            }
+            if value_at >= 0 && value_at < s.len() {
+                var vend = value_at;
+                while vend < s.len() {
+                    let c = s.byte_at(vend);
+                    if mob_is_space(c) || c == 44 || c == 59
+                        || c == 34 || c == 39 || c == 41
+                        || c == 93 {
+                        break;
+                    }
+                    vend = vend + 1;
+                }
+                pieces.push(s.slice(i, value_at));
+                pieces.push("[redacted]");
+                i = vend;
+            } else {
+                pieces.push(s.slice(i, i + word_len));
+                i = i + word_len;
+            }
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return mob_join_pieces(pieces);
+}
+// Full diagnostics redaction: secret assignments, emails, phones.
+fn mob_redact(s: &String) -> String {
+    let step1 = mob_redact_assignments(s);
+    let step2 = mob_redact_spans(&step1, true);
+    return mob_redact_spans(&step2, false);
+}
+// One diagnostics line, redacted before it can be stored/shown.
+fn mob_diag_event(category: &String, message: &String) -> String {
+    return mob_trim(category) + ": " + mob_redact(message);
+}
+
+// ---- AppModel: one app definition, screens and resources ----
+
+const MOB_RESOURCE_IMAGE: Int = 1;
+const MOB_RESOURCE_STRING: Int = 2;
+const MOB_RESOURCE_FONT: Int = 3;
+const MOB_RESOURCE_DATA: Int = 4;
+
+struct MobScreen {
+    name: String,
+    route: String,
+    permission: String
+}
+struct MobResource {
+    name: String,
+    kind: Int,
+    path: String,
+    bytes: Int
+}
+struct MobApp {
+    id: String,
+    name: String,
+    version_code: Int,
+    screens: List<MobScreen>,
+    resources: List<MobResource>,
+    entry_screen: String
+}
+
+fn mob_app_new(id: &String, name: &String,
+               version_code: Int) -> MobApp {
+    return MobApp {
+        id: mob_trim(id),
+        name: mob_trim(name),
+        version_code: version_code,
+        screens: [],
+        resources: [],
+        entry_screen: ""
+    };
+}
+fn mob_app_screen_index(app: &MobApp, name: &String) -> Int {
+    var i = 0;
+    while i < app.screens.len() {
+        if app.screens[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Add a screen. `permission` is the permission the screen needs
+// ("" for none) -- declared up front so the broker and the store
+// privacy declaration can be derived from the model. Duplicate
+// names/routes and routes not starting with '/' are refused.
+fn mob_app_add_screen(app: &mut MobApp, name: &String,
+                      route: &String,
+                      permission: &String) -> Bool {
+    if mob_is_blank(name) || route.len() == 0
+        || route.byte_at(0) != 47 {
+        return false;
+    }
+    var i = 0;
+    while i < app.screens.len() {
+        if app.screens[i].name == name
+            || app.screens[i].route == route {
+            return false;
+        }
+        i = i + 1;
+    }
+    app.screens.push(MobScreen {
+        name: mob_trim(name),
+        route: mob_copy(route),
+        permission: mob_trim(permission)
+    });
+    return true;
+}
+fn mob_app_set_entry(app: &mut MobApp, name: &String) -> Bool {
+    if mob_app_screen_index(app, name) < 0 {
+        return false;
+    }
+    app.entry_screen = mob_copy(name);
+    return true;
+}
+fn mob_app_add_resource(app: &mut MobApp, name: &String,
+                        kind: Int, path: &String,
+                        bytes: Int) -> Bool {
+    if mob_is_blank(name) || mob_is_blank(path) || bytes < 0
+        || kind < MOB_RESOURCE_IMAGE || kind > MOB_RESOURCE_DATA {
+        return false;
+    }
+    var i = 0;
+    while i < app.resources.len() {
+        if app.resources[i].name == name {
+            return false;
+        }
+        i = i + 1;
+    }
+    app.resources.push(MobResource {
+        name: mob_trim(name),
+        kind: kind,
+        path: mob_copy(path),
+        bytes: bytes
+    });
+    return true;
+}
+fn mob_app_screen_count(app: &MobApp) -> Int {
+    return app.screens.len();
+}
+fn mob_app_resource_count(app: &MobApp) -> Int {
+    return app.resources.len();
+}
+fn mob_app_resource_bytes(app: &MobApp) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < app.resources.len() {
+        total = total + app.resources[i].bytes;
+        i = i + 1;
+    }
+    return total;
+}
+fn mob_app_screen_route(app: &MobApp, name: &String) -> String {
+    let at = mob_app_screen_index(app, name);
+    if at < 0 {
+        return "";
+    }
+    return mob_copy(&app.screens[at].route);
+}
+// Distinct permissions the model declares (for the manifest /
+// privacy declaration), in first-use order.
+fn mob_app_declared_permissions(app: &MobApp) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < app.screens.len() {
+        let p = &app.screens[i].permission;
+        if p.len() > 0 && !mob_list_contains(&out, p) {
+            out.push(mob_copy(p));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Human-readable validation problems; empty list means the model
+// is fit to build. Problems are named, never hidden.
+fn mob_app_validation_errors(app: &MobApp) -> List<String> {
+    var errors: List<String> = [];
+    if mob_is_blank(&app.id) {
+        errors.push("app id is empty");
+    }
+    if mob_is_blank(&app.name) {
+        errors.push("app name is empty");
+    }
+    if app.version_code <= 0 {
+        errors.push("version_code must be positive");
+    }
+    if app.screens.len() == 0 {
+        errors.push("app has no screens");
+    }
+    if app.entry_screen.len() == 0 {
+        errors.push("entry screen is not set");
+    } else if mob_app_screen_index(app, &app.entry_screen) < 0 {
+        errors.push("entry screen does not exist");
+    }
+    return errors;
+}
+fn mob_app_is_valid(app: &MobApp) -> Bool {
+    return mob_app_validation_errors(app).len() == 0;
+}
+
+// ---- LifecycleEngine: valid transitions only ----
+// Memory-pressure and permission-changed are events, not resting
+// states: they are delivered to the running app, counted, and (for
+// memory pressure) raise a cache-trim request the app must ack.
+// They never move the app to a fake state.
+
+const MOB_LC_NOT_LAUNCHED: Int = 0;
+const MOB_LC_LAUNCHING: Int = 1;
+const MOB_LC_ACTIVE: Int = 2;
+const MOB_LC_INACTIVE: Int = 3;
+const MOB_LC_BACKGROUND: Int = 4;
+const MOB_LC_SUSPENDED: Int = 5;
+const MOB_LC_TERMINATED: Int = 6;
+
+const MOB_LC_EVENT_LAUNCH: Int = 1;
+const MOB_LC_EVENT_BECAME_ACTIVE: Int = 2;
+const MOB_LC_EVENT_BECAME_INACTIVE: Int = 3;
+const MOB_LC_EVENT_ENTER_BACKGROUND: Int = 4;
+const MOB_LC_EVENT_SUSPEND: Int = 5;
+const MOB_LC_EVENT_MEMORY_PRESSURE: Int = 6;
+const MOB_LC_EVENT_PERMISSION_CHANGED: Int = 7;
+const MOB_LC_EVENT_TERMINATE: Int = 8;
+
+// Small saved-state budget: this is the bundle that must survive
+// process death, so it stays tiny by construction.
+const MOB_LC_MAX_SAVED_ENTRIES: Int = 32;
+const MOB_LC_MAX_SAVED_KEY: Int = 64;
+const MOB_LC_MAX_SAVED_VALUE: Int = 512;
+const MOB_LC_MAX_SAVED_TOTAL: Int = 4096;
+
+struct MobLifecycle {
+    state: Int,
+    history: List<Int>,
+    rejected_events: Int,
+    memory_pressure_count: Int,
+    permission_changed_count: Int,
+    needs_cache_trim: Bool,
+    saved_keys: List<String>,
+    saved_values: List<String>
+}
+
+fn mob_lifecycle_new() -> MobLifecycle {
+    return MobLifecycle {
+        state: MOB_LC_NOT_LAUNCHED,
+        history: [],
+        rejected_events: 0,
+        memory_pressure_count: 0,
+        permission_changed_count: 0,
+        needs_cache_trim: false,
+        saved_keys: [],
+        saved_values: []
+    };
+}
+fn mob_lifecycle_state(eng: &MobLifecycle) -> Int {
+    return eng.state;
+}
+fn mob_lifecycle_state_name(state: Int) -> String {
+    if state == MOB_LC_NOT_LAUNCHED {
+        return "not-launched";
+    }
+    if state == MOB_LC_LAUNCHING {
+        return "launching";
+    }
+    if state == MOB_LC_ACTIVE {
+        return "active";
+    }
+    if state == MOB_LC_INACTIVE {
+        return "inactive";
+    }
+    if state == MOB_LC_BACKGROUND {
+        return "background";
+    }
+    if state == MOB_LC_SUSPENDED {
+        return "suspended";
+    }
+    if state == MOB_LC_TERMINATED {
+        return "terminated";
+    }
+    return "unknown";
+}
+// The resting state `event` would move `state` to, or -1 when the
+// transition is not valid. Memory-pressure / permission-changed
+// keep the current state where the process can still run code.
+fn mob_lifecycle_next_state(state: Int, event: Int) -> Int {
+    if event == MOB_LC_EVENT_LAUNCH {
+        if state == MOB_LC_NOT_LAUNCHED
+            || state == MOB_LC_TERMINATED {
+            return MOB_LC_LAUNCHING;
+        }
+        return 0 - 1;
+    }
+    if event == MOB_LC_EVENT_BECAME_ACTIVE {
+        if state == MOB_LC_LAUNCHING || state == MOB_LC_INACTIVE {
+            return MOB_LC_ACTIVE;
+        }
+        return 0 - 1;
+    }
+    if event == MOB_LC_EVENT_BECAME_INACTIVE {
+        if state == MOB_LC_ACTIVE || state == MOB_LC_BACKGROUND
+            || state == MOB_LC_SUSPENDED {
+            return MOB_LC_INACTIVE;
+        }
+        return 0 - 1;
+    }
+    if event == MOB_LC_EVENT_ENTER_BACKGROUND {
+        if state == MOB_LC_LAUNCHING || state == MOB_LC_INACTIVE {
+            return MOB_LC_BACKGROUND;
+        }
+        return 0 - 1;
+    }
+    if event == MOB_LC_EVENT_SUSPEND {
+        if state == MOB_LC_BACKGROUND {
+            return MOB_LC_SUSPENDED;
+        }
+        return 0 - 1;
+    }
+    if event == MOB_LC_EVENT_MEMORY_PRESSURE
+        || event == MOB_LC_EVENT_PERMISSION_CHANGED {
+        if state == MOB_LC_LAUNCHING || state == MOB_LC_ACTIVE
+            || state == MOB_LC_INACTIVE
+            || state == MOB_LC_BACKGROUND {
+            return state;
+        }
+        return 0 - 1;
+    }
+    if event == MOB_LC_EVENT_TERMINATE {
+        if state == MOB_LC_LAUNCHING || state == MOB_LC_INACTIVE
+            || state == MOB_LC_BACKGROUND
+            || state == MOB_LC_SUSPENDED {
+            return MOB_LC_TERMINATED;
+        }
+        return 0 - 1;
+    }
+    return 0 - 1;
+}
+fn mob_lifecycle_can_dispatch(eng: &MobLifecycle,
+                              event: Int) -> Bool {
+    return mob_lifecycle_next_state(eng.state, event) >= 0;
+}
+// Apply an OS lifecycle event. Invalid events change nothing,
+// return false and are counted in rejected_events.
+fn mob_lifecycle_dispatch(eng: &mut MobLifecycle,
+                          event: Int) -> Bool {
+    let next = mob_lifecycle_next_state(eng.state, event);
+    if next < 0 {
+        eng.rejected_events = eng.rejected_events + 1;
+        return false;
+    }
+    eng.state = next;
+    eng.history.push(event);
+    if event == MOB_LC_EVENT_MEMORY_PRESSURE {
+        eng.memory_pressure_count = eng.memory_pressure_count + 1;
+        eng.needs_cache_trim = true;
+    }
+    if event == MOB_LC_EVENT_PERMISSION_CHANGED {
+        eng.permission_changed_count =
+            eng.permission_changed_count + 1;
+    }
+    return true;
+}
+fn mob_lifecycle_is_foreground(eng: &MobLifecycle) -> Bool {
+    return eng.state == MOB_LC_ACTIVE
+        || eng.state == MOB_LC_INACTIVE;
+}
+fn mob_lifecycle_ack_cache_trim(eng: &mut MobLifecycle) -> Bool {
+    let was = eng.needs_cache_trim;
+    eng.needs_cache_trim = false;
+    return was;
+}
+// Save one small key/value into the survive-death bundle. Refused
+// when terminated, oversized, or past the entry/total budget.
+fn mob_lifecycle_save(eng: &mut MobLifecycle, key: &String,
+                      value: &String) -> Bool {
+    if eng.state == MOB_LC_TERMINATED || mob_is_blank(key)
+        || key.len() > MOB_LC_MAX_SAVED_KEY
+        || value.len() > MOB_LC_MAX_SAVED_VALUE {
+        return false;
+    }
+    var total = key.len() + value.len();
+    var existing = 0 - 1;
+    var i = 0;
+    while i < eng.saved_keys.len() {
+        if eng.saved_keys[i] == key {
+            existing = i;
+        } else {
+            total = total + eng.saved_keys[i].len()
+                + eng.saved_values[i].len();
+        }
+        i = i + 1;
+    }
+    if total > MOB_LC_MAX_SAVED_TOTAL {
+        return false;
+    }
+    if existing >= 0 {
+        eng.saved_values[existing] = mob_copy(value);
+        return true;
+    }
+    if eng.saved_keys.len() >= MOB_LC_MAX_SAVED_ENTRIES {
+        return false;
+    }
+    eng.saved_keys.push(mob_trim(key));
+    eng.saved_values.push(mob_copy(value));
+    return true;
+}
+fn mob_lifecycle_saved_get(eng: &MobLifecycle,
+                           key: &String) -> Option<String> {
+    var i = 0;
+    while i < eng.saved_keys.len() {
+        if eng.saved_keys[i] == key {
+            return Option::Some(mob_copy(&eng.saved_values[i]));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+fn mob_lifecycle_saved_count(eng: &MobLifecycle) -> Int {
+    return eng.saved_keys.len();
+}
+fn mob_checksum(s: &String) -> Int {
+    var sum = 0;
+    var i = 0;
+    while i < s.len() {
+        sum = (sum * 31 + s.byte_at(i)) % 1000003;
+        i = i + 1;
+    }
+    return sum;
+}
+// Serialise the saved bundle for the platform to persist:
+// YEV1;<count>;<klen>:<key><vlen>:<value>...#<checksum>
+// Length prefixes make arbitrary values (with ':' ';' '#') safe.
+fn mob_lifecycle_snapshot(eng: &MobLifecycle) -> String {
+    var pieces: List<String> = [];
+    pieces.push("YEV1;");
+    pieces.push(mob_int_str(eng.saved_keys.len()));
+    pieces.push(";");
+    var i = 0;
+    while i < eng.saved_keys.len() {
+        pieces.push(mob_int_str(eng.saved_keys[i].len()));
+        pieces.push(":");
+        pieces.push(mob_copy(&eng.saved_keys[i]));
+        pieces.push(mob_int_str(eng.saved_values[i].len()));
+        pieces.push(":");
+        pieces.push(mob_copy(&eng.saved_values[i]));
+        i = i + 1;
+    }
+    let body = mob_join_pieces(pieces);
+    return body + "#" + mob_int_str(mob_checksum(&body));
+}
+struct MobParsedUint {
+    value: Int,
+    next: Int
+}
+fn mob_parse_uint(s: &String, at: Int,
+                  limit: Int) -> MobParsedUint {
+    var value = 0;
+    var digits = 0;
+    var pos = at;
+    while pos < limit && mob_is_digit(s.byte_at(pos))
+        && digits <= 9 {
+        value = value * 10 + (s.byte_at(pos) - 48);
+        digits = digits + 1;
+        pos = pos + 1;
+    }
+    if digits == 0 || digits > 9 {
+        return MobParsedUint { value: 0 - 1, next: pos };
+    }
+    return MobParsedUint { value: value, next: pos };
+}
+// Restore a snapshot into a cold engine (not-launched or
+// launching). A malformed or checksum-mismatching snapshot is
+// refused whole: the engine keeps whatever it already had.
+fn mob_lifecycle_restore(eng: &mut MobLifecycle,
+                         snapshot: &String) -> Bool {
+    if eng.state != MOB_LC_NOT_LAUNCHED
+        && eng.state != MOB_LC_LAUNCHING {
+        return false;
+    }
+    let hash_at = mob_index_of(snapshot, &"#");
+    // The checksum separator is the LAST '#': values may hold '#',
+    // so scan from the end for a trailing #<digits> shape.
+    var sep = 0 - 1;
+    var scan = snapshot.len() - 1;
+    while scan >= 0 && sep < 0 {
+        if snapshot.byte_at(scan) == 35 {
+            sep = scan;
+        } else if !mob_is_digit(snapshot.byte_at(scan)) {
+            scan = 0 - 1;
+        } else {
+            scan = scan - 1;
+        }
+    }
+    if sep < 0 || hash_at < 0 {
+        return false;
+    }
+    let body = snapshot.slice(0, sep);
+    let claimed_parsed = mob_parse_uint(snapshot, sep + 1,
+                                        snapshot.len());
+    if claimed_parsed.value < 0
+        || claimed_parsed.next != snapshot.len()
+        || claimed_parsed.value != mob_checksum(&body) {
+        return false;
+    }
+    if !mob_starts_with(&body, &"YEV1;") {
+        return false;
+    }
+    var pos = 5;
+    let count_parsed = mob_parse_uint(&body, pos, body.len());
+    let count = count_parsed.value;
+    pos = count_parsed.next;
+    if count < 0 || count > MOB_LC_MAX_SAVED_ENTRIES
+        || pos >= body.len() || body.byte_at(pos) != 59 {
+        return false;
+    }
+    pos = pos + 1;
+    var keys: List<String> = [];
+    var values: List<String> = [];
+    var total = 0;
+    var n = 0;
+    var ok = true;
+    while ok && n < count {
+        let klen_parsed = mob_parse_uint(&body, pos, body.len());
+        let klen = klen_parsed.value;
+        pos = klen_parsed.next;
+        if klen <= 0 || klen > MOB_LC_MAX_SAVED_KEY
+            || pos >= body.len() || body.byte_at(pos) != 58 {
+            ok = false;
+        } else {
+            pos = pos + 1;
+            if pos + klen > body.len() {
+                ok = false;
+            } else {
+                let key = body.slice(pos, pos + klen);
+                pos = pos + klen;
+                let vlen_parsed = mob_parse_uint(&body, pos,
+                                                 body.len());
+                let vlen = vlen_parsed.value;
+                pos = vlen_parsed.next;
+                if vlen < 0 || vlen > MOB_LC_MAX_SAVED_VALUE
+                    || pos >= body.len()
+                    || body.byte_at(pos) != 58 {
+                    ok = false;
+                } else {
+                    pos = pos + 1;
+                    if pos + vlen > body.len()
+                        || mob_list_contains(&keys, &key) {
+                        ok = false;
+                    } else {
+                        keys.push(key);
+                        values.push(body.slice(pos, pos + vlen));
+                        total = total + klen + vlen;
+                        pos = pos + vlen;
+                    }
+                }
+            }
+        }
+        n = n + 1;
+    }
+    if !ok || pos != body.len()
+        || total > MOB_LC_MAX_SAVED_TOTAL {
+        return false;
+    }
+    eng.saved_keys = keys;
+    eng.saved_values = values;
+    return true;
+}
+
+// ---- PermissionBroker: reason first, denial disables one feature ----
+
+const MOB_PERM_UNKNOWN: Int = 0;
+const MOB_PERM_GRANTED: Int = 1;
+const MOB_PERM_DENIED: Int = 2;
+const MOB_PERM_DENIED_FOREVER: Int = 3;
+const MOB_PERM_LIMITED: Int = 4;
+const MOB_PERM_UNAVAILABLE: Int = 5;
+const MOB_PERM_NEEDS_SETTINGS: Int = 6;
+const MOB_PERM_CANCELLED: Int = 7;
+// Returned by a request that was never even shown to the user
+// (missing/short reason, undeclared permission).
+const MOB_PERM_REQUEST_REJECTED: Int = 0 - 1;
+
+const MOB_AUDIT_DECLARE: Int = 1;
+const MOB_AUDIT_REQUEST: Int = 2;
+const MOB_AUDIT_REQUEST_REJECTED: Int = 3;
+const MOB_AUDIT_REQUEST_BLOCKED: Int = 4;
+const MOB_AUDIT_STATE_CHANGED: Int = 5;
+
+struct MobPermission {
+    name: String,
+    feature: String,
+    declared_reason: String,
+    state: Int,
+    request_count: Int,
+    last_reason: String
+}
+struct MobAuditEntry {
+    seq: Int,
+    permission: String,
+    action: Int,
+    detail: String
+}
+struct MobPermissionBroker {
+    permissions: List<MobPermission>,
+    audit: List<MobAuditEntry>
+}
+
+fn mob_perm_broker_new() -> MobPermissionBroker {
+    return MobPermissionBroker { permissions: [], audit: [] };
+}
+fn mob_perm_state_name(state: Int) -> String {
+    if state == MOB_PERM_GRANTED {
+        return "granted";
+    }
+    if state == MOB_PERM_DENIED {
+        return "denied";
+    }
+    if state == MOB_PERM_DENIED_FOREVER {
+        return "denied-forever";
+    }
+    if state == MOB_PERM_LIMITED {
+        return "limited";
+    }
+    if state == MOB_PERM_UNAVAILABLE {
+        return "unavailable";
+    }
+    if state == MOB_PERM_NEEDS_SETTINGS {
+        return "needs-settings";
+    }
+    if state == MOB_PERM_CANCELLED {
+        return "cancelled";
+    }
+    if state == MOB_PERM_UNKNOWN {
+        return "unknown";
+    }
+    return "invalid";
+}
+fn mob_perm_index(broker: &MobPermissionBroker,
+                  name: &String) -> Int {
+    var i = 0;
+    while i < broker.permissions.len() {
+        if broker.permissions[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn mob_perm_audit(broker: &mut MobPermissionBroker,
+                  name: &String, action: Int,
+                  detail: &String) -> Unit {
+    broker.audit.push(MobAuditEntry {
+        seq: broker.audit.len() + 1,
+        permission: mob_copy(name),
+        action: action,
+        detail: mob_redact(detail)
+    });
+}
+// A usable reason is a real sentence fragment, not "" or "ok":
+// at least 8 non-space characters. The user sees this text, so
+// the broker refuses to prompt without it.
+fn mob_perm_reason_ok(reason: &String) -> Bool {
+    var count = 0;
+    var i = 0;
+    while i < reason.len() {
+        if !mob_is_space(reason.byte_at(i)) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count >= 8;
+}
+// Declare a permission in the app manifest sense: which feature
+// needs it and why. Undeclared permissions can never be requested.
+fn mob_perm_declare(broker: &mut MobPermissionBroker,
+                    name: &String, feature: &String,
+                    reason: &String) -> Bool {
+    if mob_is_blank(name) || mob_is_blank(feature)
+        || !mob_perm_reason_ok(reason)
+        || mob_perm_index(broker, name) >= 0 {
+        return false;
+    }
+    broker.permissions.push(MobPermission {
+        name: mob_trim(name),
+        feature: mob_trim(feature),
+        declared_reason: mob_trim(reason),
+        state: MOB_PERM_UNKNOWN,
+        request_count: 0,
+        last_reason: ""
+    });
+    mob_perm_audit(broker, name, MOB_AUDIT_DECLARE, reason);
+    return true;
+}
+fn mob_perm_state(broker: &MobPermissionBroker,
+                  name: &String) -> Int {
+    let at = mob_perm_index(broker, name);
+    if at < 0 {
+        return MOB_PERM_UNAVAILABLE;
+    }
+    return broker.permissions[at].state;
+}
+fn mob_perm_request_count(broker: &MobPermissionBroker,
+                          name: &String) -> Int {
+    let at = mob_perm_index(broker, name);
+    if at < 0 {
+        return 0;
+    }
+    return broker.permissions[at].request_count;
+}
+// Record an OS-side state change that did not come from our own
+// prompt: user flipped it in Settings, policy revoked it, the
+// hardware vanished. Always audited.
+fn mob_perm_set_state(broker: &mut MobPermissionBroker,
+                      name: &String, state: Int) -> Bool {
+    let at = mob_perm_index(broker, name);
+    if at < 0 || state < MOB_PERM_UNKNOWN
+        || state > MOB_PERM_CANCELLED {
+        return false;
+    }
+    broker.permissions[at].state = state;
+    mob_perm_audit(broker, name, MOB_AUDIT_STATE_CHANGED,
+                   &mob_perm_state_name(state));
+    return true;
+}
+// Request a permission at the moment of need. `os_result` is what
+// the platform adapter got back from the real OS prompt; the
+// broker decides whether a prompt may happen at all:
+//   * no/short reason or undeclared -> REJECTED, no prompt, audited
+//   * already granted/limited -> returned as-is, no re-prompt
+//   * denied-forever / needs-settings / unavailable -> returned
+//     as-is (prompting again is impossible or abusive), audited
+//   * otherwise the prompt happens: request_count grows, the OS
+//     result becomes the state, and the reason is kept on record.
+fn mob_perm_request(broker: &mut MobPermissionBroker,
+                    name: &String, reason: &String,
+                    os_result: Int) -> Int {
+    let at = mob_perm_index(broker, name);
+    if at < 0 {
+        mob_perm_audit(broker, name, MOB_AUDIT_REQUEST_REJECTED,
+                       &"undeclared permission");
+        return MOB_PERM_REQUEST_REJECTED;
+    }
+    if !mob_perm_reason_ok(reason) {
+        mob_perm_audit(broker, name, MOB_AUDIT_REQUEST_REJECTED,
+                       &"missing or too-short reason");
+        return MOB_PERM_REQUEST_REJECTED;
+    }
+    let current = broker.permissions[at].state;
+    if current == MOB_PERM_GRANTED || current == MOB_PERM_LIMITED {
+        return current;
+    }
+    if current == MOB_PERM_DENIED_FOREVER
+        || current == MOB_PERM_NEEDS_SETTINGS
+        || current == MOB_PERM_UNAVAILABLE {
+        mob_perm_audit(broker, name, MOB_AUDIT_REQUEST_BLOCKED,
+                       &mob_perm_state_name(current));
+        return current;
+    }
+    if os_result < MOB_PERM_GRANTED
+        || os_result > MOB_PERM_CANCELLED
+        || os_result == MOB_PERM_UNKNOWN {
+        mob_perm_audit(broker, name, MOB_AUDIT_REQUEST_REJECTED,
+                       &"invalid OS result");
+        return MOB_PERM_REQUEST_REJECTED;
+    }
+    broker.permissions[at].request_count =
+        broker.permissions[at].request_count + 1;
+    broker.permissions[at].last_reason = mob_trim(reason);
+    broker.permissions[at].state = os_result;
+    mob_perm_audit(broker, name, MOB_AUDIT_REQUEST,
+                   &(mob_trim(reason) + " -> "
+                     + mob_perm_state_name(os_result)));
+    return os_result;
+}
+// A feature runs when every permission it declared is granted or
+// limited. Denial therefore disables exactly that feature; other
+// features and the app itself keep working.
+fn mob_perm_feature_enabled(broker: &MobPermissionBroker,
+                            feature: &String) -> Bool {
+    var seen = false;
+    var i = 0;
+    while i < broker.permissions.len() {
+        if broker.permissions[i].feature == feature {
+            seen = true;
+            let state = broker.permissions[i].state;
+            if state != MOB_PERM_GRANTED
+                && state != MOB_PERM_LIMITED {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return seen;
+}
+// Enabled but with at least one limited (partial) grant, so the
+// UI can say "limited access" instead of pretending it is full.
+fn mob_perm_feature_limited(broker: &MobPermissionBroker,
+                            feature: &String) -> Bool {
+    if !mob_perm_feature_enabled(broker, feature) {
+        return false;
+    }
+    var i = 0;
+    while i < broker.permissions.len() {
+        if broker.permissions[i].feature == feature
+            && broker.permissions[i].state == MOB_PERM_LIMITED {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn mob_perm_audit_count(broker: &MobPermissionBroker) -> Int {
+    return broker.audit.len();
+}
+fn mob_perm_audit_action(broker: &MobPermissionBroker,
+                         index: Int) -> Int {
+    if index < 0 || index >= broker.audit.len() {
+        return 0 - 1;
+    }
+    return broker.audit[index].action;
+}
+fn mob_perm_audit_detail(broker: &MobPermissionBroker,
+                         index: Int) -> String {
+    if index < 0 || index >= broker.audit.len() {
+        return "";
+    }
+    return mob_copy(&broker.audit[index].detail);
+}
+
+// ---- CapabilityRegistry: availability with the reason shown ----
+
+const MOB_CAP_AVAILABLE: Int = 1;
+const MOB_CAP_NOT_REGISTERED: Int = 2;
+const MOB_CAP_WRONG_PLATFORM: Int = 3;
+const MOB_CAP_OS_TOO_OLD: Int = 4;
+const MOB_CAP_OS_TOO_NEW: Int = 5;
+const MOB_CAP_WRONG_DEVICE: Int = 6;
+const MOB_CAP_DISABLED: Int = 7;
+
+struct MobCapability {
+    name: String,
+    platform: Int,
+    min_os: Int,
+    max_os: Int,
+    device_class: String,
+    enabled: Bool,
+    note: String
+}
+struct MobCapabilityRegistry {
+    capabilities: List<MobCapability>
+}
+
+fn mob_cap_registry_new() -> MobCapabilityRegistry {
+    return MobCapabilityRegistry { capabilities: [] };
+}
+fn mob_cap_status_name(status: Int) -> String {
+    if status == MOB_CAP_AVAILABLE {
+        return "available";
+    }
+    if status == MOB_CAP_NOT_REGISTERED {
+        return "not-registered";
+    }
+    if status == MOB_CAP_WRONG_PLATFORM {
+        return "wrong-platform";
+    }
+    if status == MOB_CAP_OS_TOO_OLD {
+        return "os-too-old";
+    }
+    if status == MOB_CAP_OS_TOO_NEW {
+        return "os-too-new";
+    }
+    if status == MOB_CAP_WRONG_DEVICE {
+        return "wrong-device";
+    }
+    if status == MOB_CAP_DISABLED {
+        return "disabled";
+    }
+    return "invalid";
+}
+// Register one capability variant. The same name may be registered
+// once per platform (that is how differences are represented);
+// max_os 0 means no upper bound, device_class "" means any device
+// (e.g. "phone", "tablet", "foldable" otherwise). `note` is the
+// human explanation shown when the variant does not apply.
+fn mob_cap_register(reg: &mut MobCapabilityRegistry,
+                    name: &String, platform: Int,
+                    min_os: Int, max_os: Int,
+                    device_class: &String, enabled: Bool,
+                    note: &String) -> Bool {
+    if mob_is_blank(name) || min_os < 0 || max_os < 0
+        || (max_os > 0 && max_os < min_os)
+        || (platform != MOB_PLATFORM_ANDROID
+            && platform != MOB_PLATFORM_IOS) {
+        return false;
+    }
+    var i = 0;
+    while i < reg.capabilities.len() {
+        if reg.capabilities[i].name == name
+            && reg.capabilities[i].platform == platform
+            && reg.capabilities[i].device_class == device_class {
+            return false;
+        }
+        i = i + 1;
+    }
+    reg.capabilities.push(MobCapability {
+        name: mob_trim(name),
+        platform: platform,
+        min_os: min_os,
+        max_os: max_os,
+        device_class: mob_trim(device_class),
+        enabled: enabled,
+        note: mob_trim(note)
+    });
+    return true;
+}
+// Why is `name` (un)available on this device? The most specific
+// applicable variant wins; when none applies, the reason from the
+// closest variant is reported instead of a bare "no".
+fn mob_cap_check(reg: &MobCapabilityRegistry, name: &String,
+                 platform: Int, os_version: Int,
+                 device_class: &String) -> Int {
+    var best = MOB_CAP_NOT_REGISTERED;
+    var i = 0;
+    while i < reg.capabilities.len() {
+        let cap = &reg.capabilities[i];
+        if cap.name == name {
+            if cap.platform != platform {
+                if best == MOB_CAP_NOT_REGISTERED {
+                    best = MOB_CAP_WRONG_PLATFORM;
+                }
+            } else if cap.device_class.len() > 0
+                && cap.device_class != device_class {
+                if best == MOB_CAP_NOT_REGISTERED
+                    || best == MOB_CAP_WRONG_PLATFORM {
+                    best = MOB_CAP_WRONG_DEVICE;
+                }
+            } else if os_version < cap.min_os {
+                best = MOB_CAP_OS_TOO_OLD;
+            } else if cap.max_os > 0 && os_version > cap.max_os {
+                best = MOB_CAP_OS_TOO_NEW;
+            } else if !cap.enabled {
+                best = MOB_CAP_DISABLED;
+            } else {
+                return MOB_CAP_AVAILABLE;
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn mob_cap_is_available(reg: &MobCapabilityRegistry,
+                        name: &String, platform: Int,
+                        os_version: Int,
+                        device_class: &String) -> Bool {
+    return mob_cap_check(reg, name, platform, os_version,
+                         device_class) == MOB_CAP_AVAILABLE;
+}
+// The registered note for the variant matching this platform, so
+// the UI can explain a difference in words, not just a code.
+fn mob_cap_note(reg: &MobCapabilityRegistry, name: &String,
+                platform: Int) -> String {
+    var i = 0;
+    while i < reg.capabilities.len() {
+        if reg.capabilities[i].name == name
+            && reg.capabilities[i].platform == platform {
+            return mob_copy(&reg.capabilities[i].note);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+// Every capability whose status differs between device A and
+// device B, as "name: <status on A> vs <status on B>". This is
+// the compatibility report the spec asks for: differences shown,
+// not papered over.
+fn mob_cap_differences(reg: &MobCapabilityRegistry,
+                       platform_a: Int, os_a: Int,
+                       device_a: &String,
+                       platform_b: Int, os_b: Int,
+                       device_b: &String) -> List<String> {
+    var names: List<String> = [];
+    var i = 0;
+    while i < reg.capabilities.len() {
+        let name = &reg.capabilities[i].name;
+        if !mob_list_contains(&names, name) {
+            names.push(mob_copy(name));
+        }
+        i = i + 1;
+    }
+    var out: List<String> = [];
+    var j = 0;
+    while j < names.len() {
+        let status_a = mob_cap_check(reg, &names[j], platform_a,
+                                     os_a, device_a);
+        let status_b = mob_cap_check(reg, &names[j], platform_b,
+                                     os_b, device_b);
+        if status_a != status_b {
+            out.push(names[j] + ": "
+                     + mob_cap_status_name(status_a) + " vs "
+                     + mob_cap_status_name(status_b));
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+// ---- BackgroundScheduler: constrained, best-effort, no lies ----
+// Android and iOS decide if/when background work runs. This layer
+// records the declared constraints, decides eligibility against
+// the conditions the adapter reports, and NEVER guarantees a run:
+// mob_bg_execution_guarantee() is "none-best-effort" by design.
+
+const MOB_BG_SHORT: Int = 1;
+const MOB_BG_DEFERRED: Int = 2;
+const MOB_BG_RESUMABLE: Int = 3;
+
+const MOB_BG_NET_NONE: Int = 0;
+const MOB_BG_NET_ANY: Int = 1;
+const MOB_BG_NET_UNMETERED: Int = 2;
+
+const MOB_BG_PENDING: Int = 1;
+const MOB_BG_RUNNING: Int = 2;
+const MOB_BG_COMPLETED: Int = 3;
+const MOB_BG_FAILED: Int = 4;
+const MOB_BG_CANCELLED: Int = 5;
+const MOB_BG_EXPIRED: Int = 6;
+
+struct MobBgConditions {
+    now: Int,
+    network: Int,
+    charging: Bool,
+    battery_percent: Int
+}
+struct MobBgTask {
+    id: Int,
+    name: String,
+    kind: Int,
+    requires_network: Int,
+    requires_charging: Bool,
+    min_battery: Int,
+    earliest: Int,
+    deadline: Int,
+    state: Int,
+    attempts: Int,
+    max_attempts: Int,
+    progress: Int
+}
+struct MobBackgroundScheduler {
+    tasks: List<MobBgTask>,
+    next_id: Int
+}
+
+fn mob_bg_scheduler_new() -> MobBackgroundScheduler {
+    return MobBackgroundScheduler { tasks: [], next_id: 1 };
+}
+fn mob_bg_conditions(now: Int, network: Int, charging: Bool,
+                     battery_percent: Int) -> MobBgConditions {
+    return MobBgConditions {
+        now: now,
+        network: network,
+        charging: charging,
+        battery_percent: battery_percent
+    };
+}
+fn mob_bg_execution_guarantee() -> String {
+    return "none-best-effort: the OS decides if and when "
+        + "background work runs";
+}
+fn mob_bg_task_index(sched: &MobBackgroundScheduler,
+                     id: Int) -> Int {
+    var i = 0;
+    while i < sched.tasks.len() {
+        if sched.tasks[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Schedule a task; returns its id, or -1 for an invalid spec
+// (bad kind/network constraint, battery out of range, deadline
+// before earliest, max_attempts < 1). Times are logical seconds
+// supplied by the caller/adapter. deadline 0 means none.
+fn mob_bg_schedule(sched: &mut MobBackgroundScheduler,
+                   name: &String, kind: Int,
+                   requires_network: Int,
+                   requires_charging: Bool, min_battery: Int,
+                   earliest: Int, deadline: Int,
+                   max_attempts: Int) -> Int {
+    if mob_is_blank(name)
+        || kind < MOB_BG_SHORT || kind > MOB_BG_RESUMABLE
+        || requires_network < MOB_BG_NET_NONE
+        || requires_network > MOB_BG_NET_UNMETERED
+        || min_battery < 0 || min_battery > 100
+        || earliest < 0 || deadline < 0
+        || (deadline > 0 && deadline < earliest)
+        || max_attempts < 1 {
+        return 0 - 1;
+    }
+    let id = sched.next_id;
+    sched.next_id = sched.next_id + 1;
+    sched.tasks.push(MobBgTask {
+        id: id,
+        name: mob_trim(name),
+        kind: kind,
+        requires_network: requires_network,
+        requires_charging: requires_charging,
+        min_battery: min_battery,
+        earliest: earliest,
+        deadline: deadline,
+        state: MOB_BG_PENDING,
+        attempts: 0,
+        max_attempts: max_attempts,
+        progress: 0
+    });
+    return id;
+}
+fn mob_bg_state(sched: &MobBackgroundScheduler, id: Int) -> Int {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return sched.tasks[at].state;
+}
+fn mob_bg_progress(sched: &MobBackgroundScheduler,
+                    id: Int) -> Int {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return sched.tasks[at].progress;
+}
+fn mob_bg_attempts(sched: &MobBackgroundScheduler,
+                    id: Int) -> Int {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return sched.tasks[at].attempts;
+}
+// May this task run under these conditions right now? Every
+// declared constraint must hold; a task past its deadline is not
+// eligible (expire it with mob_bg_expire_overdue).
+fn mob_bg_eligible(sched: &MobBackgroundScheduler, id: Int,
+                    cond: &MobBgConditions) -> Bool {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 {
+        return false;
+    }
+    let task = &sched.tasks[at];
+    if task.state != MOB_BG_PENDING {
+        return false;
+    }
+    if cond.now < task.earliest {
+        return false;
+    }
+    if task.deadline > 0 && cond.now > task.deadline {
+        return false;
+    }
+    if task.requires_network == MOB_BG_NET_ANY
+        && cond.network == MOB_BG_NET_NONE {
+        return false;
+    }
+    if task.requires_network == MOB_BG_NET_UNMETERED
+        && cond.network != MOB_BG_NET_UNMETERED {
+        return false;
+    }
+    if task.requires_charging && !cond.charging {
+        return false;
+    }
+    if cond.battery_percent < task.min_battery {
+        return false;
+    }
+    return true;
+}
+// The next task the adapter may offer the OS: eligible, earliest
+// deadline first (no-deadline last), then lowest id. -1 if none.
+fn mob_bg_next_eligible(sched: &MobBackgroundScheduler,
+                        cond: &MobBgConditions) -> Int {
+    var best_id = 0 - 1;
+    var best_deadline = 0;
+    var i = 0;
+    while i < sched.tasks.len() {
+        let task = &sched.tasks[i];
+        if mob_bg_eligible(sched, task.id, cond) {
+            var deadline_key = task.deadline;
+            if deadline_key == 0 {
+                deadline_key = 2000000000;
+            }
+            if best_id < 0 || deadline_key < best_deadline {
+                best_id = task.id;
+                best_deadline = deadline_key;
+            }
+        }
+        i = i + 1;
+    }
+    return best_id;
+}
+// Start a task only if it is eligible under current conditions;
+// attempts count real starts, so retries are visible.
+fn mob_bg_start(sched: &mut MobBackgroundScheduler, id: Int,
+                cond: &MobBgConditions) -> Bool {
+    if !mob_bg_eligible(sched, id, cond) {
+        return false;
+    }
+    let at = mob_bg_task_index(sched, id);
+    sched.tasks[at].state = MOB_BG_RUNNING;
+    sched.tasks[at].attempts = sched.tasks[at].attempts + 1;
+    return true;
+}
+fn mob_bg_complete(sched: &mut MobBackgroundScheduler,
+                   id: Int) -> Bool {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 || sched.tasks[at].state != MOB_BG_RUNNING {
+        return false;
+    }
+    sched.tasks[at].state = MOB_BG_COMPLETED;
+    sched.tasks[at].progress = 100;
+    return true;
+}
+// Fail a running task: back to pending while attempts remain
+// (resumable tasks keep their progress), else failed for good.
+fn mob_bg_fail(sched: &mut MobBackgroundScheduler,
+               id: Int) -> Bool {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 || sched.tasks[at].state != MOB_BG_RUNNING {
+        return false;
+    }
+    if sched.tasks[at].attempts < sched.tasks[at].max_attempts {
+        sched.tasks[at].state = MOB_BG_PENDING;
+        if sched.tasks[at].kind != MOB_BG_RESUMABLE {
+            sched.tasks[at].progress = 0;
+        }
+    } else {
+        sched.tasks[at].state = MOB_BG_FAILED;
+    }
+    return true;
+}
+// Progress is resumable-only, running-only and monotonic: a
+// restart resumes from the recorded point, never rewinds it.
+fn mob_bg_update_progress(sched: &mut MobBackgroundScheduler,
+                          id: Int, progress: Int) -> Bool {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 || sched.tasks[at].state != MOB_BG_RUNNING
+        || sched.tasks[at].kind != MOB_BG_RESUMABLE
+        || progress < 0 || progress > 100
+        || progress < sched.tasks[at].progress {
+        return false;
+    }
+    sched.tasks[at].progress = progress;
+    return true;
+}
+fn mob_bg_cancel(sched: &mut MobBackgroundScheduler,
+                 id: Int) -> Bool {
+    let at = mob_bg_task_index(sched, id);
+    if at < 0 || (sched.tasks[at].state != MOB_BG_PENDING
+        && sched.tasks[at].state != MOB_BG_RUNNING) {
+        return false;
+    }
+    sched.tasks[at].state = MOB_BG_CANCELLED;
+    return true;
+}
+// Move pending tasks past their deadline to expired; returns how
+// many. Expired is reported, not silently dropped or run late.
+fn mob_bg_expire_overdue(sched: &mut MobBackgroundScheduler,
+                         now: Int) -> Int {
+    var expired = 0;
+    var i = 0;
+    while i < sched.tasks.len() {
+        if sched.tasks[i].state == MOB_BG_PENDING
+            && sched.tasks[i].deadline > 0
+            && now > sched.tasks[i].deadline {
+            sched.tasks[i].state = MOB_BG_EXPIRED;
+            expired = expired + 1;
+        }
+        i = i + 1;
+    }
+    return expired;
+}
+fn mob_bg_count_in_state(sched: &MobBackgroundScheduler,
+                         state: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < sched.tasks.len() {
+        if sched.tasks[i].state == state {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// ---- Notifications: channels/categories, no secrets on screen ----
+
+const MOB_NOTIF_OK: Int = 0;
+const MOB_NOTIF_NO_CHANNEL: Int = 1;
+const MOB_NOTIF_EMPTY_TITLE: Int = 2;
+const MOB_NOTIF_TOO_LONG: Int = 3;
+const MOB_NOTIF_SENSITIVE: Int = 4;
+const MOB_NOTIF_WRONG_CATEGORY: Int = 5;
+
+const MOB_NOTIF_MAX_TITLE: Int = 80;
+const MOB_NOTIF_MAX_BODY: Int = 240;
+
+struct MobNotifChannel {
+    id: String,
+    name: String,
+    category: String,
+    importance: Int
+}
+struct MobNotification {
+    channel_id: String,
+    title: String,
+    body: String,
+    category: String
+}
+struct MobNotificationCenter {
+    channels: List<MobNotifChannel>,
+    queued: List<MobNotification>
+}
+
+fn mob_notif_center_new() -> MobNotificationCenter {
+    return MobNotificationCenter { channels: [], queued: [] };
+}
+// Register a channel (Android-style) with its category and
+// importance 0..5. Duplicate ids are refused: channels are
+// user-visible settings, redefining one silently is not allowed.
+fn mob_notif_add_channel(center: &mut MobNotificationCenter,
+                         id: &String, name: &String,
+                         category: &String,
+                         importance: Int) -> Bool {
+    if mob_is_blank(id) || mob_is_blank(name)
+        || mob_is_blank(category)
+        || importance < 0 || importance > 5 {
+        return false;
+    }
+    var i = 0;
+    while i < center.channels.len() {
+        if center.channels[i].id == id {
+            return false;
+        }
+        i = i + 1;
+    }
+    center.channels.push(MobNotifChannel {
+        id: mob_trim(id),
+        name: mob_trim(name),
+        category: mob_trim(category),
+        importance: importance
+    });
+    return true;
+}
+fn mob_notif_channel_index(center: &MobNotificationCenter,
+                           id: &String) -> Int {
+    var i = 0;
+    while i < center.channels.len() {
+        if center.channels[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Validate before anything reaches the OS: known channel, the
+// category the channel was registered with, length caps, and no
+// sensitive data in the visible title/body (lock-screen rule).
+fn mob_notif_validate(center: &MobNotificationCenter,
+                      channel_id: &String, title: &String,
+                      body: &String,
+                      category: &String) -> Int {
+    let at = mob_notif_channel_index(center, channel_id);
+    if at < 0 {
+        return MOB_NOTIF_NO_CHANNEL;
+    }
+    if center.channels[at].category != category {
+        return MOB_NOTIF_WRONG_CATEGORY;
+    }
+    if mob_is_blank(title) {
+        return MOB_NOTIF_EMPTY_TITLE;
+    }
+    if title.len() > MOB_NOTIF_MAX_TITLE
+        || body.len() > MOB_NOTIF_MAX_BODY {
+        return MOB_NOTIF_TOO_LONG;
+    }
+    if mob_contains_sensitive(title)
+        || mob_contains_sensitive(body) {
+        return MOB_NOTIF_SENSITIVE;
+    }
+    return MOB_NOTIF_OK;
+}
+// Queue a notification for the platform adapter; returns the
+// validation code and queues only on MOB_NOTIF_OK.
+fn mob_notif_queue(center: &mut MobNotificationCenter,
+                   channel_id: &String, title: &String,
+                   body: &String, category: &String) -> Int {
+    let verdict = mob_notif_validate(center, channel_id, title,
+                                     body, category);
+    if verdict != MOB_NOTIF_OK {
+        return verdict;
+    }
+    center.queued.push(MobNotification {
+        channel_id: mob_copy(channel_id),
+        title: mob_trim(title),
+        body: mob_trim(body),
+        category: mob_copy(category)
+    });
+    return MOB_NOTIF_OK;
+}
+fn mob_notif_queued_count(center: &MobNotificationCenter) -> Int {
+    return center.queued.len();
+}
+
+// ---- DeepLinks: allowlisted scheme/host, validated parameters ----
+
+const MOB_LINK_OK: Int = 0;
+const MOB_LINK_BAD_URL: Int = 1;
+const MOB_LINK_BAD_SCHEME: Int = 2;
+const MOB_LINK_BAD_HOST: Int = 3;
+const MOB_LINK_NO_ROUTE: Int = 4;
+const MOB_LINK_BAD_PARAM: Int = 5;
+const MOB_LINK_SENSITIVE_QUERY: Int = 6;
+const MOB_LINK_TRAVERSAL: Int = 7;
+
+const MOB_PARAM_INT: Int = 1;
+const MOB_PARAM_SLUG: Int = 2;
+const MOB_PARAM_TEXT: Int = 3;
+
+struct MobLinkRoute {
+    pattern: String,
+    screen: String,
+    segments: List<String>,
+    param_kinds: List<Int>
+}
+struct MobLinkRouter {
+    allowed_schemes: List<String>,
+    allowed_hosts: List<String>,
+    routes: List<MobLinkRoute>
+}
+struct MobLinkResult {
+    valid: Bool,
+    error: Int,
+    screen: String,
+    param_names: List<String>,
+    param_values: List<String>,
+    query_names: List<String>,
+    query_values: List<String>
+}
+
+fn mob_link_router_new() -> MobLinkRouter {
+    return MobLinkRouter {
+        allowed_schemes: [],
+        allowed_hosts: [],
+        routes: []
+    };
+}
+fn mob_link_allow_scheme(router: &mut MobLinkRouter,
+                         scheme: &String) -> Bool {
+    if mob_is_blank(scheme)
+        || mob_list_contains(&router.allowed_schemes, scheme) {
+        return false;
+    }
+    router.allowed_schemes.push(mob_trim(scheme));
+    return true;
+}
+fn mob_link_allow_host(router: &mut MobLinkRouter,
+                       host: &String) -> Bool {
+    if mob_is_blank(host)
+        || mob_list_contains(&router.allowed_hosts, host) {
+        return false;
+    }
+    router.allowed_hosts.push(mob_trim(host));
+    return true;
+}
+// Register "/order/:id" -> screen, with one param kind per :param
+// in order. A kind list that does not match the params is refused
+// so no parameter is ever left unvalidated by accident.
+fn mob_link_add_route(router: &mut MobLinkRouter,
+                      pattern: &String, screen: &String,
+                      param_kinds: List<Int>) -> Bool {
+    if pattern.len() == 0 || pattern.byte_at(0) != 47
+        || mob_is_blank(screen) {
+        return false;
+    }
+    let raw = mob_split(pattern, &"/");
+    var segments: List<String> = [];
+    var params = 0;
+    var i = 0;
+    while i < raw.len() {
+        if raw[i].len() > 0 {
+            if raw[i].byte_at(0) == 58 {
+                if raw[i].len() == 1 {
+                    return false;
+                }
+                params = params + 1;
+            }
+            segments.push(mob_copy(&raw[i]));
+        }
+        i = i + 1;
+    }
+    if params != param_kinds.len() {
+        return false;
+    }
+    var k = 0;
+    while k < param_kinds.len() {
+        if param_kinds[k] < MOB_PARAM_INT
+            || param_kinds[k] > MOB_PARAM_TEXT {
+            return false;
+        }
+        k = k + 1;
+    }
+    var j = 0;
+    while j < router.routes.len() {
+        if router.routes[j].pattern == pattern {
+            return false;
+        }
+        j = j + 1;
+    }
+    router.routes.push(MobLinkRoute {
+        pattern: mob_copy(pattern),
+        screen: mob_trim(screen),
+        segments: segments,
+        param_kinds: param_kinds
+    });
+    return true;
+}
+fn mob_link_param_ok(value: &String, kind: Int) -> Bool {
+    if value.len() == 0 || value.len() > 128 {
+        return false;
+    }
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if kind == MOB_PARAM_INT {
+            if !mob_is_digit(b) {
+                return false;
+            }
+        } else if kind == MOB_PARAM_SLUG {
+            let ok = (b >= 97 && b <= 122) || mob_is_digit(b)
+                || b == 45;
+            if !ok {
+                return false;
+            }
+        } else {
+            if mob_is_space(b) || b < 32 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    if kind == MOB_PARAM_TEXT && mob_contains_sensitive(value) {
+        return false;
+    }
+    return true;
+}
+fn mob_link_invalid(error: Int) -> MobLinkResult {
+    return MobLinkResult {
+        valid: false,
+        error: error,
+        screen: "",
+        param_names: [],
+        param_values: [],
+        query_names: [],
+        query_values: []
+    };
+}
+// Parse and validate an incoming deep link. Scheme and host must
+// be allowlisted, ".." segments are traversal, query keys that
+// look like secrets are refused, and every route parameter must
+// satisfy its declared kind before the app sees it.
+fn mob_link_parse(router: &MobLinkRouter,
+                  url: &String) -> MobLinkResult {
+    let scheme_at = mob_index_of(url, &"://");
+    if scheme_at <= 0 {
+        return mob_link_invalid(MOB_LINK_BAD_URL);
+    }
+    let scheme = url.slice(0, scheme_at);
+    if !mob_list_contains(&router.allowed_schemes, &scheme) {
+        return mob_link_invalid(MOB_LINK_BAD_SCHEME);
+    }
+    let rest = url.slice(scheme_at + 3, url.len());
+    let slash_at = mob_index_of(&rest, &"/");
+    if slash_at <= 0 {
+        return mob_link_invalid(MOB_LINK_BAD_URL);
+    }
+    let host = rest.slice(0, slash_at);
+    if !mob_list_contains(&router.allowed_hosts, &host) {
+        return mob_link_invalid(MOB_LINK_BAD_HOST);
+    }
+    var tail = rest.slice(slash_at, rest.len());
+    let hash_at = mob_index_of(&tail, &"#");
+    if hash_at >= 0 {
+        tail = tail.slice(0, hash_at);
+    }
+    var query = "";
+    let q_at = mob_index_of(&tail, &"?");
+    if q_at >= 0 {
+        query = tail.slice(q_at + 1, tail.len());
+        tail = tail.slice(0, q_at);
+    }
+    var result = mob_link_invalid(MOB_LINK_NO_ROUTE);
+    if query.len() > 0 {
+        let pairs = mob_split(&query, &"&");
+        var qi = 0;
+        while qi < pairs.len() {
+            if pairs[qi].len() > 0 {
+                let eq = mob_index_of(&pairs[qi], &"=");
+                var key = mob_copy(&pairs[qi]);
+                var value = "";
+                if eq >= 0 {
+                    key = pairs[qi].slice(0, eq);
+                    value = pairs[qi].slice(eq + 1,
+                                             pairs[qi].len());
+                }
+                if mob_has_secret_word(&key) {
+                    return mob_link_invalid(
+                        MOB_LINK_SENSITIVE_QUERY);
+                }
+                result.query_names.push(key);
+                result.query_values.push(value);
+            }
+            qi = qi + 1;
+        }
+    }
+    let raw = mob_split(&tail, &"/");
+    var segments: List<String> = [];
+    var si = 0;
+    while si < raw.len() {
+        if raw[si] == ".." || raw[si] == "." {
+            return mob_link_invalid(MOB_LINK_TRAVERSAL);
+        }
+        if raw[si].len() > 0 {
+            segments.push(mob_copy(&raw[si]));
+        }
+        si = si + 1;
+    }
+    var r = 0;
+    while r < router.routes.len() && !result.valid {
+        let route = &router.routes[r];
+        if route.segments.len() == segments.len() {
+            var names: List<String> = [];
+            var values: List<String> = [];
+            var param_at = 0;
+            var matched = true;
+            var static_ok = true;
+            var bad_param = false;
+            var s = 0;
+            while s < segments.len() {
+                let want = &route.segments[s];
+                if want.len() > 0 && want.byte_at(0) == 58 {
+                    if mob_link_param_ok(
+                        &segments[s],
+                        route.param_kinds[param_at]) {
+                        names.push(want.slice(1, want.len()));
+                        values.push(mob_copy(&segments[s]));
+                    } else {
+                        matched = false;
+                        bad_param = true;
+                    }
+                    param_at = param_at + 1;
+                } else if want != &segments[s] {
+                    matched = false;
+                    static_ok = false;
+                }
+                s = s + 1;
+            }
+            if matched {
+                result.valid = true;
+                result.error = MOB_LINK_OK;
+                result.screen = mob_copy(&route.screen);
+                result.param_names = names;
+                result.param_values = values;
+            }
+            if bad_param && static_ok {
+                result.error = MOB_LINK_BAD_PARAM;
+            }
+        }
+        r = r + 1;
+    }
+    return result;
+}
+fn mob_link_param(result: &MobLinkResult,
+                  name: &String) -> Option<String> {
+    var i = 0;
+    while i < result.param_names.len() {
+        if result.param_names[i] == name {
+            return Option::Some(mob_copy(&result.param_values[i]));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+// ---- OfflineSync: local queue, explicit per-model conflicts ----
+// Every model declares its conflict policy up front. There is no
+// default and no global latest-wins: enqueueing for a model with
+// no registered policy is refused, and the policy value reserved
+// for latest-wins is refused at registration. A conflict is
+// resolved only the way that model's policy says -- including
+// "ask a human" (needs-intervention).
+
+const MOB_SYNC_POLICY_MANUAL: Int = 1;
+const MOB_SYNC_POLICY_SERVER_WINS: Int = 2;
+const MOB_SYNC_POLICY_CLIENT_WINS: Int = 3;
+const MOB_SYNC_POLICY_MERGE_FIELDS: Int = 4;
+const MOB_SYNC_POLICY_APPEND_ONLY: Int = 5;
+const MOB_SYNC_POLICY_REJECT_IF_STALE: Int = 6;
+// Reserved so the refusal is explicit and testable, never a
+// silently accepted global rule.
+const MOB_SYNC_POLICY_LATEST_WINS: Int = 7;
+
+const MOB_SYNC_CREATE: Int = 1;
+const MOB_SYNC_UPDATE: Int = 2;
+const MOB_SYNC_DELETE: Int = 3;
+
+const MOB_SYNC_PENDING: Int = 1;
+const MOB_SYNC_RUNNING: Int = 2;
+const MOB_SYNC_FAILED: Int = 3;
+const MOB_SYNC_NEEDS_INTERVENTION: Int = 4;
+const MOB_SYNC_DONE: Int = 5;
+
+const MOB_SYNC_MAX_PAYLOAD: Int = 8192;
+const MOB_SYNC_MAX_ATTEMPTS: Int = 5;
+
+struct MobSyncModel {
+    name: String,
+    policy: Int
+}
+struct MobSyncOp {
+    id: Int,
+    model: String,
+    entity_id: String,
+    kind: Int,
+    payload: String,
+    base_version: Int,
+    idempotency_key: String,
+    state: Int,
+    attempts: Int,
+    last_error: String,
+    resolution: String
+}
+struct MobSyncQueue {
+    models: List<MobSyncModel>,
+    ops: List<MobSyncOp>,
+    next_id: Int
+}
+
+fn mob_sync_new() -> MobSyncQueue {
+    return MobSyncQueue { models: [], ops: [], next_id: 1 };
+}
+fn mob_sync_policy_name(policy: Int) -> String {
+    if policy == MOB_SYNC_POLICY_MANUAL {
+        return "manual";
+    }
+    if policy == MOB_SYNC_POLICY_SERVER_WINS {
+        return "server-wins";
+    }
+    if policy == MOB_SYNC_POLICY_CLIENT_WINS {
+        return "client-wins";
+    }
+    if policy == MOB_SYNC_POLICY_MERGE_FIELDS {
+        return "merge-fields";
+    }
+    if policy == MOB_SYNC_POLICY_APPEND_ONLY {
+        return "append-only";
+    }
+    if policy == MOB_SYNC_POLICY_REJECT_IF_STALE {
+        return "reject-if-stale";
+    }
+    return "invalid";
+}
+fn mob_sync_model_index(queue: &MobSyncQueue,
+                        name: &String) -> Int {
+    var i = 0;
+    while i < queue.models.len() {
+        if queue.models[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Register a model's conflict policy. Latest-wins (and any
+// unknown policy) is refused; re-registering a model with a
+// different policy is refused too -- policy changes are a data
+// decision, not a runtime toggle.
+fn mob_sync_register_model(queue: &mut MobSyncQueue,
+                           name: &String,
+                           policy: Int) -> Bool {
+    if mob_is_blank(name)
+        || policy < MOB_SYNC_POLICY_MANUAL
+        || policy > MOB_SYNC_POLICY_REJECT_IF_STALE {
+        return false;
+    }
+    let at = mob_sync_model_index(queue, name);
+    if at >= 0 {
+        return queue.models[at].policy == policy;
+    }
+    queue.models.push(MobSyncModel {
+        name: mob_trim(name),
+        policy: policy
+    });
+    return true;
+}
+fn mob_sync_model_policy(queue: &MobSyncQueue,
+                         name: &String) -> Int {
+    let at = mob_sync_model_index(queue, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return queue.models[at].policy;
+}
+fn mob_sync_op_index(queue: &MobSyncQueue, id: Int) -> Int {
+    var i = 0;
+    while i < queue.ops.len() {
+        if queue.ops[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Enqueue a local change. Returns the op id, the EXISTING id when
+// the idempotency key is already queued (safe retry of enqueue),
+// or -1 when refused: unregistered model, bad kind, empty entity,
+// oversized payload, empty idempotency key.
+fn mob_sync_enqueue(queue: &mut MobSyncQueue, model: &String,
+                    entity_id: &String, kind: Int,
+                    payload: &String, base_version: Int,
+                    idempotency_key: &String) -> Int {
+    if mob_sync_model_index(queue, model) < 0
+        || mob_is_blank(entity_id)
+        || kind < MOB_SYNC_CREATE || kind > MOB_SYNC_DELETE
+        || payload.len() > MOB_SYNC_MAX_PAYLOAD
+        || base_version < 0
+        || mob_is_blank(idempotency_key) {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < queue.ops.len() {
+        if queue.ops[i].idempotency_key == idempotency_key
+            && queue.ops[i].state != MOB_SYNC_DONE
+            && queue.ops[i].state != MOB_SYNC_FAILED {
+            return queue.ops[i].id;
+        }
+        i = i + 1;
+    }
+    let id = queue.next_id;
+    queue.next_id = queue.next_id + 1;
+    queue.ops.push(MobSyncOp {
+        id: id,
+        model: mob_trim(model),
+        entity_id: mob_trim(entity_id),
+        kind: kind,
+        payload: mob_copy(payload),
+        base_version: base_version,
+        idempotency_key: mob_trim(idempotency_key),
+        state: MOB_SYNC_PENDING,
+        attempts: 0,
+        last_error: "",
+        resolution: ""
+    });
+    return id;
+}
+fn mob_sync_state(queue: &MobSyncQueue, id: Int) -> Int {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return queue.ops[at].state;
+}
+fn mob_sync_resolution(queue: &MobSyncQueue,
+                       id: Int) -> String {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0 {
+        return "";
+    }
+    return mob_copy(&queue.ops[at].resolution);
+}
+fn mob_sync_base_version(queue: &MobSyncQueue, id: Int) -> Int {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return queue.ops[at].base_version;
+}
+fn mob_sync_count_in_state(queue: &MobSyncQueue,
+                           state: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < queue.ops.len() {
+        if queue.ops[i].state == state {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Oldest pending op (FIFO: local order is preserved), or -1.
+fn mob_sync_next_pending(queue: &MobSyncQueue) -> Int {
+    var i = 0;
+    while i < queue.ops.len() {
+        if queue.ops[i].state == MOB_SYNC_PENDING {
+            return queue.ops[i].id;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn mob_sync_start(queue: &mut MobSyncQueue, id: Int) -> Bool {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0 || queue.ops[at].state != MOB_SYNC_PENDING {
+        return false;
+    }
+    queue.ops[at].state = MOB_SYNC_RUNNING;
+    queue.ops[at].attempts = queue.ops[at].attempts + 1;
+    return true;
+}
+// Server accepted the op.
+fn mob_sync_ack(queue: &mut MobSyncQueue, id: Int) -> Bool {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0 || queue.ops[at].state != MOB_SYNC_RUNNING {
+        return false;
+    }
+    queue.ops[at].state = MOB_SYNC_DONE;
+    queue.ops[at].resolution = "accepted";
+    queue.ops[at].last_error = "";
+    return true;
+}
+// Transport/server failure. Retryable failures go back to pending
+// until the attempt budget is spent; permanent ones (or an
+// exhausted budget) land in failed with the error kept (redacted).
+fn mob_sync_fail(queue: &mut MobSyncQueue, id: Int,
+                 error: &String, retryable: Bool) -> Bool {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0 || queue.ops[at].state != MOB_SYNC_RUNNING {
+        return false;
+    }
+    queue.ops[at].last_error = mob_redact(error);
+    if retryable
+        && queue.ops[at].attempts < MOB_SYNC_MAX_ATTEMPTS {
+        queue.ops[at].state = MOB_SYNC_PENDING;
+    } else {
+        queue.ops[at].state = MOB_SYNC_FAILED;
+    }
+    return true;
+}
+// The server reports the entity moved to `server_version` since
+// our base_version. Resolution follows the MODEL's policy only:
+//   manual          -> needs-intervention (a human decides)
+//   server-wins     -> done, local change dropped, recorded
+//   client-wins     -> pending again, rebased on server_version
+//   merge-fields    -> pending rebased when fields are disjoint,
+//                      needs-intervention when they overlap
+//   append-only     -> pending rebased (appends do not conflict)
+//   reject-if-stale -> failed, recorded
+// Returns the op's new state, or -1 when the op is not running.
+fn mob_sync_conflict(queue: &mut MobSyncQueue, id: Int,
+                     server_version: Int,
+                     fields_disjoint: Bool) -> Int {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0 || queue.ops[at].state != MOB_SYNC_RUNNING
+        || server_version < 0 {
+        return 0 - 1;
+    }
+    let model_name = mob_copy(&queue.ops[at].model);
+    let policy = mob_sync_model_policy(queue, &model_name);
+    if policy == MOB_SYNC_POLICY_SERVER_WINS {
+        queue.ops[at].state = MOB_SYNC_DONE;
+        queue.ops[at].resolution = "server-wins: local dropped";
+    } else if policy == MOB_SYNC_POLICY_CLIENT_WINS {
+        queue.ops[at].state = MOB_SYNC_PENDING;
+        queue.ops[at].base_version = server_version;
+        queue.ops[at].resolution = "client-wins: rebased";
+    } else if policy == MOB_SYNC_POLICY_APPEND_ONLY {
+        queue.ops[at].state = MOB_SYNC_PENDING;
+        queue.ops[at].base_version = server_version;
+        queue.ops[at].resolution = "append-only: rebased";
+    } else if policy == MOB_SYNC_POLICY_MERGE_FIELDS
+        && fields_disjoint {
+        queue.ops[at].state = MOB_SYNC_PENDING;
+        queue.ops[at].base_version = server_version;
+        queue.ops[at].resolution = "merge-fields: merged";
+    } else if policy == MOB_SYNC_POLICY_REJECT_IF_STALE {
+        queue.ops[at].state = MOB_SYNC_FAILED;
+        queue.ops[at].resolution = "reject-if-stale";
+        queue.ops[at].last_error = "stale base version";
+    } else {
+        // manual, or merge-fields with overlapping fields
+        queue.ops[at].state = MOB_SYNC_NEEDS_INTERVENTION;
+        queue.ops[at].resolution = "awaiting human decision";
+    }
+    return queue.ops[at].state;
+}
+// Human decision for a needs-intervention op: keep the local
+// change (pending again, rebased on the server version the human
+// saw) or keep the server's (done, local dropped). Either way the
+// decision is recorded on the op.
+fn mob_sync_resolve(queue: &mut MobSyncQueue, id: Int,
+                    keep_local: Bool,
+                    server_version: Int) -> Bool {
+    let at = mob_sync_op_index(queue, id);
+    if at < 0
+        || queue.ops[at].state != MOB_SYNC_NEEDS_INTERVENTION
+        || server_version < 0 {
+        return false;
+    }
+    if keep_local {
+        queue.ops[at].state = MOB_SYNC_PENDING;
+        queue.ops[at].base_version = server_version;
+        queue.ops[at].resolution = "human: kept local";
+    } else {
+        queue.ops[at].state = MOB_SYNC_DONE;
+        queue.ops[at].resolution = "human: kept server";
+    }
+    return true;
+}
+// Drop finished ops (done/failed) the app has already reported;
+// pending/running/needs-intervention ops are never dropped here.
+fn mob_sync_prune_finished(queue: &mut MobSyncQueue) -> Int {
+    var kept: List<MobSyncOp> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < queue.ops.len() {
+        let state = queue.ops[i].state;
+        if state == MOB_SYNC_DONE || state == MOB_SYNC_FAILED {
+            dropped = dropped + 1;
+        } else {
+            let op = &queue.ops[i];
+            kept.push(MobSyncOp {
+                id: op.id,
+                model: mob_copy(&op.model),
+                entity_id: mob_copy(&op.entity_id),
+                kind: op.kind,
+                payload: mob_copy(&op.payload),
+                base_version: op.base_version,
+                idempotency_key: mob_copy(&op.idempotency_key),
+                state: op.state,
+                attempts: op.attempts,
+                last_error: mob_copy(&op.last_error),
+                resolution: mob_copy(&op.resolution)
+            });
+        }
+        i = i + 1;
+    }
+    queue.ops = kept;
+    return dropped;
+}

@@ -1,0 +1,949 @@
+// Mobile engine test (std/mobile.yev): AppModel, LifecycleEngine,
+// PermissionBroker, CapabilityRegistry, BackgroundScheduler,
+// Notifications + DeepLinks, OfflineSync, Diagnostics redaction.
+// Run: ./target/debug/yevc build tests/mobile/mobile_test.yev
+//        -o /tmp/mobile_test && /tmp/mobile_test
+import "../../std/mobile.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn opt_or(value: Option<String>, fallback: &String) -> String {
+    match value {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return fallback.slice(0, fallback.len());
+        },
+    };
+}
+
+fn test_app_model(c: &mut Checks) -> Unit {
+    println("== app model ==");
+    var app = mob_app_new(&"com.example.shop", &"Shop", 12);
+    check(c, &"empty app invalid", !mob_app_is_valid(&app));
+    check(c, &"add home screen",
+          mob_app_add_screen(&mut app, &"home", &"/home", &""));
+    check(c, &"add camera screen",
+          mob_app_add_screen(&mut app, &"scan", &"/scan",
+                             &"camera"));
+    check(c, &"add location screen",
+          mob_app_add_screen(&mut app, &"map", &"/map",
+                             &"location"));
+    check(c, &"duplicate screen name refused",
+          !mob_app_add_screen(&mut app, &"home", &"/other", &""));
+    check(c, &"duplicate route refused",
+          !mob_app_add_screen(&mut app, &"other", &"/home", &""));
+    check(c, &"route without slash refused",
+          !mob_app_add_screen(&mut app, &"bad", &"bad", &""));
+    check(c, &"entry must exist",
+          !mob_app_set_entry(&mut app, &"nope"));
+    check(c, &"set entry", mob_app_set_entry(&mut app, &"home"));
+    check(c, &"app valid now", mob_app_is_valid(&app));
+    check_int(c, &"screen count", mob_app_screen_count(&app), 3);
+    check_str(c, &"screen route",
+              mob_app_screen_route(&app, &"scan"), &"/scan");
+    check_str(c, &"unknown screen route empty",
+              mob_app_screen_route(&app, &"nope"), &"");
+    let perms = mob_app_declared_permissions(&app);
+    check_int(c, &"declared permissions", perms.len(), 2);
+    check_str(c, &"first declared permission",
+              perms[0].slice(0, perms[0].len()), &"camera");
+    check(c, &"add image resource",
+          mob_app_add_resource(&mut app, &"logo",
+                               MOB_RESOURCE_IMAGE,
+                               &"assets/logo.png", 2048));
+    check(c, &"add font resource",
+          mob_app_add_resource(&mut app, &"main-font",
+                               MOB_RESOURCE_FONT,
+                               &"assets/font.ttf", 100000));
+    check(c, &"duplicate resource refused",
+          !mob_app_add_resource(&mut app, &"logo",
+                                MOB_RESOURCE_DATA, &"x", 1));
+    check(c, &"negative resource bytes refused",
+          !mob_app_add_resource(&mut app, &"neg",
+                                MOB_RESOURCE_DATA, &"x", 0 - 5));
+    check(c, &"bad resource kind refused",
+          !mob_app_add_resource(&mut app, &"kind", 99, &"x", 1));
+    check_int(c, &"resource count",
+              mob_app_resource_count(&app), 2);
+    check_int(c, &"resource bytes",
+              mob_app_resource_bytes(&app), 102048);
+    var broken = mob_app_new(&"", &"", 0);
+    check_int(c, &"broken app error count",
+              mob_app_validation_errors(&broken).len(), 5);
+}
+
+fn test_lifecycle(c: &mut Checks) -> Unit {
+    println("== lifecycle ==");
+    var eng = mob_lifecycle_new();
+    check_int(c, &"starts not-launched",
+              mob_lifecycle_state(&eng), MOB_LC_NOT_LAUNCHED);
+    check(c, &"active before launch invalid",
+          !mob_lifecycle_dispatch(&mut eng,
+                                  MOB_LC_EVENT_BECAME_ACTIVE));
+    check_int(c, &"invalid event changed nothing",
+              mob_lifecycle_state(&eng), MOB_LC_NOT_LAUNCHED);
+    check_int(c, &"rejected counted", eng.rejected_events, 1);
+    check(c, &"launch",
+          mob_lifecycle_dispatch(&mut eng, MOB_LC_EVENT_LAUNCH));
+    check_int(c, &"launching state", mob_lifecycle_state(&eng),
+              MOB_LC_LAUNCHING);
+    check(c, &"suspend from launching invalid",
+          !mob_lifecycle_dispatch(&mut eng,
+                                  MOB_LC_EVENT_SUSPEND));
+    check(c, &"became active",
+          mob_lifecycle_dispatch(&mut eng,
+                                 MOB_LC_EVENT_BECAME_ACTIVE));
+    check(c, &"foreground", mob_lifecycle_is_foreground(&eng));
+    check(c, &"background directly from active invalid",
+          !mob_lifecycle_dispatch(
+              &mut eng, MOB_LC_EVENT_ENTER_BACKGROUND));
+    check(c, &"memory pressure while active",
+          mob_lifecycle_dispatch(
+              &mut eng, MOB_LC_EVENT_MEMORY_PRESSURE));
+    check_int(c, &"memory pressure keeps state",
+              mob_lifecycle_state(&eng), MOB_LC_ACTIVE);
+    check(c, &"cache trim requested", eng.needs_cache_trim);
+    check(c, &"cache trim acked",
+          mob_lifecycle_ack_cache_trim(&mut eng));
+    check(c, &"cache trim cleared", !eng.needs_cache_trim);
+    check(c, &"permission changed while active",
+          mob_lifecycle_dispatch(
+              &mut eng, MOB_LC_EVENT_PERMISSION_CHANGED));
+    check_int(c, &"permission changes counted",
+              eng.permission_changed_count, 1);
+    check(c, &"save small state",
+          mob_lifecycle_save(&mut eng, &"draft", &"hello:;=#42"));
+    check(c, &"save second key",
+          mob_lifecycle_save(&mut eng, &"scroll", &"120"));
+    check(c, &"overwrite key",
+          mob_lifecycle_save(&mut eng, &"scroll", &"240"));
+    check_int(c, &"saved count", mob_lifecycle_saved_count(&eng),
+              2);
+    check_str(c, &"saved value",
+              opt_or(mob_lifecycle_saved_get(&eng, &"scroll"),
+                     &"missing"),
+              &"240");
+    check_str(c, &"missing saved key",
+              opt_or(mob_lifecycle_saved_get(&eng, &"nope"),
+                     &"missing"),
+              &"missing");
+    let snapshot = mob_lifecycle_snapshot(&eng);
+    check(c, &"became inactive",
+          mob_lifecycle_dispatch(
+              &mut eng, MOB_LC_EVENT_BECAME_INACTIVE));
+    check(c, &"enter background",
+          mob_lifecycle_dispatch(
+              &mut eng, MOB_LC_EVENT_ENTER_BACKGROUND));
+    check(c, &"not foreground in background",
+          !mob_lifecycle_is_foreground(&eng));
+    check(c, &"suspend",
+          mob_lifecycle_dispatch(&mut eng, MOB_LC_EVENT_SUSPEND));
+    check(c, &"memory pressure while suspended invalid",
+          !mob_lifecycle_dispatch(
+              &mut eng, MOB_LC_EVENT_MEMORY_PRESSURE));
+    check(c, &"terminate from suspended",
+          mob_lifecycle_dispatch(&mut eng,
+                                 MOB_LC_EVENT_TERMINATE));
+    check(c, &"save after terminate refused",
+          !mob_lifecycle_save(&mut eng, &"late", &"x"));
+    // Cold start: a fresh engine restores the snapshot.
+    var cold = mob_lifecycle_new();
+    check(c, &"restore snapshot",
+          mob_lifecycle_restore(&mut cold, &snapshot));
+    check_str(c, &"restored draft with separators",
+              opt_or(mob_lifecycle_saved_get(&cold, &"draft"),
+                     &"missing"),
+              &"hello:;=#42");
+    check_str(c, &"restored scroll",
+              opt_or(mob_lifecycle_saved_get(&cold, &"scroll"),
+                     &"missing"),
+              &"240");
+    // Tampered snapshot is refused whole, state untouched.
+    var tampered = snapshot.slice(0, snapshot.len() - 1) + "0";
+    if tampered == snapshot {
+        tampered = snapshot.slice(0, snapshot.len() - 1) + "1";
+    }
+    var cold2 = mob_lifecycle_new();
+    check(c, &"tampered snapshot refused",
+          !mob_lifecycle_restore(&mut cold2, &tampered));
+    check_int(c, &"tampered restore kept empty",
+              mob_lifecycle_saved_count(&cold2), 0);
+    check(c, &"garbage snapshot refused",
+          !mob_lifecycle_restore(&mut cold2, &"not a snapshot"));
+    // Relaunch after termination is a fresh launch.
+    check(c, &"relaunch after terminate",
+          mob_lifecycle_dispatch(&mut eng, MOB_LC_EVENT_LAUNCH));
+    check(c, &"restore while launching allowed",
+          mob_lifecycle_restore(&mut eng, &snapshot));
+    check(c, &"active again",
+          mob_lifecycle_dispatch(&mut eng,
+                                 MOB_LC_EVENT_BECAME_ACTIVE));
+    check(c, &"restore while active refused",
+          !mob_lifecycle_restore(&mut eng, &snapshot));
+    check_str(c, &"state name",
+              mob_lifecycle_state_name(MOB_LC_BACKGROUND),
+              &"background");
+    // Oversized saved values are refused (bundle stays small).
+    var big = "";
+    var i = 0;
+    while i < 600 {
+        big += "x";
+        i = i + 1;
+    }
+    check(c, &"oversized saved value refused",
+          !mob_lifecycle_save(&mut eng, &"big", &big));
+}
+
+fn test_permissions(c: &mut Checks) -> Unit {
+    println("== permissions ==");
+    var broker = mob_perm_broker_new();
+    check(c, &"declare camera",
+          mob_perm_declare(&mut broker, &"camera", &"scan",
+                           &"scan barcodes to add products"));
+    check(c, &"declare location",
+          mob_perm_declare(&mut broker, &"location", &"map",
+                           &"show nearby stores on the map"));
+    check(c, &"declare photos",
+          mob_perm_declare(&mut broker, &"photos", &"attach",
+                           &"attach a photo to your order"));
+    check(c, &"declare without reason refused",
+          !mob_perm_declare(&mut broker, &"mic", &"voice", &""));
+    check(c, &"declare with stub reason refused",
+          !mob_perm_declare(&mut broker, &"mic", &"voice",
+                            &"ok"));
+    check(c, &"duplicate declare refused",
+          !mob_perm_declare(&mut broker, &"camera", &"scan",
+                            &"scan barcodes to add products"));
+    check_int(c, &"undeclared state is unavailable",
+              mob_perm_state(&broker, &"mic"),
+              MOB_PERM_UNAVAILABLE);
+    check_int(c, &"request undeclared rejected",
+              mob_perm_request(&mut broker, &"mic",
+                               &"record a voice note for support",
+                               MOB_PERM_GRANTED),
+              MOB_PERM_REQUEST_REJECTED);
+    check_int(c, &"request without reason rejected",
+              mob_perm_request(&mut broker, &"camera", &"",
+                               MOB_PERM_GRANTED),
+              MOB_PERM_REQUEST_REJECTED);
+    check_int(c, &"rejected request did not prompt",
+              mob_perm_request_count(&broker, &"camera"), 0);
+    check_int(c, &"camera still unknown",
+              mob_perm_state(&broker, &"camera"),
+              MOB_PERM_UNKNOWN);
+    check(c, &"feature disabled before grant",
+          !mob_perm_feature_enabled(&broker, &"scan"));
+    check_int(c, &"request camera denied by user",
+              mob_perm_request(
+                  &mut broker, &"camera",
+                  &"scan barcodes to add products",
+                  MOB_PERM_DENIED),
+              MOB_PERM_DENIED);
+    check_int(c, &"prompt counted",
+              mob_perm_request_count(&broker, &"camera"), 1);
+    check(c, &"denial disables only its feature",
+          !mob_perm_feature_enabled(&broker, &"scan"));
+    check_int(c, &"request location granted",
+              mob_perm_request(
+                  &mut broker, &"location",
+                  &"show nearby stores on the map",
+                  MOB_PERM_GRANTED),
+              MOB_PERM_GRANTED);
+    check(c, &"other feature still works after denial",
+          mob_perm_feature_enabled(&broker, &"map"));
+    check_int(c, &"granted is not re-prompted",
+              mob_perm_request(
+                  &mut broker, &"location",
+                  &"show nearby stores on the map",
+                  MOB_PERM_DENIED),
+              MOB_PERM_GRANTED);
+    check_int(c, &"no extra prompt for granted",
+              mob_perm_request_count(&broker, &"location"), 1);
+    check_int(c, &"request photos limited",
+              mob_perm_request(
+                  &mut broker, &"photos",
+                  &"attach a photo to your order",
+                  MOB_PERM_LIMITED),
+              MOB_PERM_LIMITED);
+    check(c, &"limited feature enabled",
+          mob_perm_feature_enabled(&broker, &"attach"));
+    check(c, &"limited feature flagged limited",
+          mob_perm_feature_limited(&broker, &"attach"));
+    check(c, &"full feature not flagged limited",
+          !mob_perm_feature_limited(&broker, &"map"));
+    // User later denies forever from the prompt.
+    check_int(c, &"camera denied forever",
+              mob_perm_request(
+                  &mut broker, &"camera",
+                  &"scan barcodes to add products",
+                  MOB_PERM_DENIED_FOREVER),
+              MOB_PERM_DENIED_FOREVER);
+    check_int(c, &"denied-forever blocks re-prompt",
+              mob_perm_request(
+                  &mut broker, &"camera",
+                  &"scan barcodes to add products",
+                  MOB_PERM_GRANTED),
+              MOB_PERM_DENIED_FOREVER);
+    check_int(c, &"blocked request did not prompt",
+              mob_perm_request_count(&broker, &"camera"), 2);
+    // OS-side change: user grants in Settings.
+    check(c, &"settings grant recorded",
+          mob_perm_set_state(&mut broker, &"camera",
+                             MOB_PERM_GRANTED));
+    check(c, &"feature works after settings grant",
+          mob_perm_feature_enabled(&broker, &"scan"));
+    // Revoked while running (permission-changed path).
+    check(c, &"revoke recorded",
+          mob_perm_set_state(&mut broker, &"location",
+                             MOB_PERM_NEEDS_SETTINGS));
+    check(c, &"revoked feature disabled",
+          !mob_perm_feature_enabled(&broker, &"map"));
+    check_int(c, &"needs-settings blocks prompt",
+              mob_perm_request(
+                  &mut broker, &"location",
+                  &"show nearby stores on the map",
+                  MOB_PERM_GRANTED),
+              MOB_PERM_NEEDS_SETTINGS);
+    check(c, &"invalid state refused",
+          !mob_perm_set_state(&mut broker, &"camera", 99));
+    check_str(c, &"state name denied-forever",
+              mob_perm_state_name(MOB_PERM_DENIED_FOREVER),
+              &"denied-forever");
+    // Audit trail: declares, rejections, requests, blocks, changes.
+    check(c, &"audit recorded entries",
+          mob_perm_audit_count(&broker) >= 12);
+    check_int(c, &"first audit is declare",
+              mob_perm_audit_action(&broker, 0),
+              MOB_AUDIT_DECLARE);
+    check(c, &"audit detail carries reason",
+          mob_perm_audit_detail(&broker, 0).contains(&"barcode"));
+}
+
+fn test_capabilities(c: &mut Checks) -> Unit {
+    println("== capabilities ==");
+    var reg = mob_cap_registry_new();
+    check(c, &"register nfc android",
+          mob_cap_register(&mut reg, &"nfc",
+                           MOB_PLATFORM_ANDROID, 26, 0, &"",
+                           true, &"NFC needs Android 8+"));
+    check(c, &"register nfc ios disabled",
+          mob_cap_register(&mut reg, &"nfc", MOB_PLATFORM_IOS,
+                           13, 0, &"", false,
+                           &"NFC reading is restricted on iOS"));
+    check(c, &"register stylus tablet",
+          mob_cap_register(&mut reg, &"stylus",
+                           MOB_PLATFORM_ANDROID, 30, 0,
+                           &"tablet", true,
+                           &"stylus only on tablets"));
+    check(c, &"register legacy api with max os",
+          mob_cap_register(&mut reg, &"legacy-share",
+                           MOB_PLATFORM_ANDROID, 21, 29, &"",
+                           true, &"removed after Android 10"));
+    check(c, &"duplicate variant refused",
+          !mob_cap_register(&mut reg, &"nfc",
+                            MOB_PLATFORM_ANDROID, 26, 0, &"",
+                            true, &"again"));
+    check(c, &"bad platform refused",
+          !mob_cap_register(&mut reg, &"x", 99, 1, 0, &"",
+                            true, &""));
+    check(c, &"inverted os range refused",
+          !mob_cap_register(&mut reg, &"y",
+                            MOB_PLATFORM_ANDROID, 30, 20, &"",
+                            true, &""));
+    check_int(c, &"nfc available on new android",
+              mob_cap_check(&reg, &"nfc", MOB_PLATFORM_ANDROID,
+                            34, &"phone"),
+              MOB_CAP_AVAILABLE);
+    check_int(c, &"nfc os too old",
+              mob_cap_check(&reg, &"nfc", MOB_PLATFORM_ANDROID,
+                            25, &"phone"),
+              MOB_CAP_OS_TOO_OLD);
+    check_int(c, &"nfc disabled on ios",
+              mob_cap_check(&reg, &"nfc", MOB_PLATFORM_IOS, 17,
+                            &"phone"),
+              MOB_CAP_DISABLED);
+    check_int(c, &"stylus wrong device",
+              mob_cap_check(&reg, &"stylus",
+                            MOB_PLATFORM_ANDROID, 34, &"phone"),
+              MOB_CAP_WRONG_DEVICE);
+    check_int(c, &"stylus available on tablet",
+              mob_cap_check(&reg, &"stylus",
+                            MOB_PLATFORM_ANDROID, 34, &"tablet"),
+              MOB_CAP_AVAILABLE);
+    check_int(c, &"stylus wrong platform on ios",
+              mob_cap_check(&reg, &"stylus", MOB_PLATFORM_IOS,
+                            17, &"tablet"),
+              MOB_CAP_WRONG_PLATFORM);
+    check_int(c, &"legacy os too new",
+              mob_cap_check(&reg, &"legacy-share",
+                            MOB_PLATFORM_ANDROID, 34, &"phone"),
+              MOB_CAP_OS_TOO_NEW);
+    check_int(c, &"unknown capability",
+              mob_cap_check(&reg, &"teleport",
+                            MOB_PLATFORM_ANDROID, 34, &"phone"),
+              MOB_CAP_NOT_REGISTERED);
+    check(c, &"is_available true",
+          mob_cap_is_available(&reg, &"nfc",
+                               MOB_PLATFORM_ANDROID, 34,
+                               &"phone"));
+    check_str(c, &"note explains ios difference",
+              mob_cap_note(&reg, &"nfc", MOB_PLATFORM_IOS),
+              &"NFC reading is restricted on iOS");
+    let diffs = mob_cap_differences(&reg, MOB_PLATFORM_ANDROID,
+                                    34, &"phone",
+                                    MOB_PLATFORM_IOS, 17,
+                                    &"phone");
+    check_int(c, &"differences listed", diffs.len(), 3);
+    check(c, &"difference names nfc statuses",
+          diffs[0].contains(&"nfc: available vs disabled"));
+    let same = mob_cap_differences(&reg, MOB_PLATFORM_ANDROID,
+                                   34, &"phone",
+                                   MOB_PLATFORM_ANDROID, 34,
+                                   &"phone");
+    check_int(c, &"identical devices have no differences",
+              same.len(), 0);
+    check_str(c, &"status name",
+              mob_cap_status_name(MOB_CAP_OS_TOO_OLD),
+              &"os-too-old");
+}
+
+fn test_background(c: &mut Checks) -> Unit {
+    println("== background ==");
+    check(c, &"guarantee is honestly none",
+          mob_bg_execution_guarantee().contains(
+              &"none-best-effort"));
+    var sched = mob_bg_scheduler_new();
+    let upload = mob_bg_schedule(&mut sched, &"upload-photos",
+                                 MOB_BG_RESUMABLE,
+                                 MOB_BG_NET_UNMETERED, true, 50,
+                                 100, 10000, 3);
+    check(c, &"schedule resumable upload", upload > 0);
+    let refresh = mob_bg_schedule(&mut sched, &"refresh-feed",
+                                  MOB_BG_SHORT, MOB_BG_NET_ANY,
+                                  false, 0, 0, 500, 2);
+    check(c, &"schedule short refresh", refresh > 0);
+    let cleanup = mob_bg_schedule(&mut sched, &"cleanup",
+                                  MOB_BG_DEFERRED,
+                                  MOB_BG_NET_NONE, false, 20,
+                                  0, 0, 1);
+    check(c, &"schedule deferred cleanup", cleanup > 0);
+    check_int(c, &"bad kind refused",
+              mob_bg_schedule(&mut sched, &"bad", 99,
+                              MOB_BG_NET_NONE, false, 0, 0, 0,
+                              1),
+              0 - 1);
+    check_int(c, &"deadline before earliest refused",
+              mob_bg_schedule(&mut sched, &"bad2", MOB_BG_SHORT,
+                              MOB_BG_NET_NONE, false, 0, 100,
+                              50, 1),
+              0 - 1);
+    check_int(c, &"battery over 100 refused",
+              mob_bg_schedule(&mut sched, &"bad3", MOB_BG_SHORT,
+                              MOB_BG_NET_NONE, false, 101, 0,
+                              0, 1),
+              0 - 1);
+    // Conditions: metered network, not charging, battery 40, t=50.
+    let poor = mob_bg_conditions(50, MOB_BG_NET_ANY, false, 40);
+    check(c, &"upload not eligible on metered/no-charge",
+          !mob_bg_eligible(&sched, upload, &poor));
+    check(c, &"refresh eligible on any network",
+          mob_bg_eligible(&sched, refresh, &poor));
+    check_int(c, &"next eligible is earliest deadline",
+              mob_bg_next_eligible(&sched, &poor), refresh);
+    check(c, &"start ineligible refused",
+          !mob_bg_start(&mut sched, upload, &poor));
+    check(c, &"start refresh",
+          mob_bg_start(&mut sched, refresh, &poor));
+    check_int(c, &"refresh running",
+              mob_bg_state(&sched, refresh), MOB_BG_RUNNING);
+    check(c, &"progress refused for short task",
+          !mob_bg_update_progress(&mut sched, refresh, 50));
+    check(c, &"fail refresh retryable",
+          mob_bg_fail(&mut sched, refresh));
+    check_int(c, &"refresh back to pending",
+              mob_bg_state(&sched, refresh), MOB_BG_PENDING);
+    check_int(c, &"attempts counted",
+              mob_bg_attempts(&sched, refresh), 1);
+    check(c, &"restart refresh",
+          mob_bg_start(&mut sched, refresh, &poor));
+    check(c, &"complete refresh",
+          mob_bg_complete(&mut sched, refresh));
+    check_int(c, &"refresh completed",
+              mob_bg_state(&sched, refresh), MOB_BG_COMPLETED);
+    // Good conditions for the upload: unmetered, charging, 80%.
+    let good = mob_bg_conditions(200, MOB_BG_NET_UNMETERED,
+                                 true, 80);
+    check(c, &"upload eligible under constraints",
+          mob_bg_eligible(&sched, upload, &good));
+    check(c, &"start upload", mob_bg_start(&mut sched, upload,
+                                           &good));
+    check(c, &"progress 40",
+          mob_bg_update_progress(&mut sched, upload, 40));
+    check(c, &"progress cannot rewind",
+          !mob_bg_update_progress(&mut sched, upload, 10));
+    check(c, &"fail upload keeps resumable progress",
+          mob_bg_fail(&mut sched, upload));
+    check_int(c, &"progress kept after fail",
+              mob_bg_progress(&sched, upload), 40);
+    check_int(c, &"upload pending again",
+              mob_bg_state(&sched, upload), MOB_BG_PENDING);
+    check(c, &"resume upload",
+          mob_bg_start(&mut sched, upload, &good));
+    check(c, &"progress 100",
+          mob_bg_update_progress(&mut sched, upload, 100));
+    check(c, &"complete upload",
+          mob_bg_complete(&mut sched, upload));
+    // Cleanup expires when its (none) deadline... give a task a
+    // real deadline and let it pass.
+    let expiring = mob_bg_schedule(&mut sched, &"promo-sync",
+                                   MOB_BG_DEFERRED,
+                                   MOB_BG_NET_ANY, false, 0,
+                                   0, 300, 1);
+    check(c, &"schedule expiring task", expiring > 0);
+    check_int(c, &"one task expires",
+              mob_bg_expire_overdue(&mut sched, 301), 1);
+    check_int(c, &"expired state",
+              mob_bg_state(&sched, expiring), MOB_BG_EXPIRED);
+    check(c, &"cancel cleanup",
+          mob_bg_cancel(&mut sched, cleanup));
+    check_int(c, &"cancelled state",
+              mob_bg_state(&sched, cleanup), MOB_BG_CANCELLED);
+    check(c, &"cancel completed refused",
+          !mob_bg_cancel(&mut sched, refresh));
+    check_int(c, &"completed count",
+              mob_bg_count_in_state(&sched, MOB_BG_COMPLETED),
+              2);
+    check_int(c, &"unknown task state",
+              mob_bg_state(&sched, 9999), 0 - 1);
+    // Retry budget exhaustion lands in failed.
+    var sched2 = mob_bg_scheduler_new();
+    let flaky = mob_bg_schedule(&mut sched2, &"flaky",
+                                MOB_BG_SHORT, MOB_BG_NET_NONE,
+                                false, 0, 0, 0, 1);
+    let any = mob_bg_conditions(0, MOB_BG_NET_NONE, false, 100);
+    check(c, &"start flaky",
+          mob_bg_start(&mut sched2, flaky, &any));
+    check(c, &"fail flaky", mob_bg_fail(&mut sched2, flaky));
+    check_int(c, &"flaky failed after budget spent",
+              mob_bg_state(&sched2, flaky), MOB_BG_FAILED);
+}
+
+fn test_notifications_links(c: &mut Checks) -> Unit {
+    println("== notifications + deep links ==");
+    var center = mob_notif_center_new();
+    check(c, &"add orders channel",
+          mob_notif_add_channel(&mut center, &"orders",
+                                &"Order updates", &"order", 4));
+    check(c, &"add promo channel",
+          mob_notif_add_channel(&mut center, &"promos",
+                                &"Promotions", &"promo", 2));
+    check(c, &"duplicate channel refused",
+          !mob_notif_add_channel(&mut center, &"orders",
+                                 &"Again", &"order", 3));
+    check(c, &"importance out of range refused",
+          !mob_notif_add_channel(&mut center, &"loud",
+                                 &"Loud", &"promo", 9));
+    check_int(c, &"clean notification queues",
+              mob_notif_queue(&mut center, &"orders",
+                              &"Order shipped",
+                              &"Your order is on its way",
+                              &"order"),
+              MOB_NOTIF_OK);
+    check_int(c, &"queued count",
+              mob_notif_queued_count(&center), 1);
+    check_int(c, &"unknown channel rejected",
+              mob_notif_queue(&mut center, &"nope", &"Hi",
+                              &"body", &"order"),
+              MOB_NOTIF_NO_CHANNEL);
+    check_int(c, &"wrong category rejected",
+              mob_notif_queue(&mut center, &"orders", &"Hi",
+                              &"body", &"promo"),
+              MOB_NOTIF_WRONG_CATEGORY);
+    check_int(c, &"empty title rejected",
+              mob_notif_queue(&mut center, &"orders", &"  ",
+                              &"body", &"order"),
+              MOB_NOTIF_EMPTY_TITLE);
+    check_int(c, &"email in body rejected as sensitive",
+              mob_notif_queue(
+                  &mut center, &"orders", &"Receipt",
+                  &"sent to user@example.com", &"order"),
+              MOB_NOTIF_SENSITIVE);
+    check_int(c, &"phone in body rejected as sensitive",
+              mob_notif_queue(
+                  &mut center, &"orders", &"Call us",
+                  &"call +20 100 123 4567 now", &"order"),
+              MOB_NOTIF_SENSITIVE);
+    check_int(c, &"secret word in title rejected",
+              mob_notif_queue(&mut center, &"orders",
+                              &"Your otp is ready", &"open app",
+                              &"order"),
+              MOB_NOTIF_SENSITIVE);
+    var long_title = "";
+    var i = 0;
+    while i < 100 {
+        long_title += "x";
+        i = i + 1;
+    }
+    check_int(c, &"overlong title rejected",
+              mob_notif_queue(&mut center, &"orders",
+                              &long_title, &"body", &"order"),
+              MOB_NOTIF_TOO_LONG);
+    check_int(c, &"rejected notifications never queued",
+              mob_notif_queued_count(&center), 1);
+    check_int(c, &"shipping word is not sensitive",
+              mob_notif_queue(&mut center, &"orders",
+                              &"Shipping update",
+                              &"your parcel left the depot",
+                              &"order"),
+              MOB_NOTIF_OK);
+
+    var router = mob_link_router_new();
+    check(c, &"allow https scheme",
+          mob_link_allow_scheme(&mut router, &"https"));
+    check(c, &"allow app scheme",
+          mob_link_allow_scheme(&mut router, &"shopapp"));
+    check(c, &"allow host",
+          mob_link_allow_host(&mut router, &"shop.example.com"));
+    check(c, &"duplicate scheme refused",
+          !mob_link_allow_scheme(&mut router, &"https"));
+    var int_kind: List<Int> = [MOB_PARAM_INT];
+    check(c, &"add order route",
+          mob_link_add_route(&mut router, &"/order/:id",
+                             &"order-detail", int_kind));
+    var slug_kind: List<Int> = [MOB_PARAM_SLUG];
+    check(c, &"add product route",
+          mob_link_add_route(&mut router, &"/product/:slug",
+                             &"product", slug_kind));
+    check(c, &"add home route",
+          mob_link_add_route(&mut router, &"/home", &"home",
+                             []));
+    check(c, &"route with unvalidated param refused",
+          !mob_link_add_route(&mut router, &"/user/:name",
+                              &"user", []));
+    check(c, &"duplicate route refused",
+          !mob_link_add_route(&mut router, &"/home", &"home",
+                              []));
+    let good = mob_link_parse(
+        &router,
+        &"https://shop.example.com/order/42?src=push");
+    check(c, &"good link valid", good.valid);
+    check_str(c, &"good link screen",
+              good.screen.slice(0, good.screen.len()),
+              &"order-detail");
+    check_str(c, &"good link param",
+              opt_or(mob_link_param(&good, &"id"), &"missing"),
+              &"42");
+    check_int(c, &"good link query kept",
+              good.query_names.len(), 1);
+    let slug = mob_link_parse(
+        &router, &"shopapp://shop.example.com/product/red-shoes");
+    check(c, &"slug link valid", slug.valid);
+    let bad_param = mob_link_parse(
+        &router, &"https://shop.example.com/order/abc");
+    check(c, &"non-int id invalid", !bad_param.valid);
+    check_int(c, &"bad param error code", bad_param.error,
+              MOB_LINK_BAD_PARAM);
+    let bad_scheme = mob_link_parse(
+        &router, &"evil://shop.example.com/order/42");
+    check_int(c, &"bad scheme error", bad_scheme.error,
+              MOB_LINK_BAD_SCHEME);
+    let bad_host = mob_link_parse(
+        &router, &"https://evil.example.com/order/42");
+    check_int(c, &"bad host error", bad_host.error,
+              MOB_LINK_BAD_HOST);
+    let no_route = mob_link_parse(
+        &router, &"https://shop.example.com/admin/panel");
+    check_int(c, &"unknown route error", no_route.error,
+              MOB_LINK_NO_ROUTE);
+    let traversal = mob_link_parse(
+        &router, &"https://shop.example.com/order/../home");
+    check_int(c, &"traversal error", traversal.error,
+              MOB_LINK_TRAVERSAL);
+    let secret_query = mob_link_parse(
+        &router,
+        &"https://shop.example.com/order/42?token=abc123");
+    check_int(c, &"sensitive query error", secret_query.error,
+              MOB_LINK_SENSITIVE_QUERY);
+    let no_scheme = mob_link_parse(&router, &"/order/42");
+    check_int(c, &"schemeless link error", no_scheme.error,
+              MOB_LINK_BAD_URL);
+}
+
+fn test_sync(c: &mut Checks) -> Unit {
+    println("== offline sync ==");
+    var queue = mob_sync_new();
+    check(c, &"register orders manual policy",
+          mob_sync_register_model(&mut queue, &"orders",
+                                  MOB_SYNC_POLICY_MANUAL));
+    check(c, &"register profile merge policy",
+          mob_sync_register_model(&mut queue, &"profile",
+                                  MOB_SYNC_POLICY_MERGE_FIELDS));
+    check(c, &"register settings server-wins",
+          mob_sync_register_model(&mut queue, &"settings",
+                                  MOB_SYNC_POLICY_SERVER_WINS));
+    check(c, &"register notes client-wins",
+          mob_sync_register_model(&mut queue, &"notes",
+                                  MOB_SYNC_POLICY_CLIENT_WINS));
+    check(c, &"register events append-only",
+          mob_sync_register_model(&mut queue, &"events",
+                                  MOB_SYNC_POLICY_APPEND_ONLY));
+    check(c, &"register stock reject-if-stale",
+          mob_sync_register_model(
+              &mut queue, &"stock",
+              MOB_SYNC_POLICY_REJECT_IF_STALE));
+    check(c, &"latest-wins policy refused",
+          !mob_sync_register_model(&mut queue, &"anything",
+                                   MOB_SYNC_POLICY_LATEST_WINS));
+    check(c, &"unknown policy refused",
+          !mob_sync_register_model(&mut queue, &"anything2",
+                                   99));
+    check(c, &"policy change refused",
+          !mob_sync_register_model(&mut queue, &"orders",
+                                   MOB_SYNC_POLICY_CLIENT_WINS));
+    check(c, &"same policy re-register ok",
+          mob_sync_register_model(&mut queue, &"orders",
+                                  MOB_SYNC_POLICY_MANUAL));
+    check_int(c, &"enqueue unregistered model refused",
+              mob_sync_enqueue(&mut queue, &"ghost", &"1",
+                               MOB_SYNC_CREATE, &"{}", 0,
+                               &"key-ghost"),
+              0 - 1);
+    check_int(c, &"enqueue without idempotency key refused",
+              mob_sync_enqueue(&mut queue, &"orders", &"1",
+                               MOB_SYNC_CREATE, &"{}", 0, &""),
+              0 - 1);
+    let op1 = mob_sync_enqueue(&mut queue, &"orders", &"o-1",
+                               MOB_SYNC_CREATE,
+                               &"{\"total\": 50}", 0, &"key-1");
+    check(c, &"enqueue order", op1 > 0);
+    check_int(c, &"duplicate enqueue returns same op",
+              mob_sync_enqueue(&mut queue, &"orders", &"o-1",
+                               MOB_SYNC_CREATE,
+                               &"{\"total\": 50}", 0, &"key-1"),
+              op1);
+    check_int(c, &"one pending", mob_sync_count_in_state(
+                  &queue, MOB_SYNC_PENDING), 1);
+    check_int(c, &"next pending is op1",
+              mob_sync_next_pending(&queue), op1);
+    check(c, &"ack before start refused",
+          !mob_sync_ack(&mut queue, op1));
+    check(c, &"start op1", mob_sync_start(&mut queue, op1));
+    check_int(c, &"op1 running", mob_sync_state(&queue, op1),
+              MOB_SYNC_RUNNING);
+    check(c, &"retryable fail returns to pending",
+          mob_sync_fail(&mut queue, op1, &"network down", true));
+    check_int(c, &"op1 pending after fail",
+              mob_sync_state(&queue, op1), MOB_SYNC_PENDING);
+    check(c, &"restart op1", mob_sync_start(&mut queue, op1));
+    check(c, &"ack op1", mob_sync_ack(&mut queue, op1));
+    check_int(c, &"op1 done", mob_sync_state(&queue, op1),
+              MOB_SYNC_DONE);
+    check_str(c, &"op1 resolution",
+              mob_sync_resolution(&queue, op1), &"accepted");
+
+    // Manual policy: conflict needs a human, then human decides.
+    let op2 = mob_sync_enqueue(&mut queue, &"orders", &"o-2",
+                               MOB_SYNC_UPDATE,
+                               &"{\"total\": 60}", 3, &"key-2");
+    check(c, &"start op2", mob_sync_start(&mut queue, op2));
+    check_int(c, &"manual conflict needs intervention",
+              mob_sync_conflict(&mut queue, op2, 4, false),
+              MOB_SYNC_NEEDS_INTERVENTION);
+    check_int(c, &"needs-intervention counted",
+              mob_sync_count_in_state(
+                  &queue, MOB_SYNC_NEEDS_INTERVENTION), 1);
+    check(c, &"human keeps local",
+          mob_sync_resolve(&mut queue, op2, true, 4));
+    check_int(c, &"op2 pending after human decision",
+              mob_sync_state(&queue, op2), MOB_SYNC_PENDING);
+    check_int(c, &"op2 rebased on server version",
+              mob_sync_base_version(&queue, op2), 4);
+    check(c, &"resolve non-intervention refused",
+          !mob_sync_resolve(&mut queue, op2, true, 4));
+
+    // Merge-fields: disjoint merges, overlapping asks a human.
+    let op3 = mob_sync_enqueue(&mut queue, &"profile", &"me",
+                               MOB_SYNC_UPDATE,
+                               &"{\"city\": \"Cairo\"}", 1,
+                               &"key-3");
+    check(c, &"start op3", mob_sync_start(&mut queue, op3));
+    check_int(c, &"disjoint merge rebases to pending",
+              mob_sync_conflict(&mut queue, op3, 2, true),
+              MOB_SYNC_PENDING);
+    check(c, &"restart op3", mob_sync_start(&mut queue, op3));
+    check_int(c, &"overlapping merge needs intervention",
+              mob_sync_conflict(&mut queue, op3, 3, false),
+              MOB_SYNC_NEEDS_INTERVENTION);
+    check(c, &"human keeps server",
+          mob_sync_resolve(&mut queue, op3, false, 3));
+    check_int(c, &"op3 done after keeping server",
+              mob_sync_state(&queue, op3), MOB_SYNC_DONE);
+    check_str(c, &"op3 resolution recorded",
+              mob_sync_resolution(&queue, op3),
+              &"human: kept server");
+
+    // Server-wins / client-wins / append-only / reject-if-stale.
+    let op4 = mob_sync_enqueue(&mut queue, &"settings", &"theme",
+                               MOB_SYNC_UPDATE, &"dark", 1,
+                               &"key-4");
+    check(c, &"start op4", mob_sync_start(&mut queue, op4));
+    check_int(c, &"server-wins drops local",
+              mob_sync_conflict(&mut queue, op4, 2, false),
+              MOB_SYNC_DONE);
+    let op5 = mob_sync_enqueue(&mut queue, &"notes", &"n-1",
+                               MOB_SYNC_UPDATE, &"text", 1,
+                               &"key-5");
+    check(c, &"start op5", mob_sync_start(&mut queue, op5));
+    check_int(c, &"client-wins rebases",
+              mob_sync_conflict(&mut queue, op5, 7, false),
+              MOB_SYNC_PENDING);
+    check_int(c, &"client-wins base updated",
+              mob_sync_base_version(&queue, op5), 7);
+    let op6 = mob_sync_enqueue(&mut queue, &"events", &"e-1",
+                               MOB_SYNC_CREATE, &"opened", 0,
+                               &"key-6");
+    check(c, &"start op6", mob_sync_start(&mut queue, op6));
+    check_int(c, &"append-only rebases",
+              mob_sync_conflict(&mut queue, op6, 9, false),
+              MOB_SYNC_PENDING);
+    let op7 = mob_sync_enqueue(&mut queue, &"stock", &"sku-1",
+                               MOB_SYNC_UPDATE, &"5", 2,
+                               &"key-7");
+    check(c, &"start op7", mob_sync_start(&mut queue, op7));
+    check_int(c, &"reject-if-stale fails",
+              mob_sync_conflict(&mut queue, op7, 3, false),
+              MOB_SYNC_FAILED);
+    check_int(c, &"conflict on non-running refused",
+              mob_sync_conflict(&mut queue, op7, 3, false),
+              0 - 1);
+
+    // Permanent failure and prune.
+    let op8 = mob_sync_enqueue(&mut queue, &"orders", &"o-3",
+                               MOB_SYNC_DELETE, &"", 1,
+                               &"key-8");
+    check(c, &"start op8", mob_sync_start(&mut queue, op8));
+    check(c, &"permanent fail",
+          mob_sync_fail(&mut queue, op8,
+                        &"403 token=abc123 for a@b.com",
+                        false));
+    check_int(c, &"op8 failed", mob_sync_state(&queue, op8),
+              MOB_SYNC_FAILED);
+    let pruned = mob_sync_prune_finished(&mut queue);
+    check(c, &"prune dropped finished ops", pruned >= 4);
+    check_int(c, &"pending ops survive prune",
+              mob_sync_count_in_state(&queue, MOB_SYNC_PENDING),
+              3);
+    check_str(c, &"policy name",
+              mob_sync_policy_name(MOB_SYNC_POLICY_MANUAL),
+              &"manual");
+}
+
+fn test_diagnostics(c: &mut Checks) -> Unit {
+    println("== diagnostics ==");
+    check_str(c, &"redact email",
+              mob_redact(&"user a.b@example.com logged in"),
+              &"user [email] logged in");
+    check_str(c, &"redact phone with separators",
+              mob_redact(&"call +20 100 123 4567 please"),
+              &"call [phone] please");
+    check_str(c, &"redact plain phone digits",
+              mob_redact(&"phone 01001234567 end"),
+              &"phone [phone] end");
+    check_str(c, &"redact token assignment",
+              mob_redact(&"token=abc123 done"),
+              &"token=[redacted] done");
+    check_str(c, &"redact password colon",
+              mob_redact(&"password: hunter2, next"),
+              &"password: [redacted], next");
+    check_str(c, &"redact bearer",
+              mob_redact(&"Authorization Bearer xyz.789 end"),
+              &"Authorization Bearer [redacted] end");
+    check_str(c, &"redact api key case-insensitive",
+              mob_redact(&"API_KEY=zzz999"),
+              &"API_KEY=[redacted]");
+    check_str(c, &"clean text untouched",
+              mob_redact(&"order 42 shipped on 2026-12-25"),
+              &"order 42 shipped on 2026-12-25");
+    check_str(c, &"shipping not mangled by pin keyword",
+              mob_redact(&"shipping tokenizer update"),
+              &"shipping tokenizer update");
+    check(c, &"sensitive: email",
+          mob_contains_sensitive(&"reach me at x@y.org"));
+    check(c, &"sensitive: phone",
+          mob_contains_sensitive(&"ring 01001234567"));
+    check(c, &"sensitive: otp word",
+          mob_contains_sensitive(&"your otp arrived"));
+    check(c, &"not sensitive: plain status",
+          !mob_contains_sensitive(&"order shipped today"));
+    check(c, &"not sensitive: shipping",
+          !mob_contains_sensitive(&"shipping update"));
+    let diag_msg = "login failed for a@b.com "
+        + "password=hunter2";
+    let diag_want = "auth: login failed for [email] "
+        + "password=[redacted]";
+    check_str(c, &"diag event redacted",
+              mob_diag_event(&"auth", &diag_msg), &diag_want);
+    let multi = mob_redact(
+        &"a@b.com and c@d.org, token=one secret: two");
+    check(c, &"multiple secrets redacted",
+          !multi.contains(&"a@b.com")
+          && !multi.contains(&"c@d.org")
+          && !multi.contains(&"one")
+          && !multi.contains(&"two"));
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== mobile ==");
+    test_app_model(&mut c);
+    test_lifecycle(&mut c);
+    test_permissions(&mut c);
+    test_capabilities(&mut c);
+    test_background(&mut c);
+    test_notifications_links(&mut c);
+    test_sync(&mut c);
+    test_diagnostics(&mut c);
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

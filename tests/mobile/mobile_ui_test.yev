@@ -1,0 +1,1214 @@
+// Mobile UI engine test: components, retained-tree layout
+// (safe area, density, dynamic type, orientation, RTL, keyboard
+// inset), composite overlays, touch/focus/key events, form
+// validation, search filtering, date/time pickers, content
+// components, accessibility semantics + export/audit, and
+// canvas/PPM rendering pixel checks.
+// Run: ./target/debug/yevc build tests/mobile/mobile_ui_test.yev
+//        -o /tmp/mobile_ui_test && /tmp/mobile_ui_test
+//      (exit 0 and "ALL CHECKS PASSED" on success; also writes
+//      /tmp/yev-mobile-ui-test.ppm, a real PPM image)
+import "../../std/gfx.yev";
+import "../../std/accessibility.yev";
+import "../../std/mobile_ui.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: &String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+// Drain events into a flat [kind, node, kind, node, ...] list.
+fn drain(app: &mut MuiApp) -> List<Int> {
+    var out: List<Int> = [];
+    var done = false;
+    while !done {
+        match mui_poll_event(app) {
+            Some(ev) => {
+                out.push(ev.kind);
+                out.push(ev.node_id);
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return out;
+}
+fn ints_eq(got: &List<Int>, want: &List<Int>) -> Bool {
+    if got.len() != want.len() {
+        return false;
+    }
+    var i = 0;
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn has_event(app: &MuiApp, kind: Int, node: Int) -> Bool {
+    var i = 0;
+    while i < app.events.len() {
+        if app.events[i].kind == kind
+            && app.events[i].node_id == node {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn count_color(canvas: &GfxCanvas, x: Int, y: Int, w: Int, h: Int,
+               color: Int) -> Int {
+    var n = 0;
+    var yy = y;
+    while yy < y + h {
+        var xx = x;
+        while xx < x + w {
+            if canvas.get_pixel(xx, yy) == color {
+                n = n + 1;
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+    return n;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    println("== tokens/theme/typography ==");
+    let tokens = mui_default_tokens();
+    check_int(&mut c, &"token space md", tokens.space_md, 16);
+    check_int(&mut c, &"token touch target", tokens.touch_target,
+              48);
+    check_int(&mut c, &"token appbar", tokens.appbar_h, 56);
+    let typo = mui_default_typography();
+    check_int(&mut c, &"typo display", typo.display, 32);
+    check_int(&mut c, &"typo body", typo.body, 14);
+    var app = mui_app_new(390, 844);
+    check(&mut c, &"starts light", !mui_is_dark(&app));
+    check_int(&mut c, &"light primary", app.scheme.primary,
+              gfx_rgb(37, 99, 235));
+    check(&mut c, &"light contrast AA", mui_theme_contrast_ok(&app));
+    mui_set_dark_mode(&mut app, true);
+    check(&mut c, &"dark mode on", mui_is_dark(&app));
+    check_int(&mut c, &"dark background", app.scheme.background,
+              gfx_rgb(2, 6, 23));
+    check(&mut c, &"dark contrast AA", mui_theme_contrast_ok(&app));
+    mui_set_theme_mode(&mut app, MUI_THEME_SYSTEM);
+    check(&mut c, &"system light", !mui_is_dark(&app));
+    mui_set_system_dark(&mut app, true);
+    check(&mut c, &"system dark follows", mui_is_dark(&app));
+    mui_set_theme_mode(&mut app, MUI_THEME_LIGHT);
+    check(&mut c, &"back to light", !mui_is_dark(&app));
+
+    println("== density/dynamic type ==");
+    mui_set_density_milli(&mut app, 2000);
+    check_int(&mut c, &"dp to px 2x", mui_dp_to_px(&app, 10), 20);
+    check_int(&mut c, &"px to dp 2x", mui_px_to_dp(&app, 20), 10);
+    mui_set_density_milli(&mut app, 1500);
+    check_int(&mut c, &"dp to px rounding", mui_dp_to_px(&app, 1),
+              2);
+    check_int(&mut c, &"dp to px neg", mui_dp_to_px(&app, 0 - 10),
+              0 - 15);
+    mui_set_density_milli(&mut app, 99999);
+    check_int(&mut c, &"density clamped", app.density_milli, 4000);
+    mui_set_density_milli(&mut app, 1000);
+    check_int(&mut c, &"font body", mui_font_size(&app,
+              MUI_TEXT_BODY), 14);
+    check_int(&mut c, &"font title", mui_font_size(&app,
+              MUI_TEXT_TITLE), 22);
+    check_int(&mut c, &"text width", mui_text_width(&app, &"Hello",
+              MUI_TEXT_BODY), 42);
+    check_int(&mut c, &"line height", mui_line_height(&app,
+              MUI_TEXT_BODY), 19);
+    mui_set_font_scale_milli(&mut app, 1500);
+    check_int(&mut c, &"dynamic type 1.5x",
+              mui_font_size(&app, MUI_TEXT_BODY), 21);
+    check_int(&mut c, &"dynamic text width",
+              mui_text_width(&app, &"Hello", MUI_TEXT_BODY), 63);
+    mui_set_font_scale_milli(&mut app, 9000);
+    check_int(&mut c, &"font scale clamped", app.font_scale_milli,
+              2000);
+    mui_set_font_scale_milli(&mut app, 1000);
+
+    println("== basic components/layout ==");
+    mui_set_safe_insets(&mut app, 0, 47, 0, 34);
+    let root = mui_root(&app);
+    mui_set_gap(&mut app, root, 8);
+    let bar = mui_app_bar(&mut app, root, &"Home");
+    let title = mui_text_styled(&mut app, root, &"Welcome",
+                                MUI_TEXT_TITLE);
+    let save = mui_button(&mut app, root, &"Save");
+    let notify = mui_checkbox(&mut app, root, &"Notify", true);
+    let wifi = mui_switch(&mut app, root, &"Wi-Fi", false);
+    let volume = mui_slider(&mut app, root, &"Volume", 0, 100, 40);
+    let name = mui_input(&mut app, root, &"Name", &"Your name");
+    mui_layout(&mut app);
+    check_int(&mut c, &"root y safe", mui_get_y(&app, root), 47);
+    check_int(&mut c, &"root h safe", mui_get_h(&app, root), 763);
+    check_int(&mut c, &"appbar h", mui_get_h(&app, bar), 56);
+    check_int(&mut c, &"appbar w", mui_get_w(&app, bar), 390);
+    check_int(&mut c, &"title y", mui_get_y(&app, title), 111);
+    check_int(&mut c, &"title h", mui_get_h(&app, title), 30);
+    check_int(&mut c, &"button y", mui_get_y(&app, save), 149);
+    check_int(&mut c, &"button h touch", mui_get_h(&app, save), 48);
+    check_int(&mut c, &"button stretch w", mui_get_w(&app, save),
+              390);
+    check_int(&mut c, &"checkbox y", mui_get_y(&app, notify), 205);
+    check(&mut c, &"checkbox checked", mui_get_checked(&app, notify));
+    check_int(&mut c, &"switch y", mui_get_y(&app, wifi), 261);
+    check_int(&mut c, &"slider y", mui_get_y(&app, volume), 317);
+    check_int(&mut c, &"slider value", mui_get_value(&app, volume),
+              40);
+    check_int(&mut c, &"input y", mui_get_y(&app, name), 373);
+    check_int(&mut c, &"input h", mui_get_h(&app, name), 56);
+    check_int(&mut c, &"node count", mui_node_count(&app), 8);
+    check_str(&mut c, &"kind name", &mui_kind_name(MUI_BOTTOM_SHEET),
+              &"BottomSheet");
+
+    println("== column/row/grid/stack ==");
+    var app2 = mui_app_new(360, 640);
+    let root2 = mui_root(&app2);
+    mui_set_padding(&mut app2, root2, 16);
+    mui_set_gap(&mut app2, root2, 8);
+    mui_set_align(&mut app2, root2, MUI_ALIGN_START);
+    let hi = mui_text(&mut app2, root2, &"Hi");
+    let go = mui_button(&mut app2, root2, &"Save");
+    mui_layout(&mut app2);
+    check_int(&mut c, &"col text x", mui_get_x(&app2, hi), 16);
+    check_int(&mut c, &"col text w", mui_get_w(&app2, hi), 16);
+    check_int(&mut c, &"col button x", mui_get_x(&app2, go), 16);
+    check_int(&mut c, &"col button w measured",
+              mui_get_w(&app2, go), 65);
+    check_int(&mut c, &"col button y", mui_get_y(&app2, go), 43);
+
+    var app3 = mui_app_new(360, 640);
+    let root3 = mui_root(&app3);
+    mui_set_gap(&mut app3, root3, 0);
+    let row = mui_row(&mut app3, root3);
+    mui_set_gap(&mut app3, row, 0);
+    mui_set_justify(&mut app3, row, MUI_JUSTIFY_SPACE_BETWEEN);
+    let ra = mui_button(&mut app3, row, &"A");
+    let rb = mui_button(&mut app3, row, &"B");
+    let rc = mui_button(&mut app3, row, &"C");
+    mui_layout(&mut app3);
+    check_int(&mut c, &"row a x", mui_get_x(&app3, ra), 0);
+    check_int(&mut c, &"row b x", mui_get_x(&app3, rb), 148);
+    check_int(&mut c, &"row c x", mui_get_x(&app3, rc), 296);
+    mui_set_rtl(&mut app3, true);
+    mui_layout(&mut app3);
+    check_int(&mut c, &"rtl a x", mui_get_x(&app3, ra), 296);
+    check_int(&mut c, &"rtl c x", mui_get_x(&app3, rc), 0);
+    mui_set_rtl(&mut app3, false);
+
+    var app4 = mui_app_new(360, 640);
+    let root4 = mui_root(&app4);
+    mui_set_gap(&mut app4, root4, 0);
+    let grid = mui_grid(&mut app4, root4, 3);
+    var cells: List<Int> = [];
+    var gi = 0;
+    while gi < 7 {
+        let cell = mui_card(&mut app4, grid);
+        mui_set_pref_size(&mut app4, cell, 0, 50);
+        cells.push(cell);
+        gi = gi + 1;
+    }
+    mui_layout(&mut app4);
+    check_int(&mut c, &"grid cell w", mui_get_w(&app4, cells[0]),
+              114);
+    check_int(&mut c, &"grid cell1 x", mui_get_x(&app4, cells[1]),
+              122);
+    check_int(&mut c, &"grid cell3 y", mui_get_y(&app4, cells[3]),
+              58);
+    check_int(&mut c, &"grid cell6 y", mui_get_y(&app4, cells[6]),
+              116);
+    check_int(&mut c, &"grid h", mui_get_h(&app4, grid), 166);
+
+    var app5 = mui_app_new(360, 640);
+    let root5 = mui_root(&app5);
+    mui_set_align(&mut app5, root5, MUI_ALIGN_START);
+    let stack = mui_stack(&mut app5, root5);
+    mui_set_pref_size(&mut app5, stack, 200, 200);
+    mui_set_align(&mut app5, stack, MUI_ALIGN_CENTER);
+    mui_set_justify(&mut app5, stack, MUI_JUSTIFY_CENTER);
+    let avatar = mui_avatar(&mut app5, stack, &"IB", &"Ibrahim");
+    let badge = mui_badge(&mut app5, stack, 5, &"Unread");
+    mui_layout(&mut app5);
+    check_int(&mut c, &"stack avatar x", mui_get_x(&app5, avatar),
+              80);
+    check_int(&mut c, &"stack avatar y", mui_get_y(&app5, avatar),
+              80);
+    check_int(&mut c, &"badge w", mui_get_w(&app5, badge), 20);
+    check_int(&mut c, &"badge h", mui_get_h(&app5, badge), 20);
+    check_int(&mut c, &"badge x centred", mui_get_x(&app5, badge),
+              90);
+    let big_badge = mui_badge(&mut app5, root5, 120, &"Many");
+    mui_layout(&mut app5);
+    check_str(&mut c, &"badge 99+", &mui_badge_text(&app5, big_badge),
+              &"99+");
+    check_int(&mut c, &"badge 99+ w", mui_get_w(&app5, big_badge),
+              33);
+
+    println("== flex/safe-area/keyboard inset/orientation ==");
+    var app6 = mui_app_new(360, 640);
+    let root6 = mui_root(&app6);
+    mui_set_gap(&mut app6, root6, 0);
+    let bar6 = mui_app_bar(&mut app6, root6, &"App");
+    let content6 = mui_column(&mut app6, root6);
+    mui_set_flex(&mut app6, content6, 1);
+    let tabs6 = mui_tab_bar(&mut app6, root6);
+    mui_layout(&mut app6);
+    check_int(&mut c, &"flex content h", mui_get_h(&app6, content6),
+              520);
+    check_int(&mut c, &"tabbar y", mui_get_y(&app6, tabs6), 576);
+    check_int(&mut c, &"tabbar h", mui_get_h(&app6, tabs6), 64);
+    mui_clear_events(&mut app6);
+    mui_keyboard_show(&mut app6, 280);
+    check(&mut c, &"keyboard visible", mui_keyboard_is_visible(&app6));
+    check_int(&mut c, &"root shrinks for keyboard",
+              mui_get_h(&app6, root6), 360);
+    check_int(&mut c, &"tabbar above keyboard",
+              mui_get_y(&app6, tabs6), 296);
+    check(&mut c, &"keyboard event",
+          has_event(&app6, MUI_EVENT_KEYBOARD, 0 - 1));
+    mui_keyboard_hide(&mut app6);
+    check_int(&mut c, &"root restored", mui_get_h(&app6, root6),
+              640);
+
+    var app7 = mui_app_new(360, 640);
+    mui_set_safe_insets(&mut app7, 10, 20, 10, 30);
+    let safe = mui_safe_area(&mut app7, 0 - 1);
+    mui_set_root(&mut app7, safe);
+    let inner7 = mui_column(&mut app7, safe);
+    mui_layout(&mut app7);
+    check_int(&mut c, &"safearea child x", mui_get_x(&app7, inner7),
+              10);
+    check_int(&mut c, &"safearea child y", mui_get_y(&app7, inner7),
+              20);
+    check_int(&mut c, &"safearea child w", mui_get_w(&app7, inner7),
+              340);
+    check_int(&mut c, &"safearea child h", mui_get_h(&app7, inner7),
+              590);
+
+    var app8 = mui_app_new(390, 844);
+    mui_set_safe_insets(&mut app8, 0, 47, 0, 34);
+    check(&mut c, &"portrait", !mui_is_landscape(&app8));
+    mui_rotate(&mut app8);
+    check(&mut c, &"landscape after rotate",
+          mui_is_landscape(&app8));
+    check_int(&mut c, &"rotated w", app8.screen_w, 844);
+    check_int(&mut c, &"rotated safe l", app8.safe_l, 34);
+    check_int(&mut c, &"rotated safe r", app8.safe_r, 47);
+    check(&mut c, &"orientation event",
+          has_event(&app8, MUI_EVENT_ORIENTATION, 0 - 1));
+    mui_rotate(&mut app8);
+    // Second clockwise turn: upside down, notch inset at bottom.
+    check_int(&mut c, &"upside down w", app8.screen_w, 390);
+    check_int(&mut c, &"upside down safe t", app8.safe_t, 34);
+    mui_rotate(&mut app8);
+    mui_rotate(&mut app8);
+    check_int(&mut c, &"rotated full circle safe t", app8.safe_t,
+              47);
+
+    println("== scroll/lazy list ==");
+    var app9 = mui_app_new(360, 640);
+    let root9 = mui_root(&app9);
+    mui_set_gap(&mut app9, root9, 0);
+    let scroll = mui_scroll(&mut app9, root9);
+    mui_set_flex(&mut app9, scroll, 1);
+    mui_set_gap(&mut app9, scroll, 8);
+    var rows: List<Int> = [];
+    var ri = 0;
+    while ri < 20 {
+        rows.push(mui_button(&mut app9, scroll, &"Row"));
+        ri = ri + 1;
+    }
+    mui_layout(&mut app9);
+    check_int(&mut c, &"scroll content h",
+              mui_content_h(&app9, scroll), 1112);
+    check_int(&mut c, &"scroll max", mui_max_scroll(&app9, scroll),
+              472);
+    mui_set_scroll(&mut app9, scroll, 200);
+    check_int(&mut c, &"scrolled row0 y", mui_get_y(&app9, rows[0]),
+              0 - 200);
+    check(&mut c, &"row0 clipped", mui_is_clipped(&app9, rows[0]));
+    check_int(&mut c, &"scrolled row5 y", mui_get_y(&app9, rows[5]),
+              80);
+    check(&mut c, &"row5 not clipped",
+          !mui_is_clipped(&app9, rows[5]));
+    check(&mut c, &"scroll event",
+          has_event(&app9, MUI_EVENT_SCROLL, scroll));
+    mui_set_scroll(&mut app9, scroll, 99999);
+    check_int(&mut c, &"scroll clamped", mui_get_scroll(&app9, scroll),
+              472);
+
+    var app10 = mui_app_new(360, 640);
+    let root10 = mui_root(&app10);
+    mui_set_gap(&mut app10, root10, 0);
+    let lazy = mui_lazy_list(&mut app10, root10, &"Items", 1000, 56);
+    mui_set_flex(&mut app10, lazy, 1);
+    var items: List<Int> = [];
+    var li = 0;
+    while li < 130 {
+        items.push(mui_button(&mut app10, lazy, &"Item"));
+        li = li + 1;
+    }
+    mui_layout(&mut app10);
+    check_int(&mut c, &"lazy content h", mui_content_h(&app10, lazy),
+              56000);
+    check_int(&mut c, &"lazy first visible",
+              mui_lazy_first_visible(&app10, lazy), 0);
+    check_int(&mut c, &"lazy visible count",
+              mui_lazy_visible_count(&app10, lazy), 12);
+    check_int(&mut c, &"lazy materialized",
+              mui_lazy_materialized_count(&app10, lazy), 13);
+    mui_set_scroll(&mut app10, lazy, 5600);
+    check_int(&mut c, &"lazy first after scroll",
+              mui_lazy_first_visible(&app10, lazy), 100);
+    check_int(&mut c, &"lazy materialized after scroll",
+              mui_lazy_materialized_count(&app10, lazy), 14);
+    check_int(&mut c, &"lazy item100 y", mui_get_y(&app10, items[100]),
+              0);
+    check(&mut c, &"lazy item0 not visible",
+          !mui_is_effectively_visible(&app10, items[0]));
+    check_str(&mut c, &"lazy semantic value",
+              &mui_semantic_value(&app10, lazy), &"1000 items");
+
+    println("== appbar/tabs/navigation ==");
+    var app11 = mui_app_new(390, 844);
+    let root11 = mui_root(&app11);
+    mui_set_gap(&mut app11, root11, 0);
+    let bar11 = mui_app_bar(&mut app11, root11, &"Inbox");
+    let back = mui_icon(&mut app11, bar11, MUI_ICON_BACK, &"Back");
+    mui_set_clickable(&mut app11, back, true);
+    let spacer = mui_column(&mut app11, bar11);
+    mui_set_flex(&mut app11, spacer, 1);
+    let me = mui_avatar(&mut app11, bar11, &"IB", &"Profile");
+    let body11 = mui_column(&mut app11, root11);
+    mui_set_flex(&mut app11, body11, 1);
+    let tabbar = mui_tab_bar(&mut app11, root11);
+    mui_set_gap(&mut app11, tabbar, 0);
+    let tab_home = mui_tab(&mut app11, tabbar, &"Home", MUI_ICON_HOME);
+    let tab_search = mui_tab(&mut app11, tabbar, &"Search",
+                             MUI_ICON_SEARCH);
+    let tab_me = mui_tab(&mut app11, tabbar, &"Me", MUI_ICON_PERSON);
+    mui_layout(&mut app11);
+    check_int(&mut c, &"appbar icon x", mui_get_x(&app11, back), 0);
+    check_int(&mut c, &"appbar avatar right",
+              mui_get_x(&app11, me), 350);
+    check_int(&mut c, &"appbar avatar y", mui_get_y(&app11, me), 8);
+    check_int(&mut c, &"tab w equal", mui_get_w(&app11, tab_home),
+              130);
+    check_int(&mut c, &"tab search x", mui_get_x(&app11, tab_search),
+              130);
+    check(&mut c, &"select tab 0", mui_select_tab(&mut app11, tabbar,
+              0));
+    check_int(&mut c, &"selected tab", mui_selected_tab(&app11,
+              tabbar), 0);
+    mui_clear_events(&mut app11);
+    check(&mut c, &"tap tab node", mui_tap_node(&mut app11, tab_me));
+    check_int(&mut c, &"selected after tap",
+              mui_selected_tab(&app11, tabbar), 2);
+    check(&mut c, &"tab select event",
+          has_event(&app11, MUI_EVENT_SELECT, tab_me));
+    check(&mut c, &"tab deselected",
+          !mui_get_selected(&app11, tab_home));
+    check(&mut c, &"select tab oob",
+          !mui_select_tab(&mut app11, tabbar, 9));
+    let navbar = mui_navigation_bar(&mut app11, root11);
+    mui_layout(&mut app11);
+    check_int(&mut c, &"navbar h", mui_get_h(&app11, navbar), 80);
+
+    println("== drawer/dialog/sheet/menu/toast ==");
+    var app12 = mui_app_new(360, 640);
+    let root12 = mui_root(&app12);
+    let under = mui_button(&mut app12, root12, &"Under");
+    let drawer = mui_drawer(&mut app12, root12, &"Navigation");
+    let d_home = mui_menu_item(&mut app12, drawer, &"Home");
+    let d_settings = mui_menu_item(&mut app12, drawer, &"Settings");
+    mui_layout(&mut app12);
+    check_int(&mut c, &"drawer w", mui_get_w(&app12, drawer), 288);
+    check_int(&mut c, &"drawer closed offscreen",
+              mui_get_x(&app12, drawer), 0 - 288);
+    check(&mut c, &"drawer item hidden",
+          !mui_is_effectively_visible(&app12, d_home));
+    mui_open(&mut app12, drawer);
+    check_int(&mut c, &"drawer open x", mui_get_x(&app12, drawer),
+              0);
+    check(&mut c, &"drawer open event",
+          has_event(&app12, MUI_EVENT_OPEN, drawer));
+    mui_clear_events(&mut app12);
+    mui_tap(&mut app12, 340, 24);
+    check(&mut c, &"outside tap closes drawer",
+          !mui_is_open(&app12, drawer));
+    check(&mut c, &"under button not tapped",
+          !has_event(&app12, MUI_EVENT_TAP, under));
+    mui_open(&mut app12, drawer);
+    mui_clear_events(&mut app12);
+    check(&mut c, &"tap drawer item",
+          mui_tap_node(&mut app12, d_settings));
+    check(&mut c, &"drawer item selected event",
+          has_event(&app12, MUI_EVENT_SELECT, d_settings));
+    mui_close(&mut app12, drawer);
+
+    let dialog = mui_dialog(&mut app12, root12, &"Delete file?");
+    let d_text = mui_text(&mut app12, dialog,
+                          &"This cannot be undone.");
+    let d_cancel = mui_button(&mut app12, dialog, &"Cancel");
+    let d_ok = mui_button(&mut app12, dialog, &"Delete");
+    mui_layout(&mut app12);
+    check_int(&mut c, &"dialog w", mui_get_w(&app12, dialog), 312);
+    check_int(&mut c, &"dialog centred x", mui_get_x(&app12, dialog),
+              24);
+    mui_open(&mut app12, dialog);
+    check_int(&mut c, &"dialog focus first button",
+              mui_focused(&app12), d_cancel);
+    check(&mut c, &"dialog announced",
+          mui_announcement_count(&app12) > 0);
+    mui_clear_events(&mut app12);
+    mui_key(&mut app12, MUI_KEY_ESCAPE);
+    check(&mut c, &"escape closes dialog",
+          !mui_is_open(&app12, dialog));
+    check(&mut c, &"dialog dismiss event",
+          has_event(&app12, MUI_EVENT_DISMISS, dialog));
+
+    let sheet = mui_bottom_sheet(&mut app12, root12, &"Share");
+    let s_copy = mui_menu_item(&mut app12, sheet, &"Copy link");
+    let s_mail = mui_menu_item(&mut app12, sheet, &"Email");
+    mui_layout(&mut app12);
+    check_int(&mut c, &"sheet closed y", mui_get_y(&app12, sheet),
+              640);
+    mui_open(&mut app12, sheet);
+    check_int(&mut c, &"sheet w", mui_get_w(&app12, sheet), 360);
+    check_int(&mut c, &"sheet bottom",
+              mui_get_y(&app12, sheet) + mui_get_h(&app12, sheet),
+              640);
+    mui_clear_events(&mut app12);
+    check(&mut c, &"tap sheet item", mui_tap_node(&mut app12, s_copy));
+    check(&mut c, &"sheet item event",
+          has_event(&app12, MUI_EVENT_SELECT, s_copy));
+    mui_close(&mut app12, sheet);
+    check_int(&mut c, &"sheet closed again",
+              mui_get_y(&app12, sheet), 640);
+
+    let anchor = mui_button(&mut app12, root12, &"More");
+    let menu = mui_menu(&mut app12, root12, &"More actions");
+    let m_edit = mui_menu_item(&mut app12, menu, &"Edit");
+    let m_del = mui_menu_item(&mut app12, menu, &"Delete");
+    mui_layout(&mut app12);
+    mui_open_menu(&mut app12, menu, anchor);
+    check_int(&mut c, &"menu below anchor", mui_get_y(&app12, menu),
+              mui_get_y(&app12, anchor) + mui_get_h(&app12, anchor));
+    check_int(&mut c, &"menu w", mui_get_w(&app12, menu), 220);
+    mui_clear_events(&mut app12);
+    check(&mut c, &"tap menu item", mui_tap_node(&mut app12, m_edit));
+    check(&mut c, &"menu closed after select",
+          !mui_is_open(&app12, menu));
+    check(&mut c, &"menu select event",
+          has_event(&app12, MUI_EVENT_SELECT, m_edit));
+
+    mui_set_safe_insets(&mut app12, 0, 0, 0, 34);
+    let toast = mui_toast(&mut app12, root12);
+    mui_layout(&mut app12);
+    check(&mut c, &"toast hidden", !mui_is_effectively_visible(&app12,
+              toast));
+    mui_clear_events(&mut app12);
+    mui_show_toast(&mut app12, toast, &"Saved", 2000);
+    check(&mut c, &"toast shown",
+          mui_is_effectively_visible(&app12, toast));
+    check_int(&mut c, &"toast above safe area",
+              mui_get_y(&app12, toast) + mui_get_h(&app12, toast),
+              640 - 34 - 16);
+    check(&mut c, &"toast announced",
+          mui_announcement_count(&app12) > 0);
+    match mui_poll_announcement(&mut app12) {
+        Some(msg) => {
+            check(&mut c, &"announcement text", msg.len() > 0);
+        },
+        None => {
+            check(&mut c, &"announcement present", false);
+        },
+    };
+    mui_tick(&mut app12, 1999);
+    check(&mut c, &"toast still shown",
+          mui_is_effectively_visible(&app12, toast));
+    mui_tick(&mut app12, 1);
+    check(&mut c, &"toast expired",
+          !mui_is_effectively_visible(&app12, toast));
+    check(&mut c, &"toast dismiss event",
+          has_event(&app12, MUI_EVENT_DISMISS, toast));
+
+    println("== text entry/keyboard ==");
+    var app13 = mui_app_new(360, 640);
+    let root13 = mui_root(&app13);
+    let field = mui_input(&mut app13, root13, &"Name", &"Your name");
+    mui_set_validator(&mut app13, field, MUI_VALIDATE_NONE, 0, 5);
+    let notes = mui_textarea(&mut app13, root13, &"Notes", &"Write");
+    mui_layout(&mut app13);
+    check(&mut c, &"textarea h", mui_get_h(&app13, notes) >= 96);
+    mui_clear_events(&mut app13);
+    check(&mut c, &"tap field", mui_tap_node(&mut app13, field));
+    check_int(&mut c, &"field focused", mui_focused(&app13), field);
+    check(&mut c, &"keyboard raised by focus",
+          mui_keyboard_is_visible(&app13));
+    check_int(&mut c, &"keyboard height", app13.keyboard_h, 280);
+    mui_type_text(&mut app13, &"Ibrahim");
+    check_str(&mut c, &"max len honoured", &mui_get_text(&app13,
+              field), &"Ibrah");
+    mui_key(&mut app13, MUI_KEY_BACKSPACE);
+    check_str(&mut c, &"backspace", &mui_get_text(&app13, field),
+              &"Ibra");
+    check(&mut c, &"change events",
+          has_event(&app13, MUI_EVENT_CHANGE, field));
+    mui_set_obscure(&mut app13, field, true);
+    check_str(&mut c, &"obscured semantic value",
+              &mui_semantic_value(&app13, field), &"hidden");
+    mui_set_obscure(&mut app13, field, false);
+    check(&mut c, &"tap notes", mui_tap_node(&mut app13, notes));
+    mui_type_text(&mut app13, &"Line1");
+    mui_key(&mut app13, MUI_KEY_ENTER);
+    mui_type_text(&mut app13, &"Line2");
+    check_str(&mut c, &"textarea newline", &mui_get_text(&app13,
+              notes), &"Line1\nLine2");
+    mui_key(&mut app13, MUI_KEY_ESCAPE);
+    check_int(&mut c, &"escape blurs", mui_focused(&app13), 0 - 1);
+    check(&mut c, &"escape hides keyboard",
+          !mui_keyboard_is_visible(&app13));
+
+    println("== date/time pickers ==");
+    var app14 = mui_app_new(360, 640);
+    let root14 = mui_root(&app14);
+    let date = mui_date_picker(&mut app14, root14, &"Birthday");
+    let time = mui_time_picker(&mut app14, root14, &"Alarm");
+    mui_layout(&mut app14);
+    check_str(&mut c, &"date unset value",
+              &mui_semantic_value(&app14, date), &"not set");
+    check(&mut c, &"leap date ok",
+          mui_date_set(&mut app14, date, 2024, 2, 29));
+    check_str(&mut c, &"date text", &mui_get_text(&app14, date),
+              &"2024-02-29");
+    check_int(&mut c, &"date year", mui_date_year(&app14, date),
+              2024);
+    check_int(&mut c, &"date month", mui_date_month(&app14, date), 2);
+    check_int(&mut c, &"date day", mui_date_day(&app14, date), 29);
+    check(&mut c, &"non-leap rejected",
+          !mui_date_set(&mut app14, date, 2023, 2, 29));
+    check(&mut c, &"month 13 rejected",
+          !mui_date_set(&mut app14, date, 2026, 13, 1));
+    check_str(&mut c, &"date unchanged after reject",
+              &mui_get_text(&app14, date), &"2024-02-29");
+    check(&mut c, &"time ok", mui_time_set(&mut app14, time, 9, 5));
+    check_str(&mut c, &"time text", &mui_get_text(&app14, time),
+              &"09:05");
+    check_int(&mut c, &"time hour", mui_time_hour(&app14, time), 9);
+    check_int(&mut c, &"time minute", mui_time_minute(&app14, time),
+              5);
+    check(&mut c, &"time 24 rejected",
+          !mui_time_set(&mut app14, time, 24, 0));
+    check(&mut c, &"days feb leap", mui_days_in_month(2000, 2) == 29
+          && mui_days_in_month(1900, 2) == 28);
+    mui_clear_events(&mut app14);
+    check(&mut c, &"tap date opens picker",
+          mui_tap_node(&mut app14, date));
+    check(&mut c, &"picker open", mui_is_open(&app14, date));
+    check(&mut c, &"picker open event",
+          has_event(&app14, MUI_EVENT_OPEN, date));
+
+    println("== search filtering ==");
+    var app15 = mui_app_new(360, 640);
+    let root15 = mui_root(&app15);
+    let search = mui_search_field(&mut app15, root15, &"Search fruit");
+    let fruits = mui_list(&mut app15, root15, &"Fruit");
+    let apple = mui_menu_item(&mut app15, fruits, &"Apple");
+    let banana = mui_menu_item(&mut app15, fruits, &"Banana");
+    let avocado = mui_menu_item(&mut app15, fruits, &"Avocado");
+    mui_layout(&mut app15);
+    check_int(&mut c, &"search h", mui_get_h(&app15, search), 48);
+    check_int(&mut c, &"filter av", mui_filter_list(&mut app15,
+              fruits, &"av"), 1);
+    check(&mut c, &"avocado shown",
+          mui_is_effectively_visible(&app15, avocado));
+    check(&mut c, &"apple hidden",
+          !mui_is_effectively_visible(&app15, apple));
+    check_int(&mut c, &"filter case-insensitive",
+              mui_filter_list(&mut app15, fruits, &"BAN"), 1);
+    check_int(&mut c, &"filter empty shows all",
+              mui_filter_list(&mut app15, fruits, &""), 3);
+    mui_set_text(&mut app15, search, &"ap");
+    check_int(&mut c, &"apply search field",
+              mui_apply_search(&mut app15, search, fruits), 1);
+
+    println("== form validation ==");
+    var app16 = mui_app_new(360, 800);
+    let root16 = mui_root(&app16);
+    let form = mui_form(&mut app16, root16, &"Sign up");
+    let email = mui_input(&mut app16, form, &"Email", &"you@mail.com");
+    mui_set_required(&mut app16, email, true);
+    mui_set_validator(&mut app16, email, MUI_VALIDATE_EMAIL, 0, 0);
+    let email_msg = mui_validation_message(&mut app16, form, email);
+    let password = mui_input(&mut app16, form, &"Password", &"Secret");
+    mui_set_required(&mut app16, password, true);
+    mui_set_obscure(&mut app16, password, true);
+    mui_set_validator(&mut app16, password, MUI_VALIDATE_NONE, 6, 0);
+    let pass_msg = mui_validation_message(&mut app16, form, password);
+    let age = mui_input(&mut app16, form, &"Age", &"Years");
+    mui_set_range(&mut app16, age, 0, 120, 1);
+    mui_set_validator(&mut app16, age, MUI_VALIDATE_INTEGER, 0, 0);
+    let agree = mui_checkbox(&mut app16, form, &"I agree", false);
+    mui_set_required(&mut app16, agree, true);
+    let submit_btn = mui_button(&mut app16, form, &"Create account");
+    mui_layout(&mut app16);
+    check_int(&mut c, &"empty form errors",
+              mui_validate_form(&mut app16, form), 3);
+    check_str(&mut c, &"email required error",
+              &mui_get_error(&app16, email), &"Required");
+    check_str(&mut c, &"validation message synced",
+              &mui_get_text(&app16, email_msg), &"Required");
+    check(&mut c, &"validation message visible",
+          mui_is_effectively_visible(&app16, email_msg));
+    check_int(&mut c, &"focus first invalid", mui_focused(&app16),
+              email);
+    check(&mut c, &"submit blocked", !mui_submit_form(&mut app16,
+              form));
+    mui_set_text(&mut app16, email, &"a@b");
+    check(&mut c, &"bad email", !mui_validate_field(&mut app16,
+              email));
+    check_str(&mut c, &"bad email error", &mui_get_error(&app16,
+              email), &"Invalid email");
+    mui_set_text(&mut app16, email, &"ibrahim@example.com");
+    mui_set_text(&mut app16, password, &"123");
+    check(&mut c, &"short password", !mui_validate_field(&mut app16,
+              password));
+    check_str(&mut c, &"short password error",
+              &mui_get_error(&app16, password), &"Too short");
+    mui_set_text(&mut app16, password, &"correct horse");
+    mui_set_text(&mut app16, age, &"200");
+    check(&mut c, &"age out of range", !mui_validate_field(&mut app16,
+              age));
+    check_str(&mut c, &"age error", &mui_get_error(&app16, age),
+              &"Out of range");
+    mui_set_text(&mut app16, age, &"12x");
+    check(&mut c, &"age not a number",
+          !mui_validate_field(&mut app16, age));
+    mui_set_text(&mut app16, age, &"30");
+    mui_set_checked(&mut app16, agree, true);
+    mui_clear_events(&mut app16);
+    check(&mut c, &"valid form submits",
+          mui_submit_form(&mut app16, form));
+    check(&mut c, &"submit event",
+          has_event(&app16, MUI_EVENT_SUBMIT, form));
+    check(&mut c, &"validation message hidden again",
+          !mui_is_effectively_visible(&app16, email_msg));
+    check_str(&mut c, &"error cleared", &mui_get_error(&app16, email),
+              &"");
+    // Enter inside a form field submits the form.
+    mui_set_focus(&mut app16, email);
+    mui_clear_events(&mut app16);
+    mui_key(&mut app16, MUI_KEY_ENTER);
+    check(&mut c, &"enter submits form",
+          has_event(&app16, MUI_EVENT_SUBMIT, form));
+    // Phone / number validators directly.
+    check(&mut c, &"phone valid", mui_phone_valid(&"+20 100 123 4567"));
+    check(&mut c, &"phone invalid", !mui_phone_valid(&"call me"));
+    check(&mut c, &"number valid", mui_number_valid(&"-12.5", false));
+    check(&mut c, &"integer rejects decimal",
+          !mui_number_valid(&"1.5", true));
+
+    println("== keyboard ensure-visible ==");
+    var app17 = mui_app_new(360, 640);
+    let root17 = mui_root(&app17);
+    mui_set_gap(&mut app17, root17, 0);
+    let scroll17 = mui_scroll(&mut app17, root17);
+    mui_set_flex(&mut app17, scroll17, 1);
+    mui_set_gap(&mut app17, scroll17, 8);
+    var fields: List<Int> = [];
+    var fi = 0;
+    while fi < 15 {
+        fields.push(mui_input(&mut app17, scroll17, &"Field", &""));
+        fi = fi + 1;
+    }
+    mui_layout(&mut app17);
+    check_int(&mut c, &"form scroll content",
+              mui_content_h(&app17, scroll17), 952);
+    mui_set_focus(&mut app17, fields[14]);
+    check(&mut c, &"keyboard up for last field",
+          mui_keyboard_is_visible(&app17));
+    check_int(&mut c, &"scrolled to field",
+              mui_get_scroll(&app17, scroll17), 592);
+    check_int(&mut c, &"field bottom above keyboard",
+              mui_get_y(&app17, fields[14])
+                  + mui_get_h(&app17, fields[14]), 360);
+
+    println("== content components ==");
+    var app18 = mui_app_new(360, 640);
+    let root18 = mui_root(&app18);
+    mui_set_padding(&mut app18, root18, 16);
+    let card = mui_card(&mut app18, root18);
+    let card_title = mui_text_styled(&mut app18, card, &"Trip",
+                                     MUI_TEXT_TITLE);
+    let card_body = mui_text(&mut app18, card, &"Cairo to Luxor");
+    let progress = mui_progress(&mut app18, root18, &"Upload", 150);
+    let chart = mui_chart(&mut app18, root18, &"Sales",
+                          MUI_CHART_BAR);
+    mui_chart_set_data(&mut app18, chart, &[10, 20, 40]);
+    let photo = mui_image(&mut app18, root18, &"Beach photo", 200,
+                          100);
+    let icon = mui_icon(&mut app18, root18, MUI_ICON_HEART,
+                        &"Favourite");
+    mui_layout(&mut app18);
+    check_int(&mut c, &"card h", mui_get_h(&app18, card), 89);
+    check_int(&mut c, &"card title x", mui_get_x(&app18, card_title),
+              32);
+    check_int(&mut c, &"progress clamped",
+              mui_get_value(&app18, progress), 100);
+    check_str(&mut c, &"progress semantic",
+              &mui_semantic_value(&app18, progress), &"100%");
+    mui_set_value(&mut app18, progress, 40);
+    mui_set_indeterminate(&mut app18, progress, true);
+    check_str(&mut c, &"progress indeterminate",
+              &mui_semantic_value(&app18, progress), &"loading");
+    mui_set_indeterminate(&mut app18, progress, false);
+    check_int(&mut c, &"chart count", mui_chart_count(&app18, chart),
+              3);
+    check_int(&mut c, &"chart max", mui_chart_max(&app18, chart), 40);
+    check_int(&mut c, &"chart sum", mui_chart_sum(&app18, chart), 70);
+    check_int(&mut c, &"chart bar 0",
+              mui_chart_bar_height(&app18, chart, 0, 100), 25);
+    check_int(&mut c, &"chart bar 2",
+              mui_chart_bar_height(&app18, chart, 2, 100), 100);
+    check_str(&mut c, &"chart semantic",
+              &mui_semantic_value(&app18, chart),
+              &"chart, 3 values, max 40");
+    check_int(&mut c, &"image w", mui_get_w(&app18, photo), 200);
+    check_int(&mut c, &"image h", mui_get_h(&app18, photo), 100);
+    let squeezed = mui_measure(&app18, photo, 180, 0);
+    check_int(&mut c, &"image pref kept when squeezed", squeezed.0,
+              200);
+    let auto_img = mui_image(&mut app18, root18, &"Auto", 0, 0);
+    let auto_m = mui_measure(&app18, auto_img, 180, 0);
+    check_int(&mut c, &"image auto w", auto_m.0, 180);
+    check_int(&mut c, &"image auto aspect h", auto_m.1, 135);
+    check_int(&mut c, &"icon size", mui_get_w(&app18, icon), 24);
+
+    var app19 = mui_app_new(360, 640);
+    let root19 = mui_root(&app19);
+    mui_set_gap(&mut app19, root19, 0);
+    let empty = mui_empty_state(&mut app19, root19, &"No messages",
+                                &"Start a conversation");
+    mui_set_flex(&mut app19, empty, 1);
+    let empty_btn = mui_button(&mut app19, empty, &"New message");
+    mui_layout(&mut app19);
+    check_int(&mut c, &"empty fills", mui_get_h(&app19, empty), 640);
+    check(&mut c, &"empty button centred",
+          mui_get_x(&app19, empty_btn) > 0
+              && mui_get_x(&app19, empty_btn)
+                  + mui_get_w(&app19, empty_btn) < 360);
+    check_str(&mut c, &"empty label", &mui_semantic_label(&app19,
+              empty), &"No messages");
+    var app20 = mui_app_new(360, 640);
+    let root20 = mui_root(&app20);
+    let loading = mui_loading_state(&mut app20, root20, &"Loading");
+    mui_set_flex(&mut app20, loading, 1);
+    mui_layout(&mut app20);
+    check_str(&mut c, &"loading semantic",
+              &mui_semantic_value(&app20, loading), &"loading");
+    check_int(&mut c, &"loading role", mui_role_of(&app20, loading),
+              A11Y_ROLE_PROGRESSBAR);
+
+    println("== touch/focus/events ==");
+    var app21 = mui_app_new(360, 640);
+    let root21 = mui_root(&app21);
+    let btn21 = mui_button(&mut app21, root21, &"Tap me");
+    let chk21 = mui_checkbox(&mut app21, root21, &"Agree", false);
+    let sw21 = mui_switch(&mut app21, root21, &"Alerts", false);
+    let radio_a = mui_radio(&mut app21, root21, &"Small", 7, true);
+    let radio_b = mui_radio(&mut app21, root21, &"Large", 7, false);
+    let slider21 = mui_slider(&mut app21, root21, &"Level", 0, 10,
+                              5);
+    mui_set_range(&mut app21, slider21, 0, 10, 1);
+    mui_layout(&mut app21);
+    mui_clear_events(&mut app21);
+    check(&mut c, &"tap button", mui_tap_node(&mut app21, btn21));
+    let ev = drain(&mut app21);
+    check(&mut c, &"tap event sequence", ints_eq(&ev,
+          &[MUI_EVENT_FOCUS, btn21, MUI_EVENT_PRESS, btn21,
+            MUI_EVENT_RELEASE, btn21, MUI_EVENT_TAP, btn21]));
+    // Press, drag off, release: no tap.
+    mui_touch_down(&mut app21, 180, mui_get_y(&app21, btn21) + 24);
+    mui_touch_up(&mut app21, 180, 620);
+    check(&mut c, &"drag off no tap",
+          !has_event(&app21, MUI_EVENT_TAP, btn21));
+    mui_clear_events(&mut app21);
+    // Swipe right across the button.
+    mui_touch_down(&mut app21, 40, mui_get_y(&app21, btn21) + 24);
+    mui_touch_up(&mut app21, 160, mui_get_y(&app21, btn21) + 24);
+    check(&mut c, &"swipe event",
+          has_event(&app21, MUI_EVENT_SWIPE, btn21));
+    check(&mut c, &"swipe no tap",
+          !has_event(&app21, MUI_EVENT_TAP, btn21));
+    check_int(&mut c, &"swipe direction",
+              app21.events[app21.events.len() - 1].value,
+              MUI_SWIPE_RIGHT);
+    mui_clear_events(&mut app21);
+    // Long press via tick while held.
+    mui_touch_down(&mut app21, 180, mui_get_y(&app21, btn21) + 24);
+    mui_tick(&mut app21, 600);
+    check(&mut c, &"long press event",
+          has_event(&app21, MUI_EVENT_LONG_PRESS, btn21));
+    mui_touch_up(&mut app21, 180, mui_get_y(&app21, btn21) + 24);
+    check(&mut c, &"long press no tap",
+          !has_event(&app21, MUI_EVENT_TAP, btn21));
+    mui_clear_events(&mut app21);
+    check(&mut c, &"tap checkbox", mui_tap_node(&mut app21, chk21));
+    check(&mut c, &"checkbox toggled", mui_get_checked(&app21, chk21));
+    check(&mut c, &"checkbox change event",
+          has_event(&app21, MUI_EVENT_CHANGE, chk21));
+    check(&mut c, &"tap switch", mui_tap_node(&mut app21, sw21));
+    check(&mut c, &"switch on", mui_get_checked(&app21, sw21));
+    check(&mut c, &"radio a starts", mui_get_checked(&app21, radio_a));
+    check(&mut c, &"tap radio b", mui_tap_node(&mut app21, radio_b));
+    check(&mut c, &"radio b selected",
+          mui_get_checked(&app21, radio_b));
+    check(&mut c, &"radio a cleared",
+          !mui_get_checked(&app21, radio_a));
+    check_int(&mut c, &"selected radio",
+              mui_selected_radio(&app21, 7), radio_b);
+    // Slider tap near the right end, then keys.
+    mui_layout(&mut app21);
+    mui_tap(&mut app21, mui_get_x(&app21, slider21)
+            + mui_get_w(&app21, slider21) - 1,
+            mui_get_y(&app21, slider21) + 24);
+    check_int(&mut c, &"slider tap to max",
+              mui_get_value(&app21, slider21), 10);
+    mui_key(&mut app21, MUI_KEY_LEFT);
+    check_int(&mut c, &"slider key left",
+              mui_get_value(&app21, slider21), 9);
+    mui_key(&mut app21, MUI_KEY_RIGHT);
+    mui_key(&mut app21, MUI_KEY_RIGHT);
+    check_int(&mut c, &"slider key clamps",
+              mui_get_value(&app21, slider21), 10);
+    // Disabled / invisible nodes are not hit.
+    mui_set_enabled(&mut app21, btn21, false);
+    mui_clear_events(&mut app21);
+    mui_tap(&mut app21, 180, mui_get_y(&app21, btn21) + 24);
+    check(&mut c, &"disabled not tapped",
+          !has_event(&app21, MUI_EVENT_TAP, btn21));
+    mui_set_enabled(&mut app21, btn21, true);
+    mui_set_visible(&mut app21, btn21, false);
+    mui_layout(&mut app21);
+    check(&mut c, &"invisible not hit",
+          mui_hit_test(&app21, 180, 24) != btn21);
+    mui_set_visible(&mut app21, btn21, true);
+    mui_layout(&mut app21);
+
+    println("== focus order ==");
+    var app22 = mui_app_new(360, 640);
+    let root22 = mui_root(&app22);
+    let f1 = mui_input(&mut app22, root22, &"First", &"");
+    let f2 = mui_button(&mut app22, root22, &"Second");
+    let f3 = mui_checkbox(&mut app22, root22, &"Third", false);
+    let label22 = mui_text(&mut app22, root22, &"Not focusable");
+    mui_layout(&mut app22);
+    let order = mui_focus_order(&app22);
+    check_int(&mut c, &"focus order len", order.len(), 3);
+    check(&mut c, &"focus order dfs", ints_eq(&order,
+          &[f1, f2, f3]));
+    mui_key(&mut app22, MUI_KEY_TAB);
+    check_int(&mut c, &"tab to first", mui_focused(&app22), f1);
+    mui_key(&mut app22, MUI_KEY_TAB);
+    check_int(&mut c, &"tab to second", mui_focused(&app22), f2);
+    mui_key(&mut app22, MUI_KEY_SHIFT_TAB);
+    check_int(&mut c, &"shift-tab back", mui_focused(&app22), f1);
+    mui_focus_next(&mut app22);
+    mui_focus_next(&mut app22);
+    check_int(&mut c, &"focus next third", mui_focused(&app22), f3);
+    mui_focus_next(&mut app22);
+    check_int(&mut c, &"focus wraps", mui_focused(&app22), f1);
+    mui_key(&mut app22, MUI_KEY_TAB);
+    mui_clear_events(&mut app22);
+    mui_key(&mut app22, MUI_KEY_ENTER);
+    check(&mut c, &"enter activates button",
+          has_event(&app22, MUI_EVENT_TAP, f2));
+    // Removal clears focus and drops the subtree.
+    let card22 = mui_card(&mut app22, root22);
+    let inner22 = mui_button(&mut app22, card22, &"Inner");
+    mui_layout(&mut app22);
+    mui_set_focus(&mut app22, inner22);
+    check_int(&mut c, &"remove subtree", mui_remove(&mut app22,
+              card22), 2);
+    check(&mut c, &"removed gone", !mui_exists(&app22, inner22));
+    check_int(&mut c, &"focus cleared on remove",
+              mui_focused(&app22), 0 - 1);
+    check_int(&mut c, &"remove missing", mui_remove(&mut app22,
+              9999), 0);
+
+    println("== semantics/a11y ==");
+    var app23 = mui_app_new(360, 640);
+    let root23 = mui_root(&app23);
+    mui_set_gap(&mut app23, root23, 8);
+    let head23 = mui_text_styled(&mut app23, root23, &"Settings",
+                                 MUI_TEXT_TITLE);
+    let wifi23 = mui_switch(&mut app23, root23, &"Wi-Fi", true);
+    let vol23 = mui_slider(&mut app23, root23, &"Volume", 0, 100,
+                           40);
+    let save23 = mui_button(&mut app23, root23, &"Save");
+    let mail23 = mui_input(&mut app23, root23, &"Email", &"");
+    mui_set_required(&mut app23, mail23, true);
+    mui_validate_field(&mut app23, mail23);
+    mui_layout(&mut app23);
+    check_int(&mut c, &"heading role", mui_role_of(&app23, head23),
+              A11Y_ROLE_HEADING);
+    check_int(&mut c, &"switch role", mui_role_of(&app23, wifi23),
+              A11Y_ROLE_SWITCH);
+    check_str(&mut c, &"switch state", &mui_semantic_state(&app23,
+              wifi23), &"enabled, on");
+    check_str(&mut c, &"slider value text",
+              &mui_semantic_value(&app23, vol23), &"40 of 100");
+    check_str(&mut c, &"invalid state", &mui_semantic_state(&app23,
+              mail23), &"enabled, required, invalid: Required");
+    check_str(&mut c, &"describe button", &mui_describe(&app23,
+              save23), &"Save, button, enabled");
+    let tree_text = mui_semantic_tree_text(&mut app23);
+    check(&mut c, &"semantic tree has switch line",
+          mui_contains_ci(&tree_text,
+              &"Switch role=switch label=\"Wi-Fi\""));
+    check(&mut c, &"semantic tree has bounds",
+          mui_contains_ci(&tree_text, &"bounds=0,"));
+    check(&mut c, &"semantic tree has invalid",
+          mui_contains_ci(&tree_text, &"invalid: Required"));
+    var a11y = mui_export_a11y(&mut app23);
+    check_int(&mut c, &"a11y node count", a11y_node_count(&a11y), 6);
+    check_int(&mut c, &"a11y traversal", a11y_traversal(&a11y).len(),
+              6);
+    check_int(&mut c, &"a11y focus order",
+              a11y_focus_order(&a11y).len(), 4);
+    var save_a11y = 0 - 1;
+    var ai = 0;
+    while ai < a11y_node_count(&a11y) {
+        if a11y_label(&a11y, ai) == "Save" {
+            save_a11y = ai;
+        }
+        ai = ai + 1;
+    }
+    check(&mut c, &"a11y save found", save_a11y >= 0);
+    check_str(&mut c, &"a11y describe save",
+              &a11y_describe(&a11y, save_a11y), &"Save, button");
+    check_int(&mut c, &"a11y audit clean",
+              mui_a11y_issue_count(&mut app23), 0);
+    // A tiny unlabelled clickable icon fails the audit.
+    let tiny = mui_icon(&mut app23, root23, MUI_ICON_STAR, &"");
+    mui_set_clickable(&mut app23, tiny, true);
+    check(&mut c, &"a11y audit flags tiny icon",
+          mui_a11y_issue_count(&mut app23) > 0);
+
+
+    println("== overlay/customisation ==");
+    var app26 = mui_app_new(360, 640);
+    let root26 = mui_root(&app26);
+    mui_set_gap(&mut app26, root26, 0);
+    let overlay = mui_overlay(&mut app26, root26);
+    mui_set_flex(&mut app26, overlay, 1);
+    let photo26 = mui_image(&mut app26, overlay, &"Photo", 0, 0);
+    mui_set_flex(&mut app26, photo26, 1);
+    let badge26 = mui_badge(&mut app26, overlay, 3, &"New");
+    mui_set_align(&mut app26, overlay, MUI_ALIGN_END);
+    mui_layout(&mut app26);
+    check_int(&mut c, &"overlay fills h", mui_get_h(&app26, overlay),
+              640);
+    check_int(&mut c, &"overlay photo fills",
+              mui_get_w(&app26, photo26), 360);
+    check_int(&mut c, &"overlay badge at end x",
+              mui_get_x(&app26, badge26), 340);
+    // Custom tokens/typography/scheme are honoured.
+    app26.tokens.touch_target = 56;
+    app26.typography.body = 20;
+    app26.scheme.primary = gfx_rgb(220, 38, 38);
+    let big_btn = mui_button(&mut app26, root26, &"Big");
+    mui_layout(&mut app26);
+    check_int(&mut c, &"custom touch target",
+              mui_get_h(&app26, big_btn), 56);
+    check_int(&mut c, &"custom typography",
+              mui_font_size(&app26, MUI_TEXT_BODY), 20);
+    check_int(&mut c, &"custom scheme primary",
+              mui_resolved_bg(&app26, big_btn), gfx_rgb(220, 38, 38));
+    // Line chart + empty/loading actually draw pixels.
+    var app27 = mui_app_new(360, 640);
+    let root27 = mui_root(&app27);
+    let line27 = mui_chart(&mut app27, root27, &"Trend",
+                           MUI_CHART_LINE);
+    mui_chart_set_data(&mut app27, line27, &[5, 15, 10, 20]);
+    let empty27 = mui_empty_state(&mut app27, root27, &"Nothing",
+                                  &"Yet");
+    mui_set_pref_size(&mut app27, empty27, 0, 200);
+    let loading27 = mui_loading_state(&mut app27, root27,
+                                      &"Loading");
+    mui_set_pref_size(&mut app27, loading27, 0, 200);
+    mui_layout(&mut app27);
+    var canvas27 = gfx_canvas_new(360, 640, GFX_BLACK);
+    mui_render(&mut app27, &mut canvas27);
+    check(&mut c, &"line chart drawn",
+          count_color(&canvas27, mui_get_x(&app27, line27),
+                      mui_get_y(&app27, line27),
+                      mui_get_w(&app27, line27),
+                      mui_get_h(&app27, line27),
+                      app27.scheme.primary) > 20);
+    check(&mut c, &"empty state drawn",
+          count_color(&canvas27, 0, mui_get_y(&app27, empty27), 360,
+                      200, app27.scheme.on_surface_variant) > 20);
+    check(&mut c, &"loading spinner drawn",
+          count_color(&canvas27, 0, mui_get_y(&app27, loading27),
+                      360, 200, app27.scheme.primary) > 5);
+
+    println("== render/ppm ==");
+    var app24 = mui_app_new(360, 640);
+    let root24 = mui_root(&app24);
+    mui_set_gap(&mut app24, root24, 0);
+    mui_set_padding(&mut app24, root24, 16);
+    let bar24 = mui_app_bar(&mut app24, root24, &"Profile");
+    let save24 = mui_button(&mut app24, root24, &"Save");
+    let prog24 = mui_progress(&mut app24, root24, &"Upload", 50);
+    mui_set_pref_size(&mut app24, prog24, 0, 12);
+    let chart24 = mui_chart(&mut app24, root24, &"Sales",
+                            MUI_CHART_BAR);
+    mui_chart_set_data(&mut app24, chart24, &[10, 20, 40]);
+    let line24 = mui_chart(&mut app24, root24, &"Trend",
+                           MUI_CHART_LINE);
+    mui_chart_set_data(&mut app24, line24, &[5, 15, 10, 20]);
+    let pie24 = mui_chart(&mut app24, root24, &"Share",
+                          MUI_CHART_PIE);
+    mui_chart_set_data(&mut app24, pie24, &[50, 30, 20]);
+    mui_layout(&mut app24);
+    var canvas = gfx_canvas_new(360, 640, GFX_BLACK);
+    mui_render(&mut app24, &mut canvas);
+    check_int(&mut c, &"render background", canvas.get_pixel(2, 630),
+              app24.scheme.background);
+    check_int(&mut c, &"render appbar surface",
+              canvas.get_pixel(340, mui_get_y(&app24, bar24) + 4),
+              app24.scheme.surface);
+    check_int(&mut c, &"render button primary",
+              canvas.get_pixel(mui_get_x(&app24, save24) + 4,
+                               mui_get_y(&app24, save24) + 4),
+              app24.scheme.primary);
+    let prog_y = mui_get_y(&app24, prog24) + 6;
+    check_int(&mut c, &"progress filled pixel",
+              canvas.get_pixel(mui_get_x(&app24, prog24) + 10,
+                               prog_y), app24.scheme.primary);
+    check_int(&mut c, &"progress unfilled pixel",
+              canvas.get_pixel(mui_get_x(&app24, prog24)
+                                   + mui_get_w(&app24, prog24) - 10,
+                               prog_y),
+              app24.scheme.surface_variant);
+    check(&mut c, &"chart bars drawn",
+          count_color(&canvas, mui_get_x(&app24, chart24),
+                      mui_get_y(&app24, chart24),
+                      mui_get_w(&app24, chart24),
+                      mui_get_h(&app24, chart24),
+                      app24.scheme.primary) > 100);
+    check(&mut c, &"pie slices drawn",
+          count_color(&canvas, mui_get_x(&app24, pie24),
+                      mui_get_y(&app24, pie24),
+                      mui_get_w(&app24, pie24),
+                      mui_get_h(&app24, pie24),
+                      gfx_rgb(22, 163, 74)) > 50);
+    check(&mut c, &"render to ppm",
+          mui_render_to_ppm(&mut app24, &"/tmp/yev-mobile-ui-test.ppm"));
+    match gfx_load_ppm(&"/tmp/yev-mobile-ui-test.ppm") {
+        Some(shot) => {
+            check_int(&mut c, &"ppm w", shot.w, 360);
+            check_int(&mut c, &"ppm h", shot.h, 640);
+            check_int(&mut c, &"ppm bg pixel", shot.get_pixel(2, 630),
+                      app24.scheme.background);
+        },
+        None => {
+            check(&mut c, &"ppm loads", false);
+        },
+    };
+    // Density scales the rendered image; dark mode recolours it.
+    var app24b = mui_app_new(180, 320);
+    let root24b = mui_root(&app24b);
+    let btn24b = mui_button(&mut app24b, root24b, &"Go");
+    mui_set_density_milli(&mut app24b, 2000);
+    check(&mut c, &"render ppm 2x",
+          mui_render_to_ppm(&mut app24b,
+                            &"/tmp/yev-mobile-ui-test.ppm"));
+    match gfx_load_ppm(&"/tmp/yev-mobile-ui-test.ppm") {
+        Some(shot2) => {
+            check_int(&mut c, &"ppm 2x w", shot2.w, 360);
+            check_int(&mut c, &"ppm 2x h", shot2.h, 640);
+            check_int(&mut c, &"ppm 2x button pixel",
+                      shot2.get_pixel(8, 8), app24b.scheme.primary);
+        },
+        None => {
+            check(&mut c, &"ppm 2x loads", false);
+        },
+    };
+    mui_set_dark_mode(&mut app24, true);
+    var dark_canvas = gfx_canvas_new(360, 640, GFX_WHITE);
+    mui_render(&mut app24, &mut dark_canvas);
+    check_int(&mut c, &"dark render background",
+              dark_canvas.get_pixel(2, 630), gfx_rgb(2, 6, 23));
+    mui_set_dark_mode(&mut app24, false);
+
+    println("== dialog scrim render ==");
+    var app25 = mui_app_new(360, 640);
+    let root25 = mui_root(&app25);
+    let hello25 = mui_text(&mut app25, root25, &"Hello");
+    let dialog25 = mui_dialog(&mut app25, root25, &"Confirm");
+    let ok25 = mui_button(&mut app25, dialog25, &"OK");
+    mui_layout(&mut app25);
+    var plain = gfx_canvas_new(360, 640, GFX_BLACK);
+    mui_render(&mut app25, &mut plain);
+    let corner_before = plain.get_pixel(4, 630);
+    mui_open(&mut app25, dialog25);
+    var dimmed = gfx_canvas_new(360, 640, GFX_BLACK);
+    mui_render(&mut app25, &mut dimmed);
+    check(&mut c, &"scrim darkens background",
+          dimmed.get_pixel(4, 630) != corner_before);
+    check_int(&mut c, &"dialog surface pixel",
+              dimmed.get_pixel(mui_get_x(&app25, dialog25) + 4,
+                               mui_get_y(&app25, dialog25) + 4),
+              app25.scheme.surface);
+    mui_close(&mut app25, dialog25);
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

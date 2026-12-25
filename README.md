@@ -26,6 +26,10 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   - M8 🔄: مكتبة `std/` مكتوبة بـYEV (math/text/kv/json/sort/collections/encoding/csv/hash/http) وTCP عميلًا وخادمًا.
   - M9 🔄: خادم LSP بتشخيصات وhover/definition/completion (`yevc lsp`) أساسًا لـYEV Studio.
 - الوثيقة التأسيسية: `docs/YEV_Specification_Draft_0_2_AR.pdf` (مسودة 0.2، 66 صفحة).
+- إضافات الهاتف (وثيقة YEVMOBEXT-001): `std/mobile.yev` و`std/mobile_ui.yev`
+  مكتوبتان بـYEV، وأوامر `yevc mobile init|check|privacy|release|android|ios`،
+  وتطبيق مرجعي `examples/mobile_reference.yev`. الحالة والحدود بصراحة في
+  `docs/MOBILE_EXTENSIONS.md`، والتحقق `python3 scripts/check_mobile.py`.
 - `yevc check|emit-yir|emit-asm <file.yev>` و`yevc build <file.yev> -o <output>` ينتج ملفًا تنفيذيًا ثابتًا x86-64 Linux بمجمّع ورابط YEV، بلا libc ولا أدوات لغة أخرى في مسار البناء (`--linker=cc` مسار انتقالي اختياري).
 
 ## وثائق M0

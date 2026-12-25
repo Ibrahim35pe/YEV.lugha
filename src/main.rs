@@ -10,6 +10,7 @@ mod diag;
 mod fmt;
 mod lexer;
 mod lsp;
+mod mobile_tools;
 mod opt;
 mod parser;
 mod tools;
@@ -653,6 +654,12 @@ fn usage_text() -> String {
          \x20 yevc trace <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc profile <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc debug <file.yev> [--break <fn>] [--all] [-- args...]\n\
+         \x20 yevc mobile init <dir> --name <app name> --id <com.example.app> [--platforms android,ios] [--permission camera=\"reason\"]\n\
+         \x20 yevc mobile check <dir> [--json]\n\
+         \x20 yevc mobile privacy <dir> [--json] [--out <dir>]\n\
+         \x20 yevc mobile release <dir> [--json] [--out <dir>]\n\
+         \x20 yevc mobile android <dir>\n\
+         \x20 yevc mobile ios <dir>\n\
          \x20 yevc lsp\n\
          signing: publish --sign-key (or YEV_SIGNING_KEY_FILE) Ed25519-signs;\n\
          \x20 consumers verify signatures automatically; YEV_REQUIRE_SIGNATURE=1\n\
@@ -749,6 +756,7 @@ fn main() -> ExitCode {
         "inspect" => return cmd_inspect(rest),
         "generate" => return cmd_generate(rest),
         "sign" => return cmd_sign(rest),
+        "mobile" => return mobile_tools::cmd_mobile(rest, VERSION),
         _ => {}
     }
     // Reject flags where a plain positional argument is expected, and
