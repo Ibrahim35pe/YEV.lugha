@@ -171,6 +171,7 @@ impl YirModule {
             "yev_rt_input",
             "yev_rt_env",
             "yev_rt_time_ms",
+            "yev_rt_monotonic_ms",
             "yev_rt_sleep_ms",
             "yev_rt_file_exists",
             "yev_rt_append_file",
@@ -277,6 +278,19 @@ impl YirModule {
             "yev_rt_udp_leave_multicast6",
             "yev_rt_sock_family",
             "yev_rt_rename_file",
+            "yev_rt_io_read_file",
+            "yev_rt_io_write_file",
+            "yev_rt_io_append_file",
+            "yev_rt_io_copy_file",
+            "yev_rt_io_rename",
+            "yev_rt_io_remove",
+            "yev_rt_io_mkdir",
+            "yev_rt_io_rmdir",
+            "yev_rt_io_list_dir",
+            "yev_rt_io_stat",
+            "yev_rt_io_watch_open",
+            "yev_rt_io_watch_next",
+            "yev_rt_io_watch_close",
             "yev_rt_fsync_file",
             "yev_rt_fsync_dir",
             "yev_rt_list_dir",
@@ -1896,7 +1910,7 @@ impl<'a> Lower<'a> {
     /// `select` lowering: poll each channel with `try_recv` in
     /// written order (first ready arm wins; not randomized), sleep
     /// 1ms between polls. A closed-and-drained channel is ready
-    /// with `None`. `timeout(ms)` uses the wall clock (`time_ms`);
+    /// with `None`. `timeout(ms)` uses the monotonic clock (`monotonic_ms`);
     /// `default` fires after the first poll if nothing was ready.
     /// Channel and timeout expressions are evaluated once on entry.
     /// `break`/`continue` inside an arm still target the enclosing
@@ -2020,7 +2034,7 @@ impl<'a> Lower<'a> {
                 SelectArmKind::Timeout(ms) => {
                     let (mt, _) = self.expr(ms, Some(&Type::Int));
                     let now = self.temp(Type::Int);
-                    self.emit(Inst::RtCall(now, "yev_rt_time_ms", vec![], Type::Int));
+                    self.emit(Inst::RtCall(now, "yev_rt_monotonic_ms", vec![], Type::Int));
                     // deadline = now + max(ms, 0)
                     let dl = self.new_local(Type::Int);
                     self.emit(Inst::StoreLocal(dl, now));
@@ -2120,7 +2134,7 @@ impl<'a> Lower<'a> {
         } else {
             if let (Some(dl), Some(timeout_l)) = (deadline_local, &timeout_label) {
                 let now = self.temp(Type::Int);
-                self.emit(Inst::RtCall(now, "yev_rt_time_ms", vec![], Type::Int));
+                self.emit(Inst::RtCall(now, "yev_rt_monotonic_ms", vec![], Type::Int));
                 let deadline = self.temp(Type::Int);
                 self.emit(Inst::LoadLocal(deadline, dl));
                 let expired = self.temp(Type::Bool);
@@ -3548,6 +3562,10 @@ impl<'a> Lower<'a> {
                         "toChar" => Some(Type::Char),
                         "cancel_token" => Some(Type::Named("CancelToken".to_string())),
                         "sleep_cancellable" => Some(Type::Bool),
+                        _ if crate::checker::io_builtin(name).is_some() => {
+                            crate::checker::io_builtin(name)
+                                .map(|(_, ret, _)| crate::checker::net12_ret_type(ret))
+                        }
                         _ => self.checker.fns.get(name).map(|s| {
                             if s.is_async {
                                 crate::checker::task_type_of(&s.ret)
@@ -3752,6 +3770,40 @@ impl<'a> Lower<'a> {
         } else {
             parts
         };
+        // `T::assoc(...)` inside a generic function: the
+        // substitution map holds T's concrete type. It may be a
+        // named type (`P`, `Box$Int`), a builtin scalar
+        // (`Int`, `String`, `Bool`, ...), or a builtin generic
+        // (`List<Int>`, `Option<Int>`): every one has an owner
+        // name for method lookup, and the builtin generics also
+        // record their encoded concrete owner so the method is
+        // lowered for the right element type. (Previously only
+        // `Named` was substituted, so `default::<Int>()` fell
+        // through to the enum path and panicked the compiler.)
+        let subst_parts;
+        let parts = match self.subst.get(&parts[0]).cloned() {
+            Some(ty) if parts.len() == 2 => {
+                let owner = match &ty {
+                    Type::Named(concrete) => concrete.clone(),
+                    other => crate::checker::Checker::type_owner_name(other)
+                        .unwrap_or_else(|| parts[0].clone()),
+                };
+                // Record this instantiation's concrete owner at
+                // the call span, replacing any earlier
+                // monomorphisation of the same generic body:
+                // `default::<List<Int>>()` followed by
+                // `default::<Bool>()` must not reuse the
+                // `List$Int` owner for the Bool call.
+                let concrete = crate::checker::builtin_concrete_owner(&ty)
+                    .unwrap_or_else(|| owner.clone());
+                self.checker
+                    .assoc_instantiations
+                    .insert((span.line, span.col), concrete);
+                subst_parts = vec![owner, parts[1].clone()];
+                &subst_parts
+            }
+            _ => parts,
+        };
         let (owner, variant) = (&parts[0], &parts[1]);
         if args.is_empty() {
             if let Some((ty, value)) = associated_const(owner, variant) {
@@ -3922,14 +3974,32 @@ impl<'a> Lower<'a> {
                     }
                     _ => owner.clone(),
                 };
-                let info = self.checker.enums.get(&concrete_owner).cloned().unwrap();
-                let (tag_idx, payload) = info
+                // Total lowering: a checked program always finds
+                // the enum and variant here; anything else is a
+                // checker-rejected program being lowered for error
+                // recovery, and must not panic the compiler.
+                let Some(info) = self.checker.enums.get(&concrete_owner).cloned() else {
+                    for arg in args {
+                        self.expr(arg, None);
+                    }
+                    let t = self.temp(Type::Error);
+                    self.emit(Inst::ConstInt(t, 0));
+                    return (t, Type::Error);
+                };
+                let Some((tag_idx, payload)) = info
                     .variants
                     .iter()
                     .enumerate()
                     .find(|(_, (n, _))| n == variant)
                     .map(|(i, (_, p))| (i, p.clone()))
-                    .unwrap();
+                else {
+                    for arg in args {
+                        self.expr(arg, None);
+                    }
+                    let t = self.temp(Type::Error);
+                    self.emit(Inst::ConstInt(t, 0));
+                    return (t, Type::Error);
+                };
                 let mut values = Vec::new();
                 for (arg, pty) in args.iter().zip(payload.iter()) {
                     values.push(self.expr(arg, Some(pty)).0);
@@ -5511,9 +5581,14 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::RtCall(t, "yev_rt_input", vec![], Type::Str));
                     return (t, Type::Str);
                 }
-                "time_ms" => {
+                "time_ms" | "monotonic_ms" => {
                     let t = self.temp(Type::Int);
-                    self.emit(Inst::RtCall(t, "yev_rt_time_ms", vec![], Type::Int));
+                    let rt = if name == "time_ms" {
+                        "yev_rt_time_ms"
+                    } else {
+                        "yev_rt_monotonic_ms"
+                    };
+                    self.emit(Inst::RtCall(t, rt, vec![], Type::Int));
                     return (t, Type::Int);
                 }
                 "env" => {
@@ -5723,8 +5798,12 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::RtCall(t, rt, vec![a], ty.clone()));
                     return (t, ty);
                 }
-                _ if crate::checker::net12_builtin(name).is_some() => {
-                    let (kinds, ret, rt) = crate::checker::net12_builtin(name).expect("guarded");
+                _ if crate::checker::net12_builtin(name).is_some()
+                    || crate::checker::io_builtin(name).is_some() =>
+                {
+                    let (kinds, ret, rt) = crate::checker::net12_builtin(name)
+                        .or_else(|| crate::checker::io_builtin(name))
+                        .expect("guarded");
                     let mut arg_temps = Vec::new();
                     for (arg, kind) in args.iter().zip(kinds.chars()) {
                         let at = match kind {
@@ -6196,7 +6275,7 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::BrCond(c, guard_l.clone(), next_l.clone()));
                     self.emit(Inst::Label(guard_l));
                     self.scopes.push(HashMap::new());
-                    self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants);
+                    self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants, borrowed);
                     let (g, _) = self.expr(arm.guard.as_ref().unwrap(), Some(&Type::Bool));
                     self.scopes.pop();
                     self.emit(Inst::BrCond(g, arm_l.clone(), next_l.clone()));
@@ -6204,7 +6283,7 @@ impl<'a> Lower<'a> {
                 (Some(c), None) => self.emit(Inst::BrCond(c, arm_l.clone(), next_l.clone())),
                 (None, Some(guard)) => {
                     self.scopes.push(HashMap::new());
-                    self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants);
+                    self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants, borrowed);
                     let (g, _) = self.expr(guard, Some(&Type::Bool));
                     self.scopes.pop();
                     self.emit(Inst::BrCond(g, arm_l.clone(), next_l.clone()));
@@ -6213,7 +6292,7 @@ impl<'a> Lower<'a> {
             }
             self.emit(Inst::Label(arm_l));
             self.scopes.push(HashMap::new());
-            self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants);
+            self.bind_pattern(&arm.pattern, scrut_t, &scrut_ty, &variants, borrowed);
             let (arm_temp, arm_ty) = match &arm.body {
                 ArmBody::Expr(e) => {
                     let (t, ty) = self.expr(e, result_ty.as_ref());
@@ -6258,13 +6337,24 @@ impl<'a> Lower<'a> {
         scrut_t: Temp,
         scrut_ty: &Type,
         variants: &[(String, Vec<Type>)],
+        borrowed: bool,
     ) {
         let mut binding_types = Vec::new();
         self.pattern_binding_types(pattern, scrut_ty, variants, &mut binding_types);
         let mut locals: HashMap<String, Local> = HashMap::new();
         for (name, ty) in &binding_types {
-            let id = self.new_local(ty.clone());
-            let zero = self.temp(ty.clone());
+            // Borrowed scrutinee: non-Copy payloads bind by
+            // shared reference (checker rule) and are never
+            // dropped here -- the scrutinee's owner drops them.
+            let (local_ty, drop_owned) = if borrowed && !self.checker.is_copy(ty) {
+                (Type::Ref(false, Box::new(ty.clone())), false)
+            } else if borrowed {
+                (ty.clone(), false)
+            } else {
+                (ty.clone(), true)
+            };
+            let id = self.new_local(local_ty.clone());
+            let zero = self.temp(local_ty.clone());
             self.emit(Inst::ConstInt(zero, 0));
             self.emit(Inst::StoreLocal(id, zero));
             locals.insert(name.clone(), id);
@@ -6272,9 +6362,9 @@ impl<'a> Lower<'a> {
                 name.clone(),
                 LocalInfo {
                     id,
-                    ty: ty.clone(),
+                    ty: local_ty,
                     moved: false,
-                    drop_owned: true,
+                    drop_owned,
                 },
             );
         }

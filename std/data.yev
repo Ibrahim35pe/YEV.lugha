@@ -1,0 +1,2118 @@
+// YEV standard library: yev.data / yev.json (spec chapter 20.8,
+// written in YEV).
+//
+// The catalog surface, with the signatures this language can
+// actually give it (generics are monomorphised and checked
+// generically, so encode/decode/validate/serialize are bounded
+// by the DataEncode/DataDecode traits; `@derive(Serialize)` and
+// `@derive(Deserialize)` generate those impls for a struct, enum
+// or plain class -- see docs/closure-data.md):
+//
+//   parseJson(text)            -> Result<Json, String>
+//   stringifyJson(value)       -> Result<String, String>
+//   encode<T>(value)           -> Result<List<Int>, String>  (bytes)
+//   decode<T>(bytes)           -> Result<T, String>
+//   validate<T>(value, schema) -> Result<(), String>
+//   parseCsv(text)             -> Result<List<List<String>>, String>
+//   writeCsv(rows)             -> Result<String, String>
+//   parseXml(text)             -> Result<XmlNode, String>
+//   serialize<T>(value, format)-> Result<String, String>
+//   deserialize<T>(text, format) -> Result<T, String>  (symmetric add)
+//
+// encode/serialize/validate take ownership of the value (the
+// spec writes them by value; a borrowed value cannot yield its
+// non-Copy Option/enum payloads in this language). Clone first
+// when the value is needed afterwards.
+//
+// Extra-field policy (the spec's one normative sentence for this
+// chapter: reject non-conforming data instead of silently
+// dropping fields, with a clear policy for extra fields):
+//   * Typed decoding (@derive(Deserialize), decode, deserialize)
+//     REJECTS unknown fields, missing required fields, wrong
+//     types and duplicate keys. An Option field may be absent or
+//     null; every other field must be present.
+//   * Schema validation rejects extra object fields unless the
+//     schema explicitly opts in with data_schema_extra_allow.
+//   * The encode envelope and exported schemas are likewise
+//     strict: unknown envelope/schema fields are an Err.
+// Nothing in this unit drops, truncates or coerces silently:
+// numbers keep exact integer text, NaN/Infinity cannot be
+// stringified, invalid UTF-8 and NUL bytes are rejected, and
+// untrusted input is bounded by DATA_MAX_BYTES / DATA_MAX_DEPTH
+// (mobile spec 4.5: explicit versioned schemas, size and depth
+// limits, safe handling of untrusted data).
+//
+// Effect / errors / cost / permissions (spec chapter 20 general
+// rule, for every function in this unit): all functions are pure
+// (no I/O, no network, no ambient state), need no permissions,
+// and report failure as Result::Err(String) with a path or line
+// where one exists -- they never panic on bad input. Cost is
+// linear in the input/output size except object key lookup and
+// duplicate checks, which are linear in the number of keys of
+// that object (so a flat object with k keys costs O(k^2) worst
+// case), and schema validation, which is linear in the value
+// size times the schema size along each path.
+
+import "json.yev";
+import "csv.yev";
+import "xml.yev";
+
+// Untrusted-input limits applied by parseJson/parseCsv/parseXml
+// and decode/deserialize. Exceeding them is an Err, never a
+// truncation.
+const DATA_MAX_BYTES: Int = 16777216;
+const DATA_MAX_DEPTH: Int = 200;
+// Current encode-envelope format version.
+const DATA_ENVELOPE_VERSION: Int = 1;
+// Current exported-schema format version.
+const DATA_SCHEMA_FORMAT: Int = 1;
+
+// ---------- Schema ----------
+// A DataSchema is an explicit, versioned description of a data
+// shape: the runtime counterpart of a derived type's shape, and
+// the `schema` argument of validate<T>(value, schema).
+const DATA_ANY: Int = 0;
+const DATA_NULL: Int = 1;
+const DATA_BOOL: Int = 2;
+const DATA_INT: Int = 3;
+const DATA_FLOAT: Int = 4;
+const DATA_STRING: Int = 5;
+const DATA_ARRAY: Int = 6;
+const DATA_OBJECT: Int = 7;
+const DATA_OPTION: Int = 8;
+const DATA_TUPLE: Int = 9;
+const DATA_ENUM: Int = 10;
+// Extra-field policy for object schemas.
+const DATA_EXTRA_REJECT: Int = 0;
+const DATA_EXTRA_ALLOW: Int = 1;
+
+struct DataField {
+    name: String,
+    schema: DataSchema,
+    required: Bool
+}
+struct DataSchema {
+    kind: Int,
+    name: String,
+    version: Int,
+    fields: List<DataField>,
+    items: List<DataSchema>,
+    extra: Int,
+    min_value: Float,
+    max_value: Float,
+    has_min: Bool,
+    has_max: Bool,
+    min_len: Int,
+    max_len: Int,
+    allowed: List<String>
+}
+fn data_schema_blank(kind: Int) -> DataSchema {
+    return DataSchema {
+        kind: kind, name: "", version: 1, fields: [], items: [],
+        extra: DATA_EXTRA_REJECT, min_value: 0.0, max_value: 0.0,
+        has_min: false, has_max: false, min_len: 0 - 1,
+        max_len: 0 - 1, allowed: []
+    };
+}
+fn data_schema_any() -> DataSchema {
+    return data_schema_blank(DATA_ANY);
+}
+fn data_schema_null() -> DataSchema {
+    return data_schema_blank(DATA_NULL);
+}
+fn data_schema_bool() -> DataSchema {
+    return data_schema_blank(DATA_BOOL);
+}
+fn data_schema_int() -> DataSchema {
+    return data_schema_blank(DATA_INT);
+}
+fn data_schema_float() -> DataSchema {
+    return data_schema_blank(DATA_FLOAT);
+}
+fn data_schema_string() -> DataSchema {
+    return data_schema_blank(DATA_STRING);
+}
+fn data_schema_array(item: DataSchema) -> DataSchema {
+    var out = data_schema_blank(DATA_ARRAY);
+    out.items.push(item);
+    return out;
+}
+fn data_schema_option(inner: DataSchema) -> DataSchema {
+    var out = data_schema_blank(DATA_OPTION);
+    out.items.push(inner);
+    return out;
+}
+// Object schema; fields are added with data_schema_field. The
+// name/version identify the schema (mobile spec: explicit
+// versioned schemas); extra fields are rejected by default.
+fn data_schema_object(name: &String, version: Int) -> DataSchema {
+    var out = data_schema_blank(DATA_OBJECT);
+    out.name = name.slice(0, name.len());
+    out.version = version;
+    return out;
+}
+fn data_schema_clone(schema: &DataSchema) -> DataSchema {
+    var out = DataSchema {
+        kind: schema.kind,
+        name: schema.name.slice(0, schema.name.len()),
+        version: schema.version, fields: [], items: [],
+        extra: schema.extra, min_value: schema.min_value,
+        max_value: schema.max_value, has_min: schema.has_min,
+        has_max: schema.has_max, min_len: schema.min_len,
+        max_len: schema.max_len, allowed: []
+    };
+    var i = 0;
+    while i < schema.fields.len() {
+        out.fields.push(DataField {
+            name: schema.fields[i].name.slice(
+                0, schema.fields[i].name.len()),
+            schema: data_schema_clone(&schema.fields[i].schema),
+            required: schema.fields[i].required
+        });
+        i = i + 1;
+    }
+    i = 0;
+    while i < schema.items.len() {
+        out.items.push(data_schema_clone(&schema.items[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < schema.allowed.len() {
+        out.allowed.push(schema.allowed[i].slice(
+            0, schema.allowed[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+// Builder: returns a copy of `schema` with one more field. The
+// input schema is not modified.
+fn data_schema_field(schema: &DataSchema, name: &String,
+                     field_schema: DataSchema, required: Bool)
+                     -> DataSchema {
+    var out = data_schema_clone(schema);
+    out.fields.push(DataField {
+        name: name.slice(0, name.len()), schema: field_schema,
+        required: required
+    });
+    return out;
+}
+// Opt in to allowing (and keeping) extra object fields. Without
+// this, validation rejects them: that is the default policy.
+fn data_schema_extra_allow(schema: &DataSchema) -> DataSchema {
+    var out = data_schema_clone(schema);
+    out.extra = DATA_EXTRA_ALLOW;
+    return out;
+}
+// Numeric range for int/float schemas (inclusive bounds).
+fn data_schema_range(schema: &DataSchema, min_value: Float,
+                     max_value: Float) -> DataSchema {
+    var out = data_schema_clone(schema);
+    out.min_value = min_value;
+    out.max_value = max_value;
+    out.has_min = true;
+    out.has_max = true;
+    return out;
+}
+// Length bounds: codepoints for strings, elements for arrays.
+// A negative bound means unbounded on that side.
+fn data_schema_length(schema: &DataSchema, min_len: Int,
+                      max_len: Int) -> DataSchema {
+    var out = data_schema_clone(schema);
+    out.min_len = min_len;
+    out.max_len = max_len;
+    return out;
+}
+// Allowed values for a string schema (an enum of strings).
+fn data_schema_allowed(schema: &DataSchema,
+                       values: &List<String>) -> DataSchema {
+    var out = data_schema_clone(schema);
+    var i = 0;
+    while i < values.len() {
+        out.allowed.push(values[i].slice(0, values[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn data_kind_name(kind: Int) -> String {
+    if kind == DATA_ANY { return "any"; }
+    if kind == DATA_NULL { return "null"; }
+    if kind == DATA_BOOL { return "bool"; }
+    if kind == DATA_INT { return "int"; }
+    if kind == DATA_FLOAT { return "float"; }
+    if kind == DATA_STRING { return "string"; }
+    if kind == DATA_ARRAY { return "array"; }
+    if kind == DATA_OBJECT { return "object"; }
+    if kind == DATA_OPTION { return "option"; }
+    if kind == DATA_TUPLE { return "tuple"; }
+    if kind == DATA_ENUM { return "enum"; }
+    return "unknown";
+}
+fn data_json_kind_name(j: &Json) -> String {
+    if j.kind == JSON_NULL { return "null"; }
+    if j.kind == JSON_BOOL { return "bool"; }
+    if j.kind == JSON_NUMBER { return "number"; }
+    if j.kind == JSON_STRING { return "string"; }
+    if j.kind == JSON_ARRAY { return "array"; }
+    if j.kind == JSON_OBJECT { return "object"; }
+    return "unknown";
+}
+// A schema must itself be well-formed before it can validate:
+// unknown kinds, duplicate/empty field names, inverted ranges
+// and misplaced constraints are Err, not silently ignored.
+fn data_schema_check(schema: &DataSchema) -> Result<(), String> {
+    if schema.kind < 0 || schema.kind > DATA_ENUM {
+        return Result::Err("schema has unknown kind "
+            + json_int_to_string(schema.kind));
+    }
+    if schema.version < 0 {
+        return Result::Err("schema version must not be negative");
+    }
+    if schema.extra != DATA_EXTRA_REJECT
+        && schema.extra != DATA_EXTRA_ALLOW {
+        return Result::Err("schema has unknown extra-field policy");
+    }
+    if schema.has_min && schema.has_max
+        && schema.min_value > schema.max_value {
+        return Result::Err("schema range is inverted");
+    }
+    if schema.min_len >= 0 && schema.max_len >= 0
+        && schema.min_len > schema.max_len {
+        return Result::Err("schema length bounds are inverted");
+    }
+    if (schema.kind == DATA_ARRAY || schema.kind == DATA_OPTION)
+        && schema.items.len() != 1 {
+        return Result::Err(data_kind_name(schema.kind)
+            + " schema needs exactly one item schema");
+    }
+    if schema.kind != DATA_OBJECT && schema.kind != DATA_TUPLE
+        && schema.kind != DATA_ENUM && schema.fields.len() > 0 {
+        return Result::Err(data_kind_name(schema.kind)
+            + " schema must not declare fields");
+    }
+    if schema.allowed.len() > 0 && schema.kind != DATA_STRING
+        && schema.kind != DATA_ENUM {
+        return Result::Err(
+            "allowed values only apply to string/enum schemas");
+    }
+    var i = 0;
+    while i < schema.fields.len() {
+        if schema.fields[i].name.len() == 0 {
+            return Result::Err("schema field name must not be empty");
+        }
+        var k = i + 1;
+        while k < schema.fields.len() {
+            if schema.fields[k].name == schema.fields[i].name {
+                return Result::Err("duplicate schema field: "
+                    + schema.fields[i].name);
+            }
+            k = k + 1;
+        }
+        match data_schema_check(&schema.fields[i].schema) {
+            Ok(u) => { },
+            Err(e) => { return Result::Err(e); }
+        };
+        i = i + 1;
+    }
+    i = 0;
+    while i < schema.items.len() {
+        match data_schema_check(&schema.items[i]) {
+            Ok(u) => { },
+            Err(e) => { return Result::Err(e); }
+        };
+        i = i + 1;
+    }
+    return Result::Ok(());
+}
+
+// Codepoint count of a valid UTF-8 string (continuation bytes
+// are not counted).
+fn data_codepoint_len(s: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 128 || b >= 192 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn data_check_length(schema: &DataSchema, len: Int, path: &String,
+                     errors: &mut List<String>) -> Unit {
+    if schema.min_len >= 0 && len < schema.min_len {
+        errors.push(path + ": length " + json_int_to_string(len)
+            + " is below the minimum "
+            + json_int_to_string(schema.min_len));
+    }
+    if schema.max_len >= 0 && len > schema.max_len {
+        errors.push(path + ": length " + json_int_to_string(len)
+            + " exceeds the maximum "
+            + json_int_to_string(schema.max_len));
+    }
+}
+fn data_check_range(schema: &DataSchema, value: Float,
+                    path: &String, errors: &mut List<String>)
+                    -> Unit {
+    if schema.has_min && value < schema.min_value {
+        errors.push(path + ": value is below the schema minimum");
+    }
+    if schema.has_max && value > schema.max_value {
+        errors.push(path + ": value exceeds the schema maximum");
+    }
+}
+fn data_validate_into(value: &Json, schema: &DataSchema,
+                      path: &String, errors: &mut List<String>)
+                      -> Unit {
+    if schema.kind == DATA_ANY {
+        return;
+    }
+    if schema.kind == DATA_OPTION {
+        if value.kind == JSON_NULL {
+            return;
+        }
+        data_validate_into(value, &schema.items[0], path, errors);
+        return;
+    }
+    if schema.kind == DATA_NULL {
+        if value.kind != JSON_NULL {
+            errors.push(path + ": expected null, found "
+                + data_json_kind_name(value));
+        }
+        return;
+    }
+    if schema.kind == DATA_BOOL {
+        if value.kind != JSON_BOOL {
+            errors.push(path + ": expected bool, found "
+                + data_json_kind_name(value));
+        }
+        return;
+    }
+    if schema.kind == DATA_INT {
+        match json_as_int(value) {
+            Some(v) => {
+                data_check_range(schema, toFloat(v), path, errors);
+            },
+            None => {
+                if value.kind == JSON_NUMBER
+                    && value.exact.len() > 0 {
+                    // Exact integer outside Int range: still an
+                    // integer; range bounds are Float, so compare
+                    // through the Float view.
+                    data_check_range(schema, value.n, path, errors);
+                } else {
+                    errors.push(path + ": expected int, found "
+                        + data_json_kind_name(value));
+                }
+            }
+        };
+        return;
+    }
+    if schema.kind == DATA_FLOAT {
+        if value.kind != JSON_NUMBER {
+            errors.push(path + ": expected float, found "
+                + data_json_kind_name(value));
+        } else {
+            data_check_range(schema, value.n, path, errors);
+        }
+        return;
+    }
+    if schema.kind == DATA_STRING {
+        if value.kind != JSON_STRING {
+            errors.push(path + ": expected string, found "
+                + data_json_kind_name(value));
+            return;
+        }
+        data_check_length(schema, data_codepoint_len(&value.s),
+            path, errors);
+        if schema.allowed.len() > 0 {
+            var found = false;
+            var i = 0;
+            while i < schema.allowed.len() {
+                if schema.allowed[i] == value.s {
+                    found = true;
+                }
+                i = i + 1;
+            }
+            if !found {
+                errors.push(path + ": string is not an allowed value");
+            }
+        }
+        return;
+    }
+    if schema.kind == DATA_ARRAY {
+        if value.kind != JSON_ARRAY {
+            errors.push(path + ": expected array, found "
+                + data_json_kind_name(value));
+            return;
+        }
+        data_check_length(schema, value.items.len(), path, errors);
+        var i = 0;
+        while i < value.items.len() {
+            data_validate_into(&value.items[i], &schema.items[0],
+                &(path + "[" + json_int_to_string(i) + "]"), errors);
+            i = i + 1;
+        }
+        return;
+    }
+    if schema.kind == DATA_TUPLE {
+        if value.kind != JSON_ARRAY {
+            errors.push(path + ": expected tuple (array), found "
+                + data_json_kind_name(value));
+            return;
+        }
+        if value.items.len() != schema.fields.len() {
+            errors.push(path + ": tuple has "
+                + json_int_to_string(value.items.len())
+                + " elements, schema declares "
+                + json_int_to_string(schema.fields.len()));
+            return;
+        }
+        var i = 0;
+        while i < value.items.len() {
+            data_validate_into(&value.items[i],
+                &schema.fields[i].schema,
+                &(path + "[" + json_int_to_string(i) + "]"), errors);
+            i = i + 1;
+        }
+        return;
+    }
+    if schema.kind == DATA_ENUM {
+        // Unit variant: a string naming a field with no payload
+        // schema distinction is stored in `allowed`; payload
+        // variant: a single-key object {Variant: payload} whose
+        // key is a declared field. Anything else is rejected.
+        if value.kind == JSON_STRING {
+            var found = false;
+            var i = 0;
+            while i < schema.allowed.len() {
+                if schema.allowed[i] == value.s {
+                    found = true;
+                }
+                i = i + 1;
+            }
+            if !found {
+                errors.push(path + ": unknown unit variant: "
+                    + value.s);
+            }
+            return;
+        }
+        if value.kind == JSON_OBJECT && value.keys.len() == 1 {
+            var i = 0;
+            var matched = false;
+            while i < schema.fields.len() {
+                if schema.fields[i].name == value.keys[0] {
+                    matched = true;
+                    data_validate_into(&value.items[0],
+                        &schema.fields[i].schema,
+                        &(path + "." + value.keys[0]), errors);
+                }
+                i = i + 1;
+            }
+            if !matched {
+                errors.push(path + ": unknown variant: "
+                    + value.keys[0]);
+            }
+            return;
+        }
+        errors.push(path
+            + ": expected enum variant, found "
+            + data_json_kind_name(value));
+        return;
+    }
+    // DATA_OBJECT
+    if value.kind != JSON_OBJECT {
+        errors.push(path + ": expected object, found "
+            + data_json_kind_name(value));
+        return;
+    }
+    var i = 0;
+    while i < schema.fields.len() {
+        let at = json_object_index(value, &schema.fields[i].name);
+        if at < 0 {
+            if schema.fields[i].required {
+                errors.push(path + ": missing required field: "
+                    + schema.fields[i].name);
+            }
+        } else {
+            data_validate_into(&value.items[at],
+                &schema.fields[i].schema,
+                &(path + "." + schema.fields[i].name), errors);
+        }
+        i = i + 1;
+    }
+    if schema.extra == DATA_EXTRA_REJECT {
+        var k = 0;
+        while k < value.keys.len() {
+            var known = false;
+            var f = 0;
+            while f < schema.fields.len() {
+                if schema.fields[f].name == value.keys[k] {
+                    known = true;
+                }
+                f = f + 1;
+            }
+            if !known {
+                errors.push(path + ": unexpected extra field: "
+                    + value.keys[k]);
+            }
+            k = k + 1;
+        }
+    }
+}
+// All validation errors (empty list = conforming). Errors carry
+// a JSON-path-like location ($.field[0].nested).
+fn data_validate_all(value: &Json, schema: &DataSchema)
+                     -> List<String> {
+    var errors: List<String> = [];
+    var schema_error = "";
+    match data_schema_check(schema) {
+        Ok(u) => { },
+        Err(e) => { schema_error = e; }
+    };
+    if schema_error.len() > 0 {
+        errors.push("invalid schema: " + schema_error);
+    } else {
+        // Every value, even under `any`, must be representable:
+        // no NaN/Infinity, no invalid UTF-8, no duplicate keys.
+        let serializable = json_check_serializable(value, &"$");
+        if serializable.len() > 0 {
+            errors.push(serializable);
+        } else {
+            data_validate_into(value, schema, &"$", &mut errors);
+        }
+    }
+    return errors;
+}
+// Validate a Json value against a schema. Ok(value) returns the
+// value unchanged (nothing is dropped or coerced); Err lists
+// every violation found.
+fn data_validate(value: &Json, schema: &DataSchema)
+                 -> Result<Json, String> {
+    let errors = data_validate_all(value, schema);
+    if errors.len() > 0 {
+        var message = errors[0].slice(0, errors[0].len());
+        var i = 1;
+        while i < errors.len() {
+            message = message + "; " + errors[i];
+            i = i + 1;
+        }
+        return Result::Err(message);
+    }
+    return Result::Ok(json_clone(value));
+}
+
+// ---------- Schema export / import (explicit, versioned) ----------
+// A schema exports to a strict JSON document and imports back;
+// unknown fields, unknown kinds and wrong types are Err. This is
+// the form to store or send alongside data (mobile spec 4.5).
+fn data_schema_to_json(schema: &DataSchema) -> Json {
+    var out = json_object();
+    json_object_put(&mut out, &"$yev_schema",
+        json_int(DATA_SCHEMA_FORMAT));
+    json_object_put(&mut out, &"kind",
+        json_string(&data_kind_name(schema.kind)));
+    json_object_put(&mut out, &"name", json_string(&schema.name));
+    json_object_put(&mut out, &"version", json_int(schema.version));
+    json_object_put(&mut out, &"extra", json_string(
+        &(if schema.extra == DATA_EXTRA_ALLOW { "allow" }
+          else { "reject" })));
+    if schema.has_min {
+        json_object_put(&mut out, &"min",
+            json_number(schema.min_value));
+    }
+    if schema.has_max {
+        json_object_put(&mut out, &"max",
+            json_number(schema.max_value));
+    }
+    if schema.min_len >= 0 {
+        json_object_put(&mut out, &"min_len",
+            json_int(schema.min_len));
+    }
+    if schema.max_len >= 0 {
+        json_object_put(&mut out, &"max_len",
+            json_int(schema.max_len));
+    }
+    if schema.allowed.len() > 0 {
+        var allowed = json_array();
+        var i = 0;
+        while i < schema.allowed.len() {
+            json_array_push(&mut allowed,
+                json_string(&schema.allowed[i]));
+            i = i + 1;
+        }
+        json_object_put(&mut out, &"allowed", allowed);
+    }
+    if schema.items.len() > 0 {
+        json_object_put(&mut out, &"items",
+            data_schema_to_json(&schema.items[0]));
+    }
+    if schema.fields.len() > 0 {
+        var fields = json_array();
+        var i = 0;
+        while i < schema.fields.len() {
+            var field = json_object();
+            json_object_put(&mut field, &"name",
+                json_string(&schema.fields[i].name));
+            json_object_put(&mut field, &"required",
+                json_bool(schema.fields[i].required));
+            json_object_put(&mut field, &"schema",
+                data_schema_to_json(&schema.fields[i].schema));
+            json_array_push(&mut fields, field);
+            i = i + 1;
+        }
+        json_object_put(&mut out, &"fields", fields);
+    }
+    return out;
+}
+fn data_schema_kind_from_name(name: &String) -> Int {
+    var kind = 0;
+    while kind <= DATA_ENUM {
+        if data_kind_name(kind) == name {
+            return kind;
+        }
+        kind = kind + 1;
+    }
+    return 0 - 1;
+}
+// Strict field read for schema/envelope documents: the object
+// must contain exactly the allowed keys (required ones present),
+// so an unknown field is never silently ignored.
+fn data_strict_keys(value: &Json, allowed: &List<String>,
+                    required: &List<String>, what: &String)
+                    -> Result<(), String> {
+    if value.kind != JSON_OBJECT {
+        return Result::Err(what + " must be an object");
+    }
+    var i = 0;
+    while i < value.keys.len() {
+        var known = false;
+        var k = 0;
+        while k < allowed.len() {
+            if allowed[k] == value.keys[i] {
+                known = true;
+            }
+            k = k + 1;
+        }
+        if !known {
+            return Result::Err(what + " has unexpected field: "
+                + value.keys[i]);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < required.len() {
+        if !json_object_has(value, &required[i]) {
+            return Result::Err(what + " is missing field: "
+                + required[i]);
+        }
+        i = i + 1;
+    }
+    return Result::Ok(());
+}
+fn data_schema_from_json(value: &Json)
+                         -> Result<DataSchema, String> {
+    let allowed: List<String> = ["$yev_schema", "kind", "name",
+        "version", "extra", "min", "max", "min_len", "max_len",
+        "allowed", "items", "fields"];
+    let required: List<String> = ["$yev_schema", "kind"];
+    match data_strict_keys(value, &allowed, &required, &"schema") {
+        Ok(u) => { },
+        Err(e) => { return Result::Err(e); }
+    };
+    match json_object_get_int(value, &"$yev_schema") {
+        Some(v) => {
+            if v != DATA_SCHEMA_FORMAT {
+                return Result::Err(
+                    "unsupported schema format version");
+            }
+        },
+        None => {
+            return Result::Err("schema format must be an integer");
+        }
+    };
+    var kind_name = "";
+    match json_object_get_string(value, &"kind") {
+        Some(v) => { kind_name = v; },
+        None => {
+            return Result::Err("schema kind must be a string");
+        }
+    };
+    let kind = data_schema_kind_from_name(&kind_name);
+    if kind < 0 {
+        return Result::Err("unknown schema kind: " + kind_name);
+    }
+    var out = data_schema_blank(kind);
+    match json_object_get(value, &"name") {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(name) => { out.name = name; },
+                None => {
+                    return Result::Err(
+                        "schema name must be a string");
+                }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"version") {
+        Some(v) => {
+            match json_as_int(&v) {
+                Some(version) => { out.version = version; },
+                None => {
+                    return Result::Err(
+                        "schema version must be an integer");
+                }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"extra") {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(policy) => {
+                    if policy == "reject" {
+                        out.extra = DATA_EXTRA_REJECT;
+                    } else if policy == "allow" {
+                        out.extra = DATA_EXTRA_ALLOW;
+                    } else {
+                        return Result::Err(
+                            "unknown extra-field policy: " + policy);
+                    }
+                },
+                None => {
+                    return Result::Err(
+                        "schema extra must be a string");
+                }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"min") {
+        Some(v) => {
+            match json_as_number(&v) {
+                Some(n) => {
+                    out.min_value = n;
+                    out.has_min = true;
+                },
+                None => {
+                    return Result::Err("schema min must be a number");
+                }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"max") {
+        Some(v) => {
+            match json_as_number(&v) {
+                Some(n) => {
+                    out.max_value = n;
+                    out.has_max = true;
+                },
+                None => {
+                    return Result::Err("schema max must be a number");
+                }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"min_len") {
+        Some(v) => {
+            match json_as_int(&v) {
+                Some(n) => { out.min_len = n; },
+                None => {
+                    return Result::Err(
+                        "schema min_len must be an integer");
+                }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"max_len") {
+        Some(v) => {
+            match json_as_int(&v) {
+                Some(n) => { out.max_len = n; },
+                None => {
+                    return Result::Err(
+                        "schema max_len must be an integer");
+                }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"allowed") {
+        Some(v) => {
+            if v.kind != JSON_ARRAY {
+                return Result::Err(
+                    "schema allowed must be an array");
+            }
+            var i = 0;
+            while i < v.items.len() {
+                match json_as_string(&v.items[i]) {
+                    Some(text) => { out.allowed.push(text); },
+                    None => {
+                        return Result::Err(
+                            "schema allowed must hold strings");
+                    }
+                };
+                i = i + 1;
+            }
+        },
+        None => { }
+    };
+    match json_object_get(value, &"items") {
+        Some(v) => {
+            match data_schema_from_json(&v) {
+                Ok(item) => { out.items.push(item); },
+                Err(e) => { return Result::Err(e); }
+            };
+        },
+        None => { }
+    };
+    match json_object_get(value, &"fields") {
+        Some(v) => {
+            if v.kind != JSON_ARRAY {
+                return Result::Err("schema fields must be an array");
+            }
+            var i = 0;
+            while i < v.items.len() {
+                let field = &v.items[i];
+                let fallowed: List<String> = ["name", "required",
+                    "schema"];
+                match data_strict_keys(field, &fallowed, &fallowed,
+                        &"schema field") {
+                    Ok(u) => { },
+                    Err(e) => { return Result::Err(e); }
+                };
+                var fname = "";
+                match json_object_get_string(field, &"name") {
+                    Some(n) => { fname = n; },
+                    None => {
+                        return Result::Err(
+                            "schema field name must be a string");
+                    }
+                };
+                var freq = false;
+                match json_object_get_bool(field, &"required") {
+                    Some(b) => { freq = b; },
+                    None => {
+                        return Result::Err(
+                            "schema field required must be a bool");
+                    }
+                };
+                match json_object_get(field, &"schema") {
+                    Some(fschema) => {
+                        match data_schema_from_json(&fschema) {
+                            Ok(parsed) => {
+                                out.fields.push(DataField {
+                                    name: fname, schema: parsed,
+                                    required: freq
+                                });
+                            },
+                            Err(e) => {
+                                return Result::Err(e);
+                            }
+                        };
+                    },
+                    None => {
+                        return Result::Err(
+                            "schema field is missing its schema");
+                    }
+                };
+                i = i + 1;
+            }
+        },
+        None => { }
+    };
+    match data_schema_check(&out) {
+        Ok(u) => { },
+        Err(e) => { return Result::Err(e); }
+    };
+    return Result::Ok(out);
+}
+
+// ---------- Typed codec (encode<T> / decode<T>) ----------
+// A type participates by deriving Serialize/Deserialize or by
+// implementing these traits by hand. data_encode consumes the
+// value; data_decode is strict (unknown/missing/wrong-typed
+// fields are Err). data_schema is the type's explicit versioned
+// schema, used by validate and available for export.
+trait DataEncode {
+    fn data_encode(self: Self) -> Result<Json, String>;
+    fn data_encode_name() -> String;
+    fn data_encode_version() -> Int;
+    fn data_encode_schema() -> DataSchema;
+}
+trait DataDecode {
+    fn data_decode(value: &Json) -> Result<Self, String>;
+    fn data_decode_name() -> String;
+    fn data_decode_version() -> Int;
+    fn data_decode_schema() -> DataSchema;
+}
+// Json itself is a codec value (identity, checked).
+impl DataEncode for Json {
+    fn data_encode(self: Self) -> Result<Json, String> {
+        let err = json_check_serializable(&self, &"$");
+        if err.len() > 0 {
+            return Result::Err(err);
+        }
+        return Result::Ok(self);
+    }
+    fn data_encode_name() -> String { return "Json"; }
+    fn data_encode_version() -> Int { return 1; }
+    fn data_encode_schema() -> DataSchema { return data_schema_any(); }
+}
+impl DataDecode for Json {
+    fn data_decode(value: &Json) -> Result<Self, String> {
+        let err = json_check_serializable(value, &"$");
+        if err.len() > 0 {
+            return Result::Err(err);
+        }
+        return Result::Ok(json_clone(value));
+    }
+    fn data_decode_name() -> String { return "Json"; }
+    fn data_decode_version() -> Int { return 1; }
+    fn data_decode_schema() -> DataSchema { return data_schema_any(); }
+}
+// A schema is itself encodable data (its exported form).
+impl DataEncode for DataSchema {
+    fn data_encode(self: Self) -> Result<Json, String> {
+        match data_schema_check(&self) {
+            Ok(u) => { },
+            Err(e) => { return Result::Err(e); }
+        };
+        return Result::Ok(data_schema_to_json(&self));
+    }
+    fn data_encode_name() -> String { return "DataSchema"; }
+    fn data_encode_version() -> Int { return 1; }
+    fn data_encode_schema() -> DataSchema { return data_schema_any(); }
+}
+impl DataDecode for DataSchema {
+    fn data_decode(value: &Json) -> Result<Self, String> {
+        return data_schema_from_json(value);
+    }
+    fn data_decode_name() -> String { return "DataSchema"; }
+    fn data_decode_version() -> Int { return 1; }
+    fn data_decode_schema() -> DataSchema { return data_schema_any(); }
+}
+
+// Primitive encode/decode helpers. These are also the building
+// blocks @derive(Serialize/Deserialize) generates calls to, so
+// derived and hand-written codecs share one strictness policy.
+fn data_encode_int(value: Int) -> Result<Json, String> {
+    return Result::Ok(json_int(value));
+}
+fn data_encode_float(value: Float) -> Result<Json, String> {
+    if json_is_nan(value)
+        || (value != 0.0 && value * 2.0 == value) {
+        return Result::Err("cannot encode NaN or Infinity");
+    }
+    return Result::Ok(json_number(value));
+}
+fn data_encode_bool(value: Bool) -> Result<Json, String> {
+    return Result::Ok(json_bool(value));
+}
+fn data_encode_string(value: String) -> Result<Json, String> {
+    if !json_utf8_valid(&value) {
+        return Result::Err("cannot encode invalid UTF-8 string");
+    }
+    return Result::Ok(json_string(&value));
+}
+fn data_encode_char(value: Char) -> Result<Json, String> {
+    return data_encode_string(to_string(value));
+}
+fn data_decode_int(value: &Json) -> Result<Int, String> {
+    match json_as_int(value) {
+        Some(v) => { return Result::Ok(v); },
+        None => {
+            return Result::Err("expected int, found "
+                + data_json_kind_name(value));
+        }
+    };
+}
+fn data_decode_int_range(value: &Json, lo: Int, hi: Int)
+                         -> Result<Int, String> {
+    match json_as_int(value) {
+        Some(v) => {
+            if v < lo || v > hi {
+                return Result::Err("integer out of range "
+                    + json_int_to_string(lo) + "..="
+                    + json_int_to_string(hi));
+            }
+            return Result::Ok(v);
+        },
+        None => {
+            return Result::Err("expected int, found "
+                + data_json_kind_name(value));
+        }
+    };
+}
+fn data_decode_float(value: &Json) -> Result<Float, String> {
+    match json_as_number(value) {
+        Some(v) => {
+            if json_is_nan(v) || (v != 0.0 && v * 2.0 == v) {
+                return Result::Err("number is NaN or Infinity");
+            }
+            return Result::Ok(v);
+        },
+        None => {
+            return Result::Err("expected float, found "
+                + data_json_kind_name(value));
+        }
+    };
+}
+fn data_decode_bool(value: &Json) -> Result<Bool, String> {
+    match json_as_bool(value) {
+        Some(v) => { return Result::Ok(v); },
+        None => {
+            return Result::Err("expected bool, found "
+                + data_json_kind_name(value));
+        }
+    };
+}
+fn data_decode_string(value: &Json) -> Result<String, String> {
+    match json_as_string(value) {
+        Some(v) => {
+            if !json_utf8_valid(&v) {
+                return Result::Err("string is not valid UTF-8");
+            }
+            return Result::Ok(v);
+        },
+        None => {
+            return Result::Err("expected string, found "
+                + data_json_kind_name(value));
+        }
+    };
+}
+fn data_decode_char(value: &Json) -> Result<Char, String> {
+    match data_decode_string(value) {
+        Ok(text) => {
+            if data_codepoint_len(&text) != 1 {
+                return Result::Err(
+                    "expected a single character string");
+            }
+            // Decode the one codepoint.
+            let b = text.byte_at(0);
+            var cp = b;
+            if b >= 240 {
+                cp = (b - 240) * 262144
+                    + (text.byte_at(1) - 128) * 4096
+                    + (text.byte_at(2) - 128) * 64
+                    + (text.byte_at(3) - 128);
+            } else if b >= 224 {
+                cp = (b - 224) * 4096
+                    + (text.byte_at(1) - 128) * 64
+                    + (text.byte_at(2) - 128);
+            } else if b >= 192 {
+                cp = (b - 192) * 64 + (text.byte_at(1) - 128);
+            }
+            return Result::Ok(toChar(cp));
+        },
+        Err(e) => { return Result::Err(e); }
+    };
+}
+// Object gate for derived decoding: value must be an object
+// whose keys are exactly a subset of `allowed` (extra fields
+// rejected, duplicates rejected); required-field presence is
+// checked per field by data_required_field.
+fn data_object_check(value: &Json, allowed: &List<String>,
+                     type_name: &String) -> Result<(), String> {
+    if value.kind != JSON_OBJECT {
+        return Result::Err(type_name + ": expected object, found "
+            + data_json_kind_name(value));
+    }
+    var i = 0;
+    while i < value.keys.len() {
+        var known = false;
+        var k = 0;
+        while k < allowed.len() {
+            if allowed[k] == value.keys[i] {
+                known = true;
+            }
+            k = k + 1;
+        }
+        if !known {
+            return Result::Err(type_name
+                + ": unexpected extra field: " + value.keys[i]);
+        }
+        var d = i + 1;
+        while d < value.keys.len() {
+            if value.keys[d] == value.keys[i] {
+                return Result::Err(type_name
+                    + ": duplicate field: " + value.keys[i]);
+            }
+            d = d + 1;
+        }
+        i = i + 1;
+    }
+    return Result::Ok(());
+}
+fn data_required_field(value: &Json, name: &String,
+                       type_name: &String)
+                       -> Result<Json, String> {
+    match json_object_get(value, name) {
+        Some(field) => { return Result::Ok(field); },
+        None => {
+            return Result::Err(type_name
+                + ": missing required field: " + name);
+        }
+    };
+}
+// Some(field) when present and non-null; None when absent or
+// null. This is the Option-field policy.
+fn data_optional_field(value: &Json, name: &String)
+                       -> Option<Json> {
+    match json_object_get(value, name) {
+        Some(field) => {
+            if field.kind == JSON_NULL {
+                return Option::None;
+            }
+            return Option::Some(field);
+        },
+        None => { return Option::None; }
+    };
+}
+fn data_array_check(value: &Json, type_name: &String)
+                    -> Result<(), String> {
+    if value.kind != JSON_ARRAY {
+        return Result::Err(type_name + ": expected array, found "
+            + data_json_kind_name(value));
+    }
+    return Result::Ok(());
+}
+fn data_tuple_check(value: &Json, count: Int)
+                    -> Result<(), String> {
+    if value.kind != JSON_ARRAY {
+        return Result::Err("expected tuple (array), found "
+            + data_json_kind_name(value));
+    }
+    if value.items.len() != count {
+        return Result::Err("tuple has "
+            + json_int_to_string(value.items.len())
+            + " elements, expected " + json_int_to_string(count));
+    }
+    return Result::Ok(());
+}
+// Wrap a field decode error with its field name, keeping the
+// innermost reason.
+fn data_field_error(name: &String, error: String) -> String {
+    return "field " + name + ": " + error;
+}
+
+// ---------- Bytes ----------
+fn data_string_to_bytes(text: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        out.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+// Bytes must each be 0..255 and together valid UTF-8; anything
+// else is Err, never a lossy replacement.
+fn data_bytes_to_string(bytes: &List<Int>)
+                        -> Result<String, String> {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Result::Err("byte out of range at index "
+                + json_int_to_string(i));
+        }
+        pieces.push(byte_string(bytes[i]));
+        i = i + 1;
+    }
+    let text = json_join_pieces(pieces);
+    if !json_utf8_valid(&text) {
+        return Result::Err("bytes are not valid UTF-8");
+    }
+    return Result::Ok(text);
+}
+
+// ---------- Catalog: parse / stringify / write ----------
+fn parseJson(text: &String) -> Result<Json, String> {
+    return json_parse_limited(text, DATA_MAX_BYTES,
+        DATA_MAX_DEPTH);
+}
+fn stringifyJson(value: &Json) -> Result<String, String> {
+    return json_stringify_checked(value);
+}
+fn parseCsv(text: &String)
+            -> Result<List<List<String> >, String> {
+    return csv_parse_limited(text, DATA_MAX_BYTES);
+}
+fn writeCsv(rows: &List<List<String> >)
+            -> Result<String, String> {
+    return csv_format(rows);
+}
+fn parseXml(text: &String) -> Result<XmlNode, String> {
+    return xml_parse_limited(text, DATA_MAX_BYTES,
+        DATA_MAX_DEPTH);
+}
+
+// ---------- Catalog: encode / decode (versioned envelope) ----------
+// encode<T>(value): canonical JSON bytes of the envelope
+// {"$yev":1,"type":<name>,"version":<schema version>,"value":...}
+// decode<T>(bytes) verifies the envelope exactly (unknown
+// fields, wrong type, wrong version are Err) and then decodes
+// strictly. Use serialize<T>(value, "json") for plain JSON
+// without the envelope, for interchange with other systems.
+fn encode<T: DataEncode>(value: T) -> Result<List<Int>, String> {
+    let type_name = T::data_encode_name();
+    let version = T::data_encode_version();
+    match value.data_encode() {
+        Ok(encoded) => {
+            var envelope = json_object();
+            json_object_put(&mut envelope, &"$yev",
+                json_int(DATA_ENVELOPE_VERSION));
+            json_object_put(&mut envelope, &"type",
+                json_string(&type_name));
+            json_object_put(&mut envelope, &"version",
+                json_int(version));
+            json_object_put(&mut envelope, &"value", encoded);
+            match json_canonical_checked(&envelope) {
+                Ok(text) => {
+                    return Result::Ok(data_string_to_bytes(&text));
+                },
+                Err(e) => { return Result::Err(e); }
+            };
+        },
+        Err(e) => { return Result::Err(e); }
+    };
+}
+fn decode<T: DataDecode>(bytes: &List<Int>)
+                         -> Result<T, String> {
+    if bytes.len() > DATA_MAX_BYTES {
+        return Result::Err("input larger than the size limit");
+    }
+    var text = "";
+    match data_bytes_to_string(bytes) {
+        Ok(v) => { text = v; },
+        Err(e) => { return Result::Err(e); }
+    };
+    var envelope = json_null();
+    match json_parse_limited(&text, DATA_MAX_BYTES,
+            DATA_MAX_DEPTH) {
+        Ok(v) => { envelope = v; },
+        Err(e) => { return Result::Err(e); }
+    };
+    let allowed: List<String> = ["$yev", "type", "version",
+        "value"];
+    match data_strict_keys(&envelope, &allowed, &allowed,
+            &"envelope") {
+        Ok(u) => { },
+        Err(e) => { return Result::Err(e); }
+    };
+    match json_object_get_int(&envelope, &"$yev") {
+        Some(v) => {
+            if v != DATA_ENVELOPE_VERSION {
+                return Result::Err(
+                    "unsupported envelope version");
+            }
+        },
+        None => {
+            return Result::Err("envelope $yev must be an integer");
+        }
+    };
+    match json_object_get_string(&envelope, &"type") {
+        Some(name) => {
+            if name != T::data_decode_name() {
+                return Result::Err("envelope type is " + name
+                    + ", expected " + T::data_decode_name());
+            }
+        },
+        None => {
+            return Result::Err("envelope type must be a string");
+        }
+    };
+    match json_object_get_int(&envelope, &"version") {
+        Some(v) => {
+            if v != T::data_decode_version() {
+                return Result::Err("envelope schema version is "
+                    + json_int_to_string(v) + ", expected "
+                    + json_int_to_string(
+                        T::data_decode_version()));
+            }
+        },
+        None => {
+            return Result::Err(
+                "envelope version must be an integer");
+        }
+    };
+    match json_object_get(&envelope, &"value") {
+        Some(value) => { return T::data_decode(&value); },
+        None => {
+            return Result::Err("envelope is missing its value");
+        }
+    };
+}
+// validate<T>(value, schema): encode the value and validate the
+// result against the schema. The value is consumed.
+fn validate<T: DataEncode>(value: T, schema: &DataSchema)
+                           -> Result<(), String> {
+    match value.data_encode() {
+        Ok(encoded) => {
+            match data_validate(&encoded, schema) {
+                Ok(v) => { return Result::Ok(()); },
+                Err(e) => { return Result::Err(e); }
+            };
+        },
+        Err(e) => { return Result::Err(e); }
+    };
+}
+
+// ---------- Typed CSV records ----------
+// A CSV table against an object schema: the header row must
+// name exactly the schema fields, in order; every data row must
+// have the same width (ragged rows are rejected here, unlike
+// plain parseCsv which mirrors Python csv); each cell is parsed
+// strictly to its field kind. A required field's cell must be
+// non-empty; an optional field's empty cell is null. Records
+// come back as Json objects, ready for data_decode. Nested
+// (array/object/tuple/enum) field kinds are rejected: CSV cells
+// are scalars, and pretending otherwise would drop structure.
+fn data_csv_cell_to_json(cell: &String, schema: &DataSchema,
+                         where: &String)
+                         -> Result<Json, String> {
+    if schema.kind == DATA_OPTION {
+        if cell.len() == 0 {
+            return Result::Ok(json_null());
+        }
+        return data_csv_cell_to_json(cell, &schema.items[0],
+            where);
+    }
+    if schema.kind == DATA_STRING {
+        var out = json_string(cell);
+        match data_validate(&out, schema) {
+            Ok(v) => { return Result::Ok(v); },
+            Err(e) => {
+                return Result::Err(where + ": " + e);
+            }
+        };
+    }
+    if schema.kind == DATA_BOOL {
+        if cell == "true" {
+            return Result::Ok(json_bool(true));
+        }
+        if cell == "false" {
+            return Result::Ok(json_bool(false));
+        }
+        return Result::Err(where
+            + ": expected true/false, found " + cell);
+    }
+    if schema.kind == DATA_INT {
+        match json_bigint(cell) {
+            Some(v) => {
+                match data_validate(&v, schema) {
+                    Ok(valid) => { return Result::Ok(valid); },
+                    Err(e) => {
+                        return Result::Err(where + ": " + e);
+                    }
+                };
+            },
+            None => {
+                return Result::Err(where
+                    + ": expected integer, found " + cell);
+            }
+        };
+    }
+    if schema.kind == DATA_FLOAT {
+        // Strict JSON-number grammar, so "NaN", "inf", "1,5" and
+        // "" are rejected instead of coerced.
+        match json_parse(cell) {
+            Ok(v) => {
+                if v.kind != JSON_NUMBER {
+                    return Result::Err(where
+                        + ": expected number, found " + cell);
+                }
+                match data_validate(&v, schema) {
+                    Ok(valid) => { return Result::Ok(valid); },
+                    Err(e) => {
+                        return Result::Err(where + ": " + e);
+                    }
+                };
+            },
+            Err(e) => {
+                return Result::Err(where
+                    + ": expected number, found " + cell);
+            }
+        };
+    }
+    if schema.kind == DATA_ANY {
+        return Result::Ok(json_string(cell));
+    }
+    return Result::Err(where + ": CSV cells cannot hold "
+        + data_kind_name(schema.kind) + " values");
+}
+fn data_validate_csv(rows: &List<List<String> >,
+                     schema: &DataSchema)
+                     -> Result<List<Json>, String> {
+    match data_schema_check(schema) {
+        Ok(u) => { },
+        Err(e) => { return Result::Err("invalid schema: " + e); }
+    };
+    if schema.kind != DATA_OBJECT {
+        return Result::Err(
+            "CSV schema must be an object schema");
+    }
+    if rows.len() == 0 {
+        return Result::Err("CSV table has no header row");
+    }
+    if rows[0].len() != schema.fields.len() {
+        return Result::Err("CSV header has "
+            + json_int_to_string(rows[0].len())
+            + " columns, schema declares "
+            + json_int_to_string(schema.fields.len()));
+    }
+    var c = 0;
+    while c < schema.fields.len() {
+        if rows[0][c] != schema.fields[c].name {
+            return Result::Err("CSV header column "
+                + json_int_to_string(c) + " is " + rows[0][c]
+                + ", schema declares "
+                + schema.fields[c].name);
+        }
+        c = c + 1;
+    }
+    var records: List<Json> = [];
+    var r = 1;
+    while r < rows.len() {
+        if rows[r].len() != schema.fields.len() {
+            return Result::Err("CSV row "
+                + json_int_to_string(r) + " has "
+                + json_int_to_string(rows[r].len())
+                + " fields, expected "
+                + json_int_to_string(schema.fields.len()));
+        }
+        var record = json_object();
+        c = 0;
+        while c < schema.fields.len() {
+            let cell = &rows[r][c];
+            let field = &schema.fields[c];
+            if cell.len() == 0 && field.required
+                && field.schema.kind != DATA_STRING
+                && field.schema.kind != DATA_ANY {
+                return Result::Err("CSV row "
+                    + json_int_to_string(r) + " field "
+                    + field.name + " is required but empty");
+            }
+            match data_csv_cell_to_json(cell, &field.schema,
+                    &("CSV row " + json_int_to_string(r)
+                        + " field " + field.name)) {
+                Ok(v) => {
+                    json_object_put(&mut record, &field.name, v);
+                },
+                Err(e) => { return Result::Err(e); }
+            };
+            c = c + 1;
+        }
+        records.push(record);
+        r = r + 1;
+    }
+    return Result::Ok(records);
+}
+// Inverse: records (Json objects) validated against the schema,
+// then written as header + rows. Null becomes an empty cell
+// (only valid for optional fields, which validation enforces);
+// nested values are rejected by the cell writer.
+fn data_csv_cell_from_json(value: &Json, schema: &DataSchema,
+                           where: &String)
+                           -> Result<String, String> {
+    if value.kind == JSON_NULL {
+        return Result::Ok("");
+    } else if value.kind == JSON_STRING {
+        return Result::Ok(value.s.slice(0, value.s.len()));
+    } else if value.kind == JSON_BOOL {
+        return Result::Ok(if value.b { "true" } else { "false" });
+    } else if value.kind == JSON_NUMBER {
+        match json_stringify_checked(value) {
+            Ok(text) => { return Result::Ok(text); },
+            Err(e) => {
+                return Result::Err(where + ": " + e);
+            }
+        };
+    }
+    return Result::Err(where + ": CSV cells cannot hold "
+        + data_json_kind_name(value) + " values");
+}
+fn data_write_csv_records(records: &List<Json>,
+                          schema: &DataSchema)
+                          -> Result<String, String> {
+    match data_schema_check(schema) {
+        Ok(u) => { },
+        Err(e) => { return Result::Err("invalid schema: " + e); }
+    };
+    if schema.kind != DATA_OBJECT {
+        return Result::Err(
+            "CSV schema must be an object schema");
+    }
+    var rows: List<List<String> > = [];
+    var header: List<String> = [];
+    var c = 0;
+    while c < schema.fields.len() {
+        header.push(schema.fields[c].name.slice(
+            0, schema.fields[c].name.len()));
+        c = c + 1;
+    }
+    rows.push(header);
+    var r = 0;
+    while r < records.len() {
+        match data_validate(&records[r], schema) {
+            Ok(v) => { },
+            Err(e) => {
+                return Result::Err("record "
+                    + json_int_to_string(r) + ": " + e);
+            }
+        };
+        var row: List<String> = [];
+        c = 0;
+        while c < schema.fields.len() {
+            let field = &schema.fields[c];
+            var cell = "";
+            match json_object_get(&records[r], &field.name) {
+                Some(v) => {
+                    match data_csv_cell_from_json(&v,
+                            &field.schema,
+                            &("record " + json_int_to_string(r)
+                                + " field " + field.name)) {
+                        Ok(text) => { cell = text; },
+                        Err(e) => {
+                            return Result::Err(e);
+                        }
+                    };
+                },
+                None => { cell = ""; }
+            };
+            row.push(cell);
+            c = c + 1;
+        }
+        rows.push(row);
+        r = r + 1;
+    }
+    return csv_format(&rows);
+}
+
+// ---------- Typed XML mapping ----------
+// serialize(..., "xml") uses an explicit typed mapping so the
+// round trip is lossless (a bare element-per-field mapping
+// cannot tell the string "42" from the number 42, or an empty
+// array from a missing one):
+//   null   <value type="null"/>
+//   bool   <value type="bool">true</value>
+//   int    <value type="int">42</value>     (exact digits)
+//   float  <value type="float">4.5</value>
+//   string <value type="string">text</value>
+//   array  <value type="array"><item>VALUE</item>...</value>
+//   object <value type="object">
+//            <field name="k">VALUE</field>...</value>
+// Decoding is strict: unknown type tags, extra attributes,
+// duplicate fields, stray text and malformed scalars are Err.
+// Strings holding XML-1.0-forbidden control characters cannot
+// be represented and are rejected on encode, not stripped.
+fn data_xml_text_ok(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn data_json_to_xml(value: &Json) -> Result<XmlNode, String> {
+    let err = json_check_serializable(value, &"$");
+    if err.len() > 0 {
+        return Result::Err(err);
+    }
+    return data_json_to_xml_inner(value);
+}
+fn data_json_to_xml_inner(value: &Json)
+                          -> Result<XmlNode, String> {
+    var node = xml_element(&"value");
+    if value.kind == JSON_NULL {
+        xml_set_attr(&mut node, &"type", &"null");
+        return Result::Ok(node);
+    } else if value.kind == JSON_BOOL {
+        xml_set_attr(&mut node, &"type", &"bool");
+        xml_append_child(&mut node, xml_text_node(
+            &(if value.b { "true" } else { "false" })));
+        return Result::Ok(node);
+    } else if value.kind == JSON_NUMBER {
+        if value.exact.len() > 0 {
+            xml_set_attr(&mut node, &"type", &"int");
+            xml_append_child(&mut node,
+                xml_text_node(&value.exact));
+        } else {
+            xml_set_attr(&mut node, &"type", &"float");
+            xml_append_child(&mut node, xml_text_node(
+                &json_float_to_string(value.n)));
+        }
+        return Result::Ok(node);
+    } else if value.kind == JSON_STRING {
+        if !data_xml_text_ok(&value.s) {
+            return Result::Err(
+                "string holds a character XML cannot represent");
+        }
+        xml_set_attr(&mut node, &"type", &"string");
+        if value.s.len() > 0 {
+            xml_append_child(&mut node, xml_text_node(&value.s));
+        }
+        return Result::Ok(node);
+    } else if value.kind == JSON_ARRAY {
+        xml_set_attr(&mut node, &"type", &"array");
+        var i = 0;
+        while i < value.items.len() {
+            match data_json_to_xml_inner(&value.items[i]) {
+                Ok(child) => {
+                    var item = xml_element(&"item");
+                    xml_append_child(&mut item, child);
+                    xml_append_child(&mut node, item);
+                },
+                Err(e) => { return Result::Err(e); }
+            };
+            i = i + 1;
+        }
+        return Result::Ok(node);
+    } else {
+    xml_set_attr(&mut node, &"type", &"object");
+    var i = 0;
+    while i < value.keys.len() {
+        if !data_xml_text_ok(&value.keys[i]) {
+            return Result::Err(
+                "object key holds a character XML cannot "
+                + "represent");
+        }
+        match data_json_to_xml_inner(&value.items[i]) {
+            Ok(child) => {
+                var field = xml_element(&"field");
+                xml_set_attr(&mut field, &"name", &value.keys[i]);
+                xml_append_child(&mut field, child);
+                xml_append_child(&mut node, field);
+            },
+            Err(e) => { return Result::Err(e); }
+        };
+        i = i + 1;
+    }
+    return Result::Ok(node);
+    }
+}
+// Element children only; whitespace-only text between elements
+// (pretty-printing) is ignored, any other stray text is Err.
+fn data_xml_element_children(node: &XmlNode)
+                             -> Result<List<XmlNode>, String> {
+    var out: List<XmlNode> = [];
+    var i = 0;
+    while i < node.children.len() {
+        let child = &node.children[i];
+        if child.kind == XML_ELEMENT {
+            out.push(xml_clone(child));
+        } else if child.kind == XML_TEXT
+            || child.kind == XML_CDATA {
+            var k = 0;
+            while k < child.text.len() {
+                let b = child.text.byte_at(k);
+                if b != 32 && b != 9 && b != 10 && b != 13 {
+                    return Result::Err(
+                        "unexpected text inside <"
+                        + node.name + ">");
+                }
+                k = k + 1;
+            }
+        } else {
+            return Result::Err("unexpected comment or "
+                + "processing instruction inside <"
+                + node.name + ">");
+        }
+        i = i + 1;
+    }
+    return Result::Ok(out);
+}
+fn data_xml_scalar_text(node: &XmlNode)
+                        -> Result<String, String> {
+    var out = "";
+    var i = 0;
+    while i < node.children.len() {
+        let child = &node.children[i];
+        if child.kind == XML_TEXT || child.kind == XML_CDATA {
+            out = out + child.text;
+        } else {
+            return Result::Err(
+                "scalar <value> must hold only text");
+        }
+        i = i + 1;
+    }
+    return Result::Ok(out);
+}
+fn data_xml_to_json(node: &XmlNode) -> Result<Json, String> {
+    if node.kind != XML_ELEMENT || node.name != "value" {
+        return Result::Err("expected a <value> element");
+    }
+    if node.attr_keys.len() != 1
+        || node.attr_keys[0] != "type" {
+        return Result::Err(
+            "<value> must carry exactly one type attribute");
+    }
+    let tag = &node.attr_values[0];
+    if tag == "null" {
+        if node.children.len() > 0 {
+            return Result::Err("null <value> must be empty");
+        }
+        return Result::Ok(json_null());
+    }
+    if tag == "bool" || tag == "int" || tag == "float"
+        || tag == "string" {
+        var text = "";
+        match data_xml_scalar_text(node) {
+            Ok(v) => { text = v; },
+            Err(e) => { return Result::Err(e); }
+        };
+        if tag == "string" {
+            return Result::Ok(json_string(&text));
+        }
+        if tag == "bool" {
+            if text == "true" {
+                return Result::Ok(json_bool(true));
+            }
+            if text == "false" {
+                return Result::Ok(json_bool(false));
+            }
+            return Result::Err("malformed bool value: " + text);
+        }
+        if tag == "int" {
+            match json_bigint(&text) {
+                Some(v) => { return Result::Ok(v); },
+                None => {
+                    return Result::Err(
+                        "malformed int value: " + text);
+                }
+            };
+        }
+        match json_parse(&text) {
+            Ok(v) => {
+                if v.kind != JSON_NUMBER {
+                    return Result::Err(
+                        "malformed float value: " + text);
+                }
+                // The tag declares a float, so integer-looking
+                // text ("1" for 1.0) is a float, not an int.
+                return Result::Ok(json_number(v.n));
+            },
+            Err(e) => {
+                return Result::Err(
+                    "malformed float value: " + text);
+            }
+        };
+    }
+    if tag == "array" {
+        var children: List<XmlNode> = [];
+        match data_xml_element_children(node) {
+            Ok(v) => { children = v; },
+            Err(e) => { return Result::Err(e); }
+        };
+        var out = json_array();
+        var i = 0;
+        while i < children.len() {
+            if children[i].name != "item"
+                || children[i].attr_keys.len() > 0 {
+                return Result::Err(
+                    "array <value> may only hold <item> elements");
+            }
+            var inner: List<XmlNode> = [];
+            match data_xml_element_children(&children[i]) {
+                Ok(v) => { inner = v; },
+                Err(e) => { return Result::Err(e); }
+            };
+            if inner.len() != 1 {
+                return Result::Err(
+                    "<item> must hold exactly one <value>");
+            }
+            match data_xml_to_json(&inner[0]) {
+                Ok(v) => { json_array_push(&mut out, v); },
+                Err(e) => { return Result::Err(e); }
+            };
+            i = i + 1;
+        }
+        return Result::Ok(out);
+    }
+    if tag == "object" {
+        var children: List<XmlNode> = [];
+        match data_xml_element_children(node) {
+            Ok(v) => { children = v; },
+            Err(e) => { return Result::Err(e); }
+        };
+        var out = json_object();
+        var i = 0;
+        while i < children.len() {
+            if children[i].name != "field"
+                || children[i].attr_keys.len() != 1
+                || children[i].attr_keys[0] != "name" {
+                return Result::Err("object <value> may only "
+                    + "hold <field name=\"...\"> elements");
+            }
+            let name = &children[i].attr_values[0];
+            if json_object_has(&out, name) {
+                return Result::Err("duplicate field: " + name);
+            }
+            var inner: List<XmlNode> = [];
+            match data_xml_element_children(&children[i]) {
+                Ok(v) => { inner = v; },
+                Err(e) => { return Result::Err(e); }
+            };
+            if inner.len() != 1 {
+                return Result::Err(
+                    "<field> must hold exactly one <value>");
+            }
+            match data_xml_to_json(&inner[0]) {
+                Ok(v) => {
+                    json_object_put(&mut out, name, v);
+                },
+                Err(e) => { return Result::Err(e); }
+            };
+            i = i + 1;
+        }
+        return Result::Ok(out);
+    }
+    return Result::Err("unknown <value> type: " + tag);
+}
+
+// ---------- Catalog: serialize / deserialize ----------
+// Formats: "json" (plain checked JSON, no envelope), "csv"
+// (the encoded value must be an array of arrays of scalars --
+// strings, numbers, bools; null and nested values are rejected
+// because a cell cannot represent them without loss; decoding
+// yields rows of strings, so the target type must be shaped
+// accordingly), and "xml" (the typed mapping above). Any other
+// format name is Err. deserialize is the symmetric addition.
+fn data_json_to_csv_rows(value: &Json)
+                         -> Result<List<List<String> >, String> {
+    if value.kind != JSON_ARRAY {
+        return Result::Err("csv format needs an array of rows, "
+            + "found " + data_json_kind_name(value));
+    }
+    var rows: List<List<String> > = [];
+    var r = 0;
+    while r < value.items.len() {
+        let row_value = &value.items[r];
+        if row_value.kind != JSON_ARRAY {
+            return Result::Err("csv row "
+                + json_int_to_string(r) + " is not an array");
+        }
+        if row_value.items.len() == 0 {
+            return Result::Err("csv row "
+                + json_int_to_string(r) + " has no fields");
+        }
+        var row: List<String> = [];
+        var c = 0;
+        while c < row_value.items.len() {
+            let cell = &row_value.items[c];
+            if cell.kind == JSON_STRING {
+                row.push(cell.s.slice(0, cell.s.len()));
+            } else if cell.kind == JSON_BOOL {
+                row.push(if cell.b { "true" } else { "false" });
+            } else if cell.kind == JSON_NUMBER {
+                match json_stringify_checked(cell) {
+                    Ok(text) => { row.push(text); },
+                    Err(e) => { return Result::Err(e); }
+                };
+            } else {
+                return Result::Err("csv cell at row "
+                    + json_int_to_string(r) + " column "
+                    + json_int_to_string(c) + " is "
+                    + data_json_kind_name(cell)
+                    + ", which a CSV cell cannot represent");
+            }
+            c = c + 1;
+        }
+        rows.push(row);
+        r = r + 1;
+    }
+    return Result::Ok(rows);
+}
+fn serialize<T: DataEncode>(value: T, format: &String)
+                            -> Result<String, String> {
+    if format != "json" && format != "csv" && format != "xml" {
+        return Result::Err("unknown format: " + format
+            + " (expected json, csv or xml)");
+    }
+    var encoded = json_null();
+    match value.data_encode() {
+        Ok(v) => { encoded = v; },
+        Err(e) => { return Result::Err(e); }
+    };
+    if format == "json" {
+        return json_stringify_checked(&encoded);
+    }
+    if format == "csv" {
+        match data_json_to_csv_rows(&encoded) {
+            Ok(rows) => { return csv_format(&rows); },
+            Err(e) => { return Result::Err(e); }
+        };
+    }
+    match data_json_to_xml(&encoded) {
+        Ok(node) => {
+            return Result::Ok(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + xml_serialize(&node));
+        },
+        Err(e) => { return Result::Err(e); }
+    };
+}
+fn deserialize<T: DataDecode>(text: &String, format: &String)
+                              -> Result<T, String> {
+    if text.len() > DATA_MAX_BYTES {
+        return Result::Err("input larger than the size limit");
+    }
+    if format == "json" {
+        match parseJson(text) {
+            Ok(v) => { return T::data_decode(&v); },
+            Err(e) => { return Result::Err(e); }
+        };
+    }
+    if format == "csv" {
+        match parseCsv(text) {
+            Ok(rows) => {
+                var outer = json_array();
+                var r = 0;
+                while r < rows.len() {
+                    var row = json_array();
+                    var c = 0;
+                    while c < rows[r].len() {
+                        json_array_push(&mut row,
+                            json_string(&rows[r][c]));
+                        c = c + 1;
+                    }
+                    json_array_push(&mut outer, row);
+                    r = r + 1;
+                }
+                return T::data_decode(&outer);
+            },
+            Err(e) => { return Result::Err(e); }
+        };
+    }
+    if format == "xml" {
+        match parseXml(text) {
+            Ok(node) => {
+                match data_xml_to_json(&node) {
+                    Ok(v) => { return T::data_decode(&v); },
+                    Err(e) => { return Result::Err(e); }
+                };
+            },
+            Err(e) => { return Result::Err(e); }
+        };
+    }
+    return Result::Err("unknown format: " + format
+        + " (expected json, csv or xml)");
+}
+
+// ---------- Width helpers (derive building blocks) ----------
+fn data_encode_uint64(value: UInt64) -> Result<Json, String> {
+    match json_bigint(&to_string(value)) {
+        Some(v) => { return Result::Ok(v); },
+        None => {
+            return Result::Err("cannot encode UInt64 value");
+        }
+    };
+}
+fn data_decode_uint64(value: &Json) -> Result<UInt64, String> {
+    var text = "";
+    if value.kind == JSON_NUMBER && value.exact.len() > 0 {
+        text = value.exact.slice(0, value.exact.len());
+    } else {
+        match json_as_int(value) {
+            Some(v) => {
+                if v < 0 {
+                    return Result::Err(
+                        "expected UInt64, found negative integer");
+                }
+                return Result::Ok(toUInt64(v));
+            },
+            None => {
+                return Result::Err("expected UInt64, found "
+                    + data_json_kind_name(value));
+            }
+        };
+    }
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        return Result::Err(
+            "expected UInt64, found negative integer");
+    }
+    var out: UInt64 = 0u64;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        // Overflow guard: out*10+digit must stay <= 2^64-1.
+        if out > (18446744073709551615u64 - toUInt64(digit))
+            / 10u64 {
+            return Result::Err("integer exceeds UInt64 range");
+        }
+        out = out * 10u64 + toUInt64(digit);
+        i = i + 1;
+    }
+    return Result::Ok(out);
+}
+fn data_decode_float32(value: &Json) -> Result<Float32, String> {
+    match data_decode_float(value) {
+        Ok(v) => {
+            let narrowed = toFloat32(v);
+            let widened = toFloat(narrowed);
+            if json_is_nan(widened)
+                || (widened != 0.0 && widened * 2.0 == widened) {
+                return Result::Err(
+                    "number exceeds Float32 range");
+            }
+            return Result::Ok(narrowed);
+        },
+        Err(e) => { return Result::Err(e); }
+    };
+}
+// Tuple/enum schema builders used by derived schemas.
+fn data_schema_tuple() -> DataSchema {
+    return data_schema_blank(DATA_TUPLE);
+}
+fn data_schema_enum(name: &String, version: Int) -> DataSchema {
+    var out = data_schema_blank(DATA_ENUM);
+    out.name = name.slice(0, name.len());
+    out.version = version;
+    return out;
+}
+fn data_schema_unit_variant(schema: &DataSchema, name: &String)
+                            -> DataSchema {
+    var out = data_schema_clone(schema);
+    out.allowed.push(name.slice(0, name.len()));
+    return out;
+}
+fn data_schema_variant(schema: &DataSchema, name: &String,
+                       payload: DataSchema) -> DataSchema {
+    var out = data_schema_clone(schema);
+    out.fields.push(DataField {
+        name: name.slice(0, name.len()), schema: payload,
+        required: true
+    });
+    return out;
+}
+fn data_decode_unit(value: &Json) -> Result<(), String> {
+    if value.kind != JSON_NULL {
+        return Result::Err("expected null, found "
+            + data_json_kind_name(value));
+    }
+    return Result::Ok(());
+}
+// Generic Ok/Err constructors for derived code, where the
+// expected Result type does not propagate into a nested block.
+fn data_ok<T>(value: T) -> Result<T, String> {
+    return Result::Ok(value);
+}
+fn data_err<T>(error: String) -> Result<T, String> {
+    return Result::Err(error);
+}
+fn data_json_array_reversed(value: Json) -> Json {
+    var out = json_array();
+    var i = value.items.len();
+    while i > 0 {
+        i = i - 1;
+        json_array_push(&mut out, json_clone(&value.items[i]));
+    }
+    return out;
+}

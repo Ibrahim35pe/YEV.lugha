@@ -1,0 +1,1305 @@
+// YEV standard library: yev.core (written in YEV, spec 20.1).
+//
+// The catalogue (spec Draft 0.2, ch20.1) is eight operations:
+//   typeOf(value: Any) -> TypeInfo
+//   clone<T>(value: T) -> T          (deep-copyable types)
+//   drop<T>(value: Owned<T>) -> Unit
+//   assert(condition: Bool, message: String?) -> Unit
+//   panic(message: String) -> Never  (language builtin, below)
+//   identity<T>(value: T) -> T
+//   swap<T>(left: Ref<T>, right: Ref<T>) -> Unit
+//   default<T: Default>() -> T
+// Chapter 20 states its signatures are preliminary and must be
+// pinned down before 1.0; this file is that pinning for 20.1,
+// in the language as it exists (see docs/closure-core.md for
+// the requirement-by-requirement evidence):
+//
+//   * `panic` is a compiler builtin, not redefined here:
+//     `panic(&message) -> Never` prints `yev panic: <message>`
+//     to stderr and exits 101 (spec 12.4: last resort for an
+//     unrecoverable programming defect, with a diagnostic).
+//     The message is borrowed (`&String`), as everywhere in
+//     YEV; `Never` is a real type and coerces to any type.
+//   * `clone` borrows: `clone<T: Clone>(value: &T) -> T`.
+//     The catalogued by-value form would consume the original
+//     to copy it, which defeats the purpose; the receiver of
+//     the `Clone` trait method is likewise `&Self`, matching
+//     `@derive(Clone)`. A type with an inherent
+//     `clone(self: &Self) -> Self` (derived or manual)
+//     satisfies the `Clone` bound structurally.
+//   * `assert`'s optional message is a defaulted parameter:
+//     `assert(cond)` and `assert(cond, "why")` both work.
+//     `assert_opt(cond, Option<String>)` is the literal
+//     `String?` form. Assertions are always enabled; there is
+//     no release-mode stripping switch in the language.
+//   * `Ref<T>` is a mutable reference cell (a heap struct
+//     with a public `value` field): two names for one cell
+//     alias, and `swap(&mut left, &mut right)` exchanges
+//     the cells' values (the catalogued `Ref<T>` parameters
+//     pinned as mutable borrows: by-value would move a
+//     `Ref<String>` cell instead of referencing it).
+//     Swapping a cell with itself through two aliases is a
+//     no-op; `swap(&mut a, &mut a)` is a borrow error. YEV
+//     borrows of scalar values are copies, so there is no
+//     `swap(&mut x, &mut y)` for plain `Int` variables;
+//     `swapped(a, b) -> (T, T)` covers that case by value.
+//     `swap` needs `T: Clone` (values are cloned through the
+//     cells; the replaced values are dropped by assignment
+//     semantics of the field store -- in this runtime the old
+//     heap value is leaked, never double-freed).
+//   * `Owned<T>` is an exclusive-ownership wrapper cell;
+//     `drop` consumes it, and use after `drop` is a compile
+//     error (E201), as is use after any move. `drop_value`
+//     consumes a plain owned value the same way.
+//   * `Any` is a safe tagged box (spec 7.1) for the core
+//     value kinds -- unit, Bool, Int, Float, Char, String,
+//     List<Any>, and a string-keyed map of Any -- built only
+//     through the `any_*` constructors and read only through
+//     checked `any_as_*` accessors returning `Option`.
+//     `typeOf` reports its `TypeInfo`. There is no implicit
+//     conversion to or from `Any`, and no unchecked cast.
+//   * `Dynamic` wraps an `Any` whose kind must be checked
+//     before use (spec 7.1: "Dynamic requires a check"):
+//     every accessor returns `Option`, never a guess.
+//   * `TypeInfo` is plain data (name, kind, field/variant
+//     counts, Copy-ness). Compile-time reflection
+//     (`type_name!(T)`, `field_names!(T)`, ...) feeds it via
+//     `type_info_struct` / `type_info_enum` /
+//     `type_info_class`; no runtime metadata is forced into
+//     a program that does not ask for it (spec 14.3, mobile
+//     4.5: limited, safe, reducible reflection).
+//   * `Default` is a trait with `fn default() -> Self`.
+//     A type with an inherent `default() -> Self` (from
+//     `@derive(Default)` or manual) satisfies the bound
+//     structurally, like `Clone` above.
+//
+// Every function below states its effect, errors, approximate
+// cost and permission requirements (ch20 general rule).
+// Permissions are none throughout: pure computation, no I/O,
+// no system access, except `assert`/`assert_opt` on failure,
+// which panic (stderr diagnostic + exit 101) by design.
+
+// ---------- Clone / Default traits ----------
+
+// Clone: explicit copy for deep-copyable types (20.1).
+// Contract: the result is independent of the original --
+// mutating one (through its fields, elements or cells) never
+// changes the other. Implementors must keep that promise;
+// the library trusts it, as Rust's Clone does.
+// Errors/cost are the implementation's; permissions: none.
+trait Clone {
+    fn clone(self: &Self) -> Self;
+}
+
+// Default: a type's default value (20.1).
+// Contract: `default()` is the type's neutral value (zero,
+// empty, None, or the derived field-wise default); two calls
+// give independent values. Errors: none by contract.
+// Cost: the implementation's. Permissions: none.
+trait Default {
+    fn default() -> Self;
+}
+
+// Scalar Clone/Default impls. Cost O(1), errors none.
+// Float clone preserves -0.0 and NaN bit-for-bit in value
+// terms (a plain copy, no arithmetic); Float32 likewise via
+// multiplication by 1.0, which preserves -0.0 and NaN.
+impl Clone for Bool {
+    fn clone(self: &Self) -> Self {
+        let x: Bool = self;
+        return x;
+    }
+}
+
+impl Default for Bool {
+    fn default() -> Self {
+        return false;
+    }
+}
+
+impl Clone for Int {
+    fn clone(self: &Self) -> Self {
+        let x: Int = self;
+        return x;
+    }
+}
+
+impl Default for Int {
+    fn default() -> Self {
+        return 0;
+    }
+}
+
+impl Clone for Int8 {
+    fn clone(self: &Self) -> Self {
+        return self + 0i8;
+    }
+}
+
+impl Default for Int8 {
+    fn default() -> Self {
+        return 0i8;
+    }
+}
+
+impl Clone for Int16 {
+    fn clone(self: &Self) -> Self {
+        return self + 0i16;
+    }
+}
+
+impl Default for Int16 {
+    fn default() -> Self {
+        return 0i16;
+    }
+}
+
+impl Clone for Int32 {
+    fn clone(self: &Self) -> Self {
+        return self + 0i32;
+    }
+}
+
+impl Default for Int32 {
+    fn default() -> Self {
+        return 0i32;
+    }
+}
+
+impl Clone for Byte {
+    fn clone(self: &Self) -> Self {
+        return self + 0u8;
+    }
+}
+
+impl Default for Byte {
+    fn default() -> Self {
+        return 0u8;
+    }
+}
+
+impl Clone for UInt16 {
+    fn clone(self: &Self) -> Self {
+        return self + 0u16;
+    }
+}
+
+impl Default for UInt16 {
+    fn default() -> Self {
+        return 0u16;
+    }
+}
+
+impl Clone for UInt32 {
+    fn clone(self: &Self) -> Self {
+        return self + 0u32;
+    }
+}
+
+impl Default for UInt32 {
+    fn default() -> Self {
+        return 0u32;
+    }
+}
+
+impl Clone for UInt64 {
+    fn clone(self: &Self) -> Self {
+        return self + 0u64;
+    }
+}
+
+impl Default for UInt64 {
+    fn default() -> Self {
+        return 0u64;
+    }
+}
+
+impl Clone for Float {
+    fn clone(self: &Self) -> Self {
+        let x: Float = self;
+        return x;
+    }
+}
+
+impl Default for Float {
+    fn default() -> Self {
+        return 0.0;
+    }
+}
+
+impl Clone for Float32 {
+    fn clone(self: &Self) -> Self {
+        return self * 1.0f32;
+    }
+}
+
+impl Default for Float32 {
+    fn default() -> Self {
+        return 0.0f32;
+    }
+}
+
+impl Clone for Char {
+    fn clone(self: &Self) -> Self {
+        return toChar(toInt(self));
+    }
+}
+
+impl Default for Char {
+    fn default() -> Self {
+        return '\0';
+    }
+}
+
+// String clone is a fresh copy of the bytes. Cost O(length).
+impl Clone for String {
+    fn clone(self: &Self) -> Self {
+        return self.slice(0, self.len());
+    }
+}
+
+impl Default for String {
+    fn default() -> Self {
+        return "";
+    }
+}
+
+impl Clone for Unit {
+    fn clone(self: &Self) -> Self {}
+}
+
+impl Default for Unit {
+    fn default() -> Self {}
+}
+
+// List clone clones every element (deep when the element
+// type's clone is deep). The element type must itself be
+// Clone; `clone::<List<P>>` with a non-Clone `P` is a
+// compile error. Cost O(n) plus element clones.
+impl Clone for List {
+    fn clone(self: &Self) -> Self {
+        var out: List<T> = [];
+        var i = 0;
+        while i < self.len() {
+            out.push(self[i].clone());
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+// List default is the empty list, for any element type.
+// Cost O(1). Errors: none.
+impl Default for List {
+    fn default() -> Self {
+        return [];
+    }
+}
+
+// Option clone clones the payload when present; the payload
+// type must be Clone. Cost O(1) plus payload clone.
+impl Clone for Option {
+    fn clone(self: &Self) -> Self {
+        match self {
+            Some(v) => {
+                return Option::Some(v.clone());
+            },
+            None => {
+                return Option::None;
+            },
+        };
+    }
+}
+
+// Option default is None, for any payload type. Cost O(1).
+impl Default for Option {
+    fn default() -> Self {
+        return Option::None;
+    }
+}
+
+// Result clone clones whichever payload is present; both
+// payload types must be Clone. There is deliberately no
+// Default for Result: neither Ok nor Err is a neutral value
+// without knowing the types. Cost O(1) plus payload clone.
+impl Clone for Result {
+    fn clone(self: &Self) -> Self {
+        match self {
+            Ok(v) => {
+                return Result::Ok(v.clone());
+            },
+            Err(e) => {
+                return Result::Err(e.clone());
+            },
+        };
+    }
+}
+
+// ---------- TypeInfo ----------
+
+// TypeInfo: plain description of a type (20.1). `kind` is
+// one of "unit", "bool", "int", "float", "char", "string",
+// "list", "option", "result", "struct", "enum", "class",
+// "any", "dynamic", "ref", "owned", "unknown".
+// field_count / variant_count are -1 when not applicable or
+// not known. is_copy says values copy implicitly.
+struct TypeInfo {
+    name: String,
+    kind: String,
+    field_count: Int,
+    variant_count: Int,
+    is_copy: Bool,
+}
+
+// Effect: build a TypeInfo with unknown counts (-1) and
+// is_copy false. Errors: none. Cost: O(name+kind) copies.
+fn type_info_new(name: &String, kind: &String) -> TypeInfo {
+    return TypeInfo { name: name.slice(0, name.len()), kind: kind.slice(0, kind.len()), field_count: 0 - 1, variant_count: 0 - 1, is_copy: false };
+}
+
+// Effect: build a TypeInfo with explicit counts/is_copy.
+// Errors: none (counts are stored as given). Cost: O(name+kind).
+fn type_info_with_counts(name: &String, kind: &String, field_count: Int, variant_count: Int, is_copy: Bool) -> TypeInfo {
+    return TypeInfo { name: name.slice(0, name.len()), kind: kind.slice(0, kind.len()), field_count: field_count, variant_count: variant_count, is_copy: is_copy };
+}
+
+// Effect: structural equality of two TypeInfos.
+// Errors: none. Cost: O(name+kind).
+fn type_info_eq(a: &TypeInfo, b: &TypeInfo) -> Bool {
+    return a.name == b.name && a.kind == b.kind && a.field_count == b.field_count && a.variant_count == b.variant_count && a.is_copy == b.is_copy;
+}
+
+// Effect: true when the type's name is `name`.
+// Errors: none. Cost: O(name).
+fn type_info_is(info: &TypeInfo, name: &String) -> Bool {
+    return info.name == name;
+}
+
+// Effect: "Name (kind)" display, e.g. "Int (int)".
+// Errors: none. Cost: O(name+kind).
+fn type_info_to_string(info: &TypeInfo) -> String {
+    return info.name + " (" + info.kind + ")";
+}
+
+impl Clone for TypeInfo {
+    fn clone(self: &Self) -> Self {
+        return type_info_with_counts(&self.name, &self.kind, self.field_count, self.variant_count, self.is_copy);
+    }
+}
+
+impl Default for TypeInfo {
+    // The unknown type: name "", kind "unknown", counts -1.
+    fn default() -> Self {
+        return type_info_new(&"", &"unknown");
+    }
+}
+
+// Primitive TypeInfos. Effect: the named type's info.
+// Errors: none. Cost: O(1). Permissions: none.
+fn type_info_unit() -> TypeInfo {
+    return type_info_with_counts(&"Unit", &"unit", 0 - 1, 0 - 1, true);
+}
+
+fn type_info_bool() -> TypeInfo {
+    return type_info_with_counts(&"Bool", &"bool", 0 - 1, 0 - 1, true);
+}
+
+fn type_info_int() -> TypeInfo {
+    return type_info_with_counts(&"Int", &"int", 0 - 1, 0 - 1, true);
+}
+
+fn type_info_float() -> TypeInfo {
+    return type_info_with_counts(&"Float", &"float", 0 - 1, 0 - 1, true);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn type_info_char() -> TypeInfo {
+    return type_info_with_counts(&"Char", &"char", 0 - 1, 0 - 1, true);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn type_info_string() -> TypeInfo {
+    return type_info_with_counts(&"String", &"string", 0 - 1, 0 - 1, false);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn type_info_list() -> TypeInfo {
+    return type_info_with_counts(&"List", &"list", 0 - 1, 0 - 1, false);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn type_info_option() -> TypeInfo {
+    return type_info_with_counts(&"Option", &"option", 0 - 1, 2, false);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn type_info_result() -> TypeInfo {
+    return type_info_with_counts(&"Result", &"result", 0 - 1, 2, false);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn type_info_any() -> TypeInfo {
+    return type_info_with_counts(&"Any", &"any", 0 - 1, 0 - 1, false);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn type_info_dynamic() -> TypeInfo {
+    return type_info_with_counts(&"Dynamic", &"dynamic", 0 - 1, 0 - 1, false);
+}
+
+// Effect: TypeInfo for a struct, from compile-time reflection
+// at the call site, e.g.
+//   type_info_struct(&type_name!(Point), &field_names!(Point))
+// Errors: none. Cost: O(name + fields).
+fn type_info_struct(name: &String, fields: &List<String>) -> TypeInfo {
+    return type_info_with_counts(name, &"struct", fields.len(), 0 - 1, false);
+}
+
+// Effect: TypeInfo for an enum, e.g.
+//   type_info_enum(&type_name!(Color), &variant_names!(Color))
+// Errors: none. Cost: O(name + variants).
+fn type_info_enum(name: &String, variants: &List<String>) -> TypeInfo {
+    return type_info_with_counts(name, &"enum", 0 - 1, variants.len(), false);
+}
+
+// Effect: TypeInfo for a class, e.g.
+//   type_info_class(&type_name!(Dog), &field_names!(Dog))
+// Errors: none. Cost: O(name + fields).
+fn type_info_class(name: &String, fields: &List<String>) -> TypeInfo {
+    return type_info_with_counts(name, &"class", fields.len(), 0 - 1, false);
+}
+
+// ---------- Any: the safe tagged box ----------
+
+const ANY_UNIT: Int = 0;
+
+const ANY_BOOL: Int = 1;
+
+const ANY_INT: Int = 2;
+
+const ANY_FLOAT: Int = 3;
+
+const ANY_CHAR: Int = 4;
+
+const ANY_STRING: Int = 5;
+
+const ANY_LIST: Int = 6;
+
+const ANY_MAP: Int = 7;
+
+// Any: one core value, tagged by `kind` (ANY_* above).
+// Build with any_* constructors, read with any_as_* /
+// any_is_* / typeOf. The fields are the representation
+// (the same tagged-struct idiom as std/json's Json);
+// writing them directly can forge an inconsistent box, and
+// accessors then answer by kind, never by guessing.
+struct Any {
+    kind: Int,
+    b: Bool,
+    i: Int,
+    f: Float,
+    c: Char,
+    s: String,
+    items: List<Any>,
+    keys: List<String>,
+}
+
+// Internal blank box of a kind. Cost O(1).
+// Effect: see group above. Errors: none. Cost: O(1).
+fn any_blank(kind: Int) -> Any {
+    return Any { kind: kind, b: false, i: 0, f: 0.0, c: '\0', s: "", items: [], keys: [] };
+}
+
+// Effect: the unit Any. Errors: none. Cost: O(1).
+fn any_unit() -> Any {
+    return any_blank(ANY_UNIT);
+}
+
+// Effect: box a Bool. Errors: none. Cost: O(1).
+fn any_bool(value: Bool) -> Any {
+    var out = any_blank(ANY_BOOL);
+    out.b = value;
+    return out;
+}
+
+// Effect: box an Int. Errors: none. Cost: O(1).
+fn any_int(value: Int) -> Any {
+    var out = any_blank(ANY_INT);
+    out.i = value;
+    return out;
+}
+
+// Effect: box a Float (NaN and -0.0 are kept as values).
+// Errors: none. Cost: O(1).
+fn any_float(value: Float) -> Any {
+    var out = any_blank(ANY_FLOAT);
+    out.f = value;
+    return out;
+}
+
+// Effect: box a Char. Errors: none. Cost: O(1).
+fn any_char(value: Char) -> Any {
+    var out = any_blank(ANY_CHAR);
+    out.c = value;
+    return out;
+}
+
+// Effect: box a copy of a String; later changes to the
+// original do not affect the box. Errors: none.
+// Cost: O(length).
+fn any_string(value: &String) -> Any {
+    var out = any_blank(ANY_STRING);
+    out.s = value.slice(0, value.len());
+    return out;
+}
+
+// Effect: box a list of Any, taking ownership of it.
+// Errors: none. Cost: O(1) (move).
+fn any_list(items: List<Any>) -> Any {
+    var out = any_blank(ANY_LIST);
+    out.items = items;
+    return out;
+}
+
+// Effect: box a string-keyed map of Any, deep-copying both
+// lists. Keys and values pair by index; if the lengths
+// differ, the longer tail is dropped (documented, never a
+// panic on data). Duplicate keys: the first wins on lookup.
+// Errors: none. Cost: O(size of the paired values).
+fn any_map(keys: &List<String>, values: &List<Any>) -> Any {
+    var out = any_blank(ANY_MAP);
+    var n = keys.len();
+    if values.len() < n {
+        n = values.len();
+    }
+    var i = 0;
+    while i < n {
+        out.keys.push(keys[i].slice(0, keys[i].len()));
+        out.items.push(any_clone(&values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Effect: the ANY_* kind tag. Errors: none. Cost: O(1).
+fn any_kind(value: &Any) -> Int {
+    return value.kind;
+}
+
+// Effect: kind name: "unit"/"bool"/"int"/"float"/"char"/
+// "string"/"list"/"map", or "unknown" for a forged tag.
+// Errors: none. Cost: O(1).
+fn any_kind_name(value: &Any) -> String {
+    if value.kind == ANY_UNIT {
+        return "unit";
+    }
+    if value.kind == ANY_BOOL {
+        return "bool";
+    }
+    if value.kind == ANY_INT {
+        return "int";
+    }
+    if value.kind == ANY_FLOAT {
+        return "float";
+    }
+    if value.kind == ANY_CHAR {
+        return "char";
+    }
+    if value.kind == ANY_STRING {
+        return "string";
+    }
+    if value.kind == ANY_LIST {
+        return "list";
+    }
+    if value.kind == ANY_MAP {
+        return "map";
+    }
+    return "unknown";
+}
+
+// Effect: YEV type name of the boxed value: "Unit", "Bool",
+// "Int", "Float", "Char", "String", "List<Any>",
+// "Map<String, Any>", or "unknown". Errors: none. Cost: O(1).
+fn any_type_name(value: &Any) -> String {
+    if value.kind == ANY_UNIT {
+        return "Unit";
+    }
+    if value.kind == ANY_BOOL {
+        return "Bool";
+    }
+    if value.kind == ANY_INT {
+        return "Int";
+    }
+    if value.kind == ANY_FLOAT {
+        return "Float";
+    }
+    if value.kind == ANY_CHAR {
+        return "Char";
+    }
+    if value.kind == ANY_STRING {
+        return "String";
+    }
+    if value.kind == ANY_LIST {
+        return "List<Any>";
+    }
+    if value.kind == ANY_MAP {
+        return "Map<String, Any>";
+    }
+    return "unknown";
+}
+
+// typeOf(value: Any) -> TypeInfo (20.1): compile-time or
+// runtime type information according to build mode; here
+// the box's tag is the runtime information, reported as
+// plain TypeInfo data. This is the catalogued by-value
+// form (the box is consumed); `type_of(&value)` is the
+// borrowing form for a box that must stay alive.
+// Errors: none (a forged tag reports kind "unknown").
+// Cost: O(1). Permissions: none.
+fn typeOf(value: Any) -> TypeInfo {
+    return type_of(&value);
+}
+
+// Borrowing form of typeOf, same contract.
+fn type_of(value: &Any) -> TypeInfo {
+    let is_copy = value.kind == ANY_UNIT || value.kind == ANY_BOOL || value.kind == ANY_INT || value.kind == ANY_FLOAT || value.kind == ANY_CHAR;
+    return type_info_with_counts(&any_type_name(value), &any_kind_name(value), 0 - 1, 0 - 1, is_copy);
+}
+
+// Kind tests. Effect: true iff the box holds that kind.
+// Errors: none. Cost: O(1). Permissions: none.
+fn any_is_unit(value: &Any) -> Bool {
+    return value.kind == ANY_UNIT;
+}
+
+fn any_is_bool(value: &Any) -> Bool {
+    return value.kind == ANY_BOOL;
+}
+
+fn any_is_int(value: &Any) -> Bool {
+    return value.kind == ANY_INT;
+}
+
+fn any_is_float(value: &Any) -> Bool {
+    return value.kind == ANY_FLOAT;
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn any_is_char(value: &Any) -> Bool {
+    return value.kind == ANY_CHAR;
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn any_is_string(value: &Any) -> Bool {
+    return value.kind == ANY_STRING;
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn any_is_list(value: &Any) -> Bool {
+    return value.kind == ANY_LIST;
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn any_is_map(value: &Any) -> Bool {
+    return value.kind == ANY_MAP;
+}
+
+// Checked accessors: Some(value) when the kind matches,
+// None otherwise. There is no unchecked cast and no
+// numeric coercion (an Int box is not a Float).
+// Errors: none. Cost: O(1), O(length) for String/List/Map
+// copies. Permissions: none.
+fn any_as_bool(value: &Any) -> Option<Bool> {
+    if value.kind != ANY_BOOL {
+        return Option::None;
+    }
+    return Option::Some(value.b);
+}
+
+fn any_as_int(value: &Any) -> Option<Int> {
+    if value.kind != ANY_INT {
+        return Option::None;
+    }
+    return Option::Some(value.i);
+}
+
+fn any_as_float(value: &Any) -> Option<Float> {
+    if value.kind != ANY_FLOAT {
+        return Option::None;
+    }
+    return Option::Some(value.f);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn any_as_char(value: &Any) -> Option<Char> {
+    if value.kind != ANY_CHAR {
+        return Option::None;
+    }
+    return Option::Some(value.c);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn any_as_string(value: &Any) -> Option<String> {
+    if value.kind != ANY_STRING {
+        return Option::None;
+    }
+    return Option::Some(value.s.slice(0, value.s.len()));
+}
+
+// Effect: deep copy of the boxed list, or None.
+// Errors: none. Cost: O(size of the value).
+fn any_as_list(value: &Any) -> Option<List<Any>> {
+    if value.kind != ANY_LIST {
+        return Option::None;
+    }
+    var out: List<Any> = [];
+    var i = 0;
+    while i < value.items.len() {
+        out.push(any_clone(&value.items[i]));
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+
+// Effect: element count of a list box, -1 for other kinds
+// (so "not a list" is distinguishable from "empty list").
+// Errors: none. Cost: O(1).
+fn any_list_len(value: &Any) -> Int {
+    if value.kind != ANY_LIST {
+        return 0 - 1;
+    }
+    return value.items.len();
+}
+
+// Effect: deep copy of element `index`, or None when not a
+// list or out of range (negative included).
+// Errors: none. Cost: O(size of the element).
+fn any_list_get(value: &Any, index: Int) -> Option<Any> {
+    if value.kind != ANY_LIST {
+        return Option::None;
+    }
+    if index < 0 || index >= value.items.len() {
+        return Option::None;
+    }
+    return Option::Some(any_clone(&value.items[index]));
+}
+
+// Effect: entry count of a map box, -1 for other kinds.
+// Errors: none. Cost: O(1).
+fn any_map_len(value: &Any) -> Int {
+    if value.kind != ANY_MAP {
+        return 0 - 1;
+    }
+    return value.keys.len();
+}
+
+// Effect: true when a map box has `key`.
+// Errors: none. Cost: O(entries * key length).
+fn any_map_has(value: &Any, key: &String) -> Bool {
+    if value.kind != ANY_MAP {
+        return false;
+    }
+    var i = 0;
+    while i < value.keys.len() {
+        if value.keys[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Effect: deep copy of the value for `key` (first match
+// wins for duplicate keys), or None when absent/not a map.
+// Errors: none. Cost: O(entries * key length + value size).
+fn any_map_get(value: &Any, key: &String) -> Option<Any> {
+    if value.kind != ANY_MAP {
+        return Option::None;
+    }
+    var i = 0;
+    while i < value.keys.len() {
+        if value.keys[i] == key {
+            return Option::Some(any_clone(&value.items[i]));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+// Effect: deep structural equality. Kinds must match;
+// Float uses ==, so NaN != NaN and -0.0 == 0.0; lists and
+// maps compare element-wise in order (map key order
+// matters). Errors: none. Cost: O(size of both values).
+fn any_eq(a: &Any, b: &Any) -> Bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == ANY_UNIT {
+        return true;
+    }
+    if a.kind == ANY_BOOL {
+        return a.b == b.b;
+    }
+    if a.kind == ANY_INT {
+        return a.i == b.i;
+    }
+    if a.kind == ANY_FLOAT {
+        return a.f == b.f;
+    }
+    if a.kind == ANY_CHAR {
+        return a.c == b.c;
+    }
+    if a.kind == ANY_STRING {
+        return a.s == b.s;
+    }
+    if a.kind == ANY_LIST || a.kind == ANY_MAP {
+        if a.items.len() != b.items.len() {
+            return false;
+        }
+        if a.keys.len() != b.keys.len() {
+            return false;
+        }
+        var i = 0;
+        while i < a.keys.len() {
+            if a.keys[i] != b.keys[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        var j = 0;
+        while j < a.items.len() {
+            if !any_eq(&a.items[j], &b.items[j]) {
+                return false;
+            }
+            j = j + 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Effect: deep copy of a box; mutating the copy's lists or
+// maps never affects the original. Errors: none.
+// Cost: O(size of the value).
+fn any_clone(value: &Any) -> Any {
+    var out = any_blank(value.kind);
+    out.b = value.b;
+    out.i = value.i;
+    out.f = value.f;
+    out.c = value.c;
+    out.s = value.s.slice(0, value.s.len());
+    var i = 0;
+    while i < value.items.len() {
+        out.items.push(any_clone(&value.items[i]));
+        i = i + 1;
+    }
+    var k = 0;
+    while k < value.keys.len() {
+        out.keys.push(value.keys[k].slice(0, value.keys[k].len()));
+        k = k + 1;
+    }
+    return out;
+}
+
+// Effect: display form: "()" for unit, the value itself for
+// Bool/Int/Float/Char/String, "[a, b]" for lists and
+// "{k: v}" for maps, recursively. Errors: none.
+// Cost: O(size of the value).
+fn any_to_string(value: &Any) -> String {
+    if value.kind == ANY_UNIT {
+        return "()";
+    }
+    if value.kind == ANY_BOOL {
+        return to_string(value.b);
+    }
+    if value.kind == ANY_INT {
+        return to_string(value.i);
+    }
+    if value.kind == ANY_FLOAT {
+        return to_string(value.f);
+    }
+    if value.kind == ANY_CHAR {
+        return to_string(value.c);
+    }
+    if value.kind == ANY_STRING {
+        return value.s.slice(0, value.s.len());
+    }
+    if value.kind == ANY_LIST {
+        var out = "[";
+        var i = 0;
+        while i < value.items.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += any_to_string(&value.items[i]);
+            i = i + 1;
+        }
+        out += "]";
+        return out;
+    }
+    if value.kind == ANY_MAP {
+        var out = "{";
+        var i = 0;
+        while i < value.keys.len() && i < value.items.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += value.keys[i].slice(0, value.keys[i].len());
+            out += ": ";
+            out += any_to_string(&value.items[i]);
+            i = i + 1;
+        }
+        out += "}";
+        return out;
+    }
+    return "unknown";
+}
+
+impl Clone for Any {
+    fn clone(self: &Self) -> Self {
+        return any_clone(self);
+    }
+}
+
+impl Default for Any {
+    // The unit box.
+    fn default() -> Self {
+        return any_unit();
+    }
+}
+
+// ---------- Dynamic: checked dynamic value ----------
+
+// Dynamic: a value whose kind is only known at runtime and
+// must be checked before use (spec 7.1). Every accessor
+// returns Option; there is no unchecked extraction.
+struct Dynamic {
+    value: Any,
+}
+
+// Effect: wrap an Any as Dynamic, taking ownership.
+// Errors: none. Cost: O(1) (move).
+fn dynamic_from_any(value: Any) -> Dynamic {
+    return Dynamic { value: value };
+}
+
+// Constructors. Effect: a Dynamic of that kind.
+// Errors: none. Cost: O(1), O(length) for String.
+fn dynamic_unit() -> Dynamic {
+    return dynamic_from_any(any_unit());
+}
+
+fn dynamic_bool(value: Bool) -> Dynamic {
+    return dynamic_from_any(any_bool(value));
+}
+
+fn dynamic_int(value: Int) -> Dynamic {
+    return dynamic_from_any(any_int(value));
+}
+
+fn dynamic_float(value: Float) -> Dynamic {
+    return dynamic_from_any(any_float(value));
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn dynamic_char(value: Char) -> Dynamic {
+    return dynamic_from_any(any_char(value));
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn dynamic_string(value: &String) -> Dynamic {
+    return dynamic_from_any(any_string(value));
+}
+
+// Effect: TypeInfo of the current value (see typeOf).
+// Errors: none. Cost: O(1).
+fn dynamic_type_of(value: &Dynamic) -> TypeInfo {
+    return type_of(&value.value);
+}
+
+// Effect: kind name of the current value.
+// Errors: none. Cost: O(1).
+fn dynamic_kind_name(value: &Dynamic) -> String {
+    return any_kind_name(&value.value);
+}
+
+// Effect: deep copy of the wrapped Any.
+// Errors: none. Cost: O(size of the value).
+fn dynamic_to_any(value: &Dynamic) -> Any {
+    return any_clone(&value.value);
+}
+
+// Checked accessors: Some when the kind matches, else None.
+// Errors: none. Cost: O(1), O(length) for String.
+fn dynamic_as_bool(value: &Dynamic) -> Option<Bool> {
+    return any_as_bool(&value.value);
+}
+
+fn dynamic_as_int(value: &Dynamic) -> Option<Int> {
+    return any_as_int(&value.value);
+}
+
+fn dynamic_as_float(value: &Dynamic) -> Option<Float> {
+    return any_as_float(&value.value);
+}
+
+fn dynamic_as_char(value: &Dynamic) -> Option<Char> {
+    return any_as_char(&value.value);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn dynamic_as_string(value: &Dynamic) -> Option<String> {
+    return any_as_string(&value.value);
+}
+
+// Kind tests. Effect: true iff the value is that kind.
+// Errors: none. Cost: O(1).
+fn dynamic_is_unit(value: &Dynamic) -> Bool {
+    return any_is_unit(&value.value);
+}
+
+fn dynamic_is_bool(value: &Dynamic) -> Bool {
+    return any_is_bool(&value.value);
+}
+
+fn dynamic_is_int(value: &Dynamic) -> Bool {
+    return any_is_int(&value.value);
+}
+
+fn dynamic_is_float(value: &Dynamic) -> Bool {
+    return any_is_float(&value.value);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn dynamic_is_char(value: &Dynamic) -> Bool {
+    return any_is_char(&value.value);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn dynamic_is_string(value: &Dynamic) -> Bool {
+    return any_is_string(&value.value);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn dynamic_is_list(value: &Dynamic) -> Bool {
+    return any_is_list(&value.value);
+}
+
+// Effect: see group above. Errors: none. Cost: O(1).
+fn dynamic_is_map(value: &Dynamic) -> Bool {
+    return any_is_map(&value.value);
+}
+
+// Effect: deep structural equality of the wrapped values
+// (see any_eq). Errors: none. Cost: O(size of both).
+fn dynamic_eq(a: &Dynamic, b: &Dynamic) -> Bool {
+    return any_eq(&a.value, &b.value);
+}
+
+impl Clone for Dynamic {
+    fn clone(self: &Self) -> Self {
+        return Dynamic { value: any_clone(&self.value) };
+    }
+}
+
+impl Default for Dynamic {
+    // The unit Dynamic.
+    fn default() -> Self {
+        return dynamic_unit();
+    }
+}
+
+// ---------- Ref<T>: mutable reference cell ----------
+
+// Ref<T>: a mutable cell; names for the same cell alias, so
+// writing through one is seen through the other. This is
+// the `Ref<T>` of swap's catalogued signature.
+struct Ref<T> {
+    value: T,
+}
+
+// Effect: a new cell holding `value` (moved in).
+// Errors: none. Cost: O(1).
+fn ref_new<T>(value: T) -> Ref<T> {
+    return Ref { value: value };
+}
+
+// Effect: a clone of the cell's current value; the cell
+// keeps its own. Errors: none. Cost: O(clone of T).
+fn ref_value<T: Clone>(cell: &Ref<T>) -> T {
+    return cell.value.clone();
+}
+
+// Effect: replace the cell's value (moved in); aliases see
+// the new value. Errors: none. Cost: O(1).
+fn ref_set<T>(cell: &mut Ref<T>, value: T) -> Unit {
+    cell.value = value;
+}
+
+// Effect: replace the cell's value and return a clone of
+// the old one. Errors: none. Cost: O(clone of T).
+fn ref_replace<T: Clone>(cell: &mut Ref<T>, value: T) -> T {
+    let old: T = cell.value.clone();
+    cell.value = value;
+    return old;
+}
+
+// Effect: set the cell to f(current value); f receives a
+// borrow and returns the new owned value.
+// Errors: f's own. Cost: O(f).
+fn ref_update<T: Clone>(cell: &mut Ref<T>, f: fn(&T) -> T) -> Unit {
+    cell.value = f(&cell.value);
+}
+
+impl Clone for Ref {
+    // A new cell holding a clone of the value; it does not
+    // alias the original. Cost: O(clone of T).
+    fn clone(self: &Self) -> Self {
+        return Ref { value: self.value.clone() };
+    }
+}
+
+impl Default for Ref {
+    // A cell holding T's default. Cost: O(default of T).
+    fn default() -> Self {
+        return Ref { value: T::default() };
+    }
+}
+
+// ---------- Owned<T>: exclusive ownership wrapper ----------
+
+// Owned<T>: exclusive ownership of a value or resource
+// (spec 11.2). Moving an Owned moves the ownership; the
+// old name cannot be used again (compile error).
+struct Owned<T> {
+    value: T,
+}
+
+// Effect: wrap a value as Owned (moved in).
+// Errors: none. Cost: O(1).
+fn owned_new<T>(value: T) -> Owned<T> {
+    return Owned { value: value };
+}
+
+// Effect: unwrap, taking the value out; the Owned is
+// consumed. Errors: none. Cost: O(1) (move).
+fn owned_into_inner<T>(owned: Owned<T>) -> T {
+    return owned.value;
+}
+
+// Effect: a clone of the wrapped value; ownership stays.
+// Errors: none. Cost: O(clone of T).
+fn owned_value<T: Clone>(owned: &Owned<T>) -> T {
+    return owned.value.clone();
+}
+
+impl Clone for Owned {
+    // A new Owned holding a clone; the original keeps its
+    // own value. Cost: O(clone of T).
+    fn clone(self: &Self) -> Self {
+        return Owned { value: self.value.clone() };
+    }
+}
+
+impl Default for Owned {
+    // An Owned holding T's default. Cost: O(default of T).
+    fn default() -> Self {
+        return Owned { value: T::default() };
+    }
+}
+
+// ---------- The catalogued operations ----------
+
+// identity<T>(value: T) -> T (20.1): return the value as
+// it is. Ownership moves through unchanged; for a Copy
+// type the caller keeps its copy. Errors: none. Cost: O(1).
+fn identity<T>(value: T) -> T {
+    return value;
+}
+
+// clone<T: Clone>(value: &T) -> T (20.1): explicit copy
+// for deep-copyable types. The original is borrowed, not
+// consumed, and the copy is independent of it (the Clone
+// contract above). Errors: none of its own.
+// Cost: the Clone implementation's.
+fn clone<T: Clone>(value: &T) -> T {
+    return value.clone();
+}
+
+// drop<T>(value: Owned<T>) -> Unit (20.1): release the
+// ownership explicitly, now. The Owned is consumed; using
+// it afterwards is a compile error (E201). The wrapped
+// value is dropped with the cell at the end of this call.
+// Errors: none. Cost: O(1) plus the value's drop.
+fn drop<T>(value: Owned<T>) -> Unit {}
+
+// drop_value<T>(value: T) -> Unit: drop a plain owned value
+// explicitly, now; using it afterwards is a compile error
+// for non-Copy types. Errors: none. Cost: O(1) plus drop.
+fn drop_value<T>(value: T) -> Unit {}
+
+// assert(condition: Bool, message: String?) -> Unit (20.1):
+// a programming assertion (spec 12.4 -- an internal check,
+// not a substitute for validating untrusted input). When
+// the condition holds, nothing happens. When it fails, the
+// program panics: `yev panic: assertion failed` (plus
+// `: <message>` when a non-empty message is given) on
+// stderr, exit 101. Assertions are always enabled.
+// Cost: O(1) when it holds.
+fn assert(condition: Bool, message: String = "") -> Unit {
+    if !condition {
+        if message.len() == 0 {
+            panic(&"assertion failed");
+        }
+        let text = "assertion failed: " + message;
+        panic(&text);
+    }
+}
+
+// assert_opt: assert with the literal `String?` message:
+// None gives the plain diagnostic, Some(m) appends it.
+// Same effect, errors and cost as assert.
+fn assert_opt(condition: Bool, message: Option<String>) -> Unit {
+    if !condition {
+        match message {
+            Some(m) => {
+                if m.len() == 0 {
+                    panic(&"assertion failed");
+                }
+                let text = "assertion failed: " + m;
+                panic(&text);
+            },
+            None => {
+                panic(&"assertion failed");
+            },
+        };
+    }
+}
+
+// swap<T: Clone>(left: Ref<T>, right: Ref<T>) -> Unit
+// (20.1): exchange two mutable cells' values. Swapping a
+// cell with itself (through two aliases) leaves its value
+// unchanged. Errors: none of its own.
+// Cost: O(clone of T).
+fn swap<T: Clone>(left: &mut Ref<T>, right: &mut Ref<T>) -> Unit {
+    let tmp: T = left.value.clone();
+    left.value = right.value.clone();
+    right.value = tmp;
+}
+
+// swapped<T>(a: T, b: T) -> (T, T): the by-value form for
+// plain variables, e.g. `let (y, x) = swapped(x, y);`
+// Errors: none. Cost: O(1) (moves).
+fn swapped<T>(a: T, b: T) -> (T, T) {
+    return (b, a);
+}
+
+// default<T: Default>() -> T (20.1): create the default
+// value of a type that implements Default (or has an
+// inherent/derived `default()`). The type is given by
+// turbofish or inferred from the expected type:
+// `default::<Int>()`, `let xs: List<Int> = default();`
+// Errors: none of its own. Cost: the Default impl's.
+fn default<T: Default>() -> T {
+    return T::default();
+}

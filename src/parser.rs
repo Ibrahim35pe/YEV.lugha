@@ -2562,11 +2562,16 @@ impl Parser {
         } else {
             GeneratorKind::None
         };
+        // Record defaults on the declaration in every mode:
+        // the merged-program pass (`resolve_imported_defaults`)
+        // needs them to fill omitted arguments at call sites in
+        // other files. Same-file calls are already resolved by
+        // `expand_program` from `fn_sigs`.
+        if decl_defaults.iter().any(|d| d.is_some()) {
+            decl.defaults = decl_defaults.clone();
+        }
         if self.preserve_source {
             decl.annotations = anns;
-            if decl_defaults.iter().any(|d| d.is_some()) {
-                decl.defaults = decl_defaults;
-            }
             decl.requires = requires.clone();
             decl.ensures = ensures.clone();
             return Ok((decl, meta, extra));
@@ -7199,13 +7204,13 @@ fn derive_names(anns: &[Annotation], target: &str) -> PResult<Vec<String>> {
                     return Err(Diagnostic::new(
                         ann.span,
                         "E205",
-                        "`@derive` needs at least one of Debug, Eq, Clone, Default",
+                        "`@derive` needs at least one of Debug, Eq, Clone, Default, Serialize, Deserialize",
                     ));
                 }
                 for arg in &ann.args {
                     match arg {
                         AnnArg::Ident(what, aspan)
-                            if ["Debug", "Eq", "Clone", "Default"].contains(&what.as_str()) =>
+                            if ["Debug", "Eq", "Clone", "Default", "Serialize", "Deserialize"].contains(&what.as_str()) =>
                         {
                             if names.contains(what) {
                                 return Err(Diagnostic::new(
@@ -7221,7 +7226,7 @@ fn derive_names(anns: &[Annotation], target: &str) -> PResult<Vec<String>> {
                                 *aspan,
                                 "E205",
                                 format!(
-                                    "unknown derive `{what}`; supported derives are Debug, Eq, Clone, Default"
+                                    "unknown derive `{what}`; supported derives are Debug, Eq, Clone, Default, Serialize, Deserialize"
                                 ),
                             ))
                         }
@@ -8012,6 +8017,1444 @@ fn derive_impl(type_name: &str, methods: Vec<FnDecl>, span: Span) -> Item {
     })
 }
 
+// ---- derive(Serialize) / derive(Deserialize) ----
+// Generates DataEncode/DataDecode trait impls (std/data.yev,
+// which the user must import). Encoding consumes the value;
+// decoding is strict: unknown fields, missing required fields,
+// wrong types and duplicate keys are Err, never silently
+// dropped (spec 20.8). An Option field may be absent or null.
+
+fn data_result_ty(inner: TypeExpr, span: Span) -> TypeExpr {
+    TypeExpr::Result(Box::new(inner), Box::new(named_ty("String", span)), span)
+}
+/// Generated generic calls (data_ok/data_err) need distinct
+/// spans: checker/YIR key generic instantiations by (line, col),
+/// and every generated expression would otherwise share the
+/// derive declaration's span and collide.
+fn data_synth_span(span: Span) -> Span {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    Span {
+        line: span.line,
+        col: 100000 + n,
+        end_line: 0,
+        end_col: 0,
+    }
+}
+fn data_ok_ex(value: Expr, span: Span) -> Expr {
+    // Encode-side Ok: payload is always Json. The turbofish
+    // matters: generic inference from a nested block can pick
+    // the wrong T from the surrounding expected type.
+    ex(
+        ExprKind::GenericCall(
+            "data_ok".to_string(),
+            vec![named_ty("Json", span)],
+            vec![value],
+        ),
+        data_synth_span(span),
+    )
+}
+fn data_ok_ty_ex(value: Expr, ty: &TypeExpr, span: Span) -> Expr {
+    ex(
+        ExprKind::GenericCall("data_ok".to_string(), vec![ty.clone()], vec![value]),
+        data_synth_span(span),
+    )
+}
+fn data_err_ex(value: Expr, span: Span) -> Expr {
+    // All generated Err sites are in data_decode, returning
+    // Result<Self, String>.
+    ex(
+        ExprKind::GenericCall(
+            "data_err".to_string(),
+            vec![named_ty("Self", span)],
+            vec![value],
+        ),
+        data_synth_span(span),
+    )
+}
+fn data_err_ty_ex(value: Expr, ty: &TypeExpr, span: Span) -> Expr {
+    ex(
+        ExprKind::GenericCall("data_err".to_string(), vec![ty.clone()], vec![value]),
+        data_synth_span(span),
+    )
+}
+fn data_try_ex(value: Expr, span: Span) -> Expr {
+    ex(ExprKind::Try(Box::new(value)), span)
+}
+fn data_ref_ex(value: Expr, span: Span) -> Expr {
+    ex(ExprKind::Unary(UnOp::Ref, Box::new(value)), span)
+}
+fn data_let(name: &str, mutable: bool, ty: Option<TypeExpr>, value: Expr, span: Span) -> Stmt {
+    Stmt::Let {
+        name: name.to_string(),
+        span,
+        mutable,
+        ty,
+        value,
+    }
+}
+fn data_block(stmts: Vec<Stmt>, tail: Expr, span: Span) -> Expr {
+    ex(
+        ExprKind::Block(Block {
+            stmts,
+            tail: Some(Box::new(tail)),
+            span,
+        }),
+        span,
+    )
+}
+fn data_temp(counter: &mut usize, base: &str) -> String {
+    *counter += 1;
+    format!("${base}{}", *counter)
+}
+
+/// Integer width range for a named integer type, if it fits Int.
+fn data_int_range(name: &str) -> Option<(i64, i64)> {
+    match name {
+        "Int8" => Some((-128, 127)),
+        "Int16" => Some((-32768, 32767)),
+        "Int32" => Some((-2147483648, 2147483647)),
+        "Byte" | "UInt8" => Some((0, 255)),
+        "UInt16" => Some((0, 65535)),
+        "UInt32" => Some((0, 4294967295)),
+        _ => None,
+    }
+}
+
+fn data_encode_expr(
+    value: Expr,
+    ty: &TypeExpr,
+    span: Span,
+    what: &str,
+    counter: &mut usize,
+) -> PResult<Expr> {
+    match ty {
+        TypeExpr::Named(n, _) => match n.as_str() {
+            "Int" | "Int64" => Ok(call_ex(name_ex("data_encode_int", span), vec![value], span)),
+            "UInt64" => Ok(call_ex(
+                name_ex("data_encode_uint64", span),
+                vec![value],
+                span,
+            )),
+            "Float" | "Float64" => Ok(call_ex(
+                name_ex("data_encode_float", span),
+                vec![value],
+                span,
+            )),
+            "Float32" => Ok(call_ex(
+                name_ex("data_encode_float", span),
+                vec![call_ex(name_ex("toFloat", span), vec![value], span)],
+                span,
+            )),
+            "Bool" => Ok(call_ex(
+                name_ex("data_encode_bool", span),
+                vec![value],
+                span,
+            )),
+            "String" => Ok(call_ex(
+                name_ex("data_encode_string", span),
+                vec![value],
+                span,
+            )),
+            "Char" => Ok(call_ex(
+                name_ex("data_encode_char", span),
+                vec![value],
+                span,
+            )),
+            "Unit" => Ok(data_ok_ex(
+                call_ex(name_ex("json_null", span), Vec::new(), span),
+                span,
+            )),
+            _ if data_int_range(n).is_some() => Ok(call_ex(
+                name_ex("data_encode_int", span),
+                vec![call_ex(name_ex("toInt", span), vec![value], span)],
+                span,
+            )),
+            _ => Ok(method_ex(value, "data_encode", Vec::new(), span)),
+        },
+        TypeExpr::List(inner, _) => {
+            // Consume by popping (an element cannot be moved out
+            // of a list by indexing), then reverse the encoded
+            // array back into order.
+            let out = data_temp(counter, "out");
+            let list = data_temp(counter, "list");
+            let bind = data_temp(counter, "elem");
+            let elem = data_encode_expr(name_ex(&bind, span), inner, span, what, counter)?;
+            Ok(data_block(
+                vec![
+                    data_let(&list, true, Some(ty.clone()), value, span),
+                    data_let(
+                        &out,
+                        true,
+                        None,
+                        call_ex(name_ex("json_array", span), Vec::new(), span),
+                        span,
+                    ),
+                    Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
+                        label: None,
+                        cond: ex(
+                            ExprKind::Binary(
+                                BinOp::Gt,
+                                Box::new(method_ex(name_ex(&list, span), "len", Vec::new(), span)),
+                                Box::new(ex(ExprKind::Int(0), span)),
+                            ),
+                            span,
+                        ),
+                        body: Block {
+                            stmts: vec![Stmt::Expr(ex(
+                                ExprKind::Match(
+                                    Box::new(method_ex(
+                                        name_ex(&list, span),
+                                        "pop",
+                                        Vec::new(),
+                                        span,
+                                    )),
+                                    vec![
+                                        Arm {
+                                            pattern: Pattern::Variant(
+                                                "Some".to_string(),
+                                                vec![bind.clone()],
+                                            ),
+                                            guard: None,
+                                            body: ArmBody::Expr(call_ex(
+                                                name_ex("json_array_push", span),
+                                                vec![
+                                                    ex(
+                                                        ExprKind::Unary(
+                                                            UnOp::RefMut,
+                                                            Box::new(name_ex(&out, span)),
+                                                        ),
+                                                        span,
+                                                    ),
+                                                    data_try_ex(elem, span),
+                                                ],
+                                                span,
+                                            )),
+                                            span,
+                                        },
+                                        Arm {
+                                            pattern: Pattern::Variant(
+                                                "None".to_string(),
+                                                Vec::new(),
+                                            ),
+                                            guard: None,
+                                            body: ArmBody::Block(Block {
+                                                stmts: Vec::new(),
+                                                tail: None,
+                                                span,
+                                            }),
+                                            span,
+                                        },
+                                    ],
+                                ),
+                                span,
+                            ))],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                data_ok_ex(
+                    call_ex(
+                        name_ex("data_json_array_reversed", span),
+                        vec![name_ex(&out, span)],
+                        span,
+                    ),
+                    span,
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Option(inner, _) => {
+            let bind = data_temp(counter, "v");
+            let some = data_encode_expr(name_ex(&bind, span), inner, span, what, counter)?;
+            Ok(ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".to_string(), vec![bind]),
+                            guard: None,
+                            body: ArmBody::Expr(some),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(data_ok_ex(
+                                call_ex(name_ex("json_null", span), Vec::new(), span),
+                                span,
+                            )),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Tuple(elems, _) => {
+            let out = data_temp(counter, "out");
+            let mut stmts = vec![data_let(
+                &out,
+                true,
+                None,
+                call_ex(name_ex("json_array", span), Vec::new(), span),
+                span,
+            )];
+            for (i, elem_ty) in elems.iter().enumerate() {
+                let elem = data_encode_expr(
+                    field_ex(value.clone(), &i.to_string(), span),
+                    elem_ty,
+                    span,
+                    what,
+                    counter,
+                )?;
+                stmts.push(Stmt::Expr(call_ex(
+                    name_ex("json_array_push", span),
+                    vec![
+                        ex(
+                            ExprKind::Unary(UnOp::RefMut, Box::new(name_ex(&out, span))),
+                            span,
+                        ),
+                        data_try_ex(elem, span),
+                    ],
+                    span,
+                )));
+            }
+            Ok(data_block(
+                stmts,
+                data_ok_ex(name_ex(&out, span), span),
+                span,
+            ))
+        }
+        _ => Err(derive_unsupported(span, "Serialize", what, ty)),
+    }
+}
+
+fn data_decode_expr(
+    value: Expr,
+    ty: &TypeExpr,
+    span: Span,
+    what: &str,
+    counter: &mut usize,
+) -> PResult<Expr> {
+    match ty {
+        TypeExpr::Named(n, _) => match n.as_str() {
+            "Int" | "Int64" => Ok(call_ex(
+                name_ex("data_decode_int", span),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+            "UInt64" => Ok(call_ex(
+                name_ex("data_decode_uint64", span),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+            "Float" | "Float64" => Ok(call_ex(
+                name_ex("data_decode_float", span),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+            "Float32" => Ok(call_ex(
+                name_ex("data_decode_float32", span),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+            "Bool" => Ok(call_ex(
+                name_ex("data_decode_bool", span),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+            "String" => Ok(call_ex(
+                name_ex("data_decode_string", span),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+            "Char" => Ok(call_ex(
+                name_ex("data_decode_char", span),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+            "Unit" => Ok(data_block(
+                vec![Stmt::Expr(data_try_ex(
+                    call_ex(
+                        name_ex("data_decode_unit", span),
+                        vec![data_ref_ex(value, span)],
+                        span,
+                    ),
+                    span,
+                ))],
+                data_ok_ty_ex(ex(ExprKind::TupleLit(Vec::new()), span), ty, span),
+                span,
+            )),
+            _ if data_int_range(n).is_some() => {
+                let (lo, hi) = data_int_range(n).unwrap();
+                let conv = format!("to{n}");
+                let conv = if n == "Byte" {
+                    "toByte".to_string()
+                } else {
+                    conv
+                };
+                Ok(data_block(
+                    Vec::new(),
+                    data_ok_ty_ex(
+                        call_ex(
+                            name_ex(&conv, span),
+                            vec![data_try_ex(
+                                call_ex(
+                                    name_ex("data_decode_int_range", span),
+                                    vec![
+                                        data_ref_ex(value, span),
+                                        ex(ExprKind::Int(lo), span),
+                                        ex(ExprKind::Int(hi), span),
+                                    ],
+                                    span,
+                                ),
+                                span,
+                            )],
+                            span,
+                        ),
+                        ty,
+                        span,
+                    ),
+                    span,
+                ))
+            }
+            _ => Ok(call_ex(
+                ex(
+                    ExprKind::Qualified(vec![n.clone(), "data_decode".to_string()]),
+                    span,
+                ),
+                vec![data_ref_ex(value, span)],
+                span,
+            )),
+        },
+        TypeExpr::List(inner, _) => {
+            let out = data_temp(counter, "out");
+            let idx = data_temp(counter, "i");
+            let elem = data_decode_expr(
+                call_ex(
+                    name_ex("json_clone", span),
+                    vec![data_ref_ex(
+                        ex(
+                            ExprKind::Index(
+                                Box::new(field_ex(value.clone(), "items", span)),
+                                Box::new(name_ex(&idx, span)),
+                            ),
+                            span,
+                        ),
+                        span,
+                    )],
+                    span,
+                ),
+                inner,
+                span,
+                what,
+                counter,
+            )?;
+            Ok(data_block(
+                vec![
+                    Stmt::Expr(data_try_ex(
+                        call_ex(
+                            name_ex("data_array_check", span),
+                            vec![
+                                data_ref_ex(value.clone(), span),
+                                data_ref_ex(str_ex("List", span), span),
+                            ],
+                            span,
+                        ),
+                        span,
+                    )),
+                    data_let(
+                        &out,
+                        true,
+                        Some(ty.clone()),
+                        ex(ExprKind::ListLit(Vec::new()), span),
+                        span,
+                    ),
+                    data_let(
+                        &idx,
+                        true,
+                        Some(named_ty("Int", span)),
+                        ex(ExprKind::Int(0), span),
+                        span,
+                    ),
+                    Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
+                        label: None,
+                        cond: ex(
+                            ExprKind::Binary(
+                                BinOp::Lt,
+                                Box::new(name_ex(&idx, span)),
+                                Box::new(method_ex(
+                                    field_ex(value, "items", span),
+                                    "len",
+                                    Vec::new(),
+                                    span,
+                                )),
+                            ),
+                            span,
+                        ),
+                        body: Block {
+                            stmts: vec![
+                                Stmt::Expr(method_ex(
+                                    name_ex(&out, span),
+                                    "push",
+                                    vec![data_try_ex(elem, span)],
+                                    span,
+                                )),
+                                Stmt::Assign {
+                                    place: name_ex(&idx, span),
+                                    value: ex(ExprKind::Int(1), span),
+                                    span,
+                                    compound: Some(BinOp::Add),
+                                },
+                            ],
+                            tail: None,
+                            span,
+                        },
+                        span,
+                    },
+                ],
+                data_ok_ty_ex(name_ex(&out, span), ty, span),
+                span,
+            ))
+        }
+        TypeExpr::Option(inner, _) => {
+            let decoded = data_decode_expr(value.clone(), inner, span, what, counter)?;
+            Ok(ex(
+                ExprKind::If(
+                    Box::new(call_ex(
+                        name_ex("json_is_null", span),
+                        vec![data_ref_ex(value, span)],
+                        span,
+                    )),
+                    Block {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(data_ok_ty_ex(
+                            ex(
+                                ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+                                span,
+                            ),
+                            ty,
+                            span,
+                        ))),
+                        span,
+                    },
+                    Block {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(data_ok_ty_ex(
+                            call_ex(
+                                ex(
+                                    ExprKind::Qualified(vec![
+                                        "Option".to_string(),
+                                        "Some".to_string(),
+                                    ]),
+                                    span,
+                                ),
+                                vec![data_try_ex(decoded, span)],
+                                span,
+                            ),
+                            ty,
+                            span,
+                        ))),
+                        span,
+                    },
+                ),
+                span,
+            ))
+        }
+        TypeExpr::Tuple(elems, _) => {
+            let mut stmts = vec![Stmt::Expr(data_try_ex(
+                call_ex(
+                    name_ex("data_tuple_check", span),
+                    vec![
+                        data_ref_ex(value.clone(), span),
+                        ex(ExprKind::Int(elems.len() as i64), span),
+                    ],
+                    span,
+                ),
+                span,
+            ))];
+            let mut parts = Vec::new();
+            for (i, elem_ty) in elems.iter().enumerate() {
+                parts.push(data_try_ex(
+                    data_decode_expr(
+                        call_ex(
+                            name_ex("json_clone", span),
+                            vec![data_ref_ex(
+                                ex(
+                                    ExprKind::Index(
+                                        Box::new(field_ex(value.clone(), "items", span)),
+                                        Box::new(ex(ExprKind::Int(i as i64), span)),
+                                    ),
+                                    span,
+                                ),
+                                span,
+                            )],
+                            span,
+                        ),
+                        elem_ty,
+                        span,
+                        what,
+                        counter,
+                    )?,
+                    span,
+                ));
+            }
+            stmts.push(Stmt::Expr(ex(ExprKind::TupleLit(Vec::new()), span)));
+            let _ = &stmts;
+            Ok(data_block(
+                stmts[..stmts.len() - 1].to_vec(),
+                data_ok_ty_ex(ex(ExprKind::TupleLit(parts), span), ty, span),
+                span,
+            ))
+        }
+        _ => Err(derive_unsupported(span, "Deserialize", what, ty)),
+    }
+}
+
+fn data_schema_expr(ty: &TypeExpr, span: Span, what: &str, prefix: &str) -> PResult<Expr> {
+    match ty {
+        TypeExpr::Named(n, _) => match n.as_str() {
+            "Int" | "Int64" => Ok(call_ex(name_ex("data_schema_int", span), Vec::new(), span)),
+            "UInt64" => Ok(call_ex(
+                name_ex("data_schema_range", span),
+                vec![
+                    data_ref_ex(
+                        call_ex(name_ex("data_schema_int", span), Vec::new(), span),
+                        span,
+                    ),
+                    ex(ExprKind::Float(0.0), span),
+                    ex(ExprKind::Float(18446744073709551616.0), span),
+                ],
+                span,
+            )),
+            "Float" | "Float64" | "Float32" => Ok(call_ex(
+                name_ex("data_schema_float", span),
+                Vec::new(),
+                span,
+            )),
+            "Bool" => Ok(call_ex(name_ex("data_schema_bool", span), Vec::new(), span)),
+            "String" => Ok(call_ex(
+                name_ex("data_schema_string", span),
+                Vec::new(),
+                span,
+            )),
+            "Char" => Ok(call_ex(
+                name_ex("data_schema_length", span),
+                vec![
+                    data_ref_ex(
+                        call_ex(name_ex("data_schema_string", span), Vec::new(), span),
+                        span,
+                    ),
+                    ex(ExprKind::Int(1), span),
+                    ex(ExprKind::Int(1), span),
+                ],
+                span,
+            )),
+            "Unit" => Ok(call_ex(name_ex("data_schema_null", span), Vec::new(), span)),
+            _ if data_int_range(n).is_some() => {
+                let (lo, hi) = data_int_range(n).unwrap();
+                Ok(call_ex(
+                    name_ex("data_schema_range", span),
+                    vec![
+                        data_ref_ex(
+                            call_ex(name_ex("data_schema_int", span), Vec::new(), span),
+                            span,
+                        ),
+                        ex(ExprKind::Float(lo as f64), span),
+                        ex(ExprKind::Float(hi as f64), span),
+                    ],
+                    span,
+                ))
+            }
+            _ => Ok(call_ex(
+                ex(
+                    ExprKind::Qualified(vec![n.clone(), format!("data_{prefix}_schema")]),
+                    span,
+                ),
+                Vec::new(),
+                span,
+            )),
+        },
+        TypeExpr::List(inner, _) => Ok(call_ex(
+            name_ex("data_schema_array", span),
+            vec![data_schema_expr(inner, span, what, prefix)?],
+            span,
+        )),
+        TypeExpr::Option(inner, _) => Ok(call_ex(
+            name_ex("data_schema_option", span),
+            vec![data_schema_expr(inner, span, what, prefix)?],
+            span,
+        )),
+        TypeExpr::Tuple(elems, _) => {
+            let mut schema = call_ex(name_ex("data_schema_tuple", span), Vec::new(), span);
+            for (i, elem_ty) in elems.iter().enumerate() {
+                schema = call_ex(
+                    name_ex("data_schema_field", span),
+                    vec![
+                        data_ref_ex(schema, span),
+                        data_ref_ex(str_ex(&i.to_string(), span), span),
+                        data_schema_expr(elem_ty, span, what, prefix)?,
+                        ex(ExprKind::Bool(true), span),
+                    ],
+                    span,
+                );
+            }
+            Ok(schema)
+        }
+        _ => Err(derive_unsupported(span, "Serialize", what, ty)),
+    }
+}
+
+fn data_trait_impl(type_name: &str, trait_name: &str, methods: Vec<FnDecl>, span: Span) -> Item {
+    Item::Impl(ImplDecl {
+        type_name: type_name.to_string(),
+        trait_name: Some(trait_name.to_string()),
+        span,
+        methods,
+    })
+}
+
+fn data_name_version_schema_methods(
+    type_name: &str,
+    prefix: &str,
+    schema: Expr,
+    span: Span,
+) -> Vec<FnDecl> {
+    vec![
+        derive_method(
+            &format!("data_{prefix}_name"),
+            Vec::new(),
+            named_ty("String", span),
+            str_ex(type_name, span),
+            span,
+        ),
+        derive_method(
+            &format!("data_{prefix}_version"),
+            Vec::new(),
+            named_ty("Int", span),
+            ex(ExprKind::Int(1), span),
+            span,
+        ),
+        derive_method(
+            &format!("data_{prefix}_schema"),
+            Vec::new(),
+            named_ty("DataSchema", span),
+            schema,
+            span,
+        ),
+    ]
+}
+
+fn data_struct_schema(decl: &StructDecl, span: Span, prefix: &str) -> PResult<Expr> {
+    let mut schema = call_ex(
+        name_ex("data_schema_object", span),
+        vec![
+            data_ref_ex(str_ex(&decl.name, span), span),
+            ex(ExprKind::Int(1), span),
+        ],
+        span,
+    );
+    for (fname, fty, _) in &decl.fields {
+        let required = !matches!(fty, TypeExpr::Option(_, _));
+        schema = call_ex(
+            name_ex("data_schema_field", span),
+            vec![
+                data_ref_ex(schema, span),
+                data_ref_ex(str_ex(fname, span), span),
+                data_schema_expr(fty, span, &format!("field `{fname}`"), prefix)?,
+                ex(ExprKind::Bool(required), span),
+            ],
+            span,
+        );
+    }
+    Ok(schema)
+}
+
+fn data_derive_struct(decl: &StructDecl, derive: &str, span: Span) -> PResult<Item> {
+    let mut counter = 0usize;
+    if derive == "Serialize" {
+        // match self { Name { f: $f_f, ... } => { build object } }
+        let mut stmts = vec![data_let(
+            "$out",
+            true,
+            None,
+            call_ex(name_ex("json_object", span), Vec::new(), span),
+            span,
+        )];
+        let mut pattern_fields = Vec::new();
+        for (fname, fty, _) in &decl.fields {
+            let bind = format!("$f_{fname}");
+            pattern_fields.push((fname.clone(), Pattern::Binding(bind.clone())));
+            let encoded = data_encode_expr(
+                name_ex(&bind, span),
+                fty,
+                span,
+                &format!("field `{fname}`"),
+                &mut counter,
+            )?;
+            stmts.push(Stmt::Expr(call_ex(
+                name_ex("json_object_put", span),
+                vec![
+                    ex(
+                        ExprKind::Unary(UnOp::RefMut, Box::new(name_ex("$out", span))),
+                        span,
+                    ),
+                    data_ref_ex(str_ex(fname, span), span),
+                    data_try_ex(encoded, span),
+                ],
+                span,
+            )));
+        }
+        let body = ex(
+            ExprKind::Match(
+                Box::new(name_ex("self", span)),
+                vec![Arm {
+                    pattern: Pattern::Struct {
+                        name: decl.name.clone(),
+                        fields: pattern_fields,
+                        rest: false,
+                    },
+                    guard: None,
+                    body: ArmBody::Block(Block {
+                        stmts,
+                        tail: Some(Box::new(data_ok_ex(name_ex("$out", span), span))),
+                        span,
+                    }),
+                    span,
+                }],
+            ),
+            span,
+        );
+        let mut methods = vec![derive_method(
+            "data_encode",
+            vec![("self".to_string(), named_ty("Self", span), span)],
+            data_result_ty(named_ty("Json", span), span),
+            body,
+            span,
+        )];
+        methods.extend(data_name_version_schema_methods(
+            &decl.name,
+            "encode",
+            data_struct_schema(decl, span, "encode")?,
+            span,
+        ));
+        Ok(data_trait_impl(&decl.name, "DataEncode", methods, span))
+    } else {
+        let allowed: Vec<Expr> = decl
+            .fields
+            .iter()
+            .map(|(fname, _, _)| str_ex(fname, span))
+            .collect();
+        let mut stmts = vec![Stmt::Expr(data_try_ex(
+            call_ex(
+                name_ex("data_object_check", span),
+                vec![
+                    name_ex("value", span),
+                    data_ref_ex(ex(ExprKind::ListLit(allowed), span), span),
+                    data_ref_ex(str_ex(&decl.name, span), span),
+                ],
+                span,
+            ),
+            span,
+        ))];
+        let mut fields = Vec::new();
+        for (fname, fty, _) in &decl.fields {
+            let local = format!("$f_{fname}");
+            let decoded = match fty {
+                TypeExpr::Option(inner, _) => {
+                    let raw = data_temp(&mut counter, "raw");
+                    stmts.push(data_let(
+                        &raw,
+                        false,
+                        None,
+                        call_ex(
+                            name_ex("data_optional_field", span),
+                            vec![
+                                name_ex("value", span),
+                                data_ref_ex(str_ex(fname, span), span),
+                            ],
+                            span,
+                        ),
+                        span,
+                    ));
+                    let bind = data_temp(&mut counter, "v");
+                    let inner_decoded = data_decode_expr(
+                        name_ex(&bind, span),
+                        inner,
+                        span,
+                        &format!("field `{fname}`"),
+                        &mut counter,
+                    )?;
+                    ex(
+                        ExprKind::Match(
+                            Box::new(name_ex(&raw, span)),
+                            vec![
+                                Arm {
+                                    pattern: Pattern::Variant("Some".to_string(), vec![bind]),
+                                    guard: None,
+                                    body: ArmBody::Expr(data_ok_ty_ex(
+                                        call_ex(
+                                            ex(
+                                                ExprKind::Qualified(vec![
+                                                    "Option".to_string(),
+                                                    "Some".to_string(),
+                                                ]),
+                                                span,
+                                            ),
+                                            vec![data_try_ex(inner_decoded, span)],
+                                            span,
+                                        ),
+                                        fty,
+                                        span,
+                                    )),
+                                    span,
+                                },
+                                Arm {
+                                    pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                                    guard: None,
+                                    body: ArmBody::Expr(data_ok_ty_ex(
+                                        ex(
+                                            ExprKind::Qualified(vec![
+                                                "Option".to_string(),
+                                                "None".to_string(),
+                                            ]),
+                                            span,
+                                        ),
+                                        fty,
+                                        span,
+                                    )),
+                                    span,
+                                },
+                            ],
+                        ),
+                        span,
+                    )
+                }
+                _ => {
+                    let raw = data_temp(&mut counter, "raw");
+                    stmts.push(data_let(
+                        &raw,
+                        false,
+                        None,
+                        data_try_ex(
+                            call_ex(
+                                name_ex("data_required_field", span),
+                                vec![
+                                    name_ex("value", span),
+                                    data_ref_ex(str_ex(fname, span), span),
+                                    data_ref_ex(str_ex(&decl.name, span), span),
+                                ],
+                                span,
+                            ),
+                            span,
+                        ),
+                        span,
+                    ));
+                    data_decode_expr(
+                        name_ex(&raw, span),
+                        fty,
+                        span,
+                        &format!("field `{fname}`"),
+                        &mut counter,
+                    )?
+                }
+            };
+            // Wrap errors with the field name.
+            let wrapped = ex(
+                ExprKind::Match(
+                    Box::new(decoded),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant(
+                                "Ok".to_string(),
+                                vec![format!("$ok{}", counter)],
+                            ),
+                            guard: None,
+                            body: ArmBody::Expr(name_ex(&format!("$ok{}", counter), span)),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant(
+                                "Err".to_string(),
+                                vec![format!("$err{}", counter)],
+                            ),
+                            guard: None,
+                            body: ArmBody::Block(Block {
+                                stmts: vec![Stmt::Return(
+                                    Some(data_err_ex(
+                                        call_ex(
+                                            name_ex("data_field_error", span),
+                                            vec![
+                                                data_ref_ex(str_ex(fname, span), span),
+                                                name_ex(&format!("$err{}", counter), span),
+                                            ],
+                                            span,
+                                        ),
+                                        span,
+                                    )),
+                                    span,
+                                )],
+                                tail: None,
+                                span,
+                            }),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            );
+            stmts.push(data_let(&local, false, Some(fty.clone()), wrapped, span));
+            fields.push((fname.clone(), name_ex(&local, span), span));
+        }
+        let body = data_block(
+            stmts,
+            data_ok_ty_ex(
+                ex(ExprKind::StructLit(decl.name.clone(), fields), span),
+                &named_ty("Self", span),
+                span,
+            ),
+            span,
+        );
+        let mut methods = vec![derive_method(
+            "data_decode",
+            vec![(
+                "value".to_string(),
+                TypeExpr::Ref(false, Box::new(named_ty("Json", span)), span),
+                span,
+            )],
+            data_result_ty(named_ty("Self", span), span),
+            body,
+            span,
+        )];
+        methods.extend(data_name_version_schema_methods(
+            &decl.name,
+            "decode",
+            data_struct_schema(decl, span, "decode")?,
+            span,
+        ));
+        Ok(data_trait_impl(&decl.name, "DataDecode", methods, span))
+    }
+}
+
+fn data_enum_schema(decl: &EnumDecl, span: Span, prefix: &str) -> PResult<Expr> {
+    let mut schema = call_ex(
+        name_ex("data_schema_enum", span),
+        vec![
+            data_ref_ex(str_ex(&decl.name, span), span),
+            ex(ExprKind::Int(1), span),
+        ],
+        span,
+    );
+    for (vname, payload, _) in &decl.variants {
+        if payload.is_empty() {
+            schema = call_ex(
+                name_ex("data_schema_unit_variant", span),
+                vec![
+                    data_ref_ex(schema, span),
+                    data_ref_ex(str_ex(vname, span), span),
+                ],
+                span,
+            );
+        } else {
+            let payload_schema = if payload.len() == 1 {
+                data_schema_expr(
+                    &payload[0],
+                    span,
+                    &format!("variant `{vname}` payload"),
+                    prefix,
+                )?
+            } else {
+                data_schema_expr(
+                    &TypeExpr::Tuple(payload.clone(), span),
+                    span,
+                    &format!("variant `{vname}` payload"),
+                    prefix,
+                )?
+            };
+            schema = call_ex(
+                name_ex("data_schema_variant", span),
+                vec![
+                    data_ref_ex(schema, span),
+                    data_ref_ex(str_ex(vname, span), span),
+                    payload_schema,
+                ],
+                span,
+            );
+        }
+    }
+    Ok(schema)
+}
+
+fn data_derive_enum(decl: &EnumDecl, derive: &str, span: Span) -> PResult<Item> {
+    let mut counter = 0usize;
+    if derive == "Serialize" {
+        let mut arms = Vec::new();
+        for (vname, payload, _) in &decl.variants {
+            let binds: Vec<String> = (0..payload.len()).map(|i| format!("$v{i}")).collect();
+            let body = if payload.is_empty() {
+                call_ex(
+                    name_ex("data_encode_string", span),
+                    vec![str_ex(vname, span)],
+                    span,
+                )
+            } else if payload.len() == 1 {
+                let encoded = data_encode_expr(
+                    name_ex(&binds[0], span),
+                    &payload[0],
+                    span,
+                    &format!("variant `{vname}` payload"),
+                    &mut counter,
+                )?;
+                data_block(
+                    vec![
+                        data_let(
+                            "$out",
+                            true,
+                            None,
+                            call_ex(name_ex("json_object", span), Vec::new(), span),
+                            span,
+                        ),
+                        Stmt::Expr(call_ex(
+                            name_ex("json_object_put", span),
+                            vec![
+                                ex(
+                                    ExprKind::Unary(UnOp::RefMut, Box::new(name_ex("$out", span))),
+                                    span,
+                                ),
+                                data_ref_ex(str_ex(vname, span), span),
+                                data_try_ex(encoded, span),
+                            ],
+                            span,
+                        )),
+                    ],
+                    data_ok_ex(name_ex("$out", span), span),
+                    span,
+                )
+            } else {
+                let encoded = data_encode_expr(
+                    ex(
+                        ExprKind::TupleLit(binds.iter().map(|b| name_ex(b, span)).collect()),
+                        span,
+                    ),
+                    &TypeExpr::Tuple(payload.clone(), span),
+                    span,
+                    &format!("variant `{vname}` payload"),
+                    &mut counter,
+                )?;
+                data_block(
+                    vec![
+                        data_let(
+                            "$out",
+                            true,
+                            None,
+                            call_ex(name_ex("json_object", span), Vec::new(), span),
+                            span,
+                        ),
+                        Stmt::Expr(call_ex(
+                            name_ex("json_object_put", span),
+                            vec![
+                                ex(
+                                    ExprKind::Unary(UnOp::RefMut, Box::new(name_ex("$out", span))),
+                                    span,
+                                ),
+                                data_ref_ex(str_ex(vname, span), span),
+                                data_try_ex(encoded, span),
+                            ],
+                            span,
+                        )),
+                    ],
+                    data_ok_ex(name_ex("$out", span), span),
+                    span,
+                )
+            };
+            arms.push(Arm {
+                pattern: Pattern::Variant(vname.clone(), binds),
+                guard: None,
+                body: ArmBody::Expr(body),
+                span,
+            });
+        }
+        let body = ex(ExprKind::Match(Box::new(name_ex("self", span)), arms), span);
+        let mut methods = vec![derive_method(
+            "data_encode",
+            vec![("self".to_string(), named_ty("Self", span), span)],
+            data_result_ty(named_ty("Json", span), span),
+            body,
+            span,
+        )];
+        methods.extend(data_name_version_schema_methods(
+            &decl.name,
+            "encode",
+            data_enum_schema(decl, span, "encode")?,
+            span,
+        ));
+        Ok(data_trait_impl(&decl.name, "DataEncode", methods, span))
+    } else {
+        // if string: unit variant by name; else if single-key
+        // object: payload variant. Everything else is Err.
+        let mut stmts: Vec<Stmt> = Vec::new();
+        let mut unit_checks: Vec<Stmt> = Vec::new();
+        for (vname, payload, _) in &decl.variants {
+            if payload.is_empty() {
+                unit_checks.push(Stmt::If {
+                    cond: ex(
+                        ExprKind::Binary(
+                            BinOp::Eq,
+                            Box::new(name_ex("$name", span)),
+                            Box::new(str_ex(vname, span)),
+                        ),
+                        span,
+                    ),
+                    then: Block {
+                        stmts: vec![Stmt::Return(
+                            Some(data_ok_ty_ex(
+                                ex(
+                                    ExprKind::Qualified(vec![decl.name.clone(), vname.clone()]),
+                                    span,
+                                ),
+                                &named_ty("Self", span),
+                                span,
+                            )),
+                            span,
+                        )],
+                        tail: None,
+                        span,
+                    },
+                    els: None,
+                    span,
+                });
+            }
+        }
+        unit_checks.push(Stmt::Return(
+            Some(data_err_ex(
+                concat_ex(
+                    vec![
+                        str_ex(&format!("{}: unknown variant: ", decl.name), span),
+                        name_ex("$name", span),
+                    ],
+                    span,
+                ),
+                span,
+            )),
+            span,
+        ));
+        stmts.push(Stmt::If {
+            cond: ex(
+                ExprKind::Binary(
+                    BinOp::Eq,
+                    Box::new(field_ex(name_ex("value", span), "kind", span)),
+                    Box::new(name_ex("JSON_STRING", span)),
+                ),
+                span,
+            ),
+            then: Block {
+                stmts: {
+                    let mut inner = vec![data_let(
+                        "$name",
+                        false,
+                        None,
+                        data_try_ex(
+                            call_ex(
+                                name_ex("data_decode_string", span),
+                                vec![name_ex("value", span)],
+                                span,
+                            ),
+                            span,
+                        ),
+                        span,
+                    )];
+                    inner.extend(unit_checks);
+                    inner
+                },
+                tail: None,
+                span,
+            },
+            els: None,
+            span,
+        });
+        let payload_names: Vec<Expr> = decl
+            .variants
+            .iter()
+            .filter(|(_, payload, _)| !payload.is_empty())
+            .map(|(vname, _, _)| str_ex(vname, span))
+            .collect();
+        stmts.push(Stmt::Expr(data_try_ex(
+            call_ex(
+                name_ex("data_object_check", span),
+                vec![
+                    name_ex("value", span),
+                    data_ref_ex(ex(ExprKind::ListLit(payload_names), span), span),
+                    data_ref_ex(str_ex(&decl.name, span), span),
+                ],
+                span,
+            ),
+            span,
+        )));
+        stmts.push(Stmt::If {
+            cond: ex(
+                ExprKind::Binary(
+                    BinOp::NotEq,
+                    Box::new(method_ex(
+                        field_ex(name_ex("value", span), "keys", span),
+                        "len",
+                        Vec::new(),
+                        span,
+                    )),
+                    Box::new(ex(ExprKind::Int(1), span)),
+                ),
+                span,
+            ),
+            then: Block {
+                stmts: vec![Stmt::Return(
+                    Some(data_err_ex(
+                        str_ex(
+                            &format!("{}: expected a single variant key", decl.name),
+                            span,
+                        ),
+                        span,
+                    )),
+                    span,
+                )],
+                tail: None,
+                span,
+            },
+            els: None,
+            span,
+        });
+        for (vname, payload, _) in &decl.variants {
+            if payload.is_empty() {
+                continue;
+            }
+            let raw = data_temp(&mut counter, "raw");
+            let decoded = if payload.len() == 1 {
+                let one = data_decode_expr(
+                    name_ex(&raw, span),
+                    &payload[0],
+                    span,
+                    &format!("variant `{vname}` payload"),
+                    &mut counter,
+                )?;
+                call_ex(
+                    ex(
+                        ExprKind::Qualified(vec![decl.name.clone(), vname.clone()]),
+                        span,
+                    ),
+                    vec![data_try_ex(one, span)],
+                    span,
+                )
+            } else {
+                let tuple_ty = TypeExpr::Tuple(payload.clone(), span);
+                let tuple_local = data_temp(&mut counter, "tuple");
+                let decoded_tuple = data_decode_expr(
+                    name_ex(&raw, span),
+                    &tuple_ty,
+                    span,
+                    &format!("variant `{vname}` payload"),
+                    &mut counter,
+                )?;
+                let args: Vec<Expr> = (0..payload.len())
+                    .map(|i| field_ex(name_ex(&tuple_local, span), &i.to_string(), span))
+                    .collect();
+                // Block: let $tuple = decode(...)?; Variant($tuple.0, ...)
+                data_block(
+                    vec![data_let(
+                        &tuple_local,
+                        false,
+                        Some(tuple_ty),
+                        data_try_ex(decoded_tuple, span),
+                        span,
+                    )],
+                    call_ex(
+                        ex(
+                            ExprKind::Qualified(vec![decl.name.clone(), vname.clone()]),
+                            span,
+                        ),
+                        args,
+                        span,
+                    ),
+                    span,
+                )
+            };
+            stmts.push(Stmt::If {
+                cond: call_ex(
+                    name_ex("json_object_has", span),
+                    vec![
+                        name_ex("value", span),
+                        data_ref_ex(str_ex(vname, span), span),
+                    ],
+                    span,
+                ),
+                then: Block {
+                    stmts: vec![
+                        data_let(
+                            &raw,
+                            false,
+                            None,
+                            data_try_ex(
+                                call_ex(
+                                    name_ex("data_required_field", span),
+                                    vec![
+                                        name_ex("value", span),
+                                        data_ref_ex(str_ex(vname, span), span),
+                                        data_ref_ex(str_ex(&decl.name, span), span),
+                                    ],
+                                    span,
+                                ),
+                                span,
+                            ),
+                            span,
+                        ),
+                        Stmt::Return(
+                            Some(data_ok_ty_ex(decoded, &named_ty("Self", span), span)),
+                            span,
+                        ),
+                    ],
+                    tail: None,
+                    span,
+                },
+                els: None,
+                span,
+            });
+        }
+        let body = data_block(
+            stmts,
+            data_err_ex(
+                str_ex(&format!("{}: unknown variant", decl.name), span),
+                span,
+            ),
+            span,
+        );
+        let mut methods = vec![derive_method(
+            "data_decode",
+            vec![(
+                "value".to_string(),
+                TypeExpr::Ref(false, Box::new(named_ty("Json", span)), span),
+                span,
+            )],
+            data_result_ty(named_ty("Self", span), span),
+            body,
+            span,
+        )];
+        methods.extend(data_name_version_schema_methods(
+            &decl.name,
+            "decode",
+            data_enum_schema(decl, span, "decode")?,
+            span,
+        ));
+        Ok(data_trait_impl(&decl.name, "DataDecode", methods, span))
+    }
+}
+
 fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<Item>> {
     let names = derive_names(anns, &format!("struct `{}`", decl.name))?;
     if names.is_empty() {
@@ -8029,8 +9472,12 @@ fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<It
     }
     let span = decl.span;
     let mut methods = Vec::new();
+    let mut items = Vec::new();
     for derive in &names {
         match derive.as_str() {
+            "Serialize" | "Deserialize" => {
+                items.push(data_derive_struct(decl, derive, span)?);
+            }
             "Debug" => {
                 let mut parts = vec![str_ex(&format!("{} {{ ", decl.name), span)];
                 for (i, (fname, fty, _)) in decl.fields.iter().enumerate() {
@@ -8120,7 +9567,10 @@ fn derive_items_struct(decl: &StructDecl, anns: &[Annotation]) -> PResult<Vec<It
             _ => unreachable!(),
         }
     }
-    Ok(vec![derive_impl(&decl.name, methods, span)])
+    if !methods.is_empty() {
+        items.push(derive_impl(&decl.name, methods, span));
+    }
+    Ok(items)
 }
 
 fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>> {
@@ -8143,7 +9593,7 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
     // Copy payloads (Int/Float/Bool) can be derived; anything else
     // is rejected here instead of failing inside generated code.
     for derive in &names {
-        if derive == "Default" {
+        if derive == "Default" || derive == "Serialize" || derive == "Deserialize" {
             continue;
         }
         for (vname, payload, _) in &decl.variants {
@@ -8168,8 +9618,12 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
             .collect()
     };
     let mut methods = Vec::new();
+    let mut items = Vec::new();
     for derive in &names {
         match derive.as_str() {
+            "Serialize" | "Deserialize" => {
+                items.push(data_derive_enum(decl, derive, span)?);
+            }
             "Debug" => {
                 let mut arms = Vec::new();
                 for (vname, payload, _) in &decl.variants {
@@ -8325,7 +9779,10 @@ fn derive_items_enum(decl: &EnumDecl, anns: &[Annotation]) -> PResult<Vec<Item>>
             _ => unreachable!(),
         }
     }
-    Ok(vec![derive_impl(&decl.name, methods, span)])
+    if !methods.is_empty() {
+        items.push(derive_impl(&decl.name, methods, span));
+    }
+    Ok(items)
 }
 
 // ---- AST walker (post-order: children first, then the node) ----
@@ -9328,6 +10785,67 @@ fn resolve_call_args(
     }
     *args = resolved;
     Ok(())
+}
+
+/// Resolve omitted default arguments in calls to free
+/// functions defined in *another* file of the merged program
+/// (e.g. `assert(cond)` importing `std/core.yev`, whose
+/// message parameter defaults to ""). Per-file expansion
+/// (`expand_program`) cannot see the imported declaration, so
+/// the loader runs this once over the merged items before
+/// checking. Only calls with fewer positional arguments than
+/// parameters are touched; full calls, named-argument calls
+/// (already resolved or rejected per file) and calls to
+/// functions without defaults are left exactly as they are.
+pub fn resolve_imported_defaults(items: &mut [Item]) -> PResult<()> {
+    let mut sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>> =
+        std::collections::HashMap::new();
+    for item in items.iter() {
+        if let Item::Fn(decl) = item {
+            if decl.defaults.iter().any(|d| d.is_some()) {
+                let params: Vec<(String, Option<Expr>)> = decl
+                    .params
+                    .iter()
+                    .map(|(name, _, _)| name.clone())
+                    .zip(decl.defaults.iter().cloned())
+                    .collect();
+                sigs.entry(decl.name.clone()).or_insert(params);
+            }
+        }
+    }
+    if sigs.is_empty() {
+        return Ok(());
+    }
+    map_items(items, &mut |node| {
+        let span = node.span;
+        match &mut node.kind {
+            ExprKind::Call(callee, args) => {
+                if let ExprKind::Name(name) = &callee.kind {
+                    if let Some(params) = sigs.get(name) {
+                        if args.len() < params.len()
+                            && !args.iter().any(is_named_arg)
+                        {
+                            let name = name.clone();
+                            let params = params.clone();
+                            resolve_call_args(&name, &params, args, span)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::GenericCall(name, _, args) => {
+                if let Some(params) = sigs.get(name) {
+                    if args.len() < params.len() && !args.iter().any(is_named_arg) {
+                        let name = name.clone();
+                        let params = params.clone();
+                        resolve_call_args(&name, &params, args, span)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    })
 }
 
 fn check_default_const_form(

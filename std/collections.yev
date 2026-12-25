@@ -1725,3 +1725,1361 @@ fn str_pq_pop(q: &mut StrPriorityQueue) -> Option<String> {
     }
     return Option::Some(top);
 }
+
+// ---------- Spec ch20.3 catalog: generic collections ----------
+// Closure pass (docs/closure-collections.md). The spec catalog
+// (map/filter/flatMap/reduce/fold/first/last/any/all/groupBy/
+// sorted/distinct/zip/chunked/binarySearch) is implemented here
+// generically over List<T>, the language's concrete iterable:
+// generator functions return List<T>, and the lazy Seq<T> layer
+// below covers ch10.2 lazy sequences. Adaptations from the
+// spec's preliminary signatures, stated honestly:
+//   Iterable<T>   -> &List<T> (no Iterable trait in the language)
+//   (T) -> U      -> fn(&T) -> U (borrowed element, no move)
+//   Ordering      -> the Ordering enum below (comparator result)
+//   Map<K, V>     -> the generic Map struct below
+//   SortedList<T> -> the generic SortedList struct below
+//   SearchResult  -> the SearchResult struct below
+// Every function in this section states effect, errors, cost
+// and permissions (ch20 general rule). Permissions are none
+// throughout: pure computation, no I/O, no system access.
+// Callbacks may have their own effects; these functions call
+// them exactly as documented per function. Integer overflow in
+// a callback follows the language rule (panic).
+
+// Ordering: comparator result (Rust cmp::Ordering / Go cmp).
+// Effect: plain value. Errors: none. Cost: O(1).
+enum Ordering {
+    Less,
+    Equal,
+    Greater
+}
+// Effect: reverse an ordering. Errors: none. Cost: O(1).
+fn ordering_reverse(o: Ordering) -> Ordering {
+    match o {
+        Less => { return Ordering::Greater; },
+        Equal => { return Ordering::Equal; },
+        Greater => { return Ordering::Less; }
+    };
+}
+// Effect: -1 / 0 / 1 form. Errors: none. Cost: O(1).
+fn ordering_to_int(o: Ordering) -> Int {
+    match o {
+        Less => { return 0 - 1; },
+        Equal => { return 0; },
+        Greater => { return 1; }
+    };
+}
+// Effect: sign of an Int as Ordering. Errors: none. Cost: O(1).
+fn ordering_from_int(n: Int) -> Ordering {
+    if n < 0 {
+        return Ordering::Less;
+    }
+    if n > 0 {
+        return Ordering::Greater;
+    }
+    return Ordering::Equal;
+}
+
+// Comparable: types with a total order usable by sorted_natural
+// and binary_search. Implementors must keep compare consistent
+// (antisymmetric, transitive, Equal exactly for equivalent
+// values); the library trusts it, as Rust Ord / Java Comparable
+// do. Errors/cost are the implementation's.
+trait Comparable {
+    fn compare(self: &Self, other: &Self) -> Ordering;
+}
+impl Comparable for Int {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other {
+            return Ordering::Less;
+        }
+        if self > other {
+            return Ordering::Greater;
+        }
+        return Ordering::Equal;
+    }
+}
+// String order is bytewise lexicographic over UTF-8 bytes
+// (the language's < on String), so "Z" < "a" and ordering is
+// by code point for valid UTF-8. Cost O(min length).
+impl Comparable for String {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other {
+            return Ordering::Less;
+        }
+        if self > other {
+            return Ordering::Greater;
+        }
+        return Ordering::Equal;
+    }
+}
+// Float order: numeric, with NaN greater than every value
+// including +inf, and -0.0 Equal to +0.0 (so compare is a
+// total order on equivalence classes, unlike raw <). For the
+// IEEE totalOrder that also separates -0.0/+0.0 use
+// compare_floats_total. Cost O(1).
+impl Comparable for Float {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        return compare_floats(self, other);
+    }
+}
+// Bool order: false < true. Cost O(1).
+impl Comparable for Bool {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self == other {
+            return Ordering::Equal;
+        }
+        if other {
+            return Ordering::Less;
+        }
+        return Ordering::Greater;
+    }
+}
+// Effect: Float ordering as in the Comparable impl above.
+// Errors: none (NaN is ordered, never an error). Cost: O(1).
+fn compare_floats(a: &Float, b: &Float) -> Ordering {
+    let a_nan = a != a;
+    let b_nan = b != b;
+    if a_nan && b_nan {
+        return Ordering::Equal;
+    }
+    if a_nan {
+        return Ordering::Greater;
+    }
+    if b_nan {
+        return Ordering::Less;
+    }
+    if a < b {
+        return Ordering::Less;
+    }
+    if a > b {
+        return Ordering::Greater;
+    }
+    return Ordering::Equal;
+}
+// Effect: IEEE 754 totalOrder as far as the language can
+// observe it (no float bitcast exists, so NaN sign/payload are
+// unobservable and every NaN is treated as +NaN):
+// -inf < negative finite < -0.0 < +0.0 < positive finite
+// < +inf < NaN. Errors: none. Cost: O(1).
+fn compare_floats_total(a: &Float, b: &Float) -> Ordering {
+    let a_nan = a != a;
+    let b_nan = b != b;
+    if a_nan && b_nan {
+        return Ordering::Equal;
+    }
+    if a_nan {
+        return Ordering::Greater;
+    }
+    if b_nan {
+        return Ordering::Less;
+    }
+    if a < b {
+        return Ordering::Less;
+    }
+    if a > b {
+        return Ordering::Greater;
+    }
+    // Numerically equal: only -0.0 vs +0.0 can differ, seen
+    // through the sign of the reciprocal.
+    if a == 0.0 {
+        let a_neg = 1.0 / a < 0.0;
+        let b_neg = 1.0 / b < 0.0;
+        if a_neg && !b_neg {
+            return Ordering::Less;
+        }
+        if !a_neg && b_neg {
+            return Ordering::Greater;
+        }
+    }
+    return Ordering::Equal;
+}
+
+// Hashable: types usable by distinct_hashed. Contract: equal
+// values (==) must produce equal hash_value; unequal values
+// may collide. The value is not stable across versions and
+// must not be persisted or used for security.
+trait Hashable {
+    fn hash_value(self: &Self) -> Int;
+}
+// Bounded modular mixing: YEV Int overflow panics, so every
+// step stays far below the limit. Cost O(1).
+fn collections_hash_mix(h: Int, x: Int) -> Int {
+    let modulus = 1000000007;
+    var v = x % modulus;
+    if v < 0 {
+        v = v + modulus;
+    }
+    return (h * 31 + v) % modulus;
+}
+impl Hashable for Int {
+    fn hash_value(self: &Self) -> Int {
+        return collections_hash_mix(17, self);
+    }
+}
+// FNV-style over UTF-8 bytes with the bounded mix above.
+// Cost O(byte length).
+impl Hashable for String {
+    fn hash_value(self: &Self) -> Int {
+        var h = 2166136261 % 1000000007;
+        var i = 0;
+        while i < self.len() {
+            h = collections_hash_mix(h, self.byte_at(i));
+            i = i + 1;
+        }
+        return h;
+    }
+}
+impl Hashable for Bool {
+    fn hash_value(self: &Self) -> Int {
+        if self {
+            return 1231;
+        }
+        return 1237;
+    }
+}
+// No Hashable for Float: without a float bitcast, equal
+// floats at extreme magnitudes cannot be hashed reliably.
+// distinct (equality) and distinct_floats_total cover Float.
+
+// ---------- Generic Map<K, V> (spec Map type) ----------
+// Insertion-ordered association list: deterministic iteration
+// order (ch3.1: no undocumented random order), O(n) lookup.
+// The typed StrIntMap/StrStrMap above remain for their callers.
+struct Map<K, V> {
+    keys: List<K>,
+    values: List<V>
+}
+// Effect: empty map. Errors: none. Cost: O(1).
+fn gmap_new<K, V>() -> Map<K, V> {
+    return Map { keys: [], values: [] };
+}
+// Effect: index of key or -1. Errors: none. Cost: O(n) ==.
+fn gmap_index<K, V>(m: &Map<K, V>, key: &K) -> Int {
+    var i = 0;
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Effect: value for key, None when absent. Cost: O(n).
+fn gmap_get<K, V>(m: &Map<K, V>, key: &K) -> Option<V> {
+    let at = gmap_index(m, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(m.values[at]);
+}
+// Effect: insert or replace; true when newly inserted (its
+// position is the insertion point), false when replaced in
+// place. Errors: none. Cost: O(n).
+fn gmap_put<K, V>(m: &mut Map<K, V>, key: K, value: V) -> Bool {
+    let at = gmap_index(m, &key);
+    if at >= 0 {
+        m.values[at] = value;
+        return false;
+    } else {
+        m.keys.push(key);
+        m.values.push(value);
+        return true;
+    }
+}
+// Effect: membership test. Errors: none. Cost: O(n).
+fn gmap_has<K, V>(m: &Map<K, V>, key: &K) -> Bool {
+    return gmap_index(m, key) >= 0;
+}
+// Effect: remove key, preserving order of the rest; true when
+// present. Errors: none. Cost: O(n).
+fn gmap_remove<K, V>(m: &mut Map<K, V>, key: &K) -> Bool {
+    let at = gmap_index(m, key);
+    if at < 0 {
+        return false;
+    }
+    var keys: List<K> = [];
+    var values: List<V> = [];
+    var i = 0;
+    while i < m.keys.len() {
+        if i != at {
+            keys.push(m.keys[i]);
+            values.push(m.values[i]);
+        }
+        i = i + 1;
+    }
+    m.keys = keys;
+    m.values = values;
+    return true;
+}
+// Effect: entry count. Errors: none. Cost: O(1).
+fn gmap_size<K, V>(m: &Map<K, V>) -> Int {
+    return m.keys.len();
+}
+// Effect: keys in insertion order (a copy). Cost: O(n).
+fn gmap_keys<K, V>(m: &Map<K, V>) -> List<K> {
+    var out: List<K> = [];
+    var i = 0;
+    while i < m.keys.len() {
+        out.push(m.keys[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// Effect: values in insertion order (a copy). Cost: O(n).
+fn gmap_values<K, V>(m: &Map<K, V>) -> List<V> {
+    var out: List<V> = [];
+    var i = 0;
+    while i < m.values.len() {
+        out.push(m.values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Catalog functions (spec 20.3) ----------
+
+// map<T,U>(items, f) -> List<U>: transform each element.
+// Effect: new list, order preserved, input unmodified; f is
+// called once per element in order. Errors: none of its own.
+// Cost: O(n) plus f. Permissions: none.
+fn map<T, U>(xs: &List<T>, f: fn(&T) -> U) -> List<U> {
+    var out: List<U> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(f(&xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// filter<T>(items, p) -> List<T>: keep elements where p holds.
+// Effect: new list, order preserved, input unmodified; p is
+// called once per element in order. Errors: none of its own.
+// Cost: O(n) plus p. Permissions: none.
+fn filter<T>(xs: &List<T>, p: fn(&T) -> Bool) -> List<T> {
+    var out: List<T> = [];
+    var i = 0;
+    while i < xs.len() {
+        if p(&xs[i]) {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// flatMap<T,U>(items, f) -> List<U>: map to lists and
+// concatenate. Effect: new list in encounter order, input
+// unmodified; f once per element in order. Errors: none of
+// its own. Cost: O(n + total output) plus f. Permissions: none.
+fn flat_map<T, U>(xs: &List<T>, f: fn(&T) -> List<U>) -> List<U> {
+    var out: List<U> = [];
+    var i = 0;
+    while i < xs.len() {
+        let part = f(&xs[i]);
+        var j = 0;
+        while j < part.len() {
+            out.push(part[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Spec spelling alias for flat_map. Same contract.
+fn flatMap<T, U>(xs: &List<T>, f: fn(&T) -> List<U>) -> List<U> {
+    return flat_map(xs, f);
+}
+// reduce<T>(items, f) -> Option<T>: left-fold a non-empty
+// list. Effect: None for [], the element itself for [x] (f not
+// called), else f(f(x0,x1),x2)... Errors: none of its own.
+// Cost: O(n) plus f. Permissions: none.
+fn reduce<T>(xs: &List<T>, f: fn(T, &T) -> T) -> Option<T> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    var acc = xs[0];
+    var i = 1;
+    while i < xs.len() {
+        acc = f(acc, &xs[i]);
+        i = i + 1;
+    }
+    return Option::Some(acc);
+}
+// fold<T,A>(items, initial, f) -> A: left-fold from initial.
+// Effect: initial for []; f(acc, x) in order otherwise.
+// Errors: none of its own. Cost: O(n) plus f. Permissions: none.
+fn fold<T, A>(xs: &List<T>, initial: A, f: fn(A, &T) -> A) -> A {
+    var acc = initial;
+    var i = 0;
+    while i < xs.len() {
+        acc = f(acc, &xs[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+// first<T>(items) -> Option<T>: first element, None for [].
+// Effect: none. Errors: none. Cost: O(1). Permissions: none.
+fn first<T>(xs: &List<T>) -> Option<T> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(xs[0]);
+}
+// last<T>(items) -> Option<T>: last element, None for [].
+// Effect: none. Errors: none. Cost: O(1). Permissions: none.
+fn last<T>(xs: &List<T>) -> Option<T> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(xs[xs.len() - 1]);
+}
+// any<T>(items, p) -> Bool: true iff some element satisfies p.
+// Effect: short-circuits at the first true (p not called on
+// later elements); false for []. Errors: none of its own.
+// Cost: O(k) to first match plus p. Permissions: none.
+fn any<T>(xs: &List<T>, p: fn(&T) -> Bool) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if p(&xs[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// all<T>(items, p) -> Bool: true iff every element satisfies
+// p. Effect: short-circuits at the first false; true for []
+// (vacuous). Errors: none of its own. Cost: O(k) to first
+// failure plus p. Permissions: none.
+fn all<T>(xs: &List<T>, p: fn(&T) -> Bool) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if !p(&xs[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// groupBy<T,K>(items, key) -> Map<K, List<T>>: group elements
+// by key. Effect: keys in first-appearance order, each group
+// in encounter order, input unmodified; key called once per
+// element in order. Errors: none of its own. Cost: O(n * g)
+// for g groups (association list) plus key. Permissions: none.
+fn group_by<T, K>(xs: &List<T>, key: fn(&T) -> K)
+        -> Map<K, List<T> > {
+    var m: Map<K, List<T> > = Map { keys: [], values: [] };
+    var i = 0;
+    while i < xs.len() {
+        let k = key(&xs[i]);
+        let at = gmap_index(&m, &k);
+        if at < 0 {
+            m.keys.push(k);
+            var group: List<T> = [];
+            group.push(xs[i]);
+            m.values.push(group);
+        } else {
+            m.values[at].push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return m;
+}
+// Spec spelling alias for group_by. Same contract.
+fn groupBy<T, K>(xs: &List<T>, key: fn(&T) -> K)
+        -> Map<K, List<T> > {
+    return group_by(xs, key);
+}
+
+// sorted<T>(items, by) -> List<T>: stable merge sort by an
+// Ordering comparator. Effect: new list, input unmodified,
+// equal elements keep their relative order. Errors: none of
+// its own; an inconsistent comparator gives an unspecified
+// (but still a permutation) order. Cost: O(n log n)
+// comparisons plus comparator, O(n) extra space.
+// Permissions: none.
+fn sorted<T>(xs: &List<T>, by: fn(&T, &T) -> Ordering) -> List<T> {
+    var out: List<T> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let n = out.len();
+    var width = 1;
+    while width < n {
+        var aux: List<T> = [];
+        i = 0;
+        while i < n {
+            aux.push(out[i]);
+            i = i + 1;
+        }
+        var lo = 0;
+        while lo < n {
+            var mid = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            var hi = lo + width * 2;
+            if hi > n {
+                hi = n;
+            }
+            var left = lo;
+            var right = mid;
+            var at = lo;
+            while at < hi {
+                var take_left = false;
+                if left < mid && right >= hi {
+                    take_left = true;
+                } else if left < mid && right < hi {
+                    match by(&aux[left], &aux[right]) {
+                        Greater => { take_left = false; },
+                        _ => { take_left = true; }
+                    };
+                }
+                if take_left {
+                    out[at] = aux[left];
+                    left = left + 1;
+                } else {
+                    out[at] = aux[right];
+                    right = right + 1;
+                }
+                at = at + 1;
+            }
+            lo = lo + width * 2;
+        }
+        width = width * 2;
+    }
+    return out;
+}
+// sorted_natural<T: Comparable>(items) -> List<T>: sorted by
+// the type's Comparable order. Same contract as sorted.
+fn sorted_natural<T: Comparable>(xs: &List<T>) -> List<T> {
+    return sorted(xs, |a: &T, b: &T| -> Ordering {
+        return a.compare(b);
+    });
+}
+// distinct<T>(items) -> List<T>: remove duplicates, keeping
+// first occurrences in order. Equality is ==, so Float NaN
+// values are never duplicates of each other and are all kept
+// (see distinct_floats_total). Effect: new list, input
+// unmodified. Errors: none. Cost: O(n^2) == worst case; use
+// distinct_hashed for Hashable types at scale.
+// Permissions: none.
+fn distinct<T>(xs: &List<T>) -> List<T> {
+    var out: List<T> = [];
+    var i = 0;
+    while i < xs.len() {
+        var seen = false;
+        var j = 0;
+        while j < out.len() && !seen {
+            if out[j] == xs[i] {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// distinct<T: Hashable> at scale: same result as distinct,
+// hash-bucketed. Effect/errors/permissions as distinct.
+// Cost: O(n) average, O(n^2) only under adversarial hash
+// collisions (hash_value is not DoS-resistant).
+fn distinct_hashed<T: Hashable>(xs: &List<T>) -> List<T> {
+    var out: List<T> = [];
+    if xs.len() == 0 {
+        return [];
+    }
+    var bucket_count = 16;
+    while bucket_count < xs.len() * 2 {
+        bucket_count = bucket_count * 2;
+    }
+    var buckets: List<List<T> > = [];
+    var b = 0;
+    while b < bucket_count {
+        var empty: List<T> = [];
+        buckets.push(empty);
+        b = b + 1;
+    }
+    var i = 0;
+    while i < xs.len() {
+        var at = xs[i].hash_value() % bucket_count;
+        if at < 0 {
+            at = at + bucket_count;
+        }
+        var seen = false;
+        var j = 0;
+        while j < buckets[at].len() && !seen {
+            if buckets[at][j] == xs[i] {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            buckets[at].push(xs[i]);
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// distinct_by<T>(items, eq): distinct with caller equality,
+// for element types without == (structs and tuples do not
+// support == in YEV, and generic == on them is silently
+// false, so plain distinct/group_by/gmap keys require
+// ==-supporting types: Int, Float, Bool, String). Effect:
+// first occurrences in order. Errors: none of its own.
+// Cost: O(n^2) plus eq. Permissions: none.
+fn distinct_by<T>(xs: &List<T>, eq: fn(&T, &T) -> Bool) -> List<T> {
+    var out: List<T> = [];
+    var i = 0;
+    while i < xs.len() {
+        var seen = false;
+        var j = 0;
+        while j < out.len() && !seen {
+            if eq(&out[j], &xs[i]) {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// distinct for Float under IEEE totalOrder: NaN values are
+// duplicates of each other, -0.0 and +0.0 are distinct.
+// Effect: new list, first occurrences, input unmodified.
+// Errors: none. Cost: O(n^2). Permissions: none.
+fn distinct_floats_total(xs: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    var i = 0;
+    while i < xs.len() {
+        var seen = false;
+        var j = 0;
+        while j < out.len() && !seen {
+            match compare_floats_total(&out[j], &xs[i]) {
+                Equal => { seen = true; },
+                _ => {}
+            };
+            j = j + 1;
+        }
+        if !seen {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// zip<A,B>(a, b) -> List<(A,B)>: pair elements positionally,
+// truncated to the shorter input. Effect: new list, inputs
+// unmodified. Errors: none. Cost: O(min(n, m)).
+// Permissions: none.
+fn zip<A, B>(a: &List<A>, b: &List<B>) -> List<(A, B)> {
+    var out: List<(A, B)> = [];
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        out.push((a[i], b[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// chunked<T>(items, size) -> List<List<T>>: consecutive
+// chunks of size, the last possibly shorter; [] for [].
+// Effect: new lists, input unmodified. Errors: size <= 0 is
+// a programming error and panics (Rust chunks / Kotlin
+// chunked contract; the spec signature has no Result
+// channel). The older list_chunk_ints keeps its []-on-bad-
+// size contract unchanged. Cost: O(n). Permissions: none.
+fn chunked<T>(xs: &List<T>, size: Int) -> List<List<T> > {
+    if size <= 0 {
+        let message = "chunked: size must be positive";
+        panic(&message);
+    }
+    var out: List<List<T> > = [];
+    var i = 0;
+    while i < xs.len() {
+        var chunk: List<T> = [];
+        var j = 0;
+        while j < size && i + j < xs.len() {
+            chunk.push(xs[i + j]);
+            j = j + 1;
+        }
+        out.push(chunk);
+        i = i + size;
+    }
+    return out;
+}
+
+// SearchResult: binary search outcome. When found, index is
+// the FIRST matching position (deterministic with duplicates,
+// unlike Rust/Java any-match). When not found, index is the
+// insertion point that keeps the list sorted, in [0, len].
+struct SearchResult {
+    found: Bool,
+    index: Int
+}
+// SortedList<T>: a list known sorted under some order. Build
+// with sorted_list_new (sorts) or sorted_list_from_sorted_by
+// (validates). Direct struct construction bypasses the
+// invariant, as with any YEV struct; binary_search on an
+// unsorted SortedList returns an unspecified index.
+struct SortedList<T> {
+    items: List<T>
+}
+// Effect: sorted copy wrapped as SortedList. Errors: none.
+// Cost: O(n log n). Permissions: none.
+fn sorted_list_new<T: Comparable>(xs: &List<T>) -> SortedList<T> {
+    return SortedList { items: sorted_natural(xs) };
+}
+// Effect: wrap xs when it is already non-decreasing under by,
+// else None. The list is copied. Errors: None as above, no
+// panic. Cost: O(n) plus comparator. Permissions: none.
+fn sorted_list_from_sorted_by<T>(xs: &List<T>,
+        by: fn(&T, &T) -> Ordering) -> Option<SortedList<T> > {
+    var i = 1;
+    while i < xs.len() {
+        match by(&xs[i - 1], &xs[i]) {
+            Greater => { return Option::None; },
+            _ => {}
+        };
+        i = i + 1;
+    }
+    var copy: List<T> = [];
+    i = 0;
+    while i < xs.len() {
+        copy.push(xs[i]);
+        i = i + 1;
+    }
+    return Option::Some(SortedList { items: copy });
+}
+// Effect: element count. Errors: none. Cost: O(1).
+fn sorted_list_len<T>(xs: &SortedList<T>) -> Int {
+    return xs.items.len();
+}
+// Effect: element at index, None when out of range.
+// Errors: none. Cost: O(1). Permissions: none.
+fn sorted_list_get<T>(xs: &SortedList<T>, index: Int) -> Option<T> {
+    if index < 0 || index >= xs.items.len() {
+        return Option::None;
+    }
+    return Option::Some(xs.items[index]);
+}
+// binarySearch<T: Comparable>(items: SortedList<T>, value)
+// -> SearchResult. Effect: none. Errors: none; unsorted
+// input (invariant bypassed) gives an unspecified index.
+// Cost: O(log n) comparisons. Permissions: none.
+fn binary_search<T: Comparable>(xs: &SortedList<T>, value: &T)
+        -> SearchResult {
+    return binary_search_by(&xs.items, value,
+        |a: &T, b: &T| -> Ordering { return a.compare(b); });
+}
+// Spec spelling alias for binary_search. Same contract.
+fn binarySearch<T: Comparable>(xs: &SortedList<T>, value: &T)
+        -> SearchResult {
+    return binary_search(xs, value);
+}
+// binary_search_by: binary search under an explicit
+// comparator on a list sorted by that comparator. Same
+// SearchResult contract as binary_search. Cost O(log n).
+fn binary_search_by<T>(xs: &List<T>, value: &T,
+        by: fn(&T, &T) -> Ordering) -> SearchResult {
+    var lo = 0;
+    var hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match by(&xs[mid], value) {
+            Less => { lo = mid + 1; },
+            _ => { hi = mid; }
+        };
+    }
+    var found = false;
+    if lo < xs.len() {
+        match by(&xs[lo], value) {
+            Equal => { found = true; },
+            _ => {}
+        };
+    }
+    return SearchResult { found: found, index: lo };
+}
+
+// Beyond-catalog generic helpers (competitor parity basics).
+// find<T>(items, p) -> Option<T>: first element satisfying p,
+// short-circuiting; None when none. Cost O(k) plus p.
+fn find<T>(xs: &List<T>, p: fn(&T) -> Bool) -> Option<T> {
+    var i = 0;
+    while i < xs.len() {
+        if p(&xs[i]) {
+            return Option::Some(xs[i]);
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+// count_where<T>(items, p) -> Int: how many satisfy p.
+// Cost O(n) plus p. Errors/permissions: none of its own.
+fn count_where<T>(xs: &List<T>, p: fn(&T) -> Bool) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < xs.len() {
+        if p(&xs[i]) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// enumerate<T>(items) -> List<(Int, T)>: (index, element)
+// pairs from 0. Cost O(n). Errors/permissions: none.
+fn enumerate<T>(xs: &List<T>) -> List<(Int, T)> {
+    var out: List<(Int, T)> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push((i, xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Lazy sequences (spec ch10.2) ----------
+// Seq<T> is a lazy pull sequence: constructing or chaining
+// combinators performs no element work; each seq_next pulls
+// exactly what it needs, so map/filter/take chains build no
+// intermediate lists and infinite sources are usable with
+// seq_take. A Seq is single-use and consumed by pulling;
+// terminals below take it by value. Permissions: none;
+// callbacks carry their own effects and run only when pulled.
+// Known compiler limit (named in docs/closure-collections.md):
+// a closure capturing both a Seq and a function value
+// segfaults in the current codegen, so combinators below keep
+// state in a struct and capture only that struct.
+struct Seq<T> {
+    next: fn() -> Option<T>
+}
+// Effect: pull the next element, None when exhausted (and on
+// every later pull for the sources/combinators here).
+// Errors: none of its own. Cost: one step of the chain.
+fn seq_next<T>(s: &mut Seq<T>) -> Option<T> {
+    return s.next();
+}
+// Effect: empty sequence. Cost: O(1) per pull.
+fn seq_empty<T>() -> Seq<T> {
+    return Seq { next: || -> Option<T> {
+        return Option::None;
+    } };
+}
+// Effect: sequence of exactly value. Cost: O(1) per pull.
+fn seq_once<T>(value: T) -> Seq<T> {
+    var box: List<T> = [];
+    box.push(value);
+    var state: SeqOnceState<T> = SeqOnceState { box: box,
+        done: false };
+    return Seq { next: || -> Option<T> {
+        return seq_once_next(&mut state);
+    } };
+}
+struct SeqOnceState<T> {
+    box: List<T>,
+    done: Bool
+}
+fn seq_once_next<T>(s: &mut SeqOnceState<T>) -> Option<T> {
+    if s.done {
+        return Option::None;
+    }
+    s.done = true;
+    return Option::Some(s.box[0]);
+}
+// Effect: sequence over an owned list, in order. The list is
+// moved into the sequence. Cost: O(1) per pull.
+fn seq_from_list<T>(xs: List<T>) -> Seq<T> {
+    var i = 0;
+    return Seq { next: || -> Option<T> {
+        if i >= xs.len() {
+            return Option::None;
+        }
+        let value = xs[i];
+        i = i + 1;
+        return Option::Some(value);
+    } };
+}
+// Effect: lo, lo+1, ..., hi-1; empty when lo >= hi.
+// Errors: none (no overflow: stops at hi). Cost: O(1)/pull.
+fn seq_range(lo: Int, hi: Int) -> Seq<Int> {
+    var current = lo;
+    return Seq { next: || -> Option<Int> {
+        if current >= hi {
+            return Option::None;
+        }
+        let value = current;
+        current = current + 1;
+        return Option::Some(value);
+    } };
+}
+// Effect: infinite seed, f(seed), f(f(seed)), ... Must be
+// bounded by seq_take or a short-circuiting terminal;
+// collecting it never terminates. Cost: O(1) plus f per pull.
+fn seq_iterate<T>(seed: T, f: fn(&T) -> T) -> Seq<T> {
+    var box: List<T> = [];
+    box.push(seed);
+    var state: SeqIterateState<T> = SeqIterateState { box: box,
+        f: f, started: false };
+    return Seq { next: || -> Option<T> {
+        return seq_iterate_next(&mut state);
+    } };
+}
+struct SeqIterateState<T> {
+    box: List<T>,
+    f: fn(&T) -> T,
+    started: Bool
+}
+fn seq_iterate_next<T>(s: &mut SeqIterateState<T>) -> Option<T> {
+    if s.started {
+        s.box[0] = s.f(&s.box[0]);
+    }
+    s.started = true;
+    return Option::Some(s.box[0]);
+}
+// Effect: infinite repetitions of value; bound with seq_take.
+// Cost: O(1) per pull.
+fn seq_repeat<T>(value: T) -> Seq<T> {
+    var box: List<T> = [];
+    box.push(value);
+    var state: SeqRepeatState<T> = SeqRepeatState { box: box };
+    return Seq { next: || -> Option<T> {
+        return seq_repeat_next(&mut state);
+    } };
+}
+struct SeqRepeatState<T> {
+    box: List<T>
+}
+fn seq_repeat_next<T>(s: &mut SeqRepeatState<T>) -> Option<T> {
+    return Option::Some(s.box[0]);
+}
+
+// Lazy map: f runs only when pulled, once per element.
+struct SeqMapState<T, U> {
+    src: Seq<T>,
+    f: fn(&T) -> U
+}
+fn seq_map_next<T, U>(s: &mut SeqMapState<T, U>) -> Option<U> {
+    let item = s.src.next();
+    match item {
+        Some(v) => { return Option::Some(s.f(&v)); },
+        None => { return Option::None; }
+    };
+}
+// Effect: lazy transform; no work until pulled. Errors: none
+// of its own. Cost: O(1) plus f per pull. Permissions: none.
+fn seq_map<T, U>(src: Seq<T>, f: fn(&T) -> U) -> Seq<U> {
+    var state: SeqMapState<T, U> = SeqMapState { src: src, f: f };
+    return Seq { next: || -> Option<U> {
+        return seq_map_next(&mut state);
+    } };
+}
+// Lazy filter: pulls source until p holds or it ends.
+struct SeqFilterState<T> {
+    src: Seq<T>,
+    p: fn(&T) -> Bool
+}
+fn seq_filter_next<T>(s: &mut SeqFilterState<T>) -> Option<T> {
+    var done = false;
+    var result: Option<T> = Option::None;
+    while !done {
+        let item = s.src.next();
+        match item {
+            Some(v) => {
+                if s.p(&v) {
+                    result = Option::Some(v);
+                    done = true;
+                }
+            },
+            None => { done = true; }
+        };
+    }
+    return result;
+}
+// Effect: lazy filter. Cost: O(k) source pulls to next match
+// plus p. Errors/permissions: none of its own.
+fn seq_filter<T>(src: Seq<T>, p: fn(&T) -> Bool) -> Seq<T> {
+    var state: SeqFilterState<T> = SeqFilterState { src: src, p: p };
+    return Seq { next: || -> Option<T> {
+        return seq_filter_next(&mut state);
+    } };
+}
+// Lazy take: at most count elements; count <= 0 is empty and
+// the source is never pulled.
+struct SeqTakeState<T> {
+    src: Seq<T>,
+    remaining: Int
+}
+fn seq_take_next<T>(s: &mut SeqTakeState<T>) -> Option<T> {
+    if s.remaining <= 0 {
+        return Option::None;
+    }
+    s.remaining = s.remaining - 1;
+    return s.src.next();
+}
+// Effect: lazy prefix bound. Cost: O(1) per pull.
+fn seq_take<T>(src: Seq<T>, count: Int) -> Seq<T> {
+    var state: SeqTakeState<T> = SeqTakeState { src: src, remaining: count };
+    return Seq { next: || -> Option<T> {
+        return seq_take_next(&mut state);
+    } };
+}
+// Lazy skip: the skipping itself happens on first pull, not
+// at construction. count <= 0 skips nothing.
+struct SeqSkipState<T> {
+    src: Seq<T>,
+    count: Int,
+    skipped: Bool
+}
+fn seq_skip_next<T>(s: &mut SeqSkipState<T>) -> Option<T> {
+    if !s.skipped {
+        s.skipped = true;
+        var i = 0;
+        var exhausted = false;
+        while i < s.count && !exhausted {
+            match s.src.next() {
+                Some(_) => { i = i + 1; },
+                None => { exhausted = true; }
+            };
+        }
+        if exhausted {
+            return Option::None;
+        }
+    }
+    return s.src.next();
+}
+// Effect: lazy suffix. Cost: O(count) on first pull, O(1)
+// after. Errors/permissions: none of its own.
+fn seq_skip<T>(src: Seq<T>, count: Int) -> Seq<T> {
+    var state: SeqSkipState<T> = SeqSkipState { src: src, count: count,
+        skipped: false };
+    return Seq { next: || -> Option<T> {
+        return seq_skip_next(&mut state);
+    } };
+}
+// Lazy enumerate: (0, x0), (1, x1), ...
+struct SeqEnumerateState<T> {
+    src: Seq<T>,
+    index: Int
+}
+fn seq_enumerate_next<T>(s: &mut SeqEnumerateState<T>)
+        -> Option<(Int, T)> {
+    let item = s.src.next();
+    match item {
+        Some(v) => {
+            let at = s.index;
+            s.index = s.index + 1;
+            return Option::Some((at, v));
+        },
+        None => { return Option::None; }
+    };
+}
+// Effect: lazy indexing. Cost: O(1) per pull.
+fn seq_enumerate<T>(src: Seq<T>) -> Seq<(Int, T)> {
+    var state: SeqEnumerateState<T> = SeqEnumerateState { src: src, index: 0 };
+    return Seq { next: || -> Option<(Int, T)> {
+        return seq_enumerate_next(&mut state);
+    } };
+}
+// Lazy zip: pairs until either side ends. The left side is
+// pulled first; when it ends the right side is not pulled
+// again, and vice versa for the final step.
+struct SeqZipState<A, B> {
+    left: Seq<A>,
+    right: Seq<B>
+}
+fn seq_zip_next<A, B>(s: &mut SeqZipState<A, B>)
+        -> Option<(A, B)> {
+    let a = s.left.next();
+    match a {
+        Some(av) => {
+            let b = s.right.next();
+            match b {
+                Some(bv) => {
+                    return Option::Some((av, bv));
+                },
+                None => { return Option::None; }
+            };
+        },
+        None => { return Option::None; }
+    };
+}
+// Effect: lazy pairing. Cost: O(1) per pull.
+fn seq_zip<A, B>(left: Seq<A>, right: Seq<B>) -> Seq<(A, B)> {
+    var state: SeqZipState<A, B> = SeqZipState { left: left, right: right };
+    return Seq { next: || -> Option<(A, B)> {
+        return seq_zip_next(&mut state);
+    } };
+}
+// Lazy flatMap: f's lists are drained before pulling again.
+struct SeqFlatMapState<T, U> {
+    src: Seq<T>,
+    f: fn(&T) -> List<U>,
+    current: List<U>,
+    index: Int
+}
+fn seq_flat_map_next<T, U>(s: &mut SeqFlatMapState<T, U>)
+        -> Option<U> {
+    var done = false;
+    var result: Option<U> = Option::None;
+    while !done {
+        if s.index < s.current.len() {
+            result = Option::Some(s.current[s.index]);
+            s.index = s.index + 1;
+            done = true;
+        } else {
+            let item = s.src.next();
+            match item {
+                Some(v) => {
+                    s.current = s.f(&v);
+                    s.index = 0;
+                },
+                None => { done = true; }
+            };
+        }
+    }
+    return result;
+}
+// Effect: lazy flattening. Cost: O(1) amortised per pull
+// plus f per source element. Errors: none of its own.
+fn seq_flat_map<T, U>(src: Seq<T>, f: fn(&T) -> List<U>)
+        -> Seq<U> {
+    var state: SeqFlatMapState<T, U> = SeqFlatMapState { src: src, f: f,
+        current: [], index: 0 };
+    return Seq { next: || -> Option<U> {
+        return seq_flat_map_next(&mut state);
+    } };
+}
+// Lazy chunked: lists of size, last possibly shorter.
+struct SeqChunkedState<T> {
+    src: Seq<T>,
+    size: Int
+}
+fn seq_chunked_next<T>(s: &mut SeqChunkedState<T>)
+        -> Option<List<T> > {
+    var chunk: List<T> = [];
+    var done = false;
+    while chunk.len() < s.size && !done {
+        let item = s.src.next();
+        match item {
+            Some(v) => { chunk.push(v); },
+            None => { done = true; }
+        };
+    }
+    if chunk.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(chunk);
+}
+// Effect: lazy chunks. Errors: size <= 0 panics at
+// construction, as chunked. Cost: O(size) per pull.
+fn seq_chunked<T>(src: Seq<T>, size: Int) -> Seq<List<T> > {
+    if size <= 0 {
+        let message = "seq_chunked: size must be positive";
+        panic(&message);
+    }
+    var state: SeqChunkedState<T> = SeqChunkedState { src: src, size: size };
+    return Seq { next: || -> Option<List<T> > {
+        return seq_chunked_next(&mut state);
+    } };
+}
+// Lazy distinct: first occurrences, == semantics as distinct.
+struct SeqDistinctState<T> {
+    src: Seq<T>,
+    seen: List<T>
+}
+fn seq_distinct_next<T>(s: &mut SeqDistinctState<T>) -> Option<T> {
+    var done = false;
+    var result: Option<T> = Option::None;
+    while !done {
+        let item = s.src.next();
+        match item {
+            Some(v) => {
+                var known = false;
+                var i = 0;
+                while i < s.seen.len() && !known {
+                    if s.seen[i] == v {
+                        known = true;
+                    }
+                    i = i + 1;
+                }
+                if !known {
+                    s.seen.push(v);
+                    result = Option::Some(
+                        s.seen[s.seen.len() - 1]);
+                    done = true;
+                }
+            },
+            None => { done = true; }
+        };
+    }
+    return result;
+}
+// Effect: lazy dedup. Cost: O(k) == per pull for k distinct
+// seen so far. Errors/permissions: none of its own.
+fn seq_distinct<T>(src: Seq<T>) -> Seq<T> {
+    var seen: List<T> = [];
+    var state: SeqDistinctState<T> = SeqDistinctState { src: src, seen: seen };
+    return Seq { next: || -> Option<T> {
+        return seq_distinct_next(&mut state);
+    } };
+}
+// Lazy scan: running fold, emitting acc after each element
+// (initial itself is not emitted).
+struct SeqScanState<T, A> {
+    src: Seq<T>,
+    acc_box: List<A>,
+    f: fn(A, &T) -> A
+}
+fn seq_scan_next<T, A>(s: &mut SeqScanState<T, A>) -> Option<A> {
+    let item = s.src.next();
+    match item {
+        Some(v) => {
+            s.acc_box[0] = s.f(s.acc_box[0], &v);
+            return Option::Some(s.acc_box[0]);
+        },
+        None => { return Option::None; }
+    };
+}
+// Effect: lazy running fold. Cost: O(1) plus f per pull.
+fn seq_scan<T, A>(src: Seq<T>, initial: A, f: fn(A, &T) -> A)
+        -> Seq<A> {
+    var acc_box: List<A> = [];
+    acc_box.push(initial);
+    var state: SeqScanState<T, A> = SeqScanState { src: src,
+        acc_box: acc_box, f: f };
+    return Seq { next: || -> Option<A> {
+        return seq_scan_next(&mut state);
+    } };
+}
+
+// Seq terminals. Each consumes the sequence.
+// Effect: pull all elements into a list. Errors: never
+// terminates on an infinite sequence (caller must bound it).
+// Cost: O(n). Permissions: none.
+fn seq_collect<T>(src: Seq<T>) -> List<T> {
+    var s = src;
+    var out: List<T> = [];
+    var done = false;
+    while !done {
+        let item = s.next();
+        match item {
+            Some(v) => { out.push(v); },
+            None => { done = true; }
+        };
+    }
+    return out;
+}
+// Effect: left-fold all elements from initial. Cost O(n)+f.
+fn seq_fold<T, A>(src: Seq<T>, initial: A, f: fn(A, &T) -> A) -> A {
+    var s = src;
+    var acc = initial;
+    var done = false;
+    while !done {
+        let item = s.next();
+        match item {
+            Some(v) => { acc = f(acc, &v); },
+            None => { done = true; }
+        };
+    }
+    return acc;
+}
+// Effect: first element or None; pulls at most once.
+fn seq_first<T>(src: Seq<T>) -> Option<T> {
+    var s = src;
+    return s.next();
+}
+// Effect: true iff some element satisfies p; short-circuits.
+fn seq_any<T>(src: Seq<T>, p: fn(&T) -> Bool) -> Bool {
+    var s = src;
+    var done = false;
+    var result = false;
+    while !done {
+        let item = s.next();
+        match item {
+            Some(v) => {
+                if p(&v) {
+                    result = true;
+                    done = true;
+                }
+            },
+            None => { done = true; }
+        };
+    }
+    return result;
+}
+// Effect: true iff all satisfy p (vacuous true); stops at
+// the first false.
+fn seq_all<T>(src: Seq<T>, p: fn(&T) -> Bool) -> Bool {
+    var s = src;
+    var done = false;
+    var result = true;
+    while !done {
+        let item = s.next();
+        match item {
+            Some(v) => {
+                if !p(&v) {
+                    result = false;
+                    done = true;
+                }
+            },
+            None => { done = true; }
+        };
+    }
+    return result;
+}
+// Effect: first element satisfying p, short-circuiting.
+fn seq_find<T>(src: Seq<T>, p: fn(&T) -> Bool) -> Option<T> {
+    var s = src;
+    var done = false;
+    var result: Option<T> = Option::None;
+    while !done {
+        let item = s.next();
+        match item {
+            Some(v) => {
+                if p(&v) {
+                    result = Option::Some(v);
+                    done = true;
+                }
+            },
+            None => { done = true; }
+        };
+    }
+    return result;
+}
+// Effect: element count; pulls all. Never terminates on an
+// infinite sequence. Cost O(n).
+fn seq_count<T>(src: Seq<T>) -> Int {
+    var s = src;
+    var count = 0;
+    var done = false;
+    while !done {
+        let item = s.next();
+        match item {
+            Some(_) => { count = count + 1; },
+            None => { done = true; }
+        };
+    }
+    return count;
+}
+// Effect: call f on each element in order. Cost O(n) plus f.
+fn seq_for_each<T>(src: Seq<T>, f: fn(&T) -> Unit) -> Unit {
+    var s = src;
+    var done = false;
+    while !done {
+        let item = s.next();
+        match item {
+            Some(v) => { f(&v); },
+            None => { done = true; }
+        };
+    }
+}

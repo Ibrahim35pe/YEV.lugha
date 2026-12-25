@@ -307,10 +307,53 @@ pub fn net12_builtin(name: &str) -> Option<(&'static str, &'static str, &'static
         .find(|(n, _, _, _)| *n == name)
         .map(|(_, a, r, rt)| (*a, *r, *rt))
 }
+/// yev.io (spec 20.6) low-level builtins: same table shape as
+/// NET12_BUILTINS. Unlike the legacy file builtins (Bool or a
+/// fixed error string), every fallible operation here reports
+/// the positive OS errno, so `std/io.yev` can build a typed
+/// `IoError` instead of guessing. Return kinds extend the net
+/// set: `R` = Result<String, Int> (errno), `D` =
+/// Result<List<String>, Int>, `N` = List<Int> (io_stat fields:
+/// [errno, kind, size, modified_ms, permissions, device, inode];
+/// kind 0=file, 1=directory, 2=symlink, 3=other). The errno
+/// return of the `I` operations is 0 on success. `io_watch_open`
+/// returns a watch handle (>= 0) or the negative errno;
+/// `io_watch_next(handle, timeout_ms)` returns "" on timeout,
+/// "E<errno>" on error, otherwise one "<mask> <name-len> <name>"
+/// record per pending kernel event, each terminated by '\n'
+/// (name is "" for the watched path itself; masks are the
+/// inotify IN_* bits). Semantics: docs/closure-io.md.
+pub const IO_BUILTINS: &[(&str, &str, &str, &str)] = &[
+    ("io_read_file", "S", "R", "yev_rt_io_read_file"),
+    ("io_write_file", "SS", "I", "yev_rt_io_write_file"),
+    ("io_append_file", "SS", "I", "yev_rt_io_append_file"),
+    ("io_copy_file", "SS", "I", "yev_rt_io_copy_file"),
+    ("io_rename", "SS", "I", "yev_rt_io_rename"),
+    ("io_remove", "S", "I", "yev_rt_io_remove"),
+    ("io_mkdir", "S", "I", "yev_rt_io_mkdir"),
+    ("io_rmdir", "S", "I", "yev_rt_io_rmdir"),
+    ("io_list_dir", "S", "D", "yev_rt_io_list_dir"),
+    ("io_stat", "SB", "N", "yev_rt_io_stat"),
+    ("io_watch_open", "S", "I", "yev_rt_io_watch_open"),
+    ("io_watch_next", "II", "S", "yev_rt_io_watch_next"),
+    ("io_watch_close", "I", "B", "yev_rt_io_watch_close"),
+];
+pub fn io_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    IO_BUILTINS
+        .iter()
+        .find(|(n, _, _, _)| *n == name)
+        .map(|(_, a, r, rt)| (*a, *r, *rt))
+}
 pub fn net12_ret_type(kind: &str) -> Type {
     match kind {
         "S" => Type::Str,
         "B" => Type::Bool,
+        "R" => Type::Result(Box::new(Type::Str), Box::new(Type::Int)),
+        "D" => Type::Result(
+            Box::new(Type::List(Box::new(Type::Str))),
+            Box::new(Type::Int),
+        ),
+        "N" => Type::List(Box::new(Type::Int)),
         _ => Type::Int,
     }
 }
@@ -2407,6 +2450,7 @@ impl Checker {
                         | "tcp_accept"
                         | "arg_count"
                         | "time_ms"
+                        | "monotonic_ms"
                         | "toInt"
                         | "udp_bind"
                         | "udp_peer_port"
@@ -2484,6 +2528,9 @@ impl Checker {
                             }
                             _ => None,
                         },
+                        _ if io_builtin(name).is_some() => {
+                            io_builtin(name).map(|(_, ret, _)| net12_ret_type(ret))
+                        }
                         _ => self.fns.get(name).map(|s| {
                             if s.is_async {
                                 task_type_of(&s.ret)
@@ -2830,6 +2877,19 @@ impl Checker {
             "udp_leave_multicast6",
             "sock_family",
             "rename_file",
+            "io_read_file",
+            "io_write_file",
+            "io_append_file",
+            "io_copy_file",
+            "io_rename",
+            "io_remove",
+            "io_mkdir",
+            "io_rmdir",
+            "io_list_dir",
+            "io_stat",
+            "io_watch_open",
+            "io_watch_next",
+            "io_watch_close",
             "fsync_file",
             "fsync_dir",
             "list_dir",
@@ -2855,6 +2915,7 @@ impl Checker {
             "toChar",
             "input",
             "time_ms",
+            "monotonic_ms",
             "env",
             "sleep_ms",
             "char_string",
@@ -3204,7 +3265,7 @@ impl Checker {
                 Item::Impl(im) => {
                     for m in &im.methods {
                         self.current_impl = Some(im.type_name.clone());
-                        self.current_type_params = self.impl_type_params(&im.type_name);
+                        self.current_type_params = self.impl_type_params_for(im);
                         self.check_fn_as(m, &format!("{}${}", im.type_name, m.name));
                         self.current_type_params = Vec::new();
                         self.current_impl = None;
@@ -3299,6 +3360,27 @@ impl Checker {
         self.impl_type_params(type_name)
             .into_iter()
             .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// Type parameters in scope inside an `impl` block. The two
+    /// core traits of `yev.core` (spec 20.1) are known to the
+    /// compiler, as in Rust's derive/Clone arrangement: inside
+    /// `impl Clone for List` (or any generic type) each type
+    /// parameter is bounded by `Clone`, and inside
+    /// `impl Default for Ref` each parameter is bounded by
+    /// `Default`, so the body may clone/default its elements.
+    /// There is no bounded-impl syntax in the language; this is
+    /// the documented core-trait rule (docs/closure-core.md).
+    fn impl_type_params_for(&self, im: &ImplDecl) -> Vec<(String, Option<String>)> {
+        let bound = match im.trait_name.as_deref() {
+            Some("Clone") => Some("Clone".to_string()),
+            Some("Default") => Some("Default".to_string()),
+            _ => None,
+        };
+        self.impl_type_params(&im.type_name)
+            .into_iter()
+            .map(|(n, b)| (n, b.or_else(|| bound.clone())))
             .collect()
     }
 
@@ -4284,7 +4366,7 @@ impl Checker {
                 );
             }
             self.current_impl = Some(im.type_name.clone());
-            self.current_type_params = self.impl_type_params(&im.type_name);
+            self.current_type_params = self.impl_type_params_for(im);
             let params: Vec<Type> = m
                 .params
                 .iter()
@@ -7624,6 +7706,76 @@ impl Checker {
             parts
         };
         let (owner, variant) = (&parts[0], &parts[1]);
+        // `T::assoc(...)`: an associated function of the trait
+        // bounding type parameter T (e.g. decode<T: DataDecode>
+        // calling T::data_decode). Self resolves to T; YIR
+        // substitutes the concrete owner at monomorphisation.
+        if let Some(bound) = self
+            .current_type_params
+            .iter()
+            .find(|(n, _)| n == owner)
+            .and_then(|(_, b)| b.clone())
+        {
+            if let Some(tdecl) = self.traits.get(&bound).cloned() {
+                if let Some(m) = tdecl.methods.iter().find(|m| m.name == *variant) {
+                    let has_self = m
+                        .params
+                        .first()
+                        .map(|(n, _, _)| n == "self")
+                        .unwrap_or(false);
+                    if has_self {
+                        self.err(
+                            span,
+                            "E102",
+                            format!(
+                                "`{owner}::{variant}` is a method of trait `{bound}`; call it on a value"
+                            ),
+                        );
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Error;
+                    }
+                    let raw = self.trait_method_sig(&tdecl, m);
+                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    subst.insert("Self".to_string(), Type::Param(owner.clone()));
+                    let sig = FnSig {
+                        params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
+                        ret: subst_type(&raw.ret, &subst),
+                        is_async: raw.is_async,
+                    };
+                    if args.len() != sig.params.len() {
+                        self.err(
+                            span,
+                            "E102",
+                            format!(
+                                "`{owner}::{variant}` takes {} argument(s), found {}",
+                                sig.params.len(),
+                                args.len()
+                            ),
+                        );
+                    }
+                    for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                        self.check_arg(arg, pty);
+                    }
+                    for arg in args.iter().skip(sig.params.len()) {
+                        self.check_expr(arg, None);
+                    }
+                    return self.call_result(&sig);
+                }
+            }
+            self.err(
+                span,
+                "E101",
+                format!(
+                    "type parameter `{owner}` (bound by `{bound}`) has no associated function `{variant}`"
+                ),
+            );
+            for a in args {
+                self.check_expr(a, None);
+            }
+            return Type::Error;
+        }
         // Builtin associated constants: `Int32::MAX`, `Float::NAN`.
         if let Some((ty, _)) = associated_const(owner, variant) {
             if !args.is_empty() {
@@ -7832,6 +7984,18 @@ impl Checker {
                             is_async: sig.is_async,
                         }
                     };
+                    // Core `Default` associated call on a generic
+                    // type (`Ref<P>::default()`): the element
+                    // bound must hold, as for `default::<Ref<P>>()`.
+                    if variant == "default"
+                        && self
+                            .trait_impls
+                            .contains(&("Default".to_string(), decl_owner.clone()))
+                        && !type_contains_param(&sig.ret)
+                    {
+                        let ret = sig.ret.clone();
+                        self.check_trait_bound(span, &ret, "Default", "Self");
+                    }
                     for t in sig.params.iter().chain(std::iter::once(&sig.ret)) {
                         let t = t.clone();
                         self.materialize_type(&t, span);
@@ -8236,6 +8400,48 @@ impl Checker {
         Type::Fn(is_async, param_tys, Box::new(ret_ty))
     }
 
+    /// Structural satisfaction of the two `yev.core` traits
+    /// (spec 20.1): `@derive(Clone)` / `@derive(Default)`
+    /// generate inherent `clone(self: &Self) -> Self` /
+    /// `default() -> Self` methods, and a type with exactly
+    /// that inherent method satisfies the core trait bound
+    /// without a separate `impl Clone for T` (which would
+    /// collide with the derived method). The signature must
+    /// match; a same-named method of another shape does not
+    /// satisfy the bound.
+    fn core_structural_satisfies(&self, owner: &str, trait_name: &str) -> bool {
+        let (method, want_self) = match trait_name {
+            "Clone" => ("clone", true),
+            "Default" => ("default", false),
+            _ => return false,
+        };
+        // Ancestor classes: an inherited derived method counts.
+        let mut candidates = vec![owner.to_string()];
+        candidates.extend(self.class_chain(owner));
+        for cand in candidates {
+            if let Some((key, has_self)) = self.methods.get(&(cand.clone(), method.to_string())) {
+                if *has_self != want_self {
+                    continue;
+                }
+                if let Some(sig) = self.fns.get(key) {
+                    let ret_owner = Self::type_owner_name(&sig.ret).unwrap_or_default();
+                    let params_ok = if want_self {
+                        sig.params.len() == 1
+                            && matches!(&sig.params[0], Type::Ref(false, inner)
+                                if Self::type_owner_name(inner).as_deref()
+                                    == Some(cand.as_str()))
+                    } else {
+                        sig.params.is_empty()
+                    };
+                    if params_ok && ret_owner == cand {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn check_trait_bound(&mut self, span: Span, ty: &Type, trait_name: &str, pname: &str) {
         match ty {
             Type::Error => {}
@@ -8269,7 +8475,8 @@ impl Checker {
                 // A trait implemented for an ancestor class is
                 // implemented for every subclass (the method is
                 // inherited and dispatches dynamically).
-                let satisfied = self.class_satisfies_trait(&owner, trait_name);
+                let satisfied = self.class_satisfies_trait(&owner, trait_name)
+                    || self.core_structural_satisfies(&owner, trait_name);
                 if !satisfied {
                     self.err(
                         span,
@@ -8279,6 +8486,32 @@ impl Checker {
                             ty.display()
                         ),
                     );
+                    return;
+                }
+                // Core-trait element bounds (yev.core, spec 20.1):
+                // `List<T>`/`Option<T>`/`Result<T, E>` and generic
+                // named types are `Clone` only when their elements
+                // are, because the core impls clone elements
+                // (see `impl_type_params_for`). `Default` needs
+                // the element bound only for generic named types
+                // (`Ref<T>`, `Owned<T>`): `List<T>` defaults to
+                // `[]` and `Option<T>` to `None` for any `T`.
+                let elems: Vec<Type> = match (trait_name, ty) {
+                    ("Clone", Type::List(e)) | ("Clone", Type::Option(e)) => {
+                        vec![(**e).clone()]
+                    }
+                    ("Clone", Type::Result(a, b)) => {
+                        vec![(**a).clone(), (**b).clone()]
+                    }
+                    ("Clone", Type::Named(n)) | ("Default", Type::Named(n)) => {
+                        generic_instance(n)
+                            .map(|(_, args)| args)
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                for elem in &elems {
+                    self.check_trait_bound(span, elem, trait_name, pname);
                 }
             }
         }
@@ -8881,7 +9114,7 @@ impl Checker {
                     }
                     return target;
                 }
-                "input" | "time_ms" => {
+                "input" | "time_ms" | "monotonic_ms" => {
                     if !args.is_empty() {
                         self.err(span, "E102", format!("`{name}` takes no arguments"));
                     }
@@ -9181,8 +9414,10 @@ impl Checker {
                         _ => Type::Bool,
                     };
                 }
-                _ if net12_builtin(name).is_some() => {
-                    let (kinds, ret, _) = net12_builtin(name).expect("guarded");
+                _ if net12_builtin(name).is_some() || io_builtin(name).is_some() => {
+                    let (kinds, ret, _) = net12_builtin(name)
+                        .or_else(|| io_builtin(name))
+                        .expect("guarded");
                     if args.len() != kinds.len() {
                         self.err(
                             span,
@@ -9477,6 +9712,18 @@ impl Checker {
             .lookup_method(&owner, method)
             .map(|(decl_owner, key, has_self)| (key, has_self, decl_owner));
         if let Some((key, has_self, decl_owner)) = found {
+            // Core `Clone` method call on a generic type
+            // (`xs.clone()` for `List<P>`): the element bound
+            // must hold, exactly as for `clone::<List<P>>(&xs)`,
+            // or the monomorphised body would call a `clone`
+            // the element type does not have.
+            if method == "clone"
+                && self
+                    .trait_impls
+                    .contains(&("Clone".to_string(), decl_owner.clone()))
+            {
+                self.check_trait_bound(span, &derefed, "Clone", "Self");
+            }
             if !has_self {
                 self.err(span, "E102", format!("`{decl_owner}::{method}` is an associated function; call it as `{decl_owner}::{method}(...)`"));
                 for a in args {
@@ -10414,8 +10661,8 @@ impl Checker {
         arms: &[Arm],
         expected: Option<&Type>,
     ) -> Type {
-        // Matching through a borrow does not move the scrutinee, but
-        // non-Copy payloads cannot be moved out of it either.
+        // Matching through a borrow does not move the scrutinee;
+        // non-Copy payloads bind by shared reference (below).
         let borrowed = match &scrutinee.kind {
             ExprKind::Unary(UnOp::Ref | UnOp::RefMut, _) => true,
             _ => match root_name(scrutinee) {
@@ -10454,14 +10701,18 @@ impl Checker {
             let bindings =
                 self.pattern_bindings(arm.span, &arm.pattern, &st, &mut covered, &mut has_wildcard);
             for (name, ty) in bindings {
-                if borrowed && !self.is_copy(&ty) {
-                    self.err(
-                        arm.span,
-                        "E201",
-                        format!("cannot move `{name}` out of a borrowed scrutinee"),
-                    );
-                }
-                self.check_type_refs(arm.span, &ty, false, "a pattern binding");
+                // Matching through a borrow binds non-Copy
+                // payloads by shared reference (`&T`), as in
+                // Rust's match ergonomics: the binding can be
+                // read and cloned, but not moved out or stored,
+                // so ownership stays with the scrutinee. Copy
+                // payloads bind by value as before.
+                let ty = if borrowed && !self.is_copy(&ty) {
+                    Type::Ref(false, Box::new(ty))
+                } else {
+                    ty
+                };
+                self.check_type_refs(arm.span, &ty, true, "a pattern binding");
                 self.declare(
                     &name,
                     VarInfo {

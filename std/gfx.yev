@@ -1046,7 +1046,9 @@ fn gfx_load_ppm(path: &String) -> Option<GfxCanvas> {
 // that draws the shaped glyphs connected, right to left. It is a
 // legible geometric rendering, not a typographic font: no kerning,
 // no OpenType features, marks are drawn as ticks. Shaping covers
-// U+0621..U+064A and U+0640; other codepoints pass through.
+// U+0621..U+064A, the extended Persian/Urdu letters with
+// presentation forms (U+0671..U+06D3), tatweel, ZWJ/ZWNJ and
+// transparent marks; other codepoints pass through.
 
 const GFX_AR_ISO: Int = 0;
 const GFX_AR_FINAL: Int = 1;
@@ -1118,17 +1120,62 @@ fn gfx_utf8_encode_one(cp: Int) -> String {
     out += byte_string(128 + c % 64);
     return out;
 }
-// Joining class of an Arabic codepoint (GFX_AR_JOIN_*); codepoints
-// outside the Arabic block are JOIN_NONE (they break joining).
-fn gfx_arabic_joining(cp: Int) -> Int {
-    if cp >= 1611 && cp <= 1618 {
-        return GFX_AR_JOIN_TRANSPARENT;
+// Extended Arabic letters (Persian/Urdu/Pashto: U+0671..
+// U+06D3 with presentation forms), generated from Unicode
+// decomposition data: (codepoint, isolated form, joining
+// class) triples in one flat list.
+fn gfx_arabic_ext_table() -> List<Int> {
+    return [
+        1649, 64336, 1, 1655, 64477, 0, 1657, 64358, 2, 1658, 64350, 2,
+        1659, 64338, 2, 1662, 64342, 2, 1663, 64354, 2, 1664, 64346, 2,
+        1667, 64374, 2, 1668, 64370, 2, 1670, 64378, 2, 1671, 64382, 2,
+        1672, 64392, 1, 1676, 64388, 1, 1677, 64386, 1, 1678, 64390, 1,
+        1681, 64396, 1, 1688, 64394, 1, 1700, 64362, 2, 1702, 64366, 2,
+        1705, 64398, 2, 1709, 64467, 2, 1711, 64402, 2, 1713, 64410, 2,
+        1715, 64406, 2, 1722, 64414, 1, 1723, 64416, 2, 1726, 64426, 2,
+        1728, 64420, 1, 1729, 64422, 2, 1733, 64480, 1, 1734, 64473, 1,
+        1735, 64471, 1, 1736, 64475, 1, 1737, 64482, 1, 1739, 64478, 1,
+        1740, 64508, 2, 1744, 64484, 2, 1746, 64430, 1, 1747, 64432, 1,
+    ];
+}
+fn gfx_arabic_ext_lookup(cp: Int) -> Int {
+    let table = gfx_arabic_ext_table();
+    var i = 0;
+    while i < table.len() {
+        if table[i] == cp {
+            return i;
+        }
+        i = i + 3;
     }
-    if cp == 1648 {
+    return 0 - 1;
+}
+// Joining class of an Arabic codepoint (GFX_AR_JOIN_*);
+// codepoints outside the Arabic blocks are JOIN_NONE (they
+// break joining), except ZWJ which forces joining and ZWNJ
+// which breaks it.
+fn gfx_arabic_joining(cp: Int) -> Int {
+    if cp == 8205 {
+        return GFX_AR_JOIN_DUAL;
+    }
+    if cp == 8204 {
+        return GFX_AR_JOIN_NONE;
+    }
+    // Transparent marks: vowel signs and Quranic marks do not
+    // affect neighbours' joining.
+    if (cp >= 1611 && cp <= 1631) || cp == 1648
+        || (cp >= 1552 && cp <= 1562)
+        || (cp >= 1750 && cp <= 1764)
+        || (cp >= 1767 && cp <= 1768)
+        || (cp >= 1770 && cp <= 1773)
+        || (cp >= 2275 && cp <= 2303) {
         return GFX_AR_JOIN_TRANSPARENT;
     }
     if cp == 1600 {
         return GFX_AR_JOIN_DUAL;
+    }
+    let ext = gfx_arabic_ext_lookup(cp);
+    if ext >= 0 {
+        return gfx_arabic_ext_table()[ext + 2];
     }
     if cp < 1569 || cp > 1610 {
         return GFX_AR_JOIN_NONE;
@@ -1143,10 +1190,15 @@ fn gfx_arabic_joining(cp: Int) -> Int {
     }
     return GFX_AR_JOIN_DUAL;
 }
+
 // Presentation-form base (isolated form) for U+0621..U+064A, or -1.
 // Dual-joining letters occupy base..base+3 (iso/final/initial/
 // medial); right-joining letters base..base+1 (iso/final).
 fn gfx_arabic_form_base(cp: Int) -> Int {
+    let ext = gfx_arabic_ext_lookup(cp);
+    if ext >= 0 {
+        return gfx_arabic_ext_table()[ext + 1];
+    }
     if cp < 1569 || cp > 1610 {
         return 0 - 1;
     }
@@ -1228,15 +1280,28 @@ fn gfx_arabic_shape_pairs(cps: &List<Int>) -> List<Int> {
             let joins_next = join == GFX_AR_JOIN_DUAL
                 && (next_join == GFX_AR_JOIN_DUAL
                     || next_join == GFX_AR_JOIN_RIGHT);
-            if cp == 1604 && i + 1 < cps.len()
-                && gfx_arabic_is_alef(cps[i + 1]) {
-                out.push(gfx_arabic_lam_alef(cps[i + 1], joins_prev));
+            var alef_at = i + 1;
+            while alef_at < cps.len()
+                && gfx_arabic_joining(cps[alef_at])
+                    == GFX_AR_JOIN_TRANSPARENT {
+                alef_at = alef_at + 1;
+            }
+            if cp == 1604 && alef_at < cps.len()
+                && gfx_arabic_is_alef(cps[alef_at]) {
+                out.push(
+                    gfx_arabic_lam_alef(cps[alef_at], joins_prev));
                 if joins_prev {
                     out.push(GFX_AR_FINAL);
                 } else {
                     out.push(GFX_AR_ISO);
                 }
-                i = i + 2;
+                var mark = i + 1;
+                while mark < alef_at {
+                    out.push(cps[mark]);
+                    out.push(GFX_AR_ISO);
+                    mark = mark + 1;
+                }
+                i = alef_at + 1;
             } else {
                 var form = GFX_AR_ISO;
                 if joins_prev && joins_next {
@@ -1364,6 +1429,37 @@ fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
     }
     if conn_r {
         gfx_ar_line(canvas, c, b, r, b, color, s);
+    }
+    // Extended Persian/Urdu letters draw as their base letter
+    // plus distinguishing dots.
+    var ext_base = 0 - 1;
+    var dots_above = 0;
+    var dots_below = 0;
+    if cp == 1662 { ext_base = 1576; dots_below = 3; }
+    if cp == 1670 { ext_base = 1580; dots_below = 3; }
+    if cp == 1711 { ext_base = 1603; dots_above = 1; }
+    if cp == 1705 { ext_base = 1603; }
+    if cp == 1740 { ext_base = 1610; }
+    if cp == 1746 { ext_base = 1610; dots_below = 2; }
+    if cp == 1688 { ext_base = 1585; dots_above = 1; }
+    if cp == 1672 { ext_base = 1583; dots_above = 1; }
+    if cp == 1657 { ext_base = 1576; dots_above = 1; }
+    if cp == 1726 { ext_base = 1606; }
+    if cp == 1728 { ext_base = 1608; }
+    if cp == 1729 { ext_base = 1607; }
+    if cp == 1722 { ext_base = 1607; dots_above = 2; }
+    if ext_base >= 0 {
+        gfx_ar_draw_glyph(canvas, x, y, ext_base, form, color,
+                          scale);
+        if dots_above > 0 {
+            gfx_ar_dots(canvas, c, m - 3 * s, dots_above, color,
+                        s);
+        }
+        if dots_below > 0 {
+            gfx_ar_dots(canvas, c, b + 2 * s, dots_below, color,
+                        s);
+        }
+        return;
     }
     if cp >= 65269 && cp <= 65276 {
         // Lam-alef: two stems joined by crossing diagonals.

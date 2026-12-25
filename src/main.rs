@@ -712,7 +712,20 @@ fn frontend_opts_preferred(
             ),
         );
     }
-    let items = loader.load(path, &canonical, Some(src))?;
+    let mut items = loader.load(path, &canonical, Some(src))?;
+    // Omitted default arguments in calls to imported free
+    // functions (e.g. `assert(cond)` from std/core.yev) can
+    // only be resolved once the imports are merged.
+    if let Err(mut d) = parser::resolve_imported_defaults(&mut items) {
+        let (idx, real_line) = decode_line(d.span.line);
+        d.span.line = real_line.max(1);
+        let file = loader
+            .files
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| path.to_string());
+        return Err(vec![FileDiag::new(&file, d)]);
+    }
     let prog = ast::Program {
         items,
         meta_expanded: false,
@@ -2677,6 +2690,58 @@ mod tests {
         let src = "fn helper() -> Int { return 1; }";
         assert!(frontend_opts("lib.yev", src, false).is_ok());
         assert!(frontend_opts("lib.yev", src, true).is_err());
+    }
+
+    #[test]
+    fn core_closure_imported_default_argument() {
+        // yev.core `assert(cond)` relies on a default argument
+        // declared in an imported file resolving at the call site.
+        let dir = fresh_temp_dir("unit").unwrap();
+        std::fs::write(
+            dir.join("lib.yev"),
+            "fn greet(name: String, punct: String = \"!\") -> String { return name + punct; }\n",
+        )
+        .unwrap();
+        let main = dir.join("main.yev");
+        let src = "import \"lib.yev\";\nfn main() -> Int { println(greet(\"hi\")); println(greet(\"hi\", \"?\")); return 0; }\n";
+        std::fs::write(&main, src).unwrap();
+        let front = frontend(&main.to_string_lossy(), src);
+        assert!(front.is_ok(), "imported default must resolve");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_closure_borrowed_match_binding_and_derive_bound() {
+        // Matching through a borrow binds non-Copy payloads by
+        // reference; @derive(Clone) satisfies a Clone bound.
+        let src = "trait Clone { fn clone(self: &Self) -> Self; } \
+                   @derive(Clone) struct P { tags: List<String> } \
+                   fn dup<T: Clone>(v: &T) -> T { return v.clone(); } \
+                   fn len_of(o: &Option<String>) -> Int { var n = 0; \
+                     match o { Some(s) => { n = s.len(); }, None => { n = 0; } }; return n; } \
+                   fn main() -> Int { var p = P { tags: [\"a\"] }; \
+                     var q = dup(&p); return len_of(&Option::Some(\"hi\")); }";
+        assert!(codes(src).is_empty(), "{:?}", codes(src));
+        // ...but the borrowed payload cannot move out.
+        let bad = "fn steal(o: &Option<String>) -> String { var out = \"\"; \
+                   match o { Some(s) => { out = s; }, None => { out = \"\"; } }; return out; } \
+                   fn main() -> Int { return 0; }";
+        assert!(!codes(bad).is_empty(), "borrowed payload must not move out");
+    }
+
+    #[test]
+    fn core_closure_generic_default_lowers_for_builtin_types() {
+        // `default::<Int>()` through `T::default()` used to panic
+        // the compiler in YIR lowering for non-named types.
+        let src = "trait Default { fn default() -> Self; } \
+                   impl Default for Int { fn default() -> Self { return 0; } } \
+                   impl Default for List { fn default() -> Self { return []; } } \
+                   fn make<T: Default>() -> T { return T::default(); } \
+                   fn main() -> Int { let xs: List<Int> = make(); \
+                     return make::<Int>() + xs.len(); }";
+        let mut front = frontend("test.yev", src).unwrap();
+        let module = yir::lower(&front.prog, &mut front.checker);
+        assert!(module.verify().is_ok(), "{:?}", module.verify());
     }
 
     #[test]

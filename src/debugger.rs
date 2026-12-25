@@ -596,7 +596,9 @@ impl Ctx {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string" => {
                             Some(named("String", span))
                         }
-                        "arg_count" | "time_ms" | "toInt" => Some(named("Int", span)),
+                        "arg_count" | "time_ms" | "monotonic_ms" | "toInt" => {
+                            Some(named("Int", span))
+                        }
                         "toFloat" => Some(named("Float", span)),
                         "println" | "print" | "eprintln" | "eprint" | "sleep_ms" => {
                             Some(named("Unit", span))
