@@ -1,0 +1,1331 @@
+// Device-media engines test: std/camera.yev, std/photo.yev,
+// std/video.yev, std/location.yev, std/maps.yev, std/sensors.yev.
+// Each engine is the platform-independent model layer; OS inputs
+// (permission, availability, outcomes, timestamps) are fed in
+// explicitly here exactly as a platform adapter would.
+// Run: ./target/debug/yevc build tests/engines3/device_media_test.yev
+//        -o /tmp/device_media_test && /tmp/device_media_test
+import "../../std/camera.yev";
+import "../../std/photo.yev";
+import "../../std/video.yev";
+import "../../std/location.yev";
+import "../../std/maps.yev";
+import "../../std/sensors.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn near(got: Float, want: Float, tol: Float) -> Bool {
+    var diff = got - want;
+    if diff < 0.0 {
+        diff = 0.0 - diff;
+    }
+    return diff <= tol;
+}
+fn check_near(c: &mut Checks, name: &String, got: Float,
+              want: Float, tol: Float) -> Unit {
+    check(c, name, near(got, want, tol));
+}
+
+// ---------------- camera ----------------
+
+fn test_camera(c: &mut Checks) -> Unit {
+    println("== camera ==");
+    var s = cam_session_new();
+    let back = cam_device_new(&"back0", CAM_LENS_BACK, 4032, 3024,
+                              60, true, 500, 10000, 0 - 2000, 2000);
+    let front = cam_device_new(&"front0", CAM_LENS_FRONT, 1920,
+                               1080, 30, false, 1000, 4000,
+                               0 - 1000, 1000);
+    check(c, &"back device valid", cam_device_is_valid(&back));
+    check(c, &"blank id device invalid",
+          !cam_device_is_valid(&cam_device_new(
+              &" ", CAM_LENS_BACK, 100, 100, 30, false,
+              1000, 2000, 0 - 100, 100)));
+    check(c, &"zoom range excluding 1x invalid",
+          !cam_device_is_valid(&cam_device_new(
+              &"x", CAM_LENS_BACK, 100, 100, 30, false,
+              2000, 4000, 0 - 100, 100)));
+    check(c, &"add back", cam_add_device(&mut s, back));
+    check(c, &"add front", cam_add_device(&mut s, front));
+    check(c, &"duplicate device refused",
+          !cam_add_device(&mut s, cam_device_new(
+              &"back0", CAM_LENS_BACK, 100, 100, 30, false,
+              1000, 2000, 0 - 100, 100)));
+    check_int(c, &"device count", cam_device_count(&s), 2);
+    check_int(c, &"find front", cam_find_device(&s, &"front0"), 1);
+    check_int(c, &"find missing", cam_find_device(&s, &"nope"),
+              0 - 1);
+
+    check_int(c, &"open unknown invalid",
+              cam_open(&mut s, &"nope", true, true), CAM_INVALID);
+    check_int(c, &"open unavailable",
+              cam_open(&mut s, &"back0", true, false),
+              CAM_UNAVAILABLE);
+    check_int(c, &"open denied",
+              cam_open(&mut s, &"back0", false, true), CAM_DENIED);
+    check_int(c, &"still closed", s.state, CAM_STATE_CLOSED);
+    check_int(c, &"open back",
+              cam_open(&mut s, &"back0", true, true), CAM_OK);
+    check_int(c, &"open while open busy",
+              cam_open(&mut s, &"front0", true, true), CAM_BUSY);
+    check(c, &"add device while open refused",
+          !cam_add_device(&mut s, cam_device_new(
+              &"ext0", CAM_LENS_EXTERNAL, 1280, 720, 30, false,
+              1000, 2000, 0 - 100, 100)));
+    check_int(c, &"preview before configure not ready",
+              cam_start_preview(&mut s), CAM_NOT_READY);
+    check_int(c, &"configure over sensor invalid",
+              cam_configure(&mut s, 8000, 6000, 30, CAM_MODE_PHOTO),
+              CAM_INVALID);
+    check_int(c, &"configure fps over invalid",
+              cam_configure(&mut s, 4032, 3024, 120, CAM_MODE_PHOTO),
+              CAM_INVALID);
+    check_int(c, &"video fps too low invalid",
+              cam_configure(&mut s, 1920, 1080, 5, CAM_MODE_VIDEO),
+              CAM_INVALID);
+    check_int(c, &"configure ok",
+              cam_configure(&mut s, 4032, 3024, 30, CAM_MODE_PHOTO),
+              CAM_OK);
+    check_int(c, &"capture before preview not ready",
+              cam_capture(&mut s, CAM_OK, 1000).outcome,
+              CAM_NOT_READY);
+    check_int(c, &"start preview", cam_start_preview(&mut s),
+              CAM_OK);
+    check_int(c, &"start preview again ok",
+              cam_start_preview(&mut s), CAM_OK);
+
+    check_int(c, &"zoom in range", cam_set_zoom(&mut s, 2000),
+              CAM_OK);
+    check_int(c, &"zoom over max invalid",
+              cam_set_zoom(&mut s, 20000), CAM_INVALID);
+    check_int(c, &"zoom unchanged after refusal", s.zoom_milli,
+              2000);
+    check_int(c, &"clamp zoom helper",
+              cam_clamp_zoom(&s.devices[0], 99999), 10000);
+    check_int(c, &"flash on back", cam_set_flash(&mut s,
+              CAM_FLASH_AUTO), CAM_OK);
+    check_int(c, &"flash mode invalid",
+              cam_set_flash(&mut s, 9), CAM_INVALID);
+    check_int(c, &"focus point ok",
+              cam_set_focus(&mut s, CAM_FOCUS_AUTO, 250, 750),
+              CAM_OK);
+    check_int(c, &"focus point out of range",
+              cam_set_focus(&mut s, CAM_FOCUS_AUTO, 1001, 0),
+              CAM_INVALID);
+    check_int(c, &"exposure ok", cam_set_exposure(&mut s, 0 - 500),
+              CAM_OK);
+    check_int(c, &"exposure out of range",
+              cam_set_exposure(&mut s, 5000), CAM_INVALID);
+
+    let shot = cam_capture(&mut s, CAM_OK, 3500000);
+    check_int(c, &"capture ok", shot.outcome, CAM_OK);
+    check_int(c, &"capture width", shot.width, 4032);
+    check_int(c, &"capture number", shot.capture_number, 1);
+    check_int(c, &"back to preview", s.state, CAM_STATE_PREVIEW);
+    let cancelled = cam_capture(&mut s, CAM_CANCELLED, 0);
+    check_int(c, &"capture cancelled", cancelled.outcome,
+              CAM_CANCELLED);
+    check_int(c, &"cancelled does not count", s.captures, 1);
+    let empty = cam_capture(&mut s, CAM_OK, 0);
+    check_int(c, &"success with no bytes is error", empty.outcome,
+              CAM_ERROR);
+    check_int(c, &"error does not count", s.captures, 1);
+    check_int(c, &"begin capture", cam_begin_capture(&mut s),
+              CAM_OK);
+    check_int(c, &"second capture busy",
+              cam_begin_capture(&mut s), CAM_BUSY);
+    check_int(c, &"reconfigure mid-capture not ready",
+              cam_configure(&mut s, 1920, 1080, 30, CAM_MODE_PHOTO),
+              CAM_NOT_READY);
+    check_int(c, &"cancel capture", cam_cancel_capture(&mut s),
+              CAM_CANCELLED);
+    check_int(c, &"finish without capture not ready",
+              cam_finish_capture(&mut s, CAM_OK, 10).outcome,
+              CAM_NOT_READY);
+
+    // Switch to front: 4032x3024 unsupported there, so the session
+    // drops to unconfigured and flash (absent) turns off.
+    check_int(c, &"switch to front",
+              cam_switch_lens(&mut s, CAM_LENS_FRONT, true, true),
+              CAM_OK);
+    check_int(c, &"front unconfigured", s.width, 0);
+    check_int(c, &"front state open", s.state, CAM_STATE_OPEN);
+    check_int(c, &"flash forced off", s.flash, CAM_FLASH_OFF);
+    check_int(c, &"configure front",
+              cam_configure(&mut s, 1920, 1080, 30, CAM_MODE_PHOTO),
+              CAM_OK);
+    check_int(c, &"start front preview",
+              cam_start_preview(&mut s), CAM_OK);
+    check_int(c, &"flash unavailable on front",
+              cam_set_flash(&mut s, CAM_FLASH_ON), CAM_UNAVAILABLE);
+    check_int(c, &"switch to missing lens unavailable",
+              cam_switch_lens(&mut s, CAM_LENS_EXTERNAL, true, true),
+              CAM_UNAVAILABLE);
+    check_int(c, &"switch denied keeps front",
+              cam_switch_lens(&mut s, CAM_LENS_BACK, false, true),
+              CAM_DENIED);
+    check_int(c, &"still front", s.selected, 1);
+    check_int(c, &"close", cam_close(&mut s), CAM_OK);
+    check_int(c, &"close again ok", cam_close(&mut s), CAM_OK);
+    check(c, &"rejections counted", s.rejected >= 10);
+
+    let aspect = cam_aspect_reduced(4032, 3024);
+    check_int(c, &"aspect w", aspect.w, 4);
+    check_int(c, &"aspect h", aspect.h, 3);
+    check_int(c, &"aspect invalid", cam_aspect_reduced(0, 10).w, 0);
+    check_int(c, &"megapixels milli",
+              cam_megapixels_milli(4032, 3024), 12192);
+    check_int(c, &"raw frame bytes",
+              cam_raw_frame_bytes(1920, 1080, 3), 6220800);
+    check_int(c, &"zoom crop width", cam_zoom_crop_width(4032, 2000),
+              2016);
+    let crop = cam_preview_crop(4032, 3024, 1080, 1920);
+    check_int(c, &"preview crop w", crop.w, 1701);
+    check_int(c, &"preview crop h", crop.h, 3024);
+    check_int(c, &"preview crop x", crop.x, 1165);
+    check_int(c, &"preview crop invalid",
+              cam_preview_crop(0, 10, 10, 10).w, 0);
+    check_str(c, &"outcome name", cam_outcome_name(CAM_DENIED),
+              &"denied");
+    check_str(c, &"state name", cam_state_name(CAM_STATE_PREVIEW),
+              &"preview");
+}
+
+// ---------------- photo ----------------
+
+fn test_photo(c: &mut Checks) -> Unit {
+    println("== photo ==");
+    let meta = photo_meta_new(&"p1", 4032, 3024, PHOTO_FORMAT_JPEG,
+                              6, 3500000, 1000, &"hash-a",
+                              ["family", "trip"]);
+    check(c, &"meta valid", photo_is_valid(&meta));
+    check(c, &"bad orientation invalid",
+          !photo_is_valid(&photo_meta_new(
+              &"x", 100, 100, PHOTO_FORMAT_JPEG, 9, 10, 0, &"", [])));
+    check(c, &"bad format invalid",
+          !photo_is_valid(&photo_meta_new(
+              &"x", 100, 100, 99, 1, 10, 0, &"", [])));
+    let eff = photo_effective_size(&meta);
+    check_int(c, &"orientation 6 swaps w", eff.width, 3024);
+    check_int(c, &"orientation 6 swaps h", eff.height, 4032);
+    check(c, &"portrait after orientation", photo_is_portrait(&meta));
+    check_int(c, &"rotation 6", photo_rotation_deg(6), 90);
+    check_int(c, &"rotation 3", photo_rotation_deg(3), 180);
+    check_int(c, &"rotation 8", photo_rotation_deg(8), 270);
+    check_int(c, &"rotation invalid", photo_rotation_deg(0), 0 - 1);
+    check(c, &"mirrored 2", photo_is_mirrored(2));
+    check(c, &"mirrored 5", photo_is_mirrored(5));
+    check(c, &"not mirrored 6", !photo_is_mirrored(6));
+    check_int(c, &"aspect milli", photo_aspect_milli(4032, 3024),
+              1333);
+    check(c, &"has tag", photo_has_tag(&meta, &"trip"));
+    check(c, &"lacks tag", !photo_has_tag(&meta, &"work"));
+
+    check_int(c, &"estimate jpeg q90",
+              photo_estimate_bytes(4032, 3024, PHOTO_FORMAT_JPEG, 90),
+              3877300);
+    check_int(c, &"estimate raw ignores quality",
+              photo_estimate_bytes(4032, 3024, PHOTO_FORMAT_RAW, 10),
+              24385536);
+    check_int(c, &"estimate png",
+              photo_estimate_bytes(1000, 1000, PHOTO_FORMAT_PNG, 50),
+              1500000);
+    check(c, &"heic smaller than jpeg",
+          photo_estimate_bytes(4032, 3024, PHOTO_FORMAT_HEIC, 90)
+              < photo_estimate_bytes(4032, 3024, PHOTO_FORMAT_JPEG,
+                                     90));
+    check_int(c, &"estimate invalid quality",
+              photo_estimate_bytes(100, 100, PHOTO_FORMAT_JPEG, 0),
+              0 - 1);
+    check_int(c, &"estimate invalid format",
+              photo_estimate_bytes(100, 100, 99, 50), 0 - 1);
+
+    let fit = photo_fit_size(4032, 3024, 800, 800, false);
+    check_int(c, &"fit w", fit.width, 800);
+    check_int(c, &"fit h", fit.height, 600);
+    let small = photo_fit_size(400, 300, 800, 800, false);
+    check_int(c, &"no upscale w", small.width, 400);
+    let up = photo_fit_size(400, 300, 800, 800, true);
+    check_int(c, &"upscale w", up.width, 800);
+    check_int(c, &"upscale h", up.height, 600);
+    check_int(c, &"fit invalid", photo_fit_size(0, 10, 10, 10,
+              false).width, 0);
+    let thumb = photo_thumbnail_size(&meta, 800, 800);
+    check_int(c, &"thumb uses effective w", thumb.width, 600);
+    check_int(c, &"thumb uses effective h", thumb.height, 800);
+    let scaled = photo_scaled_size(4032, 3024, 500);
+    check_int(c, &"scaled w", scaled.width, 2016);
+    check_int(c, &"scaled h", scaled.height, 1512);
+    let crop = photo_crop_clamp(100, 100, 0 - 10, 90, 50, 50);
+    check_int(c, &"crop x", crop.x, 0);
+    check_int(c, &"crop y", crop.y, 90);
+    check_int(c, &"crop w", crop.w, 40);
+    check_int(c, &"crop h", crop.h, 10);
+    check_int(c, &"crop no overlap",
+              photo_crop_clamp(100, 100, 200, 0, 10, 10).w, 0);
+
+    var lib = photo_library_new(PHOTO_ACCESS_NONE);
+    check_int(c, &"add with no access denied",
+              photo_add(&mut lib, meta), PHOTO_DENIED);
+    check(c, &"set limited access",
+          photo_library_set_access(&mut lib, PHOTO_ACCESS_LIMITED));
+    check(c, &"limited cannot read all", !photo_can_read_all(&lib));
+    check_int(c, &"add p1", photo_add(&mut lib, photo_meta_new(
+        &"p1", 4032, 3024, PHOTO_FORMAT_JPEG, 6, 3500000, 1000,
+        &"hash-a", ["family", "trip"])), PHOTO_OK);
+    check_int(c, &"duplicate id refused",
+              photo_add(&mut lib, photo_meta_new(
+                  &"p1", 100, 100, PHOTO_FORMAT_PNG, 1, 10, 2000,
+                  &"hash-z", [])), PHOTO_DUPLICATE);
+    check_int(c, &"duplicate hash refused",
+              photo_add(&mut lib, photo_meta_new(
+                  &"p9", 100, 100, PHOTO_FORMAT_PNG, 1, 10, 2000,
+                  &"hash-a", [])), PHOTO_DUPLICATE);
+    check_int(c, &"add p2", photo_add(&mut lib, photo_meta_new(
+        &"p2", 1920, 1080, PHOTO_FORMAT_HEIC, 1, 900000, 3000,
+        &"hash-b", ["trip"])), PHOTO_OK);
+    check_int(c, &"add p3 no hash", photo_add(&mut lib,
+        photo_meta_new(&"p3", 800, 600, PHOTO_FORMAT_PNG, 1,
+                       200000, 2000, &"", [])), PHOTO_OK);
+    check_int(c, &"add p4 no hash too", photo_add(&mut lib,
+        photo_meta_new(&"p4", 800, 600, PHOTO_FORMAT_PNG, 1,
+                       100000, 500, &"", [])), PHOTO_OK);
+    check_int(c, &"count", photo_count(&lib), 4);
+    check_int(c, &"total bytes", photo_total_bytes(&lib), 4700000);
+    check_int(c, &"average bytes", photo_average_bytes(&lib),
+              1175000);
+    check_int(c, &"by tag trip",
+              photo_ids_by_tag(&lib, &"trip").len(), 2);
+    check_int(c, &"by format png",
+              photo_ids_by_format(&lib, PHOTO_FORMAT_PNG).len(), 2);
+    let by_time = photo_sorted_ids(&lib, true);
+    check_str(c, &"newest first", by_time[0].slice(0, 2), &"p2");
+    check_str(c, &"oldest last", by_time[3].slice(0, 2), &"p4");
+    let by_size = photo_sorted_ids(&lib, false);
+    check_str(c, &"largest first", by_size[0].slice(0, 2), &"p1");
+    check_str(c, &"newest id", photo_newest_id(&lib), &"p2");
+    check_int(c, &"count in range",
+              photo_count_in_range(&lib, 1000, 2000), 2);
+    check_int(c, &"count reversed range",
+              photo_count_in_range(&lib, 2000, 1000), 0);
+    check_int(c, &"remove missing",
+              photo_remove(&mut lib, &"nope"), PHOTO_NOT_FOUND);
+    check_int(c, &"remove p4", photo_remove(&mut lib, &"p4"),
+              PHOTO_OK);
+    check_int(c, &"count after remove", photo_count(&lib), 3);
+
+    var sel = photo_selection_new(2);
+    check_int(c, &"select p1", photo_select(&mut sel, &lib, &"p1"),
+              PHOTO_OK);
+    check_int(c, &"select p1 again duplicate",
+              photo_select(&mut sel, &lib, &"p1"), PHOTO_DUPLICATE);
+    check_int(c, &"select missing",
+              photo_select(&mut sel, &lib, &"nope"), PHOTO_NOT_FOUND);
+    check_int(c, &"select p2", photo_select(&mut sel, &lib, &"p2"),
+              PHOTO_OK);
+    check(c, &"selection full", photo_selection_is_full(&sel));
+    check_int(c, &"select over limit",
+              photo_select(&mut sel, &lib, &"p3"), PHOTO_LIMIT);
+    check_int(c, &"selection bytes",
+              photo_selection_bytes(&sel, &lib), 4400000);
+    check_int(c, &"deselect p1", photo_deselect(&mut sel, &"p1"),
+              PHOTO_OK);
+    check_int(c, &"deselect again",
+              photo_deselect(&mut sel, &"p1"), PHOTO_NOT_FOUND);
+    photo_selection_clear(&mut sel);
+    check_int(c, &"selection cleared", photo_selection_count(&sel),
+              0);
+
+    let picked = photo_picker_finish(PHOTO_ACCESS_LIMITED, PHOTO_OK,
+                                     3, 5);
+    check_int(c, &"picker ok", picked.outcome, PHOTO_OK);
+    check_int(c, &"picker count", picked.picked, 3);
+    check_int(c, &"picker zero picks is cancelled",
+              photo_picker_finish(PHOTO_ACCESS_FULL, PHOTO_OK, 0,
+                                  5).outcome, PHOTO_CANCELLED);
+    check_int(c, &"picker over max invalid",
+              photo_picker_finish(PHOTO_ACCESS_FULL, PHOTO_OK, 6,
+                                  5).outcome, PHOTO_INVALID);
+    check_int(c, &"picker success without access denied",
+              photo_picker_finish(PHOTO_ACCESS_NONE, PHOTO_OK, 1,
+                                  5).outcome, PHOTO_DENIED);
+    check_int(c, &"picker cancelled",
+              photo_picker_finish(PHOTO_ACCESS_FULL,
+                                  PHOTO_CANCELLED, 0, 5).outcome,
+              PHOTO_CANCELLED);
+    check_int(c, &"picker unavailable",
+              photo_picker_finish(PHOTO_ACCESS_FULL,
+                                  PHOTO_UNAVAILABLE, 0, 5).outcome,
+              PHOTO_UNAVAILABLE);
+    check_str(c, &"format extension",
+              photo_format_extension(PHOTO_FORMAT_HEIC), &"heic");
+    check(c, &"png lossless", photo_format_is_lossless(
+        PHOTO_FORMAT_PNG));
+    check(c, &"jpeg not lossless",
+          !photo_format_is_lossless(PHOTO_FORMAT_JPEG));
+}
+
+// ---------------- video ----------------
+
+fn test_video(c: &mut Checks) -> Unit {
+    println("== video ==");
+    let cfg = vid_config_new(1920, 1080, 30, 8000, VID_CODEC_H264,
+                             VID_CONTAINER_MP4, true);
+    check(c, &"config valid", vid_config_is_valid(&cfg));
+    check_str(c, &"config no problem", vid_config_problem(&cfg),
+              &"");
+    check(c, &"vp9 in mp4 refused",
+          !vid_config_is_valid(&vid_config_new(
+              1920, 1080, 30, 8000, VID_CODEC_VP9,
+              VID_CONTAINER_MP4, true)));
+    check(c, &"vp9 in webm ok",
+          vid_config_is_valid(&vid_config_new(
+              1920, 1080, 30, 8000, VID_CODEC_VP9,
+              VID_CONTAINER_WEBM, true)));
+    check(c, &"hevc in webm refused",
+          !vid_config_is_valid(&vid_config_new(
+              1920, 1080, 30, 8000, VID_CODEC_HEVC,
+              VID_CONTAINER_WEBM, true)));
+    check(c, &"av1 in mov refused",
+          !vid_config_is_valid(&vid_config_new(
+              1920, 1080, 30, 8000, VID_CODEC_AV1,
+              VID_CONTAINER_MOV, true)));
+    check(c, &"odd width refused",
+          !vid_config_is_valid(&vid_config_new(
+              1919, 1080, 30, 8000, VID_CODEC_H264,
+              VID_CONTAINER_MP4, true)));
+    check(c, &"fps zero refused",
+          !vid_config_is_valid(&vid_config_new(
+              1920, 1080, 0, 8000, VID_CODEC_H264,
+              VID_CONTAINER_MP4, true)));
+    check_int(c, &"recommended h264 1080p30",
+              vid_recommended_bitrate_kbps(1920, 1080, 30,
+                                           VID_CODEC_H264), 8294);
+    check_int(c, &"recommended hevc lower",
+              vid_recommended_bitrate_kbps(1920, 1080, 30,
+                                           VID_CODEC_HEVC), 5655);
+    check(c, &"av1 lower than hevc",
+          vid_recommended_bitrate_kbps(1920, 1080, 30, VID_CODEC_AV1)
+              < vid_recommended_bitrate_kbps(1920, 1080, 30,
+                                             VID_CODEC_HEVC));
+    check_int(c, &"recommended invalid codec",
+              vid_recommended_bitrate_kbps(1920, 1080, 30, 99),
+              0 - 1);
+    check_int(c, &"estimated bytes with audio",
+              vid_estimated_bytes(&cfg, 60000), 60960000);
+    let silent = vid_config_new(1920, 1080, 30, 8000,
+                                VID_CODEC_H264, VID_CONTAINER_MP4,
+                                false);
+    check_int(c, &"estimated bytes silent",
+              vid_estimated_bytes(&silent, 60000), 60000000);
+    check_int(c, &"max duration for space",
+              vid_max_duration_for_space(&cfg, 60960000), 60000);
+
+    var rec = vid_recorder_new(cfg, 60000, 0);
+    check_int(c, &"pause before start",
+              vid_pause(&mut rec, 0), VID_NOT_READY);
+    check_int(c, &"start denied",
+              vid_start(&mut rec, 1000, false, true, 100000000),
+              VID_DENIED);
+    check_int(c, &"start unavailable",
+              vid_start(&mut rec, 1000, true, false, 100000000),
+              VID_UNAVAILABLE);
+    check_int(c, &"start no space",
+              vid_start(&mut rec, 1000, true, true, 100),
+              VID_NO_SPACE);
+    check_int(c, &"start ok",
+              vid_start(&mut rec, 1000, true, true, 100000000),
+              VID_OK);
+    check_int(c, &"start while recording",
+              vid_start(&mut rec, 2000, true, true, 100000000),
+              VID_NOT_READY);
+    check_int(c, &"elapsed 10s", vid_elapsed_ms(&rec, 11000), 10000);
+    check_int(c, &"pause", vid_pause(&mut rec, 11000), VID_OK);
+    check_int(c, &"elapsed frozen while paused",
+              vid_elapsed_ms(&rec, 31000), 10000);
+    check_int(c, &"resume", vid_resume(&mut rec, 31000), VID_OK);
+    check_int(c, &"elapsed excludes pause",
+              vid_elapsed_ms(&rec, 41000), 20000);
+    check_int(c, &"tick ok", vid_tick(&mut rec, 41000, 20000000),
+              VID_OK);
+    check_int(c, &"tick bytes backwards invalid",
+              vid_tick(&mut rec, 42000, 100), VID_INVALID);
+    check_int(c, &"remaining ms", vid_remaining_ms(&rec, 41000),
+              40000);
+    check_int(c, &"remaining bytes undeclared",
+              vid_remaining_bytes(&rec), 0 - 1);
+    // 20s recorded + 40s more = 60s limit at t=81000.
+    check_int(c, &"tick hits duration limit",
+              vid_tick(&mut rec, 81000, 60000000),
+              VID_LIMIT_REACHED);
+    check_int(c, &"state finalizing", rec.state,
+              VID_STATE_FINALIZING);
+    let done = vid_stop(&mut rec, 81000, VID_OK);
+    check_int(c, &"stop ok", done.outcome, VID_OK);
+    check_int(c, &"recorded duration", done.duration_ms, 60000);
+    check_int(c, &"recorded bytes from ticks", done.bytes, 60000000);
+    check_int(c, &"state done", rec.state, VID_STATE_DONE);
+    check_int(c, &"stop again not ready",
+              vid_stop(&mut rec, 82000, VID_OK).outcome,
+              VID_NOT_READY);
+
+    var rec2 = vid_recorder_new(cfg, 0, 1000000);
+    check_int(c, &"rec2 start",
+              vid_start(&mut rec2, 0, true, true, 100000000), VID_OK);
+    check_int(c, &"rec2 size limit",
+              vid_tick(&mut rec2, 5000, 1000000), VID_LIMIT_REACHED);
+    check_int(c, &"rec2 cancel from finalizing",
+              vid_cancel(&mut rec2, 5000), VID_CANCELLED);
+    check_int(c, &"rec2 state cancelled", rec2.state,
+              VID_STATE_CANCELLED);
+    check_int(c, &"rec2 restart after cancel",
+              vid_start(&mut rec2, 10000, true, true, 100000000),
+              VID_OK);
+    let failed = vid_stop(&mut rec2, 20000, VID_NO_SPACE);
+    check_int(c, &"stop no-space outcome", failed.outcome,
+              VID_NO_SPACE);
+    check_int(c, &"state failed", rec2.state, VID_STATE_FAILED);
+    check_int(c, &"failed bytes zero", failed.bytes, 0);
+
+    var player = vid_player_new(60000, false);
+    check_int(c, &"seek clamps high", vid_seek(&mut player, 999999),
+              60000);
+    check_int(c, &"seek clamps low", vid_seek(&mut player, 0 - 5), 0);
+    check_int(c, &"advance while paused stays",
+              vid_advance(&mut player, 10000), 0);
+    check_int(c, &"play", vid_player_play(&mut player), VID_OK);
+    check_int(c, &"advance 10s", vid_advance(&mut player, 10000),
+              10000);
+    check_int(c, &"speed 2x", vid_set_speed(&mut player, 2000),
+              VID_OK);
+    check_int(c, &"speed too fast refused",
+              vid_set_speed(&mut player, 8000), VID_INVALID);
+    check_int(c, &"advance at 2x", vid_advance(&mut player, 10000),
+              30000);
+    check_int(c, &"progress milli", vid_progress_milli(&player), 500);
+    check_int(c, &"set buffered", vid_set_buffered(&mut player,
+              45000), 45000);
+    check_int(c, &"buffered percent",
+              vid_buffered_percent(&player), 75);
+    check_int(c, &"buffered clamps",
+              vid_set_buffered(&mut player, 999999), 60000);
+    vid_player_pause(&mut player);
+    check_int(c, &"paused advance stays",
+              vid_advance(&mut player, 10000), 30000);
+    check_int(c, &"play again", vid_player_play(&mut player), VID_OK);
+    check_int(c, &"advance past end clamps",
+              vid_advance(&mut player, 100000), 60000);
+    check(c, &"finished", vid_is_finished(&player));
+    check_int(c, &"ended once", player.ended_count, 1);
+    check_int(c, &"play at end restarts",
+              vid_player_play(&mut player), VID_OK);
+    check_int(c, &"restarted at zero", player.position_ms, 0);
+
+    var looper = vid_player_new(10000, true);
+    vid_player_play(&mut looper);
+    check_int(c, &"loop wraps", vid_advance(&mut looper, 25000),
+              5000);
+    check(c, &"loop keeps playing", looper.playing);
+    check_int(c, &"loop ended counted", looper.ended_count, 1);
+    var empty_player = vid_player_new(0, false);
+    check_int(c, &"play empty unavailable",
+              vid_player_play(&mut empty_player), VID_UNAVAILABLE);
+
+    var chapters: List<VidChapter> = [];
+    chapters.push(vid_chapter_new(0, &"intro"));
+    chapters.push(vid_chapter_new(30000, &"middle"));
+    chapters.push(vid_chapter_new(50000, &"end"));
+    check(c, &"chapters valid", vid_chapters_valid(&chapters, 60000));
+    check_int(c, &"chapter at 0", vid_chapter_at(&chapters, 0), 0);
+    check_int(c, &"chapter at 45s", vid_chapter_at(&chapters, 45000),
+              1);
+    check_int(c, &"chapter at end", vid_chapter_at(&chapters, 59999),
+              2);
+    var bad_chapters: List<VidChapter> = [];
+    bad_chapters.push(vid_chapter_new(30000, &"a"));
+    bad_chapters.push(vid_chapter_new(10000, &"b"));
+    check(c, &"unordered chapters invalid",
+          !vid_chapters_valid(&bad_chapters, 60000));
+    var late_chapters: List<VidChapter> = [];
+    late_chapters.push(vid_chapter_new(60000, &"past end"));
+    check(c, &"chapter at duration invalid",
+          !vid_chapters_valid(&late_chapters, 60000));
+    check(c, &"trim valid", vid_trim_valid(60000, 10000, 40000));
+    check(c, &"trim empty invalid", !vid_trim_valid(60000, 40000,
+              40000));
+    check(c, &"trim past end invalid",
+          !vid_trim_valid(60000, 0, 60001));
+    check_int(c, &"trim duration", vid_trim_duration_ms(10000, 40000),
+              30000);
+
+    let plan = vid_export_plan(&cfg, 60000, 1280, 720, 30,
+                               VID_CODEC_HEVC, VID_CONTAINER_MP4,
+                               false);
+    check_int(c, &"export ok", plan.outcome, VID_OK);
+    check_int(c, &"export bitrate", plan.bitrate_kbps, 2513);
+    check_int(c, &"export estimated bytes", plan.estimated_bytes,
+              19807500);
+    check_int(c, &"export upscale refused",
+              vid_export_plan(&cfg, 60000, 3840, 2160, 30,
+                              VID_CODEC_HEVC, VID_CONTAINER_MP4,
+                              false).outcome, VID_INVALID);
+    check_int(c, &"export upscale allowed explicitly",
+              vid_export_plan(&cfg, 60000, 3840, 2160, 30,
+                              VID_CODEC_HEVC, VID_CONTAINER_MP4,
+                              true).outcome, VID_OK);
+    check_int(c, &"export bad combo refused",
+              vid_export_plan(&cfg, 60000, 1280, 720, 30,
+                              VID_CODEC_VP9, VID_CONTAINER_MP4,
+                              false).outcome, VID_INVALID);
+    check_str(c, &"container extension",
+              vid_container_extension(VID_CONTAINER_WEBM), &"webm");
+}
+
+// ---------------- location ----------------
+
+fn loc_test_fix(lat: Float, lon: Float, acc: Float, time_ms: Int,
+                provider: Int) -> LocFix {
+    return loc_fix_new(lat, lon, acc, 0.0, false, 0.0 - 1.0,
+                       0.0 - 1.0, time_ms, provider, false);
+}
+
+fn test_location(c: &mut Checks) -> Unit {
+    println("== location ==");
+    let cairo = loc_test_fix(30.0444, 31.2357, 8.0, 100000,
+                             LOC_PROVIDER_GPS);
+    let giza = loc_test_fix(29.9792, 31.1342, 12.0, 160000,
+                            LOC_PROVIDER_GPS);
+    check(c, &"fix valid", loc_fix_is_valid(&cairo));
+    check(c, &"lat out of range invalid",
+          !loc_fix_is_valid(&loc_test_fix(91.0, 0.0, 5.0, 0,
+                                          LOC_PROVIDER_GPS)));
+    check(c, &"lon out of range invalid",
+          !loc_fix_is_valid(&loc_test_fix(0.0, 181.0, 5.0, 0,
+                                          LOC_PROVIDER_GPS)));
+    check(c, &"unknown provider invalid",
+          !loc_fix_is_valid(&loc_test_fix(0.0, 0.0, 5.0, 0, 99)));
+    check(c, &"bearing 360 invalid",
+          !loc_fix_is_valid(&loc_fix_new(0.0, 0.0, 5.0, 0.0, false,
+                                         0.0 - 1.0, 360.0, 0,
+                                         LOC_PROVIDER_GPS, false)));
+    check_int(c, &"age", loc_age_ms(&cairo, 130000), 30000);
+    check(c, &"stale past max age",
+          loc_is_stale(&cairo, 200000, 60000));
+    check(c, &"fresh within max age",
+          !loc_is_stale(&cairo, 130000, 60000));
+    check(c, &"future fix stale", loc_is_stale(&cairo, 50000, 0));
+    check(c, &"no max age never stale",
+          !loc_is_stale(&cairo, 999999999, 0));
+    check_int(c, &"accuracy excellent", loc_accuracy_class(3.0),
+              LOC_ACC_EXCELLENT);
+    check_int(c, &"accuracy good", loc_accuracy_class(15.0),
+              LOC_ACC_GOOD);
+    check_int(c, &"accuracy fair", loc_accuracy_class(50.0),
+              LOC_ACC_FAIR);
+    check_int(c, &"accuracy coarse", loc_accuracy_class(500.0),
+              LOC_ACC_COARSE);
+    check_int(c, &"accuracy poor", loc_accuracy_class(5000.0),
+              LOC_ACC_POOR);
+    check_int(c, &"accuracy unknown", loc_accuracy_class(0.0),
+              LOC_ACC_UNKNOWN);
+
+    let origin = loc_test_fix(0.0, 0.0, 5.0, 0, LOC_PROVIDER_GPS);
+    let east = loc_test_fix(0.0, 1.0, 5.0, 3600000,
+                            LOC_PROVIDER_GPS);
+    let north = loc_test_fix(1.0, 0.0, 5.0, 3600000,
+                             LOC_PROVIDER_GPS);
+    check_near(c, &"one degree lon at equator",
+               loc_distance_m(&origin, &east), 111195.0, 300.0);
+    check_near(c, &"one degree lat",
+               loc_distance_m(&origin, &north), 111195.0, 300.0);
+    check_near(c, &"same point zero",
+               loc_distance_m(&cairo, &cairo), 0.0, 0.001);
+    let cairo_giza = loc_distance_m(&cairo, &giza);
+    check(c, &"cairo to giza plausible",
+          cairo_giza > 11000.0 && cairo_giza < 13500.0);
+    check_near(c, &"bearing east", loc_bearing_deg(&origin, &east),
+               90.0, 0.5);
+    check_near(c, &"bearing north", loc_bearing_deg(&origin, &north),
+               0.0, 0.5);
+    let cg_bearing = loc_bearing_deg(&cairo, &giza);
+    check(c, &"bearing cairo to giza southwest",
+          cg_bearing > 215.0 && cg_bearing < 250.0);
+    check_near(c, &"implied speed",
+               loc_implied_speed_mps(&origin, &east), 30.887, 0.1);
+    check_near(c, &"implied speed no time advance",
+               loc_implied_speed_mps(&east, &origin), 0.0 - 1.0,
+               0.001);
+    check(c, &"plausible drive",
+          loc_is_plausible(&origin, &east, 60.0));
+    check(c, &"implausible walk",
+          !loc_is_plausible(&origin, &east, 3.0));
+    let teleport = loc_test_fix(30.0, 31.0, 5.0, 1000,
+                                LOC_PROVIDER_GPS);
+    check(c, &"teleport implausible",
+          !loc_is_plausible(&origin, &teleport, 300.0));
+
+    let coarse = loc_apply_permission(&cairo, LOC_PERM_COARSE);
+    check_int(c, &"coarse outcome", coarse.outcome, LOC_OK);
+    check_near(c, &"coarse lat fuzzed", coarse.fix.lat, 30.04,
+               0.0001);
+    check_near(c, &"coarse lon fuzzed", coarse.fix.lon, 31.23,
+               0.0001);
+    check(c, &"coarse accuracy at least 1000",
+          coarse.fix.accuracy_m >= 1000.0);
+    let fine = loc_apply_permission(&cairo, LOC_PERM_FINE);
+    check_near(c, &"fine lat exact", fine.fix.lat, 30.0444, 0.00001);
+    let denied = loc_apply_permission(&cairo, LOC_PERM_NONE);
+    check_int(c, &"no permission denied", denied.outcome, LOC_DENIED);
+    check_near(c, &"denied fix zeroed", denied.fix.lat, 0.0, 0.0001);
+    let southern = loc_fuzz_coarse(&loc_test_fix(
+        0.0 - 33.8688, 151.2093, 5.0, 0, LOC_PROVIDER_GPS));
+    check_near(c, &"coarse negative lat", southern.lat, 0.0 - 33.86,
+               0.0001);
+
+    // Acceptance policy.
+    let current = loc_test_fix(30.0, 31.0, 20.0, 100000,
+                               LOC_PROVIDER_GPS);
+    check_int(c, &"first fix accepted",
+              loc_fix_decision(&current, &current, false, 100000,
+                               0, true), LOC_OK);
+    let better = loc_test_fix(30.001, 31.0, 5.0, 110000,
+                              LOC_PROVIDER_GPS);
+    check_int(c, &"more accurate accepted",
+              loc_fix_decision(&better, &current, true, 110000, 0,
+                               true), LOC_OK);
+    let worse_newer = loc_test_fix(30.001, 31.0, 100.0, 110000,
+                                   LOC_PROVIDER_NETWORK);
+    check_int(c, &"newer much worse rejected",
+              loc_fix_decision(&worse_newer, &current, true, 110000,
+                               0, true), LOC_NOT_BETTER);
+    let terrible = loc_test_fix(30.001, 31.0, 500.0, 110000,
+                                LOC_PROVIDER_NETWORK);
+    check_int(c, &"newer terrible inaccurate",
+              loc_fix_decision(&terrible, &current, true, 110000, 0,
+                               true), LOC_INACCURATE);
+    let much_newer = loc_test_fix(30.001, 31.0, 500.0, 300000,
+                                  LOC_PROVIDER_NETWORK);
+    check_int(c, &"much newer wins outright",
+              loc_fix_decision(&much_newer, &current, true, 300000,
+                               0, true), LOC_OK);
+    let older_better = loc_test_fix(30.001, 31.0, 5.0, 50000,
+                                    LOC_PROVIDER_GPS);
+    check_int(c, &"older but more accurate within window accepted",
+              loc_fix_decision(&older_better, &current, true, 100000,
+                               0, true), LOC_OK);
+    let old = loc_test_fix(30.001, 31.0, 5.0, 0, LOC_PROVIDER_GPS);
+    let current_later = loc_test_fix(30.0, 31.0, 20.0, 200000,
+                                     LOC_PROVIDER_GPS);
+    check_int(c, &"much older stale",
+              loc_fix_decision(&old, &current_later, true, 200000, 0,
+                               true), LOC_STALE);
+    var mock = loc_test_fix(30.001, 31.0, 5.0, 110000,
+                            LOC_PROVIDER_GPS);
+    mock.is_mock = true;
+    check_int(c, &"mock rejected when asked",
+              loc_fix_decision(&mock, &current, true, 110000, 0,
+                               true), LOC_MOCK_REJECTED);
+    check_int(c, &"mock accepted when allowed",
+              loc_fix_decision(&mock, &current, true, 110000, 0,
+                               false), LOC_OK);
+    check_int(c, &"invalid candidate",
+              loc_fix_decision(&loc_test_fix(999.0, 0.0, 5.0, 110000,
+                                             LOC_PROVIDER_GPS),
+                               &current, true, 110000, 0, true),
+              LOC_INVALID);
+    check_int(c, &"stale candidate",
+              loc_fix_decision(&better, &current, true, 999999,
+                               60000, true), LOC_STALE);
+
+    // Requests + throttling.
+    let req = loc_request_new(10000, 5000, 25.0,
+                              LOC_PRIORITY_HIGH, 0);
+    check(c, &"request valid", loc_request_is_valid(&req));
+    check(c, &"min interval over interval invalid",
+          !loc_request_is_valid(&loc_request_new(
+              5000, 10000, 0.0, LOC_PRIORITY_BALANCED, 0)));
+    check_int(c, &"high priority needs fine",
+              loc_request_check(&req, LOC_PERM_COARSE, true),
+              LOC_DENIED);
+    check_int(c, &"high priority with fine ok",
+              loc_request_check(&req, LOC_PERM_FINE, true), LOC_OK);
+    check_int(c, &"no permission denied",
+              loc_request_check(&req, LOC_PERM_NONE, true),
+              LOC_DENIED);
+    check_int(c, &"provider unavailable",
+              loc_request_check(&req, LOC_PERM_FINE, false),
+              LOC_UNAVAILABLE);
+    let last = loc_test_fix(30.0, 31.0, 5.0, 100000,
+                            LOC_PROVIDER_GPS);
+    check(c, &"first delivery due",
+          loc_should_deliver(&req, &last, false, &last));
+    let soon = loc_test_fix(30.01, 31.0, 5.0, 102000,
+                            LOC_PROVIDER_GPS);
+    check(c, &"too soon not due",
+          !loc_should_deliver(&req, &last, true, &soon));
+    let still = loc_test_fix(30.00001, 31.0, 5.0, 120000,
+                             LOC_PROVIDER_GPS);
+    check(c, &"not moved enough not due",
+          !loc_should_deliver(&req, &last, true, &still));
+    let moved = loc_test_fix(30.01, 31.0, 5.0, 120000,
+                             LOC_PROVIDER_GPS);
+    check(c, &"moved and waited due",
+          loc_should_deliver(&req, &last, true, &moved));
+
+    // Geofence with hysteresis + dwell.
+    var fence = loc_geofence_new(&"home", 30.0444, 31.2357, 1000.0,
+                                 200.0, 60000);
+    check(c, &"geofence valid", loc_geofence_is_valid(&fence));
+    check(c, &"hysteresis over radius invalid",
+          !loc_geofence_is_valid(&loc_geofence_new(
+              &"x", 30.0, 31.0, 100.0, 100.0, 0)));
+    let outside = loc_test_fix(30.1, 31.2357, 5.0, 0,
+                               LOC_PROVIDER_GPS);
+    check_int(c, &"outside no event",
+              loc_geofence_update(&mut fence, &outside, 0),
+              LOC_GEO_NONE);
+    check_int(c, &"enter event",
+              loc_geofence_update(&mut fence, &cairo, 100000),
+              LOC_GEO_ENTER);
+    check_int(c, &"inside again no event",
+              loc_geofence_update(&mut fence, &cairo, 130000),
+              LOC_GEO_NONE);
+    check_int(c, &"dwell after 60s",
+              loc_geofence_update(&mut fence, &cairo, 161000),
+              LOC_GEO_DWELL);
+    check_int(c, &"dwell only once",
+              loc_geofence_update(&mut fence, &cairo, 200000),
+              LOC_GEO_NONE);
+    // ~1112 m north: outside radius, inside hysteresis band.
+    let band = loc_test_fix(30.0544, 31.2357, 5.0, 210000,
+                            LOC_PROVIDER_GPS);
+    check_int(c, &"hysteresis band no exit",
+              loc_geofence_update(&mut fence, &band, 210000),
+              LOC_GEO_NONE);
+    check(c, &"still inside in band", fence.inside);
+    let far = loc_test_fix(30.0644, 31.2357, 5.0, 220000,
+                           LOC_PROVIDER_GPS);
+    check_int(c, &"exit beyond hysteresis",
+              loc_geofence_update(&mut fence, &far, 220000),
+              LOC_GEO_EXIT);
+    check_int(c, &"transitions counted", fence.transitions, 2);
+    check_int(c, &"invalid fix no event",
+              loc_geofence_update(&mut fence,
+                                  &loc_test_fix(999.0, 0.0, 5.0, 0,
+                                                LOC_PROVIDER_GPS),
+                                  230000), LOC_GEO_NONE);
+    check_str(c, &"event name", loc_geofence_event_name(LOC_GEO_ENTER),
+              &"enter");
+}
+
+// ---------------- maps ----------------
+
+fn test_maps(c: &mut Checks) -> Unit {
+    println("== maps ==");
+    check_int(c, &"tile x origin z1", maps_tile_x(0.0, 1), 1);
+    check_int(c, &"tile y origin z1", maps_tile_y(0.0, 1), 1);
+    check_int(c, &"tile x west edge", maps_tile_x(0.0 - 180.0, 2), 0);
+    check_int(c, &"tile x near east edge", maps_tile_x(179.9, 2), 3);
+    check_int(c, &"tile x at 180 clamped", maps_tile_x(180.0, 2), 3);
+    check_int(c, &"tile y north limit",
+              maps_tile_y(85.05112878, 2), 0);
+    check_int(c, &"tile y south limit clamped",
+              maps_tile_y(0.0 - 85.05112878, 2), 3);
+    check_int(c, &"tile y past pole clamped", maps_tile_y(89.0, 2),
+              0);
+    check_int(c, &"tile invalid zoom", maps_tile_x(0.0, 23), 0 - 1);
+    check_near(c, &"tile lon edge", maps_tile_lon(1, 1), 0.0, 0.0001);
+    check_near(c, &"tile lat equator", maps_tile_lat(1, 1), 0.0,
+               0.0001);
+    check_near(c, &"tile lat north edge", maps_tile_lat(0, 1),
+               85.05112878, 0.001);
+    // Cairo at zoom 12: known slippy-map tile 12/2415/1705-ish;
+    // assert the round trip instead of a memorised constant.
+    let cx = maps_tile_x(31.2357, 12);
+    let cy = maps_tile_y(30.0444, 12);
+    check(c, &"cairo tile lon range",
+          maps_tile_lon(cx, 12) <= 31.2357
+              && 31.2357 < maps_tile_lon(cx + 1, 12));
+    check(c, &"cairo tile lat range",
+          maps_tile_lat(cy + 1, 12) <= 30.0444
+              && 30.0444 < maps_tile_lat(cy, 12));
+    check_near(c, &"mpp equator z0", maps_meters_per_pixel(0.0, 0),
+               156543.03392, 1.0);
+    check_near(c, &"mpp equator z10", maps_meters_per_pixel(0.0, 10),
+               152.87, 0.5);
+    check_near(c, &"mpp lat60 half", maps_meters_per_pixel(60.0, 0),
+               78271.5, 5.0);
+    check_int(c, &"fit zoom city box",
+              maps_fit_zoom(30.0, 30.01, 31.0, 31.1, 1000, 1000, 0),
+              13);
+    check_int(c, &"fit zoom whole world",
+              maps_fit_zoom(0.0 - 85.0, 85.0, 0.0 - 180.0, 180.0,
+                            256, 256, 0), 0);
+    check_int(c, &"fit zoom single point max",
+              maps_fit_zoom(30.0, 30.0, 31.0, 31.0, 800, 600, 0),
+              MAPS_MAX_ZOOM);
+    check_int(c, &"fit zoom padding eats viewport",
+              maps_fit_zoom(30.0, 30.01, 31.0, 31.1, 100, 100, 60),
+              0 - 1);
+    check_int(c, &"fit zoom antimeridian box",
+              maps_fit_zoom(0.0, 0.01, 179.95, 0.0 - 179.95, 1000,
+                            1000, 0), 13);
+
+    let cam = maps_camera_new(30.0444, 31.2357, 12.0, 45.0, 30.0);
+    check(c, &"camera valid", maps_camera_is_valid(&cam));
+    check(c, &"camera zoom over invalid",
+          !maps_camera_is_valid(&maps_camera_new(
+              30.0, 31.0, 23.0, 0.0, 0.0)));
+    let clamped = maps_camera_clamp(&maps_camera_new(
+        89.0, 190.0, 30.0, 370.0, 90.0));
+    check_near(c, &"clamp lat mercator", clamped.lat, 85.05112878,
+               0.0001);
+    check_near(c, &"clamp lon wrapped", clamped.lon, 0.0 - 170.0,
+               0.0001);
+    check_near(c, &"clamp zoom", clamped.zoom, 22.0, 0.0001);
+    check_near(c, &"clamp bearing", clamped.bearing_deg, 10.0,
+               0.0001);
+    check_near(c, &"clamp tilt", clamped.tilt_deg, 60.0, 0.0001);
+    let neg_bearing = maps_camera_clamp(&maps_camera_new(
+        0.0, 0.0, 2.0, 0.0 - 10.0, 0.0));
+    check_near(c, &"clamp negative bearing", neg_bearing.bearing_deg,
+               350.0, 0.0001);
+    let box = maps_visible_bbox(&cam, 1000, 1000);
+    check(c, &"visible bbox contains centre",
+          maps_bbox_contains(&box, &maps_point(30.0444, 31.2357)));
+    check(c, &"visible bbox excludes far",
+          !maps_bbox_contains(&box, &maps_point(0.0, 0.0)));
+    let crossing = MapsBBox {
+        min_lat: 0.0 - 10.0, max_lat: 10.0,
+        min_lon: 170.0, max_lon: 0.0 - 170.0
+    };
+    check(c, &"antimeridian bbox east",
+          maps_bbox_contains(&crossing, &maps_point(0.0, 179.0)));
+    check(c, &"antimeridian bbox west",
+          maps_bbox_contains(&crossing, &maps_point(0.0, 0.0 - 179.0)));
+    check(c, &"antimeridian bbox excludes middle",
+          !maps_bbox_contains(&crossing, &maps_point(0.0, 0.0)));
+
+    var map = maps_map_new(&"© OpenStreetMap contributors");
+    check(c, &"map valid with attribution", maps_map_is_valid(&map));
+    var unattributed = maps_map_new(&"");
+    check(c, &"map without attribution invalid",
+          !maps_map_is_valid(&unattributed));
+    check_int(c, &"add marker", maps_add_marker(&mut map,
+              maps_marker_new(&"cairo", &"Cairo", 30.0444, 31.2357)),
+              MAPS_OK);
+    check_int(c, &"add marker same place",
+              maps_add_marker(&mut map, maps_marker_new(
+                  &"cairo2", &"Cairo again", 30.0444, 31.2357)),
+              MAPS_OK);
+    check_int(c, &"add giza marker",
+              maps_add_marker(&mut map, maps_marker_new(
+                  &"giza", &"Giza", 29.9792, 31.1342)), MAPS_OK);
+    check_int(c, &"duplicate marker refused",
+              maps_add_marker(&mut map, maps_marker_new(
+                  &"cairo", &"dup", 0.0, 0.0)), MAPS_DUPLICATE);
+    check_int(c, &"invalid marker refused",
+              maps_add_marker(&mut map, maps_marker_new(
+                  &"bad", &"bad", 999.0, 0.0)), MAPS_INVALID);
+    check_int(c, &"marker count", maps_marker_count(&map), 3);
+    check_str(c, &"nearest marker",
+              maps_nearest_marker(&map, 29.98, 31.13), &"giza");
+    let cairo_box = MapsBBox {
+        min_lat: 30.0, max_lat: 30.1, min_lon: 31.2, max_lon: 31.3
+    };
+    check_int(c, &"markers in bbox",
+              maps_markers_in_bbox(&map, &cairo_box).len(), 2);
+    let sizes = maps_cluster_sizes(&map, 12, 64);
+    check_int(c, &"cluster count", sizes.len(), 2);
+    check_int(c, &"largest cluster", sizes[0], 2);
+    check_int(c, &"smallest cluster", sizes[1], 1);
+    check_int(c, &"cluster invalid zoom",
+              maps_cluster_count(&map, 99, 64), 0);
+    check_int(c, &"remove marker",
+              maps_remove_marker(&mut map, &"giza"), MAPS_OK);
+    check_int(c, &"remove missing marker",
+              maps_remove_marker(&mut map, &"giza"), MAPS_NOT_FOUND);
+
+    // Standard encoded-polyline example from the format spec.
+    var route: List<MapsPoint> = [];
+    route.push(maps_point(38.5, 0.0 - 120.2));
+    route.push(maps_point(40.7, 0.0 - 120.95));
+    route.push(maps_point(43.252, 0.0 - 126.453));
+    let encoded = maps_polyline_encode(&route);
+    let decoded = maps_polyline_decode(&encoded);
+    check_str(c, &"polyline encode known example", encoded,
+              &"_p~iF~ps|U_ulLnnqC_mqNvxq`@");
+    check(c, &"polyline decode ok", decoded.ok);
+    check_int(c, &"polyline decode count", decoded.points.len(), 3);
+    check_near(c, &"polyline decode lat", decoded.points[2].lat,
+               43.252, 0.00001);
+    check_near(c, &"polyline decode lon", decoded.points[2].lon,
+               0.0 - 126.453, 0.00001);
+    check(c, &"polyline decode truncated",
+          !maps_polyline_decode(&"_p~iF").ok);
+    check(c, &"polyline decode bad byte",
+          !maps_polyline_decode(&"!!!").ok);
+    let empty_decoded = maps_polyline_decode(&"");
+    check(c, &"polyline decode empty ok", empty_decoded.ok);
+    check_int(c, &"polyline decode empty count",
+              empty_decoded.points.len(), 0);
+    var bad_route: List<MapsPoint> = [];
+    bad_route.push(maps_point(999.0, 0.0));
+    check_str(c, &"polyline encode invalid empty",
+              maps_polyline_encode(&bad_route), &"");
+    check(c, &"path length positive",
+          maps_path_length_m(&route) > 700000.0);
+
+    var steps: List<MapsRouteStep> = [];
+    steps.push(maps_route_step_new(500, 360, &"Walk north"));
+    steps.push(maps_route_step_new(1200, 300, &"Turn left"));
+    check(c, &"steps valid", maps_route_steps_valid(&steps));
+    check_int(c, &"route distance",
+              maps_route_total_distance_m(&steps), 1700);
+    check_int(c, &"route duration",
+              maps_route_total_duration_s(&steps), 660);
+    var bad_steps: List<MapsRouteStep> = [];
+    bad_steps.push(maps_route_step_new(0 - 5, 10, &"Backwards"));
+    check(c, &"negative step invalid",
+          !maps_route_steps_valid(&bad_steps));
+    check_int(c, &"eta walk", maps_eta_seconds(1400, MAPS_MODE_WALK),
+              1000);
+    check_int(c, &"eta drive",
+              maps_eta_seconds(13900, MAPS_MODE_DRIVE), 1000);
+    check_int(c, &"eta rounds up",
+              maps_eta_seconds(100, MAPS_MODE_WALK), 72);
+    check_int(c, &"eta zero distance",
+              maps_eta_seconds(0, MAPS_MODE_WALK), 0);
+    check_int(c, &"eta invalid mode", maps_eta_seconds(100, 99),
+              0 - 1);
+
+    check_int(c, &"tiles world z0",
+              maps_tile_count_at_zoom(0.0 - 85.0, 85.0, 0.0 - 180.0,
+                                      180.0, 0), 1);
+    check_int(c, &"tiles world z1",
+              maps_tile_count_at_zoom(0.0 - 85.0, 85.0, 0.0 - 180.0,
+                                      180.0, 1), 4);
+    let offline = maps_offline_estimate(0.0 - 85.0, 85.0,
+                                        0.0 - 180.0, 180.0, 0, 1);
+    check_int(c, &"offline ok", offline.outcome, MAPS_OK);
+    check_int(c, &"offline tiles", offline.tiles, 5);
+    check_int(c, &"offline bytes", offline.bytes, 76800);
+    check_int(c, &"offline too large",
+              maps_offline_estimate(0.0 - 85.0, 85.0, 0.0 - 180.0,
+                                    180.0, 0, 22).outcome,
+              MAPS_TOO_LARGE);
+    check_int(c, &"offline invalid zoom range",
+              maps_offline_estimate(0.0, 1.0, 0.0, 1.0, 5, 3).outcome,
+              MAPS_INVALID);
+    let city = maps_offline_estimate(30.0, 30.01, 31.0, 31.01, 12,
+                                     14);
+    check_int(c, &"offline city ok", city.outcome, MAPS_OK);
+    check(c, &"offline city tiles positive", city.tiles >= 3);
+    check_int(c, &"offline city bytes consistent", city.bytes,
+              city.tiles * MAPS_AVG_TILE_BYTES);
+}
+
+// ---------------- sensors ----------------
+
+fn test_sensors(c: &mut Checks) -> Unit {
+    println("== sensors ==");
+    var reg = sens_registry_new();
+    check_int(c, &"register accel", sens_register(&mut reg,
+              sens_info_new(SENS_TYPE_ACCELEROMETER, &"accel", true,
+                            78.4, 0.01, 5, 500)), SENS_OK);
+    check_int(c, &"register gyro", sens_register(&mut reg,
+              sens_info_new(SENS_TYPE_GYROSCOPE, &"gyro", true,
+                            34.9, 0.001, 5, 600)), SENS_OK);
+    check_int(c, &"register heart", sens_register(&mut reg,
+              sens_info_new(SENS_TYPE_HEART_RATE, &"heart", true,
+                            250.0, 1.0, 1000, 2000)), SENS_OK);
+    check_int(c, &"register light", sens_register(&mut reg,
+              sens_info_new(SENS_TYPE_LIGHT, &"light", true,
+                            100000.0, 1.0, 100, 100)), SENS_OK);
+    check_int(c, &"register proximity", sens_register(&mut reg,
+              sens_info_new(SENS_TYPE_PROXIMITY, &"prox", true,
+                            5.0, 1.0, 50, 100)), SENS_OK);
+    check_int(c, &"register temperature", sens_register(&mut reg,
+              sens_info_new(SENS_TYPE_TEMPERATURE, &"temp", true,
+                            85.0, 0.1, 1000, 100)), SENS_OK);
+    check_int(c, &"register absent barometer",
+              sens_register(&mut reg, sens_info_new(
+                  SENS_TYPE_BAROMETER, &"baro", false, 0.0, 0.0, 0,
+                  0)), SENS_OK);
+    check_int(c, &"duplicate type refused",
+              sens_register(&mut reg, sens_info_new(
+                  SENS_TYPE_ACCELEROMETER, &"accel2", true, 10.0,
+                  0.1, 5, 100)), SENS_INVALID);
+    check_int(c, &"invalid type refused",
+              sens_register(&mut reg, sens_info_new(
+                  99, &"nope", true, 10.0, 0.1, 5, 100)),
+              SENS_INVALID);
+    check(c, &"accel available",
+          sens_is_available(&reg, SENS_TYPE_ACCELEROMETER));
+    check(c, &"barometer unavailable",
+          !sens_is_available(&reg, SENS_TYPE_BAROMETER));
+    check(c, &"unregistered unavailable",
+          !sens_is_available(&reg, SENS_TYPE_MAGNETOMETER));
+    check_int(c, &"available count", sens_available_count(&reg), 6);
+    check_int(c, &"available types",
+              sens_available_types(&reg).len(), 6);
+    check(c, &"heart needs permission",
+          sens_requires_permission(SENS_TYPE_HEART_RATE));
+    check(c, &"accel needs no permission",
+          !sens_requires_permission(SENS_TYPE_ACCELEROMETER));
+
+    let fast = sens_subscribe(&reg, SENS_TYPE_ACCELEROMETER, 1, true);
+    check_int(c, &"subscribe ok", fast.outcome, SENS_OK);
+    check_int(c, &"period clamped to hardware",
+              fast.subscription.period_ms, 5);
+    check_int(c, &"requested period kept",
+              fast.subscription.requested_period_ms, 1);
+    let fastest = sens_subscribe(&reg, SENS_TYPE_ACCELEROMETER, 0,
+                                 true);
+    check_int(c, &"fastest period", fastest.subscription.period_ms,
+              5);
+    let normal = sens_subscribe(&reg, SENS_TYPE_ACCELEROMETER,
+                                SENS_PERIOD_NORMAL_MS, true);
+    check_int(c, &"normal period kept",
+              normal.subscription.period_ms, 200);
+    check_int(c, &"rate milli hz",
+              sens_rate_milli_hz(&normal.subscription), 5000);
+    check_int(c, &"subscribe absent unavailable",
+              sens_subscribe(&reg, SENS_TYPE_BAROMETER, 100,
+                             true).outcome, SENS_UNAVAILABLE);
+    check_int(c, &"subscribe heart denied",
+              sens_subscribe(&reg, SENS_TYPE_HEART_RATE, 1000,
+                             false).outcome, SENS_DENIED);
+    check_int(c, &"subscribe heart granted",
+              sens_subscribe(&reg, SENS_TYPE_HEART_RATE, 1000,
+                             true).outcome, SENS_OK);
+
+    var sub = normal.subscription;
+    let rest = sens_reading_new(SENS_TYPE_ACCELEROMETER, 0.0, 0.0,
+                                9.80665, 1000, SENS_ACCURACY_HIGH);
+    check(c, &"reading valid", sens_reading_is_valid(&reg, &rest));
+    check(c, &"reading over range invalid",
+          !sens_reading_is_valid(&reg, &sens_reading_new(
+              SENS_TYPE_ACCELEROMETER, 100.0, 0.0, 0.0, 1000,
+              SENS_ACCURACY_HIGH)));
+    check(c, &"negative light invalid",
+          !sens_reading_is_valid(&reg, &sens_reading_new(
+              SENS_TYPE_LIGHT, 0.0 - 5.0, 0.0, 0.0, 1000,
+              SENS_ACCURACY_HIGH)));
+    check(c, &"negative temperature valid",
+          sens_reading_is_valid(&reg, &sens_reading_new(
+              SENS_TYPE_TEMPERATURE, 0.0 - 10.0, 0.0, 0.0, 1000,
+              SENS_ACCURACY_HIGH)));
+    check(c, &"bad accuracy invalid",
+          !sens_reading_is_valid(&reg, &sens_reading_new(
+              SENS_TYPE_ACCELEROMETER, 0.0, 0.0, 9.8, 1000, 9)));
+    check_int(c, &"feed valid", sens_subscription_feed(&reg, &mut sub,
+              &rest), SENS_OK);
+    check_int(c, &"feed wrong type",
+              sens_subscription_feed(&reg, &mut sub,
+                  &sens_reading_new(SENS_TYPE_GYROSCOPE, 0.0, 0.0,
+                                    0.0, 1000, SENS_ACCURACY_HIGH)),
+              SENS_INVALID);
+    check_int(c, &"samples counted", sub.samples, 1);
+    check_int(c, &"rejected counted", sub.rejected, 1);
+    check_int(c, &"unsubscribe", sens_unsubscribe(&mut sub), SENS_OK);
+    check_int(c, &"feed inactive not ready",
+              sens_subscription_feed(&reg, &mut sub, &rest),
+              SENS_NOT_READY);
+    check_int(c, &"unsubscribe again",
+              sens_unsubscribe(&mut sub), SENS_NOT_READY);
+    check_near(c, &"magnitude rest", sens_magnitude(&rest), 9.80665,
+               0.001);
+    check_int(c, &"power estimate slower period",
+              sens_power_estimate_ma_milli(&reg.sensors[0], 20), 125);
+    check_int(c, &"power estimate capped",
+              sens_power_estimate_ma_milli(&reg.sensors[0], 2), 500);
+
+    var lp = sens_lowpass_new(500);
+    let lp1 = sens_lowpass_apply(&mut lp, &sens_reading_new(
+        SENS_TYPE_ACCELEROMETER, 10.0, 0.0, 0.0, 0,
+        SENS_ACCURACY_HIGH));
+    check_near(c, &"lowpass first passthrough", lp1.x, 10.0, 0.001);
+    let lp2 = sens_lowpass_apply(&mut lp, &sens_reading_new(
+        SENS_TYPE_ACCELEROMETER, 20.0, 0.0, 0.0, 10,
+        SENS_ACCURACY_HIGH));
+    check_near(c, &"lowpass half step", lp2.x, 15.0, 0.001);
+    let lp3 = sens_lowpass_apply(&mut lp, &sens_reading_new(
+        SENS_TYPE_ACCELEROMETER, 20.0, 0.0, 0.0, 20,
+        SENS_ACCURACY_HIGH));
+    check_near(c, &"lowpass converges", lp3.x, 17.5, 0.001);
+    sens_lowpass_reset(&mut lp);
+    let lp4 = sens_lowpass_apply(&mut lp, &sens_reading_new(
+        SENS_TYPE_ACCELEROMETER, 4.0, 0.0, 0.0, 30,
+        SENS_ACCURACY_HIGH));
+    check_near(c, &"lowpass after reset", lp4.x, 4.0, 0.001);
+
+    var ma = sens_moving_average_new(3);
+    sens_moving_average_apply(&mut ma, &sens_reading_new(
+        SENS_TYPE_LIGHT, 3.0, 0.0, 0.0, 0, SENS_ACCURACY_HIGH));
+    sens_moving_average_apply(&mut ma, &sens_reading_new(
+        SENS_TYPE_LIGHT, 6.0, 0.0, 0.0, 1, SENS_ACCURACY_HIGH));
+    let ma3 = sens_moving_average_apply(&mut ma, &sens_reading_new(
+        SENS_TYPE_LIGHT, 9.0, 0.0, 0.0, 2, SENS_ACCURACY_HIGH));
+    check_near(c, &"moving average full", ma3.x, 6.0, 0.001);
+    let ma4 = sens_moving_average_apply(&mut ma, &sens_reading_new(
+        SENS_TYPE_LIGHT, 12.0, 0.0, 0.0, 3, SENS_ACCURACY_HIGH));
+    check_near(c, &"moving average slides", ma4.x, 9.0, 0.001);
+
+    let cal = sens_calibration_new(1.0, 0.0 - 1.0, 0.0, 2000);
+    let calibrated = sens_calibrate_apply(&cal, &sens_reading_new(
+        SENS_TYPE_ACCELEROMETER, 3.0, 1.0, 5.0, 0,
+        SENS_ACCURACY_HIGH));
+    check_near(c, &"calibrated x", calibrated.x, 4.0, 0.001);
+    check_near(c, &"calibrated y", calibrated.y, 4.0, 0.001);
+    check_near(c, &"calibrated z", calibrated.z, 10.0, 0.001);
+
+    var steps = sens_step_counter_new();
+    check_int(c, &"step baseline", sens_step_update(&mut steps, 1000),
+              0);
+    check_int(c, &"step delta", sens_step_update(&mut steps, 1050),
+              50);
+    check_int(c, &"step no move", sens_step_update(&mut steps, 1050),
+              0);
+    check_int(c, &"step reboot delta",
+              sens_step_update(&mut steps, 20), 20);
+    check_int(c, &"step total", steps.total, 70);
+    check_int(c, &"step resets", steps.resets, 1);
+    check_int(c, &"step negative invalid",
+              sens_step_update(&mut steps, 0 - 1), 0 - 1);
+
+    check_near(c, &"pitch flat", sens_pitch_deg(&rest), 0.0, 0.01);
+    check_near(c, &"roll flat", sens_roll_deg(&rest), 0.0, 0.01);
+    let pitched = sens_reading_new(SENS_TYPE_ACCELEROMETER,
+                                   0.0 - 9.80665, 0.0, 0.0, 0,
+                                   SENS_ACCURACY_HIGH);
+    check_near(c, &"pitch vertical", sens_pitch_deg(&pitched), 90.0,
+               0.01);
+    let rolled = sens_reading_new(SENS_TYPE_ACCELEROMETER, 0.0,
+                                  9.80665, 0.0, 0,
+                                  SENS_ACCURACY_HIGH);
+    check_near(c, &"roll vertical", sens_roll_deg(&rolled), 90.0,
+               0.01);
+    check_near(c, &"tilt upright",
+               sens_tilt_from_upright_deg(&rest), 0.0, 0.01);
+    check_near(c, &"tilt sideways",
+               sens_tilt_from_upright_deg(&rolled), 90.0, 0.01);
+    check(c, &"free fall", sens_is_free_fall(&sens_reading_new(
+        SENS_TYPE_ACCELEROMETER, 0.1, 0.0, 0.0, 0,
+        SENS_ACCURACY_HIGH), 2.0));
+    check(c, &"not free fall at rest", !sens_is_free_fall(&rest, 2.0));
+    check(c, &"at rest", sens_is_at_rest(&rest, 0.5));
+    check(c, &"not at rest falling",
+          !sens_is_at_rest(&sens_reading_new(
+              SENS_TYPE_ACCELEROMETER, 0.0, 0.0, 0.0, 0,
+              SENS_ACCURACY_HIGH), 0.5));
+
+    var shake = sens_shake_detector_new(5.0, 1000, 3);
+    let jolt = sens_reading_new(SENS_TYPE_ACCELEROMETER, 0.0, 0.0,
+                                20.0, 0, SENS_ACCURACY_HIGH);
+    check(c, &"shake hit 1 no event",
+          !sens_shake_update(&mut shake, &jolt));
+    var jolt2 = jolt;
+    jolt2.time_ms = 200;
+    check(c, &"shake hit 2 no event",
+          !sens_shake_update(&mut shake, &jolt2));
+    var calm = rest;
+    calm.time_ms = 300;
+    check(c, &"calm reading no hit",
+          !sens_shake_update(&mut shake, &calm));
+    var jolt3 = jolt;
+    jolt3.time_ms = 400;
+    check(c, &"shake fires on third hit",
+          sens_shake_update(&mut shake, &jolt3));
+    check_int(c, &"shake counted", shake.shakes, 1);
+    var late_jolt = jolt;
+    late_jolt.time_ms = 5000;
+    check(c, &"stale hits expire",
+          !sens_shake_update(&mut shake, &late_jolt));
+
+    check_int(c, &"light dark", sens_light_class(5.0),
+              SENS_LIGHT_DARK);
+    check_int(c, &"light dim", sens_light_class(50.0),
+              SENS_LIGHT_DIM);
+    check_int(c, &"light indoor", sens_light_class(300.0),
+              SENS_LIGHT_INDOOR);
+    check_int(c, &"light bright", sens_light_class(5000.0),
+              SENS_LIGHT_BRIGHT);
+    check_int(c, &"light sunlight", sens_light_class(50000.0),
+              SENS_LIGHT_SUNLIGHT);
+    check_int(c, &"light negative invalid",
+              sens_light_class(0.0 - 1.0), 0 - 1);
+    check_near(c, &"altitude sea level",
+               sens_altitude_from_pressure_hpa(1013.25, 1013.25),
+               0.0, 0.5);
+    let alt = sens_altitude_from_pressure_hpa(898.76, 1013.25);
+    check(c, &"altitude about 1000m", alt > 950.0 && alt < 1050.0);
+    check(c, &"altitude invalid pressure nan",
+          sens_is_nan(sens_altitude_from_pressure_hpa(0.0, 1013.25)));
+    check(c, &"proximity near", sens_is_near(&sens_reading_new(
+        SENS_TYPE_PROXIMITY, 0.0, 0.0, 0.0, 0, SENS_ACCURACY_HIGH),
+        5.0));
+    check(c, &"proximity far", !sens_is_near(&sens_reading_new(
+        SENS_TYPE_PROXIMITY, 5.0, 0.0, 0.0, 0, SENS_ACCURACY_HIGH),
+        5.0));
+    check(c, &"heart plausible", sens_heart_rate_plausible(72.0));
+    check(c, &"heart too high artefact",
+          !sens_heart_rate_plausible(300.0));
+    check(c, &"heart too low artefact",
+          !sens_heart_rate_plausible(10.0));
+    check_str(c, &"type name", sens_type_name(SENS_TYPE_BAROMETER),
+              &"barometer");
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== device media engines ==");
+    test_camera(&mut c);
+    test_photo(&mut c);
+    test_video(&mut c);
+    test_location(&mut c);
+    test_maps(&mut c);
+    test_sensors(&mut c);
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        println("CHECKS FAILED");
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

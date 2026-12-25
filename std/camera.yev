@@ -1,0 +1,677 @@
+// YEV camera engine (written in YEV): the platform-independent
+// model of a phone camera -- device registry, session state
+// machine, configuration validation and explicit capture outcomes.
+//
+// Honest scope: this layer does NOT touch camera hardware. There
+// is no sensor, no preview surface and no image data here. The
+// platform adapter enumerates the real devices into CamDevice
+// records, asks the OS for permission, runs the real capture, and
+// feeds the OS outcome back in; this engine decides what may be
+// attempted, in which order, and records what happened. Every
+// place the OS or the user decides (permission granted, capture
+// cancelled, hardware busy/unavailable) is an explicit input and
+// an explicit outcome code, never a silent success.
+//
+// Rules enforced here:
+//   * a session moves closed -> open -> preview -> capturing only
+//     through valid transitions; invalid attempts change nothing,
+//     return a named outcome and are counted in `rejected`.
+//   * configuration (resolution, fps, zoom, flash, focus point,
+//     exposure) is validated against the selected device's declared
+//     limits; out-of-range values are refused, not silently
+//     clamped (cam_clamp_zoom exists for UIs that want clamping).
+//   * a capture only counts when the OS reports success with a
+//     positive byte count; denial/cancellation/busy are recorded
+//     as last_outcome and never increment the capture counter.
+
+// ---- outcomes ----
+const CAM_OK: Int = 1;
+const CAM_DENIED: Int = 2;
+const CAM_CANCELLED: Int = 3;
+const CAM_UNAVAILABLE: Int = 4;
+const CAM_INVALID: Int = 5;
+const CAM_BUSY: Int = 6;
+const CAM_ERROR: Int = 7;
+const CAM_NOT_READY: Int = 8;
+
+// ---- device / session vocabulary ----
+const CAM_LENS_BACK: Int = 1;
+const CAM_LENS_FRONT: Int = 2;
+const CAM_LENS_EXTERNAL: Int = 3;
+
+const CAM_MODE_PHOTO: Int = 1;
+const CAM_MODE_VIDEO: Int = 2;
+
+const CAM_FLASH_OFF: Int = 0;
+const CAM_FLASH_AUTO: Int = 1;
+const CAM_FLASH_ON: Int = 2;
+const CAM_FLASH_TORCH: Int = 3;
+
+const CAM_FOCUS_AUTO: Int = 1;
+const CAM_FOCUS_CONTINUOUS: Int = 2;
+const CAM_FOCUS_MANUAL: Int = 3;
+const CAM_FOCUS_LOCKED: Int = 4;
+
+const CAM_STATE_CLOSED: Int = 0;
+const CAM_STATE_OPEN: Int = 1;
+const CAM_STATE_PREVIEW: Int = 2;
+const CAM_STATE_CAPTURING: Int = 3;
+
+// Zoom and exposure are milli-units (1000 = 1.0x zoom, exposure
+// compensation in milli-EV) so the model stays exact in integers.
+struct CamDevice {
+    id: String,
+    lens: Int,
+    max_width: Int,
+    max_height: Int,
+    max_fps: Int,
+    has_flash: Bool,
+    min_zoom_milli: Int,
+    max_zoom_milli: Int,
+    min_exposure_milli: Int,
+    max_exposure_milli: Int
+}
+struct CamSession {
+    devices: List<CamDevice>,
+    selected: Int,
+    state: Int,
+    mode: Int,
+    width: Int,
+    height: Int,
+    fps: Int,
+    zoom_milli: Int,
+    flash: Int,
+    focus: Int,
+    focus_x_milli: Int,
+    focus_y_milli: Int,
+    exposure_milli: Int,
+    captures: Int,
+    rejected: Int,
+    last_outcome: Int
+}
+struct CamCaptureResult {
+    outcome: Int,
+    width: Int,
+    height: Int,
+    bytes: Int,
+    capture_number: Int
+}
+struct CamAspect {
+    w: Int,
+    h: Int
+}
+struct CamRect {
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int
+}
+
+fn cam_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cam_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn cam_outcome_name(outcome: Int) -> String {
+    if outcome == CAM_OK {
+        return "ok";
+    }
+    if outcome == CAM_DENIED {
+        return "denied";
+    }
+    if outcome == CAM_CANCELLED {
+        return "cancelled";
+    }
+    if outcome == CAM_UNAVAILABLE {
+        return "unavailable";
+    }
+    if outcome == CAM_INVALID {
+        return "invalid";
+    }
+    if outcome == CAM_BUSY {
+        return "busy";
+    }
+    if outcome == CAM_ERROR {
+        return "error";
+    }
+    if outcome == CAM_NOT_READY {
+        return "not-ready";
+    }
+    return "unknown";
+}
+fn cam_state_name(state: Int) -> String {
+    if state == CAM_STATE_CLOSED {
+        return "closed";
+    }
+    if state == CAM_STATE_OPEN {
+        return "open";
+    }
+    if state == CAM_STATE_PREVIEW {
+        return "preview";
+    }
+    if state == CAM_STATE_CAPTURING {
+        return "capturing";
+    }
+    return "unknown";
+}
+fn cam_lens_name(lens: Int) -> String {
+    if lens == CAM_LENS_BACK {
+        return "back";
+    }
+    if lens == CAM_LENS_FRONT {
+        return "front";
+    }
+    if lens == CAM_LENS_EXTERNAL {
+        return "external";
+    }
+    return "unknown";
+}
+
+// ---- devices ----
+
+fn cam_device_new(id: &String, lens: Int, max_width: Int,
+                  max_height: Int, max_fps: Int, has_flash: Bool,
+                  min_zoom_milli: Int, max_zoom_milli: Int,
+                  min_exposure_milli: Int,
+                  max_exposure_milli: Int) -> CamDevice {
+    return CamDevice {
+        id: cam_copy(id),
+        lens: lens,
+        max_width: max_width,
+        max_height: max_height,
+        max_fps: max_fps,
+        has_flash: has_flash,
+        min_zoom_milli: min_zoom_milli,
+        max_zoom_milli: max_zoom_milli,
+        min_exposure_milli: min_exposure_milli,
+        max_exposure_milli: max_exposure_milli
+    };
+}
+// A device record the adapter may register: named, a known lens
+// kind, positive sensor limits and ordered zoom/exposure ranges
+// that include the neutral point (1.0x zoom, 0 EV).
+fn cam_device_is_valid(d: &CamDevice) -> Bool {
+    if cam_is_blank(&d.id) {
+        return false;
+    }
+    if d.lens < CAM_LENS_BACK || d.lens > CAM_LENS_EXTERNAL {
+        return false;
+    }
+    if d.max_width <= 0 || d.max_height <= 0 || d.max_fps <= 0 {
+        return false;
+    }
+    if d.min_zoom_milli <= 0 || d.max_zoom_milli < d.min_zoom_milli
+        || d.min_zoom_milli > 1000 || d.max_zoom_milli < 1000 {
+        return false;
+    }
+    if d.min_exposure_milli > 0 || d.max_exposure_milli < 0
+        || d.min_exposure_milli > d.max_exposure_milli {
+        return false;
+    }
+    return true;
+}
+fn cam_supports_resolution(d: &CamDevice, width: Int, height: Int,
+                           fps: Int) -> Bool {
+    return width > 0 && height > 0 && fps > 0
+        && width <= d.max_width && height <= d.max_height
+        && fps <= d.max_fps;
+}
+fn cam_clamp_zoom(d: &CamDevice, zoom_milli: Int) -> Int {
+    if zoom_milli < d.min_zoom_milli {
+        return d.min_zoom_milli;
+    }
+    if zoom_milli > d.max_zoom_milli {
+        return d.max_zoom_milli;
+    }
+    return zoom_milli;
+}
+
+// ---- session ----
+
+fn cam_session_new() -> CamSession {
+    return CamSession {
+        devices: [],
+        selected: 0 - 1,
+        state: CAM_STATE_CLOSED,
+        mode: CAM_MODE_PHOTO,
+        width: 0,
+        height: 0,
+        fps: 0,
+        zoom_milli: 1000,
+        flash: CAM_FLASH_OFF,
+        focus: CAM_FOCUS_AUTO,
+        focus_x_milli: 500,
+        focus_y_milli: 500,
+        exposure_milli: 0,
+        captures: 0,
+        rejected: 0,
+        last_outcome: CAM_OK
+    };
+}
+fn cam_device_count(s: &CamSession) -> Int {
+    return s.devices.len();
+}
+fn cam_find_device(s: &CamSession, id: &String) -> Int {
+    var i = 0;
+    while i < s.devices.len() {
+        if s.devices[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn cam_find_lens(s: &CamSession, lens: Int) -> Int {
+    var i = 0;
+    while i < s.devices.len() {
+        if s.devices[i].lens == lens {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Register a device the adapter enumerated. The registry is fixed
+// while a session is open (a device appearing mid-preview is an OS
+// event the adapter handles by closing first), ids are unique and
+// invalid records are refused.
+fn cam_add_device(s: &mut CamSession, device: CamDevice) -> Bool {
+    if s.state != CAM_STATE_CLOSED || !cam_device_is_valid(&device)
+        || cam_find_device(s, &device.id) >= 0 {
+        return false;
+    }
+    s.devices.push(device);
+    return true;
+}
+fn cam_selected_device(s: &CamSession) -> Int {
+    return s.selected;
+}
+fn cam_reject(s: &mut CamSession, outcome: Int) -> Int {
+    s.rejected = s.rejected + 1;
+    s.last_outcome = outcome;
+    return outcome;
+}
+// Open a device. `permission_granted` and `os_available` are the
+// adapter's report of the real OS state (permission prompt result,
+// hardware present / not held by another app); this layer never
+// invents them. Opening resets configuration to neutral defaults:
+// unconfigured size, 1.0x zoom, flash off, auto focus, 0 EV.
+fn cam_open(s: &mut CamSession, id: &String,
+            permission_granted: Bool, os_available: Bool) -> Int {
+    let at = cam_find_device(s, id);
+    if at < 0 {
+        return cam_reject(s, CAM_INVALID);
+    }
+    if s.state != CAM_STATE_CLOSED {
+        return cam_reject(s, CAM_BUSY);
+    }
+    if !os_available {
+        return cam_reject(s, CAM_UNAVAILABLE);
+    }
+    if !permission_granted {
+        return cam_reject(s, CAM_DENIED);
+    }
+    s.selected = at;
+    s.state = CAM_STATE_OPEN;
+    s.mode = CAM_MODE_PHOTO;
+    s.width = 0;
+    s.height = 0;
+    s.fps = 0;
+    s.zoom_milli = 1000;
+    s.flash = CAM_FLASH_OFF;
+    s.focus = CAM_FOCUS_AUTO;
+    s.focus_x_milli = 500;
+    s.focus_y_milli = 500;
+    s.exposure_milli = 0;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+// Configure capture size/rate/mode against the selected device.
+// Allowed while open or previewing (a reconfigure the adapter
+// applies to the running preview), never mid-capture. Video mode
+// additionally requires at least 12 fps -- below that it is a
+// timelapse, which is a different declared mode, not a video.
+fn cam_configure(s: &mut CamSession, width: Int, height: Int,
+                  fps: Int, mode: Int) -> Int {
+    if s.state != CAM_STATE_OPEN && s.state != CAM_STATE_PREVIEW {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if mode != CAM_MODE_PHOTO && mode != CAM_MODE_VIDEO {
+        return cam_reject(s, CAM_INVALID);
+    }
+    if !cam_supports_resolution(&s.devices[s.selected], width,
+                                height, fps) {
+        return cam_reject(s, CAM_INVALID);
+    }
+    if mode == CAM_MODE_VIDEO && fps < 12 {
+        return cam_reject(s, CAM_INVALID);
+    }
+    s.width = width;
+    s.height = height;
+    s.fps = fps;
+    s.mode = mode;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+fn cam_is_configured(s: &CamSession) -> Bool {
+    return s.width > 0 && s.height > 0 && s.fps > 0;
+}
+fn cam_start_preview(s: &mut CamSession) -> Int {
+    if s.state == CAM_STATE_PREVIEW {
+        return CAM_OK;
+    }
+    if s.state != CAM_STATE_OPEN {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if !cam_is_configured(s) {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    s.state = CAM_STATE_PREVIEW;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+fn cam_stop_preview(s: &mut CamSession) -> Int {
+    if s.state != CAM_STATE_PREVIEW {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    s.state = CAM_STATE_OPEN;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+// Close from any state. Closing mid-capture cancels that capture
+// (reported, and the capture counter does not move); closing an
+// already closed session is a harmless no-op success.
+fn cam_close(s: &mut CamSession) -> Int {
+    var outcome = CAM_OK;
+    if s.state == CAM_STATE_CAPTURING {
+        outcome = CAM_CANCELLED;
+    }
+    s.state = CAM_STATE_CLOSED;
+    s.selected = 0 - 1;
+    s.width = 0;
+    s.height = 0;
+    s.fps = 0;
+    s.last_outcome = outcome;
+    return outcome;
+}
+// Switch to the first device of the given lens kind, keeping the
+// current mode/configuration when the new device supports it and
+// dropping to unconfigured (adapter must reconfigure) when it does
+// not. Permission/availability are explicit inputs again, because
+// the OS may treat the other lens differently.
+fn cam_switch_lens(s: &mut CamSession, lens: Int,
+                    permission_granted: Bool,
+                    os_available: Bool) -> Int {
+    let at = cam_find_lens(s, lens);
+    if at < 0 {
+        return cam_reject(s, CAM_UNAVAILABLE);
+    }
+    if s.state == CAM_STATE_CLOSED
+        || s.state == CAM_STATE_CAPTURING {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if at == s.selected {
+        return CAM_OK;
+    }
+    if !os_available {
+        return cam_reject(s, CAM_UNAVAILABLE);
+    }
+    if !permission_granted {
+        return cam_reject(s, CAM_DENIED);
+    }
+    let was_preview = s.state == CAM_STATE_PREVIEW;
+    let keep_config = cam_is_configured(s)
+        && cam_supports_resolution(&s.devices[at], s.width, s.height,
+                                   s.fps);
+    s.selected = at;
+    s.zoom_milli = cam_clamp_zoom(&s.devices[at], s.zoom_milli);
+    if !s.devices[at].has_flash {
+        s.flash = CAM_FLASH_OFF;
+    }
+    if keep_config {
+        if was_preview {
+            s.state = CAM_STATE_PREVIEW;
+        } else {
+            s.state = CAM_STATE_OPEN;
+        }
+    } else {
+        s.width = 0;
+        s.height = 0;
+        s.fps = 0;
+        s.state = CAM_STATE_OPEN;
+    }
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+
+// ---- live controls (validated, never silently clamped) ----
+
+fn cam_set_zoom(s: &mut CamSession, zoom_milli: Int) -> Int {
+    if s.state != CAM_STATE_OPEN && s.state != CAM_STATE_PREVIEW {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if zoom_milli < s.devices[s.selected].min_zoom_milli
+        || zoom_milli > s.devices[s.selected].max_zoom_milli {
+        return cam_reject(s, CAM_INVALID);
+    }
+    s.zoom_milli = zoom_milli;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+// Effective field-of-view width in milli-degrees is adapter data;
+// what this layer can compute exactly is the crop of the sensor
+// the zoom implies: sensor_width * 1000 / zoom.
+fn cam_zoom_crop_width(sensor_width: Int, zoom_milli: Int) -> Int {
+    if sensor_width <= 0 || zoom_milli <= 0 {
+        return 0;
+    }
+    return sensor_width * 1000 / zoom_milli;
+}
+fn cam_set_flash(s: &mut CamSession, flash: Int) -> Int {
+    if s.state != CAM_STATE_OPEN && s.state != CAM_STATE_PREVIEW {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if flash < CAM_FLASH_OFF || flash > CAM_FLASH_TORCH {
+        return cam_reject(s, CAM_INVALID);
+    }
+    if flash != CAM_FLASH_OFF && !s.devices[s.selected].has_flash {
+        return cam_reject(s, CAM_UNAVAILABLE);
+    }
+    s.flash = flash;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+// Focus mode plus a tap-to-focus point in milli-normalised preview
+// coordinates (0..1000 on both axes, origin top-left).
+fn cam_set_focus(s: &mut CamSession, focus: Int, x_milli: Int,
+                  y_milli: Int) -> Int {
+    if s.state != CAM_STATE_OPEN && s.state != CAM_STATE_PREVIEW {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if focus < CAM_FOCUS_AUTO || focus > CAM_FOCUS_LOCKED
+        || x_milli < 0 || x_milli > 1000
+        || y_milli < 0 || y_milli > 1000 {
+        return cam_reject(s, CAM_INVALID);
+    }
+    s.focus = focus;
+    s.focus_x_milli = x_milli;
+    s.focus_y_milli = y_milli;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+fn cam_set_exposure(s: &mut CamSession,
+                    exposure_milli: Int) -> Int {
+    if s.state != CAM_STATE_OPEN && s.state != CAM_STATE_PREVIEW {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if exposure_milli < s.devices[s.selected].min_exposure_milli
+        || exposure_milli
+            > s.devices[s.selected].max_exposure_milli {
+        return cam_reject(s, CAM_INVALID);
+    }
+    s.exposure_milli = exposure_milli;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+
+// ---- capture ----
+
+// Begin a still capture: preview + photo mode only. The session
+// stays in CAM_STATE_CAPTURING until cam_finish_capture or
+// cam_cancel_capture, so a second capture, a reconfigure or a lens
+// switch during the exposure is refused as busy/not-ready.
+fn cam_begin_capture(s: &mut CamSession) -> Int {
+    if s.state == CAM_STATE_CAPTURING {
+        return cam_reject(s, CAM_BUSY);
+    }
+    if s.state != CAM_STATE_PREVIEW {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    if s.mode != CAM_MODE_PHOTO {
+        return cam_reject(s, CAM_INVALID);
+    }
+    s.state = CAM_STATE_CAPTURING;
+    s.last_outcome = CAM_OK;
+    return CAM_OK;
+}
+// Finish with the outcome the OS actually reported and, on
+// success, the encoded size it produced. A claimed success with
+// no bytes is an error, not a photo. Only a real success moves
+// the capture counter; every outcome returns to preview.
+fn cam_finish_capture(s: &mut CamSession, os_outcome: Int,
+                       bytes: Int) -> CamCaptureResult {
+    if s.state != CAM_STATE_CAPTURING {
+        cam_reject(s, CAM_NOT_READY);
+        return CamCaptureResult {
+            outcome: CAM_NOT_READY, width: 0, height: 0,
+            bytes: 0, capture_number: s.captures
+        };
+    }
+    s.state = CAM_STATE_PREVIEW;
+    var outcome = os_outcome;
+    if outcome != CAM_OK && outcome != CAM_DENIED
+        && outcome != CAM_CANCELLED && outcome != CAM_UNAVAILABLE
+        && outcome != CAM_BUSY && outcome != CAM_ERROR {
+        outcome = CAM_ERROR;
+    }
+    if outcome == CAM_OK && bytes <= 0 {
+        outcome = CAM_ERROR;
+    }
+    s.last_outcome = outcome;
+    if outcome != CAM_OK {
+        s.rejected = s.rejected + 1;
+        return CamCaptureResult {
+            outcome: outcome, width: 0, height: 0,
+            bytes: 0, capture_number: s.captures
+        };
+    }
+    s.captures = s.captures + 1;
+    return CamCaptureResult {
+        outcome: CAM_OK, width: s.width, height: s.height,
+        bytes: bytes, capture_number: s.captures
+    };
+}
+fn cam_cancel_capture(s: &mut CamSession) -> Int {
+    if s.state != CAM_STATE_CAPTURING {
+        return cam_reject(s, CAM_NOT_READY);
+    }
+    s.state = CAM_STATE_PREVIEW;
+    s.last_outcome = CAM_CANCELLED;
+    return CAM_CANCELLED;
+}
+// One-shot convenience: begin + finish with the OS outcome.
+fn cam_capture(s: &mut CamSession, os_outcome: Int,
+               bytes: Int) -> CamCaptureResult {
+    let begun = cam_begin_capture(s);
+    if begun != CAM_OK {
+        return CamCaptureResult {
+            outcome: begun, width: 0, height: 0,
+            bytes: 0, capture_number: s.captures
+        };
+    }
+    return cam_finish_capture(s, os_outcome, bytes);
+}
+
+// ---- pure calculations ----
+
+fn cam_gcd(a: Int, b: Int) -> Int {
+    var x = a;
+    var y = b;
+    if x < 0 {
+        x = 0 - x;
+    }
+    if y < 0 {
+        y = 0 - y;
+    }
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}
+// Aspect ratio reduced to lowest terms (4032x3024 -> 4:3).
+// Non-positive dimensions give 0:0.
+fn cam_aspect_reduced(width: Int, height: Int) -> CamAspect {
+    if width <= 0 || height <= 0 {
+        return CamAspect { w: 0, h: 0 };
+    }
+    let g = cam_gcd(width, height);
+    return CamAspect { w: width / g, h: height / g };
+}
+// Megapixels in milli-units (12.19 MP -> 12190).
+fn cam_megapixels_milli(width: Int, height: Int) -> Int {
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    return width * height / 1000;
+}
+// Uncompressed frame size; bytes_per_pixel is the adapter's format
+// fact (1 = grayscale, 2 = YUV422/RGB565, 3 = RGB888, 4 = RGBA).
+fn cam_raw_frame_bytes(width: Int, height: Int,
+                       bytes_per_pixel: Int) -> Int {
+    if width <= 0 || height <= 0 || bytes_per_pixel <= 0 {
+        return 0;
+    }
+    return width * height * bytes_per_pixel;
+}
+// Centre crop of a sensor frame that fills a viewport of the given
+// size without distortion (the "fill" preview mode): the largest
+// centred rectangle of the sensor with the viewport's aspect.
+fn cam_preview_crop(sensor_w: Int, sensor_h: Int, view_w: Int,
+                    view_h: Int) -> CamRect {
+    if sensor_w <= 0 || sensor_h <= 0 || view_w <= 0
+        || view_h <= 0 {
+        return CamRect { x: 0, y: 0, w: 0, h: 0 };
+    }
+    // Compare aspects without floats: sensor wider than viewport
+    // when sensor_w * view_h > view_w * sensor_h.
+    var crop_w = sensor_w;
+    var crop_h = sensor_h;
+    if sensor_w * view_h > view_w * sensor_h {
+        crop_w = sensor_h * view_w / view_h;
+    } else {
+        crop_h = sensor_w * view_h / view_w;
+    }
+    if crop_w < 1 {
+        crop_w = 1;
+    }
+    if crop_h < 1 {
+        crop_h = 1;
+    }
+    return CamRect {
+        x: (sensor_w - crop_w) / 2,
+        y: (sensor_h - crop_h) / 2,
+        w: crop_w,
+        h: crop_h
+    };
+}

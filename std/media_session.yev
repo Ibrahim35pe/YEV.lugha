@@ -1,0 +1,811 @@
+// YEV media session engine (written in YEV): the
+// platform-independent playback session -- queue, play/pause/
+// stop/seek, repeat and deterministic shuffle, interruptions,
+// output routes and the lock-screen view, all as explicit state.
+//
+// Honest scope: this is the decision/model layer. It decodes no
+// audio, talks to no OS media session and renders no lock
+// screen; a platform adapter feeds real events in (elapsed time,
+// interruption begin/end, output disconnected) and acts on the
+// state this layer returns. Time is logical milliseconds supplied
+// by the caller through msess_tick, so behaviour is fully
+// deterministic and testable. Invalid commands change nothing,
+// return false and are counted in rejected_commands.
+
+const MSESS_IDLE: Int = 0;
+const MSESS_PREPARED: Int = 1;
+const MSESS_PLAYING: Int = 2;
+const MSESS_PAUSED: Int = 3;
+const MSESS_BUFFERING: Int = 4;
+const MSESS_STOPPED: Int = 5;
+const MSESS_ENDED: Int = 6;
+const MSESS_ERROR: Int = 7;
+
+const MSESS_REPEAT_OFF: Int = 0;
+const MSESS_REPEAT_ALL: Int = 1;
+const MSESS_REPEAT_ONE: Int = 2;
+
+const MSESS_OUTPUT_SPEAKER: Int = 1;
+const MSESS_OUTPUT_HEADPHONES: Int = 2;
+const MSESS_OUTPUT_BLUETOOTH: Int = 3;
+const MSESS_OUTPUT_HDMI: Int = 4;
+const MSESS_OUTPUT_UNKNOWN: Int = 5;
+
+// Interruption kinds, as reported by the platform adapter.
+const MSESS_INTERRUPT_TRANSIENT: Int = 1;
+const MSESS_INTERRUPT_PERMANENT: Int = 2;
+const MSESS_INTERRUPT_DUCK: Int = 3;
+
+const MSESS_CMD_PLAY: Int = 1;
+const MSESS_CMD_PAUSE: Int = 2;
+const MSESS_CMD_TOGGLE: Int = 3;
+const MSESS_CMD_NEXT: Int = 4;
+const MSESS_CMD_PREVIOUS: Int = 5;
+const MSESS_CMD_FORWARD_10S: Int = 6;
+const MSESS_CMD_BACK_10S: Int = 7;
+const MSESS_CMD_STOP: Int = 8;
+
+fn msess_state_name(state: Int) -> String {
+    if state == MSESS_IDLE {
+        return "idle";
+    }
+    if state == MSESS_PREPARED {
+        return "prepared";
+    }
+    if state == MSESS_PLAYING {
+        return "playing";
+    }
+    if state == MSESS_PAUSED {
+        return "paused";
+    }
+    if state == MSESS_BUFFERING {
+        return "buffering";
+    }
+    if state == MSESS_STOPPED {
+        return "stopped";
+    }
+    if state == MSESS_ENDED {
+        return "ended";
+    }
+    if state == MSESS_ERROR {
+        return "error";
+    }
+    return "unknown";
+}
+fn msess_output_name(output: Int) -> String {
+    if output == MSESS_OUTPUT_SPEAKER {
+        return "speaker";
+    }
+    if output == MSESS_OUTPUT_HEADPHONES {
+        return "headphones";
+    }
+    if output == MSESS_OUTPUT_BLUETOOTH {
+        return "bluetooth";
+    }
+    if output == MSESS_OUTPUT_HDMI {
+        return "hdmi";
+    }
+    return "unknown";
+}
+fn msess_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn msess_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+struct MsessItem {
+    id: Int,
+    title: String,
+    artist: String,
+    duration_ms: Int
+}
+struct MsessSession {
+    state: Int,
+    queue: List<MsessItem>,
+    current: Int,
+    position_ms: Int,
+    speed_milli: Int,
+    volume_percent: Int,
+    muted: Bool,
+    repeat_mode: Int,
+    shuffle: Bool,
+    shuffle_order: List<Int>,
+    rng_state: Int,
+    output: Int,
+    interruption_depth: Int,
+    interruption_kind: Int,
+    was_playing_before_interruption: Bool,
+    user_paused_during_interruption: Bool,
+    hide_metadata_on_lock: Bool,
+    error_code: Int,
+    rejected_commands: Int,
+    completed_items: Int,
+    auto_pauses: Int
+}
+fn msess_new() -> MsessSession {
+    return MsessSession {
+        state: MSESS_IDLE, queue: [], current: 0 - 1,
+        position_ms: 0, speed_milli: 1000, volume_percent: 80,
+        muted: false, repeat_mode: MSESS_REPEAT_OFF,
+        shuffle: false, shuffle_order: [], rng_state: 123456789,
+        output: MSESS_OUTPUT_SPEAKER, interruption_depth: 0,
+        interruption_kind: 0,
+        was_playing_before_interruption: false,
+        user_paused_during_interruption: false,
+        hide_metadata_on_lock: false, error_code: 0,
+        rejected_commands: 0, completed_items: 0, auto_pauses: 0
+    };
+}
+fn msess_reject(s: &mut MsessSession) -> Bool {
+    s.rejected_commands = s.rejected_commands + 1;
+    return false;
+}
+fn msess_has_current(s: &MsessSession) -> Bool {
+    return s.current >= 0 && s.current < s.queue.len();
+}
+fn msess_duration_ms(s: &MsessSession) -> Int {
+    if !msess_has_current(s) {
+        return 0;
+    }
+    return s.queue[s.current].duration_ms;
+}
+fn msess_is_playing(s: &MsessSession) -> Bool {
+    return s.state == MSESS_PLAYING;
+}
+fn msess_progress_milli(s: &MsessSession) -> Int {
+    let duration = msess_duration_ms(s);
+    if duration <= 0 {
+        return 0;
+    }
+    // position <= duration, both bounded by item validation, so
+    // position*1000 cannot overflow for realistic durations; cap
+    // the multiplication for absurd ones.
+    if s.position_ms > 9223372036854775 {
+        return 1000;
+    }
+    return s.position_ms * 1000 / duration;
+}
+fn msess_remaining_ms(s: &MsessSession) -> Int {
+    let duration = msess_duration_ms(s);
+    if duration <= s.position_ms {
+        return 0;
+    }
+    return duration - s.position_ms;
+}
+
+// ---- queue ----
+fn msess_item_index(s: &MsessSession, id: Int) -> Int {
+    var i = 0;
+    while i < s.queue.len() {
+        if s.queue[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Add an item; duplicate ids, blank titles and non-positive
+// durations are refused. The first item becomes current.
+fn msess_add_item(s: &mut MsessSession, id: Int, title: &String,
+                  artist: &String, duration_ms: Int) -> Bool {
+    if id <= 0 || msess_is_blank(title) || duration_ms <= 0
+        || msess_item_index(s, id) >= 0 {
+        return msess_reject(s);
+    }
+    s.queue.push(MsessItem {
+        id: id, title: msess_copy(title),
+        artist: msess_copy(artist), duration_ms: duration_ms
+    });
+    if s.current < 0 {
+        s.current = 0;
+    }
+    if s.shuffle {
+        s.shuffle_order.push(s.queue.len() - 1);
+    }
+    return true;
+}
+// Remove by id. Removing the current item stops playback and
+// selects the item that took its place (or the previous one);
+// indices in the shuffle order are rebuilt.
+fn msess_remove_item(s: &mut MsessSession, id: Int) -> Bool {
+    let at = msess_item_index(s, id);
+    if at < 0 {
+        return msess_reject(s);
+    }
+    var kept: List<MsessItem> = [];
+    var i = 0;
+    while i < s.queue.len() {
+        if i != at {
+            kept.push(MsessItem {
+                id: s.queue[i].id,
+                title: msess_copy(&s.queue[i].title),
+                artist: msess_copy(&s.queue[i].artist),
+                duration_ms: s.queue[i].duration_ms
+            });
+        }
+        i = i + 1;
+    }
+    let was_current = at == s.current;
+    s.queue = kept;
+    if s.queue.len() == 0 {
+        s.current = 0 - 1;
+        s.position_ms = 0;
+        s.state = MSESS_IDLE;
+    } else if was_current {
+        if at >= s.queue.len() {
+            s.current = s.queue.len() - 1;
+        } else {
+            s.current = at;
+        }
+        s.position_ms = 0;
+        if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
+            s.state = MSESS_PAUSED;
+        }
+    } else if at < s.current {
+        s.current = s.current - 1;
+    }
+    if s.shuffle {
+        msess_rebuild_shuffle(s);
+    }
+    return true;
+}
+fn msess_clear_queue(s: &mut MsessSession) -> Bool {
+    s.queue = [];
+    s.shuffle_order = [];
+    s.current = 0 - 1;
+    s.position_ms = 0;
+    s.state = MSESS_IDLE;
+    s.interruption_depth = 0;
+    s.interruption_kind = 0;
+    return true;
+}
+// Select an item by id without playing it.
+fn msess_select(s: &mut MsessSession, id: Int) -> Bool {
+    let at = msess_item_index(s, id);
+    if at < 0 || s.state == MSESS_ERROR {
+        return msess_reject(s);
+    }
+    s.current = at;
+    s.position_ms = 0;
+    if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
+        s.state = MSESS_PAUSED;
+    } else if s.state == MSESS_ENDED || s.state == MSESS_STOPPED {
+        s.state = MSESS_PREPARED;
+    }
+    return true;
+}
+
+// ---- shuffle (deterministic, seeded) ----
+fn msess_rng_next(s: &mut MsessSession) -> Int {
+    s.rng_state = (s.rng_state * 1103515245 + 12345) % 2147483648;
+    return s.rng_state;
+}
+// Rebuild the permutation with the current item first, so
+// enabling shuffle never jumps away from what is playing.
+fn msess_rebuild_shuffle(s: &mut MsessSession) -> Unit {
+    var order: List<Int> = [];
+    if msess_has_current(s) {
+        order.push(s.current);
+    }
+    var i = 0;
+    while i < s.queue.len() {
+        if i != s.current {
+            order.push(i);
+        }
+        i = i + 1;
+    }
+    // Fisher-Yates over the tail (everything after the current).
+    var k = order.len() - 1;
+    while k > 1 {
+        let j = 1 + msess_rng_next(s) % k;
+        let tmp = order[k];
+        order[k] = order[j];
+        order[j] = tmp;
+        k = k - 1;
+    }
+    s.shuffle_order = order;
+}
+fn msess_set_shuffle(s: &mut MsessSession, enabled: Bool,
+                     seed: Int) -> Bool {
+    s.shuffle = enabled;
+    if enabled {
+        var state = seed % 2147483648;
+        if state < 0 {
+            state = state + 2147483648;
+        }
+        if state == 0 {
+            state = 123456789;
+        }
+        s.rng_state = state;
+        msess_rebuild_shuffle(s);
+    } else {
+        s.shuffle_order = [];
+    }
+    return true;
+}
+fn msess_order_position(s: &MsessSession) -> Int {
+    var i = 0;
+    while i < s.shuffle_order.len() {
+        if s.shuffle_order[i] == s.current {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- transport ----
+fn msess_prepare(s: &mut MsessSession) -> Bool {
+    if !msess_has_current(s)
+        || (s.state != MSESS_IDLE && s.state != MSESS_STOPPED
+            && s.state != MSESS_ENDED) {
+        return msess_reject(s);
+    }
+    s.position_ms = 0;
+    s.state = MSESS_PREPARED;
+    return true;
+}
+fn msess_play(s: &mut MsessSession) -> Bool {
+    if !msess_has_current(s) {
+        return msess_reject(s);
+    }
+    if s.state == MSESS_PLAYING {
+        return true;
+    }
+    if s.state == MSESS_PREPARED || s.state == MSESS_PAUSED
+        || s.state == MSESS_BUFFERING {
+        s.state = MSESS_PLAYING;
+        if s.interruption_depth > 0 {
+            s.user_paused_during_interruption = false;
+        }
+        return true;
+    }
+    if s.state == MSESS_ENDED {
+        // Play after the end restarts the current item.
+        s.position_ms = 0;
+        s.state = MSESS_PLAYING;
+        return true;
+    }
+    return msess_reject(s);
+}
+fn msess_pause(s: &mut MsessSession) -> Bool {
+    if s.state == MSESS_PAUSED {
+        // An explicit pause during an interruption (which may
+        // have auto-paused us) cancels the auto-resume.
+        if s.interruption_depth > 0 {
+            s.user_paused_during_interruption = true;
+        }
+        return true;
+    }
+    if s.state != MSESS_PLAYING && s.state != MSESS_BUFFERING {
+        return msess_reject(s);
+    }
+    s.state = MSESS_PAUSED;
+    if s.interruption_depth > 0 {
+        s.user_paused_during_interruption = true;
+    }
+    return true;
+}
+fn msess_stop(s: &mut MsessSession) -> Bool {
+    if s.state == MSESS_IDLE || s.state == MSESS_STOPPED {
+        return true;
+    }
+    if s.state == MSESS_ERROR {
+        return msess_reject(s);
+    }
+    s.state = MSESS_STOPPED;
+    s.position_ms = 0;
+    return true;
+}
+// Seek within the current item, clamped to [0, duration].
+// Seeking to the exact end while playing completes the item
+// (same path as ticking into the end); while paused it parks
+// at the end in ENDED state.
+fn msess_seek(s: &mut MsessSession, position_ms: Int) -> Bool {
+    if !msess_has_current(s) || s.state == MSESS_IDLE
+        || s.state == MSESS_STOPPED || s.state == MSESS_ERROR {
+        return msess_reject(s);
+    }
+    var target = position_ms;
+    if target < 0 {
+        target = 0;
+    }
+    let duration = msess_duration_ms(s);
+    if target > duration {
+        target = duration;
+    }
+    s.position_ms = target;
+    if target == duration {
+        if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
+            msess_complete_current(s);
+        } else {
+            s.state = MSESS_ENDED;
+        }
+    } else if s.state == MSESS_ENDED {
+        s.state = MSESS_PAUSED;
+    }
+    return true;
+}
+fn msess_set_speed(s: &mut MsessSession, speed_milli: Int) -> Bool {
+    if speed_milli < 250 || speed_milli > 4000 {
+        return msess_reject(s);
+    }
+    s.speed_milli = speed_milli;
+    return true;
+}
+fn msess_set_volume(s: &mut MsessSession, percent: Int) -> Bool {
+    if percent < 0 || percent > 100 {
+        return msess_reject(s);
+    }
+    s.volume_percent = percent;
+    if percent > 0 {
+        s.muted = false;
+    }
+    return true;
+}
+fn msess_set_muted(s: &mut MsessSession, muted: Bool) -> Bool {
+    s.muted = muted;
+    return true;
+}
+// What the adapter should actually render: mute wins, then an
+// active duck interruption (20%), then the set volume.
+fn msess_effective_volume(s: &MsessSession) -> Int {
+    if s.muted {
+        return 0;
+    }
+    if s.interruption_depth > 0
+        && s.interruption_kind == MSESS_INTERRUPT_DUCK {
+        return s.volume_percent / 5;
+    }
+    return s.volume_percent;
+}
+fn msess_set_repeat(s: &mut MsessSession, mode: Int) -> Bool {
+    if mode < MSESS_REPEAT_OFF || mode > MSESS_REPEAT_ONE {
+        return msess_reject(s);
+    }
+    s.repeat_mode = mode;
+    return true;
+}
+// Buffering only interrupts playback; it never starts it.
+fn msess_set_buffering(s: &mut MsessSession,
+                       buffering: Bool) -> Bool {
+    if buffering && s.state == MSESS_PLAYING {
+        s.state = MSESS_BUFFERING;
+        return true;
+    }
+    if !buffering && s.state == MSESS_BUFFERING {
+        s.state = MSESS_PLAYING;
+        return true;
+    }
+    return msess_reject(s);
+}
+
+// Move to the next/previous item. `manual` distinguishes a user
+// skip (repeat-one does not trap it) from auto-advance at the
+// end of an item (repeat-one restarts). Returns false at the
+// queue boundary when repeat-all is off.
+fn msess_step(s: &mut MsessSession, direction: Int,
+              manual: Bool) -> Bool {
+    if !msess_has_current(s) {
+        return false;
+    }
+    if !manual && s.repeat_mode == MSESS_REPEAT_ONE {
+        s.position_ms = 0;
+        return true;
+    }
+    var next = 0 - 1;
+    if s.shuffle && s.shuffle_order.len() == s.queue.len() {
+        let at = msess_order_position(s);
+        if at < 0 {
+            return false;
+        }
+        var target = at + direction;
+        if target < 0 || target >= s.shuffle_order.len() {
+            if s.repeat_mode != MSESS_REPEAT_ALL {
+                return false;
+            }
+            if target < 0 {
+                target = s.shuffle_order.len() - 1;
+            } else {
+                target = 0;
+            }
+        }
+        next = s.shuffle_order[target];
+    } else {
+        next = s.current + direction;
+        if next < 0 || next >= s.queue.len() {
+            if s.repeat_mode != MSESS_REPEAT_ALL {
+                return false;
+            }
+            if next < 0 {
+                next = s.queue.len() - 1;
+            } else {
+                next = 0;
+            }
+        }
+    }
+    s.current = next;
+    s.position_ms = 0;
+    return true;
+}
+fn msess_next(s: &mut MsessSession) -> Bool {
+    if s.state == MSESS_IDLE || s.state == MSESS_ERROR
+        || s.state == MSESS_STOPPED {
+        return msess_reject(s);
+    }
+    if !msess_step(s, 1, true) {
+        return msess_reject(s);
+    }
+    if s.state == MSESS_ENDED {
+        s.state = MSESS_PREPARED;
+    }
+    return true;
+}
+fn msess_previous(s: &mut MsessSession) -> Bool {
+    if s.state == MSESS_IDLE || s.state == MSESS_ERROR
+        || s.state == MSESS_STOPPED {
+        return msess_reject(s);
+    }
+    // Convention: previous restarts the item when more than 3s
+    // in, otherwise goes to the previous item.
+    if s.position_ms > 3000 {
+        s.position_ms = 0;
+        if s.state == MSESS_ENDED {
+            s.state = MSESS_PAUSED;
+        }
+        return true;
+    }
+    if !msess_step(s, 0 - 1, true) {
+        return msess_reject(s);
+    }
+    if s.state == MSESS_ENDED {
+        s.state = MSESS_PREPARED;
+    }
+    return true;
+}
+// The current item finished: count it, then auto-advance,
+// restart (repeat-one), wrap (repeat-all) or end.
+fn msess_complete_current(s: &mut MsessSession) -> Unit {
+    s.completed_items = s.completed_items + 1;
+    if msess_step(s, 1, false) {
+        s.state = MSESS_PLAYING;
+    } else {
+        s.position_ms = msess_duration_ms(s);
+        s.state = MSESS_ENDED;
+    }
+}
+// Advance logical time. Only PLAYING moves; buffering, paused
+// and every other state hold position. Leftover time after an
+// item ends carries into the next item (bounded loops, so a
+// huge tick over tiny items still terminates).
+fn msess_tick(s: &mut MsessSession, elapsed_ms: Int) -> Bool {
+    if elapsed_ms < 0 {
+        return msess_reject(s);
+    }
+    if s.state != MSESS_PLAYING {
+        return true;
+    }
+    // elapsed capped so elapsed*speed cannot overflow.
+    var elapsed = elapsed_ms;
+    if elapsed > 1000000000 {
+        elapsed = 1000000000;
+    }
+    var advance = elapsed * s.speed_milli / 1000;
+    var loop_guard = 0;
+    while advance > 0 && s.state == MSESS_PLAYING && loop_guard < 10000 {
+        let remaining = msess_remaining_ms(s);
+        if advance < remaining {
+            s.position_ms = s.position_ms + advance;
+            advance = 0;
+        } else {
+            advance = advance - remaining;
+            msess_complete_current(s);
+            if s.repeat_mode == MSESS_REPEAT_ONE
+                && advance >= msess_duration_ms(s)
+                && msess_duration_ms(s) > 0 {
+                // Whole extra loops of the same item: count them
+                // arithmetically instead of iterating each one.
+                let loops = advance / msess_duration_ms(s);
+                s.completed_items = s.completed_items + loops;
+                advance = advance % msess_duration_ms(s);
+            }
+        }
+        loop_guard = loop_guard + 1;
+    }
+    return true;
+}
+
+// ---- interruptions ----
+// Begin: transient/permanent pause playback (remembering whether
+// to resume); duck keeps playing at reduced volume. Nested
+// interruptions stack by depth; the first kind wins.
+fn msess_interrupt_begin(s: &mut MsessSession, kind: Int) -> Bool {
+    if kind < MSESS_INTERRUPT_TRANSIENT
+        || kind > MSESS_INTERRUPT_DUCK {
+        return msess_reject(s);
+    }
+    if s.interruption_depth == 0 {
+        s.interruption_kind = kind;
+        s.was_playing_before_interruption =
+            s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING;
+        s.user_paused_during_interruption = false;
+        if kind != MSESS_INTERRUPT_DUCK
+            && s.was_playing_before_interruption {
+            s.state = MSESS_PAUSED;
+            s.auto_pauses = s.auto_pauses + 1;
+        }
+    }
+    s.interruption_depth = s.interruption_depth + 1;
+    return true;
+}
+// End: resume only for a transient interruption that actually
+// paused us, when the user did not pause in the meantime.
+// Permanent interruptions never auto-resume.
+fn msess_interrupt_end(s: &mut MsessSession) -> Bool {
+    if s.interruption_depth == 0 {
+        return msess_reject(s);
+    }
+    s.interruption_depth = s.interruption_depth - 1;
+    if s.interruption_depth > 0 {
+        return true;
+    }
+    let kind = s.interruption_kind;
+    s.interruption_kind = 0;
+    if kind == MSESS_INTERRUPT_TRANSIENT
+        && s.was_playing_before_interruption
+        && !s.user_paused_during_interruption
+        && s.state == MSESS_PAUSED {
+        s.state = MSESS_PLAYING;
+    }
+    s.was_playing_before_interruption = false;
+    s.user_paused_during_interruption = false;
+    return true;
+}
+
+// ---- output routes ----
+fn msess_set_output(s: &mut MsessSession, output: Int) -> Bool {
+    if output < MSESS_OUTPUT_SPEAKER
+        || output > MSESS_OUTPUT_UNKNOWN {
+        return msess_reject(s);
+    }
+    s.output = output;
+    return true;
+}
+// The current output vanished (headphones unplugged, Bluetooth
+// dropped): fall back to speaker and auto-pause, the behaviour
+// users expect instead of music blasting from the phone.
+fn msess_output_disconnected(s: &mut MsessSession,
+                             output: Int) -> Bool {
+    if output != s.output || output == MSESS_OUTPUT_SPEAKER {
+        return msess_reject(s);
+    }
+    s.output = MSESS_OUTPUT_SPEAKER;
+    if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
+        s.state = MSESS_PAUSED;
+        s.auto_pauses = s.auto_pauses + 1;
+        if s.interruption_depth > 0 {
+            s.user_paused_during_interruption = true;
+        }
+    }
+    return true;
+}
+
+// ---- error / reset ----
+fn msess_fail(s: &mut MsessSession, error_code: Int) -> Bool {
+    s.state = MSESS_ERROR;
+    s.error_code = error_code;
+    return true;
+}
+fn msess_reset(s: &mut MsessSession) -> Bool {
+    if s.state != MSESS_ERROR {
+        return msess_reject(s);
+    }
+    s.error_code = 0;
+    s.position_ms = 0;
+    s.interruption_depth = 0;
+    s.interruption_kind = 0;
+    if msess_has_current(s) {
+        s.state = MSESS_PREPARED;
+    } else {
+        s.state = MSESS_IDLE;
+    }
+    return true;
+}
+
+// ---- remote / lock-screen commands ----
+fn msess_remote_command(s: &mut MsessSession, command: Int) -> Bool {
+    if command == MSESS_CMD_PLAY {
+        return msess_play(s);
+    }
+    if command == MSESS_CMD_PAUSE {
+        return msess_pause(s);
+    }
+    if command == MSESS_CMD_TOGGLE {
+        if s.state == MSESS_PLAYING || s.state == MSESS_BUFFERING {
+            return msess_pause(s);
+        }
+        return msess_play(s);
+    }
+    if command == MSESS_CMD_NEXT {
+        return msess_next(s);
+    }
+    if command == MSESS_CMD_PREVIOUS {
+        return msess_previous(s);
+    }
+    if command == MSESS_CMD_FORWARD_10S {
+        return msess_seek(s, s.position_ms + 10000);
+    }
+    if command == MSESS_CMD_BACK_10S {
+        return msess_seek(s, s.position_ms - 10000);
+    }
+    if command == MSESS_CMD_STOP {
+        return msess_stop(s);
+    }
+    return msess_reject(s);
+}
+struct MsessLockView {
+    visible: Bool,
+    title: String,
+    artist: String,
+    state: Int,
+    position_ms: Int,
+    duration_ms: Int,
+    can_play: Bool,
+    can_pause: Bool,
+    can_next: Bool,
+    can_previous: Bool,
+    output: Int
+}
+// What a lock screen / notification may show. Hidden when there
+// is nothing loaded or playback is stopped/idle; metadata is
+// replaced (not leaked) when the user hid it.
+fn msess_lock_view(s: &MsessSession) -> MsessLockView {
+    let visible = msess_has_current(s)
+        && s.state != MSESS_IDLE && s.state != MSESS_STOPPED;
+    var title = "";
+    var artist = "";
+    if visible {
+        if s.hide_metadata_on_lock {
+            title = "Media";
+            artist = "";
+        } else {
+            title = msess_copy(&s.queue[s.current].title);
+            artist = msess_copy(&s.queue[s.current].artist);
+        }
+    }
+    let has_next = msess_has_current(s)
+        && (s.repeat_mode == MSESS_REPEAT_ALL
+            || s.current + 1 < s.queue.len()
+            || (s.shuffle && msess_order_position(s) + 1
+                < s.shuffle_order.len()));
+    let has_previous = msess_has_current(s)
+        && (s.repeat_mode == MSESS_REPEAT_ALL || s.current > 0
+            || s.position_ms > 3000
+            || (s.shuffle && msess_order_position(s) > 0));
+    return MsessLockView {
+        visible: visible, title: title, artist: artist,
+        state: s.state, position_ms: s.position_ms,
+        duration_ms: msess_duration_ms(s),
+        can_play: visible && s.state != MSESS_PLAYING
+            && s.state != MSESS_ERROR,
+        can_pause: visible && (s.state == MSESS_PLAYING
+            || s.state == MSESS_BUFFERING),
+        can_next: visible && has_next,
+        can_previous: visible && has_previous,
+        output: s.output
+    };
+}
+fn msess_set_hide_metadata(s: &mut MsessSession,
+                           hide: Bool) -> Bool {
+    s.hide_metadata_on_lock = hide;
+    return true;
+}

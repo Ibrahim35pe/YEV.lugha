@@ -1,0 +1,430 @@
+// YEV biometric engine (written in YEV): the platform-
+// independent policy/state layer for fingerprint / face / iris
+// authentication prompts.
+//
+// Honest scope, and a hard rule: this engine NEVER sees, stores
+// or compares biometric data. There is no fingerprint template,
+// no face embedding, no sample of any kind in this file -- raw
+// biometrics belong to the OS secure enclave and must never
+// reach app code. The platform adapter feeds in only what the
+// OS itself reports: whether hardware exists, how many
+// biometrics are enrolled (a count, nothing more), an enrollment
+// version counter, and the verdict of each prompt (matched /
+// not matched / cancelled / locked out). Everything here is
+// policy over those verdicts: attempt limits, escalating
+// lockout, strength requirements per operation, and single-use
+// expiring authorization tokens bound to one operation.
+//
+// Rules enforced here:
+//   * a sensitive operation can require STRONG biometrics; a
+//     weak-only device is refused up front, not after a prompt.
+//   * failed attempts are counted; at the limit the engine
+//     locks out for an escalating duration (30s, doubling,
+//     capped), measured against caller-supplied monotonic time.
+//   * an authorization token is single-use, expires, and is
+//     bound to the operation it was issued for; using it for a
+//     different operation, twice, or late is refused.
+//   * if the enrollment set changes (a finger/face added or
+//     removed), every outstanding token is invalidated -- the
+//     classic "new finger added by whoever held the unlocked
+//     phone" hole is closed by construction.
+
+const BIO_KIND_NONE: Int = 0;
+const BIO_KIND_FINGERPRINT: Int = 1;
+const BIO_KIND_FACE: Int = 2;
+const BIO_KIND_IRIS: Int = 3;
+
+const BIO_STRENGTH_NONE: Int = 0;
+const BIO_STRENGTH_WEAK: Int = 1;
+const BIO_STRENGTH_STRONG: Int = 2;
+
+// Availability verdicts (mirrors the distinctions AndroidX
+// BiometricManager and iOS LocalAuthentication both make).
+const BIO_AVAILABLE: Int = 0;
+const BIO_ERR_NO_HARDWARE: Int = 1;
+const BIO_ERR_HW_UNAVAILABLE: Int = 2;
+const BIO_ERR_NONE_ENROLLED: Int = 3;
+const BIO_ERR_TOO_WEAK: Int = 4;
+const BIO_ERR_LOCKED_OUT: Int = 5;
+const BIO_ERR_BAD_STATE: Int = 6;
+const BIO_ERR_BAD_INPUT: Int = 7;
+
+// Prompt outcomes reported by the OS adapter.
+const BIO_OUTCOME_SUCCESS: Int = 0;
+const BIO_OUTCOME_NOT_RECOGNIZED: Int = 1;
+const BIO_OUTCOME_USER_CANCEL: Int = 2;
+const BIO_OUTCOME_SYSTEM_CANCEL: Int = 3;
+const BIO_OUTCOME_TIMEOUT: Int = 4;
+const BIO_OUTCOME_LOCKOUT: Int = 5;
+const BIO_OUTCOME_FALLBACK_CHOSEN: Int = 6;
+
+const BIO_MAX_ATTEMPTS: Int = 5;
+const BIO_LOCKOUT_BASE_SECONDS: Int = 30;
+const BIO_LOCKOUT_MAX_SECONDS: Int = 1800;
+const BIO_TOKEN_TTL_SECONDS: Int = 120;
+
+fn bio_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn bio_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+struct BioToken {
+    id: Int,
+    operation: String,
+    issued_at: Int,
+    expires_at: Int,
+    enrollment_version: Int,
+    used: Bool,
+    revoked: Bool
+}
+struct BioEngine {
+    kind: Int,
+    strength: Int,
+    hardware_present: Bool,
+    hardware_available: Bool,
+    enrolled_count: Int,
+    enrollment_version: Int,
+    prompting: Bool,
+    prompt_operation: String,
+    prompt_started_at: Int,
+    failed_attempts: Int,
+    lockout_until: Int,
+    lockout_count: Int,
+    tokens: List<BioToken>,
+    next_token_id: Int,
+    total_prompts: Int,
+    total_successes: Int
+}
+
+fn bio_engine_new() -> BioEngine {
+    return BioEngine {
+        kind: BIO_KIND_NONE,
+        strength: BIO_STRENGTH_NONE,
+        hardware_present: false,
+        hardware_available: false,
+        enrolled_count: 0,
+        enrollment_version: 0,
+        prompting: false,
+        prompt_operation: "",
+        prompt_started_at: 0,
+        failed_attempts: 0,
+        lockout_until: 0,
+        lockout_count: 0,
+        tokens: [],
+        next_token_id: 1,
+        total_prompts: 0,
+        total_successes: 0
+    };
+}
+// The adapter reports what the OS says about the device. Only
+// counts and flags cross this boundary -- never samples.
+// A changed enrollment_version invalidates outstanding tokens
+// and returns how many were revoked.
+fn bio_report_device(engine: &mut BioEngine, kind: Int,
+                     strength: Int, hardware_present: Bool,
+                     hardware_available: Bool,
+                     enrolled_count: Int,
+                     enrollment_version: Int) -> Int {
+    if kind < BIO_KIND_NONE || kind > BIO_KIND_IRIS
+        || strength < BIO_STRENGTH_NONE
+        || strength > BIO_STRENGTH_STRONG
+        || enrolled_count < 0 || enrollment_version < 0 {
+        return 0 - 1;
+    }
+    let enrollment_changed
+        = enrollment_version != engine.enrollment_version;
+    engine.kind = kind;
+    engine.strength = strength;
+    engine.hardware_present = hardware_present;
+    engine.hardware_available = hardware_available;
+    engine.enrolled_count = enrolled_count;
+    engine.enrollment_version = enrollment_version;
+    if enrollment_changed {
+        return bio_revoke_all_tokens(engine);
+    }
+    return 0;
+}
+fn bio_revoke_all_tokens(engine: &mut BioEngine) -> Int {
+    var revoked = 0;
+    var i = 0;
+    while i < engine.tokens.len() {
+        if !engine.tokens[i].used && !engine.tokens[i].revoked {
+            engine.tokens[i].revoked = true;
+            revoked = revoked + 1;
+        }
+        i = i + 1;
+    }
+    return revoked;
+}
+// Can a prompt run right now, at the required strength?
+// `now` is caller-supplied monotonic seconds.
+fn bio_availability(engine: &BioEngine, required_strength: Int,
+                    now: Int) -> Int {
+    if required_strength < BIO_STRENGTH_WEAK
+        || required_strength > BIO_STRENGTH_STRONG {
+        return BIO_ERR_BAD_INPUT;
+    }
+    if !engine.hardware_present
+        || engine.kind == BIO_KIND_NONE {
+        return BIO_ERR_NO_HARDWARE;
+    }
+    if !engine.hardware_available {
+        return BIO_ERR_HW_UNAVAILABLE;
+    }
+    if engine.enrolled_count == 0 {
+        return BIO_ERR_NONE_ENROLLED;
+    }
+    if engine.strength < required_strength {
+        return BIO_ERR_TOO_WEAK;
+    }
+    if now < engine.lockout_until {
+        return BIO_ERR_LOCKED_OUT;
+    }
+    return BIO_AVAILABLE;
+}
+fn bio_lockout_remaining(engine: &BioEngine, now: Int) -> Int {
+    if now >= engine.lockout_until {
+        return 0;
+    }
+    return engine.lockout_until - now;
+}
+// Lockout duration for the n-th lockout: 30s doubling, capped.
+fn bio_lockout_duration(lockout_number: Int) -> Int {
+    var duration = BIO_LOCKOUT_BASE_SECONDS;
+    var i = 1;
+    while i < lockout_number {
+        duration = duration * 2;
+        if duration > BIO_LOCKOUT_MAX_SECONDS {
+            return BIO_LOCKOUT_MAX_SECONDS;
+        }
+        i = i + 1;
+    }
+    if duration > BIO_LOCKOUT_MAX_SECONDS {
+        return BIO_LOCKOUT_MAX_SECONDS;
+    }
+    return duration;
+}
+// Begin a prompt for one named operation ("unlock-vault",
+// "confirm-payment", ...). The operation name is what the
+// resulting token will be bound to. One prompt at a time.
+fn bio_begin_prompt(engine: &mut BioEngine, operation: &String,
+                    required_strength: Int, now: Int) -> Int {
+    if bio_is_blank(operation) {
+        return BIO_ERR_BAD_INPUT;
+    }
+    if engine.prompting {
+        return BIO_ERR_BAD_STATE;
+    }
+    let verdict = bio_availability(engine, required_strength,
+                                   now);
+    if verdict != BIO_AVAILABLE {
+        return verdict;
+    }
+    engine.prompting = true;
+    engine.prompt_operation = bio_copy(operation);
+    engine.prompt_started_at = now;
+    engine.total_prompts = engine.total_prompts + 1;
+    return BIO_AVAILABLE;
+}
+// The OS verdict for the running prompt. On success returns a
+// fresh token id (> 0); on any failure returns 0 and updates
+// attempt/lockout state. NOT_RECOGNIZED counts toward lockout;
+// user/system cancel and fallback choice do not (punishing a
+// cancel would train users to fear the prompt), but an OS
+// LOCKOUT verdict starts a lockout immediately.
+fn bio_prompt_result(engine: &mut BioEngine, outcome: Int,
+                     now: Int) -> Int {
+    if !engine.prompting {
+        return 0;
+    }
+    if outcome < BIO_OUTCOME_SUCCESS
+        || outcome > BIO_OUTCOME_FALLBACK_CHOSEN {
+        return 0;
+    }
+    engine.prompting = false;
+    if outcome == BIO_OUTCOME_SUCCESS {
+        engine.failed_attempts = 0;
+        engine.total_successes = engine.total_successes + 1;
+        let id = engine.next_token_id;
+        engine.next_token_id = engine.next_token_id + 1;
+        engine.tokens.push(BioToken {
+            id: id,
+            operation: bio_copy(&engine.prompt_operation),
+            issued_at: now,
+            expires_at: now + BIO_TOKEN_TTL_SECONDS,
+            enrollment_version: engine.enrollment_version,
+            used: false,
+            revoked: false
+        });
+        engine.prompt_operation = "";
+        return id;
+    }
+    engine.prompt_operation = "";
+    if outcome == BIO_OUTCOME_NOT_RECOGNIZED {
+        engine.failed_attempts = engine.failed_attempts + 1;
+        if engine.failed_attempts >= BIO_MAX_ATTEMPTS {
+            bio_start_lockout(engine, now);
+        }
+    } else if outcome == BIO_OUTCOME_LOCKOUT {
+        bio_start_lockout(engine, now);
+    }
+    return 0;
+}
+fn bio_start_lockout(engine: &mut BioEngine, now: Int) -> Unit {
+    engine.lockout_count = engine.lockout_count + 1;
+    engine.lockout_until = now
+        + bio_lockout_duration(engine.lockout_count);
+    engine.failed_attempts = 0;
+    // A lockout also kills outstanding tokens: whatever was
+    // authorized before the failures must be re-proven.
+    bio_revoke_all_tokens(engine);
+}
+fn bio_attempts_remaining(engine: &BioEngine) -> Int {
+    let left = BIO_MAX_ATTEMPTS - engine.failed_attempts;
+    if left < 0 {
+        return 0;
+    }
+    return left;
+}
+fn bio_token_index(engine: &BioEngine, token_id: Int) -> Int {
+    var i = 0;
+    while i < engine.tokens.len() {
+        if engine.tokens[i].id == token_id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Spend a token on its bound operation. Single-use: the token
+// is marked used only when every check passes, so a refused
+// spend (wrong operation, expired) does not burn a token that
+// is still legitimately usable -- except expiry/revocation,
+// which are final anyway.
+fn bio_consume_token(engine: &mut BioEngine, token_id: Int,
+                     operation: &String, now: Int) -> Bool {
+    let at = bio_token_index(engine, token_id);
+    if at < 0 {
+        return false;
+    }
+    let used = engine.tokens[at].used;
+    let revoked = engine.tokens[at].revoked;
+    let version = engine.tokens[at].enrollment_version;
+    let expires = engine.tokens[at].expires_at;
+    let bound = bio_copy(&engine.tokens[at].operation);
+    if used || revoked {
+        return false;
+    }
+    if version != engine.enrollment_version {
+        return false;
+    }
+    if now > expires {
+        return false;
+    }
+    if bound != operation {
+        return false;
+    }
+    engine.tokens[at].used = true;
+    return true;
+}
+fn bio_token_valid(engine: &BioEngine, token_id: Int,
+                   operation: &String, now: Int) -> Bool {
+    let at = bio_token_index(engine, token_id);
+    if at < 0 {
+        return false;
+    }
+    let token = &engine.tokens[at];
+    return !token.used && !token.revoked
+        && token.enrollment_version == engine.enrollment_version
+        && now <= token.expires_at
+        && token.operation == operation;
+}
+// Drop spent/expired/revoked tokens so the list cannot grow
+// without bound. Returns how many were dropped.
+fn bio_prune_tokens(engine: &mut BioEngine, now: Int) -> Int {
+    var kept: List<BioToken> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < engine.tokens.len() {
+        let t = &engine.tokens[i];
+        if t.used || t.revoked || now > t.expires_at {
+            dropped = dropped + 1;
+        } else {
+            kept.push(BioToken {
+                id: t.id,
+                operation: bio_copy(&t.operation),
+                issued_at: t.issued_at,
+                expires_at: t.expires_at,
+                enrollment_version: t.enrollment_version,
+                used: t.used,
+                revoked: t.revoked
+            });
+        }
+        i = i + 1;
+    }
+    engine.tokens = kept;
+    return dropped;
+}
+// Should the UI offer a PIN/password fallback? Yes when
+// biometrics cannot run (none enrolled, lockout, too weak) --
+// the fallback itself is the platform credential prompt, not
+// something this engine checks or stores.
+fn bio_fallback_recommended(engine: &BioEngine,
+                            required_strength: Int,
+                            now: Int) -> Bool {
+    let verdict = bio_availability(engine, required_strength,
+                                   now);
+    return verdict == BIO_ERR_NONE_ENROLLED
+        || verdict == BIO_ERR_LOCKED_OUT
+        || verdict == BIO_ERR_TOO_WEAK
+        || verdict == BIO_ERR_NO_HARDWARE;
+}
+fn bio_kind_name(kind: Int) -> String {
+    if kind == BIO_KIND_FINGERPRINT {
+        return "fingerprint";
+    }
+    if kind == BIO_KIND_FACE {
+        return "face";
+    }
+    if kind == BIO_KIND_IRIS {
+        return "iris";
+    }
+    return "none";
+}
+fn bio_error_name(code: Int) -> String {
+    if code == BIO_AVAILABLE {
+        return "available";
+    }
+    if code == BIO_ERR_NO_HARDWARE {
+        return "no-hardware";
+    }
+    if code == BIO_ERR_HW_UNAVAILABLE {
+        return "hardware-unavailable";
+    }
+    if code == BIO_ERR_NONE_ENROLLED {
+        return "none-enrolled";
+    }
+    if code == BIO_ERR_TOO_WEAK {
+        return "too-weak";
+    }
+    if code == BIO_ERR_LOCKED_OUT {
+        return "locked-out";
+    }
+    if code == BIO_ERR_BAD_STATE {
+        return "bad-state";
+    }
+    if code == BIO_ERR_BAD_INPUT {
+        return "bad-input";
+    }
+    return "invalid";
+}

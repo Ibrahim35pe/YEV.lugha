@@ -1,0 +1,808 @@
+// YEV AI engine (written in YEV, on top of std/ml and std/hash):
+// explicit local/remote placement, declared data transfer,
+// memory/thermal/energy budgets that degrade or stop a run, and
+// model verification by fingerprint, version and size.
+//
+// Honest scope: this layer decides WHERE a run may happen and
+// whether it may happen at all, and it runs the small local
+// models from std/ml. It contains no network client and no
+// large-model runtime: a "remote" decision is a verdict for a
+// platform adapter to act on, never a silent upload performed
+// here. Placement is explicit by construction -- local means
+// local, and the only way a run leaves the device is a policy
+// that says so plus a data declaration naming what leaves, to
+// where, why and for how long. Budgets are evaluated from
+// conditions the adapter reports; this layer cannot read real
+// temperature or battery sensors itself.
+
+import "ml.yev";
+import "hash.yev";
+
+// Placement: the caller's explicit choice, never inferred.
+const AI_LOCAL: Int = 1;
+const AI_REMOTE: Int = 2;
+// Local first; remote only when local cannot run AND the policy
+// separately allows fallback AND data transfer is declared.
+const AI_LOCAL_FIRST: Int = 3;
+
+const AI_BUDGET_OK: Int = 1;
+const AI_BUDGET_DEGRADED: Int = 2;
+const AI_BUDGET_STOPPED: Int = 3;
+
+const AI_REASON_NONE: Int = 0;
+const AI_REASON_UNVERIFIED_MODEL: Int = 1;
+const AI_REASON_UNDECLARED_TRANSFER: Int = 2;
+const AI_REASON_BUDGET_STOPPED: Int = 3;
+const AI_REASON_INPUT_TOO_LARGE: Int = 4;
+const AI_REASON_WRONG_PLACEMENT: Int = 5;
+const AI_REASON_BAD_POLICY: Int = 6;
+const AI_REASON_BAD_MODEL: Int = 7;
+
+const AI_VERIFY_OK: Int = 0;
+const AI_VERIFY_SIZE_MISMATCH: Int = 1;
+const AI_VERIFY_FINGERPRINT_MISMATCH: Int = 2;
+const AI_VERIFY_VERSION_TOO_OLD: Int = 3;
+const AI_VERIFY_BAD_DESCRIPTOR: Int = 4;
+
+fn ai_reason_name(code: Int) -> String {
+    if code == AI_REASON_NONE {
+        return "none";
+    }
+    if code == AI_REASON_UNVERIFIED_MODEL {
+        return "unverified-model";
+    }
+    if code == AI_REASON_UNDECLARED_TRANSFER {
+        return "undeclared-transfer";
+    }
+    if code == AI_REASON_BUDGET_STOPPED {
+        return "budget-stopped";
+    }
+    if code == AI_REASON_INPUT_TOO_LARGE {
+        return "input-too-large";
+    }
+    if code == AI_REASON_WRONG_PLACEMENT {
+        return "wrong-placement";
+    }
+    if code == AI_REASON_BAD_POLICY {
+        return "bad-policy";
+    }
+    if code == AI_REASON_BAD_MODEL {
+        return "bad-model";
+    }
+    return "unknown";
+}
+fn ai_placement_name(placement: Int) -> String {
+    if placement == AI_LOCAL {
+        return "local";
+    }
+    if placement == AI_REMOTE {
+        return "remote";
+    }
+    if placement == AI_LOCAL_FIRST {
+        return "local-first";
+    }
+    return "invalid";
+}
+fn ai_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn ai_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn ai_list_contains(xs: &List<String>, v: &String) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn ai_join(xs: &List<String>, sep: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < xs.len() {
+        if i > 0 {
+            out += sep;
+        }
+        out += ai_copy(&xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- version ----
+struct AiVersion {
+    major: Int,
+    minor: Int,
+    patch: Int,
+    valid: Bool
+}
+fn ai_version_new(major: Int, minor: Int, patch: Int) -> AiVersion {
+    return AiVersion {
+        major: major, minor: minor, patch: patch,
+        valid: major >= 0 && minor >= 0 && patch >= 0
+            && (major + minor + patch) > 0
+    };
+}
+// Parse "MAJOR.MINOR.PATCH" (digits only, no sign, no suffix).
+fn ai_parse_version(s: &String) -> AiVersion {
+    let invalid = AiVersion {
+        major: 0, minor: 0, patch: 0, valid: false
+    };
+    if s.len() == 0 || s.len() > 32 {
+        return invalid;
+    }
+    var parts: List<Int> = [];
+    var value = 0;
+    var digits = 0;
+    var i = 0;
+    while i <= s.len() {
+        if i == s.len() || s.byte_at(i) == 46 {
+            if digits == 0 {
+                return invalid;
+            }
+            parts.push(value);
+            value = 0;
+            digits = 0;
+        } else {
+            let b = s.byte_at(i);
+            if b < 48 || b > 57 {
+                return invalid;
+            }
+            value = value * 10 + (b - 48);
+            if value > 1000000 {
+                return invalid;
+            }
+            digits = digits + 1;
+        }
+        i = i + 1;
+    }
+    if parts.len() != 3 {
+        return invalid;
+    }
+    return ai_version_new(parts[0], parts[1], parts[2]);
+}
+// -1 / 0 / 1; an invalid version sorts below every valid one.
+fn ai_version_compare(a: &AiVersion, b: &AiVersion) -> Int {
+    if !a.valid && !b.valid {
+        return 0;
+    }
+    if !a.valid {
+        return 0 - 1;
+    }
+    if !b.valid {
+        return 1;
+    }
+    if a.major != b.major {
+        if a.major < b.major {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.minor != b.minor {
+        if a.minor < b.minor {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.patch != b.patch {
+        if a.patch < b.patch {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    return 0;
+}
+fn ai_version_at_least(v: &AiVersion, minimum: &AiVersion) -> Bool {
+    return v.valid && minimum.valid
+        && ai_version_compare(v, minimum) >= 0;
+}
+fn ai_version_string(v: &AiVersion) -> String {
+    if !v.valid {
+        return "invalid";
+    }
+    return to_string(v.major) + "." + to_string(v.minor)
+        + "." + to_string(v.patch);
+}
+
+// ---- model descriptor + verification ----
+struct AiModel {
+    name: String,
+    version: AiVersion,
+    size_bytes: Int,
+    fingerprint_hex: String,
+    input_dims: Int,
+    valid: Bool
+}
+fn ai_is_hex64(s: &String) -> Bool {
+    if s.len() != 64 {
+        return false;
+    }
+    var i = 0;
+    while i < 64 {
+        let b = s.byte_at(i);
+        let digit = b >= 48 && b <= 57;
+        let lower = b >= 97 && b <= 102;
+        if !digit && !lower {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// SHA-256 fingerprint of model content, lowercase hex.
+fn ai_fingerprint(content: &String) -> String {
+    return sha256_hex(content);
+}
+// Descriptor for a model whose expected fingerprint/size are
+// known up front (from a signed manifest, say). A descriptor
+// with a malformed fingerprint or non-positive size is invalid
+// and can never verify.
+fn ai_model_new(name: &String, version: AiVersion, size_bytes: Int,
+                fingerprint_hex: &String,
+                input_dims: Int) -> AiModel {
+    let ok = !ai_is_blank(name) && version.valid && size_bytes > 0
+        && ai_is_hex64(fingerprint_hex) && input_dims > 0;
+    return AiModel {
+        name: ai_copy(name), version: version,
+        size_bytes: size_bytes,
+        fingerprint_hex: ai_copy(fingerprint_hex),
+        input_dims: input_dims, valid: ok
+    };
+}
+struct AiVerifyResult {
+    ok: Bool,
+    reason: Int,
+    actual_size: Int,
+    actual_fingerprint: String
+}
+// Verify actual content against the descriptor and a minimum
+// version. Size is checked before hashing (cheap reject), the
+// fingerprint is a real SHA-256, and an old-but-authentic model
+// still fails when below the minimum version.
+fn ai_verify_model(model: &AiModel, content: &String,
+                   minimum: &AiVersion) -> AiVerifyResult {
+    var reason = AI_VERIFY_OK;
+    var actual = "";
+    if !model.valid || !minimum.valid {
+        reason = AI_VERIFY_BAD_DESCRIPTOR;
+    } else if content.len() != model.size_bytes {
+        reason = AI_VERIFY_SIZE_MISMATCH;
+    } else {
+        actual = ai_fingerprint(content);
+        if actual != model.fingerprint_hex {
+            reason = AI_VERIFY_FINGERPRINT_MISMATCH;
+        } else if !ai_version_at_least(&model.version, minimum) {
+            reason = AI_VERIFY_VERSION_TOO_OLD;
+        }
+    }
+    return AiVerifyResult {
+        ok: reason == AI_VERIFY_OK, reason: reason,
+        actual_size: content.len(), actual_fingerprint: actual
+    };
+}
+
+// ---- data-transfer declaration ----
+struct AiDataDeclaration {
+    categories: List<String>,
+    purpose: String,
+    destination: String,
+    retention_days: Int,
+    declared: Bool
+}
+fn ai_no_declaration() -> AiDataDeclaration {
+    return AiDataDeclaration {
+        categories: [], purpose: "", destination: "",
+        retention_days: 0, declared: false
+    };
+}
+// Declare exactly what may leave the device. Categories must be
+// non-empty and distinct, purpose and destination must be real
+// text, retention is bounded (0 = do not retain, max 3650 days).
+fn ai_declare_data(categories: &List<String>, purpose: &String,
+                   destination: &String,
+                   retention_days: Int) -> AiDataDeclaration {
+    if categories.len() == 0 || ai_is_blank(purpose)
+        || ai_is_blank(destination) || retention_days < 0
+        || retention_days > 3650 {
+        return ai_no_declaration();
+    }
+    var stored: List<String> = [];
+    var i = 0;
+    while i < categories.len() {
+        if ai_is_blank(&categories[i])
+            || ai_list_contains(&stored, &categories[i]) {
+            return ai_no_declaration();
+        }
+        stored.push(ai_copy(&categories[i]));
+        i = i + 1;
+    }
+    return AiDataDeclaration {
+        categories: stored, purpose: ai_copy(purpose),
+        destination: ai_copy(destination),
+        retention_days: retention_days, declared: true
+    };
+}
+fn ai_declaration_valid(decl: &AiDataDeclaration) -> Bool {
+    return decl.declared && decl.categories.len() > 0
+        && !ai_is_blank(&decl.purpose)
+        && !ai_is_blank(&decl.destination)
+        && decl.retention_days >= 0 && decl.retention_days <= 3650;
+}
+
+// ---- policy ----
+struct AiPolicy {
+    placement: Int,
+    allow_remote_fallback: Bool,
+    max_input_chars: Int,
+    valid: Bool
+}
+// max_input_chars 0 means the built-in ceiling (100000).
+fn ai_policy_new(placement: Int, allow_remote_fallback: Bool,
+                 max_input_chars: Int) -> AiPolicy {
+    var ceiling = max_input_chars;
+    if ceiling == 0 {
+        ceiling = 100000;
+    }
+    let ok = (placement == AI_LOCAL || placement == AI_REMOTE
+        || placement == AI_LOCAL_FIRST)
+        && ceiling > 0 && ceiling <= 10000000
+        // Fallback is meaningless (and misleading) unless the
+        // placement can actually fall back from local.
+        && (!allow_remote_fallback || placement == AI_LOCAL_FIRST);
+    return AiPolicy {
+        placement: placement,
+        allow_remote_fallback: allow_remote_fallback,
+        max_input_chars: ceiling, valid: ok
+    };
+}
+// Human-readable disclosure of what a run under this policy
+// would transfer. This is the text a UI shows BEFORE running.
+fn ai_transfer_disclosure(policy: &AiPolicy,
+                          decl: &AiDataDeclaration) -> String {
+    if !policy.valid {
+        return "invalid policy: nothing may run";
+    }
+    if policy.placement == AI_LOCAL {
+        return "local only: no data leaves this device";
+    }
+    if !ai_declaration_valid(decl) {
+        return "remote transfer NOT declared: running is blocked";
+    }
+    var where = "remote";
+    if policy.placement == AI_LOCAL_FIRST {
+        where = "local first, remote fallback";
+    }
+    var retention = "not retained";
+    if decl.retention_days > 0 {
+        retention = "retained " + to_string(decl.retention_days)
+            + " days";
+    }
+    return where + ": sends [" + ai_join(&decl.categories, &", ")
+        + "] to " + decl.destination + " for " + decl.purpose
+        + " (" + retention + ")";
+}
+
+// ---- budgets ----
+struct AiBudget {
+    max_memory_mb: Int,
+    max_temp_milli_c: Int,
+    max_energy_mwh: Int,
+    warn_percent: Int,
+    valid: Bool
+}
+// warn_percent: degrade at/above this share of any limit
+// (1..99). Hard limits stop the run when exceeded.
+fn ai_budget_new(max_memory_mb: Int, max_temp_milli_c: Int,
+                 max_energy_mwh: Int,
+                 warn_percent: Int) -> AiBudget {
+    let ok = max_memory_mb > 0 && max_temp_milli_c > 0
+        && max_temp_milli_c <= 150000 && max_energy_mwh > 0
+        && warn_percent >= 1 && warn_percent <= 99;
+    return AiBudget {
+        max_memory_mb: max_memory_mb,
+        max_temp_milli_c: max_temp_milli_c,
+        max_energy_mwh: max_energy_mwh,
+        warn_percent: warn_percent, valid: ok
+    };
+}
+struct AiConditions {
+    memory_used_mb: Int,
+    temp_milli_c: Int,
+    energy_used_mwh: Int,
+    battery_percent: Int,
+    charging: Bool
+}
+fn ai_conditions(memory_used_mb: Int, temp_milli_c: Int,
+                 energy_used_mwh: Int, battery_percent: Int,
+                 charging: Bool) -> AiConditions {
+    return AiConditions {
+        memory_used_mb: memory_used_mb, temp_milli_c: temp_milli_c,
+        energy_used_mwh: energy_used_mwh,
+        battery_percent: battery_percent, charging: charging
+    };
+}
+struct AiBudgetVerdict {
+    level: Int,
+    quality_milli: Int,
+    reasons: List<String>
+}
+// Share of limit used, per-mille, overflow-safe for the bounded
+// inputs here; -1 for a non-positive limit.
+fn ai_share_milli(used: Int, limit: Int) -> Int {
+    if limit <= 0 {
+        return 0 - 1;
+    }
+    if used <= 0 {
+        return 0;
+    }
+    if used > 9223372036854775 {
+        return 1000000;
+    }
+    return used * 1000 / limit;
+}
+fn ai_budget_evaluate(budget: &AiBudget,
+                      cond: &AiConditions) -> AiBudgetVerdict {
+    var reasons: List<String> = [];
+    var level = AI_BUDGET_OK;
+    if !budget.valid {
+        reasons.push("invalid budget");
+        level = AI_BUDGET_STOPPED;
+    }
+    let warn_milli = budget.warn_percent * 10;
+    // Memory.
+    if cond.memory_used_mb > budget.max_memory_mb {
+        level = AI_BUDGET_STOPPED;
+        reasons.push("memory over budget");
+    } else if ai_share_milli(cond.memory_used_mb,
+                             budget.max_memory_mb) >= warn_milli {
+        if level == AI_BUDGET_OK {
+            level = AI_BUDGET_DEGRADED;
+        }
+        reasons.push("memory near budget");
+    }
+    // Temperature (thermal throttling territory).
+    if cond.temp_milli_c > budget.max_temp_milli_c {
+        level = AI_BUDGET_STOPPED;
+        reasons.push("temperature over budget");
+    } else if ai_share_milli(cond.temp_milli_c,
+                             budget.max_temp_milli_c) >= warn_milli {
+        if level == AI_BUDGET_OK {
+            level = AI_BUDGET_DEGRADED;
+        }
+        reasons.push("temperature near budget");
+    }
+    // Energy spent on AI work this session/period.
+    if cond.energy_used_mwh > budget.max_energy_mwh {
+        level = AI_BUDGET_STOPPED;
+        reasons.push("energy over budget");
+    } else if ai_share_milli(cond.energy_used_mwh,
+                             budget.max_energy_mwh) >= warn_milli {
+        if level == AI_BUDGET_OK {
+            level = AI_BUDGET_DEGRADED;
+        }
+        reasons.push("energy near budget");
+    }
+    // Battery: low battery degrades, critical battery stops,
+    // unless charging. Out-of-range readings are treated as
+    // critical rather than trusted.
+    if !cond.charging {
+        if cond.battery_percent < 5 || cond.battery_percent > 100 {
+            level = AI_BUDGET_STOPPED;
+            reasons.push("battery critical");
+        } else if cond.battery_percent < 15 {
+            if level == AI_BUDGET_OK {
+                level = AI_BUDGET_DEGRADED;
+            }
+            reasons.push("battery low");
+        }
+    }
+    var quality = 1000;
+    if level == AI_BUDGET_DEGRADED {
+        quality = 500;
+    } else if level == AI_BUDGET_STOPPED {
+        quality = 0;
+    }
+    return AiBudgetVerdict {
+        level: level, quality_milli: quality, reasons: reasons
+    };
+}
+struct AiDegradePlan {
+    quality_milli: Int,
+    max_input_chars: Int,
+    use_smaller_model: Bool,
+    stream_output: Bool
+}
+// Concrete degradation: halved quality budget, quarter input
+// ceiling, smaller model, streamed output. Stopped = no run.
+fn ai_degrade_plan(verdict: &AiBudgetVerdict,
+                   policy: &AiPolicy) -> AiDegradePlan {
+    if verdict.level == AI_BUDGET_STOPPED || !policy.valid {
+        return AiDegradePlan {
+            quality_milli: 0, max_input_chars: 0,
+            use_smaller_model: false, stream_output: false
+        };
+    }
+    if verdict.level == AI_BUDGET_DEGRADED {
+        var ceiling = policy.max_input_chars / 4;
+        if ceiling < 1 {
+            ceiling = 1;
+        }
+        return AiDegradePlan {
+            quality_milli: 500, max_input_chars: ceiling,
+            use_smaller_model: true, stream_output: true
+        };
+    }
+    return AiDegradePlan {
+        quality_milli: 1000,
+        max_input_chars: policy.max_input_chars,
+        use_smaller_model: false, stream_output: false
+    };
+}
+// Does the model plus a 25% runtime overhead fit the memory
+// budget? Integer MB, rounded up.
+fn ai_memory_fits(model: &AiModel, budget: &AiBudget) -> Bool {
+    if !model.valid || !budget.valid {
+        return false;
+    }
+    let model_mb = (model.size_bytes + 1048575) / 1048576;
+    let needed_mb = model_mb + model_mb / 4 + 1;
+    return needed_mb <= budget.max_memory_mb;
+}
+
+// ---- session: the run gate ----
+struct AiSession {
+    policy: AiPolicy,
+    model: AiModel,
+    declaration: AiDataDeclaration,
+    budget: AiBudget,
+    verified: Bool,
+    runs: Int,
+    blocked_runs: Int,
+    remote_runs: Int,
+    total_input_chars: Int,
+    audit: List<String>
+}
+fn ai_session_new(policy: AiPolicy, model: AiModel,
+                  declaration: AiDataDeclaration,
+                  budget: AiBudget) -> AiSession {
+    return AiSession {
+        policy: policy, model: model, declaration: declaration,
+        budget: budget, verified: false, runs: 0, blocked_runs: 0,
+        remote_runs: 0, total_input_chars: 0, audit: []
+    };
+}
+// Verify the model content; only a passing verification unlocks
+// runs. The audit records the outcome, never the content.
+fn ai_session_verify(session: &mut AiSession, content: &String,
+                     minimum: &AiVersion) -> AiVerifyResult {
+    let result = ai_verify_model(&session.model, content, minimum);
+    session.verified = result.ok;
+    if result.ok {
+        session.audit.push("verify ok model=" + session.model.name
+            + " version=" + ai_version_string(&session.model.version));
+    } else {
+        session.audit.push("verify failed reason="
+            + to_string(result.reason));
+    }
+    return result;
+}
+struct AiRunDecision {
+    allowed: Bool,
+    placement_used: Int,
+    fallback_used: Bool,
+    degraded: Bool,
+    quality_milli: Int,
+    max_input_chars: Int,
+    reason: Int
+}
+fn ai_blocked(session: &mut AiSession, reason: Int) -> AiRunDecision {
+    session.blocked_runs = session.blocked_runs + 1;
+    session.audit.push("run blocked reason="
+        + ai_reason_name(reason));
+    return AiRunDecision {
+        allowed: false, placement_used: 0, fallback_used: false,
+        degraded: false, quality_milli: 0, max_input_chars: 0,
+        reason: reason
+    };
+}
+// The gate every run passes. Order matters: policy, model,
+// verification, transfer declaration, budget, input size. A
+// local policy under a stopped budget blocks -- it never
+// quietly becomes a remote run. Fallback happens only under
+// AI_LOCAL_FIRST with allow_remote_fallback and a declaration,
+// and the decision names it.
+fn ai_can_run(session: &mut AiSession, cond: &AiConditions,
+              input_chars: Int) -> AiRunDecision {
+    if !session.policy.valid {
+        return ai_blocked(session, AI_REASON_BAD_POLICY);
+    }
+    if !session.model.valid {
+        return ai_blocked(session, AI_REASON_BAD_MODEL);
+    }
+    if !session.verified {
+        return ai_blocked(session, AI_REASON_UNVERIFIED_MODEL);
+    }
+    let placement = session.policy.placement;
+    let may_go_remote = placement == AI_REMOTE
+        || (placement == AI_LOCAL_FIRST
+            && session.policy.allow_remote_fallback);
+    if placement == AI_REMOTE
+        && !ai_declaration_valid(&session.declaration) {
+        return ai_blocked(session, AI_REASON_UNDECLARED_TRANSFER);
+    }
+    let verdict = ai_budget_evaluate(&session.budget, cond);
+    var placement_used = AI_LOCAL;
+    var fallback_used = false;
+    var degraded = verdict.level == AI_BUDGET_DEGRADED;
+    if placement == AI_REMOTE {
+        placement_used = AI_REMOTE;
+        // A stopped local budget does not stop a declared remote
+        // run (the work is not on this device), but a critical
+        // battery still does: the radio and screen cost energy.
+        if verdict.level == AI_BUDGET_STOPPED
+            && !cond.charging
+            && (cond.battery_percent < 5
+                || cond.battery_percent > 100) {
+            return ai_blocked(session, AI_REASON_BUDGET_STOPPED);
+        }
+        degraded = false;
+    } else if verdict.level == AI_BUDGET_STOPPED {
+        if may_go_remote
+            && ai_declaration_valid(&session.declaration) {
+            placement_used = AI_REMOTE;
+            fallback_used = true;
+            degraded = false;
+        } else if may_go_remote {
+            return ai_blocked(session,
+                              AI_REASON_UNDECLARED_TRANSFER);
+        } else {
+            return ai_blocked(session, AI_REASON_BUDGET_STOPPED);
+        }
+    }
+    var ceiling = session.policy.max_input_chars;
+    if degraded {
+        ceiling = ai_degrade_plan(&verdict,
+                                  &session.policy).max_input_chars;
+    }
+    if input_chars < 0 || input_chars > ceiling {
+        return ai_blocked(session, AI_REASON_INPUT_TOO_LARGE);
+    }
+    var quality = 1000;
+    if degraded {
+        quality = 500;
+    }
+    session.runs = session.runs + 1;
+    if placement_used == AI_REMOTE {
+        session.remote_runs = session.remote_runs + 1;
+    }
+    session.total_input_chars =
+        session.total_input_chars + input_chars;
+    var degraded_text = "false";
+    if degraded {
+        degraded_text = "true";
+    }
+    session.audit.push("run allowed placement="
+        + ai_placement_name(placement_used)
+        + " input_chars=" + to_string(input_chars)
+        + " degraded=" + degraded_text);
+    return AiRunDecision {
+        allowed: true, placement_used: placement_used,
+        fallback_used: fallback_used, degraded: degraded,
+        quality_milli: quality, max_input_chars: ceiling,
+        reason: AI_REASON_NONE
+    };
+}
+
+// ---- local inference over std/ml ----
+struct AiPrediction {
+    ok: Bool,
+    value: Float,
+    label: Int,
+    probability_milli: Int,
+    degraded: Bool,
+    placement_used: Int,
+    reason: Int
+}
+fn ai_prediction_blocked(reason: Int) -> AiPrediction {
+    return AiPrediction {
+        ok: false, value: 0.0, label: 0 - 1,
+        probability_milli: 0 - 1, degraded: false,
+        placement_used: 0, reason: reason
+    };
+}
+// Linear prediction, locally, through the gate. A remote policy
+// refuses: running locally would contradict the explicit choice
+// just as much as the reverse.
+fn ai_local_linear_predict(session: &mut AiSession,
+                           model: &MlLinearModel, x: Float,
+                           cond: &AiConditions) -> AiPrediction {
+    if session.policy.placement == AI_REMOTE {
+        session.blocked_runs = session.blocked_runs + 1;
+        return ai_prediction_blocked(AI_REASON_WRONG_PLACEMENT);
+    }
+    if !model.trained {
+        session.blocked_runs = session.blocked_runs + 1;
+        return ai_prediction_blocked(AI_REASON_BAD_MODEL);
+    }
+    let decision = ai_can_run(session, cond, 1);
+    if !decision.allowed {
+        return ai_prediction_blocked(decision.reason);
+    }
+    if decision.placement_used != AI_LOCAL {
+        return ai_prediction_blocked(AI_REASON_WRONG_PLACEMENT);
+    }
+    return AiPrediction {
+        ok: true, value: ml_linear_predict(model, x), label: 0 - 1,
+        probability_milli: 0 - 1, degraded: decision.degraded,
+        placement_used: AI_LOCAL, reason: AI_REASON_NONE
+    };
+}
+fn ai_local_logistic_classify(session: &mut AiSession,
+                              model: &MlLogisticModel,
+                              features: &List<Float>,
+                              cond: &AiConditions) -> AiPrediction {
+    if session.policy.placement == AI_REMOTE {
+        session.blocked_runs = session.blocked_runs + 1;
+        return ai_prediction_blocked(AI_REASON_WRONG_PLACEMENT);
+    }
+    if !model.trained || features.len() != session.model.input_dims
+        || features.len() != model.weights.len() {
+        session.blocked_runs = session.blocked_runs + 1;
+        return ai_prediction_blocked(AI_REASON_BAD_MODEL);
+    }
+    let decision = ai_can_run(session, cond, features.len());
+    if !decision.allowed {
+        return ai_prediction_blocked(decision.reason);
+    }
+    if decision.placement_used != AI_LOCAL {
+        return ai_prediction_blocked(AI_REASON_WRONG_PLACEMENT);
+    }
+    let probability = ml_logistic_probability(model, features);
+    return AiPrediction {
+        ok: true, value: probability,
+        label: ml_logistic_predict(model, features),
+        probability_milli: toInt(probability * 1000.0 + 0.5),
+        degraded: decision.degraded, placement_used: AI_LOCAL,
+        reason: AI_REASON_NONE
+    };
+}
+
+// ---- estimates (labelled as estimates) ----
+// Rough token estimate: ~4 chars/token, rounded up. An estimate
+// for budgeting, not a tokenizer.
+fn ai_estimate_tokens(text: &String) -> Int {
+    if text.len() == 0 {
+        return 0;
+    }
+    return (text.len() + 3) / 4;
+}
+// Estimated remote cost in milli-units of currency at a price
+// per 1000 tokens; -1 for a negative price.
+fn ai_estimate_cost_milli(text: &String,
+                          price_milli_per_1k: Int) -> Int {
+    if price_milli_per_1k < 0 {
+        return 0 - 1;
+    }
+    let tokens = ai_estimate_tokens(text);
+    return (tokens * price_milli_per_1k + 999) / 1000;
+}
+fn ai_audit_count(session: &AiSession) -> Int {
+    return session.audit.len();
+}
+fn ai_audit_entry(session: &AiSession, index: Int) -> String {
+    if index < 0 || index >= session.audit.len() {
+        return "";
+    }
+    return ai_copy(&session.audit[index]);
+}

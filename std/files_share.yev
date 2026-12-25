@@ -1,0 +1,887 @@
+// YEV files + sharing engine (written in YEV): the platform-
+// independent model layer for an app sandbox (documents /
+// cache / temp / shared-inbox areas with quotas) and the share
+// sheet (targets, MIME matching, size limits, temporary URI
+// grants).
+//
+// Honest scope: this does not touch a real filesystem and does
+// not show a real share sheet. The platform adapter performs
+// the actual file I/O and intent/activity presentation; this
+// layer decides what is allowed and keeps the accounting.
+// What IS real computation: path normalization with traversal
+// refusal, filename sanitization for incoming files, MIME
+// guessing/matching, per-area quota accounting, LRU eviction
+// planning for the cache, share-target eligibility, and
+// expiring read/write grants.
+//
+// Rules enforced here:
+//   * a path can never escape its area: ".." past the root,
+//     absolute paths and control characters are refused.
+//   * documents/inbox/temp refuse writes over quota; the cache
+//     evicts least-recently-used entries to fit, and a single
+//     file larger than the whole cache quota is refused.
+//   * a share goes only to a target that declared it accepts
+//     that MIME type and size; eligibility is listable first.
+//   * URI grants expire, are revocable, and write grants are
+//     only ever issued into inbox/temp -- never documents.
+
+const FSH_AREA_DOCUMENTS: Int = 0;
+const FSH_AREA_CACHE: Int = 1;
+const FSH_AREA_TEMP: Int = 2;
+const FSH_AREA_INBOX: Int = 3;
+
+const FSH_OK: Int = 0;
+const FSH_ERR_BAD_PATH: Int = 1;
+const FSH_ERR_BAD_AREA: Int = 2;
+const FSH_ERR_OVER_QUOTA: Int = 3;
+const FSH_ERR_NOT_FOUND: Int = 4;
+const FSH_ERR_BAD_MIME: Int = 5;
+const FSH_ERR_BAD_INPUT: Int = 6;
+const FSH_ERR_TARGET_REJECTS: Int = 7;
+const FSH_ERR_TOO_BIG_FOR_TARGET: Int = 8;
+const FSH_ERR_GRANT_DENIED: Int = 9;
+
+const FSH_MAX_PATH_LEN: Int = 512;
+const FSH_MAX_NAME_LEN: Int = 128;
+const FSH_MAX_TEXT_SHARE: Int = 100000;
+
+fn fsh_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn fsh_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            let letters = "abcdefghijklmnopqrstuvwxyz";
+            out += letters.slice(b - 65, b - 64);
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn fsh_split(s: &String, sep: Int) -> List<String> {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == sep {
+            parts.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    parts.push(s.slice(start, s.len()));
+    return parts;
+}
+fn fsh_join(parts: &List<String>, sep: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < parts.len() {
+        if i > 0 {
+            out += sep;
+        }
+        out += &parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+// Normalize a sandbox-relative path: "." segments drop, ".."
+// pops one segment, empty segments collapse. Returns "" for
+// anything that escapes the root, is absolute, contains
+// backslash/control characters, or ends up empty.
+fn fsh_normalize_path(path: &String) -> String {
+    if path.len() == 0 || path.len() > FSH_MAX_PATH_LEN {
+        return "";
+    }
+    if path.byte_at(0) == 47 {
+        return "";
+    }
+    var i = 0;
+    while i < path.len() {
+        let b = path.byte_at(i);
+        if b < 32 || b == 127 || b == 92 {
+            return "";
+        }
+        i = i + 1;
+    }
+    let segments = fsh_split(path, 47);
+    var kept: List<String> = [];
+    var s = 0;
+    while s < segments.len() {
+        let seg = &segments[s];
+        if seg.len() == 0 || seg == "." {
+            // collapse
+        } else if seg == ".." {
+            if kept.len() == 0 {
+                return "";
+            }
+            var shorter: List<String> = [];
+            var k = 0;
+            while k < kept.len() - 1 {
+                shorter.push(fsh_copy(&kept[k]));
+                k = k + 1;
+            }
+            kept = shorter;
+        } else {
+            if seg.len() > FSH_MAX_NAME_LEN {
+                return "";
+            }
+            kept.push(fsh_copy(seg));
+        }
+        s = s + 1;
+    }
+    if kept.len() == 0 {
+        return "";
+    }
+    return fsh_join(&kept, &"/");
+}
+fn fsh_path_valid(path: &String) -> Bool {
+    return fsh_normalize_path(path).len() > 0;
+}
+// Last path segment of a normalized path ("" when invalid).
+fn fsh_basename(path: &String) -> String {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return "";
+    }
+    let segments = fsh_split(&normalized, 47);
+    return fsh_copy(&segments[segments.len() - 1]);
+}
+// Lower-case extension without the dot ("" when none; a leading
+// dotfile like ".gitignore" has no extension).
+fn fsh_extension(name: &String) -> String {
+    // Last segment taken directly (not via normalize): an
+    // over-long incoming name still has an extension worth
+    // preserving during sanitization.
+    var base = fsh_copy(name);
+    var last_sep = 0 - 1;
+    var s = 0;
+    while s < base.len() {
+        if base.byte_at(s) == 47 {
+            last_sep = s;
+        }
+        s = s + 1;
+    }
+    if last_sep >= 0 {
+        base = base.slice(last_sep + 1, base.len());
+    }
+    var dot = 0 - 1;
+    var i = 0;
+    while i < base.len() {
+        if base.byte_at(i) == 46 {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if dot <= 0 || dot == base.len() - 1 {
+        return "";
+    }
+    let ext = base.slice(dot + 1, base.len());
+    return fsh_lower(&ext);
+}
+// Make an incoming file name safe to store: path components are
+// stripped, illegal/control characters become '_', leading dots
+// are removed, length is capped keeping the extension. Returns
+// "file" when nothing usable remains.
+fn fsh_sanitize_filename(raw: &String) -> String {
+    var base = fsh_copy(raw);
+    var last_sep = 0 - 1;
+    var i = 0;
+    while i < base.len() {
+        let b = base.byte_at(i);
+        if b == 47 || b == 92 {
+            last_sep = i;
+        }
+        i = i + 1;
+    }
+    if last_sep >= 0 {
+        base = base.slice(last_sep + 1, base.len());
+    }
+    var out = "";
+    var j = 0;
+    while j < base.len() {
+        let b = base.byte_at(j);
+        let illegal = b < 32 || b == 127 || b == 58 || b == 42
+            || b == 63 || b == 34 || b == 60 || b == 62
+            || b == 124;
+        if illegal {
+            out += "_";
+        } else {
+            out += base.slice(j, j + 1);
+        }
+        j = j + 1;
+    }
+    while out.len() > 0 && out.byte_at(0) == 46 {
+        out = out.slice(1, out.len());
+    }
+    while out.len() > 0
+        && (out.byte_at(out.len() - 1) == 32
+            || out.byte_at(out.len() - 1) == 46) {
+        out = out.slice(0, out.len() - 1);
+    }
+    if out.len() == 0 {
+        return "file";
+    }
+    if out.len() > FSH_MAX_NAME_LEN {
+        let ext = fsh_extension(&out);
+        if ext.len() > 0 && ext.len() < 16 {
+            let keep = FSH_MAX_NAME_LEN - ext.len() - 1;
+            out = out.slice(0, keep) + "." + ext;
+        } else {
+            out = out.slice(0, FSH_MAX_NAME_LEN);
+        }
+    }
+    return out;
+}
+
+// ---- MIME ----
+
+fn fsh_mime_valid(mime: &String) -> Bool {
+    let m = fsh_lower(mime);
+    var slash = 0 - 1;
+    var i = 0;
+    while i < m.len() {
+        let b = m.byte_at(i);
+        if b == 47 {
+            if slash >= 0 {
+                return false;
+            }
+            slash = i;
+        } else {
+            let ok = (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 46
+                || b == 43 || b == 95;
+            if !ok {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return slash > 0 && slash < m.len() - 1;
+}
+// Guess from extension; "application/octet-stream" when unknown
+// (said plainly, never a confident wrong guess).
+fn fsh_mime_for_name(name: &String) -> String {
+    let ext = fsh_extension(name);
+    if ext == "png" {
+        return "image/png";
+    }
+    if ext == "jpg" || ext == "jpeg" {
+        return "image/jpeg";
+    }
+    if ext == "gif" {
+        return "image/gif";
+    }
+    if ext == "webp" {
+        return "image/webp";
+    }
+    if ext == "svg" {
+        return "image/svg+xml";
+    }
+    if ext == "mp4" {
+        return "video/mp4";
+    }
+    if ext == "mp3" {
+        return "audio/mpeg";
+    }
+    if ext == "wav" {
+        return "audio/wav";
+    }
+    if ext == "pdf" {
+        return "application/pdf";
+    }
+    if ext == "txt" {
+        return "text/plain";
+    }
+    if ext == "html" {
+        return "text/html";
+    }
+    if ext == "json" {
+        return "application/json";
+    }
+    if ext == "zip" {
+        return "application/zip";
+    }
+    if ext == "csv" {
+        return "text/csv";
+    }
+    return "application/octet-stream";
+}
+// Pattern match: "*/*", "image/*", or exact. Case-insensitive.
+fn fsh_mime_matches(pattern: &String, mime: &String) -> Bool {
+    let p = fsh_lower(pattern);
+    let m = fsh_lower(mime);
+    if !fsh_mime_valid(&m) {
+        return false;
+    }
+    if p == "*/*" {
+        return true;
+    }
+    if p.len() > 2 && p.slice(p.len() - 2, p.len()) == "/*" {
+        let prefix = p.slice(0, p.len() - 1);
+        return m.len() > prefix.len()
+            && m.slice(0, prefix.len()) == &prefix;
+    }
+    return p == m;
+}
+// True when a declared MIME disagrees with the extension's
+// known type -- a classic disguised-file signal worth flagging
+// (not proof of malice: extensions can simply be wrong).
+fn fsh_mime_mismatch(name: &String,
+                     declared_mime: &String) -> Bool {
+    let guessed = fsh_mime_for_name(name);
+    if guessed == "application/octet-stream" {
+        return false;
+    }
+    return fsh_lower(declared_mime) != guessed;
+}
+
+// ---- sandbox store ----
+
+struct FshFile {
+    path: String,
+    area: Int,
+    size: Int,
+    mime: String,
+    created_at: Int,
+    last_access: Int
+}
+struct FshStore {
+    files: List<FshFile>,
+    quotas: List<Int>
+}
+
+// Quotas in bytes per area; a quota <= 0 means unlimited for
+// that area (explicitly chosen by the caller, never a default
+// surprise for cache: pass a real number there).
+fn fsh_store_new(documents_quota: Int, cache_quota: Int,
+                 temp_quota: Int, inbox_quota: Int) -> FshStore {
+    var quotas: List<Int> = [
+        documents_quota, cache_quota, temp_quota, inbox_quota
+    ];
+    return FshStore { files: [], quotas: quotas };
+}
+fn fsh_area_valid(area: Int) -> Bool {
+    return area >= FSH_AREA_DOCUMENTS && area <= FSH_AREA_INBOX;
+}
+fn fsh_file_index(store: &FshStore, area: Int,
+                  normalized_path: &String) -> Int {
+    var i = 0;
+    while i < store.files.len() {
+        if store.files[i].area == area
+            && store.files[i].path == normalized_path {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn fsh_area_usage(store: &FshStore, area: Int) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < store.files.len() {
+        if store.files[i].area == area {
+            total = total + store.files[i].size;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+fn fsh_area_file_count(store: &FshStore, area: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < store.files.len() {
+        if store.files[i].area == area {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Record a stored file (the adapter wrote the bytes). mime ""
+// means "guess from the name". Overwriting the same path
+// replaces its size in the accounting. Cache writes evict LRU
+// entries until the file fits; other areas refuse over quota
+// and change nothing.
+fn fsh_put(store: &mut FshStore, area: Int, path: &String,
+           size: Int, mime: &String, now: Int) -> Int {
+    if !fsh_area_valid(area) {
+        return FSH_ERR_BAD_AREA;
+    }
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return FSH_ERR_BAD_PATH;
+    }
+    if size < 0 {
+        return FSH_ERR_BAD_INPUT;
+    }
+    var final_mime = fsh_lower(mime);
+    if final_mime.len() == 0 {
+        final_mime = fsh_mime_for_name(&normalized);
+    }
+    if !fsh_mime_valid(&final_mime) {
+        return FSH_ERR_BAD_MIME;
+    }
+    let existing = fsh_file_index(store, area, &normalized);
+    var old_size = 0;
+    if existing >= 0 {
+        old_size = store.files[existing].size;
+    }
+    let quota = store.quotas[area];
+    if quota > 0 {
+        var projected = fsh_area_usage(store, area) - old_size
+            + size;
+        if projected > quota {
+            if area != FSH_AREA_CACHE {
+                return FSH_ERR_OVER_QUOTA;
+            }
+            if size > quota {
+                return FSH_ERR_OVER_QUOTA;
+            }
+            // Evict LRU cache entries (never the file being
+            // written) until it fits.
+            while projected > quota {
+                let victim = fsh_lru_cache_index(store,
+                                                 &normalized);
+                if victim < 0 {
+                    return FSH_ERR_OVER_QUOTA;
+                }
+                projected = projected
+                    - store.files[victim].size;
+                fsh_remove_at(store, victim);
+            }
+        }
+    }
+    let at = fsh_file_index(store, area, &normalized);
+    if at >= 0 {
+        store.files[at].size = size;
+        store.files[at].mime = final_mime;
+        store.files[at].last_access = now;
+    } else {
+        store.files.push(FshFile {
+            path: normalized,
+            area: area,
+            size: size,
+            mime: final_mime,
+            created_at: now,
+            last_access: now
+        });
+    }
+    return FSH_OK;
+}
+fn fsh_lru_cache_index(store: &FshStore,
+                       exclude_path: &String) -> Int {
+    var best = 0 - 1;
+    var i = 0;
+    while i < store.files.len() {
+        if store.files[i].area == FSH_AREA_CACHE
+            && store.files[i].path != exclude_path {
+            if best < 0
+                || store.files[i].last_access
+                    < store.files[best].last_access {
+                best = i;
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn fsh_remove_at(store: &mut FshStore, at: Int) -> Unit {
+    var kept: List<FshFile> = [];
+    var i = 0;
+    while i < store.files.len() {
+        if i != at {
+            kept.push(fsh_clone_file(&store.files[i]));
+        }
+        i = i + 1;
+    }
+    store.files = kept;
+}
+fn fsh_clone_file(f: &FshFile) -> FshFile {
+    return FshFile {
+        path: fsh_copy(&f.path),
+        area: f.area,
+        size: f.size,
+        mime: fsh_copy(&f.mime),
+        created_at: f.created_at,
+        last_access: f.last_access
+    };
+}
+// Look a file up and mark it accessed (drives cache LRU).
+// Returns its size, or -1 when absent.
+fn fsh_touch(store: &mut FshStore, area: Int, path: &String,
+             now: Int) -> Int {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return 0 - 1;
+    }
+    let at = fsh_file_index(store, area, &normalized);
+    if at < 0 {
+        return 0 - 1;
+    }
+    store.files[at].last_access = now;
+    return store.files[at].size;
+}
+fn fsh_exists(store: &FshStore, area: Int,
+              path: &String) -> Bool {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return false;
+    }
+    return fsh_file_index(store, area, &normalized) >= 0;
+}
+fn fsh_delete(store: &mut FshStore, area: Int,
+              path: &String) -> Bool {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return false;
+    }
+    let at = fsh_file_index(store, area, &normalized);
+    if at < 0 {
+        return false;
+    }
+    fsh_remove_at(store, at);
+    return true;
+}
+// Empty an area (temp/cache housekeeping). Returns files removed.
+fn fsh_clear_area(store: &mut FshStore, area: Int) -> Int {
+    var kept: List<FshFile> = [];
+    var removed = 0;
+    var i = 0;
+    while i < store.files.len() {
+        if store.files[i].area == area {
+            removed = removed + 1;
+        } else {
+            kept.push(fsh_clone_file(&store.files[i]));
+        }
+        i = i + 1;
+    }
+    store.files = kept;
+    return removed;
+}
+fn fsh_list_area(store: &FshStore, area: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < store.files.len() {
+        if store.files[i].area == area {
+            out.push(fsh_copy(&store.files[i].path));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- share targets + grants ----
+
+struct FshTarget {
+    id: String,
+    name: String,
+    patterns: List<String>,
+    max_bytes: Int
+}
+struct FshShareSheet {
+    targets: List<FshTarget>
+}
+
+fn fsh_sheet_new() -> FshShareSheet {
+    return FshShareSheet { targets: [] };
+}
+// Register a share target. max_bytes 0 = no stated limit.
+// Patterns must be valid MIME patterns ("image/*", "*/*", ...).
+fn fsh_add_target(sheet: &mut FshShareSheet, id: &String,
+                  name: &String, patterns: &List<String>,
+                  max_bytes: Int) -> Int {
+    if id.len() == 0 || name.len() == 0
+        || patterns.len() == 0 || max_bytes < 0 {
+        return FSH_ERR_BAD_INPUT;
+    }
+    var i = 0;
+    while i < sheet.targets.len() {
+        if sheet.targets[i].id == id {
+            return FSH_ERR_BAD_INPUT;
+        }
+        i = i + 1;
+    }
+    var clean_patterns: List<String> = [];
+    var j = 0;
+    while j < patterns.len() {
+        let p = fsh_lower(&patterns[j]);
+        if p != "*/*"
+            && !(p.len() > 2
+                && p.slice(p.len() - 2, p.len()) == "/*"
+                && fsh_mime_valid(
+                    &(p.slice(0, p.len() - 2) + "/x")))
+            && !fsh_mime_valid(&p) {
+            return FSH_ERR_BAD_MIME;
+        }
+        clean_patterns.push(p);
+        j = j + 1;
+    }
+    sheet.targets.push(FshTarget {
+        id: fsh_copy(id),
+        name: fsh_copy(name),
+        patterns: clean_patterns,
+        max_bytes: max_bytes
+    });
+    return FSH_OK;
+}
+fn fsh_target_index(sheet: &FshShareSheet,
+                    id: &String) -> Int {
+    var i = 0;
+    while i < sheet.targets.len() {
+        if sheet.targets[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn fsh_target_accepts(target: &FshTarget, mime: &String,
+                       size: Int) -> Int {
+    var i = 0;
+    var accepted = false;
+    while i < target.patterns.len() {
+        if fsh_mime_matches(&target.patterns[i], mime) {
+            accepted = true;
+        }
+        i = i + 1;
+    }
+    if !accepted {
+        return FSH_ERR_TARGET_REJECTS;
+    }
+    if target.max_bytes > 0 && size > target.max_bytes {
+        return FSH_ERR_TOO_BIG_FOR_TARGET;
+    }
+    return FSH_OK;
+}
+// Ids of targets that can receive this payload, in
+// registration order -- the list the sheet would show.
+fn fsh_eligible_targets(sheet: &FshShareSheet, mime: &String,
+                        size: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < sheet.targets.len() {
+        if fsh_target_accepts(&sheet.targets[i], mime, size)
+            == FSH_OK {
+            out.push(fsh_copy(&sheet.targets[i].id));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Verdict for sharing one stored file to one target.
+fn fsh_check_share_file(store: &FshStore,
+                        sheet: &FshShareSheet, area: Int,
+                        path: &String,
+                        target_id: &String) -> Int {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return FSH_ERR_BAD_PATH;
+    }
+    let at = fsh_file_index(store, area, &normalized);
+    if at < 0 {
+        return FSH_ERR_NOT_FOUND;
+    }
+    let ti = fsh_target_index(sheet, target_id);
+    if ti < 0 {
+        return FSH_ERR_NOT_FOUND;
+    }
+    let mime = fsh_copy(&store.files[at].mime);
+    let size = store.files[at].size;
+    return fsh_target_accepts(&sheet.targets[ti], &mime, size);
+}
+// Verdict for sharing plain text (size = text length).
+fn fsh_check_share_text(sheet: &FshShareSheet, text: &String,
+                        target_id: &String) -> Int {
+    if text.len() == 0 || text.len() > FSH_MAX_TEXT_SHARE {
+        return FSH_ERR_BAD_INPUT;
+    }
+    let ti = fsh_target_index(sheet, target_id);
+    if ti < 0 {
+        return FSH_ERR_NOT_FOUND;
+    }
+    return fsh_target_accepts(&sheet.targets[ti],
+                              &"text/plain", text.len());
+}
+
+struct FshGrant {
+    id: Int,
+    target_id: String,
+    area: Int,
+    path: String,
+    can_read: Bool,
+    can_write: Bool,
+    expires_at: Int,
+    revoked: Bool
+}
+struct FshGrants {
+    grants: List<FshGrant>,
+    next_id: Int
+}
+
+fn fsh_grants_new() -> FshGrants {
+    return FshGrants { grants: [], next_id: 1 };
+}
+// Issue a temporary grant. Write grants only into inbox/temp;
+// read grants need the file to exist. ttl_seconds must be
+// positive and at most a day -- grants are temporary by design.
+fn fsh_grant(grants: &mut FshGrants, store: &FshStore,
+             target_id: &String, area: Int, path: &String,
+             can_read: Bool, can_write: Bool, now: Int,
+             ttl_seconds: Int) -> Int {
+    if target_id.len() == 0 || (!can_read && !can_write) {
+        return 0 - FSH_ERR_BAD_INPUT;
+    }
+    if ttl_seconds <= 0 || ttl_seconds > 86400 {
+        return 0 - FSH_ERR_BAD_INPUT;
+    }
+    if !fsh_area_valid(area) {
+        return 0 - FSH_ERR_BAD_AREA;
+    }
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return 0 - FSH_ERR_BAD_PATH;
+    }
+    if can_write && area != FSH_AREA_INBOX
+        && area != FSH_AREA_TEMP {
+        return 0 - FSH_ERR_GRANT_DENIED;
+    }
+    if can_read
+        && fsh_file_index(store, area, &normalized) < 0 {
+        return 0 - FSH_ERR_NOT_FOUND;
+    }
+    let id = grants.next_id;
+    grants.next_id = grants.next_id + 1;
+    grants.grants.push(FshGrant {
+        id: id,
+        target_id: fsh_copy(target_id),
+        area: area,
+        path: normalized,
+        can_read: can_read,
+        can_write: can_write,
+        expires_at: now + ttl_seconds,
+        revoked: false
+    });
+    return id;
+}
+fn fsh_grant_index(grants: &FshGrants, id: Int) -> Int {
+    var i = 0;
+    while i < grants.grants.len() {
+        if grants.grants[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Is this grant usable right now for the requested access?
+// The target and path must match exactly what was granted.
+fn fsh_grant_allows(grants: &FshGrants, id: Int,
+                    target_id: &String, area: Int,
+                    path: &String, write: Bool,
+                    now: Int) -> Bool {
+    let at = fsh_grant_index(grants, id);
+    if at < 0 {
+        return false;
+    }
+    let grant = &grants.grants[at];
+    if grant.revoked || now > grant.expires_at {
+        return false;
+    }
+    if grant.target_id != target_id || grant.area != area {
+        return false;
+    }
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 || grant.path != &normalized {
+        return false;
+    }
+    if write {
+        return grant.can_write;
+    }
+    return grant.can_read;
+}
+fn fsh_revoke_grant(grants: &mut FshGrants, id: Int) -> Bool {
+    let at = fsh_grant_index(grants, id);
+    if at < 0 || grants.grants[at].revoked {
+        return false;
+    }
+    grants.grants[at].revoked = true;
+    return true;
+}
+fn fsh_prune_grants(grants: &mut FshGrants, now: Int) -> Int {
+    var kept: List<FshGrant> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < grants.grants.len() {
+        let g = &grants.grants[i];
+        if g.revoked || now > g.expires_at {
+            dropped = dropped + 1;
+        } else {
+            kept.push(FshGrant {
+                id: g.id,
+                target_id: fsh_copy(&g.target_id),
+                area: g.area,
+                path: fsh_copy(&g.path),
+                can_read: g.can_read,
+                can_write: g.can_write,
+                expires_at: g.expires_at,
+                revoked: g.revoked
+            });
+        }
+        i = i + 1;
+    }
+    grants.grants = kept;
+    return dropped;
+}
+fn fsh_area_name(area: Int) -> String {
+    if area == FSH_AREA_DOCUMENTS {
+        return "documents";
+    }
+    if area == FSH_AREA_CACHE {
+        return "cache";
+    }
+    if area == FSH_AREA_TEMP {
+        return "temp";
+    }
+    if area == FSH_AREA_INBOX {
+        return "inbox";
+    }
+    return "invalid";
+}
+fn fsh_error_name(code: Int) -> String {
+    if code == FSH_OK {
+        return "ok";
+    }
+    if code == FSH_ERR_BAD_PATH {
+        return "bad-path";
+    }
+    if code == FSH_ERR_BAD_AREA {
+        return "bad-area";
+    }
+    if code == FSH_ERR_OVER_QUOTA {
+        return "over-quota";
+    }
+    if code == FSH_ERR_NOT_FOUND {
+        return "not-found";
+    }
+    if code == FSH_ERR_BAD_MIME {
+        return "bad-mime";
+    }
+    if code == FSH_ERR_BAD_INPUT {
+        return "bad-input";
+    }
+    if code == FSH_ERR_TARGET_REJECTS {
+        return "target-rejects";
+    }
+    if code == FSH_ERR_TOO_BIG_FOR_TARGET {
+        return "too-big-for-target";
+    }
+    if code == FSH_ERR_GRANT_DENIED {
+        return "grant-denied";
+    }
+    return "invalid";
+}

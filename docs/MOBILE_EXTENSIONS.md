@@ -25,6 +25,8 @@
 | 14 واجهات API المقترحة | أسماء `mob_*` و`mui_*` في std، وأوامر `yevc mobile` | الفحوص أعلاه |
 | 17.1 التطبيق المرجعي | `examples/mobile_reference.yev` يجمع AppModel+Lifecycle+Permissions+Diagnostics من مصدر YEV واحد | `scripts/check_mobile.py` |
 
+محركات الفصل 6 كلها لها الآن ملفات مستقلة (camera/photo/video/location/maps/sensors/bluetooth_nfc/biometric/contacts_calendar/files_share/haptics) ومعها secure_storage/ai/media_session/contracts/validation/testkit — التفاصيل والحدود في `docs/ENGINES_WAVE.md` والتحقق `python3 scripts/check_engines.py` (1,295 فحصًا).
+
 التحقق الكلي: `python3 scripts/check_mobile.py` (يبني ويشغّل
 الفحصين والتطبيق المرجعي ودورة CLI كاملة).
 

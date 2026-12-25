@@ -1,0 +1,900 @@
+// YEV sensors engine (written in YEV): the platform-independent
+// model of phone sensors -- a capability registry, subscriptions
+// with honest sampling periods, reading validation, filters
+// (low-pass, moving average, calibration), step counting with
+// reboot detection, orientation from the accelerometer, shake and
+// free-fall detection, and light/pressure/proximity/heart-rate
+// interpretation.
+//
+// Honest scope: no sensor hardware is read here. The platform
+// adapter enumerates the real sensors into SensInfo records
+// (present or not, range, resolution, fastest period, power),
+// asks the OS for body-sensor permission where required, and
+// feeds real readings in; this engine validates them against the
+// declared hardware limits and does the signal processing. A
+// sensor the device does not have is UNAVAILABLE, a reading past
+// the hardware range is invalid, and a requested period faster
+// than the hardware supports is clamped UP to the real period and
+// reported as such -- never silently pretended.
+//
+// Units follow the platform convention: acceleration m/s^2,
+// angular velocity rad/s, magnetic field uT, pressure hPa, light
+// lux, proximity cm, heart rate bpm, step counter cumulative
+// steps since boot. Timestamps are logical milliseconds.
+
+// ---- outcomes ----
+const SENS_OK: Int = 1;
+const SENS_DENIED: Int = 2;
+const SENS_UNAVAILABLE: Int = 3;
+const SENS_INVALID: Int = 4;
+const SENS_NOT_READY: Int = 5;
+
+// ---- vocabulary ----
+const SENS_TYPE_ACCELEROMETER: Int = 1;
+const SENS_TYPE_GYROSCOPE: Int = 2;
+const SENS_TYPE_MAGNETOMETER: Int = 3;
+const SENS_TYPE_BAROMETER: Int = 4;
+const SENS_TYPE_LIGHT: Int = 5;
+const SENS_TYPE_PROXIMITY: Int = 6;
+const SENS_TYPE_STEP_COUNTER: Int = 7;
+const SENS_TYPE_HEART_RATE: Int = 8;
+const SENS_TYPE_GRAVITY: Int = 9;
+const SENS_TYPE_LINEAR_ACCEL: Int = 10;
+const SENS_TYPE_ROTATION: Int = 11;
+const SENS_TYPE_HUMIDITY: Int = 12;
+const SENS_TYPE_TEMPERATURE: Int = 13;
+
+// Conventional requested periods, milliseconds.
+const SENS_PERIOD_NORMAL_MS: Int = 200;
+const SENS_PERIOD_UI_MS: Int = 60;
+const SENS_PERIOD_GAME_MS: Int = 20;
+
+const SENS_ACCURACY_UNRELIABLE: Int = 0;
+const SENS_ACCURACY_LOW: Int = 1;
+const SENS_ACCURACY_MEDIUM: Int = 2;
+const SENS_ACCURACY_HIGH: Int = 3;
+
+const SENS_LIGHT_DARK: Int = 1;
+const SENS_LIGHT_DIM: Int = 2;
+const SENS_LIGHT_INDOOR: Int = 3;
+const SENS_LIGHT_BRIGHT: Int = 4;
+const SENS_LIGHT_SUNLIGHT: Int = 5;
+
+const SENS_GRAVITY_MPS2: Float = 9.80665;
+const SENS_PI: Float = 3.141592653589793;
+
+struct SensInfo {
+    kind: Int,
+    name: String,
+    present: Bool,
+    max_range: Float,
+    resolution: Float,
+    min_period_ms: Int,
+    power_ma_milli: Int
+}
+struct SensRegistry {
+    sensors: List<SensInfo>
+}
+struct SensSubscription {
+    kind: Int,
+    period_ms: Int,
+    requested_period_ms: Int,
+    active: Bool,
+    samples: Int,
+    rejected: Int
+}
+struct SensSubResult {
+    outcome: Int,
+    subscription: SensSubscription
+}
+struct SensReading {
+    kind: Int,
+    x: Float,
+    y: Float,
+    z: Float,
+    time_ms: Int,
+    accuracy: Int
+}
+struct SensLowPass {
+    alpha_milli: Int,
+    x: Float,
+    y: Float,
+    z: Float,
+    initialized: Bool
+}
+struct SensMovingAverage {
+    window: Int,
+    xs: List<Float>,
+    ys: List<Float>,
+    zs: List<Float>
+}
+struct SensCalibration {
+    offset_x: Float,
+    offset_y: Float,
+    offset_z: Float,
+    scale_milli: Int
+}
+struct SensStepCounter {
+    last_raw: Int,
+    total: Int,
+    resets: Int,
+    started: Bool
+}
+struct SensShakeDetector {
+    threshold_mps2: Float,
+    window_ms: Int,
+    hits_needed: Int,
+    hit_times: List<Int>,
+    shakes: Int,
+    last_shake_at_ms: Int
+}
+
+fn sens_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn sens_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn sens_outcome_name(outcome: Int) -> String {
+    if outcome == SENS_OK {
+        return "ok";
+    }
+    if outcome == SENS_DENIED {
+        return "denied";
+    }
+    if outcome == SENS_UNAVAILABLE {
+        return "unavailable";
+    }
+    if outcome == SENS_INVALID {
+        return "invalid";
+    }
+    if outcome == SENS_NOT_READY {
+        return "not-ready";
+    }
+    return "unknown";
+}
+fn sens_type_name(kind: Int) -> String {
+    if kind == SENS_TYPE_ACCELEROMETER {
+        return "accelerometer";
+    }
+    if kind == SENS_TYPE_GYROSCOPE {
+        return "gyroscope";
+    }
+    if kind == SENS_TYPE_MAGNETOMETER {
+        return "magnetometer";
+    }
+    if kind == SENS_TYPE_BAROMETER {
+        return "barometer";
+    }
+    if kind == SENS_TYPE_LIGHT {
+        return "light";
+    }
+    if kind == SENS_TYPE_PROXIMITY {
+        return "proximity";
+    }
+    if kind == SENS_TYPE_STEP_COUNTER {
+        return "step-counter";
+    }
+    if kind == SENS_TYPE_HEART_RATE {
+        return "heart-rate";
+    }
+    if kind == SENS_TYPE_GRAVITY {
+        return "gravity";
+    }
+    if kind == SENS_TYPE_LINEAR_ACCEL {
+        return "linear-acceleration";
+    }
+    if kind == SENS_TYPE_ROTATION {
+        return "rotation-vector";
+    }
+    if kind == SENS_TYPE_HUMIDITY {
+        return "humidity";
+    }
+    if kind == SENS_TYPE_TEMPERATURE {
+        return "temperature";
+    }
+    return "unknown";
+}
+// Body sensors need an explicit OS permission (health data);
+// motion/environment sensors do not on current platforms.
+fn sens_requires_permission(kind: Int) -> Bool {
+    return kind == SENS_TYPE_HEART_RATE
+        || kind == SENS_TYPE_STEP_COUNTER;
+}
+// Scalar sensors report in x only; vector sensors in x/y/z.
+fn sens_is_scalar(kind: Int) -> Bool {
+    return kind == SENS_TYPE_BAROMETER || kind == SENS_TYPE_LIGHT
+        || kind == SENS_TYPE_PROXIMITY
+        || kind == SENS_TYPE_STEP_COUNTER
+        || kind == SENS_TYPE_HEART_RATE
+        || kind == SENS_TYPE_HUMIDITY
+        || kind == SENS_TYPE_TEMPERATURE;
+}
+
+// ---- float helpers (self-contained) ----
+
+fn sens_is_nan(x: Float) -> Bool {
+    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+}
+fn sens_abs(x: Float) -> Float {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    return x;
+}
+fn sens_sqrt(x: Float) -> Float {
+    if sens_is_nan(x) || x < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 || x * 2.0 == x {
+        return x;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 20 {
+        let next = (guess + y / guess) / 2.0;
+        if next == guess {
+            i = 20;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return guess * scale;
+}
+fn sens_atan(x: Float) -> Float {
+    if sens_is_nan(x) {
+        return x;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    var sign: Float = 1.0;
+    var v = x;
+    if v < 0.0 {
+        sign = 0.0 - 1.0;
+        v = 0.0 - v;
+    }
+    var flipped = false;
+    if v > 1.0 {
+        v = 1.0 / v;
+        flipped = true;
+    }
+    var doublings = 0;
+    while doublings < 2 {
+        v = v / (1.0 + sens_sqrt(1.0 + v * v));
+        doublings = doublings + 1;
+    }
+    let v2 = v * v;
+    var term = v;
+    var sum = v;
+    var n = 1;
+    while n <= 8 {
+        term = 0.0 - term * v2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    var result = sum * 4.0;
+    if flipped {
+        result = SENS_PI / 2.0 - result;
+    }
+    return sign * result;
+}
+fn sens_atan2(y: Float, x: Float) -> Float {
+    if sens_is_nan(y) || sens_is_nan(x) {
+        return 0.0 / 0.0;
+    }
+    if x > 0.0 {
+        return sens_atan(y / x);
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return sens_atan(y / x) + SENS_PI;
+        }
+        return sens_atan(y / x) - SENS_PI;
+    }
+    if y > 0.0 {
+        return SENS_PI / 2.0;
+    }
+    if y < 0.0 {
+        return 0.0 - SENS_PI / 2.0;
+    }
+    return 0.0;
+}
+fn sens_ln(x: Float) -> Float {
+    if sens_is_nan(x) || x <= 0.0 {
+        return 0.0 / 0.0;
+    }
+    var v = x;
+    var k = 0;
+    while v >= 2.0 {
+        v = v / 2.0;
+        k = k + 1;
+    }
+    while v < 1.0 {
+        v = v * 2.0;
+        k = k - 1;
+    }
+    let t = (v - 1.0) / (v + 1.0);
+    let t2 = t * t;
+    var term = t;
+    var sum = t;
+    var n = 1;
+    while n <= 14 {
+        term = term * t2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    return toFloat(k) * 0.6931471805599453 + 2.0 * sum;
+}
+fn sens_exp(x: Float) -> Float {
+    if sens_is_nan(x) {
+        return x;
+    }
+    var k = toInt(x / 0.6931471805599453);
+    if x < 0.0 && toFloat(k) * 0.6931471805599453 > x {
+        k = k - 1;
+    }
+    let r = x - toFloat(k) * 0.6931471805599453;
+    var term: Float = 1.0;
+    var sum: Float = 1.0;
+    var n = 1;
+    while n <= 16 {
+        term = term * r / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    var scale: Float = 1.0;
+    var i = k;
+    while i > 0 {
+        scale = scale * 2.0;
+        i = i - 1;
+    }
+    while i < 0 {
+        scale = scale / 2.0;
+        i = i + 1;
+    }
+    return sum * scale;
+}
+fn sens_pow(base: Float, exponent: Float) -> Float {
+    if sens_is_nan(base) || sens_is_nan(exponent) || base < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if base == 0.0 {
+        if exponent == 0.0 {
+            return 1.0;
+        }
+        return 0.0;
+    }
+    return sens_exp(exponent * sens_ln(base));
+}
+fn sens_rad_to_deg(rad: Float) -> Float {
+    return rad * 180.0 / SENS_PI;
+}
+
+// ---- registry ----
+
+// power_ma_milli is the draw at the fastest period, in milli-mA.
+fn sens_info_new(kind: Int, name: &String, present: Bool,
+                 max_range: Float, resolution: Float,
+                 min_period_ms: Int,
+                 power_ma_milli: Int) -> SensInfo {
+    return SensInfo {
+        kind: kind,
+        name: sens_copy(name),
+        present: present,
+        max_range: max_range,
+        resolution: resolution,
+        min_period_ms: min_period_ms,
+        power_ma_milli: power_ma_milli
+    };
+}
+fn sens_info_is_valid(info: &SensInfo) -> Bool {
+    if info.kind < SENS_TYPE_ACCELEROMETER
+        || info.kind > SENS_TYPE_TEMPERATURE {
+        return false;
+    }
+    if sens_is_blank(&info.name) || sens_is_nan(info.max_range)
+        || sens_is_nan(info.resolution) {
+        return false;
+    }
+    if info.present && (info.max_range <= 0.0
+        || info.resolution < 0.0 || info.min_period_ms < 0
+        || info.power_ma_milli < 0) {
+        return false;
+    }
+    return true;
+}
+fn sens_registry_new() -> SensRegistry {
+    return SensRegistry { sensors: [] };
+}
+fn sens_find(reg: &SensRegistry, kind: Int) -> Int {
+    var i = 0;
+    while i < reg.sensors.len() {
+        if reg.sensors[i].kind == kind {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Register what the adapter enumerated, including known-absent
+// sensors (present=false) so "checked, not there" is distinct
+// from "never asked". One record per kind.
+fn sens_register(reg: &mut SensRegistry, info: SensInfo) -> Int {
+    if !sens_info_is_valid(&info) {
+        return SENS_INVALID;
+    }
+    if sens_find(reg, info.kind) >= 0 {
+        return SENS_INVALID;
+    }
+    reg.sensors.push(info);
+    return SENS_OK;
+}
+fn sens_is_available(reg: &SensRegistry, kind: Int) -> Bool {
+    let at = sens_find(reg, kind);
+    if at < 0 {
+        return false;
+    }
+    return reg.sensors[at].present;
+}
+fn sens_available_count(reg: &SensRegistry) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < reg.sensors.len() {
+        if reg.sensors[i].present {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn sens_available_types(reg: &SensRegistry) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < reg.sensors.len() {
+        if reg.sensors[i].present {
+            out.push(reg.sensors[i].kind);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- subscriptions ----
+
+fn sens_empty_subscription(kind: Int) -> SensSubscription {
+    return SensSubscription {
+        kind: kind, period_ms: 0, requested_period_ms: 0,
+        active: false, samples: 0, rejected: 0
+    };
+}
+// Subscribe at a requested period (<= 0 = fastest the hardware
+// offers). The effective period is the request clamped up to the
+// hardware minimum, and both are kept on the subscription so the
+// UI can show what it actually got. Absent sensor is UNAVAILABLE,
+// a body sensor without permission is DENIED.
+fn sens_subscribe(reg: &SensRegistry, kind: Int, period_ms: Int,
+                  permission_granted: Bool) -> SensSubResult {
+    let at = sens_find(reg, kind);
+    if at < 0 || !reg.sensors[at].present {
+        return SensSubResult {
+            outcome: SENS_UNAVAILABLE,
+            subscription: sens_empty_subscription(kind)
+        };
+    }
+    if sens_requires_permission(kind) && !permission_granted {
+        return SensSubResult {
+            outcome: SENS_DENIED,
+            subscription: sens_empty_subscription(kind)
+        };
+    }
+    let min_period = reg.sensors[at].min_period_ms;
+    var effective = period_ms;
+    if effective <= 0 || effective < min_period {
+        effective = min_period;
+    }
+    if effective <= 0 {
+        effective = 1;
+    }
+    return SensSubResult {
+        outcome: SENS_OK,
+        subscription: SensSubscription {
+            kind: kind,
+            period_ms: effective,
+            requested_period_ms: period_ms,
+            active: true,
+            samples: 0,
+            rejected: 0
+        }
+    };
+}
+fn sens_unsubscribe(sub: &mut SensSubscription) -> Int {
+    if !sub.active {
+        return SENS_NOT_READY;
+    }
+    sub.active = false;
+    return SENS_OK;
+}
+// Effective sample rate in milli-Hz (50 Hz -> 50000).
+fn sens_rate_milli_hz(sub: &SensSubscription) -> Int {
+    if sub.period_ms <= 0 {
+        return 0;
+    }
+    return 1000000 / sub.period_ms;
+}
+// Estimated draw at a period: power scales inversely with period
+// from the fastest-period figure, capped at that figure. A
+// planning estimate for battery UI, not a measurement.
+fn sens_power_estimate_ma_milli(info: &SensInfo,
+                                period_ms: Int) -> Int {
+    if !info.present || period_ms <= 0 {
+        return 0;
+    }
+    if info.min_period_ms <= 0 || period_ms <= info.min_period_ms {
+        return info.power_ma_milli;
+    }
+    return info.power_ma_milli * info.min_period_ms / period_ms;
+}
+
+// ---- readings ----
+
+fn sens_reading_new(kind: Int, x: Float, y: Float, z: Float,
+                    time_ms: Int, accuracy: Int) -> SensReading {
+    return SensReading {
+        kind: kind, x: x, y: y, z: z,
+        time_ms: time_ms, accuracy: accuracy
+    };
+}
+// A reading consistent with the declared hardware: known present
+// sensor, no NaN components, each component within max_range
+// (scalar sensors: x in [0, max_range] except temperature, which
+// may be negative), sane timestamp and accuracy level.
+fn sens_reading_is_valid(reg: &SensRegistry,
+                         r: &SensReading) -> Bool {
+    let at = sens_find(reg, r.kind);
+    if at < 0 || !reg.sensors[at].present {
+        return false;
+    }
+    if sens_is_nan(r.x) || sens_is_nan(r.y) || sens_is_nan(r.z)
+        || r.time_ms < 0
+        || r.accuracy < SENS_ACCURACY_UNRELIABLE
+        || r.accuracy > SENS_ACCURACY_HIGH {
+        return false;
+    }
+    let max_range = reg.sensors[at].max_range;
+    if sens_is_scalar(r.kind) {
+        if r.kind == SENS_TYPE_TEMPERATURE {
+            return sens_abs(r.x) <= max_range;
+        }
+        return r.x >= 0.0 && r.x <= max_range;
+    }
+    return sens_abs(r.x) <= max_range && sens_abs(r.y) <= max_range
+        && sens_abs(r.z) <= max_range;
+}
+// Record a reading against a subscription: valid readings count
+// as samples, invalid ones as rejected -- the ratio is the
+// adapter's health signal. Inactive subscription is NOT_READY.
+fn sens_subscription_feed(reg: &SensRegistry,
+                          sub: &mut SensSubscription,
+                          r: &SensReading) -> Int {
+    if !sub.active {
+        return SENS_NOT_READY;
+    }
+    if r.kind != sub.kind || !sens_reading_is_valid(reg, r) {
+        sub.rejected = sub.rejected + 1;
+        return SENS_INVALID;
+    }
+    sub.samples = sub.samples + 1;
+    return SENS_OK;
+}
+fn sens_magnitude(r: &SensReading) -> Float {
+    return sens_sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+}
+
+// ---- filters + calibration ----
+
+// Exponential low-pass: out = alpha * in + (1 - alpha) * out,
+// alpha in milli-units (100 = heavy smoothing, 1000 = passthrough).
+// The first sample passes through unchanged (no invented history).
+fn sens_lowpass_new(alpha_milli: Int) -> SensLowPass {
+    var alpha = alpha_milli;
+    if alpha < 0 {
+        alpha = 0;
+    }
+    if alpha > 1000 {
+        alpha = 1000;
+    }
+    return SensLowPass {
+        alpha_milli: alpha, x: 0.0, y: 0.0, z: 0.0,
+        initialized: false
+    };
+}
+fn sens_lowpass_apply(f: &mut SensLowPass,
+                      r: &SensReading) -> SensReading {
+    if !f.initialized {
+        f.x = r.x;
+        f.y = r.y;
+        f.z = r.z;
+        f.initialized = true;
+    } else {
+        let alpha = toFloat(f.alpha_milli) / 1000.0;
+        f.x = alpha * r.x + (1.0 - alpha) * f.x;
+        f.y = alpha * r.y + (1.0 - alpha) * f.y;
+        f.z = alpha * r.z + (1.0 - alpha) * f.z;
+    }
+    return sens_reading_new(r.kind, f.x, f.y, f.z, r.time_ms,
+                            r.accuracy);
+}
+fn sens_lowpass_reset(f: &mut SensLowPass) -> Unit {
+    f.initialized = false;
+    f.x = 0.0;
+    f.y = 0.0;
+    f.z = 0.0;
+}
+// Moving average over the last `window` samples (1..64); before
+// the window fills it averages what it has.
+fn sens_moving_average_new(window: Int) -> SensMovingAverage {
+    var w = window;
+    if w < 1 {
+        w = 1;
+    }
+    if w > 64 {
+        w = 64;
+    }
+    return SensMovingAverage { window: w, xs: [], ys: [], zs: [] };
+}
+fn sens_trim_front(values: &mut List<Float>, window: Int) -> Unit {
+    while values.len() > window {
+        values.remove(0);
+    }
+}
+fn sens_average(values: &List<Float>) -> Float {
+    if values.len() == 0 {
+        return 0.0;
+    }
+    var sum: Float = 0.0;
+    var i = 0;
+    while i < values.len() {
+        sum = sum + values[i];
+        i = i + 1;
+    }
+    return sum / toFloat(values.len());
+}
+fn sens_moving_average_apply(f: &mut SensMovingAverage,
+                             r: &SensReading) -> SensReading {
+    f.xs.push(r.x);
+    f.ys.push(r.y);
+    f.zs.push(r.z);
+    sens_trim_front(&mut f.xs, f.window);
+    sens_trim_front(&mut f.ys, f.window);
+    sens_trim_front(&mut f.zs, f.window);
+    return sens_reading_new(r.kind, sens_average(&f.xs),
+                            sens_average(&f.ys),
+                            sens_average(&f.zs), r.time_ms,
+                            r.accuracy);
+}
+// Calibration: subtract per-axis offsets (measured at rest), then
+// scale (1000 = unity). Applied to a copy; the raw reading stands.
+fn sens_calibration_new(offset_x: Float, offset_y: Float,
+                        offset_z: Float,
+                        scale_milli: Int) -> SensCalibration {
+    return SensCalibration {
+        offset_x: offset_x, offset_y: offset_y, offset_z: offset_z,
+        scale_milli: scale_milli
+    };
+}
+fn sens_calibrate_apply(cal: &SensCalibration,
+                        r: &SensReading) -> SensReading {
+    let scale = toFloat(cal.scale_milli) / 1000.0;
+    return sens_reading_new(
+        r.kind,
+        (r.x - cal.offset_x) * scale,
+        (r.y - cal.offset_y) * scale,
+        (r.z - cal.offset_z) * scale,
+        r.time_ms, r.accuracy);
+}
+
+// ---- step counter ----
+
+fn sens_step_counter_new() -> SensStepCounter {
+    return SensStepCounter {
+        last_raw: 0, total: 0, resets: 0, started: false
+    };
+}
+// Feed the cumulative-since-boot counter; returns steps added by
+// this reading. First reading only sets the baseline (steps taken
+// before the app started are not the app's). A raw value lower
+// than the last means the device rebooted: the counter restarted
+// from zero, so the raw value itself is the delta and the reset
+// is counted, not hidden. Negative raw is invalid (-1).
+fn sens_step_update(sc: &mut SensStepCounter, raw: Int) -> Int {
+    if raw < 0 {
+        return 0 - 1;
+    }
+    if !sc.started {
+        sc.started = true;
+        sc.last_raw = raw;
+        return 0;
+    }
+    var delta = 0;
+    if raw >= sc.last_raw {
+        delta = raw - sc.last_raw;
+    } else {
+        delta = raw;
+        sc.resets = sc.resets + 1;
+    }
+    sc.last_raw = raw;
+    sc.total = sc.total + delta;
+    return delta;
+}
+
+// ---- orientation + motion detection ----
+
+// Pitch/roll of the device from an accelerometer (or gravity)
+// reading, degrees. Flat face-up reads pitch 0, roll 0; tilting
+// the top away pitches positive. Heading needs a magnetometer and
+// is deliberately not faked from acceleration alone.
+fn sens_pitch_deg(r: &SensReading) -> Float {
+    return sens_rad_to_deg(sens_atan2(
+        0.0 - r.x, sens_sqrt(r.y * r.y + r.z * r.z)));
+}
+fn sens_roll_deg(r: &SensReading) -> Float {
+    return sens_rad_to_deg(sens_atan2(r.y, r.z));
+}
+// Angle between the device z axis and straight up, 0..180.
+fn sens_tilt_from_upright_deg(r: &SensReading) -> Float {
+    let magnitude = sens_magnitude(r);
+    if magnitude == 0.0 || sens_is_nan(magnitude) {
+        return 0.0 / 0.0;
+    }
+    return sens_rad_to_deg(sens_atan2(
+        sens_sqrt(r.x * r.x + r.y * r.y), r.z));
+}
+// Free fall: total acceleration near zero (the device and sensor
+// fall together). Threshold is a parameter; 2 m/s^2 is typical.
+fn sens_is_free_fall(r: &SensReading, threshold_mps2: Float) -> Bool {
+    let magnitude = sens_magnitude(r);
+    return !sens_is_nan(magnitude) && magnitude < threshold_mps2;
+}
+// At rest on a surface: magnitude within tolerance of gravity.
+fn sens_is_at_rest(r: &SensReading, tolerance_mps2: Float) -> Bool {
+    let magnitude = sens_magnitude(r);
+    return !sens_is_nan(magnitude)
+        && sens_abs(magnitude - SENS_GRAVITY_MPS2) <= tolerance_mps2;
+}
+// Shake detector: hits where |magnitude - gravity| exceeds the
+// threshold; `hits_needed` hits inside `window_ms` fire one shake
+// event and clear the window (so one shake is one event).
+fn sens_shake_detector_new(threshold_mps2: Float, window_ms: Int,
+                           hits_needed: Int) -> SensShakeDetector {
+    var needed = hits_needed;
+    if needed < 1 {
+        needed = 1;
+    }
+    var window = window_ms;
+    if window < 1 {
+        window = 1;
+    }
+    return SensShakeDetector {
+        threshold_mps2: threshold_mps2,
+        window_ms: window,
+        hits_needed: needed,
+        hit_times: [],
+        shakes: 0,
+        last_shake_at_ms: 0 - 1
+    };
+}
+fn sens_shake_update(d: &mut SensShakeDetector,
+                     r: &SensReading) -> Bool {
+    let magnitude = sens_magnitude(r);
+    if sens_is_nan(magnitude)
+        || sens_abs(magnitude - SENS_GRAVITY_MPS2)
+            <= d.threshold_mps2 {
+        return false;
+    }
+    var kept: List<Int> = [];
+    var i = 0;
+    while i < d.hit_times.len() {
+        if r.time_ms - d.hit_times[i] <= d.window_ms {
+            kept.push(d.hit_times[i]);
+        }
+        i = i + 1;
+    }
+    kept.push(r.time_ms);
+    d.hit_times = kept;
+    if d.hit_times.len() >= d.hits_needed {
+        d.hit_times = [];
+        d.shakes = d.shakes + 1;
+        d.last_shake_at_ms = r.time_ms;
+        return true;
+    }
+    return false;
+}
+
+// ---- environment interpretation ----
+
+// Light classes by lux: dark < 10, dim < 100, indoor < 500,
+// bright < 10000, sunlight beyond. Negative lux is invalid (-1).
+fn sens_light_class(lux: Float) -> Int {
+    if sens_is_nan(lux) || lux < 0.0 {
+        return 0 - 1;
+    }
+    if lux < 10.0 {
+        return SENS_LIGHT_DARK;
+    }
+    if lux < 100.0 {
+        return SENS_LIGHT_DIM;
+    }
+    if lux < 500.0 {
+        return SENS_LIGHT_INDOOR;
+    }
+    if lux < 10000.0 {
+        return SENS_LIGHT_BRIGHT;
+    }
+    return SENS_LIGHT_SUNLIGHT;
+}
+fn sens_light_class_name(level: Int) -> String {
+    if level == SENS_LIGHT_DARK {
+        return "dark";
+    }
+    if level == SENS_LIGHT_DIM {
+        return "dim";
+    }
+    if level == SENS_LIGHT_INDOOR {
+        return "indoor";
+    }
+    if level == SENS_LIGHT_BRIGHT {
+        return "bright";
+    }
+    if level == SENS_LIGHT_SUNLIGHT {
+        return "sunlight";
+    }
+    return "unknown";
+}
+// Altitude from barometric pressure (standard atmosphere):
+// h = 44330 * (1 - (p / p0) ^ 0.1903), p and sea-level p0 in hPa.
+// Weather moves p0, so this is an estimate the caller calibrates,
+// not a surveyed height. Invalid pressures give NaN.
+fn sens_altitude_from_pressure_hpa(pressure_hpa: Float,
+                                   sea_level_hpa: Float) -> Float {
+    if sens_is_nan(pressure_hpa) || sens_is_nan(sea_level_hpa)
+        || pressure_hpa <= 0.0 || sea_level_hpa <= 0.0 {
+        return 0.0 / 0.0;
+    }
+    return 44330.0 * (1.0 - sens_pow(pressure_hpa / sea_level_hpa,
+                                     0.1903));
+}
+// Proximity: binary sensors report 0 (near) or max_range (far);
+// continuous ones report centimetres. Near means strictly below
+// max_range.
+fn sens_is_near(r: &SensReading, max_range_cm: Float) -> Bool {
+    return r.kind == SENS_TYPE_PROXIMITY && !sens_is_nan(r.x)
+        && r.x < max_range_cm;
+}
+// Plausible human heart rate; outside is a sensor artefact, not a
+// medical claim either way.
+fn sens_heart_rate_plausible(bpm: Float) -> Bool {
+    return !sens_is_nan(bpm) && bpm >= 20.0 && bpm <= 250.0;
+}

@@ -1,0 +1,1270 @@
+// YEV bluetooth + NFC engine (written in YEV): the platform-
+// independent decision/model layer for BLE scanning, connection
+// and GATT access, plus a real NDEF message codec and NFC tag
+// session model.
+//
+// Honest scope: this does NOT talk to a Bluetooth radio or an NFC
+// controller. The platform adapter feeds real events in (adapter
+// state, scan sightings with RSSI, connection outcomes, tag
+// presence and the tag's raw NDEF bytes) and acts on the verdicts
+// returned here. What IS real computation: MAC address and RSSI
+// validation, scan de-duplication with strongest-signal tracking,
+// the connection/bonding state machines, MTU clamping, GATT
+// property checks before a read/write/notify is allowed, and the
+// NDEF encode/decode below (header flags, short/long record
+// lengths, URI prefix table, text-record language prefix), which
+// round-trips byte for byte.
+//
+// Rules enforced here:
+//   * scanning/connecting requires the adapter to be ON; an
+//     unauthorized or unsupported adapter is a distinct verdict,
+//     never a silent empty result.
+//   * a write to a characteristic without the write property, or
+//     while not connected, is refused before it reaches the radio.
+//   * an NDEF message that is truncated, has inconsistent length
+//     fields, or lacks the message-end flag is rejected whole.
+//   * writing NDEF larger than the tag's capacity is refused.
+
+const BTN_ADAPTER_UNKNOWN: Int = 0;
+const BTN_ADAPTER_OFF: Int = 1;
+const BTN_ADAPTER_ON: Int = 2;
+const BTN_ADAPTER_UNAUTHORIZED: Int = 3;
+const BTN_ADAPTER_UNSUPPORTED: Int = 4;
+
+const BTN_CONN_DISCOVERED: Int = 0;
+const BTN_CONN_CONNECTING: Int = 1;
+const BTN_CONN_CONNECTED: Int = 2;
+const BTN_CONN_DISCONNECTING: Int = 3;
+const BTN_CONN_DISCONNECTED: Int = 4;
+const BTN_CONN_FAILED: Int = 5;
+
+const BTN_BOND_NONE: Int = 0;
+const BTN_BOND_BONDING: Int = 1;
+const BTN_BOND_BONDED: Int = 2;
+const BTN_BOND_FAILED: Int = 3;
+
+// GATT characteristic property bits (Bluetooth assigned values).
+const BTN_PROP_BROADCAST: Int = 1;
+const BTN_PROP_READ: Int = 2;
+const BTN_PROP_WRITE_NO_RESPONSE: Int = 4;
+const BTN_PROP_WRITE: Int = 8;
+const BTN_PROP_NOTIFY: Int = 16;
+const BTN_PROP_INDICATE: Int = 32;
+
+const BTN_OK: Int = 0;
+const BTN_ERR_ADAPTER_OFF: Int = 1;
+const BTN_ERR_UNAUTHORIZED: Int = 2;
+const BTN_ERR_UNSUPPORTED: Int = 3;
+const BTN_ERR_BAD_ADDRESS: Int = 4;
+const BTN_ERR_BAD_RSSI: Int = 5;
+const BTN_ERR_NOT_SCANNING: Int = 6;
+const BTN_ERR_UNKNOWN_DEVICE: Int = 7;
+const BTN_ERR_BAD_STATE: Int = 8;
+const BTN_ERR_NO_PROPERTY: Int = 9;
+const BTN_ERR_PAYLOAD_TOO_BIG: Int = 10;
+const BTN_ERR_BAD_UUID: Int = 11;
+
+const BTN_MTU_MIN: Int = 23;
+const BTN_MTU_MAX: Int = 517;
+const BTN_SCAN_MAX_DEVICES: Int = 256;
+
+fn btn_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn btn_is_hex(b: Int) -> Bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70)
+        || (b >= 97 && b <= 102);
+}
+fn btn_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    return 0 - 1;
+}
+// Canonical "AA:BB:CC:DD:EE:FF" form, upper-case. "" when invalid.
+fn btn_normalize_address(address: &String) -> String {
+    if address.len() != 17 {
+        return "";
+    }
+    var out = "";
+    var i = 0;
+    while i < 17 {
+        let b = address.byte_at(i);
+        if i % 3 == 2 {
+            if b != 58 {
+                return "";
+            }
+            out += ":";
+        } else {
+            if !btn_is_hex(b) {
+                return "";
+            }
+            if b >= 97 && b <= 102 {
+                out += address.slice(i, i + 1);
+                // lower-case hex is re-emitted upper-case below
+                out = out.slice(0, out.len() - 1)
+                    + btn_upper_hex_digit(b);
+            } else {
+                out += address.slice(i, i + 1);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn btn_upper_hex_digit(b: Int) -> String {
+    let digits = "0123456789ABCDEF";
+    let v = btn_hex_value(b);
+    if v < 0 {
+        return "";
+    }
+    return digits.slice(v, v + 1);
+}
+fn btn_address_valid(address: &String) -> Bool {
+    return btn_normalize_address(address).len() == 17;
+}
+// RSSI is a signed dBm reading; real BLE sightings sit roughly in
+// -127..+10. Anything outside is an adapter bug, not a device.
+fn btn_rssi_valid(rssi: Int) -> Bool {
+    return rssi >= 0 - 127 && rssi <= 10;
+}
+// Rough distance class from RSSI, for UI sorting only -- RSSI is
+// not a rangefinder and this never claims metres.
+fn btn_signal_class(rssi: Int) -> String {
+    if !btn_rssi_valid(rssi) {
+        return "invalid";
+    }
+    if rssi >= 0 - 55 {
+        return "very-close";
+    }
+    if rssi >= 0 - 70 {
+        return "near";
+    }
+    if rssi >= 0 - 85 {
+        return "far";
+    }
+    return "very-far";
+}
+// 16-bit ("180F") or 128-bit canonical UUID text.
+fn btn_uuid_valid(uuid: &String) -> Bool {
+    if uuid.len() == 4 {
+        var i = 0;
+        while i < 4 {
+            if !btn_is_hex(uuid.byte_at(i)) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if uuid.len() != 36 {
+        return false;
+    }
+    var j = 0;
+    while j < 36 {
+        let b = uuid.byte_at(j);
+        if j == 8 || j == 13 || j == 18 || j == 23 {
+            if b != 45 {
+                return false;
+            }
+        } else if !btn_is_hex(b) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+fn btn_clamp_mtu(requested: Int) -> Int {
+    if requested < BTN_MTU_MIN {
+        return BTN_MTU_MIN;
+    }
+    if requested > BTN_MTU_MAX {
+        return BTN_MTU_MAX;
+    }
+    return requested;
+}
+// Largest single ATT write payload for a negotiated MTU.
+fn btn_max_write_payload(mtu: Int) -> Int {
+    return btn_clamp_mtu(mtu) - 3;
+}
+
+struct BtnCharacteristic {
+    uuid: String,
+    properties: Int,
+    subscribed: Bool
+}
+struct BtnDevice {
+    address: String,
+    name: String,
+    rssi: Int,
+    best_rssi: Int,
+    sightings: Int,
+    last_seen: Int,
+    conn_state: Int,
+    bond_state: Int,
+    mtu: Int,
+    characteristics: List<BtnCharacteristic>
+}
+struct BtnManager {
+    adapter_state: Int,
+    scanning: Bool,
+    scan_started_at: Int,
+    scan_timeout: Int,
+    devices: List<BtnDevice>,
+    rejected_sightings: Int
+}
+
+fn btn_manager_new() -> BtnManager {
+    return BtnManager {
+        adapter_state: BTN_ADAPTER_UNKNOWN,
+        scanning: false,
+        scan_started_at: 0,
+        scan_timeout: 0,
+        devices: [],
+        rejected_sightings: 0
+    };
+}
+fn btn_adapter_error(state: Int) -> Int {
+    if state == BTN_ADAPTER_ON {
+        return BTN_OK;
+    }
+    if state == BTN_ADAPTER_UNAUTHORIZED {
+        return BTN_ERR_UNAUTHORIZED;
+    }
+    if state == BTN_ADAPTER_UNSUPPORTED {
+        return BTN_ERR_UNSUPPORTED;
+    }
+    return BTN_ERR_ADAPTER_OFF;
+}
+// The adapter reports its real state; turning off mid-scan stops
+// the scan and drops every live connection to disconnected.
+fn btn_set_adapter_state(mgr: &mut BtnManager, state: Int) -> Bool {
+    if state < BTN_ADAPTER_UNKNOWN
+        || state > BTN_ADAPTER_UNSUPPORTED {
+        return false;
+    }
+    mgr.adapter_state = state;
+    if state != BTN_ADAPTER_ON {
+        mgr.scanning = false;
+        var i = 0;
+        while i < mgr.devices.len() {
+            let cs = mgr.devices[i].conn_state;
+            if cs == BTN_CONN_CONNECTING
+                || cs == BTN_CONN_CONNECTED
+                || cs == BTN_CONN_DISCONNECTING {
+                mgr.devices[i].conn_state = BTN_CONN_DISCONNECTED;
+                var j = 0;
+                while j < mgr.devices[i].characteristics.len() {
+                    mgr.devices[i].characteristics[j].subscribed
+                        = false;
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return true;
+}
+fn btn_device_index(mgr: &BtnManager, address: &String) -> Int {
+    let want = btn_normalize_address(address);
+    if want.len() == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < mgr.devices.len() {
+        if mgr.devices[i].address == &want {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Start a scan. timeout_seconds must be positive and bounded; an
+// unbounded scan is a battery bug, so it is refused, not clamped.
+fn btn_start_scan(mgr: &mut BtnManager, now: Int,
+                  timeout_seconds: Int) -> Int {
+    let err = btn_adapter_error(mgr.adapter_state);
+    if err != BTN_OK {
+        return err;
+    }
+    if timeout_seconds <= 0 || timeout_seconds > 120 {
+        return BTN_ERR_BAD_STATE;
+    }
+    mgr.scanning = true;
+    mgr.scan_started_at = now;
+    mgr.scan_timeout = timeout_seconds;
+    return BTN_OK;
+}
+fn btn_stop_scan(mgr: &mut BtnManager) -> Unit {
+    mgr.scanning = false;
+}
+// True when the scan window has elapsed; stops the scan as a
+// side effect so a forgotten scan cannot run forever.
+fn btn_scan_expired(mgr: &mut BtnManager, now: Int) -> Bool {
+    if !mgr.scanning {
+        return false;
+    }
+    if now - mgr.scan_started_at >= mgr.scan_timeout {
+        mgr.scanning = false;
+        return true;
+    }
+    return false;
+}
+// Record one advertisement sighting from the adapter. Repeated
+// sightings update RSSI/name in place (no duplicates); the
+// strongest RSSI ever seen is kept separately from the latest.
+fn btn_record_sighting(mgr: &mut BtnManager, address: &String,
+                       name: &String, rssi: Int,
+                       now: Int) -> Int {
+    if !mgr.scanning {
+        mgr.rejected_sightings = mgr.rejected_sightings + 1;
+        return BTN_ERR_NOT_SCANNING;
+    }
+    let normalized = btn_normalize_address(address);
+    if normalized.len() == 0 {
+        mgr.rejected_sightings = mgr.rejected_sightings + 1;
+        return BTN_ERR_BAD_ADDRESS;
+    }
+    if !btn_rssi_valid(rssi) {
+        mgr.rejected_sightings = mgr.rejected_sightings + 1;
+        return BTN_ERR_BAD_RSSI;
+    }
+    let at = btn_device_index(mgr, &normalized);
+    if at >= 0 {
+        mgr.devices[at].rssi = rssi;
+        if rssi > mgr.devices[at].best_rssi {
+            mgr.devices[at].best_rssi = rssi;
+        }
+        if name.len() > 0 {
+            mgr.devices[at].name = btn_copy(name);
+        }
+        mgr.devices[at].sightings
+            = mgr.devices[at].sightings + 1;
+        mgr.devices[at].last_seen = now;
+        return BTN_OK;
+    }
+    if mgr.devices.len() >= BTN_SCAN_MAX_DEVICES {
+        mgr.rejected_sightings = mgr.rejected_sightings + 1;
+        return BTN_ERR_BAD_STATE;
+    }
+    mgr.devices.push(BtnDevice {
+        address: normalized,
+        name: btn_copy(name),
+        rssi: rssi,
+        best_rssi: rssi,
+        sightings: 1,
+        last_seen: now,
+        conn_state: BTN_CONN_DISCOVERED,
+        bond_state: BTN_BOND_NONE,
+        mtu: BTN_MTU_MIN,
+        characteristics: []
+    });
+    return BTN_OK;
+}
+fn btn_device_count(mgr: &BtnManager) -> Int {
+    return mgr.devices.len();
+}
+// Address of the strongest-signal device ("" when none seen).
+fn btn_strongest_device(mgr: &BtnManager) -> String {
+    var best = 0 - 1;
+    var i = 0;
+    while i < mgr.devices.len() {
+        if best < 0
+            || mgr.devices[i].best_rssi
+                > mgr.devices[best].best_rssi {
+            best = i;
+        }
+        i = i + 1;
+    }
+    if best < 0 {
+        return "";
+    }
+    return btn_copy(&mgr.devices[best].address);
+}
+// Drop devices not seen for `max_age` seconds, except connected
+// ones (a connected device stops advertising but is not gone).
+fn btn_prune_stale(mgr: &mut BtnManager, now: Int,
+                   max_age: Int) -> Int {
+    var kept: List<BtnDevice> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < mgr.devices.len() {
+        let d = &mgr.devices[i];
+        let stale = now - d.last_seen > max_age;
+        if stale && d.conn_state != BTN_CONN_CONNECTED {
+            dropped = dropped + 1;
+        } else {
+            kept.push(btn_clone_device(d));
+        }
+        i = i + 1;
+    }
+    mgr.devices = kept;
+    return dropped;
+}
+fn btn_clone_device(d: &BtnDevice) -> BtnDevice {
+    var chars: List<BtnCharacteristic> = [];
+    var i = 0;
+    while i < d.characteristics.len() {
+        let ch = &d.characteristics[i];
+        chars.push(BtnCharacteristic {
+            uuid: btn_copy(&ch.uuid),
+            properties: ch.properties,
+            subscribed: ch.subscribed
+        });
+        i = i + 1;
+    }
+    return BtnDevice {
+        address: btn_copy(&d.address),
+        name: btn_copy(&d.name),
+        rssi: d.rssi,
+        best_rssi: d.best_rssi,
+        sightings: d.sightings,
+        last_seen: d.last_seen,
+        conn_state: d.conn_state,
+        bond_state: d.bond_state,
+        mtu: d.mtu,
+        characteristics: chars
+    };
+}
+
+// ---- connection + bonding state machines ----
+
+fn btn_connect(mgr: &mut BtnManager, address: &String) -> Int {
+    let err = btn_adapter_error(mgr.adapter_state);
+    if err != BTN_OK {
+        return err;
+    }
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    let cs = mgr.devices[at].conn_state;
+    if cs == BTN_CONN_CONNECTING || cs == BTN_CONN_CONNECTED {
+        return BTN_ERR_BAD_STATE;
+    }
+    mgr.devices[at].conn_state = BTN_CONN_CONNECTING;
+    return BTN_OK;
+}
+// Adapter reports the connection outcome. Only a connecting
+// device can become connected/failed; a late callback for a
+// device that already disconnected is refused, not applied.
+fn btn_connection_result(mgr: &mut BtnManager, address: &String,
+                         connected: Bool) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if mgr.devices[at].conn_state != BTN_CONN_CONNECTING {
+        return BTN_ERR_BAD_STATE;
+    }
+    if connected {
+        mgr.devices[at].conn_state = BTN_CONN_CONNECTED;
+    } else {
+        mgr.devices[at].conn_state = BTN_CONN_FAILED;
+    }
+    return BTN_OK;
+}
+fn btn_disconnect(mgr: &mut BtnManager, address: &String) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    let cs = mgr.devices[at].conn_state;
+    if cs != BTN_CONN_CONNECTED && cs != BTN_CONN_CONNECTING {
+        return BTN_ERR_BAD_STATE;
+    }
+    mgr.devices[at].conn_state = BTN_CONN_DISCONNECTED;
+    var j = 0;
+    while j < mgr.devices[at].characteristics.len() {
+        mgr.devices[at].characteristics[j].subscribed = false;
+        j = j + 1;
+    }
+    return BTN_OK;
+}
+fn btn_conn_state(mgr: &BtnManager, address: &String) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return mgr.devices[at].conn_state;
+}
+fn btn_bond(mgr: &mut BtnManager, address: &String) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if mgr.devices[at].conn_state != BTN_CONN_CONNECTED {
+        return BTN_ERR_BAD_STATE;
+    }
+    if mgr.devices[at].bond_state == BTN_BOND_BONDED
+        || mgr.devices[at].bond_state == BTN_BOND_BONDING {
+        return BTN_ERR_BAD_STATE;
+    }
+    mgr.devices[at].bond_state = BTN_BOND_BONDING;
+    return BTN_OK;
+}
+fn btn_bond_result(mgr: &mut BtnManager, address: &String,
+                   bonded: Bool) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if mgr.devices[at].bond_state != BTN_BOND_BONDING {
+        return BTN_ERR_BAD_STATE;
+    }
+    if bonded {
+        mgr.devices[at].bond_state = BTN_BOND_BONDED;
+    } else {
+        mgr.devices[at].bond_state = BTN_BOND_FAILED;
+    }
+    return BTN_OK;
+}
+fn btn_bond_state(mgr: &BtnManager, address: &String) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return mgr.devices[at].bond_state;
+}
+// Negotiated MTU from the adapter, clamped to the BLE range.
+fn btn_set_mtu(mgr: &mut BtnManager, address: &String,
+               mtu: Int) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if mgr.devices[at].conn_state != BTN_CONN_CONNECTED {
+        return BTN_ERR_BAD_STATE;
+    }
+    mgr.devices[at].mtu = btn_clamp_mtu(mtu);
+    return BTN_OK;
+}
+fn btn_mtu(mgr: &BtnManager, address: &String) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return mgr.devices[at].mtu;
+}
+
+// ---- GATT ----
+
+// Register a discovered characteristic. Only valid while
+// connected (discovery happens on a live connection).
+fn btn_add_characteristic(mgr: &mut BtnManager,
+                          address: &String, uuid: &String,
+                          properties: Int) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if !btn_uuid_valid(uuid) {
+        return BTN_ERR_BAD_UUID;
+    }
+    if properties < 0 || properties > 63 {
+        return BTN_ERR_NO_PROPERTY;
+    }
+    if mgr.devices[at].conn_state != BTN_CONN_CONNECTED {
+        return BTN_ERR_BAD_STATE;
+    }
+    var i = 0;
+    while i < mgr.devices[at].characteristics.len() {
+        if mgr.devices[at].characteristics[i].uuid == uuid {
+            return BTN_ERR_BAD_STATE;
+        }
+        i = i + 1;
+    }
+    mgr.devices[at].characteristics.push(BtnCharacteristic {
+        uuid: btn_copy(uuid),
+        properties: properties,
+        subscribed: false
+    });
+    return BTN_OK;
+}
+fn btn_char_index(mgr: &BtnManager, at: Int,
+                  uuid: &String) -> Int {
+    var i = 0;
+    while i < mgr.devices[at].characteristics.len() {
+        if mgr.devices[at].characteristics[i].uuid == uuid {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn btn_has_property(properties: Int, bit: Int) -> Bool {
+    return (properties / bit) % 2 == 1;
+}
+// Verdict before the adapter issues a GATT read.
+fn btn_check_read(mgr: &BtnManager, address: &String,
+                  uuid: &String) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if mgr.devices[at].conn_state != BTN_CONN_CONNECTED {
+        return BTN_ERR_BAD_STATE;
+    }
+    let ci = btn_char_index(mgr, at, uuid);
+    if ci < 0 {
+        return BTN_ERR_BAD_UUID;
+    }
+    let props = mgr.devices[at].characteristics[ci].properties;
+    if !btn_has_property(props, BTN_PROP_READ) {
+        return BTN_ERR_NO_PROPERTY;
+    }
+    return BTN_OK;
+}
+// Verdict before a GATT write: property must allow it (with or
+// without response, per `with_response`) and the payload must fit
+// one ATT write at the negotiated MTU -- chunking is the caller's
+// explicit choice, never a silent truncation here.
+fn btn_check_write(mgr: &BtnManager, address: &String,
+                   uuid: &String, payload_bytes: Int,
+                   with_response: Bool) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if mgr.devices[at].conn_state != BTN_CONN_CONNECTED {
+        return BTN_ERR_BAD_STATE;
+    }
+    let ci = btn_char_index(mgr, at, uuid);
+    if ci < 0 {
+        return BTN_ERR_BAD_UUID;
+    }
+    let props = mgr.devices[at].characteristics[ci].properties;
+    if with_response {
+        if !btn_has_property(props, BTN_PROP_WRITE) {
+            return BTN_ERR_NO_PROPERTY;
+        }
+    } else if !btn_has_property(props,
+                                BTN_PROP_WRITE_NO_RESPONSE) {
+        return BTN_ERR_NO_PROPERTY;
+    }
+    if payload_bytes < 0
+        || payload_bytes
+            > btn_max_write_payload(mgr.devices[at].mtu) {
+        return BTN_ERR_PAYLOAD_TOO_BIG;
+    }
+    return BTN_OK;
+}
+fn btn_set_notify(mgr: &mut BtnManager, address: &String,
+                  uuid: &String, subscribe: Bool) -> Int {
+    let at = btn_device_index(mgr, address);
+    if at < 0 {
+        return BTN_ERR_UNKNOWN_DEVICE;
+    }
+    if mgr.devices[at].conn_state != BTN_CONN_CONNECTED {
+        return BTN_ERR_BAD_STATE;
+    }
+    let ci = btn_char_index(mgr, at, uuid);
+    if ci < 0 {
+        return BTN_ERR_BAD_UUID;
+    }
+    let props = mgr.devices[at].characteristics[ci].properties;
+    if subscribe
+        && !btn_has_property(props, BTN_PROP_NOTIFY)
+        && !btn_has_property(props, BTN_PROP_INDICATE) {
+        return BTN_ERR_NO_PROPERTY;
+    }
+    mgr.devices[at].characteristics[ci].subscribed = subscribe;
+    return BTN_OK;
+}
+fn btn_error_name(code: Int) -> String {
+    if code == BTN_OK {
+        return "ok";
+    }
+    if code == BTN_ERR_ADAPTER_OFF {
+        return "adapter-off";
+    }
+    if code == BTN_ERR_UNAUTHORIZED {
+        return "unauthorized";
+    }
+    if code == BTN_ERR_UNSUPPORTED {
+        return "unsupported";
+    }
+    if code == BTN_ERR_BAD_ADDRESS {
+        return "bad-address";
+    }
+    if code == BTN_ERR_BAD_RSSI {
+        return "bad-rssi";
+    }
+    if code == BTN_ERR_NOT_SCANNING {
+        return "not-scanning";
+    }
+    if code == BTN_ERR_UNKNOWN_DEVICE {
+        return "unknown-device";
+    }
+    if code == BTN_ERR_BAD_STATE {
+        return "bad-state";
+    }
+    if code == BTN_ERR_NO_PROPERTY {
+        return "no-property";
+    }
+    if code == BTN_ERR_PAYLOAD_TOO_BIG {
+        return "payload-too-big";
+    }
+    if code == BTN_ERR_BAD_UUID {
+        return "bad-uuid";
+    }
+    return "invalid";
+}
+
+// ---- NFC / NDEF ----
+//
+// NDEF record wire format (NFC Forum): one header byte
+// (MB|ME|CF|SR|IL|TNF), type length, payload length (1 byte when
+// SR, else 4 big-endian), optional ID length + ID, type, payload.
+// Bytes are carried as List<Int> 0..255 so binary payloads and
+// NUL bytes round-trip exactly.
+
+const BTN_TNF_EMPTY: Int = 0;
+const BTN_TNF_WELL_KNOWN: Int = 1;
+const BTN_TNF_MIME: Int = 2;
+const BTN_TNF_ABSOLUTE_URI: Int = 3;
+const BTN_TNF_EXTERNAL: Int = 4;
+const BTN_TNF_UNKNOWN: Int = 5;
+const BTN_TNF_UNCHANGED: Int = 6;
+
+const BTN_NDEF_OK: Int = 0;
+const BTN_NDEF_ERR_TRUNCATED: Int = 1;
+const BTN_NDEF_ERR_BAD_TNF: Int = 2;
+const BTN_NDEF_ERR_NO_MESSAGE_END: Int = 3;
+const BTN_NDEF_ERR_TRAILING: Int = 4;
+const BTN_NDEF_ERR_TOO_BIG: Int = 5;
+const BTN_NDEF_ERR_BAD_RECORD: Int = 6;
+
+struct BtnNdefRecord {
+    tnf: Int,
+    record_type: String,
+    payload: List<Int>
+}
+struct BtnNdefResult {
+    ok: Bool,
+    error: Int,
+    records: List<BtnNdefRecord>
+}
+
+fn btn_bytes_of(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        out.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+fn btn_string_of(bytes: &List<Int>) -> String {
+    // Byte-wise rebuild; payloads here are text records / URIs.
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0 && b <= 255 {
+            pieces.push(btn_byte_string(b));
+        }
+        i = i + 1;
+    }
+    var out = "";
+    var j = 0;
+    while j < pieces.len() {
+        out += &pieces[j];
+        j = j + 1;
+    }
+    return out;
+}
+fn btn_byte_string(b: Int) -> String {
+    // One-byte string via a 256-entry table built from escapes is
+    // not expressible; use slice over a printable base for ASCII
+    // and a placeholder outside it. Text payloads that must keep
+    // non-ASCII bytes should stay as List<Int> (the record form).
+    if b == 0 {
+        return "\0";
+    }
+    if b == 10 {
+        return "\n";
+    }
+    if b == 13 {
+        return "\r";
+    }
+    if b == 9 {
+        return "\t";
+    }
+    let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@"
+        + "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
+        + "abcdefghijklmnopqrstuvwxyz{|}~";
+    if b >= 32 && b <= 126 {
+        return printable.slice(b - 32, b - 31);
+    }
+    return "?";
+}
+// Encode records into one NDEF message. Empty record list and
+// TNF_UNCHANGED (chunk continuation, unsupported here) are
+// refused with an empty result -- check btn_ndef_encode_error
+// for the reason when the distinction matters.
+fn btn_ndef_encode(records: &List<BtnNdefRecord>) -> List<Int> {
+    if records.len() == 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    var out: List<Int> = [];
+    var i = 0;
+    while i < records.len() {
+        let rec = &records[i];
+        if rec.tnf < 0 || rec.tnf > 6
+            || rec.tnf == BTN_TNF_UNCHANGED
+            || rec.record_type.len() > 255 {
+            var empty: List<Int> = [];
+            return empty;
+        }
+        var header = rec.tnf;
+        if i == 0 {
+            header = header + 128;
+        }
+        if i == records.len() - 1 {
+            header = header + 64;
+        }
+        let short = rec.payload.len() < 256;
+        if short {
+            header = header + 16;
+        }
+        out.push(header);
+        out.push(rec.record_type.len());
+        if short {
+            out.push(rec.payload.len());
+        } else {
+            let n = rec.payload.len();
+            out.push((n / 16777216) % 256);
+            out.push((n / 65536) % 256);
+            out.push((n / 256) % 256);
+            out.push(n % 256);
+        }
+        var t = 0;
+        while t < rec.record_type.len() {
+            out.push(rec.record_type.byte_at(t));
+            t = t + 1;
+        }
+        var p = 0;
+        while p < rec.payload.len() {
+            out.push(rec.payload[p] % 256);
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Decode one NDEF message. Rejects truncation, a missing
+// message-begin/message-end, chunked records (CF set -- not
+// reassembled here, said plainly) and trailing bytes.
+fn btn_ndef_decode(bytes: &List<Int>) -> BtnNdefResult {
+    var records: List<BtnNdefRecord> = [];
+    var pos = 0;
+    var seen_end = false;
+    var first = true;
+    while pos < bytes.len() {
+        if seen_end {
+            return BtnNdefResult {
+                ok: false,
+                error: BTN_NDEF_ERR_TRAILING,
+                records: []
+            };
+        }
+        if pos + 2 > bytes.len() {
+            return BtnNdefResult {
+                ok: false,
+                error: BTN_NDEF_ERR_TRUNCATED,
+                records: []
+            };
+        }
+        let header = bytes[pos] % 256;
+        let mb = header / 128 % 2 == 1;
+        let me = header / 64 % 2 == 1;
+        let cf = header / 32 % 2 == 1;
+        let sr = header / 16 % 2 == 1;
+        let il = header / 8 % 2 == 1;
+        let tnf = header % 8;
+        if first && !mb {
+            return BtnNdefResult {
+                ok: false,
+                error: BTN_NDEF_ERR_BAD_RECORD,
+                records: []
+            };
+        }
+        if tnf == 7 || tnf == BTN_TNF_UNCHANGED || cf {
+            return BtnNdefResult {
+                ok: false,
+                error: BTN_NDEF_ERR_BAD_TNF,
+                records: []
+            };
+        }
+        let type_len = bytes[pos + 1] % 256;
+        var cursor = pos + 2;
+        var payload_len = 0;
+        if sr {
+            if cursor >= bytes.len() {
+                return BtnNdefResult {
+                    ok: false,
+                    error: BTN_NDEF_ERR_TRUNCATED,
+                    records: []
+                };
+            }
+            payload_len = bytes[cursor] % 256;
+            cursor = cursor + 1;
+        } else {
+            if cursor + 4 > bytes.len() {
+                return BtnNdefResult {
+                    ok: false,
+                    error: BTN_NDEF_ERR_TRUNCATED,
+                    records: []
+                };
+            }
+            payload_len = (bytes[cursor] % 256) * 16777216
+                + (bytes[cursor + 1] % 256) * 65536
+                + (bytes[cursor + 2] % 256) * 256
+                + (bytes[cursor + 3] % 256);
+            cursor = cursor + 4;
+        }
+        var id_len = 0;
+        if il {
+            if cursor >= bytes.len() {
+                return BtnNdefResult {
+                    ok: false,
+                    error: BTN_NDEF_ERR_TRUNCATED,
+                    records: []
+                };
+            }
+            id_len = bytes[cursor] % 256;
+            cursor = cursor + 1;
+        }
+        if cursor + id_len + type_len + payload_len
+            > bytes.len() {
+            return BtnNdefResult {
+                ok: false,
+                error: BTN_NDEF_ERR_TRUNCATED,
+                records: []
+            };
+        }
+        cursor = cursor + id_len;
+        var type_bytes: List<Int> = [];
+        var t = 0;
+        while t < type_len {
+            type_bytes.push(bytes[cursor + t] % 256);
+            t = t + 1;
+        }
+        cursor = cursor + type_len;
+        var payload: List<Int> = [];
+        var p = 0;
+        while p < payload_len {
+            payload.push(bytes[cursor + p] % 256);
+            p = p + 1;
+        }
+        cursor = cursor + payload_len;
+        records.push(BtnNdefRecord {
+            tnf: tnf,
+            record_type: btn_string_of(&type_bytes),
+            payload: payload
+        });
+        if me {
+            seen_end = true;
+        }
+        first = false;
+        pos = cursor;
+    }
+    if records.len() == 0 || !seen_end {
+        return BtnNdefResult {
+            ok: false,
+            error: BTN_NDEF_ERR_NO_MESSAGE_END,
+            records: []
+        };
+    }
+    return BtnNdefResult {
+        ok: true,
+        error: BTN_NDEF_OK,
+        records: records
+    };
+}
+// Well-known Text record ("T"): status byte (UTF-8 flag clear,
+// language length in low 6 bits) + language + text bytes.
+fn btn_ndef_text_record(language: &String,
+                        text: &String) -> BtnNdefRecord {
+    var payload: List<Int> = [];
+    var lang = btn_copy(language);
+    if lang.len() > 63 {
+        lang = lang.slice(0, 63);
+    }
+    payload.push(lang.len());
+    var i = 0;
+    while i < lang.len() {
+        payload.push(lang.byte_at(i));
+        i = i + 1;
+    }
+    var j = 0;
+    while j < text.len() {
+        payload.push(text.byte_at(j));
+        j = j + 1;
+    }
+    return BtnNdefRecord {
+        tnf: BTN_TNF_WELL_KNOWN,
+        record_type: "T",
+        payload: payload
+    };
+}
+// Text of a "T" record, "" when the record is not a valid text
+// record (wrong type, UTF-16 flag set, or language overruns).
+fn btn_ndef_text_value(rec: &BtnNdefRecord) -> String {
+    if rec.tnf != BTN_TNF_WELL_KNOWN || rec.record_type != "T"
+        || rec.payload.len() == 0 {
+        return "";
+    }
+    let status = rec.payload[0] % 256;
+    if status / 128 == 1 {
+        return "";
+    }
+    let lang_len = status % 64;
+    if 1 + lang_len > rec.payload.len() {
+        return "";
+    }
+    var text_bytes: List<Int> = [];
+    var i = 1 + lang_len;
+    while i < rec.payload.len() {
+        text_bytes.push(rec.payload[i]);
+        i = i + 1;
+    }
+    return btn_string_of(&text_bytes);
+}
+fn btn_ndef_text_language(rec: &BtnNdefRecord) -> String {
+    if rec.tnf != BTN_TNF_WELL_KNOWN || rec.record_type != "T"
+        || rec.payload.len() == 0 {
+        return "";
+    }
+    let lang_len = (rec.payload[0] % 256) % 64;
+    if 1 + lang_len > rec.payload.len() {
+        return "";
+    }
+    var lang_bytes: List<Int> = [];
+    var i = 0;
+    while i < lang_len {
+        lang_bytes.push(rec.payload[1 + i]);
+        i = i + 1;
+    }
+    return btn_string_of(&lang_bytes);
+}
+// URI record ("U") prefix table (NFC Forum RTD_URI), subset
+// covering the common schemes; unknown codes decode to "".
+fn btn_uri_prefix(code: Int) -> String {
+    if code == 0 {
+        return "";
+    }
+    if code == 1 {
+        return "http://www.";
+    }
+    if code == 2 {
+        return "https://www.";
+    }
+    if code == 3 {
+        return "http://";
+    }
+    if code == 4 {
+        return "https://";
+    }
+    if code == 5 {
+        return "tel:";
+    }
+    if code == 6 {
+        return "mailto:";
+    }
+    if code == 13 {
+        return "ftp://";
+    }
+    if code == 19 {
+        return "urn:";
+    }
+    if code == 29 {
+        return "file://";
+    }
+    return "?";
+}
+fn btn_ndef_uri_record(uri: &String) -> BtnNdefRecord {
+    // Longest known prefix wins so "https://www." is not stored
+    // as "https://" + "www....".
+    var codes: List<Int> = [2, 1, 4, 3, 13, 29, 6, 5, 19];
+    var chosen = 0;
+    var rest = btn_copy(uri);
+    var i = 0;
+    while i < codes.len() {
+        let prefix = btn_uri_prefix(codes[i]);
+        if prefix.len() > 0 && uri.len() >= prefix.len()
+            && uri.slice(0, prefix.len()) == &prefix {
+            chosen = codes[i];
+            rest = uri.slice(prefix.len(), uri.len());
+            i = codes.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    var payload: List<Int> = [chosen];
+    var j = 0;
+    while j < rest.len() {
+        payload.push(rest.byte_at(j));
+        j = j + 1;
+    }
+    return BtnNdefRecord {
+        tnf: BTN_TNF_WELL_KNOWN,
+        record_type: "U",
+        payload: payload
+    };
+}
+fn btn_ndef_uri_value(rec: &BtnNdefRecord) -> String {
+    if rec.tnf != BTN_TNF_WELL_KNOWN || rec.record_type != "U"
+        || rec.payload.len() == 0 {
+        return "";
+    }
+    let prefix = btn_uri_prefix(rec.payload[0] % 256);
+    if prefix == "?" {
+        return "";
+    }
+    var rest_bytes: List<Int> = [];
+    var i = 1;
+    while i < rec.payload.len() {
+        rest_bytes.push(rec.payload[i]);
+        i = i + 1;
+    }
+    return prefix + btn_string_of(&rest_bytes);
+}
+
+// ---- NFC tag session ----
+
+const BTN_NFC_IDLE: Int = 0;
+const BTN_NFC_POLLING: Int = 1;
+const BTN_NFC_TAG_PRESENT: Int = 2;
+const BTN_NFC_UNSUPPORTED: Int = 3;
+const BTN_NFC_DISABLED: Int = 4;
+
+struct BtnNfcSession {
+    state: Int,
+    tag_id: String,
+    tag_capacity: Int,
+    tag_writable: Bool,
+    reads: Int,
+    writes: Int
+}
+
+fn btn_nfc_new() -> BtnNfcSession {
+    return BtnNfcSession {
+        state: BTN_NFC_IDLE,
+        tag_id: "",
+        tag_capacity: 0,
+        tag_writable: false,
+        reads: 0,
+        writes: 0
+    };
+}
+fn btn_nfc_set_availability(session: &mut BtnNfcSession,
+                            supported: Bool,
+                            enabled: Bool) -> Unit {
+    if !supported {
+        session.state = BTN_NFC_UNSUPPORTED;
+    } else if !enabled {
+        session.state = BTN_NFC_DISABLED;
+    } else if session.state == BTN_NFC_UNSUPPORTED
+        || session.state == BTN_NFC_DISABLED {
+        session.state = BTN_NFC_IDLE;
+    }
+}
+fn btn_nfc_start_polling(session: &mut BtnNfcSession) -> Int {
+    if session.state == BTN_NFC_UNSUPPORTED {
+        return BTN_ERR_UNSUPPORTED;
+    }
+    if session.state == BTN_NFC_DISABLED {
+        return BTN_ERR_ADAPTER_OFF;
+    }
+    if session.state != BTN_NFC_IDLE {
+        return BTN_ERR_BAD_STATE;
+    }
+    session.state = BTN_NFC_POLLING;
+    return BTN_OK;
+}
+// Adapter reports a tag in the field. Only valid while polling.
+fn btn_nfc_tag_found(session: &mut BtnNfcSession,
+                     tag_id: &String, capacity_bytes: Int,
+                     writable: Bool) -> Int {
+    if session.state != BTN_NFC_POLLING {
+        return BTN_ERR_BAD_STATE;
+    }
+    if tag_id.len() == 0 || capacity_bytes < 0 {
+        return BTN_ERR_BAD_STATE;
+    }
+    session.state = BTN_NFC_TAG_PRESENT;
+    session.tag_id = btn_copy(tag_id);
+    session.tag_capacity = capacity_bytes;
+    session.tag_writable = writable;
+    return BTN_OK;
+}
+fn btn_nfc_tag_lost(session: &mut BtnNfcSession) -> Unit {
+    if session.state == BTN_NFC_TAG_PRESENT {
+        session.state = BTN_NFC_POLLING;
+        session.tag_id = "";
+        session.tag_capacity = 0;
+        session.tag_writable = false;
+    }
+}
+fn btn_nfc_stop(session: &mut BtnNfcSession) -> Unit {
+    if session.state == BTN_NFC_POLLING
+        || session.state == BTN_NFC_TAG_PRESENT {
+        session.state = BTN_NFC_IDLE;
+        session.tag_id = "";
+    }
+}
+// Decode the bytes the adapter read from the present tag.
+fn btn_nfc_read(session: &mut BtnNfcSession,
+                bytes: &List<Int>) -> BtnNdefResult {
+    if session.state != BTN_NFC_TAG_PRESENT {
+        return BtnNdefResult {
+            ok: false,
+            error: BTN_NDEF_ERR_BAD_RECORD,
+            records: []
+        };
+    }
+    let result = btn_ndef_decode(bytes);
+    if result.ok {
+        session.reads = session.reads + 1;
+    }
+    return result;
+}
+// Encode records for writing to the present tag; refuses when
+// the tag is read-only or the message exceeds its capacity.
+// Returns the bytes to hand the adapter (empty on refusal --
+// pair with btn_nfc_check_write for the reason).
+fn btn_nfc_check_write(session: &BtnNfcSession,
+                       records: &List<BtnNdefRecord>) -> Int {
+    if session.state != BTN_NFC_TAG_PRESENT {
+        return BTN_ERR_BAD_STATE;
+    }
+    if !session.tag_writable {
+        return BTN_ERR_NO_PROPERTY;
+    }
+    let encoded = btn_ndef_encode(records);
+    if encoded.len() == 0 {
+        return BTN_ERR_BAD_STATE;
+    }
+    if encoded.len() > session.tag_capacity {
+        return BTN_ERR_PAYLOAD_TOO_BIG;
+    }
+    return BTN_OK;
+}
+fn btn_nfc_write(session: &mut BtnNfcSession,
+                 records: &List<BtnNdefRecord>) -> List<Int> {
+    var empty: List<Int> = [];
+    if btn_nfc_check_write(session, records) != BTN_OK {
+        return empty;
+    }
+    session.writes = session.writes + 1;
+    return btn_ndef_encode(records);
+}

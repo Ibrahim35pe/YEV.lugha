@@ -1,0 +1,457 @@
+// YEV haptics engine (written in YEV): the platform-
+// independent model layer for vibration / haptic feedback --
+// pattern definition and validation, timeline compilation with
+// intensity scaling, play/suppress policy (user setting, silent
+// mode, hardware capability) and rate limiting.
+//
+// Honest scope: this does not drive a vibrator motor. The
+// platform adapter reports hardware facts (vibrator present,
+// amplitude control supported) and plays the compiled timeline
+// this layer returns. What IS real computation: pattern
+// validation, preset patterns as data, merging/scaling segments
+// into a timeline, energy estimation, priority preemption and
+// a rolling-window rate limiter.
+//
+// Rules enforced here:
+//   * a pattern is bounded: segment count, per-segment and
+//     total duration, intensity/sharpness ranges -- an unbounded
+//     buzz is refused, never truncated silently.
+//   * user-disabled haptics and silent mode suppress feedback
+//     with an explicit reason; only alarm-category patterns may
+//     play through silent mode, and only if the user allowed it.
+//   * without amplitude control, intensities quantize to on/off
+//     in the compiled timeline -- the caller sees exactly what
+//     the hardware will do, not a pretend gradient.
+//   * plays are rate-limited (minimum interval + per-minute
+//     cap) so a buggy loop cannot vibrate the phone to death.
+
+const HAP_CATEGORY_FEEDBACK: Int = 0;
+const HAP_CATEGORY_NOTIFICATION: Int = 1;
+const HAP_CATEGORY_ALARM: Int = 2;
+
+const HAP_PLAY: Int = 0;
+const HAP_SUPPRESS_DISABLED: Int = 1;
+const HAP_SUPPRESS_SILENT: Int = 2;
+const HAP_SUPPRESS_NO_HARDWARE: Int = 3;
+const HAP_SUPPRESS_RATE_LIMITED: Int = 4;
+const HAP_SUPPRESS_BUSY: Int = 5;
+const HAP_SUPPRESS_BAD_PATTERN: Int = 6;
+const HAP_SUPPRESS_BAD_CATEGORY: Int = 7;
+
+const HAP_MAX_SEGMENTS: Int = 64;
+const HAP_MAX_SEGMENT_MS: Int = 2000;
+const HAP_MAX_PAUSE_MS: Int = 5000;
+const HAP_MAX_TOTAL_MS: Int = 10000;
+const HAP_MIN_INTERVAL_MS: Int = 50;
+const HAP_MAX_PLAYS_PER_MINUTE: Int = 20;
+
+fn hap_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+struct HapSegment {
+    duration_ms: Int,
+    intensity: Int,
+    sharpness: Int
+}
+struct HapPattern {
+    name: String,
+    segments: List<HapSegment>
+}
+struct HapEvent {
+    start_ms: Int,
+    duration_ms: Int,
+    intensity: Int,
+    sharpness: Int
+}
+
+fn hap_segment(duration_ms: Int, intensity: Int,
+               sharpness: Int) -> HapSegment {
+    return HapSegment {
+        duration_ms: duration_ms,
+        intensity: intensity,
+        sharpness: sharpness
+    };
+}
+fn hap_pattern_new(name: &String) -> HapPattern {
+    return HapPattern { name: hap_copy(name), segments: [] };
+}
+fn hap_pattern_add(pattern: &mut HapPattern, duration_ms: Int,
+                   intensity: Int,
+                   sharpness: Int) -> Bool {
+    if pattern.segments.len() >= HAP_MAX_SEGMENTS {
+        return false;
+    }
+    pattern.segments.push(hap_segment(duration_ms, intensity,
+                                      sharpness));
+    return true;
+}
+// A pause is a segment with intensity 0.
+fn hap_pattern_add_pause(pattern: &mut HapPattern,
+                         duration_ms: Int) -> Bool {
+    return hap_pattern_add(pattern, duration_ms, 0, 0);
+}
+fn hap_pattern_total_ms(pattern: &HapPattern) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < pattern.segments.len() {
+        total = total + pattern.segments[i].duration_ms;
+        i = i + 1;
+    }
+    return total;
+}
+fn hap_pattern_active_ms(pattern: &HapPattern) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < pattern.segments.len() {
+        if pattern.segments[i].intensity > 0 {
+            total = total
+                + pattern.segments[i].duration_ms;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+// "" when valid, else a short reason. A pattern of pure pauses
+// (never vibrates) is invalid -- it is a bug, not feedback.
+fn hap_pattern_error(pattern: &HapPattern) -> String {
+    if pattern.segments.len() == 0 {
+        return "empty-pattern";
+    }
+    if pattern.segments.len() > HAP_MAX_SEGMENTS {
+        return "too-many-segments";
+    }
+    var any_active = false;
+    var i = 0;
+    while i < pattern.segments.len() {
+        let seg = &pattern.segments[i];
+        if seg.intensity < 0 || seg.intensity > 100 {
+            return "intensity-out-of-range";
+        }
+        if seg.sharpness < 0 || seg.sharpness > 100 {
+            return "sharpness-out-of-range";
+        }
+        if seg.duration_ms <= 0 {
+            return "duration-not-positive";
+        }
+        if seg.intensity == 0 {
+            if seg.duration_ms > HAP_MAX_PAUSE_MS {
+                return "pause-too-long";
+            }
+        } else {
+            any_active = true;
+            if seg.duration_ms > HAP_MAX_SEGMENT_MS {
+                return "segment-too-long";
+            }
+        }
+        i = i + 1;
+    }
+    if !any_active {
+        return "never-vibrates";
+    }
+    if hap_pattern_total_ms(pattern) > HAP_MAX_TOTAL_MS {
+        return "pattern-too-long";
+    }
+    return "";
+}
+fn hap_pattern_valid(pattern: &HapPattern) -> Bool {
+    return hap_pattern_error(pattern).len() == 0;
+}
+// Rough energy cost: sum(intensity * duration) / 100, in
+// "full-power milliseconds". For comparing patterns, not a
+// battery measurement.
+fn hap_pattern_energy(pattern: &HapPattern) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < pattern.segments.len() {
+        total = total + pattern.segments[i].intensity
+            * pattern.segments[i].duration_ms;
+        i = i + 1;
+    }
+    return total / 100;
+}
+
+// ---- presets (data, shared by every platform) ----
+
+fn hap_preset(name: &String) -> HapPattern {
+    var pattern = hap_pattern_new(name);
+    if name == "tap" {
+        hap_pattern_add(&mut pattern, 30, 60, 80);
+    } else if name == "selection" {
+        hap_pattern_add(&mut pattern, 15, 40, 90);
+    } else if name == "double-tap" {
+        hap_pattern_add(&mut pattern, 30, 70, 80);
+        hap_pattern_add_pause(&mut pattern, 80);
+        hap_pattern_add(&mut pattern, 30, 70, 80);
+    } else if name == "success" {
+        hap_pattern_add(&mut pattern, 40, 50, 60);
+        hap_pattern_add_pause(&mut pattern, 60);
+        hap_pattern_add(&mut pattern, 80, 90, 60);
+    } else if name == "warning" {
+        hap_pattern_add(&mut pattern, 60, 80, 40);
+        hap_pattern_add_pause(&mut pattern, 80);
+        hap_pattern_add(&mut pattern, 60, 80, 40);
+    } else if name == "error" {
+        hap_pattern_add(&mut pattern, 80, 100, 30);
+        hap_pattern_add_pause(&mut pattern, 60);
+        hap_pattern_add(&mut pattern, 80, 100, 30);
+        hap_pattern_add_pause(&mut pattern, 60);
+        hap_pattern_add(&mut pattern, 120, 100, 30);
+    } else if name == "long-press" {
+        hap_pattern_add(&mut pattern, 120, 70, 50);
+    } else {
+        // Unknown preset: empty pattern, which validation
+        // rejects -- never a silent substitute buzz.
+        var empty = hap_pattern_new(&"");
+        return empty;
+    }
+    return pattern;
+}
+fn hap_preset_names() -> List<String> {
+    var names: List<String> = [
+        "tap", "selection", "double-tap", "success",
+        "warning", "error", "long-press"
+    ];
+    return names;
+}
+
+// ---- timeline compilation ----
+
+// Compile to an absolute timeline. Intensity is scaled by
+// user_percent (0..100); a scaled intensity that would round a
+// real segment down to 0 is kept at 1 (the user asked for
+// quieter, not for the segment to vanish) unless user_percent
+// is 0. Without amplitude control every active segment becomes
+// intensity 100. Adjacent segments with equal scaled intensity
+// and sharpness merge into one event.
+fn hap_compile(pattern: &HapPattern, user_percent: Int,
+               amplitude_control: Bool) -> List<HapEvent> {
+    if !hap_pattern_valid(pattern) {
+        var empty: List<HapEvent> = [];
+        return empty;
+    }
+    var events: List<HapEvent> = [];
+    var percent = user_percent;
+    if percent < 0 {
+        percent = 0;
+    }
+    if percent > 100 {
+        percent = 100;
+    }
+    var cursor = 0;
+    var i = 0;
+    while i < pattern.segments.len() {
+        let seg = &pattern.segments[i];
+        var intensity = seg.intensity * percent / 100;
+        if seg.intensity > 0 && percent > 0 && intensity == 0 {
+            intensity = 1;
+        }
+        if !amplitude_control && intensity > 0 {
+            intensity = 100;
+        }
+        let last = events.len() - 1;
+        if last >= 0
+            && events[last].intensity == intensity
+            && events[last].sharpness == seg.sharpness
+            && events[last].start_ms
+                + events[last].duration_ms == cursor {
+            events[last].duration_ms
+                = events[last].duration_ms + seg.duration_ms;
+        } else {
+            events.push(HapEvent {
+                start_ms: cursor,
+                duration_ms: seg.duration_ms,
+                intensity: intensity,
+                sharpness: seg.sharpness
+            });
+        }
+        cursor = cursor + seg.duration_ms;
+        i = i + 1;
+    }
+    return events;
+}
+
+// ---- engine: policy + playback state ----
+
+struct HapEngine {
+    has_vibrator: Bool,
+    amplitude_control: Bool,
+    user_enabled: Bool,
+    user_percent: Int,
+    silent_mode: Bool,
+    alarm_through_silent: Bool,
+    playing_until_ms: Int,
+    playing_category: Int,
+    playing_name: String,
+    play_times: List<Int>,
+    last_play_ms: Int,
+    total_played: Int,
+    total_suppressed: Int
+}
+
+fn hap_engine_new() -> HapEngine {
+    return HapEngine {
+        has_vibrator: false,
+        amplitude_control: false,
+        user_enabled: true,
+        user_percent: 100,
+        silent_mode: false,
+        alarm_through_silent: false,
+        playing_until_ms: 0,
+        playing_category: 0 - 1,
+        playing_name: "",
+        play_times: [],
+        last_play_ms: 0 - 1000000,
+        total_played: 0,
+        total_suppressed: 0
+    };
+}
+fn hap_report_hardware(engine: &mut HapEngine,
+                       has_vibrator: Bool,
+                       amplitude_control: Bool) -> Unit {
+    engine.has_vibrator = has_vibrator;
+    engine.amplitude_control = amplitude_control
+        && has_vibrator;
+}
+fn hap_set_user(engine: &mut HapEngine, enabled: Bool,
+                percent: Int) -> Bool {
+    if percent < 0 || percent > 100 {
+        return false;
+    }
+    engine.user_enabled = enabled;
+    engine.user_percent = percent;
+    return true;
+}
+fn hap_set_silent(engine: &mut HapEngine, silent: Bool,
+                  alarm_through_silent: Bool) -> Unit {
+    engine.silent_mode = silent;
+    engine.alarm_through_silent = alarm_through_silent;
+}
+fn hap_is_playing(engine: &HapEngine, now_ms: Int) -> Bool {
+    return now_ms < engine.playing_until_ms;
+}
+fn hap_cancel(engine: &mut HapEngine, now_ms: Int) -> Bool {
+    if !hap_is_playing(engine, now_ms) {
+        return false;
+    }
+    engine.playing_until_ms = now_ms;
+    engine.playing_category = 0 - 1;
+    engine.playing_name = "";
+    return true;
+}
+// Plays inside the last 60 seconds (rolling window).
+fn hap_plays_in_window(engine: &HapEngine,
+                       now_ms: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < engine.play_times.len() {
+        if now_ms - engine.play_times[i] < 60000 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Policy verdict without side effects.
+fn hap_decide(engine: &HapEngine, pattern: &HapPattern,
+              category: Int, now_ms: Int) -> Int {
+    if category < HAP_CATEGORY_FEEDBACK
+        || category > HAP_CATEGORY_ALARM {
+        return HAP_SUPPRESS_BAD_CATEGORY;
+    }
+    if !hap_pattern_valid(pattern) {
+        return HAP_SUPPRESS_BAD_PATTERN;
+    }
+    if !engine.has_vibrator {
+        return HAP_SUPPRESS_NO_HARDWARE;
+    }
+    if !engine.user_enabled || engine.user_percent == 0 {
+        return HAP_SUPPRESS_DISABLED;
+    }
+    if engine.silent_mode {
+        let alarm_allowed = category == HAP_CATEGORY_ALARM
+            && engine.alarm_through_silent;
+        if !alarm_allowed {
+            return HAP_SUPPRESS_SILENT;
+        }
+    }
+    if hap_is_playing(engine, now_ms)
+        && category <= engine.playing_category {
+        return HAP_SUPPRESS_BUSY;
+    }
+    if now_ms - engine.last_play_ms < HAP_MIN_INTERVAL_MS {
+        return HAP_SUPPRESS_RATE_LIMITED;
+    }
+    if hap_plays_in_window(engine, now_ms)
+        >= HAP_MAX_PLAYS_PER_MINUTE {
+        return HAP_SUPPRESS_RATE_LIMITED;
+    }
+    return HAP_PLAY;
+}
+// Decide and, when playing, record the play and return the
+// compiled timeline for the adapter. A higher-category pattern
+// preempts a playing lower one. Suppressed plays return an
+// empty timeline; call hap_decide first for the reason.
+fn hap_play(engine: &mut HapEngine, pattern: &HapPattern,
+            category: Int, now_ms: Int) -> List<HapEvent> {
+    let verdict = hap_decide(engine, pattern, category, now_ms);
+    if verdict != HAP_PLAY {
+        engine.total_suppressed = engine.total_suppressed + 1;
+        var empty: List<HapEvent> = [];
+        return empty;
+    }
+    let events = hap_compile(pattern, engine.user_percent,
+                             engine.amplitude_control);
+    engine.playing_until_ms = now_ms
+        + hap_pattern_total_ms(pattern);
+    engine.playing_category = category;
+    engine.playing_name = hap_copy(&pattern.name);
+    engine.last_play_ms = now_ms;
+    engine.total_played = engine.total_played + 1;
+    // Record and prune the rolling window.
+    var kept: List<Int> = [];
+    var i = 0;
+    while i < engine.play_times.len() {
+        if now_ms - engine.play_times[i] < 60000 {
+            kept.push(engine.play_times[i]);
+        }
+        i = i + 1;
+    }
+    kept.push(now_ms);
+    engine.play_times = kept;
+    return events;
+}
+// Convenience: play a preset by name.
+fn hap_play_preset(engine: &mut HapEngine, name: &String,
+                   category: Int,
+                   now_ms: Int) -> List<HapEvent> {
+    let pattern = hap_preset(name);
+    return hap_play(engine, &pattern, category, now_ms);
+}
+fn hap_verdict_name(code: Int) -> String {
+    if code == HAP_PLAY {
+        return "play";
+    }
+    if code == HAP_SUPPRESS_DISABLED {
+        return "suppressed-disabled";
+    }
+    if code == HAP_SUPPRESS_SILENT {
+        return "suppressed-silent";
+    }
+    if code == HAP_SUPPRESS_NO_HARDWARE {
+        return "suppressed-no-hardware";
+    }
+    if code == HAP_SUPPRESS_RATE_LIMITED {
+        return "suppressed-rate-limited";
+    }
+    if code == HAP_SUPPRESS_BUSY {
+        return "suppressed-busy";
+    }
+    if code == HAP_SUPPRESS_BAD_PATTERN {
+        return "suppressed-bad-pattern";
+    }
+    if code == HAP_SUPPRESS_BAD_CATEGORY {
+        return "suppressed-bad-category";
+    }
+    return "invalid";
+}

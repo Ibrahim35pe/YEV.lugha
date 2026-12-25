@@ -1,0 +1,871 @@
+// YEV secure storage engine (written in YEV): three strictly
+// separated compartments -- settings (plain preferences), files
+// (private app files) and secrets (tokens/keys) -- with lock
+// state, expiry, integrity tags and redacted diagnostics.
+//
+// Honest scope, stated plainly because this is security code:
+//   * This file invents NO cryptography. There is no home-made
+//     cipher here and no claim that values are encrypted at
+//     rest. Real at-rest protection is the platform adapter's
+//     job (Android Keystore / iOS Keychain with hardware-backed
+//     keys); this layer is the policy/model the adapter enforces
+//     and the app programs against.
+//   * The SHA-256 tag on each secret (from std/hash.yev) is an
+//     INTEGRITY check: it detects corruption or tampering of
+//     the stored value. It is not encryption and not a keyed
+//     MAC -- anyone holding the value and the salt can recompute
+//     it. It never substitutes for keystore encryption.
+//   * Unlock is reported by the adapter as a boolean verdict
+//     (biometric/PIN checked by the OS). No PIN, password or
+//     biometric sample ever enters this engine.
+//   * Secrets are never exported: the snapshot format carries
+//     settings and files only, and diagnostics redact secret
+//     values unconditionally.
+//   * In-memory values in this model are not zeroized on lock;
+//     a production adapter must drop/zeroize its plaintext
+//     copies. Locking here revokes ACCESS through this API and
+//     that boundary is what the tests prove.
+//
+// Rules enforced here:
+//   * compartments are separate namespaces: the same key may
+//     exist in settings, files and secrets independently, and
+//     no API crosses between them.
+//   * a sensitive-looking key (password/token/secret/...) is
+//     refused in plain settings, pointing at the secrets
+//     compartment instead of silently storing it in the clear.
+//   * secrets require an unlocked vault; unlock auto-expires
+//     after an idle timeout, failed unlocks lock out with
+//     escalating delay, and expired secrets are purged on read.
+
+import "hash.yev";
+import "encoding.yev";
+
+const SEC_OK: Int = 0;
+const SEC_ERR_BAD_KEY: Int = 1;
+const SEC_ERR_LOCKED: Int = 2;
+const SEC_ERR_NOT_FOUND: Int = 3;
+const SEC_ERR_EXPIRED: Int = 4;
+const SEC_ERR_INTEGRITY: Int = 5;
+const SEC_ERR_TOO_BIG: Int = 6;
+const SEC_ERR_USE_SECRETS: Int = 7;
+const SEC_ERR_LOCKOUT: Int = 8;
+const SEC_ERR_BAD_INPUT: Int = 9;
+const SEC_ERR_TAMPERED_SNAPSHOT: Int = 10;
+
+const SEC_MAX_SETTINGS_VALUE: Int = 4096;
+const SEC_MAX_FILE_BYTES: Int = 1048576;
+const SEC_MAX_SECRET_BYTES: Int = 65536;
+const SEC_MAX_ENTRIES: Int = 1024;
+const SEC_UNLOCK_IDLE_SECONDS: Int = 300;
+const SEC_MAX_UNLOCK_FAILURES: Int = 5;
+
+fn sec_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn sec_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            let letters = "abcdefghijklmnopqrstuvwxyz";
+            out += letters.slice(b - 65, b - 64);
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Keys/names: 1..128 printable chars, no whitespace, no '=',
+// no ".." segment (file names stay inside the compartment).
+fn sec_key_valid(key: &String) -> Bool {
+    if key.len() == 0 || key.len() > 128 {
+        return false;
+    }
+    if key == "." || key == ".." {
+        return false;
+    }
+    var i = 0;
+    while i < key.len() {
+        let b = key.byte_at(i);
+        if b <= 32 || b == 127 || b == 61 {
+            return false;
+        }
+        if b == 46 && i + 1 < key.len()
+            && key.byte_at(i + 1) == 46 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Does this key name look like it holds a secret? Whole-word
+// style check on separators so "tokenizer" and "monkey" pass
+// but "api_token", "password", "client-secret" do not.
+fn sec_key_looks_sensitive(key: &String) -> Bool {
+    let lower = sec_lower(key);
+    var words: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= lower.len() {
+        if i == lower.len() || lower.byte_at(i) == 95
+            || lower.byte_at(i) == 45
+            || lower.byte_at(i) == 46
+            || lower.byte_at(i) == 47 {
+            if i > start {
+                words.push(lower.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while j < words.len() {
+        let w = &words[j];
+        if w == "password" || w == "passwd" || w == "secret"
+            || w == "token" || w == "key" || w == "pin"
+            || w == "otp" || w == "credential"
+            || w == "credentials" || w == "private" {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+// Full-length comparison without early exit on mismatch. (The
+// runtime does not guarantee constant time; this avoids the
+// obvious prefix-leak shape and claims nothing stronger.)
+fn sec_tags_equal(a: &String, b: &String) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < a.len() {
+        var x = a.byte_at(i) - b.byte_at(i);
+        if x < 0 {
+            x = 0 - x;
+        }
+        diff = diff + x;
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+struct SecSetting {
+    key: String,
+    value: String
+}
+struct SecFile {
+    name: String,
+    content: String,
+    updated_at: Int
+}
+struct SecSecret {
+    key: String,
+    value: String,
+    tag: String,
+    version: Int,
+    created_at: Int,
+    expires_at: Int,
+    access_count: Int,
+    last_access: Int
+}
+struct SecVault {
+    salt: String,
+    settings: List<SecSetting>,
+    files: List<SecFile>,
+    secrets: List<SecSecret>,
+    unlocked: Bool,
+    last_activity: Int,
+    unlock_failures: Int,
+    lockout_until: Int,
+    lockout_count: Int
+}
+
+// `salt` is a per-vault random string supplied by the adapter
+// (from the OS CSPRNG); it scopes the integrity tags to this
+// vault. It is not a key and not secret.
+fn sec_vault_new(salt: &String) -> SecVault {
+    return SecVault {
+        salt: sec_copy(salt),
+        settings: [],
+        files: [],
+        secrets: [],
+        unlocked: false,
+        last_activity: 0,
+        unlock_failures: 0,
+        lockout_until: 0,
+        lockout_count: 0
+    };
+}
+fn sec_tag(vault: &SecVault, key: &String,
+           value: &String) -> String {
+    let material = vault.salt + ":" + key + ":" + value;
+    return sha256_hex(&material);
+}
+
+// ---- lock state ----
+
+fn sec_is_unlocked(vault: &SecVault, now: Int) -> Bool {
+    return vault.unlocked
+        && now - vault.last_activity <= SEC_UNLOCK_IDLE_SECONDS;
+}
+// Adapter reports the OS unlock verdict. `verified` true opens
+// the vault; false counts toward escalating lockout. During
+// lockout even a verified verdict is refused until it passes
+// (the adapter should not have prompted, but defence in depth).
+fn sec_unlock(vault: &mut SecVault, verified: Bool,
+               now: Int) -> Int {
+    if now < vault.lockout_until {
+        return SEC_ERR_LOCKOUT;
+    }
+    if !verified {
+        vault.unlock_failures = vault.unlock_failures + 1;
+        if vault.unlock_failures >= SEC_MAX_UNLOCK_FAILURES {
+            vault.lockout_count = vault.lockout_count + 1;
+            var delay = 60;
+            var i = 1;
+            while i < vault.lockout_count {
+                delay = delay * 2;
+                if delay > 1800 {
+                    delay = 1800;
+                }
+                i = i + 1;
+            }
+            vault.lockout_until = now + delay;
+            vault.unlock_failures = 0;
+            vault.unlocked = false;
+            return SEC_ERR_LOCKOUT;
+        }
+        return SEC_ERR_LOCKED;
+    }
+    vault.unlocked = true;
+    vault.last_activity = now;
+    vault.unlock_failures = 0;
+    return SEC_OK;
+}
+fn sec_lock(vault: &mut SecVault) -> Unit {
+    vault.unlocked = false;
+}
+fn sec_lockout_remaining(vault: &SecVault, now: Int) -> Int {
+    if now >= vault.lockout_until {
+        return 0;
+    }
+    return vault.lockout_until - now;
+}
+// Gate for secret operations: enforces idle auto-lock.
+fn sec_require_unlocked(vault: &mut SecVault,
+                        now: Int) -> Int {
+    if !vault.unlocked {
+        return SEC_ERR_LOCKED;
+    }
+    if now - vault.last_activity > SEC_UNLOCK_IDLE_SECONDS {
+        vault.unlocked = false;
+        return SEC_ERR_LOCKED;
+    }
+    vault.last_activity = now;
+    return SEC_OK;
+}
+
+// ---- settings compartment (plain, non-secret) ----
+
+fn sec_setting_index(vault: &SecVault, key: &String) -> Int {
+    var i = 0;
+    while i < vault.settings.len() {
+        if vault.settings[i].key == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn sec_settings_put(vault: &mut SecVault, key: &String,
+                    value: &String) -> Int {
+    if !sec_key_valid(key) {
+        return SEC_ERR_BAD_KEY;
+    }
+    if sec_key_looks_sensitive(key) {
+        return SEC_ERR_USE_SECRETS;
+    }
+    if value.len() > SEC_MAX_SETTINGS_VALUE {
+        return SEC_ERR_TOO_BIG;
+    }
+    let at = sec_setting_index(vault, key);
+    if at >= 0 {
+        vault.settings[at].value = sec_copy(value);
+        return SEC_OK;
+    }
+    if vault.settings.len() >= SEC_MAX_ENTRIES {
+        return SEC_ERR_TOO_BIG;
+    }
+    vault.settings.push(SecSetting {
+        key: sec_copy(key),
+        value: sec_copy(value)
+    });
+    return SEC_OK;
+}
+fn sec_settings_get(vault: &SecVault,
+                    key: &String) -> Option<String> {
+    let at = sec_setting_index(vault, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(sec_copy(&vault.settings[at].value));
+}
+fn sec_settings_delete(vault: &mut SecVault,
+                       key: &String) -> Bool {
+    let at = sec_setting_index(vault, key);
+    if at < 0 {
+        return false;
+    }
+    var kept: List<SecSetting> = [];
+    var i = 0;
+    while i < vault.settings.len() {
+        if i != at {
+            kept.push(SecSetting {
+                key: sec_copy(&vault.settings[i].key),
+                value: sec_copy(&vault.settings[i].value)
+            });
+        }
+        i = i + 1;
+    }
+    vault.settings = kept;
+    return true;
+}
+fn sec_settings_keys(vault: &SecVault) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < vault.settings.len() {
+        out.push(sec_copy(&vault.settings[i].key));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- files compartment (private, not secret) ----
+
+fn sec_file_index(vault: &SecVault, name: &String) -> Int {
+    var i = 0;
+    while i < vault.files.len() {
+        if vault.files[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn sec_files_put(vault: &mut SecVault, name: &String,
+                 content: &String, now: Int) -> Int {
+    if !sec_key_valid(name) {
+        return SEC_ERR_BAD_KEY;
+    }
+    if content.len() > SEC_MAX_FILE_BYTES {
+        return SEC_ERR_TOO_BIG;
+    }
+    let at = sec_file_index(vault, name);
+    if at >= 0 {
+        vault.files[at].content = sec_copy(content);
+        vault.files[at].updated_at = now;
+        return SEC_OK;
+    }
+    if vault.files.len() >= SEC_MAX_ENTRIES {
+        return SEC_ERR_TOO_BIG;
+    }
+    vault.files.push(SecFile {
+        name: sec_copy(name),
+        content: sec_copy(content),
+        updated_at: now
+    });
+    return SEC_OK;
+}
+fn sec_files_get(vault: &SecVault,
+                 name: &String) -> Option<String> {
+    let at = sec_file_index(vault, name);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(sec_copy(&vault.files[at].content));
+}
+fn sec_files_delete(vault: &mut SecVault,
+                    name: &String) -> Bool {
+    let at = sec_file_index(vault, name);
+    if at < 0 {
+        return false;
+    }
+    var kept: List<SecFile> = [];
+    var i = 0;
+    while i < vault.files.len() {
+        if i != at {
+            kept.push(SecFile {
+                name: sec_copy(&vault.files[i].name),
+                content: sec_copy(&vault.files[i].content),
+                updated_at: vault.files[i].updated_at
+            });
+        }
+        i = i + 1;
+    }
+    vault.files = kept;
+    return true;
+}
+fn sec_files_list(vault: &SecVault) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < vault.files.len() {
+        out.push(sec_copy(&vault.files[i].name));
+        i = i + 1;
+    }
+    return out;
+}
+fn sec_files_total_bytes(vault: &SecVault) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < vault.files.len() {
+        total = total + vault.files[i].content.len();
+        i = i + 1;
+    }
+    return total;
+}
+
+// ---- secrets compartment (gated) ----
+
+fn sec_secret_index(vault: &SecVault, key: &String) -> Int {
+    var i = 0;
+    while i < vault.secrets.len() {
+        if vault.secrets[i].key == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Store/rotate a secret. expires_at 0 = never expires; a past
+// expiry is refused. Rotating bumps the version and re-tags.
+fn sec_secret_put(vault: &mut SecVault, key: &String,
+                  value: &String, now: Int,
+                  expires_at: Int) -> Int {
+    let gate = sec_require_unlocked(vault, now);
+    if gate != SEC_OK {
+        return gate;
+    }
+    if !sec_key_valid(key) {
+        return SEC_ERR_BAD_KEY;
+    }
+    if value.len() == 0 {
+        return SEC_ERR_BAD_INPUT;
+    }
+    if value.len() > SEC_MAX_SECRET_BYTES {
+        return SEC_ERR_TOO_BIG;
+    }
+    if expires_at != 0 && expires_at <= now {
+        return SEC_ERR_EXPIRED;
+    }
+    let tag = sec_tag(vault, key, value);
+    let at = sec_secret_index(vault, key);
+    if at >= 0 {
+        vault.secrets[at].value = sec_copy(value);
+        vault.secrets[at].tag = sec_copy(&tag);
+        vault.secrets[at].version
+            = vault.secrets[at].version + 1;
+        vault.secrets[at].expires_at = expires_at;
+        return SEC_OK;
+    }
+    if vault.secrets.len() >= SEC_MAX_ENTRIES {
+        return SEC_ERR_TOO_BIG;
+    }
+    vault.secrets.push(SecSecret {
+        key: sec_copy(key),
+        value: sec_copy(value),
+        tag: tag,
+        version: 1,
+        created_at: now,
+        expires_at: expires_at,
+        access_count: 0,
+        last_access: 0
+    });
+    return SEC_OK;
+}
+struct SecSecretResult {
+    ok: Bool,
+    error: Int,
+    value: String
+}
+// Read a secret. Expired secrets are purged and reported as
+// expired (not "not found" -- the caller should re-provision).
+// An integrity-tag mismatch refuses the read: corrupted secret
+// material is never handed back as if it were good.
+fn sec_secret_get(vault: &mut SecVault, key: &String,
+                  now: Int) -> SecSecretResult {
+    let gate = sec_require_unlocked(vault, now);
+    if gate != SEC_OK {
+        return SecSecretResult {
+            ok: false, error: gate, value: ""
+        };
+    }
+    let at = sec_secret_index(vault, key);
+    if at < 0 {
+        return SecSecretResult {
+            ok: false, error: SEC_ERR_NOT_FOUND, value: ""
+        };
+    }
+    let expires = vault.secrets[at].expires_at;
+    if expires != 0 && now >= expires {
+        sec_secret_remove_at(vault, at);
+        return SecSecretResult {
+            ok: false, error: SEC_ERR_EXPIRED, value: ""
+        };
+    }
+    let value = sec_copy(&vault.secrets[at].value);
+    let stored_tag = sec_copy(&vault.secrets[at].tag);
+    let expected = sec_tag(vault, key, &value);
+    if !sec_tags_equal(&stored_tag, &expected) {
+        return SecSecretResult {
+            ok: false, error: SEC_ERR_INTEGRITY, value: ""
+        };
+    }
+    vault.secrets[at].access_count
+        = vault.secrets[at].access_count + 1;
+    vault.secrets[at].last_access = now;
+    return SecSecretResult {
+        ok: true, error: SEC_OK, value: value
+    };
+}
+fn sec_secret_remove_at(vault: &mut SecVault,
+                        at: Int) -> Unit {
+    var kept: List<SecSecret> = [];
+    var i = 0;
+    while i < vault.secrets.len() {
+        if i != at {
+            let s = &vault.secrets[i];
+            kept.push(SecSecret {
+                key: sec_copy(&s.key),
+                value: sec_copy(&s.value),
+                tag: sec_copy(&s.tag),
+                version: s.version,
+                created_at: s.created_at,
+                expires_at: s.expires_at,
+                access_count: s.access_count,
+                last_access: s.last_access
+            });
+        }
+        i = i + 1;
+    }
+    vault.secrets = kept;
+}
+fn sec_secret_delete(vault: &mut SecVault, key: &String,
+                     now: Int) -> Int {
+    let gate = sec_require_unlocked(vault, now);
+    if gate != SEC_OK {
+        return gate;
+    }
+    let at = sec_secret_index(vault, key);
+    if at < 0 {
+        return SEC_ERR_NOT_FOUND;
+    }
+    sec_secret_remove_at(vault, at);
+    return SEC_OK;
+}
+// Names only, never values. Requires unlock: even the list of
+// what secrets exist is gated.
+fn sec_secret_names(vault: &mut SecVault,
+                    now: Int) -> List<String> {
+    if sec_require_unlocked(vault, now) != SEC_OK {
+        var empty: List<String> = [];
+        return empty;
+    }
+    var out: List<String> = [];
+    var i = 0;
+    while i < vault.secrets.len() {
+        out.push(sec_copy(&vault.secrets[i].key));
+        i = i + 1;
+    }
+    return out;
+}
+fn sec_secret_version(vault: &SecVault, key: &String) -> Int {
+    let at = sec_secret_index(vault, key);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return vault.secrets[at].version;
+}
+// Purge every expired secret; returns how many. Runs locked or
+// unlocked (housekeeping must not need the user present).
+fn sec_purge_expired(vault: &mut SecVault, now: Int) -> Int {
+    var kept: List<SecSecret> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < vault.secrets.len() {
+        let s = &vault.secrets[i];
+        if s.expires_at != 0 && now >= s.expires_at {
+            dropped = dropped + 1;
+        } else {
+            kept.push(SecSecret {
+                key: sec_copy(&s.key),
+                value: sec_copy(&s.value),
+                tag: sec_copy(&s.tag),
+                version: s.version,
+                created_at: s.created_at,
+                expires_at: s.expires_at,
+                access_count: s.access_count,
+                last_access: s.last_access
+            });
+        }
+        i = i + 1;
+    }
+    vault.secrets = kept;
+    return dropped;
+}
+// Test/diagnostic hook: simulate storage corruption of one
+// secret's value so integrity refusal can be proven. This is
+// deliberately named as corruption -- there is no legitimate
+// caller.
+fn sec_simulate_corruption(vault: &mut SecVault,
+                           key: &String) -> Bool {
+    let at = sec_secret_index(vault, key);
+    if at < 0 {
+        return false;
+    }
+    vault.secrets[at].value
+        = vault.secrets[at].value + "x";
+    return true;
+}
+
+// ---- diagnostics (redacted) ----
+
+// Human-readable state with secret values ALWAYS redacted and
+// settings values redacted when the key looks sensitive (they
+// should not exist -- settings_put refuses them -- but a
+// snapshot import could carry one, so diagnostics stay safe).
+fn sec_diagnostics(vault: &SecVault, now: Int) -> String {
+    var out = "vault: ";
+    if sec_is_unlocked(vault, now) {
+        out += "unlocked\n";
+    } else {
+        out += "locked\n";
+    }
+    out += "settings: " + to_string(vault.settings.len())
+        + "\n";
+    var i = 0;
+    while i < vault.settings.len() {
+        let s = &vault.settings[i];
+        out += "  " + &s.key + "=";
+        if sec_key_looks_sensitive(&s.key) {
+            out += "[redacted]";
+        } else {
+            out += &s.value;
+        }
+        out += "\n";
+        i = i + 1;
+    }
+    out += "files: " + to_string(vault.files.len()) + " ("
+        + to_string(sec_files_total_bytes(vault))
+        + " bytes)\n";
+    var j = 0;
+    while j < vault.files.len() {
+        out += "  " + vault.files[j].name + " ("
+            + to_string(vault.files[j].content.len())
+            + " bytes)\n";
+        j = j + 1;
+    }
+    out += "secrets: " + to_string(vault.secrets.len())
+        + "\n";
+    var k = 0;
+    while k < vault.secrets.len() {
+        let s = &vault.secrets[k];
+        out += "  " + s.key + "=[redacted] v"
+            + to_string(s.version);
+        if s.expires_at != 0 {
+            out += " expires=" + to_string(s.expires_at);
+        }
+        out += "\n";
+        k = k + 1;
+    }
+    return out;
+}
+
+// ---- snapshot (settings + files only, never secrets) ----
+//
+// Format, one entry per line, base64 payloads:
+//   YEVSEC1
+//   S <b64 key> <b64 value>
+//   F <b64 name> <b64 content>
+//   END <sha256 hex of every byte before this line>
+// A tampered or truncated snapshot is rejected whole and the
+// vault is left untouched.
+
+fn sec_snapshot_export(vault: &SecVault) -> String {
+    var out = "YEVSEC1\n";
+    var i = 0;
+    while i < vault.settings.len() {
+        out += "S " + base64_encode(&vault.settings[i].key)
+            + " " + base64_encode(&vault.settings[i].value)
+            + "\n";
+        i = i + 1;
+    }
+    var j = 0;
+    while j < vault.files.len() {
+        out += "F " + base64_encode(&vault.files[j].name)
+            + " " + base64_encode(&vault.files[j].content)
+            + "\n";
+        j = j + 1;
+    }
+    let checksum = sha256_hex(&out);
+    out += "END " + checksum + "\n";
+    return out;
+}
+fn sec_split_lines(s: &String) -> List<String> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 10 {
+            lines.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < s.len() {
+        lines.push(s.slice(start, s.len()));
+    }
+    return lines;
+}
+fn sec_split_spaces(s: &String) -> List<String> {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 32 {
+            parts.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    parts.push(s.slice(start, s.len()));
+    return parts;
+}
+// Import replaces settings and files wholesale; secrets are
+// untouched (they are not in the format). Returns SEC_OK or an
+// error; on any error the vault is unchanged.
+fn sec_snapshot_import(vault: &mut SecVault,
+                       snapshot: &String,
+                       now: Int) -> Int {
+    let lines = sec_split_lines(snapshot);
+    if lines.len() < 2 || lines[0] != "YEVSEC1" {
+        return SEC_ERR_TAMPERED_SNAPSHOT;
+    }
+    let last = &lines[lines.len() - 1];
+    if last.len() < 5 || last.slice(0, 4) != "END " {
+        return SEC_ERR_TAMPERED_SNAPSHOT;
+    }
+    // Rebuild the checksummed prefix exactly as exported.
+    var prefix = "";
+    var p = 0;
+    while p < lines.len() - 1 {
+        prefix += &lines[p];
+        prefix += "\n";
+        p = p + 1;
+    }
+    let want = last.slice(4, last.len());
+    let got = sha256_hex(&prefix);
+    if !sec_tags_equal(&want, &got) {
+        return SEC_ERR_TAMPERED_SNAPSHOT;
+    }
+    var new_settings: List<SecSetting> = [];
+    var new_files: List<SecFile> = [];
+    var i = 1;
+    while i < lines.len() - 1 {
+        let parts = sec_split_spaces(&lines[i]);
+        if parts.len() != 3 {
+            return SEC_ERR_TAMPERED_SNAPSHOT;
+        }
+        let key_opt = base64_decode(&parts[1]);
+        let value_opt = base64_decode(&parts[2]);
+        var key = "";
+        var value = "";
+        var decoded = true;
+        match key_opt {
+            Some(v) => {
+                key = v;
+            },
+            None => {
+                decoded = false;
+            }
+        };
+        match value_opt {
+            Some(v) => {
+                value = v;
+            },
+            None => {
+                decoded = false;
+            }
+        };
+        if !decoded || !sec_key_valid(&key) {
+            return SEC_ERR_TAMPERED_SNAPSHOT;
+        }
+        if parts[0] == "S" {
+            if value.len() > SEC_MAX_SETTINGS_VALUE {
+                return SEC_ERR_TAMPERED_SNAPSHOT;
+            }
+            new_settings.push(SecSetting {
+                key: key,
+                value: value
+            });
+        } else if parts[0] == "F" {
+            if value.len() > SEC_MAX_FILE_BYTES {
+                return SEC_ERR_TAMPERED_SNAPSHOT;
+            }
+            new_files.push(SecFile {
+                name: key,
+                content: value,
+                updated_at: now
+            });
+        } else {
+            return SEC_ERR_TAMPERED_SNAPSHOT;
+        }
+        i = i + 1;
+    }
+    if new_settings.len() > SEC_MAX_ENTRIES
+        || new_files.len() > SEC_MAX_ENTRIES {
+        return SEC_ERR_TAMPERED_SNAPSHOT;
+    }
+    vault.settings = new_settings;
+    vault.files = new_files;
+    return SEC_OK;
+}
+fn sec_error_name(code: Int) -> String {
+    if code == SEC_OK {
+        return "ok";
+    }
+    if code == SEC_ERR_BAD_KEY {
+        return "bad-key";
+    }
+    if code == SEC_ERR_LOCKED {
+        return "locked";
+    }
+    if code == SEC_ERR_NOT_FOUND {
+        return "not-found";
+    }
+    if code == SEC_ERR_EXPIRED {
+        return "expired";
+    }
+    if code == SEC_ERR_INTEGRITY {
+        return "integrity";
+    }
+    if code == SEC_ERR_TOO_BIG {
+        return "too-big";
+    }
+    if code == SEC_ERR_USE_SECRETS {
+        return "use-secrets-compartment";
+    }
+    if code == SEC_ERR_LOCKOUT {
+        return "lockout";
+    }
+    if code == SEC_ERR_BAD_INPUT {
+        return "bad-input";
+    }
+    if code == SEC_ERR_TAMPERED_SNAPSHOT {
+        return "tampered-snapshot";
+    }
+    return "invalid";
+}

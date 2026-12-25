@@ -1,0 +1,404 @@
+// YEV contracts engine (written in YEV): design-by-contract --
+// preconditions, postconditions, invariants and ranges, with an
+// explicit report of what was NOT proven.
+//
+// Honest scope: a clause is proven only when it was actually
+// checked and passed. Declaring a clause proves nothing, and an
+// empty contract is not "proven" either (vacuous truth would hide
+// exactly the obligations this file exists to surface). Checking
+// is runtime checking of the conditions supplied; there is no
+// static prover here and no claim that a checked clause holds
+// for inputs that were never run. A failed clause is recorded
+// and reported; nothing aborts the process, so the caller decides
+// whether a violation is fatal (contract_guard refuses to run
+// the body when a precondition fails, which is the one place
+// this layer enforces rather than reports).
+
+const CONTRACT_PRE: Int = 1;
+const CONTRACT_POST: Int = 2;
+const CONTRACT_INVARIANT: Int = 3;
+const CONTRACT_RANGE: Int = 4;
+
+fn contract_kind_name(kind: Int) -> String {
+    if kind == CONTRACT_PRE {
+        return "pre";
+    }
+    if kind == CONTRACT_POST {
+        return "post";
+    }
+    if kind == CONTRACT_INVARIANT {
+        return "invariant";
+    }
+    if kind == CONTRACT_RANGE {
+        return "range";
+    }
+    return "unknown";
+}
+
+fn contract_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn contract_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+struct ContractClause {
+    name: String,
+    kind: Int,
+    declared: Bool,
+    checked: Bool,
+    passed: Bool,
+    check_count: Int,
+    fail_count: Int,
+    detail: String
+}
+struct Contract {
+    name: String,
+    clauses: List<ContractClause>,
+    rejected_declarations: Int
+}
+
+fn contract_new(name: &String) -> Contract {
+    var stored = contract_copy(name);
+    if contract_is_blank(name) {
+        stored = "unnamed";
+    }
+    return Contract {
+        name: stored, clauses: [], rejected_declarations: 0
+    };
+}
+fn contract_clause_index(c: &Contract, name: &String) -> Int {
+    var i = 0;
+    while i < c.clauses.len() {
+        if c.clauses[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn contract_kind_valid(kind: Int) -> Bool {
+    return kind >= CONTRACT_PRE && kind <= CONTRACT_RANGE;
+}
+// Declare an obligation without checking it yet. Duplicate names,
+// blank names and unknown kinds are refused and counted.
+fn contract_declare(c: &mut Contract, name: &String,
+                    kind: Int) -> Bool {
+    if contract_is_blank(name) || !contract_kind_valid(kind)
+        || contract_clause_index(c, name) >= 0 {
+        c.rejected_declarations = c.rejected_declarations + 1;
+        return false;
+    }
+    c.clauses.push(ContractClause {
+        name: contract_copy(name), kind: kind, declared: true,
+        checked: false, passed: false, check_count: 0,
+        fail_count: 0, detail: ""
+    });
+    return true;
+}
+// Record one check of a clause, declaring it first if needed.
+// Re-checking a clause keeps the history: a clause that failed
+// once and later passes is checked and currently passing, but
+// fail_count remembers the failure and contract_is_proven stays
+// false until contract_reset_clause is used deliberately.
+fn contract_record(c: &mut Contract, name: &String, kind: Int,
+                   condition: Bool, detail: &String) -> Bool {
+    var at = contract_clause_index(c, name);
+    if at < 0 {
+        if !contract_declare(c, name, kind) {
+            return false;
+        }
+        at = c.clauses.len() - 1;
+    } else if c.clauses[at].kind != kind {
+        // Same name, different kind: a specification bug, refused
+        // rather than silently reclassified.
+        c.rejected_declarations = c.rejected_declarations + 1;
+        return false;
+    }
+    c.clauses[at].checked = true;
+    c.clauses[at].passed = condition;
+    c.clauses[at].check_count = c.clauses[at].check_count + 1;
+    if !condition {
+        c.clauses[at].fail_count = c.clauses[at].fail_count + 1;
+    }
+    c.clauses[at].detail = contract_copy(detail);
+    return condition;
+}
+fn contract_require(c: &mut Contract, name: &String,
+                    condition: Bool) -> Bool {
+    return contract_record(c, name, CONTRACT_PRE, condition, &"");
+}
+fn contract_ensure(c: &mut Contract, name: &String,
+                   condition: Bool) -> Bool {
+    return contract_record(c, name, CONTRACT_POST, condition, &"");
+}
+fn contract_invariant(c: &mut Contract, name: &String,
+                      condition: Bool) -> Bool {
+    return contract_record(c, name, CONTRACT_INVARIANT, condition,
+                           &"");
+}
+fn contract_require_detail(c: &mut Contract, name: &String,
+                           condition: Bool,
+                           detail: &String) -> Bool {
+    return contract_record(c, name, CONTRACT_PRE, condition, detail);
+}
+// Closure form: the condition is evaluated here, once.
+fn contract_require_fn(c: &mut Contract, name: &String,
+                       condition: fn() -> Bool) -> Bool {
+    return contract_require(c, name, condition());
+}
+fn contract_invariant_fn(c: &mut Contract, name: &String,
+                         condition: fn() -> Bool) -> Bool {
+    return contract_invariant(c, name, condition());
+}
+
+// ---- ranges ----
+struct ContractRange {
+    lo: Int,
+    hi: Int,
+    valid: Bool
+}
+fn contract_range_new(lo: Int, hi: Int) -> ContractRange {
+    return ContractRange { lo: lo, hi: hi, valid: lo <= hi };
+}
+fn contract_range_contains(r: &ContractRange, value: Int) -> Bool {
+    return r.valid && r.lo <= r.hi && value >= r.lo && value <= r.hi;
+}
+// Width, or -1 when the range is invalid or the width would
+// overflow Int (hi - lo for near-full-range bounds).
+fn contract_range_width(r: &ContractRange) -> Int {
+    if !r.valid || r.lo > r.hi {
+        return 0 - 1;
+    }
+    if r.lo < 0 && r.hi > 9223372036854775807 + r.lo {
+        return 0 - 1;
+    }
+    return r.hi - r.lo;
+}
+// Clamp into the range; an invalid range returns the value
+// unchanged rather than inventing bounds.
+fn contract_range_clamp(r: &ContractRange, value: Int) -> Int {
+    if !r.valid || r.lo > r.hi {
+        return value;
+    }
+    if value < r.lo {
+        return r.lo;
+    }
+    if value > r.hi {
+        return r.hi;
+    }
+    return value;
+}
+fn contract_require_range(c: &mut Contract, name: &String,
+                          value: Int, lo: Int, hi: Int) -> Bool {
+    let range = contract_range_new(lo, hi);
+    let ok = contract_range_contains(&range, value);
+    var detail = "value=" + to_string(value)
+        + " range=[" + to_string(lo) + "," + to_string(hi) + "]";
+    if !range.valid {
+        detail += " (invalid range)";
+    }
+    return contract_record(c, name, CONTRACT_RANGE, ok, &detail);
+}
+// Float range; NaN never satisfies it.
+fn contract_require_range_float(c: &mut Contract, name: &String,
+                                value: Float, lo: Float,
+                                hi: Float) -> Bool {
+    let ok = lo <= hi && value == value && value >= lo
+        && value <= hi;
+    return contract_record(c, name, CONTRACT_RANGE, ok,
+                           &"float range");
+}
+fn contract_require_nonempty(c: &mut Contract, name: &String,
+                             s: &String) -> Bool {
+    return contract_record(c, name, CONTRACT_PRE,
+                           !contract_is_blank(s),
+                           &("len=" + to_string(s.len())));
+}
+fn contract_require_len_between(c: &mut Contract, name: &String,
+                                s: &String, lo: Int,
+                                hi: Int) -> Bool {
+    let ok = lo >= 0 && lo <= hi && s.len() >= lo && s.len() <= hi;
+    return contract_record(c, name, CONTRACT_RANGE, ok,
+                           &("len=" + to_string(s.len())));
+}
+
+// ---- accounting: proven / violated / unproven ----
+fn contract_clause_count(c: &Contract) -> Int {
+    return c.clauses.len();
+}
+fn contract_passed_count(c: &Contract) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < c.clauses.len() {
+        if c.clauses[i].checked && c.clauses[i].passed
+            && c.clauses[i].fail_count == 0 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Clauses whose latest check failed.
+fn contract_violated_count(c: &Contract) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < c.clauses.len() {
+        if c.clauses[i].checked && !c.clauses[i].passed {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Declared but never checked: the "not proven" set.
+fn contract_unproven_count(c: &Contract) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < c.clauses.len() {
+        if !c.clauses[i].checked {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn contract_unproven(c: &Contract) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < c.clauses.len() {
+        if !c.clauses[i].checked {
+            out.push(contract_kind_name(c.clauses[i].kind) + ":"
+                     + c.clauses[i].name);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn contract_violations(c: &Contract) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < c.clauses.len() {
+        if c.clauses[i].checked && !c.clauses[i].passed {
+            var line = contract_kind_name(c.clauses[i].kind) + ":"
+                + c.clauses[i].name;
+            if c.clauses[i].detail.len() > 0 {
+                line += " (" + c.clauses[i].detail + ")";
+            }
+            out.push(line);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Proven means: at least one clause, every clause checked, the
+// latest check of each passed, and none ever failed.
+fn contract_is_proven(c: &Contract) -> Bool {
+    if c.clauses.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < c.clauses.len() {
+        if !c.clauses[i].checked || !c.clauses[i].passed
+            || c.clauses[i].fail_count > 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Deliberately forget a clause's check history (e.g. after fixing
+// the cause and wanting a clean re-proof). The clause returns to
+// unproven; it does not become proven by being reset.
+fn contract_reset_clause(c: &mut Contract, name: &String) -> Bool {
+    let at = contract_clause_index(c, name);
+    if at < 0 {
+        return false;
+    }
+    c.clauses[at].checked = false;
+    c.clauses[at].passed = false;
+    c.clauses[at].check_count = 0;
+    c.clauses[at].fail_count = 0;
+    c.clauses[at].detail = "";
+    return true;
+}
+fn contract_clause_state(c: &Contract, name: &String) -> String {
+    let at = contract_clause_index(c, name);
+    if at < 0 {
+        return "undeclared";
+    }
+    if !c.clauses[at].checked {
+        return "unproven";
+    }
+    if !c.clauses[at].passed {
+        return "violated";
+    }
+    if c.clauses[at].fail_count > 0 {
+        return "passed-after-failure";
+    }
+    return "proven";
+}
+// Multi-line report naming every clause and its state, so what
+// is unproven or violated is visible, not summarised away.
+fn contract_report(c: &Contract) -> String {
+    var out = "contract " + c.name + ": clauses="
+        + to_string(c.clauses.len())
+        + " proven=" + to_string(contract_passed_count(c))
+        + " violated=" + to_string(contract_violated_count(c))
+        + " unproven=" + to_string(contract_unproven_count(c));
+    var i = 0;
+    while i < c.clauses.len() {
+        out += "\n  " + contract_kind_name(c.clauses[i].kind)
+            + " " + c.clauses[i].name + ": "
+            + contract_clause_state(c, &c.clauses[i].name);
+        if c.clauses[i].detail.len() > 0 {
+            out += " (" + c.clauses[i].detail + ")";
+        }
+        i = i + 1;
+    }
+    if c.clauses.len() == 0 {
+        out += "\n  (no clauses declared: nothing is proven)";
+    }
+    return out;
+}
+
+// ---- guarded execution ----
+// Runs body only when the precondition holds, then checks the
+// postcondition against the result. A failed precondition means
+// body never ran (ran=false); the postcondition is then left
+// unproven rather than marked passed or failed.
+struct ContractGuardResult {
+    ran: Bool,
+    value: Int,
+    pre_ok: Bool,
+    post_ok: Bool
+}
+fn contract_guard(c: &mut Contract, pre_name: &String,
+                  pre: fn() -> Bool, body: fn() -> Int,
+                  post_name: &String,
+                  post: fn(Int) -> Bool) -> ContractGuardResult {
+    let pre_ok = contract_require_fn(c, pre_name, pre);
+    if !pre_ok {
+        // Declare the postcondition so the report shows it as
+        // unproven instead of forgetting it exists.
+        contract_declare(c, post_name, CONTRACT_POST);
+        return ContractGuardResult {
+            ran: false, value: 0, pre_ok: false, post_ok: false
+        };
+    }
+    let value = body();
+    let post_ok = contract_record(c, post_name, CONTRACT_POST,
+                                  post(value),
+                                  &("value=" + to_string(value)));
+    return ContractGuardResult {
+        ran: true, value: value, pre_ok: true, post_ok: post_ok
+    };
+}

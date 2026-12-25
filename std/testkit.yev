@@ -1,0 +1,378 @@
+// YEV testkit (written in YEV): a small test framework --
+// assertions, groups, skips, a report, and a deterministic
+// seeded generator for reproducible randomised cases.
+//
+// Honest scope: assertions record outcomes, they do not abort
+// the run, so one failure never hides the rest. There is no
+// test discovery, no parallelism, no mocking and no coverage:
+// a suite is code that calls assertions and then reports. An
+// empty suite is not green (exit code 1): "no tests ran" must
+// never look like success. The generator is a 31-bit LCG chosen
+// for reproducibility, not statistical quality or security;
+// the same seed always yields the same sequence on every run.
+
+const TESTKIT_RNG_MODULUS: Int = 2147483648;
+
+struct TestkitRng {
+    state: Int,
+    seed: Int,
+    draws: Int
+}
+// Seed is normalised into 1..2^31-1 (0 and negatives included),
+// so every seed gives a working, reproducible sequence.
+fn testkit_rng_new(seed: Int) -> TestkitRng {
+    var s = seed % TESTKIT_RNG_MODULUS;
+    if s < 0 {
+        s = s + TESTKIT_RNG_MODULUS;
+    }
+    if s == 0 {
+        s = 123456789;
+    }
+    return TestkitRng { state: s, seed: seed, draws: 0 };
+}
+fn testkit_rng_reseed(rng: &mut TestkitRng, seed: Int) -> Unit {
+    let fresh = testkit_rng_new(seed);
+    rng.state = fresh.state;
+    rng.seed = seed;
+    rng.draws = 0;
+}
+// Next value in 0..2^31-1. state*1103515245 stays below 2^62,
+// so no Int overflow abort is possible.
+fn testkit_rng_next(rng: &mut TestkitRng) -> Int {
+    rng.state = (rng.state * 1103515245 + 12345)
+        % TESTKIT_RNG_MODULUS;
+    rng.draws = rng.draws + 1;
+    return rng.state;
+}
+// Uniform in [lo, hi); hi <= lo returns lo. Rejection sampling
+// over 31-bit draws keeps it unbiased for widths up to 2^31;
+// wider ranges fall back to modulo of two draws (documented
+// slight bias, same trade-off as std/random).
+fn testkit_rng_range(rng: &mut TestkitRng, lo: Int, hi: Int) -> Int {
+    if hi <= lo {
+        return lo;
+    }
+    // Width without overflow: hi > lo, but hi - lo can still
+    // overflow for near-full-range bounds.
+    if lo < 0 && hi > 9223372036854775807 + lo {
+        return lo + testkit_rng_next(rng) % 1000000;
+    }
+    let width = hi - lo;
+    if width <= TESTKIT_RNG_MODULUS {
+        let limit = TESTKIT_RNG_MODULUS
+            - (TESTKIT_RNG_MODULUS % width);
+        var draw = testkit_rng_next(rng);
+        while draw >= limit {
+            draw = testkit_rng_next(rng);
+        }
+        return lo + draw % width;
+    }
+    let combined = testkit_rng_next(rng) * 2147483648
+        + testkit_rng_next(rng);
+    return lo + combined % width;
+}
+fn testkit_rng_range_inclusive(rng: &mut TestkitRng, lo: Int,
+                               hi: Int) -> Int {
+    if hi < lo {
+        return lo;
+    }
+    if hi == 9223372036854775807 {
+        return testkit_rng_range(rng, lo, hi);
+    }
+    return testkit_rng_range(rng, lo, hi + 1);
+}
+// Float in [0.0, 1.0).
+fn testkit_rng_float01(rng: &mut TestkitRng) -> Float {
+    return toFloat(testkit_rng_next(rng)) / 2147483648.0;
+}
+fn testkit_rng_bool(rng: &mut TestkitRng) -> Bool {
+    return testkit_rng_next(rng) % 2 == 1;
+}
+fn testkit_rng_shuffle_ints(rng: &mut TestkitRng,
+                            xs: &mut List<Int>) -> Unit {
+    var i = xs.len() - 1;
+    while i > 0 {
+        let j = testkit_rng_range(rng, 0, i + 1);
+        let tmp = xs[i];
+        xs[i] = xs[j];
+        xs[j] = tmp;
+        i = i - 1;
+    }
+}
+fn testkit_rng_pick_int(rng: &mut TestkitRng,
+                        xs: &List<Int>) -> Option<Int> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(xs[testkit_rng_range(rng, 0, xs.len())]);
+}
+// Random string over `alphabet`; empty alphabet or len <= 0
+// gives "".
+fn testkit_rng_string(rng: &mut TestkitRng, len: Int,
+                      alphabet: &String) -> String {
+    if len <= 0 || alphabet.len() == 0 {
+        return "";
+    }
+    var out = "";
+    var i = 0;
+    while i < len {
+        let at = testkit_rng_range(rng, 0, alphabet.len());
+        out += alphabet.slice(at, at + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- suite ----
+struct TestkitSuite {
+    name: String,
+    passed: Int,
+    failed: Int,
+    skipped: Int,
+    current_group: String,
+    groups: List<String>,
+    failures: List<String>,
+    skips: List<String>,
+    rng: TestkitRng
+}
+fn testkit_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn testkit_suite_new(name: &String, seed: Int) -> TestkitSuite {
+    var stored = testkit_copy(name);
+    if name.len() == 0 {
+        stored = "unnamed";
+    }
+    return TestkitSuite {
+        name: stored, passed: 0, failed: 0, skipped: 0,
+        current_group: "", groups: [], failures: [], skips: [],
+        rng: testkit_rng_new(seed)
+    };
+}
+// Start (or re-enter) a named group; later assertion names are
+// reported as "group/name". Empty group name returns to top level.
+fn testkit_group(suite: &mut TestkitSuite, name: &String) -> Unit {
+    suite.current_group = testkit_copy(name);
+    if name.len() == 0 {
+        return;
+    }
+    var i = 0;
+    var seen = false;
+    while i < suite.groups.len() {
+        if suite.groups[i] == name {
+            seen = true;
+        }
+        i = i + 1;
+    }
+    if !seen {
+        suite.groups.push(testkit_copy(name));
+    }
+}
+fn testkit_qualified(suite: &TestkitSuite, name: &String) -> String {
+    if suite.current_group.len() == 0 {
+        return testkit_copy(name);
+    }
+    return suite.current_group + "/" + name;
+}
+fn testkit_record(suite: &mut TestkitSuite, name: &String,
+                  ok: Bool, detail: &String) -> Bool {
+    if ok {
+        suite.passed = suite.passed + 1;
+    } else {
+        suite.failed = suite.failed + 1;
+        var line = testkit_qualified(suite, name);
+        if detail.len() > 0 {
+            line += " (" + detail + ")";
+        }
+        suite.failures.push(line);
+    }
+    return ok;
+}
+fn testkit_assert(suite: &mut TestkitSuite, name: &String,
+                   condition: Bool) -> Bool {
+    return testkit_record(suite, name, condition, &"");
+}
+fn testkit_assert_true(suite: &mut TestkitSuite, name: &String,
+                        condition: Bool) -> Bool {
+    return testkit_assert(suite, name, condition);
+}
+fn testkit_assert_false(suite: &mut TestkitSuite, name: &String,
+                         condition: Bool) -> Bool {
+    return testkit_assert(suite, name, !condition);
+}
+fn testkit_assert_eq_int(suite: &mut TestkitSuite, name: &String,
+                         got: Int, want: Int) -> Bool {
+    return testkit_record(suite, name, got == want,
+                          &("got " + to_string(got)
+                            + " want " + to_string(want)));
+}
+fn testkit_assert_ne_int(suite: &mut TestkitSuite, name: &String,
+                         got: Int, unwanted: Int) -> Bool {
+    return testkit_record(suite, name, got != unwanted,
+                          &("got " + to_string(got)));
+}
+fn testkit_assert_eq_string(suite: &mut TestkitSuite,
+                            name: &String, got: &String,
+                            want: &String) -> Bool {
+    return testkit_record(suite, name, got == want,
+                          &("got \"" + got + "\" want \""
+                            + want + "\""));
+}
+fn testkit_contains(s: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= s.len() {
+        var j = 0;
+        var same = true;
+        while j < needle.len() {
+            if s.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn testkit_assert_contains(suite: &mut TestkitSuite,
+                           name: &String, haystack: &String,
+                           needle: &String) -> Bool {
+    return testkit_record(suite, name,
+                          testkit_contains(haystack, needle),
+                          &("missing \"" + needle + "\""));
+}
+fn testkit_abs_float(x: Float) -> Float {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+// Near-equality with an explicit tolerance. NaN on either side
+// or a negative tolerance always fails.
+fn testkit_assert_near(suite: &mut TestkitSuite, name: &String,
+                       got: Float, want: Float,
+                       tolerance: Float) -> Bool {
+    let ok = tolerance >= 0.0 && got == got && want == want
+        && testkit_abs_float(got - want) <= tolerance;
+    return testkit_record(suite, name, ok, &"float mismatch");
+}
+fn testkit_assert_in_range(suite: &mut TestkitSuite,
+                           name: &String, value: Int, lo: Int,
+                           hi: Int) -> Bool {
+    return testkit_record(suite, name,
+                          lo <= hi && value >= lo && value <= hi,
+                          &("value " + to_string(value)));
+}
+fn testkit_assert_list_int_eq(suite: &mut TestkitSuite,
+                              name: &String, got: &List<Int>,
+                              want: &List<Int>) -> Bool {
+    var ok = got.len() == want.len();
+    var i = 0;
+    while ok && i < got.len() {
+        if got[i] != want[i] {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return testkit_record(suite, name, ok,
+                          &("len got " + to_string(got.len())
+                            + " want " + to_string(want.len())));
+}
+fn testkit_skip(suite: &mut TestkitSuite, name: &String,
+                reason: &String) -> Unit {
+    suite.skipped = suite.skipped + 1;
+    var line = testkit_qualified(suite, name);
+    if reason.len() > 0 {
+        line += " (" + reason + ")";
+    }
+    suite.skips.push(line);
+}
+// Deterministic property check: `count` values drawn from
+// [lo, hi) with the suite seed must all satisfy the predicate.
+// The first counterexample is reported with its value and case
+// index. count <= 0 or an empty range is a failure, not a pass.
+fn testkit_for_all_int(suite: &mut TestkitSuite, name: &String,
+                       count: Int, lo: Int, hi: Int,
+                       predicate: fn(Int) -> Bool) -> Bool {
+    if count <= 0 || hi <= lo {
+        return testkit_record(suite, name, false,
+                              &"no cases generated");
+    }
+    var i = 0;
+    while i < count {
+        let value = testkit_rng_range(&mut suite.rng, lo, hi);
+        if !predicate(value) {
+            return testkit_record(
+                suite, name, false,
+                &("counterexample " + to_string(value)
+                  + " at case " + to_string(i)
+                  + " seed " + to_string(suite.rng.seed)));
+        }
+        i = i + 1;
+    }
+    return testkit_record(suite, name, true, &"");
+}
+// Suite-seeded draws, for cases built by hand.
+fn testkit_next_int(suite: &mut TestkitSuite, lo: Int,
+                    hi: Int) -> Int {
+    return testkit_rng_range(&mut suite.rng, lo, hi);
+}
+fn testkit_total(suite: &TestkitSuite) -> Int {
+    return suite.passed + suite.failed + suite.skipped;
+}
+// Green means at least one assertion ran and none failed.
+// Skips alone are not green.
+fn testkit_is_green(suite: &TestkitSuite) -> Bool {
+    return suite.passed > 0 && suite.failed == 0;
+}
+fn testkit_exit_code(suite: &TestkitSuite) -> Int {
+    if testkit_is_green(suite) {
+        return 0;
+    }
+    return 1;
+}
+// Pass rate per-mille over assertions that ran (skips excluded);
+// -1 when nothing ran.
+fn testkit_pass_rate_milli(suite: &TestkitSuite) -> Int {
+    let ran = suite.passed + suite.failed;
+    if ran == 0 {
+        return 0 - 1;
+    }
+    return suite.passed * 1000 / ran;
+}
+fn testkit_report(suite: &TestkitSuite) -> String {
+    var out = "suite " + suite.name + ": passed="
+        + to_string(suite.passed)
+        + " failed=" + to_string(suite.failed)
+        + " skipped=" + to_string(suite.skipped)
+        + " groups=" + to_string(suite.groups.len())
+        + " seed=" + to_string(suite.rng.seed);
+    var i = 0;
+    while i < suite.failures.len() {
+        out += "\n  FAIL " + suite.failures[i];
+        i = i + 1;
+    }
+    i = 0;
+    while i < suite.skips.len() {
+        out += "\n  SKIP " + suite.skips[i];
+        i = i + 1;
+    }
+    if testkit_is_green(suite) {
+        out += "\n  RESULT: PASS";
+    } else if suite.passed + suite.failed == 0 {
+        out += "\n  RESULT: NO TESTS RAN";
+    } else {
+        out += "\n  RESULT: FAIL";
+    }
+    return out;
+}

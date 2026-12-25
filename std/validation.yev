@@ -1,0 +1,861 @@
+// YEV validation engine (written in YEV): validated value types --
+// email, phone, URL, capability grant, non-empty text, bounded
+// integer and a resource that must be closed.
+//
+// Honest scope: these are parse-and-check types, not proof that an
+// address exists, that a mailbox accepts mail, that a phone number
+// is assigned, or that a URL answers. ASCII only: internationalised
+// email / IDNA hostnames are rejected rather than half-handled.
+// Struct fields are visible in YEV, so a caller could build a
+// literal by hand; every getter therefore re-checks the invariant
+// and returns "" / -1 / false for a tampered value instead of
+// trusting the `valid` flag alone.
+
+const VALID_ERR_NONE: Int = 0;
+const VALID_ERR_EMPTY: Int = 1;
+const VALID_ERR_TOO_LONG: Int = 2;
+const VALID_ERR_BAD_CHAR: Int = 3;
+const VALID_ERR_BAD_SHAPE: Int = 4;
+const VALID_ERR_OUT_OF_RANGE: Int = 5;
+const VALID_ERR_EXPIRED: Int = 6;
+const VALID_ERR_CLOSED: Int = 7;
+
+fn valid_error_name(code: Int) -> String {
+    if code == VALID_ERR_NONE {
+        return "none";
+    }
+    if code == VALID_ERR_EMPTY {
+        return "empty";
+    }
+    if code == VALID_ERR_TOO_LONG {
+        return "too-long";
+    }
+    if code == VALID_ERR_BAD_CHAR {
+        return "bad-char";
+    }
+    if code == VALID_ERR_BAD_SHAPE {
+        return "bad-shape";
+    }
+    if code == VALID_ERR_OUT_OF_RANGE {
+        return "out-of-range";
+    }
+    if code == VALID_ERR_EXPIRED {
+        return "expired";
+    }
+    if code == VALID_ERR_CLOSED {
+        return "closed";
+    }
+    return "unknown";
+}
+
+// ---- shared byte helpers (self-contained) ----
+fn valid_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn valid_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+fn valid_is_alpha(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+fn valid_is_alnum(b: Int) -> Bool {
+    return valid_is_alpha(b) || valid_is_digit(b);
+}
+fn valid_lower_byte(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+fn valid_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        out += byte_string(valid_lower_byte(s.byte_at(i)));
+        i = i + 1;
+    }
+    return out;
+}
+fn valid_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Host label: 1..63 of [a-z0-9-], no leading/trailing hyphen.
+// Input must already be lowercased.
+fn valid_host_label_ok(label: &String) -> Bool {
+    if label.len() == 0 || label.len() > 63 {
+        return false;
+    }
+    if label.byte_at(0) == 45
+        || label.byte_at(label.len() - 1) == 45 {
+        return false;
+    }
+    var i = 0;
+    while i < label.len() {
+        let b = label.byte_at(i);
+        if !valid_is_alnum(b) && b != 45 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Split on a single byte separator; keeps empty pieces so shape
+// errors (leading/trailing/double separators) stay visible.
+fn valid_split_byte(s: &String, sep: Int) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == sep {
+            out.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(s.slice(start, s.len()));
+    return out;
+}
+fn valid_index_of_byte(s: &String, byte: Int) -> Int {
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == byte {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- email ----
+struct ValidEmail {
+    value: String,
+    valid: Bool,
+    error: Int
+}
+fn valid_email_error(s: &String) -> Int {
+    if s.len() == 0 {
+        return VALID_ERR_EMPTY;
+    }
+    if s.len() > 254 {
+        return VALID_ERR_TOO_LONG;
+    }
+    var at = 0 - 1;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b <= 32 || b >= 127 {
+            return VALID_ERR_BAD_CHAR;
+        }
+        if b == 64 {
+            if at >= 0 {
+                return VALID_ERR_BAD_SHAPE;
+            }
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at <= 0 || at == s.len() - 1 {
+        return VALID_ERR_BAD_SHAPE;
+    }
+    let local = s.slice(0, at);
+    let domain = valid_lower(&s.slice(at + 1, s.len()));
+    if local.len() > 64 {
+        return VALID_ERR_TOO_LONG;
+    }
+    if local.byte_at(0) == 46
+        || local.byte_at(local.len() - 1) == 46 {
+        return VALID_ERR_BAD_SHAPE;
+    }
+    i = 0;
+    while i < local.len() {
+        let b = local.byte_at(i);
+        let allowed = valid_is_alnum(b) || b == 46 || b == 95
+            || b == 37 || b == 43 || b == 45;
+        if !allowed {
+            return VALID_ERR_BAD_CHAR;
+        }
+        if b == 46 && i + 1 < local.len()
+            && local.byte_at(i + 1) == 46 {
+            return VALID_ERR_BAD_SHAPE;
+        }
+        i = i + 1;
+    }
+    let labels = valid_split_byte(&domain, 46);
+    if labels.len() < 2 {
+        return VALID_ERR_BAD_SHAPE;
+    }
+    i = 0;
+    while i < labels.len() {
+        if !valid_host_label_ok(&labels[i]) {
+            return VALID_ERR_BAD_SHAPE;
+        }
+        i = i + 1;
+    }
+    let tld = &labels[labels.len() - 1];
+    if tld.len() < 2 {
+        return VALID_ERR_BAD_SHAPE;
+    }
+    i = 0;
+    while i < tld.len() {
+        if !valid_is_alpha(tld.byte_at(i)) {
+            return VALID_ERR_BAD_SHAPE;
+        }
+        i = i + 1;
+    }
+    return VALID_ERR_NONE;
+}
+// Normalised form: local part as typed, domain lowercased.
+fn valid_email_parse(s: &String) -> ValidEmail {
+    let error = valid_email_error(s);
+    if error != VALID_ERR_NONE {
+        return ValidEmail { value: "", valid: false, error: error };
+    }
+    let at = valid_index_of_byte(s, 64);
+    let normalised = s.slice(0, at + 1)
+        + valid_lower(&s.slice(at + 1, s.len()));
+    return ValidEmail {
+        value: normalised, valid: true, error: VALID_ERR_NONE
+    };
+}
+fn valid_email_is_valid(email: &ValidEmail) -> Bool {
+    return email.valid
+        && valid_email_error(&email.value) == VALID_ERR_NONE;
+}
+fn valid_email_value(email: &ValidEmail) -> String {
+    if !valid_email_is_valid(email) {
+        return "";
+    }
+    return valid_copy(&email.value);
+}
+fn valid_email_local(email: &ValidEmail) -> String {
+    if !valid_email_is_valid(email) {
+        return "";
+    }
+    return email.value.slice(0, valid_index_of_byte(&email.value, 64));
+}
+fn valid_email_domain(email: &ValidEmail) -> String {
+    if !valid_email_is_valid(email) {
+        return "";
+    }
+    let at = valid_index_of_byte(&email.value, 64);
+    return email.value.slice(at + 1, email.value.len());
+}
+
+// ---- phone ----
+// Accepted: optional leading '+', then 7..15 digits with single
+// space / '-' / '.' separators or one parenthesised group between
+// digits. Normalised: '+' (if given) followed by digits only.
+// A leading '+' requires a non-zero first digit (country code).
+struct ValidPhone {
+    value: String,
+    valid: Bool,
+    error: Int
+}
+fn valid_phone_error(s: &String) -> Int {
+    if s.len() == 0 {
+        return VALID_ERR_EMPTY;
+    }
+    if s.len() > 32 {
+        return VALID_ERR_TOO_LONG;
+    }
+    var i = 0;
+    var digits = 0;
+    var first_digit = 0 - 1;
+    var has_plus = false;
+    var paren_open = false;
+    var paren_used = false;
+    var prev_was_sep = true;
+    if s.byte_at(0) == 43 {
+        has_plus = true;
+        i = 1;
+        if s.len() == 1 {
+            return VALID_ERR_BAD_SHAPE;
+        }
+    }
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if valid_is_digit(b) {
+            if first_digit < 0 {
+                first_digit = b - 48;
+            }
+            digits = digits + 1;
+            prev_was_sep = false;
+        } else if b == 32 || b == 45 || b == 46 {
+            if prev_was_sep || i == s.len() - 1 {
+                return VALID_ERR_BAD_SHAPE;
+            }
+            prev_was_sep = true;
+        } else if b == 40 {
+            if paren_open || paren_used || prev_was_sep == false
+                && digits > 0 && i > 0
+                && valid_is_digit(s.byte_at(i - 1)) {
+                return VALID_ERR_BAD_SHAPE;
+            }
+            paren_open = true;
+            paren_used = true;
+            prev_was_sep = true;
+        } else if b == 41 {
+            if !paren_open || prev_was_sep {
+                return VALID_ERR_BAD_SHAPE;
+            }
+            paren_open = false;
+            prev_was_sep = false;
+        } else {
+            return VALID_ERR_BAD_CHAR;
+        }
+        i = i + 1;
+    }
+    if paren_open || prev_was_sep {
+        return VALID_ERR_BAD_SHAPE;
+    }
+    if digits < 7 || digits > 15 {
+        return VALID_ERR_OUT_OF_RANGE;
+    }
+    if has_plus && first_digit == 0 {
+        return VALID_ERR_BAD_SHAPE;
+    }
+    return VALID_ERR_NONE;
+}
+fn valid_phone_parse(s: &String) -> ValidPhone {
+    let error = valid_phone_error(s);
+    if error != VALID_ERR_NONE {
+        return ValidPhone { value: "", valid: false, error: error };
+    }
+    var out = "";
+    if s.byte_at(0) == 43 {
+        out = "+";
+    }
+    var i = 0;
+    while i < s.len() {
+        if valid_is_digit(s.byte_at(i)) {
+            out += byte_string(s.byte_at(i));
+        }
+        i = i + 1;
+    }
+    return ValidPhone {
+        value: out, valid: true, error: VALID_ERR_NONE
+    };
+}
+fn valid_phone_is_valid(phone: &ValidPhone) -> Bool {
+    return phone.valid
+        && valid_phone_error(&phone.value) == VALID_ERR_NONE;
+}
+fn valid_phone_value(phone: &ValidPhone) -> String {
+    if !valid_phone_is_valid(phone) {
+        return "";
+    }
+    return valid_copy(&phone.value);
+}
+fn valid_phone_has_plus(phone: &ValidPhone) -> Bool {
+    return valid_phone_is_valid(phone) && phone.value.len() > 0
+        && phone.value.byte_at(0) == 43;
+}
+fn valid_phone_digit_count(phone: &ValidPhone) -> Int {
+    if !valid_phone_is_valid(phone) {
+        return 0 - 1;
+    }
+    var count = 0;
+    var i = 0;
+    while i < phone.value.len() {
+        if valid_is_digit(phone.value.byte_at(i)) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// ---- URL ----
+// http/https only, named explicitly. Userinfo (user:pass@host) is
+// rejected: credentials do not belong in a URL value. Host is a
+// DNS name, "localhost", or an IPv4 literal with octets 0..255
+// and no leading zeros. Port 1..65535; defaults 80/443.
+struct ValidUrl {
+    value: String,
+    scheme: String,
+    host: String,
+    port: Int,
+    explicit_port: Bool,
+    path: String,
+    valid: Bool,
+    error: Int
+}
+fn valid_url_invalid(error: Int) -> ValidUrl {
+    return ValidUrl {
+        value: "", scheme: "", host: "", port: 0 - 1,
+        explicit_port: false, path: "", valid: false, error: error
+    };
+}
+fn valid_ipv4_ok(host: &String) -> Bool {
+    let parts = valid_split_byte(host, 46);
+    if parts.len() != 4 {
+        return false;
+    }
+    var i = 0;
+    while i < 4 {
+        let part = &parts[i];
+        if part.len() == 0 || part.len() > 3 {
+            return false;
+        }
+        if part.len() > 1 && part.byte_at(0) == 48 {
+            return false;
+        }
+        var value = 0;
+        var j = 0;
+        while j < part.len() {
+            if !valid_is_digit(part.byte_at(j)) {
+                return false;
+            }
+            value = value * 10 + (part.byte_at(j) - 48);
+            j = j + 1;
+        }
+        if value > 255 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn valid_host_ok(host: &String) -> Bool {
+    if host.len() == 0 || host.len() > 253 {
+        return false;
+    }
+    if host == "localhost" {
+        return true;
+    }
+    // All digits and dots: must be a real IPv4 literal, not a
+    // look-alike DNS name such as 999.1.1.1.
+    var numeric = true;
+    var i = 0;
+    while i < host.len() {
+        let b = host.byte_at(i);
+        if !valid_is_digit(b) && b != 46 {
+            numeric = false;
+        }
+        i = i + 1;
+    }
+    if numeric {
+        return valid_ipv4_ok(host);
+    }
+    let labels = valid_split_byte(host, 46);
+    if labels.len() < 2 {
+        return false;
+    }
+    i = 0;
+    while i < labels.len() {
+        if !valid_host_label_ok(&labels[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn valid_url_parse(s: &String) -> ValidUrl {
+    if s.len() == 0 {
+        return valid_url_invalid(VALID_ERR_EMPTY);
+    }
+    if s.len() > 2048 {
+        return valid_url_invalid(VALID_ERR_TOO_LONG);
+    }
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b <= 32 || b >= 127 || b == 34 || b == 60 || b == 62
+            || b == 92 || b == 94 || b == 96 || b == 123
+            || b == 124 || b == 125 {
+            return valid_url_invalid(VALID_ERR_BAD_CHAR);
+        }
+        i = i + 1;
+    }
+    let colon = valid_index_of_byte(s, 58);
+    if colon <= 0 || colon + 2 >= s.len()
+        || s.byte_at(colon + 1) != 47
+        || s.byte_at(colon + 2) != 47 {
+        return valid_url_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    let scheme = valid_lower(&s.slice(0, colon));
+    if scheme != "http" && scheme != "https" {
+        return valid_url_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    let rest = s.slice(colon + 3, s.len());
+    if rest.len() == 0 {
+        return valid_url_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    var authority_end = rest.len();
+    i = 0;
+    while i < rest.len() {
+        let b = rest.byte_at(i);
+        if b == 47 || b == 63 || b == 35 {
+            authority_end = i;
+            i = rest.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    let authority = rest.slice(0, authority_end);
+    var path = rest.slice(authority_end, rest.len());
+    if path.len() == 0 {
+        path = "/";
+    } else if path.byte_at(0) != 47 {
+        path = "/" + path;
+    }
+    if valid_index_of_byte(&authority, 64) >= 0 {
+        return valid_url_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    var host = valid_lower(&authority);
+    var port = 80;
+    if scheme == "https" {
+        port = 443;
+    }
+    var explicit_port = false;
+    let port_colon = valid_index_of_byte(&authority, 58);
+    if port_colon >= 0 {
+        explicit_port = true;
+        host = valid_lower(&authority.slice(0, port_colon));
+        let port_text = authority.slice(port_colon + 1,
+                                        authority.len());
+        if port_text.len() == 0 || port_text.len() > 5 {
+            return valid_url_invalid(VALID_ERR_OUT_OF_RANGE);
+        }
+        port = 0;
+        i = 0;
+        while i < port_text.len() {
+            if !valid_is_digit(port_text.byte_at(i)) {
+                return valid_url_invalid(VALID_ERR_BAD_CHAR);
+            }
+            port = port * 10 + (port_text.byte_at(i) - 48);
+            i = i + 1;
+        }
+        if port < 1 || port > 65535 {
+            return valid_url_invalid(VALID_ERR_OUT_OF_RANGE);
+        }
+    }
+    if !valid_host_ok(&host) {
+        return valid_url_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    var normalised = scheme + "://" + host;
+    if explicit_port {
+        normalised += ":" + to_string(port);
+    }
+    normalised += valid_copy(&path);
+    return ValidUrl {
+        value: normalised, scheme: scheme, host: host, port: port,
+        explicit_port: explicit_port, path: path, valid: true,
+        error: VALID_ERR_NONE
+    };
+}
+fn valid_url_is_valid(url: &ValidUrl) -> Bool {
+    if !url.valid {
+        return false;
+    }
+    let reparsed = valid_url_parse(&url.value);
+    return reparsed.valid && reparsed.host == url.host
+        && reparsed.port == url.port
+        && reparsed.scheme == url.scheme;
+}
+fn valid_url_value(url: &ValidUrl) -> String {
+    if !valid_url_is_valid(url) {
+        return "";
+    }
+    return valid_copy(&url.value);
+}
+fn valid_url_is_secure(url: &ValidUrl) -> Bool {
+    return valid_url_is_valid(url) && url.scheme == "https";
+}
+fn valid_url_origin(url: &ValidUrl) -> String {
+    if !valid_url_is_valid(url) {
+        return "";
+    }
+    var out = url.scheme + "://" + url.host;
+    if url.explicit_port {
+        out += ":" + to_string(url.port);
+    }
+    return out;
+}
+
+// ---- capability grant ----
+// A named, scoped, expiring grant: name like "camera" or
+// "files.read", scope like "front" / "/photos" (never a bare "*"
+// wildcard), logical issued/expiry times supplied by the caller.
+// Revocation is explicit and one-way.
+struct ValidCapability {
+    name: String,
+    scope: String,
+    issued_at: Int,
+    expires_at: Int,
+    revoked: Bool,
+    valid: Bool,
+    error: Int
+}
+fn valid_capability_name_ok(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false;
+    }
+    if !valid_is_alpha(name.byte_at(0)) {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = valid_lower_byte(name.byte_at(i));
+        if !valid_is_alnum(b) && b != 46 && b != 95 && b != 45 {
+            return false;
+        }
+        if b == 46 && (i == name.len() - 1
+            || name.byte_at(i + 1) == 46) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn valid_capability_new(name: &String, scope: &String,
+                        issued_at: Int,
+                        expires_at: Int) -> ValidCapability {
+    var error = VALID_ERR_NONE;
+    if !valid_capability_name_ok(name) {
+        error = VALID_ERR_BAD_SHAPE;
+    } else if valid_is_blank(scope) || scope == "*"
+        || scope.len() > 256 {
+        error = VALID_ERR_BAD_SHAPE;
+    } else if issued_at < 0 || expires_at <= issued_at {
+        error = VALID_ERR_OUT_OF_RANGE;
+    }
+    if error != VALID_ERR_NONE {
+        return ValidCapability {
+            name: "", scope: "", issued_at: 0, expires_at: 0,
+            revoked: false, valid: false, error: error
+        };
+    }
+    return ValidCapability {
+        name: valid_lower(name), scope: valid_copy(scope),
+        issued_at: issued_at, expires_at: expires_at,
+        revoked: false, valid: true, error: VALID_ERR_NONE
+    };
+}
+fn valid_capability_is_valid(cap: &ValidCapability) -> Bool {
+    return cap.valid && valid_capability_name_ok(&cap.name)
+        && !valid_is_blank(&cap.scope) && cap.scope != "*"
+        && cap.issued_at >= 0 && cap.expires_at > cap.issued_at;
+}
+// Active on [issued_at, expires_at): the expiry instant itself
+// is already expired.
+fn valid_capability_is_active(cap: &ValidCapability,
+                              now: Int) -> Bool {
+    return valid_capability_is_valid(cap) && !cap.revoked
+        && now >= cap.issued_at && now < cap.expires_at;
+}
+fn valid_capability_remaining(cap: &ValidCapability,
+                              now: Int) -> Int {
+    if !valid_capability_is_active(cap, now) {
+        return 0;
+    }
+    return cap.expires_at - now;
+}
+fn valid_capability_revoke(cap: &mut ValidCapability) -> Bool {
+    if !valid_capability_is_valid(cap) || cap.revoked {
+        return false;
+    }
+    cap.revoked = true;
+    return true;
+}
+// Exact name+scope match only; no prefix or wildcard widening.
+fn valid_capability_allows(cap: &ValidCapability, name: &String,
+                           scope: &String, now: Int) -> Bool {
+    return valid_capability_is_active(cap, now)
+        && cap.name == valid_lower(name) && cap.scope == scope;
+}
+
+// ---- bounded integer / non-empty text ----
+struct ValidInt {
+    value: Int,
+    lo: Int,
+    hi: Int,
+    valid: Bool,
+    error: Int
+}
+fn valid_int_new(value: Int, lo: Int, hi: Int) -> ValidInt {
+    if lo > hi {
+        return ValidInt {
+            value: 0, lo: lo, hi: hi, valid: false,
+            error: VALID_ERR_BAD_SHAPE
+        };
+    }
+    if value < lo || value > hi {
+        return ValidInt {
+            value: 0, lo: lo, hi: hi, valid: false,
+            error: VALID_ERR_OUT_OF_RANGE
+        };
+    }
+    return ValidInt {
+        value: value, lo: lo, hi: hi, valid: true,
+        error: VALID_ERR_NONE
+    };
+}
+fn valid_percent_new(value: Int) -> ValidInt {
+    return valid_int_new(value, 0, 100);
+}
+fn valid_int_is_valid(v: &ValidInt) -> Bool {
+    return v.valid && v.lo <= v.hi && v.value >= v.lo
+        && v.value <= v.hi;
+}
+// -1 sentinel only when the range excludes -1 is ambiguous, so
+// callers that allow -1 must check valid_int_is_valid first;
+// valid_int_value_or is the unambiguous form.
+fn valid_int_value_or(v: &ValidInt, fallback: Int) -> Int {
+    if !valid_int_is_valid(v) {
+        return fallback;
+    }
+    return v.value;
+}
+
+struct ValidText {
+    value: String,
+    max_len: Int,
+    valid: Bool,
+    error: Int
+}
+fn valid_text_new(s: &String, max_len: Int) -> ValidText {
+    if max_len <= 0 {
+        return ValidText {
+            value: "", max_len: max_len, valid: false,
+            error: VALID_ERR_OUT_OF_RANGE
+        };
+    }
+    if valid_is_blank(s) {
+        return ValidText {
+            value: "", max_len: max_len, valid: false,
+            error: VALID_ERR_EMPTY
+        };
+    }
+    if s.len() > max_len {
+        return ValidText {
+            value: "", max_len: max_len, valid: false,
+            error: VALID_ERR_TOO_LONG
+        };
+    }
+    return ValidText {
+        value: valid_copy(s), max_len: max_len, valid: true,
+        error: VALID_ERR_NONE
+    };
+}
+fn valid_text_is_valid(t: &ValidText) -> Bool {
+    return t.valid && t.max_len > 0 && !valid_is_blank(&t.value)
+        && t.value.len() <= t.max_len;
+}
+fn valid_text_value(t: &ValidText) -> String {
+    if !valid_text_is_valid(t) {
+        return "";
+    }
+    return valid_copy(&t.value);
+}
+
+// ---- resource that must be closed ----
+// Models a handle (file, socket, decoder...) whose owner must
+// close it. Use after close is refused, double close is counted
+// (not silently ok), and unclosed handles are reportable as
+// leaks. This tracks the obligation; it cannot force a caller
+// who drops the value, and there is no destructor hook in YEV.
+struct ValidCloseable {
+    id: Int,
+    kind: String,
+    label: String,
+    open: Bool,
+    valid: Bool,
+    use_count: Int,
+    close_count: Int,
+    double_close_attempts: Int,
+    use_after_close_attempts: Int
+}
+fn valid_closeable_open(id: Int, kind: &String,
+                        label: &String) -> ValidCloseable {
+    if id <= 0 || valid_is_blank(kind) || valid_is_blank(label) {
+        return ValidCloseable {
+            id: 0, kind: "", label: "", open: false, valid: false,
+            use_count: 0, close_count: 0, double_close_attempts: 0,
+            use_after_close_attempts: 0
+        };
+    }
+    return ValidCloseable {
+        id: id, kind: valid_copy(kind), label: valid_copy(label),
+        open: true, valid: true, use_count: 0, close_count: 0,
+        double_close_attempts: 0, use_after_close_attempts: 0
+    };
+}
+fn valid_closeable_is_open(r: &ValidCloseable) -> Bool {
+    return r.valid && r.open;
+}
+fn valid_closeable_is_closed(r: &ValidCloseable) -> Bool {
+    return r.valid && !r.open && r.close_count == 1;
+}
+// Record one use; false (and counted) after close.
+fn valid_closeable_use(r: &mut ValidCloseable) -> Bool {
+    if !r.valid {
+        return false;
+    }
+    if !r.open {
+        r.use_after_close_attempts = r.use_after_close_attempts + 1;
+        return false;
+    }
+    r.use_count = r.use_count + 1;
+    return true;
+}
+// First close succeeds; later closes return false and are counted.
+fn valid_closeable_close(r: &mut ValidCloseable) -> Bool {
+    if !r.valid {
+        return false;
+    }
+    if !r.open {
+        r.double_close_attempts = r.double_close_attempts + 1;
+        return false;
+    }
+    r.open = false;
+    r.close_count = r.close_count + 1;
+    return true;
+}
+// Labels of handles still open in the list: the leak report.
+fn valid_closeable_leaks(items: &List<ValidCloseable>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < items.len() {
+        if valid_closeable_is_open(&items[i]) {
+            out.push(items[i].kind + ":" + items[i].label);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+struct ValidScopedResult {
+    ran: Bool,
+    value: Int,
+    closed: Bool,
+    use_count: Int
+}
+// Scoped use: opens, runs body, always closes afterwards on the
+// normal return path. When the handle cannot be opened the body
+// is not run (ran=false, value=-1). A body that aborts the
+// process cannot be intercepted here; that limit is real.
+fn valid_with_closeable(id: Int, kind: &String, label: &String,
+                        body: fn(&mut ValidCloseable) -> Int)
+                        -> ValidScopedResult {
+    var handle = valid_closeable_open(id, kind, label);
+    if !handle.valid {
+        return ValidScopedResult {
+            ran: false, value: 0 - 1, closed: false, use_count: 0
+        };
+    }
+    let result = body(&mut handle);
+    let closed_now = valid_closeable_close(&mut handle);
+    return ValidScopedResult {
+        ran: true, value: result,
+        closed: closed_now || valid_closeable_is_closed(&handle),
+        use_count: handle.use_count
+    };
+}

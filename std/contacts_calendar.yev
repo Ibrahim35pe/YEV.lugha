@@ -1,0 +1,1045 @@
+// YEV contacts + calendar engine (written in YEV): the
+// platform-independent model layer for an address book and a
+// calendar -- validation, de-duplication, search, recurrence
+// expansion, conflict detection and free-slot computation.
+//
+// Honest scope: this does not read the phone's contacts or
+// calendar databases and holds no sync account. The platform
+// adapter (with the user's permission) feeds records in and
+// writes accepted changes back. What IS real computation: phone
+// normalization, email validation, duplicate detection/merge,
+// civil-date arithmetic (leap years, weekday, month lengths),
+// daily/weekly/monthly recurrence expansion with end-of-month
+// clamping, overlap checks against expanded occurrences, and
+// merging busy intervals to find free slots.
+//
+// Times are epoch minutes (UTC) as Int; each event also carries
+// its timezone offset in minutes so local wall-clock intent is
+// preserved and convertible, never silently reinterpreted.
+
+const CC_OK: Int = 0;
+const CC_ERR_BAD_NAME: Int = 1;
+const CC_ERR_BAD_PHONE: Int = 2;
+const CC_ERR_BAD_EMAIL: Int = 3;
+const CC_ERR_DUPLICATE: Int = 4;
+const CC_ERR_NOT_FOUND: Int = 5;
+const CC_ERR_BAD_TIME: Int = 6;
+const CC_ERR_BAD_RECURRENCE: Int = 7;
+const CC_ERR_BAD_INPUT: Int = 8;
+
+const CC_RECUR_NONE: Int = 0;
+const CC_RECUR_DAILY: Int = 1;
+const CC_RECUR_WEEKLY: Int = 2;
+const CC_RECUR_MONTHLY: Int = 3;
+
+const CC_MAX_OCCURRENCES: Int = 1000;
+const CC_MINUTES_PER_DAY: Int = 1440;
+
+fn cc_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cc_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+fn cc_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    while start < end && cc_is_space(s.byte_at(start)) {
+        start = start + 1;
+    }
+    while end > start && cc_is_space(s.byte_at(end - 1)) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+fn cc_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            let letters = "abcdefghijklmnopqrstuvwxyz";
+            out += letters.slice(b - 65, b - 64);
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn cc_contains_ci(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    let h = cc_lower(haystack);
+    let n = cc_lower(needle);
+    return h.contains(&n);
+}
+
+// ---- phone / email validation ----
+
+// Normalize to "+<digits>" or "<digits>": spaces, dashes, dots
+// and parentheses are stripped, a leading "00" becomes "+".
+// 7..15 digits (E.164 bounds). "" when invalid.
+fn cc_normalize_phone(raw: &String) -> String {
+    var digits = "";
+    var plus = false;
+    var i = 0;
+    while i < raw.len() {
+        let b = raw.byte_at(i);
+        if b >= 48 && b <= 57 {
+            digits += raw.slice(i, i + 1);
+        } else if b == 43 {
+            if plus || digits.len() > 0 {
+                return "";
+            }
+            plus = true;
+        } else if b == 32 || b == 45 || b == 40 || b == 41
+            || b == 46 || b == 9 {
+            // separator, skipped
+        } else {
+            return "";
+        }
+        i = i + 1;
+    }
+    if !plus && digits.len() > 2
+        && digits.slice(0, 2) == "00" {
+        plus = true;
+        digits = digits.slice(2, digits.len());
+    }
+    if digits.len() < 7 || digits.len() > 15 {
+        return "";
+    }
+    if plus {
+        return "+" + digits;
+    }
+    return digits;
+}
+fn cc_phone_valid(raw: &String) -> Bool {
+    return cc_normalize_phone(raw).len() > 0;
+}
+// Pragmatic email validation: one '@', non-empty local part,
+// dotted domain with an alphabetic TLD of 2+, no spaces or
+// empty labels. (Full RFC 5322 is deliberately not claimed.)
+fn cc_email_valid(raw: &String) -> Bool {
+    let s = cc_trim(raw);
+    if s.len() < 5 || s.len() > 254 {
+        return false;
+    }
+    var at = 0 - 1;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if cc_is_space(b) {
+            return false;
+        }
+        if b == 64 {
+            if at >= 0 {
+                return false;
+            }
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at <= 0 || at >= s.len() - 1 {
+        return false;
+    }
+    if s.byte_at(0) == 46 || s.byte_at(at - 1) == 46 {
+        return false;
+    }
+    var last_dot = 0 - 1;
+    var j = at + 1;
+    while j < s.len() {
+        let b = s.byte_at(j);
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 46 || b == 45;
+        if !ok {
+            return false;
+        }
+        if b == 46 {
+            if j == at + 1 || j == s.len() - 1
+                || s.byte_at(j - 1) == 46 {
+                return false;
+            }
+            last_dot = j;
+        }
+        j = j + 1;
+    }
+    if last_dot < 0 || s.len() - last_dot - 1 < 2 {
+        return false;
+    }
+    var k = last_dot + 1;
+    while k < s.len() {
+        let b = s.byte_at(k);
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90)) {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+fn cc_normalize_email(raw: &String) -> String {
+    if !cc_email_valid(raw) {
+        return "";
+    }
+    let s = cc_trim(raw);
+    return cc_lower(&s);
+}
+
+// ---- contacts ----
+
+struct CcContact {
+    id: Int,
+    name: String,
+    phones: List<String>,
+    emails: List<String>,
+    tags: List<String>,
+    favorite: Bool
+}
+struct CcAddressBook {
+    contacts: List<CcContact>,
+    next_id: Int
+}
+
+fn cc_book_new() -> CcAddressBook {
+    return CcAddressBook { contacts: [], next_id: 1 };
+}
+fn cc_list_contains(xs: &List<String>, v: &String) -> Bool {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn cc_contact_index(book: &CcAddressBook, id: Int) -> Int {
+    var i = 0;
+    while i < book.contacts.len() {
+        if book.contacts[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Id of the contact owning this phone/email, or -1. Matching is
+// on normalized forms, so "+20 100-123-4567" finds "+201001234567".
+fn cc_find_by_phone(book: &CcAddressBook,
+                    raw_phone: &String) -> Int {
+    let want = cc_normalize_phone(raw_phone);
+    if want.len() == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < book.contacts.len() {
+        if cc_list_contains(&book.contacts[i].phones, &want) {
+            return book.contacts[i].id;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn cc_find_by_email(book: &CcAddressBook,
+                    raw_email: &String) -> Int {
+    let want = cc_normalize_email(raw_email);
+    if want.len() == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < book.contacts.len() {
+        if cc_list_contains(&book.contacts[i].emails, &want) {
+            return book.contacts[i].id;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Add a contact. Returns the new id (> 0), or a negative error
+// (-CC_ERR_*). A phone/email already owned by another contact
+// is a duplicate: refused, with cc_find_by_* naming the owner,
+// so the caller can offer merge instead of silently doubling.
+fn cc_contact_add(book: &mut CcAddressBook, name: &String,
+                  phones: &List<String>,
+                  emails: &List<String>) -> Int {
+    let clean_name = cc_trim(name);
+    if clean_name.len() == 0 {
+        return 0 - CC_ERR_BAD_NAME;
+    }
+    var norm_phones: List<String> = [];
+    var i = 0;
+    while i < phones.len() {
+        let p = cc_normalize_phone(&phones[i]);
+        if p.len() == 0 {
+            return 0 - CC_ERR_BAD_PHONE;
+        }
+        if cc_find_by_phone(book, &p) >= 0 {
+            return 0 - CC_ERR_DUPLICATE;
+        }
+        if !cc_list_contains(&norm_phones, &p) {
+            norm_phones.push(p);
+        }
+        i = i + 1;
+    }
+    var norm_emails: List<String> = [];
+    var j = 0;
+    while j < emails.len() {
+        let e = cc_normalize_email(&emails[j]);
+        if e.len() == 0 {
+            return 0 - CC_ERR_BAD_EMAIL;
+        }
+        if cc_find_by_email(book, &e) >= 0 {
+            return 0 - CC_ERR_DUPLICATE;
+        }
+        if !cc_list_contains(&norm_emails, &e) {
+            norm_emails.push(e);
+        }
+        j = j + 1;
+    }
+    if norm_phones.len() == 0 && norm_emails.len() == 0 {
+        return 0 - CC_ERR_BAD_INPUT;
+    }
+    let id = book.next_id;
+    book.next_id = book.next_id + 1;
+    book.contacts.push(CcContact {
+        id: id,
+        name: clean_name,
+        phones: norm_phones,
+        emails: norm_emails,
+        tags: [],
+        favorite: false
+    });
+    return id;
+}
+fn cc_contact_add_phone(book: &mut CcAddressBook, id: Int,
+                        raw_phone: &String) -> Int {
+    let at = cc_contact_index(book, id);
+    if at < 0 {
+        return CC_ERR_NOT_FOUND;
+    }
+    let p = cc_normalize_phone(raw_phone);
+    if p.len() == 0 {
+        return CC_ERR_BAD_PHONE;
+    }
+    let owner = cc_find_by_phone(book, &p);
+    if owner >= 0 && owner != id {
+        return CC_ERR_DUPLICATE;
+    }
+    if !cc_list_contains(&book.contacts[at].phones, &p) {
+        book.contacts[at].phones.push(p);
+    }
+    return CC_OK;
+}
+fn cc_contact_add_tag(book: &mut CcAddressBook, id: Int,
+                      tag: &String) -> Int {
+    let at = cc_contact_index(book, id);
+    if at < 0 {
+        return CC_ERR_NOT_FOUND;
+    }
+    let clean = cc_lower(&cc_trim(tag));
+    if clean.len() == 0 {
+        return CC_ERR_BAD_INPUT;
+    }
+    if !cc_list_contains(&book.contacts[at].tags, &clean) {
+        book.contacts[at].tags.push(clean);
+    }
+    return CC_OK;
+}
+fn cc_contact_set_favorite(book: &mut CcAddressBook, id: Int,
+                           favorite: Bool) -> Bool {
+    let at = cc_contact_index(book, id);
+    if at < 0 {
+        return false;
+    }
+    book.contacts[at].favorite = favorite;
+    return true;
+}
+// Merge `drop_id` into `keep_id`: union of phones/emails/tags,
+// favorite if either was. The dropped contact is removed.
+// Returns CC_OK or an error; merging a contact into itself is
+// refused.
+fn cc_contact_merge(book: &mut CcAddressBook, keep_id: Int,
+                    drop_id: Int) -> Int {
+    if keep_id == drop_id {
+        return CC_ERR_BAD_INPUT;
+    }
+    let keep_at = cc_contact_index(book, keep_id);
+    let drop_at = cc_contact_index(book, drop_id);
+    if keep_at < 0 || drop_at < 0 {
+        return CC_ERR_NOT_FOUND;
+    }
+    var i = 0;
+    while i < book.contacts[drop_at].phones.len() {
+        let p = cc_copy(&book.contacts[drop_at].phones[i]);
+        if !cc_list_contains(&book.contacts[keep_at].phones,
+                             &p) {
+            book.contacts[keep_at].phones.push(p);
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while j < book.contacts[drop_at].emails.len() {
+        let e = cc_copy(&book.contacts[drop_at].emails[j]);
+        if !cc_list_contains(&book.contacts[keep_at].emails,
+                             &e) {
+            book.contacts[keep_at].emails.push(e);
+        }
+        j = j + 1;
+    }
+    var k = 0;
+    while k < book.contacts[drop_at].tags.len() {
+        let t = cc_copy(&book.contacts[drop_at].tags[k]);
+        if !cc_list_contains(&book.contacts[keep_at].tags, &t) {
+            book.contacts[keep_at].tags.push(t);
+        }
+        k = k + 1;
+    }
+    if book.contacts[drop_at].favorite {
+        book.contacts[keep_at].favorite = true;
+    }
+    var kept: List<CcContact> = [];
+    var m = 0;
+    while m < book.contacts.len() {
+        if book.contacts[m].id != drop_id {
+            kept.push(cc_clone_contact(&book.contacts[m]));
+        }
+        m = m + 1;
+    }
+    book.contacts = kept;
+    return CC_OK;
+}
+fn cc_clone_contact(c: &CcContact) -> CcContact {
+    var phones: List<String> = [];
+    var i = 0;
+    while i < c.phones.len() {
+        phones.push(cc_copy(&c.phones[i]));
+        i = i + 1;
+    }
+    var emails: List<String> = [];
+    var j = 0;
+    while j < c.emails.len() {
+        emails.push(cc_copy(&c.emails[j]));
+        j = j + 1;
+    }
+    var tags: List<String> = [];
+    var k = 0;
+    while k < c.tags.len() {
+        tags.push(cc_copy(&c.tags[k]));
+        k = k + 1;
+    }
+    return CcContact {
+        id: c.id,
+        name: cc_copy(&c.name),
+        phones: phones,
+        emails: emails,
+        tags: tags,
+        favorite: c.favorite
+    };
+}
+fn cc_contact_delete(book: &mut CcAddressBook, id: Int) -> Bool {
+    if cc_contact_index(book, id) < 0 {
+        return false;
+    }
+    var kept: List<CcContact> = [];
+    var i = 0;
+    while i < book.contacts.len() {
+        if book.contacts[i].id != id {
+            kept.push(cc_clone_contact(&book.contacts[i]));
+        }
+        i = i + 1;
+    }
+    book.contacts = kept;
+    return true;
+}
+// Search by name substring (case-insensitive), email substring,
+// tag, or phone digit suffix. Returns matching ids, favorites
+// first, then by name.
+fn cc_contact_search(book: &CcAddressBook,
+                     query: &String) -> List<Int> {
+    let q = cc_trim(query);
+    var digits = "";
+    var i = 0;
+    while i < q.len() {
+        let b = q.byte_at(i);
+        if b >= 48 && b <= 57 {
+            digits += q.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    var hits: List<Int> = [];
+    var c = 0;
+    while c < book.contacts.len() {
+        let contact = &book.contacts[c];
+        var hit = q.len() == 0
+            || cc_contains_ci(&contact.name, &q);
+        var e = 0;
+        while e < contact.emails.len() && !hit {
+            if cc_contains_ci(&contact.emails[e], &q) {
+                hit = true;
+            }
+            e = e + 1;
+        }
+        var t = 0;
+        while t < contact.tags.len() && !hit {
+            if cc_contains_ci(&contact.tags[t], &q) {
+                hit = true;
+            }
+            t = t + 1;
+        }
+        var p = 0;
+        while p < contact.phones.len() && !hit {
+            if digits.len() >= 3
+                && contact.phones[p].contains(&digits) {
+                hit = true;
+            }
+            p = p + 1;
+        }
+        if hit {
+            hits.push(contact.id);
+        }
+        c = c + 1;
+    }
+    // Insertion sort: favorites first, then name ascending.
+    var a = 1;
+    while a < hits.len() {
+        var b = a;
+        while b > 0
+            && cc_search_before(book, hits[b], hits[b - 1]) {
+            let tmp = hits[b];
+            hits[b] = hits[b - 1];
+            hits[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return hits;
+}
+fn cc_search_before(book: &CcAddressBook, x_id: Int,
+                    y_id: Int) -> Bool {
+    let xi = cc_contact_index(book, x_id);
+    let yi = cc_contact_index(book, y_id);
+    if xi < 0 || yi < 0 {
+        return false;
+    }
+    let xf = book.contacts[xi].favorite;
+    let yf = book.contacts[yi].favorite;
+    if xf != yf {
+        return xf;
+    }
+    let xn = cc_lower(&book.contacts[xi].name);
+    let yn = cc_lower(&book.contacts[yi].name);
+    return cc_string_less(&xn, &yn);
+}
+fn cc_string_less(a: &String, b: &String) -> Bool {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            return a.byte_at(i) < b.byte_at(i);
+        }
+        i = i + 1;
+    }
+    return a.len() < b.len();
+}
+
+// ---- civil date arithmetic ----
+
+fn cc_is_leap_year(year: Int) -> Bool {
+    if year % 400 == 0 {
+        return true;
+    }
+    if year % 100 == 0 {
+        return false;
+    }
+    return year % 4 == 0;
+}
+fn cc_days_in_month(year: Int, month: Int) -> Int {
+    if month == 2 {
+        if cc_is_leap_year(year) {
+            return 29;
+        }
+        return 28;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month >= 1 && month <= 12 {
+        return 31;
+    }
+    return 0;
+}
+fn cc_date_valid(year: Int, month: Int, day: Int) -> Bool {
+    if year < 1970 || year > 2100 {
+        return false;
+    }
+    if month < 1 || month > 12 {
+        return false;
+    }
+    return day >= 1 && day <= cc_days_in_month(year, month);
+}
+// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn cc_days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    var y = year;
+    if month <= 2 {
+        y = y - 1;
+    }
+    var era = y / 400;
+    if y < 0 && y % 400 != 0 {
+        era = era - 1;
+    }
+    let yoe = y - era * 400;
+    var mp = month - 3;
+    if month <= 2 {
+        mp = month + 9;
+    }
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+struct CcDate {
+    year: Int,
+    month: Int,
+    day: Int
+}
+// Inverse of cc_days_from_civil.
+fn cc_civil_from_days(days: Int) -> CcDate {
+    let z = days + 719468;
+    var era = z / 146097;
+    if z < 0 && z % 146097 != 0 {
+        era = era - 1;
+    }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524
+        - doe / 146096) / 365;
+    var y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    var m = mp + 3;
+    if mp >= 10 {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y = y + 1;
+    }
+    return CcDate { year: y, month: m, day: d };
+}
+// 0 = Monday .. 6 = Sunday. 1970-01-01 was a Thursday (= 3).
+fn cc_weekday(days: Int) -> Int {
+    var r = (days + 3) % 7;
+    if r < 0 {
+        r = r + 7;
+    }
+    return r;
+}
+fn cc_epoch_minutes(year: Int, month: Int, day: Int,
+                    hour: Int, minute: Int) -> Int {
+    return cc_days_from_civil(year, month, day)
+        * CC_MINUTES_PER_DAY + hour * 60 + minute;
+}
+
+// ---- calendar ----
+
+struct CcEvent {
+    id: Int,
+    title: String,
+    start_min: Int,
+    end_min: Int,
+    tz_offset_min: Int,
+    recur_kind: Int,
+    recur_interval: Int,
+    recur_count: Int,
+    recur_until_min: Int,
+    reminders: List<Int>
+}
+struct CcCalendar {
+    events: List<CcEvent>,
+    next_id: Int
+}
+struct CcSlot {
+    start_min: Int,
+    end_min: Int
+}
+
+fn cc_calendar_new() -> CcCalendar {
+    return CcCalendar { events: [], next_id: 1 };
+}
+fn cc_event_index(cal: &CcCalendar, id: Int) -> Int {
+    var i = 0;
+    while i < cal.events.len() {
+        if cal.events[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Add an event. start/end are epoch minutes UTC; tz_offset is
+// the local offset the user meant (-720..+840). Recurrence:
+// kind + interval (>= 1), bounded by count (> 0) and/or until
+// (> start); an unbounded recurrence is allowed but expansion
+// is always windowed and capped. Returns id > 0 or -error.
+fn cc_event_add(cal: &mut CcCalendar, title: &String,
+                start_min: Int, end_min: Int,
+                tz_offset_min: Int, recur_kind: Int,
+                recur_interval: Int, recur_count: Int,
+                recur_until_min: Int) -> Int {
+    if cc_trim(title).len() == 0 {
+        return 0 - CC_ERR_BAD_NAME;
+    }
+    if end_min <= start_min
+        || end_min - start_min > 31 * CC_MINUTES_PER_DAY {
+        return 0 - CC_ERR_BAD_TIME;
+    }
+    if tz_offset_min < 0 - 720 || tz_offset_min > 840 {
+        return 0 - CC_ERR_BAD_TIME;
+    }
+    if recur_kind < CC_RECUR_NONE
+        || recur_kind > CC_RECUR_MONTHLY {
+        return 0 - CC_ERR_BAD_RECURRENCE;
+    }
+    if recur_kind != CC_RECUR_NONE {
+        if recur_interval < 1 || recur_interval > 366 {
+            return 0 - CC_ERR_BAD_RECURRENCE;
+        }
+        if recur_count < 0 || recur_count > 10000 {
+            return 0 - CC_ERR_BAD_RECURRENCE;
+        }
+        if recur_until_min != 0
+            && recur_until_min <= start_min {
+            return 0 - CC_ERR_BAD_RECURRENCE;
+        }
+    }
+    let id = cal.next_id;
+    cal.next_id = cal.next_id + 1;
+    cal.events.push(CcEvent {
+        id: id,
+        title: cc_trim(title),
+        start_min: start_min,
+        end_min: end_min,
+        tz_offset_min: tz_offset_min,
+        recur_kind: recur_kind,
+        recur_interval: recur_interval,
+        recur_count: recur_count,
+        recur_until_min: recur_until_min,
+        reminders: []
+    });
+    return id;
+}
+// Reminder offset in minutes before the occurrence start.
+// Stored sorted and de-duplicated; 0 = at start.
+fn cc_event_add_reminder(cal: &mut CcCalendar, id: Int,
+                         offset_min: Int) -> Int {
+    let at = cc_event_index(cal, id);
+    if at < 0 {
+        return CC_ERR_NOT_FOUND;
+    }
+    if offset_min < 0 || offset_min > 40320 {
+        return CC_ERR_BAD_TIME;
+    }
+    var i = 0;
+    while i < cal.events[at].reminders.len() {
+        if cal.events[at].reminders[i] == offset_min {
+            return CC_OK;
+        }
+        i = i + 1;
+    }
+    cal.events[at].reminders.push(offset_min);
+    // Keep sorted ascending (insertion sort; lists are tiny).
+    var a = 1;
+    while a < cal.events[at].reminders.len() {
+        var b = a;
+        while b > 0 && cal.events[at].reminders[b]
+            < cal.events[at].reminders[b - 1] {
+            let tmp = cal.events[at].reminders[b];
+            cal.events[at].reminders[b]
+                = cal.events[at].reminders[b - 1];
+            cal.events[at].reminders[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return CC_OK;
+}
+fn cc_event_delete(cal: &mut CcCalendar, id: Int) -> Bool {
+    if cc_event_index(cal, id) < 0 {
+        return false;
+    }
+    var kept: List<CcEvent> = [];
+    var i = 0;
+    while i < cal.events.len() {
+        if cal.events[i].id != id {
+            kept.push(cc_clone_event(&cal.events[i]));
+        }
+        i = i + 1;
+    }
+    cal.events = kept;
+    return true;
+}
+fn cc_clone_event(e: &CcEvent) -> CcEvent {
+    var reminders: List<Int> = [];
+    var i = 0;
+    while i < e.reminders.len() {
+        reminders.push(e.reminders[i]);
+        i = i + 1;
+    }
+    return CcEvent {
+        id: e.id,
+        title: cc_copy(&e.title),
+        start_min: e.start_min,
+        end_min: e.end_min,
+        tz_offset_min: e.tz_offset_min,
+        recur_kind: e.recur_kind,
+        recur_interval: e.recur_interval,
+        recur_count: e.recur_count,
+        recur_until_min: e.recur_until_min,
+        reminders: reminders
+    };
+}
+// Start of the n-th occurrence (0-based). Monthly recurrence
+// keeps the local day-of-month, clamped to the month's length
+// (Jan 31 -> Feb 28/29 -> Mar 31: clamping does not drift,
+// because each occurrence is computed from the original date).
+fn cc_occurrence_start(event: &CcEvent, n: Int) -> Int {
+    if event.recur_kind == CC_RECUR_DAILY {
+        return event.start_min
+            + n * event.recur_interval * CC_MINUTES_PER_DAY;
+    }
+    if event.recur_kind == CC_RECUR_WEEKLY {
+        return event.start_min
+            + n * event.recur_interval * 7 * CC_MINUTES_PER_DAY;
+    }
+    if event.recur_kind == CC_RECUR_MONTHLY {
+        let local = event.start_min + event.tz_offset_min;
+        var days = local / CC_MINUTES_PER_DAY;
+        var minute_of_day = local % CC_MINUTES_PER_DAY;
+        if minute_of_day < 0 {
+            minute_of_day = minute_of_day + CC_MINUTES_PER_DAY;
+            days = days - 1;
+        }
+        let first = cc_civil_from_days(days);
+        let month_index = first.year * 12 + (first.month - 1)
+            + n * event.recur_interval;
+        let year = month_index / 12;
+        let month = month_index % 12 + 1;
+        var day = first.day;
+        let dim = cc_days_in_month(year, month);
+        if day > dim {
+            day = dim;
+        }
+        let occ_days = cc_days_from_civil(year, month, day);
+        return occ_days * CC_MINUTES_PER_DAY + minute_of_day
+            - event.tz_offset_min;
+    }
+    return event.start_min;
+}
+// Occurrence starts overlapping [window_start, window_end).
+// Windowed and capped at CC_MAX_OCCURRENCES so an unbounded
+// daily event cannot expand forever.
+fn cc_event_occurrences(event: &CcEvent, window_start: Int,
+                        window_end: Int) -> List<Int> {
+    if window_end <= window_start {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    var out: List<Int> = [];
+    let duration = event.end_min - event.start_min;
+    var n = 0;
+    var done = false;
+    while !done && n < CC_MAX_OCCURRENCES {
+        if event.recur_kind == CC_RECUR_NONE && n > 0 {
+            done = true;
+        } else if event.recur_count > 0
+            && n >= event.recur_count {
+            done = true;
+        } else {
+            let start = cc_occurrence_start(event, n);
+            if event.recur_until_min != 0
+                && start > event.recur_until_min {
+                done = true;
+            } else if start >= window_end {
+                done = true;
+            } else {
+                if start + duration > window_start {
+                    out.push(start);
+                }
+                n = n + 1;
+            }
+        }
+    }
+    return out;
+}
+// Ids of events with an occurrence overlapping [start, end).
+// `exclude_id` skips one event (checking an edit against the
+// rest); pass -1 to check against all.
+fn cc_find_conflicts(cal: &CcCalendar, start_min: Int,
+                     end_min: Int,
+                     exclude_id: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < cal.events.len() {
+        let event = &cal.events[i];
+        if event.id != exclude_id {
+            let occ = cc_event_occurrences(event, start_min,
+                                           end_min);
+            if occ.len() > 0 {
+                out.push(event.id);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Free slots inside [window_start, window_end) of at least
+// min_duration minutes, after merging every busy occurrence.
+fn cc_free_slots(cal: &CcCalendar, window_start: Int,
+                 window_end: Int,
+                 min_duration: Int) -> List<CcSlot> {
+    var busy: List<CcSlot> = [];
+    var i = 0;
+    while i < cal.events.len() {
+        let event = &cal.events[i];
+        let duration = event.end_min - event.start_min;
+        let occ = cc_event_occurrences(event, window_start,
+                                       window_end);
+        var j = 0;
+        while j < occ.len() {
+            var s = occ[j];
+            var e = occ[j] + duration;
+            if s < window_start {
+                s = window_start;
+            }
+            if e > window_end {
+                e = window_end;
+            }
+            if e > s {
+                busy.push(CcSlot { start_min: s, end_min: e });
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    // Insertion sort busy intervals by start.
+    var a = 1;
+    while a < busy.len() {
+        var b = a;
+        while b > 0
+            && busy[b].start_min < busy[b - 1].start_min {
+            let tmp_start = busy[b].start_min;
+            let tmp_end = busy[b].end_min;
+            busy[b].start_min = busy[b - 1].start_min;
+            busy[b].end_min = busy[b - 1].end_min;
+            busy[b - 1].start_min = tmp_start;
+            busy[b - 1].end_min = tmp_end;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var slots: List<CcSlot> = [];
+    var cursor = window_start;
+    var k = 0;
+    while k < busy.len() {
+        if busy[k].start_min > cursor
+            && busy[k].start_min - cursor >= min_duration {
+            slots.push(CcSlot {
+                start_min: cursor,
+                end_min: busy[k].start_min
+            });
+        }
+        if busy[k].end_min > cursor {
+            cursor = busy[k].end_min;
+        }
+        k = k + 1;
+    }
+    if window_end > cursor
+        && window_end - cursor >= min_duration {
+        slots.push(CcSlot {
+            start_min: cursor,
+            end_min: window_end
+        });
+    }
+    return slots;
+}
+// Reminder fire times (epoch minutes) for occurrences in the
+// window, sorted ascending.
+fn cc_reminder_times(cal: &CcCalendar, id: Int,
+                     window_start: Int,
+                     window_end: Int) -> List<Int> {
+    let at = cc_event_index(cal, id);
+    if at < 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    var out: List<Int> = [];
+    let event = &cal.events[at];
+    // Occurrences slightly after the window can still remind
+    // inside it; widen by the largest reminder offset.
+    var max_offset = 0;
+    var r = 0;
+    while r < event.reminders.len() {
+        if event.reminders[r] > max_offset {
+            max_offset = event.reminders[r];
+        }
+        r = r + 1;
+    }
+    let occ = cc_event_occurrences(
+        event, window_start, window_end + max_offset);
+    var i = 0;
+    while i < occ.len() {
+        var j = 0;
+        while j < event.reminders.len() {
+            let fire = occ[i] - event.reminders[j];
+            if fire >= window_start && fire < window_end {
+                out.push(fire);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var a = 1;
+    while a < out.len() {
+        var b = a;
+        while b > 0 && out[b] < out[b - 1] {
+            let tmp = out[b];
+            out[b] = out[b - 1];
+            out[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+// Local wall-clock minutes for an event's first occurrence.
+fn cc_event_local_start(event: &CcEvent) -> Int {
+    return event.start_min + event.tz_offset_min;
+}
+fn cc_error_name(code: Int) -> String {
+    if code == CC_OK {
+        return "ok";
+    }
+    if code == CC_ERR_BAD_NAME {
+        return "bad-name";
+    }
+    if code == CC_ERR_BAD_PHONE {
+        return "bad-phone";
+    }
+    if code == CC_ERR_BAD_EMAIL {
+        return "bad-email";
+    }
+    if code == CC_ERR_DUPLICATE {
+        return "duplicate";
+    }
+    if code == CC_ERR_NOT_FOUND {
+        return "not-found";
+    }
+    if code == CC_ERR_BAD_TIME {
+        return "bad-time";
+    }
+    if code == CC_ERR_BAD_RECURRENCE {
+        return "bad-recurrence";
+    }
+    if code == CC_ERR_BAD_INPUT {
+        return "bad-input";
+    }
+    return "invalid";
+}

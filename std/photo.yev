@@ -1,0 +1,688 @@
+// YEV photo engine (written in YEV): the platform-independent
+// model of a phone photo library -- photo metadata, EXIF
+// orientation, size estimation, thumbnail/crop planning, a
+// library with explicit access levels, bounded selection and
+// picker outcomes.
+//
+// Honest scope: this layer holds metadata, not pixels, and does
+// not read the device gallery. The platform adapter enumerates
+// real photos into PhotoMeta records (after the OS grants full or
+// limited access), runs the real picker and decodes/encodes the
+// real files; this engine validates records, plans sizes, keeps
+// the collection consistent and records picker outcomes. Access
+// level, picker result and file sizes are explicit inputs --
+// nothing here pretends to have seen the user's photos.
+//
+// Rules enforced here:
+//   * with no access, nothing is added or read as a library;
+//     limited access (the user picked a subset) is a distinct,
+//     visible state, never silently upgraded to full.
+//   * duplicate ids and duplicate content hashes are refused, so
+//     importing the same photo twice cannot double-count storage.
+//   * selection is bounded by a declared maximum; exceeding it is
+//     a named outcome, not a silent drop.
+//   * a picker that reports success with zero picks is a
+//     cancellation, and more picks than the declared maximum is
+//     an invalid result, not a clamp.
+
+// ---- outcomes ----
+const PHOTO_OK: Int = 1;
+const PHOTO_DENIED: Int = 2;
+const PHOTO_CANCELLED: Int = 3;
+const PHOTO_UNAVAILABLE: Int = 4;
+const PHOTO_INVALID: Int = 5;
+const PHOTO_DUPLICATE: Int = 6;
+const PHOTO_LIMIT: Int = 7;
+const PHOTO_NOT_FOUND: Int = 8;
+
+// ---- vocabulary ----
+const PHOTO_FORMAT_JPEG: Int = 1;
+const PHOTO_FORMAT_PNG: Int = 2;
+const PHOTO_FORMAT_HEIC: Int = 3;
+const PHOTO_FORMAT_RAW: Int = 4;
+const PHOTO_FORMAT_WEBP: Int = 5;
+
+const PHOTO_ACCESS_NONE: Int = 0;
+const PHOTO_ACCESS_LIMITED: Int = 1;
+const PHOTO_ACCESS_FULL: Int = 2;
+
+struct PhotoMeta {
+    id: String,
+    width: Int,
+    height: Int,
+    format: Int,
+    orientation: Int,
+    bytes: Int,
+    taken_at: Int,
+    hash: String,
+    tags: List<String>
+}
+struct PhotoSize {
+    width: Int,
+    height: Int
+}
+struct PhotoRect {
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int
+}
+struct PhotoLibrary {
+    photos: List<PhotoMeta>,
+    access: Int
+}
+struct PhotoSelection {
+    ids: List<String>,
+    max: Int
+}
+struct PhotoPickResult {
+    outcome: Int,
+    picked: Int
+}
+
+fn photo_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn photo_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn photo_outcome_name(outcome: Int) -> String {
+    if outcome == PHOTO_OK {
+        return "ok";
+    }
+    if outcome == PHOTO_DENIED {
+        return "denied";
+    }
+    if outcome == PHOTO_CANCELLED {
+        return "cancelled";
+    }
+    if outcome == PHOTO_UNAVAILABLE {
+        return "unavailable";
+    }
+    if outcome == PHOTO_INVALID {
+        return "invalid";
+    }
+    if outcome == PHOTO_DUPLICATE {
+        return "duplicate";
+    }
+    if outcome == PHOTO_LIMIT {
+        return "limit";
+    }
+    if outcome == PHOTO_NOT_FOUND {
+        return "not-found";
+    }
+    return "unknown";
+}
+fn photo_access_name(access: Int) -> String {
+    if access == PHOTO_ACCESS_NONE {
+        return "none";
+    }
+    if access == PHOTO_ACCESS_LIMITED {
+        return "limited";
+    }
+    if access == PHOTO_ACCESS_FULL {
+        return "full";
+    }
+    return "unknown";
+}
+fn photo_format_name(format: Int) -> String {
+    if format == PHOTO_FORMAT_JPEG {
+        return "jpeg";
+    }
+    if format == PHOTO_FORMAT_PNG {
+        return "png";
+    }
+    if format == PHOTO_FORMAT_HEIC {
+        return "heic";
+    }
+    if format == PHOTO_FORMAT_RAW {
+        return "raw";
+    }
+    if format == PHOTO_FORMAT_WEBP {
+        return "webp";
+    }
+    return "unknown";
+}
+fn photo_format_extension(format: Int) -> String {
+    if format == PHOTO_FORMAT_JPEG {
+        return "jpg";
+    }
+    if format == PHOTO_FORMAT_PNG {
+        return "png";
+    }
+    if format == PHOTO_FORMAT_HEIC {
+        return "heic";
+    }
+    if format == PHOTO_FORMAT_RAW {
+        return "dng";
+    }
+    if format == PHOTO_FORMAT_WEBP {
+        return "webp";
+    }
+    return "";
+}
+fn photo_format_is_lossless(format: Int) -> Bool {
+    return format == PHOTO_FORMAT_PNG || format == PHOTO_FORMAT_RAW;
+}
+
+// ---- metadata ----
+
+// `taken_at` is logical seconds supplied by the adapter (0 =
+// unknown); `hash` is a content hash string ("" = not computed,
+// which disables duplicate-content detection for that photo).
+fn photo_meta_new(id: &String, width: Int, height: Int,
+                  format: Int, orientation: Int, bytes: Int,
+                  taken_at: Int, hash: &String,
+                  tags: List<String>) -> PhotoMeta {
+    return PhotoMeta {
+        id: photo_copy(id),
+        width: width,
+        height: height,
+        format: format,
+        orientation: orientation,
+        bytes: bytes,
+        taken_at: taken_at,
+        hash: photo_copy(hash),
+        tags: tags
+    };
+}
+fn photo_is_valid(m: &PhotoMeta) -> Bool {
+    if photo_is_blank(&m.id) || m.width <= 0 || m.height <= 0 {
+        return false;
+    }
+    if m.format < PHOTO_FORMAT_JPEG || m.format > PHOTO_FORMAT_WEBP {
+        return false;
+    }
+    if m.orientation < 1 || m.orientation > 8 {
+        return false;
+    }
+    if m.bytes < 0 || m.taken_at < 0 {
+        return false;
+    }
+    return true;
+}
+// EXIF orientations 5..8 transpose the image: the displayed size
+// swaps width and height. Everything downstream (thumbnails,
+// aspect, layout) must use the effective size, not the stored one.
+fn photo_effective_size(m: &PhotoMeta) -> PhotoSize {
+    if m.orientation >= 5 && m.orientation <= 8 {
+        return PhotoSize { width: m.height, height: m.width };
+    }
+    return PhotoSize { width: m.width, height: m.height };
+}
+// Clockwise rotation to apply for display, per EXIF: 1,2 -> 0;
+// 3,4 -> 180; 5,6 -> 90; 7,8 -> 270. Invalid orientation -> -1.
+fn photo_rotation_deg(orientation: Int) -> Int {
+    if orientation == 1 || orientation == 2 {
+        return 0;
+    }
+    if orientation == 3 || orientation == 4 {
+        return 180;
+    }
+    if orientation == 5 || orientation == 6 {
+        return 90;
+    }
+    if orientation == 7 || orientation == 8 {
+        return 270;
+    }
+    return 0 - 1;
+}
+// Orientations 2, 4, 5 and 7 are mirrored (front-camera selfies
+// are the usual source).
+fn photo_is_mirrored(orientation: Int) -> Bool {
+    return orientation == 2 || orientation == 4
+        || orientation == 5 || orientation == 7;
+}
+fn photo_megapixels_milli(width: Int, height: Int) -> Int {
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    return width * height / 1000;
+}
+// Width/height in milli-units (4:3 -> 1333, 16:9 -> 1777).
+fn photo_aspect_milli(width: Int, height: Int) -> Int {
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    return width * 1000 / height;
+}
+fn photo_is_portrait(m: &PhotoMeta) -> Bool {
+    let size = photo_effective_size(m);
+    return size.height > size.width;
+}
+fn photo_has_tag(m: &PhotoMeta, tag: &String) -> Bool {
+    var i = 0;
+    while i < m.tags.len() {
+        if m.tags[i] == tag {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- size estimation + planning ----
+
+// Rough encoded-size estimate for planning (storage warnings,
+// upload budgets), NOT a promise about a real encoder: bytes per
+// pixel in milli-units at quality 100, scaled linearly by quality
+// for the lossy formats. RAW ignores quality (sensor data) and
+// PNG nearly does. Returns -1 for invalid inputs.
+fn photo_estimate_bytes(width: Int, height: Int, format: Int,
+                        quality: Int) -> Int {
+    if width <= 0 || height <= 0 || quality < 1 || quality > 100 {
+        return 0 - 1;
+    }
+    var milli_bpp = 0;
+    if format == PHOTO_FORMAT_JPEG {
+        milli_bpp = 350;
+    } else if format == PHOTO_FORMAT_HEIC {
+        milli_bpp = 200;
+    } else if format == PHOTO_FORMAT_WEBP {
+        milli_bpp = 250;
+    } else if format == PHOTO_FORMAT_PNG {
+        milli_bpp = 1500;
+    } else if format == PHOTO_FORMAT_RAW {
+        milli_bpp = 2000;
+    } else {
+        return 0 - 1;
+    }
+    var scaled = milli_bpp;
+    if format == PHOTO_FORMAT_JPEG || format == PHOTO_FORMAT_HEIC
+        || format == PHOTO_FORMAT_WEBP {
+        // Quality 1 still costs a floor of 10% of the q100 size.
+        scaled = milli_bpp * (10 + quality * 90 / 100) / 100;
+    }
+    return width * height * scaled / 1000;
+}
+// Largest size with the source aspect that fits the box. Without
+// allow_upscale a source already inside the box keeps its size
+// (upscaling a thumbnail invents pixels). Result is at least 1x1
+// for valid inputs; invalid inputs give 0x0.
+fn photo_fit_size(width: Int, height: Int, max_w: Int, max_h: Int,
+                   allow_upscale: Bool) -> PhotoSize {
+    if width <= 0 || height <= 0 || max_w <= 0 || max_h <= 0 {
+        return PhotoSize { width: 0, height: 0 };
+    }
+    if !allow_upscale && width <= max_w && height <= max_h {
+        return PhotoSize { width: width, height: height };
+    }
+    // Width-limited when max_w / width <= max_h / height,
+    // compared without floats.
+    var out_w = max_w;
+    var out_h = max_h;
+    if max_w * height <= max_h * width {
+        out_h = height * max_w / width;
+    } else {
+        out_w = width * max_h / height;
+    }
+    if out_w < 1 {
+        out_w = 1;
+    }
+    if out_h < 1 {
+        out_h = 1;
+    }
+    return PhotoSize { width: out_w, height: out_h };
+}
+fn photo_thumbnail_size(m: &PhotoMeta, max_w: Int,
+                        max_h: Int) -> PhotoSize {
+    let size = photo_effective_size(m);
+    return photo_fit_size(size.width, size.height, max_w, max_h,
+                          false);
+}
+// Scale by milli-factor (500 = half size), at least 1x1.
+fn photo_scaled_size(width: Int, height: Int,
+                      scale_milli: Int) -> PhotoSize {
+    if width <= 0 || height <= 0 || scale_milli <= 0 {
+        return PhotoSize { width: 0, height: 0 };
+    }
+    var w = width * scale_milli / 1000;
+    var h = height * scale_milli / 1000;
+    if w < 1 {
+        w = 1;
+    }
+    if h < 1 {
+        h = 1;
+    }
+    return PhotoSize { width: w, height: h };
+}
+// Intersect a requested crop with the image bounds. A crop with no
+// overlap (or non-positive size) gives a zero rect -- the caller
+// must check, an empty crop is never silently widened.
+fn photo_crop_clamp(width: Int, height: Int, x: Int, y: Int,
+                    w: Int, h: Int) -> PhotoRect {
+    if width <= 0 || height <= 0 || w <= 0 || h <= 0 {
+        return PhotoRect { x: 0, y: 0, w: 0, h: 0 };
+    }
+    var sx = x;
+    var sy = y;
+    var ex = x + w;
+    var ey = y + h;
+    if sx < 0 {
+        sx = 0;
+    }
+    if sy < 0 {
+        sy = 0;
+    }
+    if ex > width {
+        ex = width;
+    }
+    if ey > height {
+        ey = height;
+    }
+    if ex <= sx || ey <= sy {
+        return PhotoRect { x: 0, y: 0, w: 0, h: 0 };
+    }
+    return PhotoRect { x: sx, y: sy, w: ex - sx, h: ey - sy };
+}
+
+// ---- library ----
+
+fn photo_library_new(access: Int) -> PhotoLibrary {
+    var level = access;
+    if level < PHOTO_ACCESS_NONE || level > PHOTO_ACCESS_FULL {
+        level = PHOTO_ACCESS_NONE;
+    }
+    return PhotoLibrary { photos: [], access: level };
+}
+// The OS can change access at any time (Settings, limited-access
+// re-pick). Downgrading to none keeps the records the app already
+// legitimately holds but blocks new adds; it does not fabricate a
+// deletion the OS did not perform.
+fn photo_library_set_access(lib: &mut PhotoLibrary,
+                            access: Int) -> Bool {
+    if access < PHOTO_ACCESS_NONE || access > PHOTO_ACCESS_FULL {
+        return false;
+    }
+    lib.access = access;
+    return true;
+}
+fn photo_can_read_all(lib: &PhotoLibrary) -> Bool {
+    return lib.access == PHOTO_ACCESS_FULL;
+}
+fn photo_find(lib: &PhotoLibrary, id: &String) -> Int {
+    var i = 0;
+    while i < lib.photos.len() {
+        if lib.photos[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn photo_find_hash(lib: &PhotoLibrary, hash: &String) -> Int {
+    if hash.len() == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < lib.photos.len() {
+        if lib.photos[i].hash == hash {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Add a record the adapter enumerated or the app just captured.
+// Refused with no access, when invalid, on duplicate id, and on
+// duplicate content hash (same photo imported twice).
+fn photo_add(lib: &mut PhotoLibrary, meta: PhotoMeta) -> Int {
+    if lib.access == PHOTO_ACCESS_NONE {
+        return PHOTO_DENIED;
+    }
+    if !photo_is_valid(&meta) {
+        return PHOTO_INVALID;
+    }
+    if photo_find(lib, &meta.id) >= 0 {
+        return PHOTO_DUPLICATE;
+    }
+    if photo_find_hash(lib, &meta.hash) >= 0 {
+        return PHOTO_DUPLICATE;
+    }
+    lib.photos.push(meta);
+    return PHOTO_OK;
+}
+fn photo_remove(lib: &mut PhotoLibrary, id: &String) -> Int {
+    if lib.access == PHOTO_ACCESS_NONE {
+        return PHOTO_DENIED;
+    }
+    let at = photo_find(lib, id);
+    if at < 0 {
+        return PHOTO_NOT_FOUND;
+    }
+    lib.photos.remove(at);
+    return PHOTO_OK;
+}
+fn photo_count(lib: &PhotoLibrary) -> Int {
+    return lib.photos.len();
+}
+fn photo_total_bytes(lib: &PhotoLibrary) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < lib.photos.len() {
+        total = total + lib.photos[i].bytes;
+        i = i + 1;
+    }
+    return total;
+}
+fn photo_average_bytes(lib: &PhotoLibrary) -> Int {
+    if lib.photos.len() == 0 {
+        return 0;
+    }
+    return photo_total_bytes(lib) / lib.photos.len();
+}
+fn photo_ids_by_tag(lib: &PhotoLibrary,
+                    tag: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < lib.photos.len() {
+        if photo_has_tag(&lib.photos[i], tag) {
+            out.push(photo_copy(&lib.photos[i].id));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn photo_ids_by_format(lib: &PhotoLibrary,
+                       format: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < lib.photos.len() {
+        if lib.photos[i].format == format {
+            out.push(photo_copy(&lib.photos[i].id));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Ids newest-first (by_time) or largest-first; ties keep library
+// order. Insertion sort: libraries here are app-scale, and the
+// stable order matters more than asymptotics.
+fn photo_sorted_ids(lib: &PhotoLibrary,
+                    by_time: Bool) -> List<String> {
+    var order: List<Int> = [];
+    var i = 0;
+    while i < lib.photos.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < order.len() {
+        let key = order[a];
+        var key_value = lib.photos[key].bytes;
+        if by_time {
+            key_value = lib.photos[key].taken_at;
+        }
+        var b = a - 1;
+        var shifting = true;
+        while shifting && b >= 0 {
+            var other = lib.photos[order[b]].bytes;
+            if by_time {
+                other = lib.photos[order[b]].taken_at;
+            }
+            if other < key_value {
+                order[b + 1] = order[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        order[b + 1] = key;
+        a = a + 1;
+    }
+    var out: List<String> = [];
+    var j = 0;
+    while j < order.len() {
+        out.push(photo_copy(&lib.photos[order[j]].id));
+        j = j + 1;
+    }
+    return out;
+}
+fn photo_newest_id(lib: &PhotoLibrary) -> String {
+    if lib.photos.len() == 0 {
+        return "";
+    }
+    var best = 0;
+    var i = 1;
+    while i < lib.photos.len() {
+        if lib.photos[i].taken_at > lib.photos[best].taken_at {
+            best = i;
+        }
+        i = i + 1;
+    }
+    return photo_copy(&lib.photos[best].id);
+}
+// Photos taken in [from, to] logical seconds, inclusive.
+fn photo_count_in_range(lib: &PhotoLibrary, from: Int,
+                        to: Int) -> Int {
+    if to < from {
+        return 0;
+    }
+    var count = 0;
+    var i = 0;
+    while i < lib.photos.len() {
+        let t = lib.photos[i].taken_at;
+        if t >= from && t <= to {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// ---- bounded selection ----
+
+// max <= 0 means no declared bound.
+fn photo_selection_new(max: Int) -> PhotoSelection {
+    return PhotoSelection { ids: [], max: max };
+}
+fn photo_selection_contains(sel: &PhotoSelection,
+                            id: &String) -> Bool {
+    var i = 0;
+    while i < sel.ids.len() {
+        if sel.ids[i] == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Select a photo that exists in the library. Selecting twice is a
+// duplicate, exceeding the declared maximum is PHOTO_LIMIT, and
+// an unknown id is PHOTO_NOT_FOUND -- three different UI stories.
+fn photo_select(sel: &mut PhotoSelection, lib: &PhotoLibrary,
+                id: &String) -> Int {
+    if photo_find(lib, id) < 0 {
+        return PHOTO_NOT_FOUND;
+    }
+    if photo_selection_contains(sel, id) {
+        return PHOTO_DUPLICATE;
+    }
+    if sel.max > 0 && sel.ids.len() >= sel.max {
+        return PHOTO_LIMIT;
+    }
+    sel.ids.push(photo_copy(id));
+    return PHOTO_OK;
+}
+fn photo_deselect(sel: &mut PhotoSelection, id: &String) -> Int {
+    if !photo_selection_contains(sel, id) {
+        return PHOTO_NOT_FOUND;
+    }
+    var kept: List<String> = [];
+    var i = 0;
+    while i < sel.ids.len() {
+        if sel.ids[i] != id {
+            kept.push(photo_copy(&sel.ids[i]));
+        }
+        i = i + 1;
+    }
+    sel.ids = kept;
+    return PHOTO_OK;
+}
+fn photo_selection_count(sel: &PhotoSelection) -> Int {
+    return sel.ids.len();
+}
+fn photo_selection_is_full(sel: &PhotoSelection) -> Bool {
+    return sel.max > 0 && sel.ids.len() >= sel.max;
+}
+fn photo_selection_bytes(sel: &PhotoSelection,
+                         lib: &PhotoLibrary) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < sel.ids.len() {
+        let at = photo_find(lib, &sel.ids[i]);
+        if at >= 0 {
+            total = total + lib.photos[at].bytes;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+fn photo_selection_clear(sel: &mut PhotoSelection) -> Unit {
+    sel.ids = [];
+}
+
+// ---- picker outcome ----
+
+// Validate what the OS picker reported. `os_outcome` is PHOTO_OK /
+// PHOTO_CANCELLED / PHOTO_DENIED / PHOTO_UNAVAILABLE from the
+// adapter; `picked_count` and the declared `max_pick` (<= 0 =
+// unbounded) must agree with it. Inconsistent reports are
+// normalised to the honest outcome, never to a fake success:
+// success with zero picks is a cancellation, success without any
+// access is a denial, and over-max picks are invalid.
+fn photo_picker_finish(access: Int, os_outcome: Int,
+                       picked_count: Int,
+                       max_pick: Int) -> PhotoPickResult {
+    if os_outcome == PHOTO_CANCELLED {
+        return PhotoPickResult { outcome: PHOTO_CANCELLED,
+                                 picked: 0 };
+    }
+    if os_outcome == PHOTO_DENIED
+        || os_outcome == PHOTO_UNAVAILABLE {
+        return PhotoPickResult { outcome: os_outcome, picked: 0 };
+    }
+    if os_outcome != PHOTO_OK || picked_count < 0 {
+        return PhotoPickResult { outcome: PHOTO_INVALID, picked: 0 };
+    }
+    if access == PHOTO_ACCESS_NONE {
+        return PhotoPickResult { outcome: PHOTO_DENIED, picked: 0 };
+    }
+    if picked_count == 0 {
+        return PhotoPickResult { outcome: PHOTO_CANCELLED,
+                                 picked: 0 };
+    }
+    if max_pick > 0 && picked_count > max_pick {
+        return PhotoPickResult { outcome: PHOTO_INVALID, picked: 0 };
+    }
+    return PhotoPickResult { outcome: PHOTO_OK,
+                             picked: picked_count };
+}

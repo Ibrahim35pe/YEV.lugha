@@ -1,0 +1,1354 @@
+// Engines3 test: std/ai, std/media_session, std/contracts,
+// std/validation, std/testkit -- boundary checks for each.
+// The outer counter is independent of testkit on purpose, so a
+// broken testkit cannot report itself green.
+// Run: ./target/debug/yevc build tests/engines3/ai_contracts_test.yev
+//        -o /tmp/ai_contracts_test && /tmp/ai_contracts_test
+import "../../std/validation.yev";
+import "../../std/contracts.yev";
+import "../../std/testkit.yev";
+import "../../std/media_session.yev";
+import "../../std/ai.yev";
+import "../../std/ml.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: &String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got \"" + got
+                + "\" want \"" + want + "\"");
+    }
+}
+fn repeat_str(s: &String, n: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < n {
+        out += s;
+        i = i + 1;
+    }
+    return out;
+}
+fn contains(s: &String, needle: &String) -> Bool {
+    return testkit_contains(s, needle);
+}
+
+fn test_validation(c: &mut Checks) -> Unit {
+    println("== validation ==");
+    let email = valid_email_parse(&"User.Name+tag@Example.COM");
+    check(c, &"email valid", valid_email_is_valid(&email));
+    check_str(c, &"email normalised", &valid_email_value(&email),
+              &"User.Name+tag@example.com");
+    check_str(c, &"email local", &valid_email_local(&email),
+              &"User.Name+tag");
+    check_str(c, &"email domain", &valid_email_domain(&email),
+              &"example.com");
+    check(c, &"email empty", !valid_email_parse(&"").valid);
+    check_int(c, &"email empty code",
+              valid_email_parse(&"").error, VALID_ERR_EMPTY);
+    check(c, &"email no tld dot", !valid_email_parse(&"a@b").valid);
+    check(c, &"email double at", !valid_email_parse(&"a@@b.co").valid);
+    check(c, &"email leading dot local",
+          !valid_email_parse(&".a@b.co").valid);
+    check(c, &"email trailing dot local",
+          !valid_email_parse(&"a.@b.co").valid);
+    check(c, &"email double dot local",
+          !valid_email_parse(&"a..b@c.co").valid);
+    check(c, &"email hyphen label start",
+          !valid_email_parse(&"a@-b.co").valid);
+    check(c, &"email hyphen label end",
+          !valid_email_parse(&"a@b-.co").valid);
+    check(c, &"email tld one char", !valid_email_parse(&"a@b.c").valid);
+    check(c, &"email tld digit", !valid_email_parse(&"a@b.c0").valid);
+    check(c, &"email space", !valid_email_parse(&"a b@c.co").valid);
+    check(c, &"email double dot domain",
+          !valid_email_parse(&"a@b..co").valid);
+    check(c, &"email no local", !valid_email_parse(&"@b.co").valid);
+    check(c, &"email no domain", !valid_email_parse(&"a@").valid);
+    let long_local = repeat_str(&"a", 65) + "@b.co";
+    check_int(c, &"email local too long",
+              valid_email_parse(&long_local).error,
+              VALID_ERR_TOO_LONG);
+    let max_local = repeat_str(&"a", 64) + "@b.co";
+    check(c, &"email local at max", valid_email_parse(&max_local).valid);
+    var tampered = valid_email_parse(&"a@b.co");
+    tampered.value = "not an email";
+    check(c, &"email tampered rejected",
+          !valid_email_is_valid(&tampered));
+    check_str(c, &"email tampered value empty",
+              &valid_email_value(&tampered), &"");
+
+    let phone = valid_phone_parse(&"+20 100-123-4567");
+    check(c, &"phone valid", valid_phone_is_valid(&phone));
+    check_str(c, &"phone normalised", &valid_phone_value(&phone),
+              &"+201001234567");
+    check(c, &"phone has plus", valid_phone_has_plus(&phone));
+    check_int(c, &"phone digit count",
+              valid_phone_digit_count(&phone), 12);
+    let paren = valid_phone_parse(&"(555) 123-4567");
+    check_str(c, &"phone paren normalised",
+              &valid_phone_value(&paren), &"5551234567");
+    check(c, &"phone no plus", !valid_phone_has_plus(&paren));
+    check(c, &"phone 7 digits min",
+          valid_phone_parse(&"1234567").valid);
+    check(c, &"phone 6 digits", !valid_phone_parse(&"123456").valid);
+    check(c, &"phone 15 digits max",
+          valid_phone_parse(&"+123456789012345").valid);
+    check(c, &"phone 16 digits",
+          !valid_phone_parse(&"+1234567890123456").valid);
+    check(c, &"phone plus zero country",
+          !valid_phone_parse(&"+01234567").valid);
+    check(c, &"phone letters",
+          !valid_phone_parse(&"call-me-now").valid);
+    check(c, &"phone double separator",
+          !valid_phone_parse(&"+20--1001234").valid);
+    check(c, &"phone trailing separator",
+          !valid_phone_parse(&"201001234 ").valid);
+    check(c, &"phone double plus",
+          !valid_phone_parse(&"++201001234").valid);
+    check(c, &"phone unclosed paren",
+          !valid_phone_parse(&"(555 1234567").valid);
+    check(c, &"phone stray close paren",
+          !valid_phone_parse(&"555)1234567").valid);
+    check_int(c, &"phone invalid digit count",
+              valid_phone_digit_count(&valid_phone_parse(&"12")),
+              0 - 1);
+
+    let url = valid_url_parse(&"HTTPS://Example.COM:8443/path?q=1");
+    check(c, &"url valid", valid_url_is_valid(&url));
+    check_str(c, &"url scheme", &url.scheme, &"https");
+    check_str(c, &"url host", &url.host, &"example.com");
+    check_int(c, &"url port", url.port, 8443);
+    check(c, &"url explicit port", url.explicit_port);
+    check_str(c, &"url path", &url.path, &"/path?q=1");
+    check_str(c, &"url origin", &valid_url_origin(&url),
+              &"https://example.com:8443");
+    check(c, &"url secure", valid_url_is_secure(&url));
+    let local_url = valid_url_parse(&"http://localhost:8080");
+    check(c, &"url localhost", local_url.valid);
+    check_str(c, &"url default path", &local_url.path, &"/");
+    check(c, &"url http not secure", !valid_url_is_secure(&local_url));
+    let default_port = valid_url_parse(&"https://example.com/a");
+    check_int(c, &"url default https port", default_port.port, 443);
+    check(c, &"url default port not explicit",
+          !default_port.explicit_port);
+    check(c, &"url ipv4",
+          valid_url_parse(&"http://192.168.0.1/admin").valid);
+    check(c, &"url ipv4 octet over",
+          !valid_url_parse(&"https://999.1.1.1/").valid);
+    check(c, &"url ipv4 leading zero",
+          !valid_url_parse(&"http://192.168.00.1/").valid);
+    check(c, &"url ftp scheme",
+          !valid_url_parse(&"ftp://example.com/").valid);
+    check(c, &"url userinfo rejected",
+          !valid_url_parse(&"https://user:pass@example.com/").valid);
+    check(c, &"url port zero",
+          !valid_url_parse(&"https://example.com:0/").valid);
+    check(c, &"url port 65535 ok",
+          valid_url_parse(&"https://example.com:65535/").valid);
+    check(c, &"url port 65536",
+          !valid_url_parse(&"https://example.com:65536/").valid);
+    check(c, &"url port text",
+          !valid_url_parse(&"https://example.com:abc/").valid);
+    check(c, &"url single label host",
+          !valid_url_parse(&"https://example/").valid);
+    check(c, &"url space in host",
+          !valid_url_parse(&"https://exa mple.com/").valid);
+    check(c, &"url no scheme",
+          !valid_url_parse(&"example.com/path").valid);
+    check(c, &"url empty host",
+          !valid_url_parse(&"https:///path").valid);
+
+    var cap = valid_capability_new(&"camera", &"front", 100, 200);
+    check(c, &"cap valid", valid_capability_is_valid(&cap));
+    check(c, &"cap active at issue",
+          valid_capability_is_active(&cap, 100));
+    check(c, &"cap active before expiry",
+          valid_capability_is_active(&cap, 199));
+    check(c, &"cap expired at expiry",
+          !valid_capability_is_active(&cap, 200));
+    check(c, &"cap before issue",
+          !valid_capability_is_active(&cap, 99));
+    check_int(c, &"cap remaining",
+              valid_capability_remaining(&cap, 150), 50);
+    check_int(c, &"cap remaining expired",
+              valid_capability_remaining(&cap, 200), 0);
+    check(c, &"cap allows exact",
+          valid_capability_allows(&cap, &"CAMERA", &"front", 150));
+    check(c, &"cap scope mismatch",
+          !valid_capability_allows(&cap, &"camera", &"back", 150));
+    check(c, &"cap wildcard scope invalid",
+          !valid_capability_new(&"camera", &"*", 0, 10).valid);
+    check(c, &"cap blank scope invalid",
+          !valid_capability_new(&"camera", &" ", 0, 10).valid);
+    check(c, &"cap expiry not after issue",
+          !valid_capability_new(&"camera", &"front", 10, 10).valid);
+    check(c, &"cap bad name",
+          !valid_capability_new(&"9camera", &"front", 0, 10).valid);
+    check(c, &"cap revoke", valid_capability_revoke(&mut cap));
+    check(c, &"cap revoked inactive",
+          !valid_capability_is_active(&cap, 150));
+    check(c, &"cap second revoke false",
+          !valid_capability_revoke(&mut cap));
+
+    check(c, &"percent 0", valid_percent_new(0).valid);
+    check(c, &"percent 100", valid_percent_new(100).valid);
+    check(c, &"percent -1", !valid_percent_new(0 - 1).valid);
+    check(c, &"percent 101", !valid_percent_new(101).valid);
+    check(c, &"int range inverted", !valid_int_new(5, 10, 1).valid);
+    check_int(c, &"int value or fallback",
+              valid_int_value_or(&valid_percent_new(101), 7), 7);
+    check(c, &"text blank", !valid_text_new(&"   ", 10).valid);
+    check(c, &"text too long", !valid_text_new(&"abcdef", 5).valid);
+    check(c, &"text at max", valid_text_new(&"abcde", 5).valid);
+    check(c, &"text bad max", !valid_text_new(&"abc", 0).valid);
+
+    var handle = valid_closeable_open(1, &"file", &"a.txt");
+    check(c, &"closeable open", valid_closeable_is_open(&handle));
+    check(c, &"closeable use", valid_closeable_use(&mut handle));
+    check(c, &"closeable use again",
+          valid_closeable_use(&mut handle));
+    check_int(c, &"closeable use count", handle.use_count, 2);
+    check(c, &"closeable close", valid_closeable_close(&mut handle));
+    check(c, &"closeable is closed",
+          valid_closeable_is_closed(&handle));
+    check(c, &"closeable use after close refused",
+          !valid_closeable_use(&mut handle));
+    check_int(c, &"closeable use-after-close counted",
+              handle.use_after_close_attempts, 1);
+    check(c, &"closeable double close refused",
+          !valid_closeable_close(&mut handle));
+    check_int(c, &"closeable double close counted",
+              handle.double_close_attempts, 1);
+    check(c, &"closeable bad id",
+          !valid_closeable_open(0, &"file", &"x").valid);
+    var items: List<ValidCloseable> = [];
+    items.push(valid_closeable_open(1, &"file", &"a"));
+    var closed_one = valid_closeable_open(2, &"file", &"b");
+    valid_closeable_close(&mut closed_one);
+    items.push(closed_one);
+    items.push(valid_closeable_open(3, &"socket", &"c"));
+    let leaks = valid_closeable_leaks(&items);
+    check_int(c, &"closeable leak count", leaks.len(), 2);
+    check_str(c, &"closeable leak first", &leaks[0], &"file:a");
+    let scoped = valid_with_closeable(9, &"file", &"s",
+        |r: &mut ValidCloseable| -> Int {
+            valid_closeable_use(r);
+            return 42;
+        });
+    check_int(c, &"closeable scoped result", scoped.value, 42);
+    check(c, &"closeable scoped ran and closed",
+          scoped.ran && scoped.closed);
+    check_int(c, &"closeable scoped use count", scoped.use_count, 1);
+    let scoped_bad = valid_with_closeable(0, &"file", &"s",
+        |r: &mut ValidCloseable| -> Int {
+            return 1;
+        });
+    check_int(c, &"closeable scoped bad id", scoped_bad.value, 0 - 1);
+    check(c, &"closeable scoped bad body not run", !scoped_bad.ran);
+}
+
+fn test_contracts(c: &mut Checks) -> Unit {
+    println("== contracts ==");
+    var empty = contract_new(&"empty");
+    check(c, &"contract empty not proven",
+          !contract_is_proven(&empty));
+    check(c, &"contract empty report honest",
+          contains(&contract_report(&empty),
+                   &"nothing is proven"));
+
+    var con = contract_new(&"divide");
+    check(c, &"contract declare",
+          contract_declare(&mut con, &"divisor-nonzero", CONTRACT_PRE));
+    check_int(c, &"contract unproven after declare",
+              contract_unproven_count(&con), 1);
+    check_str(c, &"contract clause unproven state",
+              &contract_clause_state(&con, &"divisor-nonzero"),
+              &"unproven");
+    check_str(c, &"contract unproven list",
+              &contract_unproven(&con)[0], &"pre:divisor-nonzero");
+    check(c, &"contract duplicate declare refused",
+          !contract_declare(&mut con, &"divisor-nonzero",
+                            CONTRACT_PRE));
+    check(c, &"contract blank declare refused",
+          !contract_declare(&mut con, &" ", CONTRACT_PRE));
+    check(c, &"contract bad kind refused",
+          !contract_declare(&mut con, &"x", 99));
+    check_int(c, &"contract rejected declarations",
+              con.rejected_declarations, 3);
+    check(c, &"contract require pass",
+          contract_require(&mut con, &"divisor-nonzero", true));
+    check(c, &"contract kind mismatch refused",
+          !contract_ensure(&mut con, &"divisor-nonzero", true));
+    check(c, &"contract ensure fail recorded",
+          !contract_ensure(&mut con, &"result-finite", false));
+    check(c, &"contract invariant pass",
+          contract_invariant(&mut con, &"state-consistent", true));
+    check(c, &"contract range pass",
+          contract_require_range(&mut con, &"percent", 100, 0, 100));
+    check(c, &"contract range fail",
+          !contract_require_range(&mut con, &"percent2", 101, 0, 100));
+    check(c, &"contract range invalid bounds fail",
+          !contract_require_range(&mut con, &"bad-range", 5, 10, 1));
+    check_int(c, &"contract violated count",
+              contract_violated_count(&con), 3);
+    check_int(c, &"contract passed count",
+              contract_passed_count(&con), 3);
+    check_int(c, &"contract unproven count zero",
+              contract_unproven_count(&con), 0);
+    check(c, &"contract not proven with violations",
+          !contract_is_proven(&con));
+    check(c, &"contract violations listed",
+          contains(&contract_violations(&con)[0],
+                   &"post:result-finite"));
+    check(c, &"contract report counts",
+          contains(&contract_report(&con), &"violated=3"));
+    check(c, &"contract report names clause",
+          contains(&contract_report(&con),
+                   &"range percent2: violated"));
+
+    // Fail, then pass: history is remembered until reset.
+    var hist = contract_new(&"history");
+    contract_require(&mut hist, &"ready", false);
+    contract_require(&mut hist, &"ready", true);
+    check_str(c, &"contract passed after failure state",
+              &contract_clause_state(&hist, &"ready"),
+              &"passed-after-failure");
+    check(c, &"contract history blocks proven",
+          !contract_is_proven(&hist));
+    check(c, &"contract reset clause",
+          contract_reset_clause(&mut hist, &"ready"));
+    check_str(c, &"contract reset back to unproven",
+              &contract_clause_state(&hist, &"ready"), &"unproven");
+    check(c, &"contract reset unknown false",
+          !contract_reset_clause(&mut hist, &"nope"));
+    contract_require(&mut hist, &"ready", true);
+    check(c, &"contract proven after clean recheck",
+          contract_is_proven(&hist));
+
+    let range = contract_range_new(5, 10);
+    check(c, &"range contains lo", contract_range_contains(&range, 5));
+    check(c, &"range contains hi",
+          contract_range_contains(&range, 10));
+    check(c, &"range excludes below",
+          !contract_range_contains(&range, 4));
+    check_int(c, &"range width", contract_range_width(&range), 5);
+    check_int(c, &"range clamp low", contract_range_clamp(&range, 0), 5);
+    check_int(c, &"range clamp high",
+              contract_range_clamp(&range, 99), 10);
+    check_int(c, &"range clamp inside",
+              contract_range_clamp(&range, 7), 7);
+    let bad_range = contract_range_new(10, 5);
+    check(c, &"range invalid contains nothing",
+          !contract_range_contains(&bad_range, 7));
+    check_int(c, &"range invalid width",
+              contract_range_width(&bad_range), 0 - 1);
+    check_int(c, &"range invalid clamp unchanged",
+              contract_range_clamp(&bad_range, 7), 7);
+    let full = contract_range_new(0 - 9223372036854775807 - 1,
+                                  9223372036854775807);
+    check_int(c, &"range full width overflow guarded",
+              contract_range_width(&full), 0 - 1);
+
+    var misc = contract_new(&"misc");
+    check(c, &"contract nonempty pass",
+          contract_require_nonempty(&mut misc, &"name", &"yev"));
+    check(c, &"contract nonempty blank fail",
+          !contract_require_nonempty(&mut misc, &"blank", &"  "));
+    check(c, &"contract len between pass",
+          contract_require_len_between(&mut misc, &"len", &"abcd",
+                                       4, 4));
+    check(c, &"contract len between fail",
+          !contract_require_len_between(&mut misc, &"len2", &"abc",
+                                        4, 9));
+    check(c, &"contract float range pass",
+          contract_require_range_float(&mut misc, &"ratio", 0.5,
+                                       0.0, 1.0));
+    let nan = 0.0 / 0.0;
+    check(c, &"contract float nan fails",
+          !contract_require_range_float(&mut misc, &"nan", nan,
+                                        0.0, 1.0));
+    check(c, &"contract require fn",
+          contract_require_fn(&mut misc, &"fn-pre",
+                              || -> Bool { return true; }));
+
+    // Guard: failed precondition means the body never runs.
+    var guarded = contract_new(&"guarded");
+    var body_runs = 0;
+    let blocked = contract_guard(&mut guarded, &"input-ok",
+        || -> Bool { return false; },
+        || -> Int {
+            body_runs = body_runs + 1;
+            return 7;
+        },
+        &"output-ok",
+        |v: Int| -> Bool { return v > 0; });
+    check(c, &"guard blocked not ran", !blocked.ran);
+    check_str(c, &"guard post left unproven",
+              &contract_clause_state(&guarded, &"output-ok"),
+              &"unproven");
+    var guarded2 = contract_new(&"guarded2");
+    let ran = contract_guard(&mut guarded2, &"input-ok",
+        || -> Bool { return true; },
+        || -> Int {
+            body_runs = body_runs + 1;
+            return 7;
+        },
+        &"output-ok",
+        |v: Int| -> Bool { return v > 0; });
+    check(c, &"guard ran", ran.ran && ran.pre_ok && ran.post_ok);
+    check_int(c, &"guard value", ran.value, 7);
+    check(c, &"guard contract proven", contract_is_proven(&guarded2));
+    var guarded3 = contract_new(&"guarded3");
+    let post_fail = contract_guard(&mut guarded3, &"input-ok",
+        || -> Bool { return true; },
+        || -> Int { return 0 - 3; },
+        &"output-ok",
+        |v: Int| -> Bool { return v > 0; });
+    check(c, &"guard post fail", post_fail.ran && !post_fail.post_ok);
+}
+
+fn test_testkit(c: &mut Checks) -> Unit {
+    println("== testkit ==");
+    var rng_a = testkit_rng_new(42);
+    var rng_b = testkit_rng_new(42);
+    var same = true;
+    var i = 0;
+    while i < 10 {
+        if testkit_rng_next(&mut rng_a)
+            != testkit_rng_next(&mut rng_b) {
+            same = false;
+        }
+        i = i + 1;
+    }
+    check(c, &"testkit rng deterministic", same);
+    var rng_c = testkit_rng_new(43);
+    var rng_d = testkit_rng_new(42);
+    check(c, &"testkit rng seed matters",
+          testkit_rng_next(&mut rng_c)
+              != testkit_rng_next(&mut rng_d));
+    var rng_zero = testkit_rng_new(0);
+    check(c, &"testkit rng zero seed works",
+          testkit_rng_next(&mut rng_zero) >= 0);
+    var rng_neg = testkit_rng_new(0 - 7);
+    let neg_draw = testkit_rng_range(&mut rng_neg, 5, 10);
+    check(c, &"testkit rng negative seed range",
+          neg_draw >= 5 && neg_draw < 10);
+    var rng_range = testkit_rng_new(7);
+    var in_bounds = true;
+    i = 0;
+    while i < 500 {
+        let v = testkit_rng_range(&mut rng_range, 5, 10);
+        if v < 5 || v >= 10 {
+            in_bounds = false;
+        }
+        i = i + 1;
+    }
+    check(c, &"testkit rng range bounds 500 draws", in_bounds);
+    check_int(c, &"testkit rng empty range",
+              testkit_rng_range(&mut rng_range, 10, 10), 10);
+    check_int(c, &"testkit rng inverted range",
+              testkit_rng_range(&mut rng_range, 10, 5), 10);
+    let inclusive = testkit_rng_range_inclusive(&mut rng_range, 3, 3);
+    check_int(c, &"testkit rng inclusive single", inclusive, 3);
+    var rng_float = testkit_rng_new(9);
+    var float_ok = true;
+    i = 0;
+    while i < 200 {
+        let f = testkit_rng_float01(&mut rng_float);
+        if f < 0.0 || f >= 1.0 {
+            float_ok = false;
+        }
+        i = i + 1;
+    }
+    check(c, &"testkit rng float01 bounds", float_ok);
+    var xs: List<Int> = [1, 2, 3, 4, 5, 6, 7, 8];
+    var rng_shuffle = testkit_rng_new(123);
+    testkit_rng_shuffle_ints(&mut rng_shuffle, &mut xs);
+    var total = 0;
+    var seen: List<Int> = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    i = 0;
+    while i < xs.len() {
+        total = total + xs[i];
+        seen[xs[i]] = seen[xs[i]] + 1;
+        i = i + 1;
+    }
+    check_int(c, &"testkit shuffle sum preserved", total, 36);
+    var permutation = true;
+    i = 1;
+    while i <= 8 {
+        if seen[i] != 1 {
+            permutation = false;
+        }
+        i = i + 1;
+    }
+    check(c, &"testkit shuffle is permutation", permutation);
+    var empty_xs: List<Int> = [];
+    var picked_none = false;
+    match testkit_rng_pick_int(&mut rng_shuffle, &empty_xs) {
+        Some(v) => {
+            picked_none = false;
+        },
+        None => {
+            picked_none = true;
+        }
+    };
+    check(c, &"testkit pick empty none", picked_none);
+    let word = testkit_rng_string(&mut rng_shuffle, 12, &"abc");
+    check_int(c, &"testkit rng string len", word.len(), 12);
+    var alphabet_ok = true;
+    i = 0;
+    while i < word.len() {
+        let b = word.byte_at(i);
+        if b != 97 && b != 98 && b != 99 {
+            alphabet_ok = false;
+        }
+        i = i + 1;
+    }
+    check(c, &"testkit rng string alphabet", alphabet_ok);
+    check_str(c, &"testkit rng string empty alphabet",
+              &testkit_rng_string(&mut rng_shuffle, 5, &""), &"");
+
+    var suite = testkit_suite_new(&"demo", 42);
+    testkit_group(&mut suite, &"math");
+    testkit_assert_eq_int(&mut suite, &"adds", 2 + 2, 4);
+    testkit_assert_eq_string(&mut suite, &"name", &"yev", &"yev");
+    testkit_assert(&mut suite, &"truth", true);
+    testkit_group(&mut suite, &"text");
+    testkit_assert_contains(&mut suite, &"has", &"hello yev", &"yev");
+    testkit_assert_near(&mut suite, &"near", 1.0, 1.05, 0.1);
+    testkit_assert_in_range(&mut suite, &"range", 5, 5, 5);
+    testkit_assert_list_int_eq(&mut suite, &"list",
+                               &[1, 2, 3], &[1, 2, 3]);
+    testkit_skip(&mut suite, &"network", &"offline");
+    check_int(c, &"testkit suite passed", suite.passed, 7);
+    check_int(c, &"testkit suite failed", suite.failed, 0);
+    check_int(c, &"testkit suite skipped", suite.skipped, 1);
+    check_int(c, &"testkit suite groups", suite.groups.len(), 2);
+    check(c, &"testkit suite green", testkit_is_green(&suite));
+    check_int(c, &"testkit suite exit code",
+              testkit_exit_code(&suite), 0);
+    check_int(c, &"testkit pass rate",
+              testkit_pass_rate_milli(&suite), 1000);
+    check(c, &"testkit report pass",
+          contains(&testkit_report(&suite), &"RESULT: PASS"));
+    check(c, &"testkit report skip listed",
+          contains(&testkit_report(&suite), &"SKIP text/network"));
+
+    var failing = testkit_suite_new(&"failing", 1);
+    testkit_group(&mut failing, &"g");
+    testkit_assert_eq_int(&mut failing, &"bad", 1, 2);
+    testkit_assert_false(&mut failing, &"also-bad", true);
+    testkit_assert(&mut failing, &"good", true);
+    check_int(c, &"testkit failing counts", failing.failed, 2);
+    check(c, &"testkit failing not green",
+          !testkit_is_green(&failing));
+    check_int(c, &"testkit failing exit code",
+              testkit_exit_code(&failing), 1);
+    check_int(c, &"testkit failing pass rate",
+              testkit_pass_rate_milli(&failing), 333);
+    check(c, &"testkit report failure qualified",
+          contains(&testkit_report(&failing), &"FAIL g/bad"));
+    check(c, &"testkit report failure detail",
+          contains(&testkit_report(&failing), &"got 1 want 2"));
+
+    var empty_suite = testkit_suite_new(&"empty", 1);
+    check(c, &"testkit empty not green",
+          !testkit_is_green(&empty_suite));
+    check_int(c, &"testkit empty exit code",
+              testkit_exit_code(&empty_suite), 1);
+    check_int(c, &"testkit empty pass rate",
+              testkit_pass_rate_milli(&empty_suite), 0 - 1);
+    check(c, &"testkit empty report",
+          contains(&testkit_report(&empty_suite),
+                   &"NO TESTS RAN"));
+    var skip_only = testkit_suite_new(&"skip-only", 1);
+    testkit_skip(&mut skip_only, &"x", &"later");
+    check(c, &"testkit skip-only not green",
+          !testkit_is_green(&skip_only));
+
+    var near_suite = testkit_suite_new(&"near", 1);
+    testkit_assert_near(&mut near_suite, &"at-tolerance",
+                        1.0, 1.5, 0.5);
+    testkit_assert_near(&mut near_suite, &"past-tolerance",
+                        1.0, 1.6, 0.5);
+    let nan = 0.0 / 0.0;
+    testkit_assert_near(&mut near_suite, &"nan", nan, 1.0, 10.0);
+    testkit_assert_near(&mut near_suite, &"neg-tolerance",
+                        1.0, 1.0, 0.0 - 1.0);
+    check_int(c, &"testkit near passed", near_suite.passed, 1);
+    check_int(c, &"testkit near failed", near_suite.failed, 3);
+
+    var prop = testkit_suite_new(&"prop", 99);
+    check(c, &"testkit for-all passes",
+          testkit_for_all_int(&mut prop, &"bounded", 100, 0, 50,
+                              |v: Int| -> Bool {
+                                  return v >= 0 && v < 50;
+                              }));
+    check(c, &"testkit for-all counterexample",
+          !testkit_for_all_int(&mut prop, &"impossible", 10, 0, 50,
+                               |v: Int| -> Bool { return false; }));
+    check(c, &"testkit for-all report counterexample",
+          contains(&testkit_report(&prop), &"counterexample"));
+    check(c, &"testkit for-all zero cases fails",
+          !testkit_for_all_int(&mut prop, &"none", 0, 0, 50,
+                               |v: Int| -> Bool { return true; }));
+    var seeded_a = testkit_suite_new(&"a", 5);
+    var seeded_b = testkit_suite_new(&"b", 5);
+    check_int(c, &"testkit suite seed reproducible",
+              testkit_next_int(&mut seeded_a, 0, 1000000),
+              testkit_next_int(&mut seeded_b, 0, 1000000));
+}
+
+fn msess_three() -> MsessSession {
+    var s = msess_new();
+    msess_add_item(&mut s, 1, &"One", &"Artist A", 10000);
+    msess_add_item(&mut s, 2, &"Two", &"Artist B", 20000);
+    msess_add_item(&mut s, 3, &"Three", &"Artist C", 30000);
+    return s;
+}
+
+fn test_media_session(c: &mut Checks) -> Unit {
+    println("== media_session ==");
+    var s = msess_new();
+    check_int(c, &"msess starts idle", s.state, MSESS_IDLE);
+    check(c, &"msess play empty rejected", !msess_play(&mut s));
+    check(c, &"msess add item",
+          msess_add_item(&mut s, 1, &"One", &"A", 10000));
+    check(c, &"msess add duplicate id refused",
+          !msess_add_item(&mut s, 1, &"Dup", &"A", 1000));
+    check(c, &"msess add blank title refused",
+          !msess_add_item(&mut s, 2, &" ", &"A", 1000));
+    check(c, &"msess add zero duration refused",
+          !msess_add_item(&mut s, 2, &"Two", &"B", 0));
+    check(c, &"msess add negative duration refused",
+          !msess_add_item(&mut s, 2, &"Two", &"B", 0 - 5));
+    msess_add_item(&mut s, 2, &"Two", &"B", 20000);
+    msess_add_item(&mut s, 3, &"Three", &"C", 30000);
+    check_int(c, &"msess rejected counted", s.rejected_commands, 5);
+    check(c, &"msess play before prepare rejected",
+          !msess_play(&mut s));
+    check(c, &"msess prepare", msess_prepare(&mut s));
+    check_int(c, &"msess prepared state", s.state, MSESS_PREPARED);
+    check(c, &"msess play", msess_play(&mut s));
+    check(c, &"msess tick", msess_tick(&mut s, 4000));
+    check_int(c, &"msess position after tick", s.position_ms, 4000);
+    check_int(c, &"msess progress milli",
+              msess_progress_milli(&s), 400);
+    check_int(c, &"msess remaining", msess_remaining_ms(&s), 6000);
+    check(c, &"msess pause", msess_pause(&mut s));
+    msess_tick(&mut s, 5000);
+    check_int(c, &"msess paused tick holds", s.position_ms, 4000);
+    check(c, &"msess seek clamp low", msess_seek(&mut s, 0 - 100));
+    check_int(c, &"msess seek clamped to zero", s.position_ms, 0);
+    check(c, &"msess speed too low refused",
+          !msess_set_speed(&mut s, 249));
+    check(c, &"msess speed too high refused",
+          !msess_set_speed(&mut s, 4001));
+    check(c, &"msess speed 2x", msess_set_speed(&mut s, 2000));
+    msess_play(&mut s);
+    msess_tick(&mut s, 1000);
+    check_int(c, &"msess speed applies", s.position_ms, 2000);
+    msess_set_speed(&mut s, 1000);
+    check(c, &"msess volume over refused",
+          !msess_set_volume(&mut s, 101));
+    check(c, &"msess volume set", msess_set_volume(&mut s, 60));
+    msess_set_muted(&mut s, true);
+    check_int(c, &"msess muted effective volume",
+              msess_effective_volume(&s), 0);
+    msess_set_volume(&mut s, 50);
+    check_int(c, &"msess set volume unmutes",
+              msess_effective_volume(&s), 50);
+    check(c, &"msess repeat bad mode refused",
+          !msess_set_repeat(&mut s, 9));
+
+    // Next / previous boundaries, repeat off.
+    var q = msess_three();
+    msess_prepare(&mut q);
+    msess_play(&mut q);
+    check(c, &"msess previous at start refused",
+          !msess_previous(&mut q));
+    check(c, &"msess next", msess_next(&mut q));
+    check_int(c, &"msess next current", q.current, 1);
+    check_int(c, &"msess next resets position", q.position_ms, 0);
+    msess_tick(&mut q, 5000);
+    check(c, &"msess previous restarts after 3s",
+          msess_previous(&mut q));
+    check_int(c, &"msess previous restart same item", q.current, 1);
+    check_int(c, &"msess previous restart position",
+              q.position_ms, 0);
+    check(c, &"msess previous goes back", msess_previous(&mut q));
+    check_int(c, &"msess previous current", q.current, 0);
+    msess_next(&mut q);
+    msess_next(&mut q);
+    check(c, &"msess next at end refused", !msess_next(&mut q));
+    check_int(c, &"msess next at end stays", q.current, 2);
+    msess_set_repeat(&mut q, MSESS_REPEAT_ALL);
+    check(c, &"msess repeat-all next wraps", msess_next(&mut q));
+    check_int(c, &"msess repeat-all wrapped", q.current, 0);
+    check(c, &"msess repeat-all previous wraps",
+          msess_previous(&mut q));
+    check_int(c, &"msess repeat-all previous wrapped", q.current, 2);
+
+    // Tick carry-over, end of queue, play-after-end restart.
+    var carry = msess_new();
+    msess_add_item(&mut carry, 1, &"A", &"", 1000);
+    msess_add_item(&mut carry, 2, &"B", &"", 1000);
+    msess_prepare(&mut carry);
+    msess_play(&mut carry);
+    msess_tick(&mut carry, 1500);
+    check_int(c, &"msess tick carry current", carry.current, 1);
+    check_int(c, &"msess tick carry position", carry.position_ms, 500);
+    check_int(c, &"msess tick carry completed",
+              carry.completed_items, 1);
+    msess_tick(&mut carry, 500);
+    check_int(c, &"msess ended state", carry.state, MSESS_ENDED);
+    check_int(c, &"msess ended position at duration",
+              carry.position_ms, 1000);
+    check(c, &"msess play after end restarts", msess_play(&mut carry));
+    check_int(c, &"msess restart position", carry.position_ms, 0);
+    check(c, &"msess seek to end while playing completes",
+          msess_seek(&mut carry, 1000));
+    check_int(c, &"msess seek-to-end ended", carry.state, MSESS_ENDED);
+
+    // Repeat one: auto-advance restarts, manual next still moves.
+    var one = msess_three();
+    msess_set_repeat(&mut one, MSESS_REPEAT_ONE);
+    msess_prepare(&mut one);
+    msess_play(&mut one);
+    msess_tick(&mut one, 10000);
+    check_int(c, &"msess repeat-one same item", one.current, 0);
+    check_int(c, &"msess repeat-one position", one.position_ms, 0);
+    check_int(c, &"msess repeat-one completed",
+              one.completed_items, 1);
+    check(c, &"msess repeat-one manual next moves",
+          msess_next(&mut one));
+    check_int(c, &"msess repeat-one manual current", one.current, 1);
+
+    // Buffering holds position and only interrupts playback.
+    var buf = msess_three();
+    msess_prepare(&mut buf);
+    check(c, &"msess buffering when prepared refused",
+          !msess_set_buffering(&mut buf, true));
+    msess_play(&mut buf);
+    msess_tick(&mut buf, 2000);
+    check(c, &"msess buffering starts",
+          msess_set_buffering(&mut buf, true));
+    msess_tick(&mut buf, 5000);
+    check_int(c, &"msess buffering holds position",
+              buf.position_ms, 2000);
+    check(c, &"msess buffering ends",
+          msess_set_buffering(&mut buf, false));
+    check_int(c, &"msess buffering resumes playing",
+              buf.state, MSESS_PLAYING);
+
+    // Interruptions: transient resumes, permanent does not,
+    // duck lowers volume, user pause cancels resume, nesting.
+    var intr = msess_three();
+    msess_prepare(&mut intr);
+    msess_play(&mut intr);
+    check(c, &"msess interrupt bad kind refused",
+          !msess_interrupt_begin(&mut intr, 9));
+    check(c, &"msess transient begin",
+          msess_interrupt_begin(&mut intr,
+                                MSESS_INTERRUPT_TRANSIENT));
+    check_int(c, &"msess transient pauses", intr.state, MSESS_PAUSED);
+    check(c, &"msess transient end", msess_interrupt_end(&mut intr));
+    check_int(c, &"msess transient resumes",
+              intr.state, MSESS_PLAYING);
+    msess_interrupt_begin(&mut intr, MSESS_INTERRUPT_PERMANENT);
+    msess_interrupt_end(&mut intr);
+    check_int(c, &"msess permanent no resume",
+              intr.state, MSESS_PAUSED);
+    msess_play(&mut intr);
+    msess_interrupt_begin(&mut intr, MSESS_INTERRUPT_TRANSIENT);
+    msess_pause(&mut intr);
+    msess_interrupt_end(&mut intr);
+    check_int(c, &"msess user pause cancels resume",
+              intr.state, MSESS_PAUSED);
+    msess_play(&mut intr);
+    msess_set_volume(&mut intr, 80);
+    msess_interrupt_begin(&mut intr, MSESS_INTERRUPT_DUCK);
+    check_int(c, &"msess duck keeps playing",
+              intr.state, MSESS_PLAYING);
+    check_int(c, &"msess duck volume",
+              msess_effective_volume(&intr), 16);
+    msess_interrupt_end(&mut intr);
+    check_int(c, &"msess duck volume restored",
+              msess_effective_volume(&intr), 80);
+    msess_interrupt_begin(&mut intr, MSESS_INTERRUPT_TRANSIENT);
+    msess_interrupt_begin(&mut intr, MSESS_INTERRUPT_DUCK);
+    check_int(c, &"msess nested depth", intr.interruption_depth, 2);
+    msess_interrupt_end(&mut intr);
+    check_int(c, &"msess nested still paused",
+              intr.state, MSESS_PAUSED);
+    msess_interrupt_end(&mut intr);
+    check_int(c, &"msess nested resumes at zero",
+              intr.state, MSESS_PLAYING);
+    check(c, &"msess interrupt end without begin refused",
+          !msess_interrupt_end(&mut intr));
+
+    // Output routes.
+    var out_s = msess_three();
+    msess_prepare(&mut out_s);
+    msess_play(&mut out_s);
+    check(c, &"msess output bad refused",
+          !msess_set_output(&mut out_s, 99));
+    check(c, &"msess output headphones",
+          msess_set_output(&mut out_s, MSESS_OUTPUT_HEADPHONES));
+    check(c, &"msess disconnect non-current refused",
+          !msess_output_disconnected(&mut out_s,
+                                     MSESS_OUTPUT_BLUETOOTH));
+    check(c, &"msess headphones unplugged",
+          msess_output_disconnected(&mut out_s,
+                                    MSESS_OUTPUT_HEADPHONES));
+    check_int(c, &"msess unplug falls back to speaker",
+              out_s.output, MSESS_OUTPUT_SPEAKER);
+    check_int(c, &"msess unplug auto-pauses",
+              out_s.state, MSESS_PAUSED);
+    check(c, &"msess disconnect speaker refused",
+          !msess_output_disconnected(&mut out_s,
+                                     MSESS_OUTPUT_SPEAKER));
+
+    // Lock-screen view and metadata privacy.
+    var lock = msess_three();
+    check(c, &"msess lock hidden when idle",
+          !msess_lock_view(&lock).visible);
+    msess_prepare(&mut lock);
+    msess_play(&mut lock);
+    var view = msess_lock_view(&lock);
+    check(c, &"msess lock visible playing", view.visible);
+    check_str(c, &"msess lock title", &view.title, &"One");
+    check_str(c, &"msess lock artist", &view.artist, &"Artist A");
+    check(c, &"msess lock can pause", view.can_pause);
+    check(c, &"msess lock cannot play while playing", !view.can_play);
+    check(c, &"msess lock can next", view.can_next);
+    check(c, &"msess lock cannot previous at start",
+          !view.can_previous);
+    msess_set_hide_metadata(&mut lock, true);
+    view = msess_lock_view(&lock);
+    check_str(c, &"msess lock hidden metadata title",
+              &view.title, &"Media");
+    check_str(c, &"msess lock hidden metadata artist",
+              &view.artist, &"");
+    msess_stop(&mut lock);
+    check(c, &"msess lock hidden when stopped",
+          !msess_lock_view(&lock).visible);
+    check_int(c, &"msess stop resets position", lock.position_ms, 0);
+
+    // Remote commands.
+    var remote = msess_three();
+    msess_prepare(&mut remote);
+    check(c, &"msess remote toggle plays",
+          msess_remote_command(&mut remote, MSESS_CMD_TOGGLE));
+    check_int(c, &"msess remote playing", remote.state, MSESS_PLAYING);
+    check(c, &"msess remote forward",
+          msess_remote_command(&mut remote, MSESS_CMD_FORWARD_10S));
+    check_int(c, &"msess remote forward clamped to end completes",
+              remote.current, 1);
+    check(c, &"msess remote back",
+          msess_remote_command(&mut remote, MSESS_CMD_BACK_10S));
+    check_int(c, &"msess remote back clamped zero",
+              remote.position_ms, 0);
+    check(c, &"msess remote toggle pauses",
+          msess_remote_command(&mut remote, MSESS_CMD_TOGGLE));
+    check_int(c, &"msess remote paused", remote.state, MSESS_PAUSED);
+    check(c, &"msess remote bad command refused",
+          !msess_remote_command(&mut remote, 99));
+
+    // Error and reset.
+    var err = msess_three();
+    msess_prepare(&mut err);
+    msess_play(&mut err);
+    check(c, &"msess reset when healthy refused",
+          !msess_reset(&mut err));
+    msess_fail(&mut err, 42);
+    check_int(c, &"msess error state", err.state, MSESS_ERROR);
+    check(c, &"msess play in error refused", !msess_play(&mut err));
+    check(c, &"msess reset from error", msess_reset(&mut err));
+    check_int(c, &"msess reset to prepared", err.state, MSESS_PREPARED);
+    check(c, &"msess play after reset", msess_play(&mut err));
+
+    // Removal and clearing.
+    var rem = msess_three();
+    msess_prepare(&mut rem);
+    msess_play(&mut rem);
+    msess_next(&mut rem);
+    check(c, &"msess remove before current",
+          msess_remove_item(&mut rem, 1));
+    check_int(c, &"msess remove shifts current", rem.current, 0);
+    check_int(c, &"msess remove keeps playing item",
+              rem.queue[rem.current].id, 2);
+    check(c, &"msess remove current",
+          msess_remove_item(&mut rem, 2));
+    check_int(c, &"msess remove current pauses",
+              rem.state, MSESS_PAUSED);
+    check_int(c, &"msess remove current selects next",
+              rem.queue[rem.current].id, 3);
+    check(c, &"msess remove unknown refused",
+          !msess_remove_item(&mut rem, 99));
+    check(c, &"msess clear queue", msess_clear_queue(&mut rem));
+    check_int(c, &"msess clear idle", rem.state, MSESS_IDLE);
+    check_int(c, &"msess clear no current", rem.current, 0 - 1);
+
+    // Deterministic shuffle: permutation, current first, same
+    // seed same order, next follows the order.
+    var sh_a = msess_new();
+    var sh_b = msess_new();
+    var i = 1;
+    while i <= 6 {
+        msess_add_item(&mut sh_a, i, &"T", &"", 1000);
+        msess_add_item(&mut sh_b, i, &"T", &"", 1000);
+        i = i + 1;
+    }
+    msess_set_shuffle(&mut sh_a, true, 7);
+    msess_set_shuffle(&mut sh_b, true, 7);
+    check_int(c, &"msess shuffle order len",
+              sh_a.shuffle_order.len(), 6);
+    check_int(c, &"msess shuffle current first",
+              sh_a.shuffle_order[0], 0);
+    var same_order = true;
+    var seen_total = 0;
+    i = 0;
+    while i < 6 {
+        if sh_a.shuffle_order[i] != sh_b.shuffle_order[i] {
+            same_order = false;
+        }
+        seen_total = seen_total + sh_a.shuffle_order[i];
+        i = i + 1;
+    }
+    check(c, &"msess shuffle deterministic", same_order);
+    check_int(c, &"msess shuffle permutation sum", seen_total, 15);
+    msess_prepare(&mut sh_a);
+    msess_play(&mut sh_a);
+    let expected_next = sh_a.shuffle_order[1];
+    msess_next(&mut sh_a);
+    check_int(c, &"msess shuffle next follows order",
+              sh_a.current, expected_next);
+    msess_set_shuffle(&mut sh_a, false, 0);
+    check_int(c, &"msess shuffle off clears order",
+              sh_a.shuffle_order.len(), 0);
+    check_str(c, &"msess state name",
+              &msess_state_name(MSESS_BUFFERING), &"buffering");
+}
+
+fn ai_test_model() -> AiModel {
+    let content = "fake-model-weights-v1";
+    return ai_model_new(&"tiny", ai_parse_version(&"1.2.3"),
+                        content.len(), &ai_fingerprint(&content), 1);
+}
+fn ai_test_decl() -> AiDataDeclaration {
+    return ai_declare_data(&["prompt-text", "image"],
+                           &"answer questions",
+                           &"api.example.com", 30);
+}
+fn ai_test_budget() -> AiBudget {
+    return ai_budget_new(1000, 60000, 1000, 80);
+}
+fn ai_test_conditions() -> AiConditions {
+    return ai_conditions(100, 30000, 100, 90, false);
+}
+
+fn test_ai(c: &mut Checks) -> Unit {
+    println("== ai ==");
+    // Version parsing/comparison boundaries.
+    let v123 = ai_parse_version(&"1.2.3");
+    check(c, &"ai version parse", v123.valid);
+    check_str(c, &"ai version string", &ai_version_string(&v123),
+              &"1.2.3");
+    check(c, &"ai version two parts invalid",
+          !ai_parse_version(&"1.2").valid);
+    check(c, &"ai version four parts invalid",
+          !ai_parse_version(&"1.2.3.4").valid);
+    check(c, &"ai version prefix invalid",
+          !ai_parse_version(&"v1.2.3").valid);
+    check(c, &"ai version negative invalid",
+          !ai_parse_version(&"1.-2.3").valid);
+    check(c, &"ai version zero invalid",
+          !ai_parse_version(&"0.0.0").valid);
+    check(c, &"ai version empty invalid",
+          !ai_parse_version(&"").valid);
+    check_int(c, &"ai version compare less",
+              ai_version_compare(&ai_parse_version(&"1.2.3"),
+                                 &ai_parse_version(&"1.2.4")),
+              0 - 1);
+    check_int(c, &"ai version compare major wins",
+              ai_version_compare(&ai_parse_version(&"2.0.0"),
+                                 &ai_parse_version(&"1.9.9")), 1);
+    check(c, &"ai version at least equal",
+          ai_version_at_least(&v123, &v123));
+    check(c, &"ai version at least false",
+          !ai_version_at_least(&v123,
+                               &ai_parse_version(&"1.3.0")));
+
+    // Fingerprint anchored to the known SHA-256 of "abc".
+    check_str(c, &"ai fingerprint sha256 abc",
+              &ai_fingerprint(&"abc"),
+              &"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let content = "fake-model-weights-v1";
+    let model = ai_test_model();
+    check(c, &"ai model descriptor valid", model.valid);
+    check(c, &"ai model bad fingerprint invalid",
+          !ai_model_new(&"m", v123, 10, &"XYZ", 1).valid);
+    check(c, &"ai model uppercase fingerprint invalid",
+          !ai_model_new(&"m", v123, 10,
+                        &repeat_str(&"A", 64), 1).valid);
+    check(c, &"ai model zero size invalid",
+          !ai_model_new(&"m", v123, 0,
+                        &repeat_str(&"a", 64), 1).valid);
+    check(c, &"ai model zero dims invalid",
+          !ai_model_new(&"m", v123, 10,
+                        &repeat_str(&"a", 64), 0).valid);
+    let verified = ai_verify_model(&model, &content,
+                                   &ai_parse_version(&"1.0.0"));
+    check(c, &"ai verify ok", verified.ok);
+    check_int(c, &"ai verify reason ok", verified.reason,
+              AI_VERIFY_OK);
+    let size_bad = ai_verify_model(&model, &"short",
+                                   &ai_parse_version(&"1.0.0"));
+    check(c, &"ai verify size mismatch", !size_bad.ok);
+    check_int(c, &"ai verify size reason", size_bad.reason,
+              AI_VERIFY_SIZE_MISMATCH);
+    let tampered_content = "fake-model-weights-v2";
+    let fp_bad = ai_verify_model(&model, &tampered_content,
+                                 &ai_parse_version(&"1.0.0"));
+    check_int(c, &"ai verify fingerprint reason", fp_bad.reason,
+              AI_VERIFY_FINGERPRINT_MISMATCH);
+    let old = ai_verify_model(&model, &content,
+                              &ai_parse_version(&"2.0.0"));
+    check_int(c, &"ai verify version too old", old.reason,
+              AI_VERIFY_VERSION_TOO_OLD);
+    let bad_desc = ai_verify_model(
+        &ai_model_new(&"m", v123, 0, &"x", 1), &content, &v123);
+    check_int(c, &"ai verify bad descriptor", bad_desc.reason,
+              AI_VERIFY_BAD_DESCRIPTOR);
+
+    // Data declaration boundaries.
+    let decl = ai_declare_data(&["prompt-text", "image"],
+                               &"answer questions",
+                               &"api.example.com", 30);
+    check(c, &"ai declaration valid", ai_declaration_valid(&decl));
+    let empty_cats: List<String> = [];
+    check(c, &"ai declaration empty categories",
+          !ai_declare_data(&empty_cats, &"p", &"d", 0).declared);
+    check(c, &"ai declaration duplicate category",
+          !ai_declare_data(&["a", "a"], &"p", &"d", 0).declared);
+    check(c, &"ai declaration blank purpose",
+          !ai_declare_data(&["a"], &" ", &"d", 0).declared);
+    check(c, &"ai declaration blank destination",
+          !ai_declare_data(&["a"], &"p", &"", 0).declared);
+    check(c, &"ai declaration negative retention",
+          !ai_declare_data(&["a"], &"p", &"d", 0 - 1).declared);
+    check(c, &"ai declaration retention too long",
+          !ai_declare_data(&["a"], &"p", &"d", 3651).declared);
+    check(c, &"ai declaration zero retention ok",
+          ai_declare_data(&["a"], &"p", &"d", 0).declared);
+
+    // Policy boundaries.
+    let local_policy = ai_policy_new(AI_LOCAL, false, 1000);
+    check(c, &"ai policy local valid", local_policy.valid);
+    check(c, &"ai policy local with fallback invalid",
+          !ai_policy_new(AI_LOCAL, true, 1000).valid);
+    check(c, &"ai policy bad placement invalid",
+          !ai_policy_new(99, false, 1000).valid);
+    check_int(c, &"ai policy default ceiling",
+              ai_policy_new(AI_LOCAL, false, 0).max_input_chars,
+              100000);
+    check(c, &"ai policy negative ceiling invalid",
+          !ai_policy_new(AI_LOCAL, false, 0 - 1).valid);
+    check(c, &"ai disclosure local",
+          contains(&ai_transfer_disclosure(&local_policy, &decl),
+                   &"no data leaves"));
+    let remote_policy = ai_policy_new(AI_REMOTE, false, 1000);
+    let disclosure = ai_transfer_disclosure(&remote_policy, &decl);
+    check(c, &"ai disclosure remote destination",
+          contains(&disclosure, &"api.example.com"));
+    check(c, &"ai disclosure remote categories",
+          contains(&disclosure, &"prompt-text, image"));
+    check(c, &"ai disclosure remote retention",
+          contains(&disclosure, &"retained 30 days"));
+    check(c, &"ai disclosure remote undeclared",
+          contains(&ai_transfer_disclosure(&remote_policy,
+                                           &ai_no_declaration()),
+                   &"NOT declared"));
+    let lf_policy = ai_policy_new(AI_LOCAL_FIRST, true, 1000);
+    check(c, &"ai disclosure local-first fallback",
+          contains(&ai_transfer_disclosure(&lf_policy, &decl),
+                   &"remote fallback"));
+
+    // Budget evaluation boundaries.
+    let budget = ai_test_budget();
+    check(c, &"ai budget valid", budget.valid);
+    check(c, &"ai budget bad warn invalid",
+          !ai_budget_new(100, 60000, 100, 100).valid);
+    check(c, &"ai budget zero memory invalid",
+          !ai_budget_new(0, 60000, 100, 80).valid);
+    let ok_cond = ai_test_conditions();
+    check_int(c, &"ai budget ok level",
+              ai_budget_evaluate(&budget, &ok_cond).level,
+              AI_BUDGET_OK);
+    let warn_edge = ai_conditions(800, 30000, 100, 90, false);
+    check_int(c, &"ai budget degraded at warn edge",
+              ai_budget_evaluate(&budget, &warn_edge).level,
+              AI_BUDGET_DEGRADED);
+    check_int(c, &"ai budget degraded quality",
+              ai_budget_evaluate(&budget, &warn_edge).quality_milli,
+              500);
+    let just_under = ai_conditions(799, 30000, 100, 90, false);
+    check_int(c, &"ai budget ok just under warn",
+              ai_budget_evaluate(&budget, &just_under).level,
+              AI_BUDGET_OK);
+    let mem_over = ai_conditions(1001, 30000, 100, 90, false);
+    check_int(c, &"ai budget memory over stopped",
+              ai_budget_evaluate(&budget, &mem_over).level,
+              AI_BUDGET_STOPPED);
+    let temp_over = ai_conditions(100, 60001, 100, 90, false);
+    check_int(c, &"ai budget temp over stopped",
+              ai_budget_evaluate(&budget, &temp_over).level,
+              AI_BUDGET_STOPPED);
+    let temp_edge = ai_conditions(100, 60000, 100, 90, false);
+    check_int(c, &"ai budget temp at limit degraded not stopped",
+              ai_budget_evaluate(&budget, &temp_edge).level,
+              AI_BUDGET_DEGRADED);
+    let energy_over = ai_conditions(100, 30000, 1001, 90, false);
+    check_int(c, &"ai budget energy over stopped",
+              ai_budget_evaluate(&budget, &energy_over).level,
+              AI_BUDGET_STOPPED);
+    let battery_low = ai_conditions(100, 30000, 100, 14, false);
+    check_int(c, &"ai budget battery low degraded",
+              ai_budget_evaluate(&budget, &battery_low).level,
+              AI_BUDGET_DEGRADED);
+    let battery_edge = ai_conditions(100, 30000, 100, 15, false);
+    check_int(c, &"ai budget battery 15 ok",
+              ai_budget_evaluate(&budget, &battery_edge).level,
+              AI_BUDGET_OK);
+    let battery_critical = ai_conditions(100, 30000, 100, 4, false);
+    check_int(c, &"ai budget battery critical stopped",
+              ai_budget_evaluate(&budget, &battery_critical).level,
+              AI_BUDGET_STOPPED);
+    let charging = ai_conditions(100, 30000, 100, 4, true);
+    check_int(c, &"ai budget charging overrides battery",
+              ai_budget_evaluate(&budget, &charging).level,
+              AI_BUDGET_OK);
+    let battery_bogus = ai_conditions(100, 30000, 100, 101, false);
+    check_int(c, &"ai budget bogus battery stopped",
+              ai_budget_evaluate(&budget, &battery_bogus).level,
+              AI_BUDGET_STOPPED);
+    let degraded_verdict = ai_budget_evaluate(&budget, &warn_edge);
+    let plan = ai_degrade_plan(&degraded_verdict, &local_policy);
+    check_int(c, &"ai degrade ceiling quarter",
+              plan.max_input_chars, 250);
+    check(c, &"ai degrade smaller model", plan.use_smaller_model);
+    check(c, &"ai degrade streams", plan.stream_output);
+    let stopped_plan = ai_degrade_plan(
+        &ai_budget_evaluate(&budget, &mem_over), &local_policy);
+    check_int(c, &"ai stopped plan no input",
+              stopped_plan.max_input_chars, 0);
+    check(c, &"ai memory fits small model",
+          ai_memory_fits(&model, &budget));
+    let huge = ai_model_new(&"huge", v123, 10737418240,
+                            &repeat_str(&"b", 64), 1);
+    check(c, &"ai memory huge model does not fit",
+          !ai_memory_fits(&huge, &budget));
+
+    // Session gate: local.
+    var session = ai_session_new(local_policy, ai_test_model(),
+                                 ai_no_declaration(), budget);
+    let unverified = ai_can_run(&mut session, &ok_cond, 10);
+    check(c, &"ai unverified blocked", !unverified.allowed);
+    check_int(c, &"ai unverified reason", unverified.reason,
+              AI_REASON_UNVERIFIED_MODEL);
+    let session_verify = ai_session_verify(
+        &mut session, &content, &ai_parse_version(&"1.0.0"));
+    check(c, &"ai session verify ok", session_verify.ok);
+    let allowed = ai_can_run(&mut session, &ok_cond, 1000);
+    check(c, &"ai local allowed at ceiling", allowed.allowed);
+    check_int(c, &"ai local placement used",
+              allowed.placement_used, AI_LOCAL);
+    check(c, &"ai local not degraded", !allowed.degraded);
+    let too_large = ai_can_run(&mut session, &ok_cond, 1001);
+    check_int(c, &"ai input too large reason", too_large.reason,
+              AI_REASON_INPUT_TOO_LARGE);
+    let negative_input = ai_can_run(&mut session, &ok_cond, 0 - 1);
+    check(c, &"ai negative input blocked", !negative_input.allowed);
+    let degraded_run = ai_can_run(&mut session, &warn_edge, 250);
+    check(c, &"ai degraded allowed at reduced ceiling",
+          degraded_run.allowed && degraded_run.degraded);
+    check_int(c, &"ai degraded quality",
+              degraded_run.quality_milli, 500);
+    let degraded_too_large = ai_can_run(&mut session, &warn_edge, 251);
+    check(c, &"ai degraded ceiling enforced",
+          !degraded_too_large.allowed);
+    let stopped_local = ai_can_run(&mut session, &mem_over, 10);
+    check(c, &"ai local stopped budget blocked",
+          !stopped_local.allowed);
+    check_int(c, &"ai local never silently remote",
+              session.remote_runs, 0);
+    check(c, &"ai audit recorded",
+          ai_audit_count(&session) >= 5);
+    check(c, &"ai audit names placement",
+          contains(&ai_audit_entry(&session, 2), &"placement=local"));
+    check_str(c, &"ai audit out of range",
+              &ai_audit_entry(&session, 9999), &"");
+
+    // Session gate: remote requires declaration.
+    var remote_undeclared = ai_session_new(remote_policy, ai_test_model(),
+                                           ai_no_declaration(),
+                                           budget);
+    ai_session_verify(&mut remote_undeclared, &content,
+                      &ai_parse_version(&"1.0.0"));
+    let remote_blocked = ai_can_run(&mut remote_undeclared,
+                                    &ok_cond, 10);
+    check_int(c, &"ai remote undeclared reason",
+              remote_blocked.reason,
+              AI_REASON_UNDECLARED_TRANSFER);
+    var remote_session = ai_session_new(remote_policy, ai_test_model(), ai_test_decl(),
+                                        budget);
+    ai_session_verify(&mut remote_session, &content,
+                      &ai_parse_version(&"1.0.0"));
+    let remote_allowed = ai_can_run(&mut remote_session,
+                                    &mem_over, 10);
+    check(c, &"ai remote allowed despite local memory",
+          remote_allowed.allowed);
+    check_int(c, &"ai remote placement used",
+              remote_allowed.placement_used, AI_REMOTE);
+    let remote_battery = ai_can_run(&mut remote_session,
+                                    &battery_critical, 10);
+    check_int(c, &"ai remote critical battery blocked",
+              remote_battery.reason, AI_REASON_BUDGET_STOPPED);
+
+    // Local-first fallback: only explicit + declared.
+    var fallback_session = ai_session_new(lf_policy, ai_test_model(), ai_test_decl(),
+                                          budget);
+    ai_session_verify(&mut fallback_session, &content,
+                      &ai_parse_version(&"1.0.0"));
+    let local_first_ok = ai_can_run(&mut fallback_session,
+                                    &ok_cond, 10);
+    check_int(c, &"ai local-first stays local when healthy",
+              local_first_ok.placement_used, AI_LOCAL);
+    check(c, &"ai local-first no fallback flag when local",
+          !local_first_ok.fallback_used);
+    let fell_back = ai_can_run(&mut fallback_session, &mem_over, 10);
+    check(c, &"ai fallback allowed when declared", fell_back.allowed);
+    check(c, &"ai fallback flagged", fell_back.fallback_used);
+    check_int(c, &"ai fallback placement remote",
+              fell_back.placement_used, AI_REMOTE);
+    var fallback_undeclared = ai_session_new(lf_policy, ai_test_model(),
+                                             ai_no_declaration(),
+                                             budget);
+    ai_session_verify(&mut fallback_undeclared, &content,
+                      &ai_parse_version(&"1.0.0"));
+    let fallback_blocked = ai_can_run(&mut fallback_undeclared,
+                                      &mem_over, 10);
+    check_int(c, &"ai fallback undeclared blocked",
+              fallback_blocked.reason,
+              AI_REASON_UNDECLARED_TRANSFER);
+    var no_fallback = ai_session_new(
+        ai_policy_new(AI_LOCAL_FIRST, false, 1000), ai_test_model(),
+        ai_test_decl(),
+        budget);
+    ai_session_verify(&mut no_fallback, &content,
+                      &ai_parse_version(&"1.0.0"));
+    let no_fallback_run = ai_can_run(&mut no_fallback, &mem_over, 10);
+    check_int(c, &"ai fallback not allowed blocked by budget",
+              no_fallback_run.reason, AI_REASON_BUDGET_STOPPED);
+
+    // Local inference over std/ml through the gate.
+    let linear = ml_linear_train(&[0.0, 1.0, 2.0, 3.0],
+                                 &[1.0, 3.0, 5.0, 7.0]);
+    var infer_session = ai_session_new(local_policy, ai_test_model(),
+                                       ai_no_declaration(), budget);
+    ai_session_verify(&mut infer_session, &content,
+                      &ai_parse_version(&"1.0.0"));
+    let prediction = ai_local_linear_predict(&mut infer_session,
+                                             &linear, 10.0,
+                                             &ok_cond);
+    check(c, &"ai linear predict ok", prediction.ok);
+    check(c, &"ai linear predict value",
+          prediction.value > 20.9 && prediction.value < 21.1);
+    let stopped_prediction = ai_local_linear_predict(
+        &mut infer_session, &linear, 10.0, &mem_over);
+    check(c, &"ai linear predict stopped budget",
+          !stopped_prediction.ok);
+    let untrained = ml_linear_train(&[1.0], &[1.0]);
+    let untrained_prediction = ai_local_linear_predict(
+        &mut infer_session, &untrained, 10.0, &ok_cond);
+    check_int(c, &"ai linear untrained refused",
+              untrained_prediction.reason, AI_REASON_BAD_MODEL);
+    var remote_infer = ai_session_new(remote_policy, ai_test_model(), ai_test_decl(),
+                                      budget);
+    ai_session_verify(&mut remote_infer, &content,
+                      &ai_parse_version(&"1.0.0"));
+    let remote_prediction = ai_local_linear_predict(
+        &mut remote_infer, &linear, 10.0, &ok_cond);
+    check_int(c, &"ai local predict under remote policy refused",
+              remote_prediction.reason, AI_REASON_WRONG_PLACEMENT);
+
+    let logistic = ml_logistic_train(
+        &[[0.0], [1.0], [5.0], [6.0]], &[0, 0, 1, 1], 0.5, 200);
+    check(c, &"ai logistic trained", logistic.trained);
+    let classified = ai_local_logistic_classify(
+        &mut infer_session, &logistic, &[6.0], &ok_cond);
+    check(c, &"ai logistic classify ok", classified.ok);
+    check_int(c, &"ai logistic label", classified.label, 1);
+    check(c, &"ai logistic probability high",
+          classified.probability_milli > 500);
+    let wrong_dims = ai_local_logistic_classify(
+        &mut infer_session, &logistic, &[1.0, 2.0], &ok_cond);
+    check_int(c, &"ai logistic wrong dims refused",
+              wrong_dims.reason, AI_REASON_BAD_MODEL);
+
+    // Estimates.
+    check_int(c, &"ai tokens empty", ai_estimate_tokens(&""), 0);
+    check_int(c, &"ai tokens 4 chars", ai_estimate_tokens(&"abcd"), 1);
+    check_int(c, &"ai tokens 5 chars rounds up",
+              ai_estimate_tokens(&"abcde"), 2);
+    check_int(c, &"ai cost negative price",
+              ai_estimate_cost_milli(&"abcd", 0 - 1), 0 - 1);
+    check_int(c, &"ai cost estimate",
+              ai_estimate_cost_milli(&repeat_str(&"a", 4000), 2000),
+              2000);
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    test_validation(&mut c);
+    test_contracts(&mut c);
+    test_testkit(&mut c);
+    test_media_session(&mut c);
+    test_ai(&mut c);
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

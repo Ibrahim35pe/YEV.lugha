@@ -1,0 +1,1487 @@
+// Device + security engines test: bluetooth_nfc, biometric,
+// contacts_calendar, files_share, haptics, secure_storage --
+// all six imported into one program (also proves no name
+// collisions between them). Boundary checks per engine.
+// Run: ./target/debug/yevc build \
+//        tests/engines3/device_secure_test.yev \
+//        -o /tmp/device_secure_test && /tmp/device_secure_test
+import "../../std/bluetooth_nfc.yev";
+import "../../std/biometric.yev";
+import "../../std/contacts_calendar.yev";
+import "../../std/files_share.yev";
+import "../../std/haptics.yev";
+import "../../std/secure_storage.yev";
+import "../../std/hash.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn opt_or(value: Option<String>, fallback: &String) -> String {
+    match value {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            return fallback.slice(0, fallback.len());
+        },
+    };
+}
+fn repeat_char(ch: &String, count: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < count {
+        out += ch;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn test_bluetooth(c: &mut Checks) -> Unit {
+    println("== bluetooth ==");
+    check_str(c, &"address normalized upper",
+              btn_normalize_address(&"aa:bb:cc:dd:ee:ff"),
+              &"AA:BB:CC:DD:EE:FF");
+    check(c, &"address bad hex",
+          !btn_address_valid(&"GG:BB:CC:DD:EE:FF"));
+    check(c, &"address bad separator",
+          !btn_address_valid(&"AA-BB-CC-DD-EE-FF"));
+    check(c, &"address too short",
+          !btn_address_valid(&"AA:BB:CC"));
+    check(c, &"rssi lower bound", btn_rssi_valid(0 - 127));
+    check(c, &"rssi upper bound", btn_rssi_valid(10));
+    check(c, &"rssi below range", !btn_rssi_valid(0 - 128));
+    check(c, &"rssi above range", !btn_rssi_valid(11));
+    check_str(c, &"signal very-close",
+              btn_signal_class(0 - 55), &"very-close");
+    check_str(c, &"signal near edge",
+              btn_signal_class(0 - 70), &"near");
+    check_str(c, &"signal far edge",
+              btn_signal_class(0 - 85), &"far");
+    check_str(c, &"signal very-far",
+              btn_signal_class(0 - 86), &"very-far");
+    check(c, &"uuid16 valid", btn_uuid_valid(&"180F"));
+    check(c, &"uuid128 valid",
+          btn_uuid_valid(
+              &"0000180f-0000-1000-8000-00805f9b34fb"));
+    check(c, &"uuid bad", !btn_uuid_valid(&"180"));
+    check(c, &"uuid128 bad dash",
+          !btn_uuid_valid(
+              &"0000180f0000-1000-8000-00805f9b34fb"));
+    check_int(c, &"mtu clamped low", btn_clamp_mtu(10), 23);
+    check_int(c, &"mtu clamped high", btn_clamp_mtu(999), 517);
+    check_int(c, &"max payload at min mtu",
+              btn_max_write_payload(23), 20);
+
+    var mgr = btn_manager_new();
+    check_int(c, &"scan with unknown adapter refused",
+              btn_start_scan(&mut mgr, 100, 10),
+              BTN_ERR_ADAPTER_OFF);
+    btn_set_adapter_state(&mut mgr, BTN_ADAPTER_UNAUTHORIZED);
+    check_int(c, &"scan unauthorized distinct",
+              btn_start_scan(&mut mgr, 100, 10),
+              BTN_ERR_UNAUTHORIZED);
+    btn_set_adapter_state(&mut mgr, BTN_ADAPTER_UNSUPPORTED);
+    check_int(c, &"scan unsupported distinct",
+              btn_start_scan(&mut mgr, 100, 10),
+              BTN_ERR_UNSUPPORTED);
+    btn_set_adapter_state(&mut mgr, BTN_ADAPTER_ON);
+    check_int(c, &"scan timeout zero refused",
+              btn_start_scan(&mut mgr, 100, 0),
+              BTN_ERR_BAD_STATE);
+    check_int(c, &"scan timeout over cap refused",
+              btn_start_scan(&mut mgr, 100, 121),
+              BTN_ERR_BAD_STATE);
+    check_int(c, &"sighting before scan refused",
+              btn_record_sighting(&mut mgr,
+                                  &"AA:BB:CC:DD:EE:01",
+                                  &"band", 0 - 60, 100),
+              BTN_ERR_NOT_SCANNING);
+    check_int(c, &"scan starts",
+              btn_start_scan(&mut mgr, 100, 10), BTN_OK);
+    check_int(c, &"sighting bad address",
+              btn_record_sighting(&mut mgr, &"nope", &"x",
+                                  0 - 60, 101),
+              BTN_ERR_BAD_ADDRESS);
+    check_int(c, &"sighting bad rssi",
+              btn_record_sighting(&mut mgr,
+                                  &"AA:BB:CC:DD:EE:01",
+                                  &"band", 0 - 200, 101),
+              BTN_ERR_BAD_RSSI);
+    check_int(c, &"sighting ok",
+              btn_record_sighting(&mut mgr,
+                                  &"aa:bb:cc:dd:ee:01",
+                                  &"band", 0 - 80, 101),
+              BTN_OK);
+    check_int(c, &"sighting again dedup",
+              btn_record_sighting(&mut mgr,
+                                  &"AA:BB:CC:DD:EE:01",
+                                  &"", 0 - 60, 102),
+              BTN_OK);
+    check_int(c, &"one device after dedup",
+              btn_device_count(&mgr), 1);
+    check_int(c, &"sightings counted",
+              mgr.devices[0].sightings, 2);
+    check_int(c, &"best rssi kept",
+              mgr.devices[0].best_rssi, 0 - 60);
+    check_str(c, &"name kept when sighting unnamed",
+              mgr.devices[0].name.slice(
+                  0, mgr.devices[0].name.len()),
+              &"band");
+    btn_record_sighting(&mut mgr, &"AA:BB:CC:DD:EE:02",
+                        &"buds", 0 - 90, 102);
+    check_str(c, &"strongest device",
+              btn_strongest_device(&mgr),
+              &"AA:BB:CC:DD:EE:01");
+    check(c, &"scan not expired yet",
+          !btn_scan_expired(&mut mgr, 109));
+    check(c, &"scan expires at timeout",
+          btn_scan_expired(&mut mgr, 110));
+    check(c, &"scan stopped after expiry", !mgr.scanning);
+
+    check_int(c, &"connect unknown device",
+              btn_connect(&mut mgr, &"AA:BB:CC:DD:EE:99"),
+              BTN_ERR_UNKNOWN_DEVICE);
+    check_int(c, &"result without connecting refused",
+              btn_connection_result(&mut mgr,
+                                    &"AA:BB:CC:DD:EE:01",
+                                    true),
+              BTN_ERR_BAD_STATE);
+    check_int(c, &"connect starts",
+              btn_connect(&mut mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_OK);
+    check_int(c, &"double connect refused",
+              btn_connect(&mut mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_ERR_BAD_STATE);
+    check_int(c, &"connect fails",
+              btn_connection_result(&mut mgr,
+                                    &"AA:BB:CC:DD:EE:01",
+                                    false),
+              BTN_OK);
+    check_int(c, &"failed state",
+              btn_conn_state(&mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_CONN_FAILED);
+    check_int(c, &"reconnect after failure",
+              btn_connect(&mut mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_OK);
+    check_int(c, &"connected",
+              btn_connection_result(&mut mgr,
+                                    &"AA:BB:CC:DD:EE:01",
+                                    true),
+              BTN_OK);
+    check_int(c, &"bond starts",
+              btn_bond(&mut mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_OK);
+    check_int(c, &"bond result",
+              btn_bond_result(&mut mgr, &"AA:BB:CC:DD:EE:01",
+                              true),
+              BTN_OK);
+    check_int(c, &"bonded state",
+              btn_bond_state(&mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_BOND_BONDED);
+    check_int(c, &"mtu negotiated clamped",
+              btn_set_mtu(&mut mgr, &"AA:BB:CC:DD:EE:01",
+                          9999),
+              BTN_OK);
+    check_int(c, &"mtu value",
+              btn_mtu(&mgr, &"AA:BB:CC:DD:EE:01"), 517);
+    check_int(c, &"mtu for disconnected refused",
+              btn_set_mtu(&mut mgr, &"AA:BB:CC:DD:EE:02",
+                          100),
+              BTN_ERR_BAD_STATE);
+
+    // GATT: battery level 2A19 read+notify, control 2A20 write.
+    check_int(c, &"add characteristic",
+              btn_add_characteristic(
+                  &mut mgr, &"AA:BB:CC:DD:EE:01", &"2A19",
+                  BTN_PROP_READ + BTN_PROP_NOTIFY),
+              BTN_OK);
+    check_int(c, &"duplicate characteristic refused",
+              btn_add_characteristic(
+                  &mut mgr, &"AA:BB:CC:DD:EE:01", &"2A19",
+                  BTN_PROP_READ),
+              BTN_ERR_BAD_STATE);
+    check_int(c, &"bad uuid characteristic refused",
+              btn_add_characteristic(
+                  &mut mgr, &"AA:BB:CC:DD:EE:01", &"zz",
+                  BTN_PROP_READ),
+              BTN_ERR_BAD_UUID);
+    check_int(c, &"add write characteristic",
+              btn_add_characteristic(
+                  &mut mgr, &"AA:BB:CC:DD:EE:01", &"2A20",
+                  BTN_PROP_WRITE),
+              BTN_OK);
+    check_int(c, &"read allowed",
+              btn_check_read(&mgr, &"AA:BB:CC:DD:EE:01",
+                             &"2A19"),
+              BTN_OK);
+    check_int(c, &"read without property refused",
+              btn_check_read(&mgr, &"AA:BB:CC:DD:EE:01",
+                             &"2A20"),
+              BTN_ERR_NO_PROPERTY);
+    check_int(c, &"write allowed within mtu",
+              btn_check_write(&mgr, &"AA:BB:CC:DD:EE:01",
+                              &"2A20", 514, true),
+              BTN_OK);
+    check_int(c, &"write over mtu refused",
+              btn_check_write(&mgr, &"AA:BB:CC:DD:EE:01",
+                              &"2A20", 515, true),
+              BTN_ERR_PAYLOAD_TOO_BIG);
+    check_int(c, &"write-no-response without property",
+              btn_check_write(&mgr, &"AA:BB:CC:DD:EE:01",
+                              &"2A20", 1, false),
+              BTN_ERR_NO_PROPERTY);
+    check_int(c, &"notify subscribe",
+              btn_set_notify(&mut mgr, &"AA:BB:CC:DD:EE:01",
+                             &"2A19", true),
+              BTN_OK);
+    check_int(c, &"notify without property refused",
+              btn_set_notify(&mut mgr, &"AA:BB:CC:DD:EE:01",
+                             &"2A20", true),
+              BTN_ERR_NO_PROPERTY);
+    // Prune: buds last seen 102, band connected (kept anyway).
+    check_int(c, &"prune stale drops buds only",
+              btn_prune_stale(&mut mgr, 1000, 60), 1);
+    check_int(c, &"disconnect",
+              btn_disconnect(&mut mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_OK);
+    check(c, &"subscription cleared on disconnect",
+          !mgr.devices[0].characteristics[0].subscribed);
+    check_int(c, &"read while disconnected refused",
+              btn_check_read(&mgr, &"AA:BB:CC:DD:EE:01",
+                             &"2A19"),
+              BTN_ERR_BAD_STATE);
+    // Adapter off mid-connection drops it.
+    btn_connect(&mut mgr, &"AA:BB:CC:DD:EE:01");
+    btn_connection_result(&mut mgr, &"AA:BB:CC:DD:EE:01",
+                          true);
+    btn_set_adapter_state(&mut mgr, BTN_ADAPTER_OFF);
+    check_int(c, &"adapter off disconnects",
+              btn_conn_state(&mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_CONN_DISCONNECTED);
+    check_int(c, &"connect while off refused",
+              btn_connect(&mut mgr, &"AA:BB:CC:DD:EE:01"),
+              BTN_ERR_ADAPTER_OFF);
+}
+
+fn test_nfc(c: &mut Checks) -> Unit {
+    println("== nfc / ndef ==");
+    var records: List<BtnNdefRecord> = [];
+    records.push(btn_ndef_text_record(&"en", &"hello"));
+    records.push(btn_ndef_uri_record(
+        &"https://www.example.com/x"));
+    let encoded = btn_ndef_encode(&records);
+    check(c, &"ndef encoded non-empty", encoded.len() > 0);
+    check_int(c, &"first header MB set ME clear",
+              encoded[0] / 64 % 2, 0);
+    let decoded = btn_ndef_decode(&encoded);
+    check(c, &"ndef roundtrip ok", decoded.ok);
+    check_int(c, &"ndef record count",
+              decoded.records.len(), 2);
+    check_str(c, &"text value roundtrip",
+              btn_ndef_text_value(&decoded.records[0]),
+              &"hello");
+    check_str(c, &"text language roundtrip",
+              btn_ndef_text_language(&decoded.records[0]),
+              &"en");
+    check_str(c, &"uri value roundtrip",
+              btn_ndef_uri_value(&decoded.records[1]),
+              &"https://www.example.com/x");
+    check_int(c, &"uri longest prefix code",
+              decoded.records[1].payload[0], 2);
+    // Long payload (>= 256) uses 4-byte length.
+    var big_records: List<BtnNdefRecord> = [];
+    big_records.push(btn_ndef_text_record(
+        &"en", &repeat_char(&"x", 300)));
+    let big_encoded = btn_ndef_encode(&big_records);
+    let big_decoded = btn_ndef_decode(&big_encoded);
+    check(c, &"long record roundtrip", big_decoded.ok);
+    check_int(c, &"long text length",
+              btn_ndef_text_value(&big_decoded.records[0])
+                  .len(),
+              300);
+    // Truncated, trailing, missing ME, chunked.
+    var truncated: List<Int> = [];
+    var i = 0;
+    while i < encoded.len() - 1 {
+        truncated.push(encoded[i]);
+        i = i + 1;
+    }
+    check_int(c, &"truncated rejected",
+              btn_ndef_decode(&truncated).error,
+              BTN_NDEF_ERR_TRUNCATED);
+    var trailing = btn_ndef_encode(&records);
+    trailing.push(0);
+    check_int(c, &"trailing rejected",
+              btn_ndef_decode(&trailing).error,
+              BTN_NDEF_ERR_TRAILING);
+    var no_end: List<Int> = [145, 1, 3, 84, 2, 101, 110];
+    check_int(c, &"missing message-end rejected",
+              btn_ndef_decode(&no_end).error,
+              BTN_NDEF_ERR_NO_MESSAGE_END);
+    var chunked: List<Int> = [241, 1, 0, 84];
+    check_int(c, &"chunked rejected plainly",
+              btn_ndef_decode(&chunked).error,
+              BTN_NDEF_ERR_BAD_TNF);
+    var empty_records: List<BtnNdefRecord> = [];
+    check_int(c, &"empty record list encodes empty",
+              btn_ndef_encode(&empty_records).len(), 0);
+    var bad_tnf: List<BtnNdefRecord> = [];
+    bad_tnf.push(BtnNdefRecord {
+        tnf: BTN_TNF_UNCHANGED,
+        record_type: "T",
+        payload: [0]
+    });
+    check_int(c, &"unchanged tnf encode refused",
+              btn_ndef_encode(&bad_tnf).len(), 0);
+    // UTF-16 text record is not silently mis-decoded.
+    var utf16 = btn_ndef_text_record(&"en", &"hi");
+    utf16.payload[0] = 128 + 2;
+    check_str(c, &"utf16 text refused",
+              btn_ndef_text_value(&utf16), &"");
+
+    // Tag session.
+    var session = btn_nfc_new();
+    btn_nfc_set_availability(&mut session, false, false);
+    check_int(c, &"polling unsupported",
+              btn_nfc_start_polling(&mut session),
+              BTN_ERR_UNSUPPORTED);
+    btn_nfc_set_availability(&mut session, true, false);
+    check_int(c, &"polling disabled",
+              btn_nfc_start_polling(&mut session),
+              BTN_ERR_ADAPTER_OFF);
+    btn_nfc_set_availability(&mut session, true, true);
+    check_int(c, &"tag found while idle refused",
+              btn_nfc_tag_found(&mut session, &"04A1", 144,
+                                true),
+              BTN_ERR_BAD_STATE);
+    check_int(c, &"polling starts",
+              btn_nfc_start_polling(&mut session), BTN_OK);
+    check_int(c, &"tag found",
+              btn_nfc_tag_found(&mut session, &"04A1", 20,
+                                true),
+              BTN_OK);
+    check_int(c, &"write over capacity refused",
+              btn_nfc_check_write(&session, &records),
+              BTN_ERR_PAYLOAD_TOO_BIG);
+    var small: List<BtnNdefRecord> = [];
+    small.push(btn_ndef_text_record(&"en", &"hi"));
+    let written = btn_nfc_write(&mut session, &small);
+    check(c, &"write within capacity", written.len() > 0);
+    check_int(c, &"writes counted", session.writes, 1);
+    let read_back = btn_nfc_read(&mut session, &written);
+    check(c, &"read back ok", read_back.ok);
+    check_int(c, &"reads counted", session.reads, 1);
+    btn_nfc_tag_lost(&mut session);
+    check_int(c, &"tag lost returns to polling",
+              session.state, BTN_NFC_POLLING);
+    btn_nfc_tag_found(&mut session, &"04B2", 144, false);
+    check_int(c, &"read-only tag write refused",
+              btn_nfc_check_write(&session, &small),
+              BTN_ERR_NO_PROPERTY);
+    btn_nfc_stop(&mut session);
+    check_int(c, &"session idle after stop",
+              session.state, BTN_NFC_IDLE);
+}
+
+fn test_biometric(c: &mut Checks) -> Unit {
+    println("== biometric ==");
+    check_int(c, &"lockout duration 1st",
+              bio_lockout_duration(1), 30);
+    check_int(c, &"lockout duration 2nd",
+              bio_lockout_duration(2), 60);
+    check_int(c, &"lockout duration 3rd",
+              bio_lockout_duration(3), 120);
+    check_int(c, &"lockout duration capped",
+              bio_lockout_duration(10), 1800);
+
+    var engine = bio_engine_new();
+    check_int(c, &"no hardware verdict",
+              bio_availability(&engine, BIO_STRENGTH_STRONG,
+                               1000),
+              BIO_ERR_NO_HARDWARE);
+    bio_report_device(&mut engine, BIO_KIND_FINGERPRINT,
+                      BIO_STRENGTH_STRONG, true, false, 2, 1);
+    check_int(c, &"hardware unavailable verdict",
+              bio_availability(&engine, BIO_STRENGTH_STRONG,
+                               1000),
+              BIO_ERR_HW_UNAVAILABLE);
+    bio_report_device(&mut engine, BIO_KIND_FINGERPRINT,
+                      BIO_STRENGTH_STRONG, true, true, 0, 1);
+    check_int(c, &"none enrolled verdict",
+              bio_availability(&engine, BIO_STRENGTH_STRONG,
+                               1000),
+              BIO_ERR_NONE_ENROLLED);
+    check(c, &"fallback recommended when none enrolled",
+          bio_fallback_recommended(&engine,
+                                   BIO_STRENGTH_STRONG,
+                                   1000));
+    bio_report_device(&mut engine, BIO_KIND_FACE,
+                      BIO_STRENGTH_WEAK, true, true, 1, 1);
+    check_int(c, &"weak refused for strong operation",
+              bio_availability(&engine, BIO_STRENGTH_STRONG,
+                               1000),
+              BIO_ERR_TOO_WEAK);
+    check_int(c, &"weak ok for weak operation",
+              bio_availability(&engine, BIO_STRENGTH_WEAK,
+                               1000),
+              BIO_AVAILABLE);
+    check_int(c, &"bad strength refused",
+              bio_availability(&engine, 99, 1000),
+              BIO_ERR_BAD_INPUT);
+    bio_report_device(&mut engine, BIO_KIND_FINGERPRINT,
+                      BIO_STRENGTH_STRONG, true, true, 2, 1);
+    check_int(c, &"available",
+              bio_availability(&engine, BIO_STRENGTH_STRONG,
+                               1000),
+              BIO_AVAILABLE);
+
+    check_int(c, &"result without prompt ignored",
+              bio_prompt_result(&mut engine,
+                                BIO_OUTCOME_SUCCESS, 1000),
+              0);
+    check_int(c, &"blank operation refused",
+              bio_begin_prompt(&mut engine, &"  ",
+                               BIO_STRENGTH_STRONG, 1000),
+              BIO_ERR_BAD_INPUT);
+    check_int(c, &"prompt begins",
+              bio_begin_prompt(&mut engine, &"unlock-vault",
+                               BIO_STRENGTH_STRONG, 1000),
+              BIO_AVAILABLE);
+    check_int(c, &"second prompt refused",
+              bio_begin_prompt(&mut engine, &"other",
+                               BIO_STRENGTH_STRONG, 1000),
+              BIO_ERR_BAD_STATE);
+    let token = bio_prompt_result(&mut engine,
+                                  BIO_OUTCOME_SUCCESS, 1001);
+    check(c, &"success issues token", token > 0);
+    check(c, &"token valid for its operation",
+          bio_token_valid(&engine, token, &"unlock-vault",
+                          1002));
+    check(c, &"token invalid for other operation",
+          !bio_token_valid(&engine, token, &"pay", 1002));
+    check(c, &"wrong-operation spend refused",
+          !bio_consume_token(&mut engine, token, &"pay",
+                             1002));
+    check(c, &"refused spend does not burn token",
+          bio_consume_token(&mut engine, token,
+                            &"unlock-vault", 1003));
+    check(c, &"token single-use",
+          !bio_consume_token(&mut engine, token,
+                             &"unlock-vault", 1004));
+
+    // Expiry: issued 2000, TTL 120 -> dead after 2120.
+    bio_begin_prompt(&mut engine, &"pay",
+                     BIO_STRENGTH_STRONG, 2000);
+    let token2 = bio_prompt_result(&mut engine,
+                                   BIO_OUTCOME_SUCCESS, 2000);
+    check(c, &"token valid at expiry edge",
+          bio_token_valid(&engine, token2, &"pay", 2120));
+    check(c, &"token expired after ttl",
+          !bio_consume_token(&mut engine, token2, &"pay",
+                             2121));
+    check_int(c, &"prune drops spent and expired",
+              bio_prune_tokens(&mut engine, 2121), 2);
+
+    // Cancels do not count; failures do.
+    var t = 3000;
+    var round = 0;
+    while round < 4 {
+        bio_begin_prompt(&mut engine, &"unlock-vault",
+                         BIO_STRENGTH_STRONG, t);
+        bio_prompt_result(&mut engine,
+                          BIO_OUTCOME_USER_CANCEL, t);
+        bio_begin_prompt(&mut engine, &"unlock-vault",
+                         BIO_STRENGTH_STRONG, t);
+        bio_prompt_result(&mut engine,
+                          BIO_OUTCOME_NOT_RECOGNIZED, t);
+        t = t + 10;
+        round = round + 1;
+    }
+    check_int(c, &"attempts remaining after 4 failures",
+              bio_attempts_remaining(&engine), 1);
+    check_int(c, &"not locked out yet",
+              bio_availability(&engine, BIO_STRENGTH_STRONG,
+                               t),
+              BIO_AVAILABLE);
+    bio_begin_prompt(&mut engine, &"unlock-vault",
+                     BIO_STRENGTH_STRONG, t);
+    bio_prompt_result(&mut engine,
+                      BIO_OUTCOME_NOT_RECOGNIZED, t);
+    check_int(c, &"locked out at attempt limit",
+              bio_availability(&engine, BIO_STRENGTH_STRONG,
+                               t),
+              BIO_ERR_LOCKED_OUT);
+    check_int(c, &"lockout remaining",
+              bio_lockout_remaining(&engine, t), 30);
+    check_int(c, &"prompt refused during lockout",
+              bio_begin_prompt(&mut engine, &"unlock-vault",
+                               BIO_STRENGTH_STRONG, t + 29),
+              BIO_ERR_LOCKED_OUT);
+    check_int(c, &"prompt allowed after lockout",
+              bio_begin_prompt(&mut engine, &"unlock-vault",
+                               BIO_STRENGTH_STRONG, t + 30),
+              BIO_AVAILABLE);
+    let token3 = bio_prompt_result(&mut engine,
+                                   BIO_OUTCOME_SUCCESS,
+                                   t + 31);
+    check(c, &"token after lockout", token3 > 0);
+    // Enrollment change (new finger) revokes outstanding tokens.
+    let revoked = bio_report_device(
+        &mut engine, BIO_KIND_FINGERPRINT, BIO_STRENGTH_STRONG,
+        true, true, 3, 2);
+    check_int(c, &"enrollment change revokes tokens",
+              revoked, 1);
+    check(c, &"revoked token unusable",
+          !bio_consume_token(&mut engine, token3,
+                             &"unlock-vault", t + 32));
+    // OS lockout verdict starts lockout immediately, escalated.
+    bio_begin_prompt(&mut engine, &"unlock-vault",
+                     BIO_STRENGTH_STRONG, t + 40);
+    bio_prompt_result(&mut engine, BIO_OUTCOME_LOCKOUT,
+                      t + 40);
+    check_int(c, &"second lockout escalates to 60s",
+              bio_lockout_remaining(&engine, t + 40), 60);
+    check_str(c, &"kind name",
+              bio_kind_name(BIO_KIND_FINGERPRINT),
+              &"fingerprint");
+}
+
+fn test_contacts(c: &mut Checks) -> Unit {
+    println("== contacts ==");
+    check_str(c, &"phone normalized",
+              cc_normalize_phone(&"+20 100-123-4567"),
+              &"+201001234567");
+    check_str(c, &"phone 00 becomes plus",
+              cc_normalize_phone(&"0020 100 123 4567"),
+              &"+201001234567");
+    check_str(c, &"phone parens stripped",
+              cc_normalize_phone(&"(0100) 123.4567"),
+              &"01001234567");
+    check_str(c, &"phone too short",
+              cc_normalize_phone(&"12345"), &"");
+    check_str(c, &"phone too long",
+              cc_normalize_phone(&"+1234567890123456"), &"");
+    check_str(c, &"phone letters refused",
+              cc_normalize_phone(&"call-me-now"), &"");
+    check_str(c, &"phone plus in middle refused",
+              cc_normalize_phone(&"0100+1234567"), &"");
+    check(c, &"email valid mixed case",
+          cc_email_valid(&"First.Last@Example.COM"));
+    check(c, &"email valid plain",
+          cc_email_valid(&"first.last@example.com"));
+    check(c, &"email no dot domain",
+          !cc_email_valid(&"a@localhost"));
+    check(c, &"email double at",
+          !cc_email_valid(&"a@b@example.com"));
+    check(c, &"email empty label",
+          !cc_email_valid(&"a@example..com"));
+    check(c, &"email short tld",
+          !cc_email_valid(&"a@example.c"));
+    check(c, &"email numeric tld",
+          !cc_email_valid(&"a@example.123"));
+    check_str(c, &"email normalized lower",
+              cc_normalize_email(&"  User@Example.COM "),
+              &"user@example.com");
+
+    var book = cc_book_new();
+    var no_phones: List<String> = [];
+    var no_emails: List<String> = [];
+    check_int(c, &"contact without phone or email refused",
+              cc_contact_add(&mut book, &"Ghost", &no_phones,
+                             &no_emails),
+              0 - CC_ERR_BAD_INPUT);
+    check_int(c, &"contact blank name refused",
+              cc_contact_add(&mut book, &"  ",
+                             &["+201001234567"], &no_emails),
+              0 - CC_ERR_BAD_NAME);
+    let sara = cc_contact_add(
+        &mut book, &"Sara Ahmed",
+        &["+20 100-123-4567"], &["Sara@Example.com"]);
+    check(c, &"contact added", sara > 0);
+    check_int(c, &"duplicate phone refused",
+              cc_contact_add(&mut book, &"Other",
+                             &["+201001234567"], &no_emails),
+              0 - CC_ERR_DUPLICATE);
+    check_int(c, &"duplicate email refused",
+              cc_contact_add(&mut book, &"Other", &no_phones,
+                             &["sara@example.com"]),
+              0 - CC_ERR_DUPLICATE);
+    check_int(c, &"find by formatted phone",
+              cc_find_by_phone(&book, &"+20 (100) 123 4567"),
+              sara);
+    check_int(c, &"find by email case-insensitive",
+              cc_find_by_email(&book, &"SARA@example.com"),
+              sara);
+    let omar = cc_contact_add(&mut book, &"omar",
+                              &["+201112223334"], &no_emails);
+    check(c, &"second contact added", omar > 0);
+    check_int(c, &"add phone owned by other refused",
+              cc_contact_add_phone(&mut book, omar,
+                                   &"+201001234567"),
+              CC_ERR_DUPLICATE);
+    check_int(c, &"add second phone ok",
+              cc_contact_add_phone(&mut book, omar,
+                                   &"+201555666777"),
+              CC_OK);
+    check_int(c, &"tag added",
+              cc_contact_add_tag(&mut book, sara, &"Family"),
+              CC_OK);
+    cc_contact_add_tag(&mut book, sara, &"family");
+    check_int(c, &"tag deduped",
+              book.contacts[0].tags.len(), 1);
+    cc_contact_set_favorite(&mut book, omar, true);
+
+    let by_name = cc_contact_search(&book, &"sara");
+    check_int(c, &"search by name", by_name.len(), 1);
+    check_int(c, &"search by name id", by_name[0], sara);
+    check_int(c, &"search by tag",
+              cc_contact_search(&book, &"family").len(), 1);
+    check_int(c, &"search by phone digits",
+              cc_contact_search(&book, &"666777").len(), 1);
+    let all = cc_contact_search(&book, &"");
+    check_int(c, &"search all count", all.len(), 2);
+    check_int(c, &"favorite sorts first", all[0], omar);
+
+    // Merge omar into sara: union of phones, favorite kept.
+    check_int(c, &"merge into self refused",
+              cc_contact_merge(&mut book, sara, sara),
+              CC_ERR_BAD_INPUT);
+    check_int(c, &"merge ok",
+              cc_contact_merge(&mut book, sara, omar), CC_OK);
+    check_int(c, &"one contact after merge",
+              book.contacts.len(), 1);
+    check_int(c, &"merged phones union",
+              book.contacts[0].phones.len(), 3);
+    check(c, &"merged favorite kept",
+          book.contacts[0].favorite);
+    check(c, &"delete contact",
+          cc_contact_delete(&mut book, sara));
+    check(c, &"delete again false",
+          !cc_contact_delete(&mut book, sara));
+}
+
+fn test_calendar(c: &mut Checks) -> Unit {
+    println("== calendar ==");
+    check(c, &"leap day valid", cc_date_valid(2024, 2, 29));
+    check(c, &"non-leap feb29 invalid",
+          !cc_date_valid(2023, 2, 29));
+    check(c, &"2100 not leap", !cc_date_valid(2100, 2, 29));
+    check(c, &"2000 leap", cc_date_valid(2000, 2, 29));
+    check(c, &"april 31 invalid", !cc_date_valid(2026, 4, 31));
+    check_int(c, &"epoch day zero",
+              cc_days_from_civil(1970, 1, 1), 0);
+    check_int(c, &"epoch weekday thursday",
+              cc_weekday(0), 3);
+    check_int(c, &"2026-12-25 is friday",
+              cc_weekday(cc_days_from_civil(2026, 12, 25)), 4);
+    let roundtrip = cc_civil_from_days(
+        cc_days_from_civil(2026, 12, 25));
+    check_int(c, &"civil roundtrip year", roundtrip.year,
+              2026);
+    check_int(c, &"civil roundtrip month", roundtrip.month,
+              12);
+    check_int(c, &"civil roundtrip day", roundtrip.day, 25);
+
+    var cal = cc_calendar_new();
+    let day = cc_epoch_minutes(2026, 12, 25, 0, 0);
+    check_int(c, &"event end before start refused",
+              cc_event_add(&mut cal, &"bad", day + 60, day, 0,
+                           CC_RECUR_NONE, 1, 0, 0),
+              0 - CC_ERR_BAD_TIME);
+    check_int(c, &"event tz out of range refused",
+              cc_event_add(&mut cal, &"bad", day, day + 60,
+                           900, CC_RECUR_NONE, 1, 0, 0),
+              0 - CC_ERR_BAD_TIME);
+    check_int(c, &"recurrence interval zero refused",
+              cc_event_add(&mut cal, &"bad", day, day + 60, 0,
+                           CC_RECUR_DAILY, 0, 0, 0),
+              0 - CC_ERR_BAD_RECURRENCE);
+    check_int(c, &"recurrence until before start refused",
+              cc_event_add(&mut cal, &"bad", day, day + 60, 0,
+                           CC_RECUR_DAILY, 1, 0, day),
+              0 - CC_ERR_BAD_RECURRENCE);
+
+    // Busy 09:00-10:00 and 11:00-12:00 on the day.
+    let meet1 = cc_event_add(&mut cal, &"standup",
+                             day + 540, day + 600, 120,
+                             CC_RECUR_NONE, 1, 0, 0);
+    let meet2 = cc_event_add(&mut cal, &"review",
+                             day + 660, day + 720, 120,
+                             CC_RECUR_NONE, 1, 0, 0);
+    check(c, &"events added", meet1 > 0 && meet2 > 0);
+    check_int(c, &"conflict found",
+              cc_find_conflicts(&cal, day + 570, day + 630,
+                                0 - 1).len(),
+              1);
+    check_int(c, &"no conflict in gap",
+              cc_find_conflicts(&cal, day + 600, day + 660,
+                                0 - 1).len(),
+              0);
+    check_int(c, &"conflict excludes self",
+              cc_find_conflicts(&cal, day + 540, day + 600,
+                                meet1).len(),
+              0);
+    let slots = cc_free_slots(&cal, day + 480, day + 780, 30);
+    check_int(c, &"free slots count", slots.len(), 3);
+    check_int(c, &"first slot start", slots[0].start_min,
+              day + 480);
+    check_int(c, &"middle slot is the gap",
+              slots[1].end_min - slots[1].start_min, 60);
+    check_int(c, &"no slot of 61 minutes",
+              cc_free_slots(&cal, day + 480, day + 780, 61)
+                  .len(),
+              0);
+
+    // Daily recurrence with count, windowed expansion.
+    var cal2 = cc_calendar_new();
+    let daily = cc_event_add(&mut cal2, &"gym", day + 420,
+                             day + 480, 0, CC_RECUR_DAILY, 1,
+                             3, 0);
+    let daily_at = cc_event_index(&cal2, daily);
+    let occ = cc_event_occurrences(&cal2.events[daily_at],
+                                   day, day + 10 * 1440);
+    check_int(c, &"daily count honoured", occ.len(), 3);
+    check_int(c, &"daily second occurrence", occ[1],
+              day + 1440 + 420);
+    // Occurrence overlapping the window start is included.
+    let overlap = cc_event_occurrences(
+        &cal2.events[daily_at], day + 450, day + 500);
+    check_int(c, &"overlapping occurrence included",
+              overlap.len(), 1);
+    // Weekly every 2 weeks, until bound.
+    let weekly = cc_event_add(&mut cal2, &"sprint",
+                              day + 600, day + 660, 0,
+                              CC_RECUR_WEEKLY, 2, 0,
+                              day + 30 * 1440);
+    let weekly_at = cc_event_index(&cal2, weekly);
+    check_int(c, &"biweekly until honoured",
+              cc_event_occurrences(&cal2.events[weekly_at],
+                                   day, day + 60 * 1440)
+                  .len(),
+              3);
+    // Monthly from Jan 31 clamps Feb, returns to Mar 31.
+    var cal3 = cc_calendar_new();
+    let jan31 = cc_epoch_minutes(2026, 1, 31, 10, 0);
+    let monthly = cc_event_add(&mut cal3, &"rent", jan31,
+                               jan31 + 30, 0,
+                               CC_RECUR_MONTHLY, 1, 3, 0);
+    let monthly_at = cc_event_index(&cal3, monthly);
+    let mocc = cc_event_occurrences(
+        &cal3.events[monthly_at], jan31 - 1440,
+        jan31 + 120 * 1440);
+    check_int(c, &"monthly occurrences", mocc.len(), 3);
+    let feb = cc_civil_from_days(mocc[1] / 1440);
+    check_int(c, &"monthly feb clamped month", feb.month, 2);
+    check_int(c, &"monthly feb clamped day", feb.day, 28);
+    let mar = cc_civil_from_days(mocc[2] / 1440);
+    check_int(c, &"monthly mar back to 31", mar.day, 31);
+
+    // Reminders: sorted, deduped, fire times computed.
+    check_int(c, &"reminder added",
+              cc_event_add_reminder(&mut cal, meet1, 15),
+              CC_OK);
+    cc_event_add_reminder(&mut cal, meet1, 60);
+    cc_event_add_reminder(&mut cal, meet1, 15);
+    check_int(c, &"reminder out of range refused",
+              cc_event_add_reminder(&mut cal, meet1, 99999),
+              CC_ERR_BAD_TIME);
+    let fires = cc_reminder_times(&cal, meet1, day,
+                                  day + 1440);
+    check_int(c, &"reminder fire count", fires.len(), 2);
+    check_int(c, &"earliest reminder first", fires[0],
+              day + 480);
+    check_int(c, &"latest reminder second", fires[1],
+              day + 525);
+    check(c, &"event delete", cc_event_delete(&mut cal,
+                                              meet2));
+}
+
+fn test_files_share(c: &mut Checks) -> Unit {
+    println("== files + share ==");
+    check_str(c, &"path normalized",
+              fsh_normalize_path(&"a/./b/../c.txt"), &"a/c.txt");
+    check_str(c, &"path escape refused",
+              fsh_normalize_path(&"../secret"), &"");
+    check_str(c, &"path deep escape refused",
+              fsh_normalize_path(&"a/../../secret"), &"");
+    check_str(c, &"absolute path refused",
+              fsh_normalize_path(&"/etc/passwd"), &"");
+    check_str(c, &"backslash path refused",
+              fsh_normalize_path(&"a\\b.txt"), &"");
+    check_str(c, &"empty segments collapse",
+              fsh_normalize_path(&"a//b///c"), &"a/b/c");
+    check_str(c, &"dot-only path refused",
+              fsh_normalize_path(&"."), &"");
+    check_str(c, &"basename",
+              fsh_basename(&"docs/report.PDF"), &"report.PDF");
+    check_str(c, &"extension lower",
+              fsh_extension(&"photo.JPEG"), &"jpeg");
+    check_str(c, &"dotfile has no extension",
+              fsh_extension(&".gitignore"), &"");
+    check_str(c, &"sanitize traversal name",
+              fsh_sanitize_filename(&"../../etc/passwd"),
+              &"passwd");
+    check_str(c, &"sanitize illegal chars",
+              fsh_sanitize_filename(&"my file?.txt"),
+              &"my file_.txt");
+    check_str(c, &"sanitize leading dot",
+              fsh_sanitize_filename(&".hidden"), &"hidden");
+    check_str(c, &"sanitize dots only",
+              fsh_sanitize_filename(&"..."), &"file");
+    let long_name = repeat_char(&"a", 200) + ".png";
+    let sanitized = fsh_sanitize_filename(&long_name);
+    check_int(c, &"sanitize caps length", sanitized.len(),
+              128);
+    check_str(c, &"sanitize keeps extension",
+              fsh_extension(&sanitized), &"png");
+    check_str(c, &"mime guess png",
+              fsh_mime_for_name(&"x.png"), &"image/png");
+    check_str(c, &"mime guess unknown",
+              fsh_mime_for_name(&"x.zzz"),
+              &"application/octet-stream");
+    check(c, &"mime mismatch flagged",
+          fsh_mime_mismatch(&"photo.png",
+                            &"application/pdf"));
+    check(c, &"mime match not flagged",
+          !fsh_mime_mismatch(&"photo.png", &"image/png"));
+    check(c, &"mime pattern wildcard type",
+          fsh_mime_matches(&"image/*", &"image/png"));
+    check(c, &"mime pattern wildcard all",
+          fsh_mime_matches(&"*/*", &"text/plain"));
+    check(c, &"mime pattern mismatch",
+          !fsh_mime_matches(&"image/*", &"video/mp4"));
+    check(c, &"mime invalid refused",
+          !fsh_mime_valid(&"not a mime"));
+
+    var store = fsh_store_new(1000, 100, 500, 500);
+    check_int(c, &"put document",
+              fsh_put(&mut store, FSH_AREA_DOCUMENTS,
+                      &"notes.txt", 400, &"", 10),
+              FSH_OK);
+    check_int(c, &"document over quota refused",
+              fsh_put(&mut store, FSH_AREA_DOCUMENTS,
+                      &"big.bin", 700, &"", 11),
+              FSH_ERR_OVER_QUOTA);
+    check(c, &"refused file not stored",
+          !fsh_exists(&store, FSH_AREA_DOCUMENTS,
+                      &"big.bin"));
+    check_int(c, &"overwrite accounting",
+              fsh_put(&mut store, FSH_AREA_DOCUMENTS,
+                      &"notes.txt", 100, &"", 12),
+              FSH_OK);
+    check_int(c, &"usage after overwrite",
+              fsh_area_usage(&store, FSH_AREA_DOCUMENTS),
+              100);
+    check_int(c, &"bad area refused",
+              fsh_put(&mut store, 99, &"x", 1, &"", 12),
+              FSH_ERR_BAD_AREA);
+    check_int(c, &"traversal put refused",
+              fsh_put(&mut store, FSH_AREA_DOCUMENTS,
+                      &"../evil", 1, &"", 12),
+              FSH_ERR_BAD_PATH);
+    // Cache LRU: a(40,t1) b(40,t2), touch a(t3), put c(40)
+    // evicts b, keeps a and c.
+    fsh_put(&mut store, FSH_AREA_CACHE, &"a.bin", 40, &"", 1);
+    fsh_put(&mut store, FSH_AREA_CACHE, &"b.bin", 40, &"", 2);
+    check_int(c, &"touch returns size",
+              fsh_touch(&mut store, FSH_AREA_CACHE, &"a.bin",
+                        3),
+              40);
+    check_int(c, &"cache put evicting lru",
+              fsh_put(&mut store, FSH_AREA_CACHE, &"c.bin",
+                      40, &"", 4),
+              FSH_OK);
+    check(c, &"lru victim evicted",
+          !fsh_exists(&store, FSH_AREA_CACHE, &"b.bin"));
+    check(c, &"recently used kept",
+          fsh_exists(&store, FSH_AREA_CACHE, &"a.bin"));
+    check_int(c, &"cache usage within quota",
+              fsh_area_usage(&store, FSH_AREA_CACHE), 80);
+    check_int(c, &"single file over cache quota refused",
+              fsh_put(&mut store, FSH_AREA_CACHE, &"huge",
+                      101, &"", 5),
+              FSH_ERR_OVER_QUOTA);
+    check_int(c, &"touch missing file",
+              fsh_touch(&mut store, FSH_AREA_CACHE, &"nope",
+                        5),
+              0 - 1);
+    check_int(c, &"clear cache",
+              fsh_clear_area(&mut store, FSH_AREA_CACHE), 2);
+    check_int(c, &"list documents",
+              fsh_list_area(&store, FSH_AREA_DOCUMENTS)
+                  .len(),
+              1);
+
+    // Share targets.
+    var sheet = fsh_sheet_new();
+    check_int(c, &"add mail target",
+              fsh_add_target(&mut sheet, &"mail", &"Mail",
+                             &["text/plain",
+                               "application/pdf"],
+                             1000),
+              FSH_OK);
+    check_int(c, &"add gallery target",
+              fsh_add_target(&mut sheet, &"gallery",
+                             &"Gallery", &["image/*"], 0),
+              FSH_OK);
+    check_int(c, &"duplicate target refused",
+              fsh_add_target(&mut sheet, &"mail", &"Mail 2",
+                             &["*/*"], 0),
+              FSH_ERR_BAD_INPUT);
+    check_int(c, &"bad pattern refused",
+              fsh_add_target(&mut sheet, &"bad", &"Bad",
+                             &["not-a-mime"], 0),
+              FSH_ERR_BAD_MIME);
+    let eligible = fsh_eligible_targets(&sheet, &"image/png",
+                                        5000);
+    check_int(c, &"eligible for image", eligible.len(), 1);
+    check_str(c, &"eligible is gallery",
+              eligible[0].slice(0, eligible[0].len()),
+              &"gallery");
+    check_int(c, &"eligible for small pdf",
+              fsh_eligible_targets(&sheet,
+                                   &"application/pdf", 500)
+                  .len(),
+              1);
+    check_int(c, &"eligible for oversized pdf none",
+              fsh_eligible_targets(&sheet,
+                                   &"application/pdf", 5000)
+                  .len(),
+              0);
+    fsh_put(&mut store, FSH_AREA_DOCUMENTS, &"doc.pdf", 800,
+            &"", 20);
+    check_int(c, &"share file ok",
+              fsh_check_share_file(&store, &sheet,
+                                   FSH_AREA_DOCUMENTS,
+                                   &"doc.pdf", &"mail"),
+              FSH_OK);
+    check_int(c, &"share file wrong target type",
+              fsh_check_share_file(&store, &sheet,
+                                   FSH_AREA_DOCUMENTS,
+                                   &"doc.pdf", &"gallery"),
+              FSH_ERR_TARGET_REJECTS);
+    check_int(c, &"share missing file",
+              fsh_check_share_file(&store, &sheet,
+                                   FSH_AREA_DOCUMENTS,
+                                   &"nope.pdf", &"mail"),
+              FSH_ERR_NOT_FOUND);
+    check_int(c, &"share text ok",
+              fsh_check_share_text(&sheet, &"hello", &"mail"),
+              FSH_OK);
+    check_int(c, &"share empty text refused",
+              fsh_check_share_text(&sheet, &"", &"mail"),
+              FSH_ERR_BAD_INPUT);
+    check_int(c, &"share text to gallery refused",
+              fsh_check_share_text(&sheet, &"hello",
+                                   &"gallery"),
+              FSH_ERR_TARGET_REJECTS);
+
+    // Grants.
+    var grants = fsh_grants_new();
+    let grant = fsh_grant(&mut grants, &store, &"mail",
+                          FSH_AREA_DOCUMENTS, &"doc.pdf",
+                          true, false, 100, 3600);
+    check(c, &"read grant issued", grant > 0);
+    check(c, &"grant allows its read",
+          fsh_grant_allows(&grants, grant, &"mail",
+                           FSH_AREA_DOCUMENTS, &"doc.pdf",
+                           false, 200));
+    check(c, &"grant denies other target",
+          !fsh_grant_allows(&grants, grant, &"gallery",
+                            FSH_AREA_DOCUMENTS, &"doc.pdf",
+                            false, 200));
+    check(c, &"grant denies write",
+          !fsh_grant_allows(&grants, grant, &"mail",
+                            FSH_AREA_DOCUMENTS, &"doc.pdf",
+                            true, 200));
+    check(c, &"grant denies other path",
+          !fsh_grant_allows(&grants, grant, &"mail",
+                            FSH_AREA_DOCUMENTS, &"notes.txt",
+                            false, 200));
+    check(c, &"grant expired",
+          !fsh_grant_allows(&grants, grant, &"mail",
+                            FSH_AREA_DOCUMENTS, &"doc.pdf",
+                            false, 3701));
+    check_int(c, &"write grant to documents denied",
+              fsh_grant(&mut grants, &store, &"mail",
+                        FSH_AREA_DOCUMENTS, &"new.txt",
+                        false, true, 100, 60),
+              0 - FSH_ERR_GRANT_DENIED);
+    let inbox_grant = fsh_grant(&mut grants, &store, &"mail",
+                                FSH_AREA_INBOX, &"new.txt",
+                                false, true, 100, 60);
+    check(c, &"write grant to inbox ok", inbox_grant > 0);
+    check_int(c, &"grant ttl too long refused",
+              fsh_grant(&mut grants, &store, &"mail",
+                        FSH_AREA_INBOX, &"x", false, true,
+                        100, 90000),
+              0 - FSH_ERR_BAD_INPUT);
+    check(c, &"revoke grant",
+          fsh_revoke_grant(&mut grants, grant));
+    check(c, &"revoked grant denied",
+          !fsh_grant_allows(&grants, grant, &"mail",
+                            FSH_AREA_DOCUMENTS, &"doc.pdf",
+                            false, 200));
+    check_int(c, &"prune grants",
+              fsh_prune_grants(&mut grants, 10000), 2);
+}
+
+fn test_haptics(c: &mut Checks) -> Unit {
+    println("== haptics ==");
+    var empty = hap_pattern_new(&"empty");
+    check_str(c, &"empty pattern error",
+              hap_pattern_error(&empty), &"empty-pattern");
+    var pauses = hap_pattern_new(&"pauses");
+    hap_pattern_add_pause(&mut pauses, 100);
+    check_str(c, &"pause-only pattern error",
+              hap_pattern_error(&pauses), &"never-vibrates");
+    var bad_intensity = hap_pattern_new(&"bad");
+    hap_pattern_add(&mut bad_intensity, 50, 101, 50);
+    check_str(c, &"intensity range error",
+              hap_pattern_error(&bad_intensity),
+              &"intensity-out-of-range");
+    var bad_duration = hap_pattern_new(&"bad2");
+    hap_pattern_add(&mut bad_duration, 0, 50, 50);
+    check_str(c, &"duration error",
+              hap_pattern_error(&bad_duration),
+              &"duration-not-positive");
+    var long_segment = hap_pattern_new(&"bad3");
+    hap_pattern_add(&mut long_segment, 2001, 50, 50);
+    check_str(c, &"segment too long error",
+              hap_pattern_error(&long_segment),
+              &"segment-too-long");
+
+    let names = hap_preset_names();
+    var i = 0;
+    var all_valid = true;
+    while i < names.len() {
+        if !hap_pattern_valid(&hap_preset(&names[i])) {
+            all_valid = false;
+        }
+        i = i + 1;
+    }
+    check(c, &"all presets valid", all_valid);
+    check(c, &"unknown preset invalid",
+          !hap_pattern_valid(&hap_preset(&"earthquake")));
+    let error_pattern = hap_preset(&"error");
+    check_int(c, &"error pattern total",
+              hap_pattern_total_ms(&error_pattern), 400);
+    check_int(c, &"error pattern active",
+              hap_pattern_active_ms(&error_pattern), 280);
+    check_int(c, &"error pattern energy",
+              hap_pattern_energy(&error_pattern), 280);
+
+    // Compile: scaling, merging, quantization.
+    var custom = hap_pattern_new(&"custom");
+    hap_pattern_add(&mut custom, 50, 80, 50);
+    hap_pattern_add(&mut custom, 50, 80, 50);
+    hap_pattern_add_pause(&mut custom, 40);
+    hap_pattern_add(&mut custom, 30, 10, 90);
+    let timeline = hap_compile(&custom, 50, true);
+    check_int(c, &"adjacent equal segments merge",
+              timeline.len(), 3);
+    check_int(c, &"merged duration", timeline[0].duration_ms,
+              100);
+    check_int(c, &"scaled intensity", timeline[0].intensity,
+              40);
+    check_int(c, &"pause start offset", timeline[1].start_ms,
+              100);
+    check_int(c, &"small intensity scales down",
+              timeline[2].intensity, 5);
+    let quantized = hap_compile(&custom, 50, false);
+    check_int(c, &"no amplitude control quantizes",
+              quantized[0].intensity, 100);
+    check_int(c, &"quantized pause stays zero",
+              quantized[1].intensity, 0);
+    let quiet = hap_compile(&hap_preset(&"selection"), 1,
+                            true);
+    check_int(c, &"tiny intensity kept at one",
+              quiet[0].intensity, 1);
+    check_int(c, &"invalid pattern compiles empty",
+              hap_compile(&empty, 100, true).len(), 0);
+
+    var engine = hap_engine_new();
+    let tap = hap_preset(&"tap");
+    check_int(c, &"no hardware suppresses",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 1000),
+              HAP_SUPPRESS_NO_HARDWARE);
+    hap_report_hardware(&mut engine, true, true);
+    check_int(c, &"plays with hardware",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 1000),
+              HAP_PLAY);
+    hap_set_user(&mut engine, false, 100);
+    check_int(c, &"user disabled suppresses",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 1000),
+              HAP_SUPPRESS_DISABLED);
+    hap_set_user(&mut engine, true, 100);
+    hap_set_silent(&mut engine, true, false);
+    check_int(c, &"silent suppresses feedback",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 1000),
+              HAP_SUPPRESS_SILENT);
+    check_int(c, &"silent suppresses alarm by default",
+              hap_decide(&engine, &tap, HAP_CATEGORY_ALARM,
+                         1000),
+              HAP_SUPPRESS_SILENT);
+    hap_set_silent(&mut engine, true, true);
+    check_int(c, &"alarm through silent when allowed",
+              hap_decide(&engine, &tap, HAP_CATEGORY_ALARM,
+                         1000),
+              HAP_PLAY);
+    check_int(c, &"notification still suppressed in silent",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_NOTIFICATION, 1000),
+              HAP_SUPPRESS_SILENT);
+    hap_set_silent(&mut engine, false, false);
+    check_int(c, &"bad category suppresses",
+              hap_decide(&engine, &tap, 99, 1000),
+              HAP_SUPPRESS_BAD_CATEGORY);
+
+    let played = hap_play(&mut engine, &tap,
+                          HAP_CATEGORY_FEEDBACK, 1000);
+    check_int(c, &"play returns timeline", played.len(), 1);
+    check(c, &"playing state", hap_is_playing(&engine, 1010));
+    check_int(c, &"same category while busy suppressed",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 1010),
+              HAP_SUPPRESS_BUSY);
+    check_int(c, &"minimum interval rate limits",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 1040),
+              HAP_SUPPRESS_RATE_LIMITED);
+    check_int(c, &"allowed after minimum interval",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 1050),
+              HAP_PLAY);
+    let long = hap_preset(&"long-press");
+    hap_play(&mut engine, &long, HAP_CATEGORY_FEEDBACK, 2000);
+    check_int(c, &"lower category cannot preempt",
+              hap_decide(&engine, &tap,
+                         HAP_CATEGORY_FEEDBACK, 2100),
+              HAP_SUPPRESS_BUSY);
+    check_int(c, &"alarm preempts feedback",
+              hap_decide(&engine, &tap, HAP_CATEGORY_ALARM,
+                         2100),
+              HAP_PLAY);
+    check(c, &"cancel playing", hap_cancel(&mut engine, 2100));
+    check(c, &"not playing after cancel",
+          !hap_is_playing(&engine, 2100));
+    check_int(c, &"played counted", engine.total_played, 2);
+
+    // Rate limit: 20 plays inside a minute, 21st suppressed.
+    var limiter = hap_engine_new();
+    hap_report_hardware(&mut limiter, true, true);
+    var now = 100000;
+    var plays = 0;
+    while plays < 20 {
+        let events = hap_play_preset(&mut limiter,
+                                     &"selection",
+                                     HAP_CATEGORY_FEEDBACK,
+                                     now);
+        if events.len() > 0 {
+            plays = plays + 1;
+        } else {
+            plays = 100;
+        }
+        now = now + 100;
+    }
+    check_int(c, &"twenty plays allowed", plays, 20);
+    check_int(c, &"twenty-first rate limited",
+              hap_decide(&limiter, &tap,
+                         HAP_CATEGORY_FEEDBACK, now),
+              HAP_SUPPRESS_RATE_LIMITED);
+    check_int(c, &"window slides after a minute",
+              hap_decide(&limiter, &tap,
+                         HAP_CATEGORY_FEEDBACK,
+                         100000 + 61000),
+              HAP_PLAY);
+}
+
+fn test_secure_storage(c: &mut Checks) -> Unit {
+    println("== secure storage ==");
+    var vault = sec_vault_new(&"test-salt-123");
+    check(c, &"sensitive key detection token",
+          sec_key_looks_sensitive(&"api_token"));
+    check(c, &"sensitive key detection password",
+          sec_key_looks_sensitive(&"password"));
+    check(c, &"tokenizer not sensitive",
+          !sec_key_looks_sensitive(&"tokenizer"));
+    check(c, &"monkey not sensitive",
+          !sec_key_looks_sensitive(&"monkey"));
+    check_int(c, &"settings put",
+              sec_settings_put(&mut vault, &"theme", &"dark"),
+              SEC_OK);
+    check_str(c, &"settings get",
+              opt_or(sec_settings_get(&vault, &"theme"),
+                     &"missing"),
+              &"dark");
+    check_int(c, &"sensitive setting refused",
+              sec_settings_put(&mut vault, &"api_token",
+                               &"abc123"),
+              SEC_ERR_USE_SECRETS);
+    check_int(c, &"bad key refused",
+              sec_settings_put(&mut vault, &"has space",
+                               &"x"),
+              SEC_ERR_BAD_KEY);
+    check_int(c, &"oversized setting refused",
+              sec_settings_put(&mut vault, &"big",
+                               &repeat_char(&"x", 4097)),
+              SEC_ERR_TOO_BIG);
+    check_int(c, &"file put",
+              sec_files_put(&mut vault, &"notes.txt",
+                            &"hello file", 100),
+              SEC_OK);
+    check_str(c, &"file get",
+              opt_or(sec_files_get(&vault, &"notes.txt"),
+                     &"missing"),
+              &"hello file");
+    check_int(c, &"files total bytes",
+              sec_files_total_bytes(&vault), 10);
+    check_int(c, &"file traversal name refused",
+              sec_files_put(&mut vault, &"../evil", &"x",
+                            100),
+              SEC_ERR_BAD_KEY);
+
+    // Secrets are gated while locked.
+    check_int(c, &"secret put while locked refused",
+              sec_secret_put(&mut vault, &"api_token",
+                             &"hunter2", 100, 0),
+              SEC_ERR_LOCKED);
+    check(c, &"secret get while locked refused",
+          !sec_secret_get(&mut vault, &"api_token", 100).ok);
+    check_int(c, &"failed unlock counted",
+              sec_unlock(&mut vault, false, 100),
+              SEC_ERR_LOCKED);
+    check_int(c, &"unlock verified",
+              sec_unlock(&mut vault, true, 101), SEC_OK);
+    check(c, &"unlocked state", sec_is_unlocked(&vault, 101));
+    check_int(c, &"secret put",
+              sec_secret_put(&mut vault, &"api_token",
+                             &"hunter2", 102, 0),
+              SEC_OK);
+    let got = sec_secret_get(&mut vault, &"api_token", 103);
+    check(c, &"secret get ok", got.ok);
+    check_str(c, &"secret value", got.value, &"hunter2");
+    check_int(c, &"secret version 1",
+              sec_secret_version(&vault, &"api_token"), 1);
+    sec_secret_put(&mut vault, &"api_token", &"hunter3", 104,
+                   0);
+    check_int(c, &"rotation bumps version",
+              sec_secret_version(&vault, &"api_token"), 2);
+    check_str(c, &"rotated value",
+              sec_secret_get(&mut vault, &"api_token", 105)
+                  .value,
+              &"hunter3");
+    check_int(c, &"missing secret",
+              sec_secret_get(&mut vault, &"nope", 105).error,
+              SEC_ERR_NOT_FOUND);
+    check_int(c, &"empty secret refused",
+              sec_secret_put(&mut vault, &"empty", &"", 105,
+                             0),
+              SEC_ERR_BAD_INPUT);
+    check_int(c, &"past expiry refused",
+              sec_secret_put(&mut vault, &"old", &"x", 105,
+                             100),
+              SEC_ERR_EXPIRED);
+    // Same key in all three compartments stays independent.
+    sec_settings_put(&mut vault, &"shared", &"setting-value");
+    sec_files_put(&mut vault, &"shared", &"file-value", 106);
+    sec_secret_put(&mut vault, &"shared", &"secret-value",
+                   106, 0);
+    check_str(c, &"compartment settings independent",
+              opt_or(sec_settings_get(&vault, &"shared"),
+                     &"missing"),
+              &"setting-value");
+    check_str(c, &"compartment files independent",
+              opt_or(sec_files_get(&vault, &"shared"),
+                     &"missing"),
+              &"file-value");
+    check_str(c, &"compartment secrets independent",
+              sec_secret_get(&mut vault, &"shared", 107)
+                  .value,
+              &"secret-value");
+
+    // Expiry: purged on read, reported as expired.
+    sec_secret_put(&mut vault, &"session", &"temp-token",
+                   200, 300);
+    check_str(c, &"secret before expiry",
+              sec_secret_get(&mut vault, &"session", 299)
+                  .value,
+              &"temp-token");
+    check_int(c, &"secret at expiry",
+              sec_secret_get(&mut vault, &"session", 300)
+                  .error,
+              SEC_ERR_EXPIRED);
+    check_int(c, &"expired secret purged",
+              sec_secret_get(&mut vault, &"session", 301)
+                  .error,
+              SEC_ERR_NOT_FOUND);
+    sec_secret_put(&mut vault, &"otp_seed", &"seed", 302,
+                   400);
+    check_int(c, &"purge expired count",
+              sec_purge_expired(&mut vault, 400), 1);
+
+    // Integrity: corruption is refused, never handed back.
+    sec_secret_put(&mut vault, &"db_key", &"real-key", 500,
+                   0);
+    check(c, &"simulate corruption",
+          sec_simulate_corruption(&mut vault, &"db_key"));
+    check_int(c, &"corrupted secret refused",
+              sec_secret_get(&mut vault, &"db_key", 501)
+                  .error,
+              SEC_ERR_INTEGRITY);
+
+    // Diagnostics redact secrets unconditionally.
+    let diag = sec_diagnostics(&vault, 501);
+    check(c, &"diagnostics hide secret value",
+          !diag.contains(&"hunter3"));
+    check(c, &"diagnostics show redaction marker",
+          diag.contains(&"[redacted]"));
+    check(c, &"diagnostics show settings",
+          diag.contains(&"theme=dark"));
+    check(c, &"diagnostics show file sizes",
+          diag.contains(&"notes.txt (10 bytes)"));
+
+    // Idle auto-lock.
+    check_int(c, &"secret names while unlocked",
+              sec_secret_names(&mut vault, 501).len(), 3);
+    check_int(c, &"idle auto-lock refuses",
+              sec_secret_get(&mut vault, &"api_token",
+                             501 + 301).error,
+              SEC_ERR_LOCKED);
+    check(c, &"vault locked after idle",
+          !sec_is_unlocked(&vault, 900));
+    check_int(c, &"secret names gated while locked",
+              sec_secret_names(&mut vault, 900).len(), 0);
+    // Settings/files stay readable while locked (not secret).
+    check_str(c, &"settings readable while locked",
+              opt_or(sec_settings_get(&vault, &"theme"),
+                     &"missing"),
+              &"dark");
+
+    // Unlock lockout after 5 failures, escalating.
+    var vault2 = sec_vault_new(&"salt2");
+    var attempt = 0;
+    var last = SEC_OK;
+    while attempt < 5 {
+        last = sec_unlock(&mut vault2, false, 1000);
+        attempt = attempt + 1;
+    }
+    check_int(c, &"lockout after failures", last,
+              SEC_ERR_LOCKOUT);
+    check_int(c, &"verified refused during lockout",
+              sec_unlock(&mut vault2, true, 1030),
+              SEC_ERR_LOCKOUT);
+    check_int(c, &"lockout remaining",
+              sec_lockout_remaining(&vault2, 1030), 30);
+    check_int(c, &"unlock after lockout",
+              sec_unlock(&mut vault2, true, 1060), SEC_OK);
+
+    // Snapshot: settings+files only, checksum verified.
+    let snapshot = sec_snapshot_export(&vault);
+    check(c, &"snapshot has no secret value",
+          !snapshot.contains(&"hunter3"));
+    check(c, &"snapshot has no secret key name",
+          !snapshot.contains(&"api_token"));
+    var restored = sec_vault_new(&"other-salt");
+    check_int(c, &"snapshot import ok",
+              sec_snapshot_import(&mut restored, &snapshot,
+                                  2000),
+              SEC_OK);
+    check_str(c, &"restored setting",
+              opt_or(sec_settings_get(&restored, &"theme"),
+                     &"missing"),
+              &"dark");
+    check_str(c, &"restored file",
+              opt_or(sec_files_get(&restored, &"notes.txt"),
+                     &"missing"),
+              &"hello file");
+    var tampered = snapshot.slice(0, 20) + "A"
+        + snapshot.slice(21, snapshot.len());
+    if tampered == snapshot {
+        tampered = snapshot.slice(0, 20) + "B"
+            + snapshot.slice(21, snapshot.len());
+    }
+    check_int(c, &"tampered snapshot refused",
+              sec_snapshot_import(&mut restored, &tampered,
+                                  2001),
+              SEC_ERR_TAMPERED_SNAPSHOT);
+    check_str(c, &"vault unchanged after tamper attempt",
+              opt_or(sec_settings_get(&restored, &"theme"),
+                     &"missing"),
+              &"dark");
+    check_int(c, &"garbage snapshot refused",
+              sec_snapshot_import(&mut restored,
+                                  &"not a snapshot", 2001),
+              SEC_ERR_TAMPERED_SNAPSHOT);
+    // A crafted snapshot carrying a sensitive setting still
+    // gets redacted in diagnostics (defence in depth).
+    var crafted = "YEVSEC1\nS "
+        + base64_encode(&"api_token") + " "
+        + base64_encode(&"leaked-value") + "\n";
+    let crafted_full = crafted + "END "
+        + sha256_hex(&crafted) + "\n";
+    check_int(c, &"crafted snapshot imports",
+              sec_snapshot_import(&mut restored,
+                                  &crafted_full, 2002),
+              SEC_OK);
+    let crafted_diag = sec_diagnostics(&restored, 2002);
+    check(c, &"sensitive setting redacted in diagnostics",
+          !crafted_diag.contains(&"leaked-value"));
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    println("== device + secure engines ==");
+    test_bluetooth(&mut c);
+    test_nfc(&mut c);
+    test_biometric(&mut c);
+    test_contacts(&mut c);
+    test_calendar(&mut c);
+    test_files_share(&mut c);
+    test_haptics(&mut c);
+    test_secure_storage(&mut c);
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed > 0 {
+        return 1;
+    }
+    println("ALL CHECKS PASSED");
+    return 0;
+}

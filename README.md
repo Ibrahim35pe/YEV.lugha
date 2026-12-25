@@ -30,6 +30,12 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   مكتوبتان بـYEV، وأوامر `yevc mobile init|check|privacy|release|android|ios`،
   وتطبيق مرجعي `examples/mobile_reference.yev`. الحالة والحدود بصراحة في
   `docs/MOBILE_EXTENSIONS.md`، والتحقق `python3 scripts/check_mobile.py`.
+- محركات الجهاز والحزم: 55 وحدة `std/` مكتوبة بـYEV نفسها، منها
+  camera/photo/video/location/maps/sensors/bluetooth_nfc/biometric/
+  contacts_calendar/files_share/haptics/secure_storage/ai/
+  media_session/contracts/validation/testkit. الحالة في
+  `docs/ENGINES_WAVE.md`، والتحقق `python3 scripts/check_engines.py`
+  (1,295 فحصًا).
 - `yevc check|emit-yir|emit-asm <file.yev>` و`yevc build <file.yev> -o <output>` ينتج ملفًا تنفيذيًا ثابتًا x86-64 Linux بمجمّع ورابط YEV، بلا libc ولا أدوات لغة أخرى في مسار البناء (`--linker=cc` مسار انتقالي اختياري).
 
 ## وثائق M0

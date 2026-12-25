@@ -1,0 +1,12 @@
+== device + secure engines ==
+== bluetooth ==
+== nfc / ndef ==
+== biometric ==
+== contacts ==
+== calendar ==
+== files + share ==
+== haptics ==
+== secure storage ==
+checks passed: 377
+checks failed: 0
+ALL CHECKS PASSED

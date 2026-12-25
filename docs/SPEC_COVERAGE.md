@@ -132,7 +132,7 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 | 20.14 `yev.device`/`yev.media` | جزئي | `std/media.yev`؛ لا device |
 | 20.15 `yev.log`/`yev.test` | جزئي | observability بالتوازي؛ لا std test |
 | 20.16 `yev.localization` | جزئي | `std/localization.yev` |
-| 20.17 حزم مستقبلية ai/ml/game/audio/video/geo/vision/server/cloud | جزئي | `std/db/geo/game/audio/vision/server/ml/cloud.yev` موجة الإكمال | لا ai/video كحزم مستقلة |
+| 20.17 حزم مستقبلية ai/ml/game/audio/video/geo/vision/server/cloud | جزئي | `std/db/geo/game/audio/vision/server/ml/cloud.yev` موجة الإكمال + `std/ai.yev` و`std/video.yev` موجة المحركات (`docs/ENGINES_WAVE.md`) | — |
 
 ## ما تبقى باختصار (إجابة سؤال «باقي الوثيقة»)
 

@@ -1,0 +1,702 @@
+// YEV video engine (written in YEV): the platform-independent
+// model of phone video -- recording configuration and codec /
+// container rules, a recorder state machine with pause segments
+// and duration/size limits, a playback model, chapters, trimming
+// and export planning.
+//
+// Honest scope: no encoder, decoder or media file lives here. The
+// platform adapter runs the real recorder/player and reports
+// explicit inputs (permission, free storage, timestamps, bytes
+// written, the OS outcome); this engine validates configuration,
+// tracks elapsed time across pauses, decides when a declared
+// limit forces a stop, and computes sizes/positions exactly.
+// Timestamps are logical milliseconds supplied by the caller, so
+// every behaviour is testable without a clock or a camera.
+//
+// Rules enforced here:
+//   * codec/container combinations that no player opens are
+//     refused up front (VP9 in MP4, HEVC in WebM, ...), as are
+//     odd dimensions for the block-based codecs.
+//   * elapsed recording time excludes paused segments; a clock
+//     that runs backwards is invalid input, not negative time.
+//   * hitting the declared max duration or max bytes moves the
+//     recorder to finalizing with a named outcome -- it never
+//     silently keeps recording past the user's limit.
+//   * playback position is clamped to the media, looping is
+//     explicit and counted, and export refuses to upscale unless
+//     the caller explicitly allows inventing pixels.
+
+// ---- outcomes ----
+const VID_OK: Int = 1;
+const VID_DENIED: Int = 2;
+const VID_CANCELLED: Int = 3;
+const VID_UNAVAILABLE: Int = 4;
+const VID_INVALID: Int = 5;
+const VID_NOT_READY: Int = 6;
+const VID_NO_SPACE: Int = 7;
+const VID_LIMIT_REACHED: Int = 8;
+const VID_ERROR: Int = 9;
+
+// ---- vocabulary ----
+const VID_CODEC_H264: Int = 1;
+const VID_CODEC_HEVC: Int = 2;
+const VID_CODEC_VP9: Int = 3;
+const VID_CODEC_AV1: Int = 4;
+
+const VID_CONTAINER_MP4: Int = 1;
+const VID_CONTAINER_MOV: Int = 2;
+const VID_CONTAINER_WEBM: Int = 3;
+const VID_CONTAINER_MKV: Int = 4;
+
+const VID_STATE_IDLE: Int = 0;
+const VID_STATE_RECORDING: Int = 1;
+const VID_STATE_PAUSED: Int = 2;
+const VID_STATE_FINALIZING: Int = 3;
+const VID_STATE_DONE: Int = 4;
+const VID_STATE_FAILED: Int = 5;
+const VID_STATE_CANCELLED: Int = 6;
+
+struct VidConfig {
+    width: Int,
+    height: Int,
+    fps: Int,
+    bitrate_kbps: Int,
+    codec: Int,
+    container: Int,
+    audio: Bool
+}
+struct VidRecorder {
+    config: VidConfig,
+    state: Int,
+    segment_start_ms: Int,
+    accumulated_ms: Int,
+    bytes_written: Int,
+    max_duration_ms: Int,
+    max_bytes: Int,
+    outcome: Int,
+    rejected: Int
+}
+struct VidResult {
+    outcome: Int,
+    duration_ms: Int,
+    bytes: Int
+}
+struct VidPlayer {
+    duration_ms: Int,
+    position_ms: Int,
+    playing: Bool,
+    speed_milli: Int,
+    looping: Bool,
+    buffered_ms: Int,
+    ended_count: Int
+}
+struct VidChapter {
+    at_ms: Int,
+    title: String
+}
+struct VidExportPlan {
+    outcome: Int,
+    width: Int,
+    height: Int,
+    fps: Int,
+    bitrate_kbps: Int,
+    estimated_bytes: Int
+}
+
+fn vid_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn vid_is_blank(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn vid_outcome_name(outcome: Int) -> String {
+    if outcome == VID_OK {
+        return "ok";
+    }
+    if outcome == VID_DENIED {
+        return "denied";
+    }
+    if outcome == VID_CANCELLED {
+        return "cancelled";
+    }
+    if outcome == VID_UNAVAILABLE {
+        return "unavailable";
+    }
+    if outcome == VID_INVALID {
+        return "invalid";
+    }
+    if outcome == VID_NOT_READY {
+        return "not-ready";
+    }
+    if outcome == VID_NO_SPACE {
+        return "no-space";
+    }
+    if outcome == VID_LIMIT_REACHED {
+        return "limit-reached";
+    }
+    if outcome == VID_ERROR {
+        return "error";
+    }
+    return "unknown";
+}
+fn vid_state_name(state: Int) -> String {
+    if state == VID_STATE_IDLE {
+        return "idle";
+    }
+    if state == VID_STATE_RECORDING {
+        return "recording";
+    }
+    if state == VID_STATE_PAUSED {
+        return "paused";
+    }
+    if state == VID_STATE_FINALIZING {
+        return "finalizing";
+    }
+    if state == VID_STATE_DONE {
+        return "done";
+    }
+    if state == VID_STATE_FAILED {
+        return "failed";
+    }
+    if state == VID_STATE_CANCELLED {
+        return "cancelled";
+    }
+    return "unknown";
+}
+fn vid_codec_name(codec: Int) -> String {
+    if codec == VID_CODEC_H264 {
+        return "h264";
+    }
+    if codec == VID_CODEC_HEVC {
+        return "hevc";
+    }
+    if codec == VID_CODEC_VP9 {
+        return "vp9";
+    }
+    if codec == VID_CODEC_AV1 {
+        return "av1";
+    }
+    return "unknown";
+}
+fn vid_container_extension(container: Int) -> String {
+    if container == VID_CONTAINER_MP4 {
+        return "mp4";
+    }
+    if container == VID_CONTAINER_MOV {
+        return "mov";
+    }
+    if container == VID_CONTAINER_WEBM {
+        return "webm";
+    }
+    if container == VID_CONTAINER_MKV {
+        return "mkv";
+    }
+    return "";
+}
+
+// ---- configuration ----
+
+fn vid_config_new(width: Int, height: Int, fps: Int,
+                  bitrate_kbps: Int, codec: Int, container: Int,
+                  audio: Bool) -> VidConfig {
+    return VidConfig {
+        width: width,
+        height: height,
+        fps: fps,
+        bitrate_kbps: bitrate_kbps,
+        codec: codec,
+        container: container,
+        audio: audio
+    };
+}
+// Which containers can carry which codec in files ordinary players
+// open. MKV carries everything; WebM is VP9/AV1 only; MOV does not
+// carry VP9/AV1; MP4 does not carry VP9.
+fn vid_codec_container_ok(codec: Int, container: Int) -> Bool {
+    if container == VID_CONTAINER_MKV {
+        return codec >= VID_CODEC_H264 && codec <= VID_CODEC_AV1;
+    }
+    if container == VID_CONTAINER_WEBM {
+        return codec == VID_CODEC_VP9 || codec == VID_CODEC_AV1;
+    }
+    if container == VID_CONTAINER_MP4 {
+        return codec == VID_CODEC_H264 || codec == VID_CODEC_HEVC
+            || codec == VID_CODEC_AV1;
+    }
+    if container == VID_CONTAINER_MOV {
+        return codec == VID_CODEC_H264 || codec == VID_CODEC_HEVC;
+    }
+    return false;
+}
+// First problem with a configuration, in words; "" when valid.
+// Dimensions must be even (4:2:0 chroma subsampling in every
+// codec here) and within 8K; fps 1..240; bitrate 100..200000 kbps.
+fn vid_config_problem(c: &VidConfig) -> String {
+    if c.width <= 0 || c.height <= 0 || c.width > 7680
+        || c.height > 4320 {
+        return "dimensions out of range";
+    }
+    if c.width % 2 != 0 || c.height % 2 != 0 {
+        return "dimensions must be even";
+    }
+    if c.fps < 1 || c.fps > 240 {
+        return "fps out of range";
+    }
+    if c.bitrate_kbps < 100 || c.bitrate_kbps > 200000 {
+        return "bitrate out of range";
+    }
+    if c.codec < VID_CODEC_H264 || c.codec > VID_CODEC_AV1 {
+        return "unknown codec";
+    }
+    if c.container < VID_CONTAINER_MP4
+        || c.container > VID_CONTAINER_MKV {
+        return "unknown container";
+    }
+    if !vid_codec_container_ok(c.codec, c.container) {
+        return "codec not supported in container";
+    }
+    return "";
+}
+fn vid_config_is_valid(c: &VidConfig) -> Bool {
+    return vid_config_problem(c).len() == 0;
+}
+// Recommended bitrate for a resolution/rate/codec, from a
+// bits-per-pixel budget (H.264 ~0.13 bpp at 1080p30 gives
+// ~8.3 Mbps; HEVC/VP9/AV1 need progressively less). A planning
+// number, not an encoder promise. Invalid inputs give -1.
+fn vid_recommended_bitrate_kbps(width: Int, height: Int, fps: Int,
+                                codec: Int) -> Int {
+    if width <= 0 || height <= 0 || fps <= 0 {
+        return 0 - 1;
+    }
+    var divisor = 0;
+    if codec == VID_CODEC_H264 {
+        divisor = 7500;
+    } else if codec == VID_CODEC_HEVC {
+        divisor = 11000;
+    } else if codec == VID_CODEC_VP9 {
+        divisor = 10500;
+    } else if codec == VID_CODEC_AV1 {
+        divisor = 14000;
+    } else {
+        return 0 - 1;
+    }
+    var kbps = width * height * fps / divisor;
+    if kbps < 200 {
+        kbps = 200;
+    }
+    return kbps;
+}
+// Estimated file size: bitrate * duration, plus a 128 kbps audio
+// track when the config has one.
+fn vid_estimated_bytes(c: &VidConfig, duration_ms: Int) -> Int {
+    if duration_ms <= 0 || c.bitrate_kbps <= 0 {
+        return 0;
+    }
+    var total_kbps = c.bitrate_kbps;
+    if c.audio {
+        total_kbps = total_kbps + 128;
+    }
+    // kbps * ms / 8 = bytes (kbps*1000 bit/s * ms/1000 s / 8).
+    return total_kbps * duration_ms / 8;
+}
+// How long a recording fits in the free space, in ms; -1 when the
+// config has no usable bitrate.
+fn vid_max_duration_for_space(c: &VidConfig,
+                              free_bytes: Int) -> Int {
+    var total_kbps = c.bitrate_kbps;
+    if c.audio {
+        total_kbps = total_kbps + 128;
+    }
+    if total_kbps <= 0 || free_bytes < 0 {
+        return 0 - 1;
+    }
+    return free_bytes * 8 / total_kbps;
+}
+
+// ---- recorder ----
+
+// max_duration_ms / max_bytes of 0 mean "no declared limit".
+fn vid_recorder_new(config: VidConfig, max_duration_ms: Int,
+                    max_bytes: Int) -> VidRecorder {
+    return VidRecorder {
+        config: config,
+        state: VID_STATE_IDLE,
+        segment_start_ms: 0,
+        accumulated_ms: 0,
+        bytes_written: 0,
+        max_duration_ms: max_duration_ms,
+        max_bytes: max_bytes,
+        outcome: VID_OK,
+        rejected: 0
+    };
+}
+fn vid_reject(r: &mut VidRecorder, outcome: Int) -> Int {
+    r.rejected = r.rejected + 1;
+    r.outcome = outcome;
+    return outcome;
+}
+// Start recording. Permission, encoder availability and free
+// storage are explicit adapter inputs; starting needs at least
+// one second of space at the configured bitrate, so a recording
+// never starts already doomed. Restarting from a finished state
+// (done/failed/cancelled) resets the counters.
+fn vid_start(r: &mut VidRecorder, now_ms: Int,
+             permission_granted: Bool, os_available: Bool,
+             free_bytes: Int) -> Int {
+    if r.state == VID_STATE_RECORDING || r.state == VID_STATE_PAUSED
+        || r.state == VID_STATE_FINALIZING {
+        return vid_reject(r, VID_NOT_READY);
+    }
+    if !vid_config_is_valid(&r.config) {
+        return vid_reject(r, VID_INVALID);
+    }
+    if now_ms < 0 {
+        return vid_reject(r, VID_INVALID);
+    }
+    if !os_available {
+        return vid_reject(r, VID_UNAVAILABLE);
+    }
+    if !permission_granted {
+        return vid_reject(r, VID_DENIED);
+    }
+    if free_bytes < vid_estimated_bytes(&r.config, 1000) {
+        return vid_reject(r, VID_NO_SPACE);
+    }
+    r.state = VID_STATE_RECORDING;
+    r.segment_start_ms = now_ms;
+    r.accumulated_ms = 0;
+    r.bytes_written = 0;
+    r.outcome = VID_OK;
+    return VID_OK;
+}
+// Elapsed recorded time, excluding paused segments. A `now`
+// before the segment start yields the accumulated time only --
+// callers that need strictness check vid_pause/vid_tick outcomes.
+fn vid_elapsed_ms(r: &VidRecorder, now_ms: Int) -> Int {
+    if r.state == VID_STATE_RECORDING
+        && now_ms > r.segment_start_ms {
+        return r.accumulated_ms + (now_ms - r.segment_start_ms);
+    }
+    return r.accumulated_ms;
+}
+fn vid_pause(r: &mut VidRecorder, now_ms: Int) -> Int {
+    if r.state != VID_STATE_RECORDING {
+        return vid_reject(r, VID_NOT_READY);
+    }
+    if now_ms < r.segment_start_ms {
+        return vid_reject(r, VID_INVALID);
+    }
+    r.accumulated_ms = r.accumulated_ms
+        + (now_ms - r.segment_start_ms);
+    r.state = VID_STATE_PAUSED;
+    r.outcome = VID_OK;
+    return VID_OK;
+}
+fn vid_resume(r: &mut VidRecorder, now_ms: Int) -> Int {
+    if r.state != VID_STATE_PAUSED {
+        return vid_reject(r, VID_NOT_READY);
+    }
+    if now_ms < 0 {
+        return vid_reject(r, VID_INVALID);
+    }
+    r.segment_start_ms = now_ms;
+    r.state = VID_STATE_RECORDING;
+    r.outcome = VID_OK;
+    return VID_OK;
+}
+// Periodic adapter report: current time and total bytes the
+// encoder has written. Crossing a declared duration/size limit
+// moves the recorder to finalizing and reports VID_LIMIT_REACHED
+// exactly once; the adapter then stops the encoder and calls
+// vid_stop. Bytes going backwards is invalid input.
+fn vid_tick(r: &mut VidRecorder, now_ms: Int,
+             bytes_written_total: Int) -> Int {
+    if r.state != VID_STATE_RECORDING && r.state != VID_STATE_PAUSED {
+        return vid_reject(r, VID_NOT_READY);
+    }
+    if bytes_written_total < r.bytes_written
+        || (r.state == VID_STATE_RECORDING
+            && now_ms < r.segment_start_ms) {
+        return vid_reject(r, VID_INVALID);
+    }
+    r.bytes_written = bytes_written_total;
+    let elapsed = vid_elapsed_ms(r, now_ms);
+    if (r.max_duration_ms > 0 && elapsed >= r.max_duration_ms)
+        || (r.max_bytes > 0 && r.bytes_written >= r.max_bytes) {
+        if r.state == VID_STATE_RECORDING {
+            r.accumulated_ms = elapsed;
+        }
+        r.state = VID_STATE_FINALIZING;
+        r.outcome = VID_LIMIT_REACHED;
+        return VID_LIMIT_REACHED;
+    }
+    r.outcome = VID_OK;
+    return VID_OK;
+}
+// Remaining declared budget; -1 when that limit is not declared.
+fn vid_remaining_ms(r: &VidRecorder, now_ms: Int) -> Int {
+    if r.max_duration_ms <= 0 {
+        return 0 - 1;
+    }
+    let left = r.max_duration_ms - vid_elapsed_ms(r, now_ms);
+    if left < 0 {
+        return 0;
+    }
+    return left;
+}
+fn vid_remaining_bytes(r: &VidRecorder) -> Int {
+    if r.max_bytes <= 0 {
+        return 0 - 1;
+    }
+    let left = r.max_bytes - r.bytes_written;
+    if left < 0 {
+        return 0;
+    }
+    return left;
+}
+// Stop and finish with the outcome the OS reported. Only an OS
+// success produces a done recording; the byte count falls back to
+// the bitrate estimate when the adapter never ticked.
+fn vid_stop(r: &mut VidRecorder, now_ms: Int,
+            os_outcome: Int) -> VidResult {
+    if r.state != VID_STATE_RECORDING && r.state != VID_STATE_PAUSED
+        && r.state != VID_STATE_FINALIZING {
+        vid_reject(r, VID_NOT_READY);
+        return VidResult { outcome: VID_NOT_READY,
+                           duration_ms: 0, bytes: 0 };
+    }
+    let duration = vid_elapsed_ms(r, now_ms);
+    var outcome = os_outcome;
+    if outcome != VID_OK && outcome != VID_CANCELLED
+        && outcome != VID_UNAVAILABLE && outcome != VID_NO_SPACE
+        && outcome != VID_ERROR {
+        outcome = VID_ERROR;
+    }
+    r.accumulated_ms = duration;
+    r.outcome = outcome;
+    if outcome == VID_OK {
+        r.state = VID_STATE_DONE;
+        var bytes = r.bytes_written;
+        if bytes <= 0 {
+            bytes = vid_estimated_bytes(&r.config, duration);
+        }
+        return VidResult { outcome: VID_OK,
+                           duration_ms: duration, bytes: bytes };
+    }
+    if outcome == VID_CANCELLED {
+        r.state = VID_STATE_CANCELLED;
+    } else {
+        r.state = VID_STATE_FAILED;
+    }
+    r.rejected = r.rejected + 1;
+    return VidResult { outcome: outcome, duration_ms: duration,
+                       bytes: 0 };
+}
+fn vid_cancel(r: &mut VidRecorder, now_ms: Int) -> Int {
+    if r.state != VID_STATE_RECORDING && r.state != VID_STATE_PAUSED
+        && r.state != VID_STATE_FINALIZING {
+        return vid_reject(r, VID_NOT_READY);
+    }
+    r.accumulated_ms = vid_elapsed_ms(r, now_ms);
+    r.state = VID_STATE_CANCELLED;
+    r.outcome = VID_CANCELLED;
+    return VID_CANCELLED;
+}
+
+// ---- player ----
+
+fn vid_player_new(duration_ms: Int, looping: Bool) -> VidPlayer {
+    var duration = duration_ms;
+    if duration < 0 {
+        duration = 0;
+    }
+    return VidPlayer {
+        duration_ms: duration,
+        position_ms: 0,
+        playing: false,
+        speed_milli: 1000,
+        looping: looping,
+        buffered_ms: 0,
+        ended_count: 0
+    };
+}
+fn vid_player_play(p: &mut VidPlayer) -> Int {
+    if p.duration_ms <= 0 {
+        return VID_UNAVAILABLE;
+    }
+    // Play at the very end restarts from the beginning, like every
+    // real player; it does not sit finished pretending to play.
+    if p.position_ms >= p.duration_ms {
+        p.position_ms = 0;
+    }
+    p.playing = true;
+    return VID_OK;
+}
+fn vid_player_pause(p: &mut VidPlayer) -> Unit {
+    p.playing = false;
+}
+// Seek, clamped into the media; returns the position landed on.
+fn vid_seek(p: &mut VidPlayer, position_ms: Int) -> Int {
+    var target = position_ms;
+    if target < 0 {
+        target = 0;
+    }
+    if target > p.duration_ms {
+        target = p.duration_ms;
+    }
+    p.position_ms = target;
+    return target;
+}
+// Playback speed in milli-units, 0.25x..4x; outside is refused.
+fn vid_set_speed(p: &mut VidPlayer, speed_milli: Int) -> Int {
+    if speed_milli < 250 || speed_milli > 4000 {
+        return VID_INVALID;
+    }
+    p.speed_milli = speed_milli;
+    return VID_OK;
+}
+// Advance by real elapsed time (scaled by speed) while playing.
+// Reaching the end either loops (counted, position wraps, keeps
+// playing) or stops exactly at the end. Returns the new position.
+fn vid_advance(p: &mut VidPlayer, elapsed_real_ms: Int) -> Int {
+    if !p.playing || elapsed_real_ms <= 0 || p.duration_ms <= 0 {
+        return p.position_ms;
+    }
+    var next = p.position_ms
+        + elapsed_real_ms * p.speed_milli / 1000;
+    if next >= p.duration_ms {
+        p.ended_count = p.ended_count + 1;
+        if p.looping {
+            next = next % p.duration_ms;
+        } else {
+            next = p.duration_ms;
+            p.playing = false;
+        }
+    }
+    p.position_ms = next;
+    return next;
+}
+// Buffered-up-to position reported by the adapter, clamped.
+fn vid_set_buffered(p: &mut VidPlayer, buffered_ms: Int) -> Int {
+    var value = buffered_ms;
+    if value < 0 {
+        value = 0;
+    }
+    if value > p.duration_ms {
+        value = p.duration_ms;
+    }
+    p.buffered_ms = value;
+    return value;
+}
+fn vid_buffered_percent(p: &VidPlayer) -> Int {
+    if p.duration_ms <= 0 {
+        return 0;
+    }
+    return p.buffered_ms * 100 / p.duration_ms;
+}
+fn vid_progress_milli(p: &VidPlayer) -> Int {
+    if p.duration_ms <= 0 {
+        return 0;
+    }
+    return p.position_ms * 1000 / p.duration_ms;
+}
+fn vid_is_finished(p: &VidPlayer) -> Bool {
+    return p.duration_ms > 0 && p.position_ms >= p.duration_ms
+        && !p.playing;
+}
+
+// ---- chapters, trim, export ----
+
+fn vid_chapter_new(at_ms: Int, title: &String) -> VidChapter {
+    return VidChapter { at_ms: at_ms, title: vid_copy(title) };
+}
+// Chapters must be strictly increasing, inside the media and
+// titled; an empty list is valid (no chapters).
+fn vid_chapters_valid(chapters: &List<VidChapter>,
+                      duration_ms: Int) -> Bool {
+    var i = 0;
+    while i < chapters.len() {
+        let at = chapters[i].at_ms;
+        if at < 0 || at >= duration_ms
+            || vid_is_blank(&chapters[i].title) {
+            return false;
+        }
+        if i > 0 && at <= chapters[i - 1].at_ms {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Index of the chapter containing a position, or -1 before the
+// first chapter / with no chapters.
+fn vid_chapter_at(chapters: &List<VidChapter>,
+                  position_ms: Int) -> Int {
+    var found = 0 - 1;
+    var i = 0;
+    while i < chapters.len() {
+        if chapters[i].at_ms <= position_ms {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+fn vid_trim_valid(duration_ms: Int, start_ms: Int,
+                   end_ms: Int) -> Bool {
+    return duration_ms > 0 && start_ms >= 0 && end_ms > start_ms
+        && end_ms <= duration_ms;
+}
+fn vid_trim_duration_ms(start_ms: Int, end_ms: Int) -> Int {
+    if end_ms <= start_ms {
+        return 0;
+    }
+    return end_ms - start_ms;
+}
+// Plan an export/transcode. Upscaling resolution or frame rate is
+// refused unless allow_upscale says the caller really wants
+// invented pixels/frames; the bitrate is the recommended one for
+// the target, and the size estimate follows from it.
+fn vid_export_plan(source: &VidConfig, duration_ms: Int,
+                   target_w: Int, target_h: Int, target_fps: Int,
+                   codec: Int, container: Int,
+                   allow_upscale: Bool) -> VidExportPlan {
+    var plan = VidExportPlan {
+        outcome: VID_INVALID, width: 0, height: 0, fps: 0,
+        bitrate_kbps: 0, estimated_bytes: 0
+    };
+    if duration_ms <= 0 || !vid_config_is_valid(source) {
+        return plan;
+    }
+    if !allow_upscale && (target_w > source.width
+        || target_h > source.height || target_fps > source.fps) {
+        return plan;
+    }
+    let bitrate = vid_recommended_bitrate_kbps(target_w, target_h,
+                                               target_fps, codec);
+    if bitrate < 0 {
+        return plan;
+    }
+    let target = vid_config_new(target_w, target_h, target_fps,
+                                bitrate, codec, container,
+                                source.audio);
+    if !vid_config_is_valid(&target) {
+        return plan;
+    }
+    plan.outcome = VID_OK;
+    plan.width = target_w;
+    plan.height = target_h;
+    plan.fps = target_fps;
+    plan.bitrate_kbps = bitrate;
+    plan.estimated_bytes = vid_estimated_bytes(&target, duration_ms);
+    return plan;
+}
