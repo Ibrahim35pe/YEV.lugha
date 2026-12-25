@@ -147,13 +147,11 @@
 // Not supported (each a clear subset error, never silent):
 // Float (including `impl Float` and the other numeric-type
 // owners), generic classes/traits/methods (generic traits and
-// methods are rejected by Stage 0 too), tuples,
-// import, channels, TCP builtins, type aliases, and the
-// remaining thread-backed language-wave features:
-// `lazy generator fn` (Generator<T>), `actor` declarations,
-// CancelToken and the cancellation builtins. Those need a
-// mailbox/channel runtime this compiler does not emit yet;
-// parser.yev/checker.yev do understand them.
+// methods are rejected by Stage 0 too), import, channels,
+// TCP builtins, type aliases, and the remaining
+// thread-backed language-wave features: `lazy generator fn`
+// (Generator<T>), CancelToken and the cancellation
+// builtins. parser.yev/checker.yev do understand them.
 //   - Async/await (wave 8): `async fn` and the specification
 //     form `fn f(...) async -> T` for free functions (generic
 //     included), methods, associated functions, trait
@@ -177,6 +175,33 @@
 //     closures and fn types are rejected, as is capturing a
 //     borrowed value in any closure. Ownership/move checking
 //     (await/join twice) remains checker.yev's job.
+//   - Actors and tuples (wave 9): `actor Name { fields...,
+//     handlers... }` and generic `actor Name<T, ...> { ... }`
+//     with `self: &Self`/`&mut Self` handlers (a `Unit`
+//     handler is a tell returning `Bool` on the handle, any
+//     other return is a blocking ask), `Name::spawn(capacity,
+//     initial_fields...) -> (Name, Task<State>)` with generic
+//     inference from the initial fields, the Copy handle
+//     (extra inherent/trait methods via `impl Name` allowed,
+//     generated names and handlers cannot be redefined),
+//     `stop` (graceful drain, idempotent), `is_stopped`,
+//     `mailbox_len`, `mailbox_capacity`, and the joined final
+//     state's fields. The mailbox is a bounded futex ring
+//     (Stage 0's channel protocol): tell blocks while full
+//     and returns false once stopped, ask blocks for the
+//     reply and panics on a stopped actor, messages run one
+//     at a time in enqueue order on the actor's own thread,
+//     and `self.other()` inside a handler is a direct call.
+//     Tuple types `(A, B)` / `(A,)` / `()` (distinct from
+//     `Unit`), literals, `.0`/`.1` access and assignment,
+//     destructuring and tuple patterns are supported;
+//     equality/printing of tuples and actor handles is
+//     rejected, as Stage 0 rejects it. Panic/exit inside a
+//     handler exits the whole process and returning from
+//     main exits immediately even with a live actor; Stage 0
+//     hangs or swallows those cases (see
+//     docs/deepen9-selfhost.md), and that defect is not
+//     copied.
 // Values are one 8-byte slot; String/List/struct/enum values are
 // pointers to heap boxes allocated from a bump allocator (never
 // freed; a 1 GiB arena). This representation is private to
@@ -198,7 +223,9 @@ struct Tok {
 // Type registry. Type ids 0..3 are Int/Bool/String/Unit.
 // kind: 0 prim, 1 List, 2 Option, 3 Result, 4 struct, 5 enum,
 // 6 Self placeholder, 7 fn type, 8 generic type parameter,
-// 9 Task.
+// 9 Task, 10 tuple (elements in ptys like fn parameters),
+// 11 actor handle (fields segment mirrors the state type in
+// aux1; the value is the mailbox pointer).
 // aux1/aux2: element / payload / Ok / Err type ids; for kind 7
 // aux1 is the return type and aux2 is 1 for `async fn` types. off/cnt: struct fields in fld_*,
 // enum variants in varnt_*, fn parameters in ptys (shared with
@@ -372,7 +399,20 @@ struct Ctx {
     mi_recv: List<Int>,
     mi_fn: List<Int>,
     mi_done: List<Int>,
-    m_fn_pos: List<Int>
+    m_fn_pos: List<Int>,
+    act_name: List<String>,
+    act_handle: List<Int>,
+    act_state: List<Int>,
+    act_pos: List<Int>,
+    act_meth_off: List<Int>,
+    act_meth_cnt: List<Int>,
+    ah_name: List<String>,
+    ah_meth: List<Int>,
+    ah_tell: List<Int>,
+    ar_handle: List<Int>,
+    ar_done: List<Int>,
+    in_actor: Int,
+    self_ok: Int
 }
 
 const K_EOF: Int = 0;
@@ -925,6 +965,50 @@ fn task_ty(ctx: &mut Ctx, elem: Int) -> Int {
     return composite_ty(ctx, 9, elem, 0);
 }
 
+// Tuple type `(A, B)` / `(A,)` / `()`, deduplicated by
+// element list (stored in ptys like fn parameters). `()` is
+// its own type, distinct from `Unit`, as in Stage 0.
+fn tuple_ty(ctx: &mut Ctx, elems: &List<Int>) -> Int {
+    var i: Int = 0;
+    while i < ctx.tys_kind.len() {
+        if ctx.tys_kind[i] == 10
+            && ctx.tys_cnt[i] == elems.len() {
+            var same: Bool = true;
+            var j: Int = 0;
+            while j < elems.len() {
+                if ctx.ptys[ctx.tys_off[i] + j] != elems[j] {
+                    same = false;
+                }
+                j = j + 1;
+            }
+            if same {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    let id: Int = add_type(ctx, 10, 0, 0, &"");
+    ctx.tys_off[id] = ctx.ptys.len();
+    ctx.tys_cnt[id] = elems.len();
+    var k: Int = 0;
+    while k < elems.len() {
+        ctx.ptys.push(elems[k]);
+        ctx.fn_pborrow.push(0);
+        k = k + 1;
+    }
+    return id;
+}
+
+fn tuple_elems(ctx: &mut Ctx, ty: Int) -> List<Int> {
+    var elems: List<Int> = [];
+    var i: Int = 0;
+    while i < ctx.tys_cnt[ty] {
+        elems.push(ctx.ptys[ctx.tys_off[ty] + i]);
+        i = i + 1;
+    }
+    return elems;
+}
+
 // fn(A, ...) -> R / async fn(A, ...) -> R, deduplicated by
 // signature including the async flag (the two never unify).
 fn fn_ty(ctx: &mut Ctx, params: &List<Int>, ret: Int,
@@ -1026,6 +1110,16 @@ fn subst_ty(ctx: &mut Ctx, ty: Int, names: &List<String>,
                      subst_ty(ctx, ctx.tys_aux1[ty], names, tys),
                      ctx.tys_aux2[ty]);
     }
+    if kind == 10 {
+        var elems: List<Int> = [];
+        var j: Int = 0;
+        while j < ctx.tys_cnt[ty] {
+            elems.push(subst_ty(
+                ctx, ctx.ptys[ctx.tys_off[ty] + j], names, tys));
+            j = j + 1;
+        }
+        return tuple_ty(ctx, &elems);
+    }
     if ctx.tys_tmpl[ty] >= 0 && (ctx.tys_flags[ty] & 128) == 0 {
         var args: List<Int> = [];
         var j: Int = 0;
@@ -1067,6 +1161,16 @@ fn subst_self(ctx: &mut Ctx, ty: Int, owner: Int) -> Int {
         return fn_ty(ctx, &params,
                      subst_self(ctx, ctx.tys_aux1[ty], owner),
                      ctx.tys_aux2[ty]);
+    }
+    if kind == 10 {
+        var elems: List<Int> = [];
+        var j: Int = 0;
+        while j < ctx.tys_cnt[ty] {
+            elems.push(subst_self(
+                ctx, ctx.ptys[ctx.tys_off[ty] + j], owner));
+            j = j + 1;
+        }
+        return tuple_ty(ctx, &elems);
     }
     if ctx.tys_tmpl[ty] >= 0 && (ctx.tys_flags[ty] & 128) == 0 {
         var args: List<Int> = [];
@@ -1120,6 +1224,17 @@ fn subst_owner(ctx: &mut Ctx, ty: Int, placeholder: Int,
                                  placeholder, recv),
                      ctx.tys_aux2[ty]);
     }
+    if kind == 10 {
+        var elems: List<Int> = [];
+        var j: Int = 0;
+        while j < ctx.tys_cnt[ty] {
+            elems.push(subst_owner(
+                ctx, ctx.ptys[ctx.tys_off[ty] + j],
+                placeholder, recv));
+            j = j + 1;
+        }
+        return tuple_ty(ctx, &elems);
+    }
     if ctx.tys_tmpl[ty] >= 0 && (ctx.tys_flags[ty] & 128) == 0 {
         var args: List<Int> = [];
         var j: Int = 0;
@@ -1137,7 +1252,8 @@ fn subst_owner(ctx: &mut Ctx, ty: Int, placeholder: Int,
 fn find_named_type(ctx: &mut Ctx, name: &String) -> Int {
     var i: Int = 0;
     while i < ctx.tys_kind.len() {
-        if (ctx.tys_kind[i] == 4 || ctx.tys_kind[i] == 5)
+        if (ctx.tys_kind[i] == 4 || ctx.tys_kind[i] == 5
+            || ctx.tys_kind[i] == 11)
             && str_eq(&ctx.tys_name[i], name) {
             return i;
         }
@@ -1152,8 +1268,25 @@ fn type_name(ctx: &mut Ctx, ty: Int) -> String {
     }
     let kind: Int = ctx.tys_kind[ty];
     if kind == 0 || kind == 4 || kind == 5 || kind == 6
-        || kind == 8 {
+        || kind == 8 || kind == 11 {
         return dup(&ctx.tys_name[ty]);
+    }
+    if kind == 10 {
+        var out: String = "(";
+        var j: Int = 0;
+        while j < ctx.tys_cnt[ty] {
+            if j > 0 {
+                out = out + ", ";
+            }
+            out = out + type_name(
+                ctx, ctx.ptys[ctx.tys_off[ty] + j]);
+            j = j + 1;
+        }
+        if ctx.tys_cnt[ty] == 1 {
+            out = out + ",";
+        }
+        out = out + ")";
+        return out;
     }
     if kind == 7 {
         var out: String = if ctx.tys_aux2[ty] == 1 {
@@ -1276,7 +1409,7 @@ fn fill_instantiation(ctx: &mut Ctx, ty: Int) -> Unit {
     // this type's segment: substitution may instantiate (and
     // fill) nested generic types, whose segments must not
     // interleave with this one.
-    if ctx.gt_kind[gt] == 4 {
+    if ctx.gt_kind[gt] == 4 || ctx.gt_kind[gt] == 11 {
         var field_tys: List<Int> = [];
         var i: Int = 0;
         while i < ctx.gt_cnt[gt] {
@@ -1296,6 +1429,23 @@ fn fill_instantiation(ctx: &mut Ctx, ty: Int) -> Unit {
             ctx.fld_decl.push(ty);
             ctx.fld_def.push(0 - 1);
             i = i + 1;
+        }
+        if ctx.gt_kind[gt] == 11 {
+            // The handle's state twin: instantiate the
+            // `$Name$State` template with the same arguments
+            // so `done.join()` yields a state type whose
+            // fields match this handle's.
+            var ai: Int = 0;
+            while ai < ctx.act_name.len() {
+                if ctx.act_handle[ai]
+                    == ctx.gt_placeholder[gt] {
+                    ctx.tys_aux1[ty] = instantiate_ty(
+                        ctx,
+                        ctx.tys_tmpl[ctx.act_state[ai]],
+                        &args);
+                }
+                ai = ai + 1;
+            }
         }
     } else {
         var payload_tys: List<Int> = [];
@@ -1449,11 +1599,35 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         return Res { text: "", ty: 0,
                      pos: expected_die(ctx, src, p, &"`fn`") };
     }
+    if at_text(ctx, src, p, &"(") {
+        // Tuple type: `(A, B)`, `(A,)` and `(A)` are tuple
+        // types (a parenthesised type is still a 1-tuple, as
+        // Stage 0), `()` is the empty tuple.
+        p = expect(ctx, src, p, &"(");
+        var elems: List<Int> = [];
+        if !at_text(ctx, src, p, &")") {
+            var more_elem: Bool = true;
+            while more_elem {
+                var elem_r: Res = parse_type(ctx, src, p);
+                p = elem_r.pos;
+                elems.push(elem_r.ty);
+                let comma_end: Int = eat(ctx, src, p, &",");
+                if comma_end == p {
+                    more_elem = false;
+                } else {
+                    p = comma_end;
+                    if at_text(ctx, src, p, &")") {
+                        more_elem = false;
+                    }
+                }
+            }
+        }
+        p = expect(ctx, src, p, &")");
+        return Res { text: "", pos: p,
+                     ty: tuple_ty(ctx, &elems) };
+    }
     let tok: Tok = peek(ctx, src, p);
     if tok.kind != K_IDENT {
-        if at_text(ctx, src, p, &"(") {
-            return subset_die(src, p, &"tuple types");
-        }
         return Res { text: "", ty: 0, pos: expected_die(ctx, src, p, &"type") };
     }
     let name: String = dup(&tok.text);
@@ -1475,7 +1649,12 @@ fn parse_type(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         return Res { text: "", pos: p, ty: TY_UNIT };
     }
     if str_eq(&name, &"Self") {
-        if ctx.cur_owner < 0 {
+        // Inside an actor declaration `Self` is valid only
+        // as the handler receiver type (`self: &Self`);
+        // fields, message parameters and the return type
+        // cannot name it (Stage 0).
+        if ctx.cur_owner < 0
+            || (ctx.in_actor == 1 && ctx.self_ok == 0) {
             return die_res(src, pos,
                 &"`Self` is only valid inside an `impl` or `trait` block");
         }
@@ -2014,7 +2193,9 @@ fn fn_label(name: &String) -> String {
     }
     // Methods are registered as `Owner::name`; `::` is not a
     // valid assembly label character, and no user identifier
-    // contains it, so mangling it cannot collide.
+    // contains it, so mangling it cannot collide. Actor
+    // handler owners are `$Name$State`; `$` mangles to `_`
+    // the same way.
     var out: String = "yev_user_";
     var i: Int = 0;
     while i < name.len() {
@@ -2022,6 +2203,9 @@ fn fn_label(name: &String) -> String {
             && name.byte_at(i + 1) == 58 {
             out = out + "__";
             i = i + 2;
+        } else if name.byte_at(i) == 36 {
+            out = out + "_";
+            i = i + 1;
         } else {
             out = out + name.slice(i, i + 1);
             i = i + 1;
@@ -2793,6 +2977,159 @@ fn runtime_asm() -> String {
     parts.push("    mov rsi, 1\n    mov rdx, 2147483647\n");
     parts.push("    syscall\n");
     parts.push("    mov rax, 60\n    xor edi, edi\n    syscall\n");
+    // Actor mailbox runtime. Cell: [mutex][closed]
+    // [capacity][count][head][tail][send_seq][recv_seq]
+    // [ring...], Stage 0's channel layout and futex
+    // protocol: waiters snapshot a sequence word under the
+    // mutex, drop the mutex and futex-wait on the snapshot;
+    // state changes bump the sequence under the mutex and
+    // wake after unlocking, so no wakeup is lost. Send
+    // blocks while the ring is full and rejects once
+    // closed; recv drains queued messages after close and
+    // then reports empty (0), which ends the actor loop.
+    parts.push("yev_mbox_lock:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push("    xor eax, eax\n    mov ecx, 1\n");
+    parts.push("    lock cmpxchg dword ptr [rbx], ecx\n");
+    parts.push("    je .Lyev_mb_lock_done\n");
+    parts.push(".Lyev_mb_lock_loop:\n    mov eax, 2\n");
+    parts.push("    xchg eax, dword ptr [rbx]\n");
+    parts.push("    test eax, eax\n    jz .Lyev_mb_lock_done\n");
+    parts.push("    mov rax, 202\n    mov rdi, rbx\n");
+    parts.push("    xor esi, esi\n    mov edx, 2\n");
+    parts.push("    xor r10d, r10d\n    syscall\n");
+    parts.push("    jmp .Lyev_mb_lock_loop\n");
+    parts.push(".Lyev_mb_lock_done:\n    pop rbx\n    ret\n");
+    parts.push("yev_mbox_unlock:\n    xor eax, eax\n");
+    parts.push("    xchg eax, dword ptr [rdi]\n");
+    parts.push("    cmp eax, 2\n    jne .Lyev_mb_unlock_done\n");
+    parts.push("    mov rax, 202\n    mov esi, 1\n");
+    parts.push("    mov edx, 1\n    syscall\n");
+    parts.push(".Lyev_mb_unlock_done:\n    ret\n");
+    // futex wait: rdi = address, esi = expected i32
+    parts.push("yev_mbox_wait:\n    mov edx, esi\n");
+    parts.push("    xor esi, esi\n    xor r10d, r10d\n");
+    parts.push("    mov rax, 202\n    syscall\n    ret\n");
+    // futex wake: rdi = address, esi = max waiters
+    parts.push("yev_mbox_wake:\n    mov edx, esi\n");
+    parts.push("    mov esi, 1\n    mov rax, 202\n");
+    parts.push("    syscall\n    ret\n");
+    // mbox_new: rdi = capacity -> rax = mailbox
+    parts.push("yev_mbox_new:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push("    cmp rbx, 1\n    jl yev_mbox_bad_cap\n");
+    parts.push("    cmp rbx, 1048576\n    jg yev_mbox_bad_cap\n");
+    parts.push("    lea rdi, [rbx * 8 + 64]\n    call yev_alloc\n");
+    parts.push("    mov [rax + 16], rbx\n    pop rbx\n    ret\n");
+    parts.push("yev_mbox_bad_cap:\n");
+    parts.push("    lea rsi, [rip + .Lyev_msg_mbox_cap]\n");
+    parts.push("    mov rdi, 2\n    mov rdx, 52\n");
+    parts.push("    call yev_write_all\n");
+    parts.push("    mov rax, 231\n    mov rdi, 101\n    syscall\n");
+    // send: rdi = mailbox, rsi = message -> rax 1/0
+    parts.push("yev_mbox_send:\n    push rbx\n    push r12\n");
+    parts.push("    push r13\n    mov rbx, rdi\n    mov r12, rsi\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_lock\n");
+    parts.push(".Lyev_mb_send_loop:\n");
+    parts.push("    cmp qword ptr [rbx + 8], 0\n");
+    parts.push("    jne .Lyev_mb_send_reject\n");
+    parts.push("    mov rax, [rbx + 24]\n    cmp rax, [rbx + 16]\n");
+    parts.push("    jb .Lyev_mb_send_enqueue\n");
+    parts.push("    mov r13, [rbx + 48]\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 48]\n    mov rsi, r13\n");
+    parts.push("    call yev_mbox_wait\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_lock\n");
+    parts.push("    jmp .Lyev_mb_send_loop\n");
+    parts.push(".Lyev_mb_send_enqueue:\n    mov rax, [rbx + 40]\n");
+    parts.push("    lea rcx, [rbx + 64]\n");
+    parts.push("    mov [rcx + rax * 8], r12\n    inc rax\n");
+    parts.push("    cmp rax, [rbx + 16]\n");
+    parts.push("    jb .Lyev_mb_send_tail_ok\n    xor eax, eax\n");
+    parts.push(".Lyev_mb_send_tail_ok:\n    mov [rbx + 40], rax\n");
+    parts.push("    inc qword ptr [rbx + 24]\n");
+    parts.push("    inc qword ptr [rbx + 56]\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 56]\n    mov esi, 1\n");
+    parts.push("    call yev_mbox_wake\n    mov rax, 1\n");
+    parts.push("    jmp .Lyev_mb_send_ret\n");
+    parts.push(".Lyev_mb_send_reject:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n    xor eax, eax\n");
+    parts.push(".Lyev_mb_send_ret:\n    pop r13\n    pop r12\n");
+    parts.push("    pop rbx\n    ret\n");
+    // recv: rdi = mailbox -> rax = message or 0
+    parts.push("yev_mbox_recv:\n    push rbx\n    push r12\n");
+    parts.push("    push r13\n    mov rbx, rdi\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_lock\n");
+    parts.push(".Lyev_mb_recv_loop:\n");
+    parts.push("    cmp qword ptr [rbx + 24], 0\n");
+    parts.push("    ja .Lyev_mb_recv_dequeue\n");
+    parts.push("    cmp qword ptr [rbx + 8], 0\n");
+    parts.push("    jne .Lyev_mb_recv_none\n");
+    parts.push("    mov r13, [rbx + 56]\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 56]\n    mov rsi, r13\n");
+    parts.push("    call yev_mbox_wait\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_lock\n");
+    parts.push("    jmp .Lyev_mb_recv_loop\n");
+    parts.push(".Lyev_mb_recv_dequeue:\n    mov rax, [rbx + 32]\n");
+    parts.push("    lea rcx, [rbx + 64]\n");
+    parts.push("    mov r12, [rcx + rax * 8]\n");
+    parts.push("    mov qword ptr [rcx + rax * 8], 0\n    inc rax\n");
+    parts.push("    cmp rax, [rbx + 16]\n");
+    parts.push("    jb .Lyev_mb_recv_head_ok\n    xor eax, eax\n");
+    parts.push(".Lyev_mb_recv_head_ok:\n    mov [rbx + 32], rax\n");
+    parts.push("    dec qword ptr [rbx + 24]\n");
+    parts.push("    inc qword ptr [rbx + 48]\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_unlock\n");
+    parts.push("    lea rdi, [rbx + 48]\n    mov esi, 1\n");
+    parts.push("    call yev_mbox_wake\n    mov rax, r12\n");
+    parts.push("    jmp .Lyev_mb_recv_ret\n");
+    parts.push(".Lyev_mb_recv_none:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n    xor eax, eax\n");
+    parts.push(".Lyev_mb_recv_ret:\n    pop r13\n    pop r12\n");
+    parts.push("    pop rbx\n    ret\n");
+    // close: rdi = mailbox -> rax = 1 iff this call closed it
+    parts.push("yev_mbox_close:\n    push rbx\n    push r12\n");
+    parts.push("    mov rbx, rdi\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_lock\n");
+    parts.push("    cmp qword ptr [rbx + 8], 0\n");
+    parts.push("    jne .Lyev_mb_close_already\n");
+    parts.push("    mov qword ptr [rbx + 8], 1\n");
+    parts.push("    inc qword ptr [rbx + 48]\n");
+    parts.push("    inc qword ptr [rbx + 56]\n    mov r12, 1\n");
+    parts.push("    jmp .Lyev_mb_close_wake\n");
+    parts.push(".Lyev_mb_close_already:\n    xor r12d, r12d\n");
+    parts.push(".Lyev_mb_close_wake:\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n    test r12, r12\n");
+    parts.push("    jz .Lyev_mb_close_ret\n");
+    parts.push("    lea rdi, [rbx + 48]\n    mov esi, 2147483647\n");
+    parts.push("    call yev_mbox_wake\n");
+    parts.push("    lea rdi, [rbx + 56]\n    mov esi, 2147483647\n");
+    parts.push("    call yev_mbox_wake\n");
+    parts.push(".Lyev_mb_close_ret:\n    mov rax, r12\n");
+    parts.push("    pop r12\n    pop rbx\n    ret\n");
+    // field reads under the mutex
+    parts.push("yev_mbox_is_closed:\n    mov esi, 8\n");
+    parts.push("    jmp yev_mbox_field\n");
+    parts.push("yev_mbox_len:\n    mov esi, 24\n");
+    parts.push("    jmp yev_mbox_field\n");
+    parts.push("yev_mbox_capacity:\n    mov esi, 16\n");
+    parts.push("    jmp yev_mbox_field\n");
+    parts.push("yev_mbox_field:\n    push rbx\n    push r12\n");
+    parts.push("    push r13\n    mov rbx, rdi\n    mov r13, rsi\n");
+    parts.push("    mov rdi, rbx\n    call yev_mbox_lock\n");
+    parts.push("    mov r12, [rbx + r13]\n    mov rdi, rbx\n");
+    parts.push("    call yev_mbox_unlock\n    mov rax, r12\n");
+    parts.push("    pop r13\n    pop r12\n    pop rbx\n    ret\n");
+    // reply wait: rdi = reply cell [done][value] -> rax
+    parts.push("yev_reply_wait:\n    push rbx\n    mov rbx, rdi\n");
+    parts.push(".Lyev_rw_loop:\n    mov eax, [rbx]\n");
+    parts.push("    test eax, eax\n    jnz .Lyev_rw_done\n");
+    parts.push("    mov rax, 202\n    mov rdi, rbx\n");
+    parts.push("    xor esi, esi\n    xor edx, edx\n");
+    parts.push("    xor r10d, r10d\n    syscall\n");
+    parts.push("    jmp .Lyev_rw_loop\n");
+    parts.push(".Lyev_rw_done:\n    mov rax, [rbx + 8]\n");
+    parts.push("    pop rbx\n    ret\n");
     parts.push("    .section .rodata\n");
     parts.push(".Lyev_newline: .byte 10\n");
     parts.push(".Lyev_msg_overflow: .asciz \"yev: integer overflow\\n\"\n");
@@ -2801,6 +3138,7 @@ fn runtime_asm() -> String {
     parts.push(".Lyev_msg_shift: .asciz \"yev: shift amount out of range\\n\"\n");
     parts.push(".Lyev_msg_match: .asciz \"yev: match: no arm matched\\n\"\n");
     parts.push(".Lyev_msg_oom: .asciz \"yev: out of memory\\n\"\n");
+    parts.push(".Lyev_msg_mbox_cap: .asciz \"yev: channel capacity must be between 1 and 1048576\\n\"\n");
     parts.push(".Lyev_msg_no_value: .asciz \"yev: missing value\\n\"\n");
     parts.push(".Lyev_msg_panic: .asciz \"yev panic: \"\n");
     parts.push(".Lyev_true_str: .quad 4\n    .byte 116, 114, 117, 101\n");
@@ -3275,7 +3613,12 @@ fn skip_type_tokens(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
 fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
     var p: Int = 0;
     while !at_kind(ctx, src, p, K_EOF) {
-        p = eat(ctx, src, p, &"pub");
+        let pub_end: Int = eat(ctx, src, p, &"pub");
+        if pub_end != p && at_word(ctx, src, pub_end, &"actor") {
+            expected_die(ctx, src, p,
+                &"`fn`, `struct`, `enum`, `const`, `impl`, `trait`, `class` or `actor`");
+        }
+        p = pub_end;
         if at_word(ctx, src, p, &"lazy")
             && str_eq(&peek2(ctx, src, p).text, &"generator") {
             subset_die(src, p,
@@ -3283,9 +3626,7 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
             p = p + 1;
         } else if at_word(ctx, src, p, &"actor")
             && peek2(ctx, src, p).kind == K_IDENT {
-            subset_die(src, p,
-                &"`actor` declarations (handlers run on an actor thread behind a typed mailbox; build with Stage 0)");
-            p = p + 1;
+            p = prescan_actor(ctx, src, p, mode);
         } else if at_text(ctx, src, p, &"async")
             || at_text(ctx, src, p, &"fn")
             || at_word(ctx, src, p, &"generator") {
@@ -3314,7 +3655,7 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
             p = p + 1;
         } else {
             expected_die(ctx, src, p,
-                &"`fn`, `struct`, `enum`, `const`, `impl`, `trait` or `class`");
+                &"`fn`, `struct`, `enum`, `const`, `impl`, `trait`, `class` or `actor`");
             p = p + 1;
         }
     }
@@ -3323,6 +3664,301 @@ fn prescan(ctx: &mut Ctx, src: &String, mode: Int) -> Unit {
         // instantiation created through a forward reference.
         fill_all_instantiations(ctx);
     }
+}
+
+// ---------- actors ----------
+// An actor registers two types: the handle (kind 11, the
+// value is the mailbox pointer, Copy) and its state twin
+// `$Name$State` (kind 4, fields at the declared offsets,
+// handler methods registered on it so `self.other()` is a
+// direct call). Generic actors register both as templates
+// with the same type parameters; a handle instantiation's
+// aux1 is the matching state instantiation. Extra inherent
+// or trait methods register on the handle, exactly as
+// Stage 0's desugar puts them on the handle struct, so
+// redefining a handler or a generated method is a
+// duplicate-method error across the two owners.
+
+fn actor_index_of_handle(ctx: &mut Ctx, ty: Int) -> Int {
+    var i: Int = 0;
+    while i < ctx.act_name.len() {
+        if ctx.act_handle[i] == ty {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn actor_index_of_state(ctx: &mut Ctx, ty: Int) -> Int {
+    var i: Int = 0;
+    while i < ctx.act_name.len() {
+        if ctx.act_state[i] == ty {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn is_generated_handle_name(name: &String) -> Bool {
+    return str_eq(name, &"spawn") || str_eq(name, &"stop")
+        || str_eq(name, &"is_stopped")
+        || str_eq(name, &"mailbox_len")
+        || str_eq(name, &"mailbox_capacity");
+}
+
+// Handler registry index for `name` on actor `act`, or -1.
+fn actor_handler_index(ctx: &mut Ctx, act: Int,
+                       name: &String) -> Int {
+    var i: Int = 0;
+    while i < ctx.act_meth_cnt[act] {
+        let ah: Int = ctx.act_meth_off[act] + i;
+        if str_eq(&ctx.ah_name[ah], name) {
+            return ah;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// `actor Name { fields..., handlers... }`, or generic
+// `actor Name<T, ...> { ... }`. Mode 0 registers the handle
+// and state types (templates when generic) so other items
+// may reference them; mode 1 registers fields and handler
+// signatures. Handler bodies compile in compile_actor
+// (plain) or per instantiation (generic).
+fn prescan_actor(ctx: &mut Ctx, src: &String, pos: Int,
+                 mode: Int) -> Int {
+    var p: Int = eat_word(ctx, src, pos, &"actor");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    var tp_names: List<String> = [];
+    var is_generic: Bool = false;
+    if at_text(ctx, src, p, &"<") {
+        is_generic = true;
+        var tp_r: Res = parse_decl_tparams(ctx, src, p, &"actor");
+        p = tp_r.pos;
+        tp_names = tp_csv_names(&tp_r.text);
+        var i: Int = 0;
+        while i < tp_names.len() {
+            if str_eq(&tp_names[i], &"Self")
+                || str_eq(&tp_names[i], &name_r.text) {
+                var msg: String = "actor type parameter `";
+                msg = msg + &tp_names[i];
+                msg = msg
+                    + "` collides with the actor's own name or `Self`; rename it";
+                die_int(src, pos, &msg);
+            }
+            i = i + 1;
+        }
+    }
+    var state_name: String = "$";
+    state_name = state_name + &name_r.text;
+    state_name = state_name + "$State";
+    if mode == 0 {
+        var handle_ty: Int = 0;
+        var state_ty: Int = 0;
+        if is_generic {
+            handle_ty = register_template(
+                ctx, src, pos, &name_r.text, 11, &tp_names);
+            state_ty = register_template(
+                ctx, src, pos, &state_name, 4, &tp_names);
+        } else {
+            check_new_name(ctx, src, pos, &name_r.text);
+            handle_ty = add_type(ctx, 11, 0, 0, &name_r.text);
+            state_ty = add_type(ctx, 4, 0, 0, &state_name);
+            ctx.tys_pos[handle_ty] = pos;
+            ctx.tys_pos[state_ty] = pos;
+        }
+        ctx.tys_aux1[handle_ty] = state_ty;
+        ctx.act_name.push(dup(&name_r.text));
+        ctx.act_handle.push(handle_ty);
+        ctx.act_state.push(state_ty);
+        ctx.act_pos.push(pos);
+        ctx.act_meth_off.push(ctx.ah_name.len());
+        ctx.act_meth_cnt.push(0);
+        return skip_balanced(ctx, src, p, &"{", &"}");
+    }
+    var act: Int = 0 - 1;
+    var ai: Int = 0;
+    while ai < ctx.act_name.len() {
+        if str_eq(&ctx.act_name[ai], &name_r.text) {
+            act = ai;
+        }
+        ai = ai + 1;
+    }
+    let handle_ty: Int = ctx.act_handle[act];
+    let state_ty: Int = ctx.act_state[act];
+    // Handler entries append in declaration order during
+    // mode 1; mode 0 registered every actor first.
+    ctx.act_meth_off[act] = ctx.ah_name.len();
+    // An `impl` before the declaration cannot redefine a
+    // generated handle method either.
+    var gen_names: List<String> = ["spawn", "stop",
+        "is_stopped", "mailbox_len", "mailbox_capacity"];
+    var gi: Int = 0;
+    while gi < gen_names.len() {
+        if find_method(ctx, handle_ty, &gen_names[gi]) >= 0 {
+            var msg: String = "duplicate method `";
+            msg = msg + &name_r.text;
+            msg = msg + "::";
+            msg = msg + &gen_names[gi];
+            msg = msg + "`";
+            die_int(src, pos, &msg);
+        }
+        gi = gi + 1;
+    }
+    if is_generic {
+        set_tparam_subst(ctx, &tp_names);
+    }
+    ctx.in_actor = 1;
+    var field_names: List<String> = [];
+    var field_tys: List<Int> = [];
+    p = expect(ctx, src, p, &"{");
+    while !at_text(ctx, src, p, &"}") {
+        let member_pos: Int = peek(ctx, src, p).start;
+        if at_text(ctx, src, p, &"async") {
+            die_int(src, member_pos,
+                &"an actor method cannot be `async fn`; the handler runs on the actor thread and replies with its return value");
+        }
+        if at_word(ctx, src, p, &"generator")
+            || (at_word(ctx, src, p, &"lazy")
+                && str_eq(&peek2(ctx, src, p).text,
+                          &"generator")) {
+            die_int(src, member_pos,
+                &"an actor method cannot be a `generator fn` or `lazy generator fn`; the handler runs on the actor thread and replies with its return value");
+        }
+        if (at_word(ctx, src, p, &"get")
+            || at_word(ctx, src, p, &"set"))
+            && peek2(ctx, src, p).kind == K_IDENT {
+            die_int(src, member_pos,
+                &"an actor cannot declare a computed property (`get`/`set`); write a handler method instead");
+        }
+        if at_text(ctx, src, p, &"fn") {
+            // Handler: validate the name before registering
+            // it on the state owner.
+            let name_tok: Tok = peek2(ctx, src, p);
+            if name_tok.kind != K_IDENT {
+                expected_die(ctx, src, p, &"handler name");
+            }
+            let hname: String = dup(&name_tok.text);
+            if is_generated_handle_name(&hname) {
+                var msg: String = "`";
+                msg = msg + &hname;
+                msg = msg
+                    + "` is generated for every actor handle; rename this handler";
+                die_int(src, member_pos, &msg);
+            }
+            if find_method(ctx, handle_ty, &hname) >= 0 {
+                var msg: String = "duplicate method `";
+                msg = msg + &name_r.text;
+                msg = msg + "::";
+                msg = msg + &hname;
+                msg = msg + "`";
+                die_int(src, member_pos, &msg);
+            }
+            if at_text(ctx, src, name_tok.end, &"(") {
+                let after_params: Int = skip_balanced(
+                    ctx, src, name_tok.end, &"(", &")");
+                if !at_text(ctx, src, after_params, &"->") {
+                    expected_die(ctx, src, after_params,
+                                 &"`->`");
+                }
+            }
+            ctx.cur_owner = state_ty;
+            ctx.cur_owner_name = dup(&state_name);
+            ctx.cur_trait = 0 - 1;
+            ctx.cur_meth_vis = 0;
+            ctx.cur_meth_flags = 0;
+            ctx.cur_meth_pos = member_pos;
+            p = prescan_fn(ctx, src, p, 1);
+            ctx.cur_owner = 0 - 1;
+            ctx.cur_owner_name = "";
+            let meth_idx: Int = find_method(ctx, state_ty,
+                                            &hname);
+            if ctx.m_self[meth_idx] != 2
+                && ctx.m_self[meth_idx] != 3 {
+                var msg: String = "actor method `";
+                msg = msg + &hname;
+                msg = msg
+                    + "` must take `self: &Self` (read state) or `self: &mut Self` (mutate state) as its first parameter";
+                die_int(src, member_pos, &msg);
+            }
+            let fn_idx: Int = ctx.m_fn[meth_idx];
+            var pi: Int = 1;
+            while pi < ctx.fn_params[fn_idx] {
+                if ctx.fn_pborrow[ctx.fn_poff[fn_idx] + pi]
+                    != 0 {
+                    die_int(src, member_pos,
+                        &"actor method parameter cannot be a reference: the message crosses to the actor thread, so pass an owned value");
+                }
+                pi = pi + 1;
+            }
+            ctx.ah_name.push(dup(&hname));
+            ctx.ah_meth.push(meth_idx);
+            ctx.ah_tell.push(
+                if ctx.fn_ret[fn_idx] == TY_UNIT { 1 }
+                else { 0 });
+            ctx.act_meth_cnt[act] = ctx.act_meth_cnt[act] + 1;
+        } else {
+            var field_r: Res = expect_ident(ctx, src, p);
+            if str_eq(&field_r.text, &"self") {
+                die_int(src, member_pos,
+                    &"an actor field cannot be named `self`");
+            }
+            p = expect(ctx, src, field_r.pos, &":");
+            ctx.self_ok = 0;
+            var ty_r: Res = parse_type(ctx, src, p);
+            p = ty_r.pos;
+            var i: Int = 0;
+            while i < field_names.len() {
+                if str_eq(&field_names[i], &field_r.text) {
+                    var msg: String = "duplicate field `";
+                    msg = msg + &field_r.text;
+                    msg = msg + "` in actor `";
+                    msg = msg + &name_r.text;
+                    msg = msg + "`";
+                    die_int(src, member_pos, &msg);
+                }
+                i = i + 1;
+            }
+            field_names.push(dup(&field_r.text));
+            field_tys.push(ty_r.ty);
+            p = eat(ctx, src, p, &",");
+        }
+    }
+    p = expect(ctx, src, p, &"}");
+    ctx.in_actor = 0;
+    // One field segment shared by handle and state (the
+    // handle's segment is only read for spawn's initial
+    // fields; the state box carries the values).
+    let seg_off: Int = ctx.fld_name.len();
+    var fi: Int = 0;
+    while fi < field_names.len() {
+        ctx.fld_name.push(dup(&field_names[fi]));
+        ctx.fld_ty.push(field_tys[fi]);
+        ctx.fld_vis.push(0);
+        ctx.fld_decl.push(state_ty);
+        ctx.fld_def.push(0 - 1);
+        fi = fi + 1;
+    }
+    ctx.tys_off[handle_ty] = seg_off;
+    ctx.tys_cnt[handle_ty] = field_names.len();
+    ctx.tys_off[state_ty] = seg_off;
+    ctx.tys_cnt[state_ty] = field_names.len();
+    if is_generic {
+        let hgt: Int = ctx.tys_tmpl[handle_ty];
+        ctx.gt_off[hgt] = seg_off;
+        ctx.gt_cnt[hgt] = field_names.len();
+        ctx.gt_defined[hgt] = 1;
+        let sgt: Int = ctx.tys_tmpl[state_ty];
+        ctx.gt_off[sgt] = seg_off;
+        ctx.gt_cnt[sgt] = field_names.len();
+        ctx.gt_defined[sgt] = 1;
+        clear_subst(ctx);
+    }
+    return p;
 }
 
 fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
@@ -3357,6 +3993,10 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     var tp_bounds: List<Int> = [];
     if at_text(ctx, src, p, &"<") {
         if ctx.cur_owner >= 0 {
+            if ctx.in_actor == 1 {
+                die_int(src, pos,
+                    &"generic actor methods are not supported; the mailbox message type must be concrete");
+            }
             die_int(src, pos,
                     &"generic methods are not supported");
         }
@@ -3457,7 +4097,13 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
             if at_text(ctx, src, p, &"&") {
                 borrow = if type_is_mut_borrow(ctx, src, p) { 2 } else { 1 };
             }
+            ctx.self_ok = if str_eq(&param_r.text, &"self") {
+                1
+            } else {
+                0
+            };
             var ty_r: Res = parse_type(ctx, src, p);
+            ctx.self_ok = 0;
             p = ty_r.pos;
             if str_eq(&param_r.text, &"self") && ctx.cur_owner >= 0 {
                 if param_tys.len() > 0 {
@@ -3485,6 +4131,10 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     }
     p = expect(ctx, src, p, &")");
     if at_text(ctx, src, p, &"async") {
+        if ctx.in_actor == 1 {
+            die_int(src, pos,
+                &"an actor method cannot be `async fn`; the handler runs on the actor thread and replies with its return value");
+        }
         if is_async == 1 {
             die_int(src, pos, &"duplicate `async` modifier");
         }
@@ -3563,6 +4213,26 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     // method namespace per owner across inherent/trait/class.
     var reg_name: String = dup(&name_r.text);
     if ctx.cur_owner >= 0 {
+        if ctx.tys_kind[ctx.cur_owner] == 11 {
+            // Extra method on an actor handle: generated
+            // names and handler names are already taken
+            // (Stage 0's desugar puts all of them on the
+            // handle struct).
+            let act: Int = actor_index_of_handle(
+                ctx, ctx.cur_owner);
+            if act >= 0
+                && (is_generated_handle_name(&name_r.text)
+                    || actor_handler_index(ctx, act,
+                                           &name_r.text)
+                        >= 0) {
+                var dup_msg: String = "duplicate method `";
+                dup_msg = dup_msg + &ctx.cur_owner_name;
+                dup_msg = dup_msg + "::";
+                dup_msg = dup_msg + &name_r.text;
+                dup_msg = dup_msg + "`";
+                die_int(src, pos, &dup_msg);
+            }
+        }
         if find_method(ctx, ctx.cur_owner, &name_r.text) >= 0 {
             var dup_msg: String = "duplicate method `";
             dup_msg = dup_msg + &ctx.cur_owner_name;
@@ -3641,6 +4311,12 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
             || at_word(ctx, src, p, &"ensures")) {
         die_int(src, pos,
             &"contract clauses are not allowed on an `async fn`");
+    }
+    if ctx.in_actor == 1
+        && (at_word(ctx, src, p, &"requires")
+            || at_word(ctx, src, p, &"ensures")) {
+        die_int(src, pos,
+            &"contract clauses (`requires`/`ensures`) are not supported on actor methods; check inside the handler body");
     }
     p = skip_contract_clauses(ctx, src, p);
     return skip_balanced(ctx, src, p, &"{", &"}");
@@ -5114,6 +5790,14 @@ fn collect_size_targets(ctx: &Ctx, ty: Int) -> List<Int> {
                 collect_size_targets(ctx, ctx.tys_aux1[ty]));
             out = merge_ints(copy_ints(&out),
                 collect_size_targets(ctx, ctx.tys_aux2[ty]));
+        } else if kind == 10 {
+            var i: Int = 0;
+            while i < ctx.tys_cnt[ty] {
+                out = merge_ints(copy_ints(&out),
+                    collect_size_targets(ctx,
+                        ctx.ptys[ctx.tys_off[ty] + i]));
+                i = i + 1;
+            }
         }
     }
     return out;
@@ -5221,6 +5905,11 @@ fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                 p = fn_r.pos;
                 parts.push(fn_r.text);
             }
+        } else if at_word(ctx, src, p, &"actor")
+            && peek2(ctx, src, p).kind == K_IDENT {
+            var actor_r: Res = compile_actor(ctx, src, p);
+            p = actor_r.pos;
+            parts.push(actor_r.text);
         } else if at_text(ctx, src, p, &"impl") {
             var impl_r: Res = compile_impl(ctx, src, p);
             p = impl_r.pos;
@@ -5284,6 +5973,15 @@ fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                 pending = true;
             }
             mi = mi + 1;
+        }
+        var ari: Int = 0;
+        while ari < ctx.ar_done.len() {
+            if ctx.ar_done[ari] == 0 {
+                ctx.ar_done[ari] = 1;
+                parts.push(compile_actor_run(ctx, src, ari));
+                pending = true;
+            }
+            ari = ari + 1;
         }
     }
     var ti: Int = 0;
@@ -5423,6 +6121,195 @@ fn clause_check_code(ctx: &mut Ctx, src: &String, clause_pos: Int,
     out = out + "    mov rdi, rax\n    call yev_panic_msg\n";
     out = out + label_text(ok_label);
     out = out + ":\n";
+    return out;
+}
+
+// Compiles the handler bodies in an actor declaration;
+// fields and signatures were registered by prescan_actor.
+// Plain handlers compile once here (even when the actor is
+// never spawned, like unused functions); generic handlers
+// are templates monomorphised per state instantiation from
+// the deferred worklist, like `impl Box` methods.
+fn compile_actor(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
+    var p: Int = eat_word(ctx, src, pos, &"actor");
+    var name_r: Res = expect_ident(ctx, src, p);
+    p = name_r.pos;
+    var is_generic: Bool = false;
+    if at_text(ctx, src, p, &"<") {
+        is_generic = true;
+        p = skip_angle(ctx, src, p);
+    }
+    var act: Int = 0 - 1;
+    var ai: Int = 0;
+    while ai < ctx.act_name.len() {
+        if str_eq(&ctx.act_name[ai], &name_r.text) {
+            act = ai;
+        }
+        ai = ai + 1;
+    }
+    var state_name: String = "$";
+    state_name = state_name + &name_r.text;
+    state_name = state_name + "$State";
+    ctx.in_actor = 1;
+    p = expect(ctx, src, p, &"{");
+    var parts: List<String> = [];
+    while !at_text(ctx, src, p, &"}") {
+        if at_text(ctx, src, p, &"fn") {
+            if is_generic {
+                p = skip_fn_decl(ctx, src, p);
+            } else {
+                ctx.cur_owner = ctx.act_state[act];
+                ctx.cur_owner_name = dup(&state_name);
+                ctx.cur_trait = 0 - 1;
+                var fn_r: Res = compile_fn(ctx, src, p);
+                p = fn_r.pos;
+                parts.push(fn_r.text);
+                ctx.cur_owner = 0 - 1;
+                ctx.cur_owner_name = "";
+            }
+        } else {
+            var field_r: Res = expect_ident(ctx, src, p);
+            p = expect(ctx, src, field_r.pos, &":");
+            p = skip_type_tokens(ctx, src, p);
+            p = eat(ctx, src, p, &",");
+        }
+    }
+    p = expect(ctx, src, p, &"}");
+    ctx.in_actor = 0;
+    return Res { text: join_texts(&parts), pos: p, ty: TY_UNIT };
+}
+
+// Registers (or finds) the actor loop for one concrete
+// handle type; returns its worklist index. The loop body is
+// generated from the deferred worklist so handler method
+// instantiations it registers compile in the same pass.
+fn register_actor_run(ctx: &mut Ctx, src: &String, pos: Int,
+                       handle_ty: Int) -> Int {
+    var i: Int = 0;
+    while i < ctx.ar_handle.len() {
+        if ctx.ar_handle[i] == handle_ty {
+            return i;
+        }
+        i = i + 1;
+    }
+    if ctx.ar_handle.len() >= 256 {
+        return die_int(src, pos,
+            &"generic instantiation limit exceeded (256); an actor is probably spawning itself with ever-larger types");
+    }
+    let idx: Int = ctx.ar_handle.len();
+    ctx.ar_handle.push(handle_ty);
+    ctx.ar_done.push(0);
+    return idx;
+}
+
+fn actor_run_label(idx: Int) -> String {
+    var label: String = "yev_actor_run_";
+    label = label + int_to_string(idx);
+    return label;
+}
+
+// The actor loop for one instantiation: recv a message box
+// [tag][args...][reply?], dispatch to the handler with the
+// state box as `self`, publish the reply for asks, repeat.
+// Closed-and-drained mailbox (recv 0) returns the state
+// box, which is the done task's result.
+fn compile_actor_run(ctx: &mut Ctx, src: &String,
+                     idx: Int) -> String {
+    let handle_ty: Int = ctx.ar_handle[idx];
+    let state_ty: Int = ctx.tys_aux1[handle_ty];
+    var act: Int = 0 - 1;
+    if ctx.tys_tmpl[handle_ty] >= 0 {
+        act = actor_index_of_handle(
+            ctx, ctx.gt_placeholder[ctx.tys_tmpl[handle_ty]]);
+    } else {
+        act = actor_index_of_handle(ctx, handle_ty);
+    }
+    let loop_label: Int = new_label(ctx);
+    let done_label: Int = new_label(ctx);
+    var case_labels: List<Int> = [];
+    var handler_labels: List<String> = [];
+    var handler_argcs: List<Int> = [];
+    var hi: Int = 0;
+    while hi < ctx.act_meth_cnt[act] {
+        let ah: Int = ctx.act_meth_off[act] + hi;
+        let meth_idx: Int = ctx.ah_meth[ah];
+        let decl: Int = ctx.m_owner[meth_idx];
+        var label: String = "";
+        if is_template_placeholder(ctx, decl) {
+            let mi: Int = register_method_inst(
+                ctx, src, ctx.act_pos[act], meth_idx, state_ty);
+            label = "yev_meth_";
+            label = label + int_to_string(mi);
+        } else {
+            label = type_name(ctx, decl);
+            label = label + "::";
+            label = label + &ctx.ah_name[ah];
+            label = fn_label(&label);
+        }
+        handler_labels.push(label);
+        handler_argcs.push(
+            ctx.fn_params[ctx.m_fn[meth_idx]] - 1);
+        case_labels.push(new_label(ctx));
+        hi = hi + 1;
+    }
+    var out: String = actor_run_label(idx);
+    out = out + ":\n    push rbp\n    mov rbp, rsp\n";
+    out = out + "    sub rsp, 32\n";
+    out = out + "    mov [rbp - 8], rdi\n";
+    out = out + "    mov [rbp - 16], rsi\n";
+    out = out + label_text(loop_label);
+    out = out + ":\n    mov rdi, [rbp - 16]\n";
+    out = out + "    call yev_mbox_recv\n";
+    out = out + "    test rax, rax\n    jz ";
+    out = out + label_text(done_label);
+    out = out + "\n    mov [rbp - 24], rax\n";
+    hi = 0;
+    while hi < ctx.act_meth_cnt[act] {
+        out = out + "    cmp qword ptr [rax], ";
+        out = out + int_to_string(hi);
+        out = out + "\n    je ";
+        out = out + label_text(case_labels[hi]);
+        out = out + "\n";
+        hi = hi + 1;
+    }
+    out = out + "    jmp ";
+    out = out + label_text(loop_label);
+    out = out + "\n";
+    hi = 0;
+    while hi < ctx.act_meth_cnt[act] {
+        let ah: Int = ctx.act_meth_off[act] + hi;
+        let argc: Int = handler_argcs[hi];
+        out = out + label_text(case_labels[hi]);
+        out = out + ":\n    push qword ptr [rbp - 8]\n";
+        var ai: Int = 0;
+        while ai < argc {
+            out = out + "    mov rax, [rbp - 24]\n";
+            out = out + "    push qword ptr [rax + ";
+            out = out + int_to_string((1 + ai) * 8);
+            out = out + "]\n";
+            ai = ai + 1;
+        }
+        out = out + emit_call(&handler_labels[hi], argc + 1);
+        if ctx.ah_tell[ah] == 0 {
+            // Publish the reply: value, then done with an
+            // atomic exchange, then futex-wake the asker.
+            out = out + "    mov rcx, [rbp - 24]\n";
+            out = out + "    mov rcx, [rcx + ";
+            out = out + int_to_string((1 + argc) * 8);
+            out = out + "]\n    mov [rcx + 8], rax\n";
+            out = out + "    mov eax, 1\n    xchg [rcx], eax\n";
+            out = out + "    mov rax, 202\n    mov rdi, rcx\n";
+            out = out + "    mov rsi, 1\n";
+            out = out + "    mov rdx, 2147483647\n    syscall\n";
+        }
+        out = out + "    jmp ";
+        out = out + label_text(loop_label);
+        out = out + "\n";
+        hi = hi + 1;
+    }
+    out = out + label_text(done_label);
+    out = out + ":\n    mov rax, [rbp - 8]\n";
+    out = out + "    leave\n    ret\n";
     return out;
 }
 
@@ -5592,7 +6479,13 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             } else if at_text(ctx, src, p, &"&") {
                 mutable = 3;
             }
+            ctx.self_ok = if str_eq(&param_r.text, &"self") {
+                1
+            } else {
+                0
+            };
             var ty_r: Res = parse_type(ctx, src, p);
+            ctx.self_ok = 0;
             p = ty_r.pos;
             param_names.push(dup(&param_r.text));
             param_muts.push(mutable);
@@ -6616,7 +7509,102 @@ fn compile_stmt(ctx: &mut Ctx, src: &String, pos: Int,
             p = expect(ctx, src, p, &"let");
         }
         if at_text(ctx, src, p, &"(") {
-            return subset_die(src, pos, &"tuple destructuring");
+            // Plain tuple destructuring `let (a, b) = expr;`
+            // (nested/refutable shapes go through the
+            // pattern-let path above).
+            p = expect(ctx, src, p, &"(");
+            var names: List<String> = [];
+            var more_name: Bool = true;
+            while more_name {
+                var name_r: Res = expect_ident(ctx, src, p);
+                p = name_r.pos;
+                if !str_eq(&name_r.text, &"_") {
+                    var dup_i: Int = 0;
+                    while dup_i < names.len() {
+                        if str_eq(&names[dup_i],
+                                  &name_r.text) {
+                            var msg: String = "duplicate binding `";
+                            msg = msg + &name_r.text;
+                            msg = msg + "` in pattern";
+                            return die_res(src, pos, &msg);
+                        }
+                        dup_i = dup_i + 1;
+                    }
+                }
+                names.push(dup(&name_r.text));
+                let comma_end: Int = eat(ctx, src, p, &",");
+                if comma_end == p {
+                    more_name = false;
+                } else {
+                    p = comma_end;
+                    if at_text(ctx, src, p, &")") {
+                        more_name = false;
+                    }
+                }
+            }
+            p = expect(ctx, src, p, &")");
+            var ann_ty: Int = 0 - 1;
+            let colon_end: Int = eat(ctx, src, p, &":");
+            if colon_end != p {
+                var ty_r: Res = parse_type(ctx, src,
+                                           colon_end);
+                p = ty_r.pos;
+                ann_ty = ty_r.ty;
+            }
+            p = expect(ctx, src, p, &"=");
+            ctx.want = ann_ty;
+            let saved_infer: Int = ctx.want_ret_infer;
+            ctx.want_ret_infer = 1;
+            var value_r: Res = compile_expr(ctx, src, p);
+            ctx.want_ret_infer = saved_infer;
+            ctx.want = 0 - 1;
+            p = expect(ctx, src, value_r.pos, &";");
+            if ann_ty >= 0 {
+                check_ty(ctx, src, pos, value_r.ty, ann_ty,
+                         &"binding");
+            }
+            let tuple_ty_id: Int = if ann_ty >= 0 {
+                ann_ty
+            } else {
+                value_r.ty
+            };
+            if ctx.tys_kind[tuple_ty_id] != 10 {
+                var msg: String = "cannot destructure ";
+                msg = msg + type_name(ctx, tuple_ty_id);
+                msg = msg + " as a tuple";
+                return die_res(src, pos, &msg);
+            }
+            if ctx.tys_cnt[tuple_ty_id] != names.len() {
+                var msg: String = "tuple pattern has ";
+                msg = msg + int_to_string(names.len());
+                msg = msg + " element(s), but the value is ";
+                msg = msg + type_name(ctx, tuple_ty_id);
+                return die_res(src, pos, &msg);
+            }
+            var out: String = dup(&value_r.text);
+            let base_slot: Int = add_var(ctx, &"", 0, tuple_ty_id);
+            out = out + "    mov ";
+            out = out + slot_ref(base_slot);
+            out = out + ", rax\n";
+            var ni: Int = 0;
+            while ni < names.len() {
+                if !str_eq(&names[ni], &"_") {
+                    let elem_ty: Int = ctx.ptys[
+                        ctx.tys_off[tuple_ty_id] + ni];
+                    let slot: Int = add_var(
+                        ctx, &names[ni], mutable, elem_ty);
+                    out = out + "    mov rax, ";
+                    out = out + slot_ref(base_slot);
+                    out = out + "\n    mov rax, [rax + ";
+                    out = out + int_to_string(ni * 8);
+                    out = out + "]\n    mov ";
+                    out = out + slot_ref(slot);
+                    out = out + ", rax\n";
+                }
+                ni = ni + 1;
+            }
+            ctx.last_stmt_diverges = 0;
+            return Res { text: out, pos: p, ty: 0 - 2 };
         }
         var name_r: Res = expect_ident(ctx, src, p);
         p = name_r.pos;
@@ -7007,7 +7995,8 @@ fn scan_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Int {
     while scanning {
         if at_text(ctx, src, p, &".") {
             let name_tok: Tok = peek2(ctx, src, p);
-            if name_tok.kind != K_IDENT {
+            if name_tok.kind != K_IDENT
+                && name_tok.kind != K_INT {
                 return 0 - 1;
             }
             p = name_tok.end;
@@ -7029,6 +8018,13 @@ fn struct_field(ctx: &mut Ctx, src: &String, pos: Int, ty: Int,
                 name: &String) -> Int {
     // Returns the field index within the struct, or dies.
     if ctx.tys_kind[ty] != 4 {
+        if ctx.tys_kind[ty] == 11 {
+            var msg: String = "`";
+            msg = msg + type_name(ctx, ty);
+            msg = msg
+                + "` is an actor handle; its state is confined to the actor thread";
+            return die_int(src, pos, &msg);
+        }
         var msg: String = "field access on non-struct type ";
         msg = msg + type_name(ctx, ty);
         return die_int(src, pos, &msg);
@@ -7086,11 +8082,19 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     while scanning {
         if at_text(ctx, src, p, &".") {
             p = expect(ctx, src, p, &".");
-            var field_r: Res = expect_ident(ctx, src, p);
-            p = field_r.pos;
-            step_kind.push(0);
-            step_name.push(dup(&field_r.text));
-            step_pos.push(pos);
+            let field_tok: Tok = peek(ctx, src, p);
+            if field_tok.kind == K_INT {
+                p = field_tok.end;
+                step_kind.push(2);
+                step_name.push(dup(&field_tok.text));
+                step_pos.push(pos);
+            } else {
+                var field_r: Res = expect_ident(ctx, src, p);
+                p = field_r.pos;
+                step_kind.push(0);
+                step_name.push(dup(&field_r.text));
+                step_pos.push(pos);
+            }
         } else if at_text(ctx, src, p, &"[") {
             p = expect(ctx, src, p, &"[");
             step_kind.push(1);
@@ -7131,7 +8135,34 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         var i: Int = 0;
         while i < step_kind.len() {
             let last: Bool = i == step_kind.len() - 1;
-            if step_kind[i] == 0 {
+            if step_kind[i] == 2 {
+                if ctx.tys_kind[place_ty] != 10 {
+                    var msg: String = "field access on non-struct type ";
+                    msg = msg + type_name(ctx, place_ty);
+                    return die_res(src, pos, &msg);
+                }
+                let elem_idx: Int = int_value(
+                    src, &Tok { kind: K_INT,
+                                text: dup(&step_name[i]),
+                                start: pos, end: pos });
+                if elem_idx >= ctx.tys_cnt[place_ty] {
+                    var msg: String = "tuple has no element `.";
+                    msg = msg + int_to_string(elem_idx);
+                    msg = msg + "`";
+                    return die_res(src, pos, &msg);
+                }
+                place_ty = ctx.ptys[
+                    ctx.tys_off[place_ty] + elem_idx];
+                if last {
+                    out = out + "    lea rcx, [rax + ";
+                    out = out + int_to_string(elem_idx * 8);
+                    out = out + "]\n";
+                } else {
+                    out = out + "    mov rax, [rax + ";
+                    out = out + int_to_string(elem_idx * 8);
+                    out = out + "]\n";
+                }
+            } else if step_kind[i] == 0 {
                 let field_idx: Int = struct_field(ctx, src, pos,
                                                    place_ty,
                                                    &step_name[i]);
@@ -7304,6 +8335,12 @@ fn check_binary(ctx: &mut Ctx, src: &String, pos: Int, op: &String,
             tmsg = tmsg + type_name(ctx, lhs_ty);
             tmsg = tmsg + " values with `==`; `await` or `join` the task first";
             return die_int(src, pos, &tmsg);
+        }
+        if ctx.tys_kind[lhs_ty] == 10
+            || ctx.tys_kind[lhs_ty] == 11 {
+            var eq_msg: String = type_name(ctx, lhs_ty);
+            eq_msg = eq_msg + " does not support equality";
+            return die_int(src, pos, &eq_msg);
         }
         subset_die(src, pos, &"equality on composite values");
         return TY_BOOL;
@@ -7670,9 +8707,35 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
             let was_super: Int = ctx.super_next;
             ctx.super_next = 0;
             let name_tok: Tok = peek2(ctx, src, p);
-            if name_tok.kind != K_IDENT {
-                return subset_die(src, p, &"tuple field access");
-            }
+            if name_tok.kind == K_INT {
+                // Tuple element access `.0`, `.1`, ...
+                recv_var = 0 - 1;
+                if ctx.tys_kind[result.ty] != 10 {
+                    var msg: String = "field access on non-struct type ";
+                    msg = msg + type_name(ctx, result.ty);
+                    return die_res(src, p, &msg);
+                }
+                let elem_idx: Int = int_value(src, &name_tok);
+                if elem_idx >= ctx.tys_cnt[result.ty] {
+                    var msg: String = "tuple has no element `.";
+                    msg = msg + int_to_string(elem_idx);
+                    msg = msg + "`";
+                    return die_res(src, p, &msg);
+                }
+                let elem_ty: Int = ctx.ptys[
+                    ctx.tys_off[result.ty] + elem_idx];
+                var out: String = dup(&result.text);
+                out = out + "    mov rax, [rax + ";
+                out = out + int_to_string(elem_idx * 8);
+                out = out + "]\n";
+                result = Res { text: out, pos: name_tok.end,
+                               ty: elem_ty };
+            } else if name_tok.kind != K_IDENT {
+                return Res { text: "", ty: 0,
+                             pos: expected_die(
+                                 ctx, src, p,
+                                 &"field or method name") };
+            } else {
             let after_name: Int = name_tok.end;
             // A method wins over a same-named fn field (Stage
             // 0); with no method, an fn field is loaded and the
@@ -7715,6 +8778,7 @@ fn compile_postfix(ctx: &mut Ctx, src: &String, recv: Res) -> Res {
                 out = out + int_to_string(field_off);
                 out = out + "]\n";
                 result = Res { text: out, pos: after_name, ty: field_ty };
+            }
             }
         } else if at_text(ctx, src, p, &"[") {
             applied = true;
@@ -7802,6 +8866,161 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
     let recv_code: String = recv.text;
     let direct: Int = ctx.call_direct;
     ctx.call_direct = 0;
+    // Actor handle: generated lifecycle methods and handler
+    // tell/ask calls. Extra inherent/trait methods on the
+    // handle fall through to the user-method path below
+    // (the mailbox pointer is their `self` value); generated
+    // and handler names cannot be redefined, so the two
+    // never overlap.
+    if ctx.tys_kind[recv_ty] == 11 {
+        var act: Int = 0 - 1;
+        if ctx.tys_tmpl[recv_ty] >= 0 {
+            act = actor_index_of_handle(
+                ctx,
+                ctx.gt_placeholder[ctx.tys_tmpl[recv_ty]]);
+        } else {
+            act = actor_index_of_handle(ctx, recv_ty);
+        }
+        if act >= 0 && is_generated_handle_name(name)
+            && !str_eq(name, &"spawn") {
+            var args: Res = compile_args(ctx, src, paren_pos,
+                                         &no_wants(), 0);
+            let args_end: Int = args.pos;
+            var out: String = dup(&recv_code);
+            out = out + args.text;
+            out = out + "    mov rdi, rax\n    call ";
+            if str_eq(name, &"stop") {
+                out = out + "yev_mbox_close\n";
+                return Res { text: dup(&out), pos: args_end,
+                             ty: TY_BOOL };
+            }
+            if str_eq(name, &"is_stopped") {
+                out = out + "yev_mbox_is_closed\n";
+                return Res { text: dup(&out), pos: args_end,
+                             ty: TY_BOOL };
+            }
+            if str_eq(name, &"mailbox_len") {
+                out = out + "yev_mbox_len\n";
+                return Res { text: dup(&out), pos: args_end,
+                             ty: TY_INT };
+            }
+            out = out + "yev_mbox_capacity\n";
+            return Res { text: out, pos: args_end, ty: TY_INT };
+        }
+        let ah: Int = if act >= 0 {
+            actor_handler_index(ctx, act, name)
+        } else {
+            0 - 1
+        };
+        if ah >= 0 {
+            let meth_idx: Int = ctx.ah_meth[ah];
+            let fn_idx: Int = ctx.m_fn[meth_idx];
+            let tag: Int = ah - ctx.act_meth_off[act];
+            // Handler signature with the receiver
+            // instantiation's type arguments substituted.
+            var tp_names: List<String> = [];
+            var subst: List<Int> = [];
+            if ctx.tys_tmpl[recv_ty] >= 0 {
+                tp_names = template_tp_names(
+                    ctx, ctx.tys_tmpl[recv_ty]);
+                subst = type_args_of(ctx, recv_ty);
+            }
+            var wants: List<Int> = [];
+            var i: Int = 1;
+            while i < ctx.fn_params[fn_idx] {
+                var want_ty: Int = ctx.ptys[
+                    ctx.fn_poff[fn_idx] + i];
+                if tp_names.len() > 0 {
+                    want_ty = subst_ty(ctx, want_ty,
+                                       &tp_names, &subst);
+                }
+                wants.push(want_ty);
+                i = i + 1;
+            }
+            var ret_ty: Int = ctx.fn_ret[fn_idx];
+            if tp_names.len() > 0 {
+                ret_ty = subst_ty(ctx, ret_ty, &tp_names,
+                                  &subst);
+            }
+            let argc: Int = wants.len();
+            let is_tell: Bool = ctx.ah_tell[ah] == 1;
+            // Receiver (mailbox) evaluates first, then the
+            // message arguments left to right.
+            var out: String = dup(&recv_code);
+            out = out + "    push rax\n";
+            var args: Res = compile_args(
+                ctx, src, paren_pos, &wants, argc);
+            let args_end: Int = args.pos;
+            out = out + args.text;
+            // Message box [tag][args...][reply?]; the
+            // arguments are on the stack above the mailbox.
+            out = out + "    mov rdi, ";
+            out = out + int_to_string(
+                (1 + argc + if is_tell { 0 } else { 1 })
+                    * 8);
+            out = out + "\n    call yev_alloc\n";
+            out = out + "    mov qword ptr [rax], ";
+            out = out + int_to_string(tag);
+            out = out + "\n";
+            i = 0;
+            while i < argc {
+                out = out + "    mov rcx, [rsp + ";
+                out = out + int_to_string(
+                    (argc - 1 - i) * 8);
+                out = out + "]\n    mov [rax + ";
+                out = out + int_to_string((1 + i) * 8);
+                out = out + "], rcx\n";
+                i = i + 1;
+            }
+            out = out + "    push rax\n";
+            if is_tell {
+                out = out + "    mov rdi, [rsp + ";
+                out = out + int_to_string((argc + 1) * 8);
+                out = out + "]\n    mov rsi, [rsp]\n";
+                out = out + "    call yev_mbox_send\n";
+                out = out + "    add rsp, ";
+                out = out + int_to_string((argc + 2) * 8);
+                out = out + "\n";
+                return Res { text: dup(&out), pos: args_end,
+                             ty: TY_BOOL };
+            }
+            // Ask: reply cell [done][value] rides in the
+            // message; a rejected send (stopped actor)
+            // panics naming the actor and method, as
+            // Stage 0.
+            out = out + "    mov rdi, 16\n";
+            out = out + "    call yev_alloc\n";
+            out = out + "    mov rcx, [rsp]\n";
+            out = out + "    mov [rcx + ";
+            out = out + int_to_string((1 + argc) * 8);
+            out = out + "], rax\n    push rax\n";
+            out = out + "    mov rdi, [rsp + ";
+            out = out + int_to_string((argc + 2) * 8);
+            out = out + "]\n    mov rsi, [rsp + 8]\n";
+            out = out + "    call yev_mbox_send\n";
+            let ok_label: Int = new_label(ctx);
+            out = out + "    test rax, rax\n    jnz ";
+            out = out + label_text(ok_label);
+            out = out + "\n";
+            var stopped: String = "actor `";
+            stopped = stopped + &ctx.act_name[act];
+            stopped = stopped
+                + "` stopped before answering `";
+            stopped = stopped + name;
+            stopped = stopped + "`";
+            out = out + string_literal_code(ctx, &stopped);
+            out = out + "    mov rdi, rax\n";
+            out = out + "    call yev_panic_msg\n";
+            out = out + label_text(ok_label);
+            out = out + ":\n    pop rdi\n";
+            out = out + "    call yev_reply_wait\n";
+            out = out + "    add rsp, ";
+            out = out + int_to_string((argc + 2) * 8);
+            out = out + "\n";
+            return Res { text: out, pos: args_end,
+                         ty: ret_ty };
+        }
+    }
     // User-defined method (impl/trait/class), resolved through
     // the ancestor chain for classes. Checked before the
     // builtin String/List methods; builtin names cannot be
@@ -7809,7 +9028,8 @@ fn compile_method(ctx: &mut Ctx, src: &String, recv: Res,
     let meth_idx: Int = find_method_chain(ctx, recv_ty, name);
     if meth_idx >= 0 {
         let decl: Int = ctx.m_owner[meth_idx];
-        if ctx.tys_kind[decl] == 4 {
+        if ctx.tys_kind[decl] == 4
+            || ctx.tys_kind[decl] == 11 {
             let vis: Int = ctx.m_vis[meth_idx];
             check_visibility(ctx, src, paren_pos, decl, vis,
                              &"method", name);
@@ -8607,6 +9827,189 @@ fn compile_generic_assoc(ctx: &mut Ctx, src: &String, pos: Int,
     return Res { text: out, pos: p, ty: ctx.fn_ret[fn_idx] };
 }
 
+// `Name::spawn(capacity, initial_fields...)` returning
+// `(Name, Task<State>)`: arguments evaluate left to right
+// in the caller, generic type arguments infer from the
+// initial field values (or the expected tuple type), the
+// mailbox and state box are built, and the actor loop
+// starts immediately on its own thread.
+fn compile_actor_spawn(ctx: &mut Ctx, src: &String, pos: Int,
+                       handle_ty: Int,
+                       paren_pos: Int) -> Res {
+    var act: Int = 0 - 1;
+    if ctx.tys_tmpl[handle_ty] >= 0 {
+        act = actor_index_of_handle(
+            ctx, ctx.gt_placeholder[ctx.tys_tmpl[handle_ty]]);
+    } else {
+        act = actor_index_of_handle(ctx, handle_ty);
+    }
+    let placeholder: Int = ctx.act_handle[act];
+    let is_generic: Bool = ctx.tys_tmpl[placeholder] >= 0;
+    var tp_names: List<String> = [];
+    var subst: List<Int> = [];
+    if is_generic {
+        tp_names = template_tp_names(
+            ctx, ctx.tys_tmpl[placeholder]);
+        var i: Int = 0;
+        while i < tp_names.len() {
+            subst.push(0 - 1);
+            i = i + 1;
+        }
+        // Expected `(S<T...>, Task<State>)` binds first.
+        let want: Int = ctx.want;
+        if want >= 0 && ctx.tys_kind[want] == 10
+            && ctx.tys_cnt[want] == 2 {
+            let elem0: Int = ctx.ptys[ctx.tys_off[want]];
+            if ctx.tys_tmpl[elem0]
+                == ctx.tys_tmpl[placeholder]
+                && (ctx.tys_flags[elem0] & 128) == 0 {
+                subst = type_args_of(ctx, elem0);
+            }
+        }
+    }
+    let field_cnt: Int = ctx.tys_cnt[placeholder];
+    var p: Int = expect(ctx, src, paren_pos, &"(");
+    var out: String = "";
+    var arg_tys: List<Int> = [];
+    if !at_text(ctx, src, p, &")") {
+        var more: Bool = true;
+        while more {
+            let argc: Int = arg_tys.len();
+            if argc == 0 {
+                ctx.want = TY_INT;
+            } else if argc - 1 < field_cnt {
+                let tmpl_ty: Int = ctx.fld_ty[
+                    ctx.tys_off[placeholder] + argc - 1];
+                if is_generic {
+                    var want_subst: List<Int> = [];
+                    var wi: Int = 0;
+                    while wi < tp_names.len() {
+                        if subst[wi] >= 0 {
+                            want_subst.push(subst[wi]);
+                        } else {
+                            want_subst.push(tparam_ty(
+                                ctx, &tp_names[wi]));
+                        }
+                        wi = wi + 1;
+                    }
+                    ctx.want = subst_ty(ctx, tmpl_ty,
+                                        &tp_names,
+                                        &want_subst);
+                } else {
+                    ctx.want = tmpl_ty;
+                }
+            } else {
+                ctx.want = 0 - 1;
+            }
+            let saved_infer: Int = ctx.want_ret_infer;
+            ctx.want_ret_infer = 1;
+            var arg_r: Res = compile_expr(ctx, src, p);
+            ctx.want_ret_infer = saved_infer;
+            ctx.want = 0 - 1;
+            p = arg_r.pos;
+            arg_tys.push(arg_r.ty);
+            if is_generic && argc >= 1
+                && argc - 1 < field_cnt {
+                unify_ty(ctx,
+                         ctx.fld_ty[ctx.tys_off[placeholder]
+                                    + argc - 1],
+                         arg_r.ty, &tp_names, &mut subst);
+            }
+            out = out + arg_r.text;
+            out = out + "    push rax\n";
+            let comma_end: Int = eat(ctx, src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+                if at_text(ctx, src, p, &")") {
+                    more = false;
+                }
+            }
+        }
+    }
+    p = expect(ctx, src, p, &")");
+    if arg_tys.len() != field_cnt + 1 {
+        var msg: String = "`";
+        msg = msg + &ctx.act_name[act];
+        msg = msg + "::spawn` takes ";
+        msg = msg + int_to_string(field_cnt + 1);
+        msg = msg + " argument(s), found ";
+        msg = msg + int_to_string(arg_tys.len());
+        return die_res(src, pos, &msg);
+    }
+    check_ty(ctx, src, pos, arg_tys[0], TY_INT, &"argument");
+    var concrete_handle: Int = placeholder;
+    if is_generic {
+        var i: Int = 0;
+        while i < tp_names.len() {
+            if subst[i] < 0 {
+                var msg: String = "cannot infer type arguments of `";
+                msg = msg + &ctx.act_name[act];
+                msg = msg + "::spawn`; annotate the type";
+                return die_res(src, pos, &msg);
+            }
+            i = i + 1;
+        }
+        concrete_handle = instantiate_ty(
+            ctx, ctx.tys_tmpl[placeholder], &subst);
+    }
+    var fi: Int = 0;
+    while fi < field_cnt {
+        let want_ty: Int = ctx.fld_ty[
+            ctx.tys_off[concrete_handle] + fi];
+        var arg_ty: Int = arg_tys[fi + 1];
+        if is_generic {
+            arg_ty = subst_ty(ctx, arg_ty, &tp_names, &subst);
+        }
+        check_ty(ctx, src, pos, arg_ty, want_ty, &"argument");
+        fi = fi + 1;
+    }
+    let state_ty: Int = ctx.tys_aux1[concrete_handle];
+    let run_idx: Int = register_actor_run(
+        ctx, src, pos, concrete_handle);
+    // Stack: capacity, field0..fieldN-1 (top). Build the
+    // mailbox, then the state box from the field slots.
+    out = out + "    mov rdi, [rsp + ";
+    out = out + int_to_string(field_cnt * 8);
+    out = out + "]\n    call yev_mbox_new\n";
+    out = out + "    push rax\n";
+    out = out + "    mov rdi, ";
+    out = out + int_to_string(
+        if field_cnt > 0 { field_cnt * 8 } else { 8 });
+    out = out + "\n    call yev_alloc\n";
+    fi = 0;
+    while fi < field_cnt {
+        out = out + "    mov rcx, [rsp + ";
+        out = out + int_to_string((field_cnt - fi) * 8);
+        out = out + "]\n    mov [rax + ";
+        out = out + int_to_string(fi * 8);
+        out = out + "], rcx\n";
+        fi = fi + 1;
+    }
+    // Spawn the loop: arguments (state, mailbox) pushed
+    // left to right for emit_spawn_direct.
+    out = out + "    push rax\n";
+    out = out + "    mov rcx, [rsp + 8]\n    push rcx\n";
+    out = out + emit_spawn_direct(
+        &actor_run_label(run_idx), 2);
+    // Tuple box [mailbox, task]; drop capacity, fields and
+    // the mailbox slot underneath.
+    out = out + "    push rax\n    mov rdi, 16\n";
+    out = out + "    call yev_alloc\n";
+    out = out + "    mov rcx, [rsp + 8]\n";
+    out = out + "    mov [rax], rcx\n";
+    out = out + "    pop rcx\n    mov [rax + 8], rcx\n";
+    out = out + "    add rsp, ";
+    out = out + int_to_string((field_cnt + 2) * 8);
+    out = out + "\n";
+    var elems: List<Int> = [];
+    elems.push(concrete_handle);
+    elems.push(task_ty(ctx, state_ty));
+    return Res { text: out, pos: p,
+                 ty: tuple_ty(ctx, &elems) };
+}
+
 fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
                      type_name_text: &String, after_colons: Int) -> Res {
     var var_r: Res = expect_ident(ctx, src, after_colons);
@@ -8648,6 +10051,32 @@ fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
         }
     }
     let ty: Int = owner_type(ctx, type_name_text);
+    if ty >= 0 && ctx.tys_kind[ty] == 11 {
+        if str_eq(&var_r.text, &"spawn") {
+            if paren_pos < 0 {
+                var need_msg: String = "`";
+                need_msg = need_msg + type_name_text;
+                need_msg = need_msg
+                    + "::spawn` needs arguments";
+                return die_res(src, pos, &need_msg);
+            }
+            return compile_actor_spawn(ctx, src, pos, ty,
+                                       paren_pos);
+        }
+        let act: Int = actor_index_of_handle(ctx, ty);
+        if act >= 0
+            && (is_generated_handle_name(&var_r.text)
+                || actor_handler_index(ctx, act, &var_r.text)
+                    >= 0) {
+            var meth_msg: String = "`";
+            meth_msg = meth_msg + type_name_text;
+            meth_msg = meth_msg + "::";
+            meth_msg = meth_msg + &var_r.text;
+            meth_msg = meth_msg
+                + "` is a method; call it on a value";
+            return die_res(src, pos, &meth_msg);
+        }
+    }
     if ty >= 0 {
         // Associated function (or a method miscalled through
         // the type). This wins over an enum variant of the
@@ -9356,14 +10785,82 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     if at_text(ctx, src, pos, &"(") {
         var p: Int = expect(ctx, src, pos, &"(");
         if at_text(ctx, src, p, &")") {
-            return Res { text: "    mov rax, 0\n",
-                         pos: expect(ctx, src, p, &")"), ty: TY_UNIT };
+            // `()` is the empty tuple, distinct from Unit.
+            var empty_elems: List<Int> = [];
+            var empty_out: String = "    mov rdi, 8\n";
+            empty_out = empty_out + "    call yev_alloc\n";
+            return Res { text: empty_out,
+                         pos: expect(ctx, src, p, &")"),
+                         ty: tuple_ty(ctx, &empty_elems) };
+        }
+        let saved_want: Int = ctx.want;
+        if saved_want >= 0
+            && ctx.tys_kind[saved_want] == 10
+            && ctx.tys_cnt[saved_want] > 0 {
+            ctx.want = ctx.ptys[ctx.tys_off[saved_want]];
+        } else {
+            ctx.want = 0 - 1;
         }
         var inner: Res = compile_expr(ctx, src, p);
         p = inner.pos;
         if at_text(ctx, src, p, &",") {
-            return subset_die(src, pos, &"tuples");
+            // Tuple literal: elements evaluate left to
+            // right into a heap box, one slot each.
+            var elem_tys: List<Int> = [];
+            elem_tys.push(inner.ty);
+            var out: String = dup(&inner.text);
+            out = out + "    push rax\n";
+            var more_elem: Bool = true;
+            while more_elem {
+                p = expect(ctx, src, p, &",");
+                if at_text(ctx, src, p, &")") {
+                    more_elem = false;
+                } else {
+                    let elem_idx: Int = elem_tys.len();
+                    if saved_want >= 0
+                        && ctx.tys_kind[saved_want] == 10
+                        && elem_idx
+                            < ctx.tys_cnt[saved_want] {
+                        ctx.want = ctx.ptys[
+                            ctx.tys_off[saved_want]
+                            + elem_idx];
+                    } else {
+                        ctx.want = 0 - 1;
+                    }
+                    var elem_r: Res = compile_expr(
+                        ctx, src, p);
+                    p = elem_r.pos;
+                    elem_tys.push(elem_r.ty);
+                    out = out + elem_r.text;
+                    out = out + "    push rax\n";
+                    if !at_text(ctx, src, p, &",") {
+                        more_elem = false;
+                    }
+                }
+            }
+            p = expect(ctx, src, p, &")");
+            ctx.want = saved_want;
+            let arity: Int = elem_tys.len();
+            out = out + "    mov rdi, ";
+            out = out + int_to_string(arity * 8);
+            out = out + "\n    call yev_alloc\n";
+            var i: Int = 0;
+            while i < arity {
+                out = out + "    mov rcx, [rsp + ";
+                out = out + int_to_string(
+                    (arity - 1 - i) * 8);
+                out = out + "]\n    mov [rax + ";
+                out = out + int_to_string(i * 8);
+                out = out + "], rcx\n";
+                i = i + 1;
+            }
+            out = out + "    add rsp, ";
+            out = out + int_to_string(arity * 8);
+            out = out + "\n";
+            return Res { text: out, pos: p,
+                         ty: tuple_ty(ctx, &elem_tys) };
         }
+        ctx.want = saved_want;
         p = expect(ctx, src, p, &")");
         let inner_ty: Int = inner.ty;
         return Res { text: inner.text, pos: p, ty: inner_ty };
@@ -9688,6 +11185,16 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             return call_r;
         }
         let named_ty: Int = find_named_type(ctx, &name);
+        if named_ty >= 0 && ctx.tys_kind[named_ty] == 11
+            && at_text(ctx, src, p, &"{") {
+            var msg: String = "`";
+            msg = msg + &name;
+            msg = msg
+                + "` is an actor handle; create it with `";
+            msg = msg + &name;
+            msg = msg + "::spawn(...)`";
+            return die_res(src, pos, &msg);
+        }
         if named_ty >= 0 && ctx.tys_kind[named_ty] == 4
             && at_text(ctx, src, p, &"{") {
             var struct_r: Res = compile_struct_literal(
@@ -10049,7 +11556,114 @@ fn compile_pattern(ctx: &mut Ctx, src: &String, pos: Int,
         return Res { text: "", pos: p, ty: scrut_ty };
     }
     if at_text(ctx, src, pos, &"(") {
-        return subset_die(src, pos, &"tuple patterns");
+        // Tuple pattern `(pat, pat)`, `(pat,)` and `()`;
+        // `(pat)` with no comma groups a sub-pattern
+        // against the same scrutinee.
+        var scan: Int = expect(ctx, src, pos, &"(");
+        var depth: Int = 1;
+        var has_comma: Bool = false;
+        var is_empty: Bool = at_text(ctx, src, scan, &")");
+        while depth > 0 {
+            let tok2: Tok = peek(ctx, src, scan);
+            if tok2.kind == K_EOF {
+                return Res { text: "", ty: 0,
+                             pos: expected_die(ctx, src, scan,
+                                               &"`)`") };
+            }
+            if str_eq(&tok2.text, &"(") {
+                depth = depth + 1;
+            } else if str_eq(&tok2.text, &")") {
+                depth = depth - 1;
+            } else if depth == 1 && str_eq(&tok2.text, &",") {
+                has_comma = true;
+            }
+            scan = tok2.end;
+        }
+        var p: Int = expect(ctx, src, pos, &"(");
+        if !has_comma && !is_empty {
+            var inner_r: Res = compile_pattern_or(
+                ctx, src, p, scrut_slot, scrut_ty, fail_label,
+                bind_names, bind_tys, bind_paths);
+            p = expect(ctx, src, inner_r.pos, &")");
+            return Res { text: inner_r.text, pos: p,
+                         ty: scrut_ty };
+        }
+        if ctx.tys_kind[scrut_ty] != 10 {
+            var msg: String = "tuple pattern cannot match ";
+            msg = msg + type_name(ctx, scrut_ty);
+            return die_res(src, pos, &msg);
+        }
+        var out: String = "";
+        var elem_idx: Int = 0;
+        if !is_empty {
+            var more_pat: Bool = true;
+            while more_pat {
+                if elem_idx >= ctx.tys_cnt[scrut_ty] {
+                    var msg: String = "tuple pattern has more elements than ";
+                    msg = msg + type_name(ctx, scrut_ty);
+                    return die_res(src, pos, &msg);
+                }
+                let elem_ty: Int = ctx.ptys[
+                    ctx.tys_off[scrut_ty] + elem_idx];
+                let elem_off: Int = elem_idx * 8;
+                let temp_slot: Int = add_var(ctx, &"", 0,
+                                             elem_ty);
+                out = out + "    mov rax, ";
+                out = out + slot_ref(scrut_slot);
+                out = out + "\n    mov rax, [rax + ";
+                out = out + int_to_string(elem_off);
+                out = out + "]\n    mov ";
+                out = out + slot_ref(temp_slot);
+                out = out + ", rax\n";
+                var sub_names: List<String> = [];
+                var sub_tys: List<Int> = [];
+                var sub_paths: List<String> = [];
+                var sub_r: Res = compile_pattern_or(
+                    ctx, src, p, temp_slot, elem_ty,
+                    fail_label, &mut sub_names, &mut sub_tys,
+                    &mut sub_paths);
+                p = sub_r.pos;
+                out = out + sub_r.text;
+                var j: Int = 0;
+                while j < sub_names.len() {
+                    check_dup_binding(ctx, src, pos,
+                                      bind_names,
+                                      &sub_names[j]);
+                    bind_names.push(dup(&sub_names[j]));
+                    bind_tys.push(sub_tys[j]);
+                    if sub_paths[j].len() == 0 {
+                        bind_paths.push(
+                            int_to_string(elem_off));
+                    } else {
+                        var path: String =
+                            int_to_string(elem_off);
+                        path = path + ",";
+                        path = path + &sub_paths[j];
+                        bind_paths.push(path);
+                    }
+                    j = j + 1;
+                }
+                elem_idx = elem_idx + 1;
+                let comma_end: Int = eat(ctx, src, p, &",");
+                if comma_end == p {
+                    more_pat = false;
+                } else {
+                    p = comma_end;
+                    if at_text(ctx, src, p, &")") {
+                        more_pat = false;
+                    }
+                }
+            }
+        }
+        p = expect(ctx, src, p, &")");
+        if elem_idx != ctx.tys_cnt[scrut_ty] {
+            var msg: String = "tuple pattern has ";
+            msg = msg + int_to_string(elem_idx);
+            msg = msg + " element(s), but the value is ";
+            msg = msg + type_name(ctx, scrut_ty);
+            return die_res(src, pos, &msg);
+        }
+        return Res { text: out, pos: p, ty: scrut_ty };
     }
     return Res { text: "", ty: 0,
                  pos: expected_die(ctx, src, pos, &"pattern") };
@@ -10946,6 +12560,16 @@ fn contains_placeholder(ctx: &mut Ctx, ty: Int) -> Bool {
             i = i + 1;
         }
     }
+    if kind == 10 {
+        var i: Int = 0;
+        while i < ctx.tys_cnt[ty] {
+            if contains_placeholder(
+                ctx, ctx.ptys[ctx.tys_off[ty] + i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
     if ctx.tys_tmpl[ty] >= 0 && (ctx.tys_flags[ty] & 128) == 0 {
         var i: Int = 0;
         while i < ctx.tys_arg_cnt[ty] {
@@ -10980,6 +12604,16 @@ fn contains_named_placeholder(ctx: &mut Ctx, ty: Int,
                                       name) {
             return true;
         }
+        var i: Int = 0;
+        while i < ctx.tys_cnt[ty] {
+            if contains_named_placeholder(
+                ctx, ctx.ptys[ctx.tys_off[ty] + i], name) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    if kind == 10 {
         var i: Int = 0;
         while i < ctx.tys_cnt[ty] {
             if contains_named_placeholder(
@@ -11061,6 +12695,17 @@ fn unify_ty(ctx: &mut Ctx, pattern: Int, actual: Int,
         }
         unify_ty(ctx, ctx.tys_aux1[pattern],
                  ctx.tys_aux1[actual], tp_names, subst);
+        return;
+    }
+    if kind == 10 && ctx.tys_kind[actual] == 10
+        && ctx.tys_cnt[pattern] == ctx.tys_cnt[actual] {
+        var i: Int = 0;
+        while i < ctx.tys_cnt[pattern] {
+            unify_ty(ctx, ctx.ptys[ctx.tys_off[pattern] + i],
+                     ctx.ptys[ctx.tys_off[actual] + i],
+                     tp_names, subst);
+            i = i + 1;
+        }
         return;
     }
     // Generic instantiation pattern (`Box<T>`) against an
@@ -11754,6 +13399,13 @@ fn compile_call(ctx: &mut Ctx, src: &String, pos: Int,
             msg = msg + type_name(ctx, arg_ty);
             msg = msg + "; `await` or `join` the task first";
             return die_res(src, pos, &msg);
+        } else if ctx.tys_kind[arg_ty] == 10
+            || ctx.tys_kind[arg_ty] == 11 {
+            var msg: String = "`";
+            msg = msg + name;
+            msg = msg + "` cannot print ";
+            msg = msg + type_name(ctx, arg_ty);
+            return die_res(src, pos, &msg);
         } else {
             var msg: String = "printing ";
             msg = msg + type_name(ctx, arg_ty);
@@ -12122,7 +13774,20 @@ fn main() -> Int {
         mi_recv: [],
         mi_fn: [],
         mi_done: [],
-        m_fn_pos: []
+        m_fn_pos: [],
+        act_name: [],
+        act_handle: [],
+        act_state: [],
+        act_pos: [],
+        act_meth_off: [],
+        act_meth_cnt: [],
+        ah_name: [],
+        ah_meth: [],
+        ah_tell: [],
+        ar_handle: [],
+        ar_done: [],
+        in_actor: 0,
+        self_ok: 0
     };
     let result: Res = compile_program(&mut ctx, &source, 0);
     if arg_count() >= 3 {

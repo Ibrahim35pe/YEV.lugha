@@ -1,35 +1,34 @@
-//! yev fmt: canonical formatting from the AST (M7).
+//! yev fmt: canonical formatting from the AST.
 //!
-//! Comments are preserved: each comment is emitted, at the current
-//! indent, just before the next item/statement that follows it in the
-//! source. A comment trailing the last statement of a block therefore
-//! moves to just before the next top-level item (its text is kept,
-//! its exact position is not). Formatting is idempotent:
-//! `fmt(fmt(x)) == fmt(x)` byte for byte, verified over every
-//! `.yev` file in the repository by `tests/tools_wave/run_all.py`.
+//! The input program must come from a source-preserving parse
+//! (`Parser::for_formatting`): metaprogramming forms
+//! (annotations/`@derive`, macros, reflection, named/default
+//! arguments, contract clauses, loop/class invariants, actor
+//! declarations), generators, plain classes and `impl`
+//! modifiers are recorded as written instead of expanded, so
+//! every file formats — there is no refusal. See
+//! `docs/deepen9-fmt.md` for the declared criteria, including
+//! the canonicalizations that remain (`if let` chains and
+//! interpolated strings print as their desugaring).
 //!
-//! One honest refusal: a file using a metaprogramming form the
-//! parser expands away (annotation/`@derive`, macro, reflection,
-//! named argument, default parameter) is NOT formatted, because
-//! the AST no longer holds the source form and printing the
-//! expansion would emit synthetic `$…` names that do not
-//! re-parse and would drop `@deprecated`/`@must_use` enforcement
-//! and default-parameter signatures. Callers check
-//! `Program::meta_expanded` and report `META_REFUSAL` instead of
-//! destroying the source. Preserving those forms needs source
-//! nodes in the AST, which is future work.
+//! Comments keep their text and attachment: standalone
+//! comments stay before the following construct, trailing
+//! same-line comments stay trailing, end-of-block comments
+//! stay inside the block, and a blank line separating
+//! statements or a comment group is preserved (collapsed to
+//! one). A comment inside an expression moves to trailing
+//! position on the enclosing statement. Formatting is
+//! idempotent: `fmt(fmt(x)) == fmt(x)` byte for byte, proven
+//! over the corpus by `scripts/check_deepen9_fmt.py`.
 use crate::ast::*;
-
-/// Why formatting was refused for a metaprogramming file; shared
-/// by `yevc fmt` and LSP `textDocument/formatting`.
-pub const META_REFUSAL: &str = "formatting refused: this file uses a metaprogramming form (annotation/@derive, macro, reflection, named argument, default parameter, contract clause, or actor declaration) that the parser expands away, so the formatter cannot reproduce the source form; the file was left unchanged";
+use crate::diag::Span;
 
 pub fn format_program(prog: &Program) -> String {
     format_program_with_source(prog, "")
 }
 
-/// Format, preserving comments found in `source` (the text `prog` was
-/// parsed from).
+/// Format, preserving comments found in `source` (the text
+/// `prog` was parsed from).
 pub fn format_program_with_source(prog: &Program, source: &str) -> String {
     let mut fmt = Formatter {
         comments: extract_comments(source),
@@ -38,31 +37,48 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
     let mut out = String::new();
     let mut first = true;
     for item in prog.items.iter() {
-        // Synthetic class markers are not source code.
-        if matches!(item, Item::Const(c) if c.name.starts_with("$class$")) {
+        // Synthetic constants are not source code. A preserving
+        // parse does not produce them; this guards callers that
+        // hand over a normal parse.
+        if matches!(item, Item::Const(c) if c.name.starts_with('$')) {
             continue;
         }
         if !first {
             out.push('\n');
         }
         first = false;
-        fmt.take_comments_before(item_span(item).line, 0, &mut out);
-        out.push_str(&fmt.format_item(item));
+        let start = item_start(item);
+        let last_comment = fmt.take_leading(start, 0, &mut out, None);
+        if let Some(end_line) = last_comment {
+            if start.0 > end_line + 1 {
+                out.push('\n');
+            }
+        }
+        let mut text = fmt.format_item(item, 0);
+        // Trailing comments still pending inside the item's
+        // line range (header/signature comments no member
+        // claimed, or a comment after the closing brace on
+        // the same line) stay with the item.
+        fmt.take_trailing(
+            item_span(item).line,
+            item_span(item).end_pos().0,
+            0,
+            &mut text,
+        );
+        out.push_str(&text);
         out.push('\n');
     }
-    // Trailing comments after the last item.
-    let mut rest = String::new();
-    fmt.take_comments_before(usize::MAX, 0, &mut rest);
-    if !rest.is_empty() {
+    // Comments after the last item (or a comment-only file).
+    if fmt.next_comment < fmt.comments.len() {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&rest);
+        fmt.take_leading((usize::MAX, usize::MAX), 0, &mut out, None);
     }
     out
 }
 
-fn item_span(item: &Item) -> crate::diag::Span {
+fn item_span(item: &Item) -> Span {
     match item {
         Item::Import(_, span) => *span,
         Item::Fn(f) => f.span,
@@ -73,10 +89,32 @@ fn item_span(item: &Item) -> crate::diag::Span {
         Item::Trait(t) => t.span,
         Item::TypeAlias(a) => a.span,
         Item::Class(c) => c.span,
+        Item::Macro(m) => m.span,
+        Item::Actor(a) => a.span,
     }
 }
 
-fn stmt_span(stmt: &Stmt) -> crate::diag::Span {
+/// Start position including leading annotations.
+fn item_start(item: &Item) -> (usize, usize) {
+    let anns: &[Annotation] = match item {
+        Item::Fn(f) => &f.annotations,
+        Item::Struct(s) => &s.annotations,
+        Item::Enum(e) => &e.annotations,
+        Item::Const(c) => &c.annotations,
+        Item::Class(c) => &c.annotations,
+        _ => &[],
+    };
+    start_with_annotations(anns, item_span(item))
+}
+
+fn start_with_annotations(anns: &[Annotation], span: Span) -> (usize, usize) {
+    match anns.first() {
+        Some(ann) => (ann.span.line, ann.span.col),
+        None => (span.line, span.col),
+    }
+}
+
+fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }
@@ -92,20 +130,37 @@ fn stmt_span(stmt: &Stmt) -> crate::diag::Span {
     }
 }
 
-/// Collect `//` and `/* */` comments with their 1-based start line,
-/// ignoring comment markers inside string literals.
-fn extract_comments(source: &str) -> Vec<(usize, String)> {
+#[derive(Clone, Debug)]
+struct Comment {
+    line: usize,
+    col: usize,
+    end_line: usize,
+    text: String,
+    /// Code precedes the comment on its start line, so it
+    /// trails that code rather than leading the next
+    /// construct.
+    trailing: bool,
+}
+
+/// Collect `//` (including `///` doc) and `/* */` comments,
+/// ignoring comment markers inside string, interpolated
+/// string and character literals.
+fn extract_comments(source: &str) -> Vec<Comment> {
     let chars: Vec<char> = source.chars().collect();
     let mut comments = Vec::new();
     let mut i = 0usize;
     let mut line = 1usize;
+    let mut line_start = 0usize; // char index of line start
+    let mut code_on_line = false;
     while i < chars.len() {
         let c = chars[i];
         if c == '\n' {
             line += 1;
             i += 1;
+            line_start = i;
+            code_on_line = false;
         } else if c == '"' || (c == 'f' && chars.get(i + 1) == Some(&'"')) {
-            // string / interpolated string literal: skip to closing quote
+            code_on_line = true;
             if c == 'f' {
                 i += 1;
             }
@@ -117,16 +172,37 @@ fn extract_comments(source: &str) -> Vec<(usize, String)> {
                 i += 1;
             }
             i += 1;
+        } else if c == '\''
+            && (chars.get(i + 2) == Some(&'\'')
+                || (chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'')))
+        {
+            // Character literal: `'/'`, `'\''`, …
+            code_on_line = true;
+            i += if chars.get(i + 1) == Some(&'\\') {
+                4
+            } else {
+                3
+            };
         } else if c == '/' && chars.get(i + 1) == Some(&'/') {
             let start_line = line;
+            let col = i - line_start + 1;
+            let trailing = code_on_line;
             let mut text = String::new();
             while i < chars.len() && chars[i] != '\n' {
                 text.push(chars[i]);
                 i += 1;
             }
-            comments.push((start_line, text.trim_end().to_string()));
+            comments.push(Comment {
+                line: start_line,
+                col,
+                end_line: start_line,
+                text: text.trim_end().to_string(),
+                trailing,
+            });
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
             let start_line = line;
+            let col = i - line_start + 1;
+            let trailing = code_on_line;
             let mut text = String::new();
             while i < chars.len() {
                 if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
@@ -136,12 +212,27 @@ fn extract_comments(source: &str) -> Vec<(usize, String)> {
                 }
                 if chars[i] == '\n' {
                     line += 1;
+                    text.push(chars[i]);
+                    i += 1;
+                    line_start = i;
+                    continue;
                 }
                 text.push(chars[i]);
                 i += 1;
             }
-            comments.push((start_line, text.trim_end().to_string()));
+            // Code before a following comment on the closing
+            // line is whatever preceded this comment.
+            comments.push(Comment {
+                line: start_line,
+                col,
+                end_line: line,
+                text: text.trim_end().to_string(),
+                trailing,
+            });
         } else {
+            if !c.is_whitespace() {
+                code_on_line = true;
+            }
             i += 1;
         }
     }
@@ -149,30 +240,152 @@ fn extract_comments(source: &str) -> Vec<(usize, String)> {
 }
 
 struct Formatter {
-    comments: Vec<(usize, String)>,
+    comments: Vec<Comment>,
     next_comment: usize,
 }
 
 impl Formatter {
-    /// Append pending comments that start before `line`, indented.
-    fn take_comments_before(&mut self, line: usize, indent: usize, out: &mut String) {
-        while self.next_comment < self.comments.len() && self.comments[self.next_comment].0 < line {
-            let text = self.comments[self.next_comment].1.clone();
+    fn peek_comment(&self) -> Option<&Comment> {
+        self.comments.get(self.next_comment)
+    }
+
+    /// Emit pending comments starting before `pos`, at
+    /// `indent`, each on its own line. A blank line before a
+    /// comment group (relative to `prev_end_line`, the end
+    /// line of the previous construct, or between comment
+    /// groups) is preserved, collapsed to one. Returns the
+    /// end line of the last comment emitted.
+    fn take_leading(
+        &mut self,
+        pos: (usize, usize),
+        indent: usize,
+        out: &mut String,
+        prev_end_line: Option<usize>,
+    ) -> Option<usize> {
+        let mut last_end: Option<usize> = None;
+        let mut prev = prev_end_line;
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= pos {
+                break;
+            }
+            let comment = comment.clone();
             self.next_comment += 1;
-            let pad = "    ".repeat(indent);
-            for (i, part) in text.lines().enumerate() {
-                if i == 0 {
-                    out.push_str(&pad);
-                    out.push_str(part.trim_end());
-                } else {
+            if let Some(prev_line) = prev {
+                if comment.line > prev_line + 1 {
                     out.push('\n');
-                    out.push_str(&pad);
-                    out.push_str(part.trim());
                 }
             }
+            let pad = "    ".repeat(indent);
+            out.push_str(&pad);
+            out.push_str(&render_comment(&comment.text, &pad));
             out.push('\n');
+            prev = Some(comment.end_line);
+            last_end = Some(comment.end_line);
+        }
+        last_end
+    }
+
+    /// Append pending trailing comments whose start line is
+    /// in `start_line..=end_line` to the end of `text` (the
+    /// construct they trail or sit inside). Standalone
+    /// comments in the range are left for the next leading
+    /// step; queue order is source order, so a standalone
+    /// comment blocks later trailing ones from being taken
+    /// here — they surface as leading comments instead.
+    fn take_trailing(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        indent: usize,
+        text: &mut String,
+    ) {
+        let mut taken: Vec<Comment> = Vec::new();
+        while let Some(comment) = self.peek_comment() {
+            if !comment.trailing || comment.line < start_line || comment.line > end_line {
+                break;
+            }
+            taken.push(comment.clone());
+            self.next_comment += 1;
+        }
+        append_trailing(text, &taken, indent);
+    }
+
+    /// Blank-line separation before a construct: one blank
+    /// line when the source had one between the previous
+    /// construct (or its leading comments) and this one.
+    fn blank_before(
+        out: &mut String,
+        prev_end_line: Option<usize>,
+        last_comment_end: Option<usize>,
+        start_line: usize,
+    ) {
+        if let Some(prev) = last_comment_end.or(prev_end_line) {
+            if start_line > prev + 1 {
+                out.push('\n');
+            }
         }
     }
+}
+
+/// Append trailing comments to a line, block comments first
+/// so a line comment cannot swallow a following comment's
+/// text. When several line comments trail one construct
+/// (e.g. one per element of a multi-line list literal), the
+/// first stays trailing and the rest become a standalone
+/// group after a blank line — the position a re-parse
+/// assigns them as leading comments of the next construct,
+/// so the result is idempotent.
+fn append_trailing(text: &mut String, comments: &[Comment], indent: usize) {
+    for comment in comments.iter().filter(|c| !c.text.starts_with("//")) {
+        text.push(' ');
+        text.push_str(&render_comment(&comment.text, ""));
+    }
+    let mut line_comments = comments.iter().filter(|c| c.text.starts_with("//"));
+    if let Some(first) = line_comments.next() {
+        text.push(' ');
+        text.push_str(&render_comment(&first.text, ""));
+    }
+    let rest: Vec<&Comment> = line_comments.collect();
+    if !rest.is_empty() {
+        let pad = "    ".repeat(indent);
+        text.push_str("\n\n");
+        for (i, comment) in rest.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(&pad);
+            text.push_str(&render_comment(&comment.text, &pad));
+        }
+    }
+}
+
+/// Render a comment at `pad`: first line as written (the
+/// caller supplies the pad), interior lines of a block
+/// comment dedented by their common indent and reindented
+/// to `pad`, preserving relative indentation.
+fn render_comment(text: &str, pad: &str) -> String {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        return first.trim_end().to_string();
+    }
+    let common = rest
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut out = first.trim_end().to_string();
+    for line in rest {
+        out.push('\n');
+        if line.trim().is_empty() {
+            continue;
+        }
+        out.push_str(pad);
+        out.push_str(line[common.min(line.len())..].trim_end());
+    }
+    out
 }
 
 pub(crate) fn ty(t: &TypeExpr) -> String {
@@ -218,10 +431,30 @@ fn escape(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             c => out.push(c),
         }
     }
     out
+}
+
+fn annotation_text(ann: &Annotation) -> String {
+    if ann.args.is_empty() {
+        format!("@{}", ann.name)
+    } else {
+        let args = ann
+            .args
+            .iter()
+            .map(|arg| match arg {
+                AnnArg::Ident(name, _) => name.clone(),
+                AnnArg::Str(s, _) => format!("\"{}\"", escape(s)),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("@{}({args})", ann.name)
+    }
 }
 
 fn render_bound(b: crate::ast::RangeBound) -> String {
@@ -322,250 +555,565 @@ fn op_str(op: BinOp) -> &'static str {
 }
 
 impl Formatter {
-    fn format_item(&mut self, item: &Item) -> String {
+    /// Annotation lines at `indent`, each on its own line,
+    /// without a trailing newline on the last.
+    fn annotations(&mut self, anns: &[Annotation], indent: usize, out: &mut String) {
+        let pad = "    ".repeat(indent);
+        for ann in anns {
+            out.push_str(&pad);
+            out.push_str(&annotation_text(ann));
+            out.push('\n');
+        }
+    }
+
+    fn format_item(&mut self, item: &Item, indent: usize) -> String {
+        let pad = "    ".repeat(indent);
         match item {
             Item::Import(path, _) => format!("import \"{}\";", escape(path)),
-            Item::Const(c) => format!(
-                "const {}: {} = {};",
-                c.name,
-                ty(&c.ty),
-                self.expr(&c.value, 0)
-            ),
-            Item::Struct(s) => {
-                let tp = if s.type_params.is_empty() {
-                    String::new()
-                } else {
-                    format!("<{}>", s.type_params.join(", "))
-                };
-                let mut out = format!("struct {}{} {{\n", s.name, tp);
-                for (name, t, span) in &s.fields {
-                    self.take_comments_before(span.line, 1, &mut out);
-                    out.push_str(&format!("    {name}: {},\n", ty(t)));
-                }
-                out.push('}');
-                out
-            }
-            Item::Enum(e) => {
-                let tp = if e.type_params.is_empty() {
-                    String::new()
-                } else {
-                    format!("<{}>", e.type_params.join(", "))
-                };
-                let mut out = format!("enum {}{} {{\n", e.name, tp);
-                for (name, payload, span) in &e.variants {
-                    self.take_comments_before(span.line, 1, &mut out);
-                    if payload.is_empty() {
-                        out.push_str(&format!("    {name},\n"));
-                    } else {
-                        out.push_str(&format!(
-                            "    {name}({}),\n",
-                            payload.iter().map(ty).collect::<Vec<_>>().join(", ")
-                        ));
-                    }
-                }
-                out.push('}');
-                out
+            Item::Const(c) => {
+                let mut out = String::new();
+                self.annotations(&c.annotations, indent, &mut out);
+                out.push_str(&pad);
+                out.push_str(&format!(
+                    "const {}: {} = {};",
+                    c.name,
+                    ty(&c.ty),
+                    self.expr_indent(&c.value, indent)
+                ));
+                out[pad.len()..].to_string()
             }
             Item::TypeAlias(a) => format!("type {} = {};", a.name, ty(&a.ty)),
+            Item::Macro(m) => {
+                let body = self.expr_indent(&m.body, indent);
+                format!("macro {}({}) => {};", m.name, m.params.join(", "), body)
+            }
+            Item::Struct(s) => {
+                let mut out = String::new();
+                self.annotations(&s.annotations, indent, &mut out);
+                out.push_str(&pad);
+                let tp = type_params(&s.type_params);
+                let mut members = String::new();
+                let mut prev_end = None;
+                for (name, t, span) in &s.fields {
+                    let last = self.take_leading(
+                        (span.line, span.col),
+                        indent + 1,
+                        &mut members,
+                        prev_end,
+                    );
+                    Self::blank_before(&mut members, prev_end, last, span.line);
+                    let mut line = format!("{}    {name}: {},", pad, ty(t));
+                    self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                    members.push_str(&line);
+                    members.push('\n');
+                    prev_end = Some(span.end_pos().0);
+                }
+                self.take_leading(s.span.end_pos(), indent + 1, &mut members, prev_end);
+                if members.is_empty() {
+                    out.push_str(&format!("struct {}{tp} {{}}", s.name));
+                } else {
+                    out.push_str(&format!("struct {}{tp} {{\n{members}{pad}}}", s.name));
+                }
+                out[pad.len()..].to_string()
+            }
+            Item::Enum(e) => {
+                let mut out = String::new();
+                self.annotations(&e.annotations, indent, &mut out);
+                out.push_str(&pad);
+                let tp = type_params(&e.type_params);
+                let mut members = String::new();
+                let mut prev_end = None;
+                for (name, payload, span) in &e.variants {
+                    let last = self.take_leading(
+                        (span.line, span.col),
+                        indent + 1,
+                        &mut members,
+                        prev_end,
+                    );
+                    Self::blank_before(&mut members, prev_end, last, span.line);
+                    let mut line = if payload.is_empty() {
+                        format!("{pad}    {name},")
+                    } else {
+                        format!(
+                            "{pad}    {name}({}),",
+                            payload.iter().map(ty).collect::<Vec<_>>().join(", ")
+                        )
+                    };
+                    self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                    members.push_str(&line);
+                    members.push('\n');
+                    prev_end = Some(span.end_pos().0);
+                }
+                self.take_leading(e.span.end_pos(), indent + 1, &mut members, prev_end);
+                if members.is_empty() {
+                    out.push_str(&format!("enum {}{tp} {{}}", e.name));
+                } else {
+                    out.push_str(&format!("enum {}{tp} {{\n{members}{pad}}}", e.name));
+                }
+                out[pad.len()..].to_string()
+            }
             Item::Trait(t) => {
-                let mut out = format!("trait {} {{\n", t.name);
+                let mut members = String::new();
+                let mut prev_end = None;
                 for m in &t.methods {
+                    let last = self.take_leading(
+                        (m.span.line, m.span.col),
+                        indent + 1,
+                        &mut members,
+                        prev_end,
+                    );
+                    Self::blank_before(&mut members, prev_end, last, m.span.line);
                     let params = m
                         .params
                         .iter()
                         .map(|(n, t, _)| format!("{n}: {}", ty(t)))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    out.push_str(&format!(
-                        "    {}fn {}({}) -> {};\n",
+                    let mut line = format!(
+                        "{pad}    {}fn {}({}) -> {}",
                         if m.is_async { "async " } else { "" },
                         m.name,
                         params,
                         ty(&m.ret)
-                    ));
+                    );
+                    line.push_str(&self.clauses(&m.requires, &m.ensures, indent + 1));
+                    line.push(';');
+                    self.take_trailing(m.span.line, m.span.end_pos().0, indent + 1, &mut line);
+                    members.push_str(&line);
+                    members.push('\n');
+                    prev_end = Some(m.span.end_pos().0);
                 }
-                out.push('}');
-                out
+                self.take_leading(t.span.end_pos(), indent + 1, &mut members, prev_end);
+                if members.is_empty() {
+                    format!("trait {} {{}}", t.name)
+                } else {
+                    format!("trait {} {{\n{members}{pad}}}", t.name)
+                }
             }
             Item::Impl(im) => {
-                let mut out = match &im.trait_name {
-                    Some(t) => format!("impl {t} for {} {{\n", im.type_name),
-                    None => format!("impl {} {{\n", im.type_name),
+                let header = match &im.trait_name {
+                    Some(t) => format!("impl {t} for {}", im.type_name),
+                    None => format!("impl {}", im.type_name),
                 };
+                let mut members = String::new();
+                let mut prev_end = None;
                 for m in &im.methods {
-                    self.take_comments_before(m.span.line, 1, &mut out);
-                    out.push_str("    ");
-                    out.push_str(
-                        &self
-                            .format_item(&Item::Fn(m.clone()))
-                            .replace('\n', "\n    "),
+                    prev_end = self.member_fn(
+                        m,
+                        &member_prefix(m.vis, false, m.is_final, m.is_override),
+                        false,
+                        indent,
+                        &mut members,
+                        prev_end,
                     );
-                    out.push('\n');
                 }
-                out.push('}');
-                out
+                self.take_leading(im.span.end_pos(), indent + 1, &mut members, prev_end);
+                if members.is_empty() {
+                    format!("{header} {{}}")
+                } else {
+                    format!("{header} {{\n{members}{pad}}}")
+                }
             }
-            Item::Class(c) => {
-                let mut out = String::new();
-                if c.is_abstract {
-                    out.push_str("abstract ");
+            Item::Class(c) => self.format_class(c, indent),
+            Item::Actor(a) => {
+                let tp = type_params(&a.type_params);
+                // Fields and handlers interleaved as written.
+                enum Member<'a> {
+                    Field(&'a (String, TypeExpr, Span)),
+                    Method(&'a FnDecl),
                 }
-                if c.is_final {
-                    out.push_str("final ");
+                let mut members: Vec<(usize, usize, Member)> = Vec::new();
+                for f in &a.fields {
+                    members.push((f.2.line, f.2.col, Member::Field(f)));
                 }
-                if c.is_sealed {
-                    out.push_str("sealed ");
+                for m in &a.methods {
+                    members.push((m.span.line, m.span.col, Member::Method(m)));
                 }
-                out.push_str(&format!("class {}", c.name));
-                if let Some((parent, _)) = &c.parent {
-                    out.push_str(&format!(" extends {parent}"));
-                }
-                if !c.implements.is_empty() {
-                    out.push_str(&format!(
-                        " implements {}",
-                        c.implements
-                            .iter()
-                            .map(|(n, _)| n.clone())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-                out.push_str(" {\n");
-                for field in &c.fields {
-                    self.take_comments_before(field.span.line, 1, &mut out);
-                    out.push_str(&format!(
-                        "    {} {}: {}",
-                        field.vis.keyword(),
-                        field.name,
-                        ty(&field.ty)
-                    ));
-                    if let Some(default) = &field.default {
-                        out.push_str(&format!(" = {}", self.expr(default, 0)));
-                    }
-                    out.push_str(",\n");
-                }
-                for method in &c.methods {
-                    self.take_comments_before(method.decl.span.line, 1, &mut out);
-                    let mut prefix = format!("    {} ", method.vis.keyword());
-                    if method.is_abstract {
-                        prefix.push_str("abstract ");
-                    }
-                    if method.is_override {
-                        prefix.push_str("override ");
-                    }
-                    if method.is_final {
-                        prefix.push_str("final ");
-                    }
-                    let decl = &method.decl;
-                    if let Some(prop) = decl.name.strip_prefix("$get$") {
-                        if method.is_abstract {
-                            out.push_str(&format!("{prefix}get {prop} -> {};\n", ty(&decl.ret)));
-                        } else {
-                            out.push_str(&format!(
-                                "{prefix}get {prop} -> {} {}\n",
-                                ty(&decl.ret),
-                                self.block(&decl.body, 1)
-                            ));
+                members.sort_by_key(|(line, col, _)| (*line, *col));
+                let mut body = String::new();
+                let mut prev_end = None;
+                for (_, _, member) in members {
+                    match member {
+                        Member::Field((name, t, span)) => {
+                            let last = self.take_leading(
+                                (span.line, span.col),
+                                indent + 1,
+                                &mut body,
+                                prev_end,
+                            );
+                            Self::blank_before(&mut body, prev_end, last, span.line);
+                            let mut line = format!("{pad}    {name}: {},", ty(t));
+                            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                            body.push_str(&line);
+                            body.push('\n');
+                            prev_end = Some(span.end_pos().0);
                         }
-                    } else if let Some(prop) = decl.name.strip_prefix("$set$") {
-                        let value_ty = decl
-                            .params
-                            .get(1)
-                            .map(|(_, t, _)| ty(t))
-                            .unwrap_or_else(|| "Int".to_string());
-                        let value_name = decl
-                            .params
-                            .get(1)
-                            .map(|(n, _, _)| n.clone())
-                            .unwrap_or_else(|| "value".to_string());
-                        if method.is_abstract {
-                            out.push_str(&format!(
-                                "{prefix}set {prop}({value_name}: {value_ty});\n"
-                            ));
-                        } else {
-                            out.push_str(&format!(
-                                "{prefix}set {prop}({value_name}: {value_ty}) {}\n",
-                                self.block(&decl.body, 1)
-                            ));
+                        Member::Method(m) => {
+                            prev_end = self.member_fn(m, "", false, indent, &mut body, prev_end);
                         }
-                    } else if method.is_abstract {
-                        let params = decl
-                            .params
-                            .iter()
-                            .map(|(n, t, _)| format!("{n}: {}", ty(t)))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        out.push_str(&format!(
-                            "{prefix}fn {}({params}) -> {};\n",
-                            decl.name,
-                            ty(&decl.ret)
-                        ));
-                    } else {
-                        let text = self.format_item(&Item::Fn(decl.clone()));
-                        out.push_str(&prefix);
-                        out.push_str(&text.replace('\n', "\n    "));
-                        out.push('\n');
                     }
                 }
-                out.push('}');
-                out
+                self.take_leading(a.span.end_pos(), indent + 1, &mut body, prev_end);
+                if body.is_empty() {
+                    format!("actor {}{tp} {{}}", a.name)
+                } else {
+                    format!("actor {}{tp} {{\n{body}{pad}}}", a.name)
+                }
             }
             Item::Fn(f) => {
-                let params = f
-                    .params
-                    .iter()
-                    .map(|(n, t, _)| format!("{n}: {}", ty(t)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let tp = if f.type_params.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "<{}>",
-                        f.type_params
-                            .iter()
-                            .map(|(n, b)| match b {
-                                Some(bound) => format!("{n}: {bound}"),
-                                None => n.clone(),
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                format!(
-                    "{}fn {}{}({}) -> {} {}",
-                    if f.is_async { "async " } else { "" },
-                    f.name,
-                    tp,
-                    params,
-                    ty(&f.ret),
-                    self.block(&f.body, 0)
-                )
+                let mut out = String::new();
+                self.annotations(&f.annotations, indent, &mut out);
+                out.push_str(&pad);
+                out.push_str(&self.fn_decl(f, indent, false));
+                out[pad.len()..].to_string()
             }
         }
     }
 
-    fn block(&mut self, b: &Block, indent: usize) -> String {
-        if b.stmts.is_empty() && b.tail.is_none() {
-            return "{}".into();
+    fn format_class(&mut self, c: &ClassDecl, indent: usize) -> String {
+        let pad = "    ".repeat(indent);
+        let mut out = String::new();
+        self.annotations(&c.annotations, indent, &mut out);
+        out.push_str(&pad);
+        if c.is_abstract {
+            out.push_str("abstract ");
+        }
+        if c.is_final {
+            out.push_str("final ");
+        }
+        if c.is_sealed {
+            out.push_str("sealed ");
+        }
+        out.push_str(&format!("class {}", c.name));
+        if let Some((parent, _)) = &c.parent {
+            out.push_str(&format!(" extends {parent}"));
+        }
+        if !c.implements.is_empty() {
+            out.push_str(&format!(
+                " implements {}",
+                c.implements
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        // Fields, methods and invariants interleaved as written.
+        enum Member<'a> {
+            Field(&'a ClassField),
+            Method(&'a ClassMethod),
+            Invariant(&'a Expr),
+        }
+        let mut members: Vec<(usize, usize, Member)> = Vec::new();
+        for f in &c.fields {
+            members.push((f.span.line, f.span.col, Member::Field(f)));
+        }
+        for m in &c.methods {
+            let start = start_with_annotations(&m.decl.annotations, m.decl.span);
+            members.push((start.0, start.1, Member::Method(m)));
+        }
+        for inv in &c.invariants {
+            members.push((inv.span.line, inv.span.col, Member::Invariant(inv)));
+        }
+        members.sort_by_key(|(line, col, _)| (*line, *col));
+        let mut body = String::new();
+        let mut prev_end = None;
+        for (_, _, member) in members {
+            match member {
+                Member::Field(field) => {
+                    let last = self.take_leading(
+                        (field.span.line, field.span.col),
+                        indent + 1,
+                        &mut body,
+                        prev_end,
+                    );
+                    Self::blank_before(&mut body, prev_end, last, field.span.line);
+                    let mut line = format!("{pad}    ");
+                    if field.vis_written {
+                        line.push_str(field.vis.keyword());
+                        line.push(' ');
+                    }
+                    line.push_str(&format!("{}: {}", field.name, ty(&field.ty)));
+                    if let Some(default) = &field.default {
+                        line.push_str(&format!(" = {}", self.expr(default, 0, indent + 1)));
+                    }
+                    line.push(',');
+                    self.take_trailing(
+                        field.span.line,
+                        field.span.end_pos().0,
+                        indent + 1,
+                        &mut line,
+                    );
+                    body.push_str(&line);
+                    body.push('\n');
+                    prev_end = Some(field.span.end_pos().0);
+                }
+                Member::Method(method) => {
+                    let vis = if method.vis_written {
+                        Some(method.vis)
+                    } else {
+                        None
+                    };
+                    let prefix =
+                        member_prefix(vis, method.is_abstract, method.is_final, method.is_override);
+                    prev_end = self.member_fn(
+                        &method.decl,
+                        &prefix,
+                        method.is_abstract,
+                        indent,
+                        &mut body,
+                        prev_end,
+                    );
+                }
+                Member::Invariant(inv) => {
+                    let last = self.take_leading(
+                        (inv.span.line, inv.span.col),
+                        indent + 1,
+                        &mut body,
+                        prev_end,
+                    );
+                    Self::blank_before(&mut body, prev_end, last, inv.span.line);
+                    let mut line = format!("{pad}    invariant {}", self.expr(inv, 0, indent + 1));
+                    self.take_trailing(inv.span.line, inv.span.end_pos().0, indent + 1, &mut line);
+                    body.push_str(&line);
+                    body.push('\n');
+                    prev_end = Some(inv.span.end_pos().0);
+                }
+            }
+        }
+        self.take_leading(c.span.end_pos(), indent + 1, &mut body, prev_end);
+        if body.is_empty() {
+            out.push_str(" {}");
+        } else {
+            out.push_str(&format!(" {{\n{body}{pad}}}"));
+        }
+        out[pad.len()..].to_string()
+    }
+
+    /// One method/property inside `impl`/`class`/`actor` at
+    /// `indent + 1`, with leading/trailing comments and blank
+    /// separation. Returns the member's end line.
+    fn member_fn(
+        &mut self,
+        decl: &FnDecl,
+        prefix: &str,
+        is_abstract: bool,
+        indent: usize,
+        out: &mut String,
+        prev_end: Option<usize>,
+    ) -> Option<usize> {
+        let start = start_with_annotations(&decl.annotations, decl.span);
+        let last = self.take_leading(start, indent + 1, out, prev_end);
+        Self::blank_before(out, prev_end, last, start.0);
+        self.annotations(&decl.annotations, indent + 1, out);
+        let pad = "    ".repeat(indent + 1);
+        let mut text = format!(
+            "{pad}{prefix}{}",
+            self.fn_decl(decl, indent + 1, is_abstract)
+        );
+        self.take_trailing(decl.span.line, decl.span.end_pos().0, indent + 1, &mut text);
+        out.push_str(&text);
+        out.push('\n');
+        Some(decl.span.end_pos().0)
+    }
+
+    /// Contract clauses, each on its own line indented one
+    /// level past `indent`, with no trailing newline. Empty
+    /// when there are no clauses.
+    fn clauses(&mut self, requires: &[Expr], ensures: &[Expr], indent: usize) -> String {
+        let mut out = String::new();
+        let pad = "    ".repeat(indent + 1);
+        for clause in requires {
+            out.push('\n');
+            out.push_str(&pad);
+            out.push_str(&format!("requires {}", self.expr(clause, 0, indent + 1)));
+        }
+        for clause in ensures {
+            out.push('\n');
+            out.push_str(&pad);
+            out.push_str(&format!("ensures {}", self.expr(clause, 0, indent + 1)));
+        }
+        out
+    }
+
+    /// A function/method/property declaration without leading
+    /// annotations or indent pad on the first line. Abstract
+    /// declarations end with `;` instead of a body.
+    fn fn_decl(&mut self, f: &FnDecl, indent: usize, is_abstract: bool) -> String {
+        // Computed properties are `$get$name` / `$set$name`.
+        if let Some(prop) = f.name.strip_prefix("$get$") {
+            let mut sig = format!("get {prop} -> {}", ty(&f.ret));
+            sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
+            if is_abstract {
+                sig.push(';');
+                return sig;
+            }
+            return self.sig_and_body(sig, f, indent);
+        }
+        if let Some(prop) = f.name.strip_prefix("$set$") {
+            let (value_name, value_ty) = match f.params.get(1) {
+                Some((n, t, _)) => (n.clone(), ty(t)),
+                None => ("value".to_string(), "Int".to_string()),
+            };
+            let mut sig = format!("set {prop}({value_name}: {value_ty})");
+            sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
+            if is_abstract {
+                sig.push(';');
+                return sig;
+            }
+            return self.sig_and_body(sig, f, indent);
+        }
+        let params = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (n, t, _))| {
+                let mut param = format!("{n}: {}", ty(t));
+                if let Some(Some(default)) = f.defaults.get(i) {
+                    param.push_str(&format!(" = {}", self.expr(default, 0, indent)));
+                }
+                param
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tp = if f.type_params.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<{}>",
+                f.type_params
+                    .iter()
+                    .map(|(n, b)| match b {
+                        Some(bound) => format!("{n}: {bound}"),
+                        None => n.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let generator = match f.generator {
+            GeneratorKind::None => "",
+            GeneratorKind::Eager => "generator ",
+            GeneratorKind::Lazy => "lazy generator ",
+        };
+        let mut sig = format!(
+            "{generator}{}fn {}{tp}({params}) -> {}",
+            if f.is_async { "async " } else { "" },
+            f.name,
+            ty(&f.ret)
+        );
+        sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
+        if is_abstract {
+            sig.push(';');
+            return sig;
+        }
+        self.sig_and_body(sig, f, indent)
+    }
+
+    /// Trailing comments in the signature (before the body
+    /// block opens) stay with the declaration: they become
+    /// the first comments inside the body, so a line comment
+    /// cannot comment the opening brace out.
+    fn take_signature_trailing(&mut self, f: &FnDecl) -> Vec<Comment> {
+        let mut taken = Vec::new();
+        while let Some(comment) = self.peek_comment() {
+            if !comment.trailing
+                || (comment.line, comment.col) >= (f.body.span.line, f.body.span.col)
+            {
+                break;
+            }
+            taken.push(comment.clone());
+            self.next_comment += 1;
+        }
+        taken
+    }
+
+    /// `sig` + body block, with signature trailing comments
+    /// as the first lines inside the body.
+    fn sig_and_body(&mut self, sig: String, f: &FnDecl, indent: usize) -> String {
+        let comments = self.take_signature_trailing(f);
+        let body = self.block(&f.body, indent);
+        if comments.is_empty() {
+            return format!("{sig} {body}");
         }
         let pad = "    ".repeat(indent + 1);
+        let mut inner = String::new();
+        for comment in &comments {
+            inner.push_str(&pad);
+            inner.push_str(&render_comment(&comment.text, &pad));
+            inner.push('\n');
+        }
+        if body == "{}" {
+            let close = "    ".repeat(indent);
+            return format!("{sig} {{\n{inner}{close}}}");
+        }
+        // Body is "{\n...}": insert after the opening brace.
+        format!("{sig} {{\n{inner}{}", &body[2..])
+    }
+
+    fn block(&mut self, b: &Block, indent: usize) -> String {
+        let pad = "    ".repeat(indent + 1);
         let close_pad = "    ".repeat(indent);
+        let end_pos = b.span.end_pos();
+        if b.stmts.is_empty() && b.tail.is_none() {
+            // Comments inside an empty block stay inside it.
+            let mut inner = String::new();
+            self.take_leading(end_pos, indent + 1, &mut inner, None);
+            if inner.is_empty() {
+                return "{}".into();
+            }
+            return format!("{{\n{inner}{close_pad}}}");
+        }
         let mut out = String::from("{\n");
+        let mut prev_end: Option<usize> = None;
         for stmt in &b.stmts {
-            self.take_comments_before(stmt_span(stmt).line, indent + 1, &mut out);
-            out.push_str(&pad);
-            out.push_str(&self.stmt_str(stmt, indent + 1));
+            let span = stmt_span(stmt);
+            let last = self.take_leading((span.line, span.col), indent + 1, &mut out, prev_end);
+            Self::blank_before(&mut out, prev_end, last, span.line);
+            let mut text = format!("{pad}{}", self.stmt_str(stmt, indent + 1));
+            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut text);
+            out.push_str(&text);
             out.push('\n');
+            prev_end = Some(span.end_pos().0);
         }
         if let Some(tail) = &b.tail {
-            self.take_comments_before(tail.span.line, indent + 1, &mut out);
-            out.push_str(&pad);
-            out.push_str(&self.expr_indent(tail, indent + 1));
+            let span = tail.span;
+            let last = self.take_leading((span.line, span.col), indent + 1, &mut out, prev_end);
+            Self::blank_before(&mut out, prev_end, last, span.line);
+            let mut text = format!("{pad}{}", self.expr_indent(tail, indent + 1));
+            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut text);
+            out.push_str(&text);
             out.push('\n');
+            prev_end = Some(span.end_pos().0);
         }
+        // Standalone comments before the closing brace stay
+        // inside the block.
+        self.take_leading(end_pos, indent + 1, &mut out, prev_end);
         out.push_str(&close_pad);
         out.push('}');
+        out
+    }
+
+    /// Loop contract clauses after a loop header, each on its
+    /// own line indented one level past the loop statement.
+    fn loop_clauses(
+        &mut self,
+        invariants: &[Expr],
+        variant: &Option<Box<Expr>>,
+        indent: usize,
+    ) -> String {
+        let mut out = String::new();
+        let pad = "    ".repeat(indent + 1);
+        for clause in invariants {
+            out.push('\n');
+            out.push_str(&pad);
+            out.push_str(&format!("invariant {}", self.expr(clause, 0, indent + 1)));
+        }
+        if let Some(variant) = variant {
+            out.push('\n');
+            out.push_str(&pad);
+            out.push_str(&format!("variant {}", self.expr(variant, 0, indent + 1)));
+        }
         out
     }
 
@@ -600,7 +1148,7 @@ impl Formatter {
                 };
                 format!(
                     "{} {} {};",
-                    self.expr(target, 0),
+                    self.expr(target, 0, indent),
                     op,
                     self.expr_indent(value, indent)
                 )
@@ -622,17 +1170,22 @@ impl Formatter {
                 None => "continue;".into(),
             },
             Stmt::While {
-                cond, body, label, ..
+                cond,
+                body,
+                label,
+                is_loop,
+                invariants,
+                variant,
+                ..
             } => {
-                let prefix = match label {
-                    Some(label) => format!("{label}: "),
-                    None => String::new(),
+                let prefix = label_prefix(label);
+                let header = if *is_loop {
+                    format!("{prefix}loop")
+                } else {
+                    format!("{prefix}while {}", self.expr(cond, 0, indent))
                 };
-                format!(
-                    "{prefix}while {} {}",
-                    self.expr(cond, 0),
-                    self.block(body, indent)
-                )
+                let clauses = self.loop_clauses(invariants, variant, indent);
+                format!("{header}{clauses} {}", self.block(body, indent))
             }
             Stmt::For {
                 name: var,
@@ -641,36 +1194,36 @@ impl Formatter {
                 inclusive,
                 body,
                 label,
+                invariants,
+                variant,
                 ..
             } => {
-                let prefix = match label {
-                    Some(label) => format!("{label}: "),
-                    None => String::new(),
-                };
-                format!(
-                    "{prefix}for {var} in {}{}{} {}",
-                    self.expr(start, 0),
+                let header = format!(
+                    "{}for {var} in {}{}{}",
+                    label_prefix(label),
+                    self.expr(start, 0, indent),
                     if *inclusive { "..=" } else { ".." },
-                    self.expr(end, 0),
-                    self.block(body, indent)
-                )
+                    self.expr(end, 0, indent)
+                );
+                let clauses = self.loop_clauses(invariants, variant, indent);
+                format!("{header}{clauses} {}", self.block(body, indent))
             }
             Stmt::ForEach {
                 name,
                 iter,
                 body,
                 label,
+                invariants,
+                variant,
                 ..
             } => {
-                let prefix = match label {
-                    Some(label) => format!("{label}: "),
-                    None => String::new(),
-                };
-                format!(
-                    "{prefix}for {name} in {} {}",
-                    self.expr(iter, 0),
-                    self.block(body, indent)
-                )
+                let header = format!(
+                    "{}for {name} in {}",
+                    label_prefix(label),
+                    self.expr(iter, 0, indent)
+                );
+                let clauses = self.loop_clauses(invariants, variant, indent);
+                format!("{header}{clauses} {}", self.block(body, indent))
             }
             Stmt::LetTuple {
                 names,
@@ -687,7 +1240,11 @@ impl Formatter {
             Stmt::If {
                 cond, then, els, ..
             } => {
-                let mut s = format!("if {} {}", self.expr(cond, 0), self.block(then, indent));
+                let mut s = format!(
+                    "if {} {}",
+                    self.expr(cond, 0, indent),
+                    self.block(then, indent)
+                );
                 if let Some(b) = els {
                     match &**b {
                         StmtOrBlock::Block(b) => {
@@ -709,33 +1266,45 @@ impl Formatter {
             ExprKind::Defer(b) => format!("defer {}", self.block(b, indent)),
             ExprKind::Guard { cond, els } => format!(
                 "guard {} else {}",
-                self.expr(cond, 0),
+                self.expr(cond, 0, indent),
                 self.block(els, indent)
             ),
             ExprKind::Select(arms) => {
                 let pad = "    ".repeat(indent + 1);
                 let close = "    ".repeat(indent);
                 let mut s = String::from("select {\n");
+                let mut prev_end = None;
                 for arm in arms {
-                    self.take_comments_before(arm.span.line, indent + 1, &mut s);
-                    s.push_str(&pad);
+                    let last = self.take_leading(
+                        (arm.span.line, arm.span.col),
+                        indent + 1,
+                        &mut s,
+                        prev_end,
+                    );
+                    Self::blank_before(&mut s, prev_end, last, arm.span.line);
+                    let mut line = pad.clone();
                     match &arm.kind {
                         SelectArmKind::Recv { binding, channel } => {
                             match binding {
-                                Some(name) => s.push_str(&format!("{name} = ")),
-                                None => s.push_str("_ = "),
+                                Some(name) => line.push_str(&format!("{name} = ")),
+                                None => line.push_str("_ = "),
                             }
-                            s.push_str(&format!("{}.recv()", self.expr(channel, 9)));
+                            line.push_str(&format!("{}.recv()", self.expr(channel, 9, indent)));
                         }
                         SelectArmKind::Timeout(ms) => {
-                            s.push_str(&format!("timeout({})", self.expr(ms, 0)))
+                            line.push_str(&format!("timeout({})", self.expr(ms, 0, indent)))
                         }
-                        SelectArmKind::Default => s.push_str("default"),
+                        SelectArmKind::Default => line.push_str("default"),
                     }
-                    s.push_str(" => ");
-                    s.push_str(&self.block(&arm.body, indent + 1));
-                    s.push_str(",\n");
+                    line.push_str(" => ");
+                    line.push_str(&self.block(&arm.body, indent + 1));
+                    line.push(',');
+                    self.take_trailing(arm.span.line, arm.span.end_pos().0, indent + 1, &mut line);
+                    s.push_str(&line);
+                    s.push('\n');
+                    prev_end = Some(arm.span.end_pos().0);
                 }
+                self.take_leading(e.span.end_pos(), indent + 1, &mut s, prev_end);
                 s.push_str(&close);
                 s.push('}');
                 s
@@ -743,7 +1312,7 @@ impl Formatter {
             ExprKind::If(cond, then, els) => {
                 format!(
                     "if {} {} else {}",
-                    self.expr(cond, 0),
+                    self.expr(cond, 0, indent),
                     self.block(then, indent),
                     self.block(els, indent)
                 )
@@ -751,30 +1320,41 @@ impl Formatter {
             ExprKind::Match(scrut, arms) => {
                 let pad = "    ".repeat(indent + 1);
                 let close = "    ".repeat(indent);
-                let mut s = format!("match {} {{\n", self.expr(scrut, 0));
+                let mut s = format!("match {} {{\n", self.expr(scrut, 0, indent));
+                let mut prev_end = None;
                 for arm in arms {
-                    self.take_comments_before(arm.span.line, indent + 1, &mut s);
-                    s.push_str(&pad);
-                    s.push_str(&pattern(&arm.pattern));
+                    let last = self.take_leading(
+                        (arm.span.line, arm.span.col),
+                        indent + 1,
+                        &mut s,
+                        prev_end,
+                    );
+                    Self::blank_before(&mut s, prev_end, last, arm.span.line);
+                    let mut line = format!("{pad}{}", pattern(&arm.pattern));
                     if let Some(guard) = &arm.guard {
-                        s.push_str(&format!(" if {}", self.expr(guard, 0)));
+                        line.push_str(&format!(" if {}", self.expr(guard, 0, indent + 1)));
                     }
-                    s.push_str(" => ");
+                    line.push_str(" => ");
                     match &arm.body {
-                        ArmBody::Expr(e) => s.push_str(&self.expr_indent(e, indent + 1)),
-                        ArmBody::Block(b) => s.push_str(&self.block(b, indent + 1)),
+                        ArmBody::Expr(e) => line.push_str(&self.expr_indent(e, indent + 1)),
+                        ArmBody::Block(b) => line.push_str(&self.block(b, indent + 1)),
                     }
-                    s.push_str(",\n");
+                    line.push(',');
+                    self.take_trailing(arm.span.line, arm.span.end_pos().0, indent + 1, &mut line);
+                    s.push_str(&line);
+                    s.push('\n');
+                    prev_end = Some(arm.span.end_pos().0);
                 }
+                self.take_leading(e.span.end_pos(), indent + 1, &mut s, prev_end);
                 s.push_str(&close);
                 s.push('}');
                 s
             }
-            _ => self.expr(e, 0),
+            _ => self.expr(e, 0, indent),
         }
     }
 
-    fn expr(&mut self, e: &Expr, parent_prec: u8) -> String {
+    fn expr(&mut self, e: &Expr, parent_prec: u8, indent: usize) -> String {
         match &e.kind {
             ExprKind::Int(n) => n.to_string(),
             ExprKind::Num(v) => {
@@ -787,34 +1367,40 @@ impl Formatter {
                     s
                 }
             }
-            ExprKind::Float(n) => {
-                let s = format!("{n}");
-                if s.contains('.') || s.contains('e') {
-                    s
-                } else {
-                    format!("{s}.0")
-                }
-            }
+            ExprKind::Float(n) => render_float64(*n),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(s) => format!("\"{}\"", escape(s)),
             ExprKind::Name(n) => n.clone(),
             ExprKind::TupleLit(items) => {
                 if items.len() == 1 {
-                    format!("({},)", self.expr(&items[0], 0))
+                    format!("({},)", self.expr(&items[0], 0, indent))
                 } else {
                     format!(
                         "({})",
                         items
                             .iter()
-                            .map(|i| self.expr(i, 0))
+                            .map(|i| self.expr(i, 0, indent))
                             .collect::<Vec<_>>()
                             .join(", ")
                     )
                 }
             }
-            ExprKind::Try(inner) => format!("{}?", self.expr(inner, 9)),
-            ExprKind::Yield(inner) => format!("yield {}", self.expr(inner, 0)),
-            ExprKind::Await(inner) => format!("await {}", self.expr(inner, 9)),
+            ExprKind::Try(inner) => format!("{}?", self.expr(inner, 9, indent)),
+            ExprKind::Yield(inner) => format!("yield {}", self.expr(inner, 0, indent)),
+            ExprKind::YieldFrom(inner) => {
+                format!("yield from {}", self.expr(inner, 0, indent))
+            }
+            ExprKind::MacroCall(name, args) => format!(
+                "{name}!({})",
+                args.iter()
+                    .map(|a| self.expr(a, 0, indent))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            ExprKind::NamedArg(name, value) => {
+                format!("{name}: {}", self.expr(value, 0, indent))
+            }
+            ExprKind::Await(inner) => format!("await {}", self.expr(inner, 9, indent)),
             ExprKind::Lambda { params, ret, body }
             | ExprKind::AsyncLambda { params, ret, body } => {
                 let async_prefix = if matches!(e.kind, ExprKind::AsyncLambda { .. }) {
@@ -836,16 +1422,16 @@ impl Formatter {
                 };
                 match &body.kind {
                     ExprKind::Block(b) => {
-                        format!("{async_prefix}|{ps}|{r} {}", self.block(b, 0))
+                        format!("{async_prefix}|{ps}|{r} {}", self.block(b, indent))
                     }
-                    _ => format!("{async_prefix}|{ps}|{r} {}", self.expr(body, 0)),
+                    _ => format!("{async_prefix}|{ps}|{r} {}", self.expr(body, 0, indent)),
                 }
             }
             ExprKind::GenericCall(name, type_args, args) => format!(
                 "{name}::<{}>({})",
                 type_args.iter().map(ty).collect::<Vec<_>>().join(", "),
                 args.iter()
-                    .map(|a| self.expr(a, 0))
+                    .map(|a| self.expr(a, 0, indent))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -853,30 +1439,40 @@ impl Formatter {
                 "[{}]",
                 items
                     .iter()
-                    .map(|i| self.expr(i, 0))
+                    .map(|i| self.expr(i, 0, indent))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
             ExprKind::Qualified(parts) => parts.join("::"),
-            ExprKind::StructLit(name, fields) => format!(
-                "{name} {{ {} }}",
-                fields
-                    .iter()
-                    .map(|(n, v, _)| format!("{n}: {}", self.expr(v, 0)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            ExprKind::StructLit(name, fields) => {
+                if fields.is_empty() {
+                    format!("{name} {{}}")
+                } else {
+                    format!(
+                        "{name} {{ {} }}",
+                        fields
+                            .iter()
+                            .map(|(n, v, _)| format!("{n}: {}", self.expr(v, 0, indent)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
             ExprKind::Call(callee, args) => format!(
                 "{}({})",
-                self.expr(callee, 9),
+                self.expr(callee, 9, indent),
                 args.iter()
-                    .map(|a| self.expr(a, 0))
+                    .map(|a| self.expr(a, 0, indent))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            ExprKind::Field(recv, name) => format!("{}.{name}", self.expr(recv, 9)),
+            ExprKind::Field(recv, name) => format!("{}.{name}", self.expr(recv, 9, indent)),
             ExprKind::Index(recv, index) => {
-                format!("{}[{}]", self.expr(recv, 9), self.expr(index, 0))
+                format!(
+                    "{}[{}]",
+                    self.expr(recv, 9, indent),
+                    self.expr(index, 0, indent)
+                )
             }
             ExprKind::Unary(op, inner) => {
                 let prefix = match op {
@@ -886,7 +1482,7 @@ impl Formatter {
                     UnOp::RefMut => "&mut ",
                     UnOp::BitNot => "~",
                 };
-                let s = format!("{prefix}{}", self.expr(inner, 9));
+                let s = format!("{prefix}{}", self.expr(inner, 9, indent));
                 if parent_prec >= 9 {
                     format!("({s})")
                 } else {
@@ -898,9 +1494,9 @@ impl Formatter {
                 let p = prec(op);
                 let s = format!(
                     "{} {} {}",
-                    self.expr(lhs, p),
+                    self.expr(lhs, p, indent),
                     op_str(op),
-                    self.expr(rhs, p + 1)
+                    self.expr(rhs, p + 1, indent)
                 );
                 if p < parent_prec {
                     format!("({s})")
@@ -908,12 +1504,117 @@ impl Formatter {
                     s
                 }
             }
-            ExprKind::Block(b) => self.block(b, 0),
+            ExprKind::Block(b) => self.block(b, indent),
             ExprKind::If(..)
             | ExprKind::Match(..)
             | ExprKind::Defer(_)
             | ExprKind::Select(_)
-            | ExprKind::Guard { .. } => self.expr_indent(e, 0),
+            | ExprKind::Guard { .. } => self.expr_indent(e, indent),
         }
+    }
+}
+
+fn type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", params.join(", "))
+    }
+}
+
+fn label_prefix(label: &Option<String>) -> String {
+    match label {
+        Some(label) => format!("{label}: "),
+        None => String::new(),
+    }
+}
+
+/// Canonical member modifier order: visibility, `abstract`,
+/// `final`, `override`, each followed by a space.
+fn member_prefix(
+    vis: Option<Visibility>,
+    is_abstract: bool,
+    is_final: bool,
+    is_override: bool,
+) -> String {
+    let mut prefix = String::new();
+    if let Some(vis) = vis {
+        prefix.push_str(vis.keyword());
+        prefix.push(' ');
+    }
+    if is_abstract {
+        prefix.push_str("abstract ");
+    }
+    if is_final {
+        prefix.push_str("final ");
+    }
+    if is_override {
+        prefix.push_str("override ");
+    }
+    prefix
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt(src: &str) -> String {
+        let toks = crate::lexer::lex(src).unwrap();
+        let prog = crate::parser::Parser::new(toks)
+            .for_formatting()
+            .parse_program()
+            .unwrap();
+        format_program_with_source(&prog, src)
+    }
+
+    #[test]
+    fn metaprogramming_formats_as_written_and_idempotently() {
+        let src = "@derive(Debug,Eq)\nstruct P{x:Int}\nmacro twice(x)=>x+x;\n\
+                   fn f(a:Int,b:Int=2)->Int requires a>0 {return twice!(a)+b;}\n\
+                   fn main()->Int{println(f(b:3,a:1));println(P{x:1}.debug());return 0;}\n";
+        let once = fmt(src);
+        assert!(once.contains("@derive(Debug, Eq)\nstruct P {"), "{once}");
+        assert!(once.contains("macro twice(x) => x + x;"), "{once}");
+        assert!(
+            once.contains("fn f(a: Int, b: Int = 2) -> Int\n    requires a > 0 {"),
+            "{once}"
+        );
+        assert!(once.contains("f(b: 3, a: 1)"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn generator_and_actor_format_as_written() {
+        let src = "generator fn g(n:Int)->Int{var i=0;while i<n{yield i;i+=1;}}\n\
+                   actor A{v:Int,fn get(self:&Self)->Int{return self.v;}}\n\
+                   fn main()->Int{println(g(2).len());return 0;}\n";
+        let once = fmt(src);
+        assert!(once.contains("generator fn g(n: Int) -> Int {"), "{once}");
+        assert!(once.contains("yield i;"), "{once}");
+        assert!(once.contains("actor A {"), "{once}");
+        assert!(!once.contains('$'), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn comment_positions_are_preserved() {
+        let src = "/// doc\nfn main() -> Int {\n    println(1); // trailing\n\n    // standalone\n    return 0;\n}\n";
+        let once = fmt(src);
+        assert!(once.contains("/// doc\nfn main()"), "{once}");
+        assert!(
+            once.contains("println(1); // trailing\n\n    // standalone\n    return 0;"),
+            "{once}"
+        );
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn invalid_metaprogramming_is_rejected() {
+        let src = "fn main() -> Int { println(nope!(1)); return 0; }\n";
+        let toks = crate::lexer::lex(src).unwrap();
+        assert!(crate::parser::Parser::new(toks)
+            .for_formatting()
+            .parse_program()
+            .is_err());
     }
 }

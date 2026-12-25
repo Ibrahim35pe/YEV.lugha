@@ -1982,6 +1982,9 @@ impl Checker {
             },
             ExprKind::Defer(_) | ExprKind::Select(_) | ExprKind::Guard { .. } => Some(Type::Unit),
             ExprKind::Yield(_) => Some(Type::Unit),
+            // Source-preserving-parse nodes; a normal parse
+            // expands these away before checking.
+            ExprKind::YieldFrom(_) | ExprKind::MacroCall(..) | ExprKind::NamedArg(..) => None,
             ExprKind::Field(base, field) => {
                 let bt = self.guess_type(base)?.deref();
                 match &bt {
@@ -2678,6 +2681,14 @@ impl Checker {
                 Item::Import(_, _) | Item::TypeAlias(_) => {}
                 Item::Impl(im) => self.check_impl_decl(im),
                 Item::Class(c) => self.check_class_decl(c),
+                // Source-preserving-parse items; a normal parse
+                // expands these away before checking.
+                Item::Macro(m) => {
+                    self.err(m.span, "E102", "macro declaration was not expanded");
+                }
+                Item::Actor(a) => {
+                    self.err(a.span, "E102", "actor declaration was not expanded");
+                }
             }
         }
 
@@ -4370,12 +4381,22 @@ impl Checker {
                     "const initializer cannot use `defer`/`select`/`guard`",
                 );
             }
-            ExprKind::Yield(inner) => {
+            ExprKind::Yield(inner) | ExprKind::YieldFrom(inner) => {
                 self.err(
                     e.span,
                     "E102",
                     "`yield` is only allowed directly in a `generator fn` body",
                 );
+                self.check_const_form(inner);
+            }
+            ExprKind::MacroCall(_, args) => {
+                self.err(e.span, "E102", "macro invocation was not expanded");
+                for arg in args {
+                    self.check_const_form(arg);
+                }
+            }
+            ExprKind::NamedArg(_, inner) => {
+                self.err(e.span, "E102", "named argument was not expanded");
                 self.check_const_form(inner);
             }
             ExprKind::Try(inner) => {
@@ -5478,6 +5499,7 @@ impl Checker {
                 body,
                 label,
                 span,
+                ..
             } => {
                 let before = self.snapshot_moved();
                 self.loop_depth += 1;
@@ -5512,6 +5534,7 @@ impl Checker {
                 inclusive: _,
                 body,
                 label,
+                ..
             } => {
                 let ft = self.check_expr(from, None).deref();
                 if !ft.is_integer() && ft != Type::Error {
@@ -5563,6 +5586,7 @@ impl Checker {
                 iter,
                 body,
                 label,
+                ..
             } => {
                 let it = self.check_expr_borrowed(iter);
                 let generator_elem = match it.deref() {
@@ -6319,7 +6343,7 @@ impl Checker {
                 );
                 Type::Unit
             }
-            ExprKind::Yield(inner) => {
+            ExprKind::Yield(inner) | ExprKind::YieldFrom(inner) => {
                 // A generator body is rewritten before checking, so
                 // any `yield` seen here is in a plain function, a
                 // closure, or a `defer` body.
@@ -6330,6 +6354,19 @@ impl Checker {
                 );
                 self.check_expr(inner, None);
                 Type::Unit
+            }
+            // Source-preserving-parse nodes; a normal parse
+            // expands these away before checking.
+            ExprKind::MacroCall(_, args) => {
+                self.err(e.span, "E102", "macro invocation was not expanded");
+                for arg in args {
+                    self.check_expr(arg, None);
+                }
+                Type::Unit
+            }
+            ExprKind::NamedArg(_, inner) => {
+                self.err(e.span, "E102", "named argument was not expanded");
+                self.check_expr(inner, expected)
             }
             ExprKind::Qualified(parts) => {
                 self.check_qualified(e.span, parts, &[], expected, discarded)

@@ -325,13 +325,23 @@ cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
 و`join` و`spawn` العادي — على خيوط OS حقيقية
 (clone+futex) كما في Stage 0، لا محاكاة متزامنة.
 
+ويدعم actors وtuples تنفيذيًا (الموجة التاسعة،
+`docs/deepen9-selfhost.md`): `actor Name { حقول، handlers }`
+وactors عامة `actor Name<T, ...>`، tell/ask،
+`Name::spawn(capacity, initial...)` الراجع
+`(Name, Task<State>)`، `stop`/`is_stopped`/`mailbox_len`/
+`mailbox_capacity`، الحالة النهائية عبر `join`/`await`،
+طرق إضافية على المقبض عبر `impl Name`/`impl Trait for
+Name`، وأنواع/حرفيات tuples `(A, B)`/`(A,)`/`()` مع
+`.0`/`.1` والفك والأنماط — mailbox محدود بحلقة futex
+على خيط OS خاص بكل actor كما في Stage 0.
+
 ما لا يدعمه، بصراحة: Float، generics للـclasses/traits/
 الطرق (الtraits والطرق العامة يرفضها Stage 0 أيضًا)،
-tuples وأنماط tuple (فك tuple بـ`let` مرفوض هنا رغم قبول
-parser/checker/Stage 0 له)، imports، channels، TCP
-builtins، type aliases، مساواة مركبة، والمزايا المعتمدة على
-خيوط runtime الباقية: `lazy generator`/`Generator<T>`
-و`actor` و`CancelToken` — تُرفض برسالة نطاق فرعي واضحة
+imports، channels/`select`، TCP builtins، type aliases،
+مساواة مركبة، والمزايا المعتمدة على خيوط runtime
+الباقية: `lazy generator`/`Generator<T>` و`CancelToken`
+والإلغاء التعاوني — تُرفض برسالة نطاق فرعي واضحة
 (parser/checker يفهمانها دلاليًا؛ انظر الموجة الثالثة).
 و`defer`/`guard` والوسائط الافتراضية/المسماة يقبلها
 Stage 0 وترفضها أدوات selfhost. وحدود داخل النطاق:
@@ -354,6 +364,35 @@ Stage 0 وترفضها أدوات selfhost. وحدود داخل النطاق:
   (Unit مقابل Int)؛ تساهل معروف.
 - لا تحسينات؛ كل متغير خانة مكدس وتُعاد الخانات بين الكتل
   الشقيقة. الذاكرة لا تُحرّر أبدًا (arena).
+
+## نتائج الموجة التاسعة: actors وtuples تنفيذيًا (2026-12-25)
+
+المعيار المعلن في `docs/deepen9-selfhost.md`: الـcompiler
+الذاتي ينفّذ `actor` العادي والعام (tell/ask،
+`spawn`/`stop`/`is_stopped`/`mailbox_len`/
+`mailbox_capacity`، الحالة النهائية عبر `join`/`await`،
+طرق إضافية على المقبض) وtuples (أنواع/حرفيات/`.0`/`.1`/
+فك/أنماط) بسلوك مطابق لـStage 0، على mailbox محدود
+بحلقة futex وخيط OS لكل actor. الاختبار التفاضلي
+`scripts/check_deepen9_selfhost.py`: **411/411 فحصًا
+ناجحًا** — 40 برنامجًا صحيحًا مطابقًا حرفيًا لـStage 0
+(منها ضغط mailbox ممتلئ و4 منتجين × 250)، 37 خاطئًا
+مرفوضًا من الأدوات الثلاث، 8 رفض نطاق فرعي، 5 عيوب
+Stage 0 مؤكدة ولا تُنسخ (panic/exit داخل handler يعلّق
+أو يُبتلع، actor غير منضمّ عند رجوع main، ومقبض actor
+عام كمعامل دالة ينهار في خفض YIR)، ونقطة ثابتة
+byte-identical ‏(2,472,398 بايت) مع مترجم جيل ثانٍ
+يترجم ويشغّل برنامج actor. إصلاحات checker: مقبض actor
+العام Copy، وحقل `self` و`Self` في معامل/رجوع handler
+وإعادة تعريف طرق المقبض المولّدة وspawn بمعامل شبحي
+وحرفي مقبض مرفوضة كما في Stage 0. انحدار: موجات
+3 ‏(219/219) و7 ‏(337/337) و8 ‏(449/449) بعد تحويل حالات
+actor الفرعية القديمة إلى صحيحة، وموجات 4 و5 و6 كاملة،
+و`cargo test` ‏(69/69). الفجوات الباقية بصراحة:
+lazy/channels/select/إلغاء تنفيذيًا، defer/guard، وسائط
+افتراضية/مسماة، Float، imports، aliases؛ ومكدسات
+actors والـarena لا تُحرَّر. لا فصل مواصفة مكتمل؛ العدد
+يبقى 0/31.
 
 ## نتائج الموجة الثامنة: async/await تنفيذيًا (2026-12-25)
 

@@ -750,18 +750,20 @@ def main():
                   "E101")
 
         # ---- subset ----
-        h.subset("actor",
-                 "actor Counter { count: Int, "
-                 "fn inc(self: &mut Self, by: Int) -> Unit { "
-                 "self.count += by; } "
-                 "fn get(self: &Self) -> Int { "
-                 "return self.count; } } "
-                 "fn main() -> Int { "
-                 "let (counter, done) = Counter::spawn(16, 0); "
-                 "counter.inc(2); println(counter.get()); "
-                 "println(counter.stop()); "
-                 "println(done.join().count); return 0; }",
-                 "actor")
+        # Wave 9 made actors valid; this was the wave-8
+        # subset case, now asserted as a valid program.
+        h.valid("actor",
+                "actor Counter { count: Int, "
+                "fn inc(self: &mut Self, by: Int) -> Unit { "
+                "self.count += by; } "
+                "fn get(self: &Self) -> Int { "
+                "return self.count; } } "
+                "fn main() -> Int { "
+                "let (counter, done) = Counter::spawn(16, 0); "
+                "counter.inc(2); println(counter.get()); "
+                "println(counter.stop()); "
+                "println(done.join().count); return 0; }",
+                "2\ntrue\n2\n")
         h.subset("lazy-generator",
                  "lazy generator fn naturals() -> Int { "
                  "var i = 0; loop { yield i; i += 1; } } "

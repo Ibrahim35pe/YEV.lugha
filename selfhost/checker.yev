@@ -1712,6 +1712,12 @@ fn is_copy_type_d(c: &Checker, t_in: &String, depth: Int) -> Bool {
             // copies, Box<String> moves.
             let oidx: Int = find_in(&c.type_names, &args[0]);
             if oidx >= 0
+                && str_eq(&c.type_kinds[oidx], &"actor") {
+                // A generic actor handle is Copy like a
+                // plain one; copies share the mailbox.
+                return true;
+            }
+            if oidx >= 0
                 && (str_eq(&c.type_kinds[oidx], &"struct")
                     || str_eq(&c.type_kinds[oidx], &"enum")) {
                 let tps: List<String> =
@@ -2596,6 +2602,20 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
         msg = msg + "` is a builtin of `CancelToken` and cannot be redefined";
         return die_sem_int(src, pos, &"E101", &msg);
     }
+    let owner_idx: Int = find_in(&c.type_names, owner);
+    if owner_idx >= 0
+        && str_eq(&c.type_kinds[owner_idx], &"actor")
+        && (str_eq(&name, &"spawn") || str_eq(&name, &"stop")
+            || str_eq(&name, &"is_stopped")
+            || str_eq(&name, &"mailbox_len")
+            || str_eq(&name, &"mailbox_capacity")) {
+        var msg: String = "duplicate method `";
+        msg = msg + owner;
+        msg = msg + "::";
+        msg = msg + &name;
+        msg = msg + "`";
+        return die_sem_int(src, pos, &"E101", &msg);
+    }
     if find_method(c, owner, &name) >= 0 {
         var msg: String = "duplicate method `";
         msg = msg + &name;
@@ -2719,6 +2739,10 @@ fn validate_actor_handler(c: &mut Checker, src: &String,
     }
     var i: Int = 1;
     while i < params.len() {
+        if contains_name(&params[i], &"Self") {
+            return die_sem_int(src, pos, &"E101",
+                &"`Self` is only valid inside an `impl` or `trait` block");
+        }
         if is_ref_type(&params[i]) {
             var msg: String = "actor method parameter `";
             if i < param_names.len() {
@@ -2728,6 +2752,10 @@ fn validate_actor_handler(c: &mut Checker, src: &String,
             return die_sem_int(src, pos, &"E002", &msg);
         }
         i = i + 1;
+    }
+    if contains_name(&sig_ret(&parts[3]), &"Self") {
+        return die_sem_int(src, pos, &"E101",
+            &"`Self` is only valid inside an `impl` or `trait` block");
     }
     return pos;
 }
@@ -2768,6 +2796,24 @@ fn register_actor(c: &mut Checker, src: &String, pos: Int,
         }
         i = i + 1;
     }
+    var mi: Int = 0;
+    while mi < c.meth_names.len() {
+        if str_eq(&c.meth_owners[mi], &owner)
+            && (str_eq(&c.meth_names[mi], &"spawn")
+                || str_eq(&c.meth_names[mi], &"stop")
+                || str_eq(&c.meth_names[mi], &"is_stopped")
+                || str_eq(&c.meth_names[mi], &"mailbox_len")
+                || str_eq(&c.meth_names[mi],
+                          &"mailbox_capacity")) {
+            var msg: String = "duplicate method `";
+            msg = msg + &owner;
+            msg = msg + "::";
+            msg = msg + &c.meth_names[mi];
+            msg = msg + "`";
+            return die_sem_int(src, item_pos, &"E101", &msg);
+        }
+        mi = mi + 1;
+    }
     register_type(c, src, item_pos, dup(&owner), "actor",
                   dup(&tp_r.text), "");
     var state_name: String = "$";
@@ -2797,6 +2843,10 @@ fn register_actor(c: &mut Checker, src: &String, pos: Int,
         } else {
             var field_r: Res = expect_ident(src, p);
             p = field_r.pos;
+            if str_eq(&field_r.text, &"self") {
+                return die_sem_int(src, item_pos, &"E002",
+                    &"an actor field cannot be named `self`");
+            }
             p = expect(src, p, &":");
             var type_r: Res = parse_type(src, p, 1);
             p = type_r.pos;
@@ -4757,6 +4807,25 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
         }
         let owner_tparams: List<String> =
             tparam_names(&c.type_tparams[oidx2]);
+        var tp_i: Int = 0;
+        while tp_i < owner_tparams.len() {
+            var mentioned: Bool = false;
+            var f_i: Int = 1;
+            while f_i < field_types.len() {
+                if contains_name(&field_types[f_i],
+                                 &owner_tparams[tp_i]) {
+                    mentioned = true;
+                }
+                f_i = f_i + 1;
+            }
+            if !mentioned && c.checking == 1 {
+                var msg: String = "cannot infer type arguments of `";
+                msg = msg + owner;
+                msg = msg + "::spawn`; annotate the type";
+                die_sem_int(src, pos, &"E102", &msg);
+            }
+            tp_i = tp_i + 1;
+        }
         let encoded: String = check_args(c, src, pos, &field_types,
                                          &owner_tparams, &what);
         if owner_tparams.len() == 0 {
@@ -5882,6 +5951,15 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
         var msg: String = "unknown type `";
         msg = msg + &name;
         msg = msg + "`";
+        die_sem_int(src, pos, &"E101", &msg);
+    }
+    if c.checking == 1 && oidx >= 0
+        && str_eq(&c.type_kinds[oidx], &"actor") {
+        var msg: String = "`";
+        msg = msg + &name;
+        msg = msg + "` is an actor handle; create it with `";
+        msg = msg + &name;
+        msg = msg + "::spawn(...)`";
         die_sem_int(src, pos, &"E101", &msg);
     }
     if c.checking == 1 && oidx >= 0

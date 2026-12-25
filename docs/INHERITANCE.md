@@ -234,9 +234,9 @@ the whole chain.
 
 A parent class may live in an imported file; subclasses,
 overrides and dispatch work across files (sealed subclasses
-may not). `yevc fmt` prints extended classes faithfully and
-idempotently (impl-block modifiers are a metaprogramming form
-the formatter refuses, like `@derive`); `yevc doc` documents
+may not). `yevc fmt` prints plain and extended classes,
+impl-block modifiers and `@derive` faithfully and
+idempotently (docs/deepen9-fmt.md); `yevc doc` documents
 parent/implements/members; `yevc inspect` counts `classes`;
 the LSP reports class symbols (kind 5) with field/method/
 property children and completes the new keywords/builtins.

@@ -15,15 +15,14 @@ pub enum TypeExpr {
 #[derive(Clone, Debug)]
 pub struct Program {
     pub items: Vec<Item>,
-    /// True when this file used a metaprogramming form the parser
-    /// expands away (annotation/`@derive`, macro definition or
-    /// invocation, reflection form, named argument, or a default
-    /// parameter value), so `items` no longer contains the source
-    /// form. Checking/codegen do not care; the formatter must
-    /// refuse such a file instead of printing the expansion
-    /// (which contains synthetic `$…` names that do not even
-    /// re-parse, and loses `@deprecated`/`@must_use` enforcement
-    /// and default-parameter signatures).
+    /// True when this file used a metaprogramming form
+    /// (annotation/`@derive`, macro definition or invocation,
+    /// reflection form, named argument, default parameter,
+    /// contract clause, loop/class invariant, actor). In a
+    /// normal parse those forms are expanded away and `items`
+    /// no longer contains the source form; in a
+    /// source-preserving parse (`Parser::preserve_source`, the
+    /// formatter's parse) `items` carries the written form.
     pub meta_expanded: bool,
 }
 
@@ -74,6 +73,16 @@ pub enum Item {
     Impl(ImplDecl),
     Trait(TraitDecl),
     TypeAlias(TypeAliasDecl),
+    /// A macro definition `macro name(params) => body;`.
+    /// Only a source-preserving parse produces this item; a
+    /// normal parse registers the macro for expansion and it
+    /// never becomes an item.
+    Macro(MacroDecl),
+    /// An `actor Name { fields..., fn handlers... }`
+    /// declaration. Only a source-preserving parse produces
+    /// this item; a normal parse desugars it into state /
+    /// message / handle items.
+    Actor(ActorDecl),
     /// A class using any inheritance-era form (`extends`,
     /// `implements`, `abstract`/`final`/`sealed`, a visibility
     /// modifier, a field default, or an `abstract`/`final`/
@@ -83,6 +92,27 @@ pub enum Item {
     /// knows it is a class and may be extended); see
     /// docs/INHERITANCE.md.
     Class(ClassDecl),
+}
+
+/// `macro name(params) => body;` as written (formatter only).
+#[derive(Clone, Debug)]
+pub struct MacroDecl {
+    pub name: String,
+    pub span: Span,
+    pub params: Vec<String>,
+    pub body: Expr,
+}
+
+/// `actor Name<T...> { fields..., fn handlers... }` as written
+/// (formatter only). Fields and handlers keep their source
+/// spans so the printer can interleave them as written.
+#[derive(Clone, Debug)]
+pub struct ActorDecl {
+    pub name: String,
+    pub span: Span,
+    pub type_params: Vec<String>,
+    pub fields: Vec<(String, TypeExpr, Span)>,
+    pub methods: Vec<FnDecl>,
 }
 
 /// Member visibility (specification chapter 9). The parser
@@ -133,6 +163,15 @@ pub struct ClassDecl {
     pub is_sealed: bool,
     pub fields: Vec<ClassField>,
     pub methods: Vec<ClassMethod>,
+    /// Annotations as written (`@derive(...)` on a plain
+    /// class); empty in a normal parse, where they are
+    /// expanded away. Only the formatter reads this.
+    pub annotations: Vec<Annotation>,
+    /// `invariant expr` clauses as written, in source order
+    /// (their spans interleave with fields/methods when
+    /// printing). Empty in a normal parse, where invariants
+    /// are wrapped around methods instead.
+    pub invariants: Vec<Expr>,
     /// Identity of the source file this declaration was parsed
     /// from (one id per `parse_program` call), for `sealed`.
     pub file_id: u64,
@@ -143,6 +182,10 @@ pub struct ClassField {
     pub name: String,
     pub span: Span,
     pub vis: Visibility,
+    /// Whether the visibility was written in the source; the
+    /// formatter prints it only then (the default is
+    /// re-derived on re-parse).
+    pub vis_written: bool,
     pub ty: TypeExpr,
     /// `field: Type = expr`: evaluated at each construction
     /// that omits the field, in root-to-leaf declaration order.
@@ -152,12 +195,26 @@ pub struct ClassField {
 #[derive(Clone, Debug)]
 pub struct ClassMethod {
     pub vis: Visibility,
+    /// Whether the visibility was written in the source.
+    pub vis_written: bool,
     pub is_abstract: bool,
     pub is_final: bool,
     pub is_override: bool,
     /// The declaration; an abstract method's body is an empty
     /// block and is never checked or lowered.
     pub decl: FnDecl,
+}
+
+/// `generator fn` / `lazy generator fn` as written. In a
+/// normal parse the body is rewritten (list accumulation /
+/// producer thread) and `ret` becomes `List<T>` /
+/// `Generator<T>`; in a source-preserving parse the body and
+/// return type stay as written and this records the kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratorKind {
+    None,
+    Eager,
+    Lazy,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +230,24 @@ pub struct FnDecl {
     pub params: Vec<(String, TypeExpr, Span)>,
     pub ret: TypeExpr,
     pub body: Block,
+    /// Source-form data for the formatter. In a normal parse
+    /// annotations/defaults/contracts are expanded away and
+    /// these stay empty/`None`; a source-preserving parse
+    /// fills them and keeps `body` as written.
+    pub annotations: Vec<Annotation>,
+    /// Default value per parameter, parallel to `params`
+    /// (empty when no parameter has a default).
+    pub defaults: Vec<Option<Expr>>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+    pub generator: GeneratorKind,
+    /// `impl`-method modifiers as written (`pub`/`protected`/
+    /// `private`, `final`, `override`); class methods carry
+    /// theirs on `ClassMethod`. The checker reads the
+    /// `$meta$…` constants a normal parse also emits.
+    pub vis: Option<Visibility>,
+    pub is_final: bool,
+    pub is_override: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +256,8 @@ pub struct StructDecl {
     pub span: Span,
     pub type_params: Vec<String>,
     pub fields: Vec<(String, TypeExpr, Span)>,
+    /// Annotations as written (`@derive(...)`); formatter only.
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +266,8 @@ pub struct EnumDecl {
     pub span: Span,
     pub type_params: Vec<String>,
     pub variants: Vec<(String, Vec<TypeExpr>, Span)>,
+    /// Annotations as written (`@derive(...)`); formatter only.
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +276,8 @@ pub struct ConstDecl {
     pub span: Span,
     pub ty: TypeExpr,
     pub value: Expr,
+    /// Annotations as written (`@deprecated(...)`); formatter only.
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +302,10 @@ pub struct TraitMethod {
     pub span: Span,
     pub params: Vec<(String, TypeExpr, Span)>,
     pub ret: TypeExpr,
+    /// Contract clauses as written; formatter only (a normal
+    /// parse registers them for inheritance instead).
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -272,6 +357,12 @@ pub enum Stmt {
         span: Span,
         /// `label: while ...` / `label: loop ...`
         label: Option<String>,
+        /// Written as `loop { ... }` (cond is synthetic `true`).
+        is_loop: bool,
+        /// Loop contract clauses as written; formatter only
+        /// (a normal parse wraps the loop with checks).
+        invariants: Vec<Expr>,
+        variant: Option<Box<Expr>>,
     },
     For {
         name: String,
@@ -281,6 +372,8 @@ pub enum Stmt {
         inclusive: bool,
         body: Block,
         label: Option<String>,
+        invariants: Vec<Expr>,
+        variant: Option<Box<Expr>>,
     },
     ForEach {
         name: String,
@@ -288,6 +381,8 @@ pub enum Stmt {
         iter: Expr,
         body: Block,
         label: Option<String>,
+        invariants: Vec<Expr>,
+        variant: Option<Box<Expr>>,
     },
     LetTuple {
         names: Vec<String>,
@@ -481,16 +576,43 @@ impl NumValue {
             NumValue::UInt16(v) => format!("{v}u16"),
             NumValue::UInt32(v) => format!("{v}u32"),
             NumValue::UInt64(v) => format!("{v}u64"),
-            NumValue::Float32(v) => {
-                let s = format!("{v}");
-                if s.contains('.') || s.contains('e') {
-                    format!("{s}f32")
-                } else {
-                    format!("{s}.0f32")
-                }
-            }
+            NumValue::Float32(v) => format!("{}f32", render_float32(v)),
             NumValue::Char(v) => render_char_literal(v),
         }
+    }
+}
+
+/// Shortest round-tripping source rendering of a float
+/// literal: decimal or exponential, whichever is shorter
+/// (`5e-324`, not 324 decimal digits; `1.5`, not `15e-1`).
+/// Always contains `.` or `e` so it re-lexes as a float.
+pub fn render_float64(v: f64) -> String {
+    let dec = format!("{v}");
+    let exp = format!("{v:e}");
+    let s = if exp.len() < dec.len() && exp.parse::<f64>() == Ok(v) {
+        exp
+    } else {
+        dec
+    };
+    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+pub fn render_float32(v: f32) -> String {
+    let dec = format!("{v}");
+    let exp = format!("{v:e}");
+    let s = if exp.len() < dec.len() && exp.parse::<f32>() == Ok(v) {
+        exp
+    } else {
+        dec
+    };
+    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
+        s
+    } else {
+        format!("{s}.0")
     }
 }
 
@@ -572,6 +694,16 @@ pub enum ExprKind {
     /// a `Yield` that reaches the checker is always misplaced
     /// (plain function, closure, or `defer` body) and is E102.
     Yield(Box<Expr>),
+    /// `yield from expr;` as written; formatter only (a normal
+    /// parse desugars it to a `for` loop yielding each value).
+    YieldFrom(Box<Expr>),
+    /// `name!(args)` macro or reflection invocation as
+    /// written; formatter only (a normal parse expands it).
+    MacroCall(String, Vec<Expr>),
+    /// `name: expr` named call argument as written; formatter
+    /// only (a normal parse rewrites the call to positional
+    /// form, filling defaults).
+    NamedArg(String, Box<Expr>),
     If(Box<Expr>, Block, Block),
     Match(Box<Expr>, Vec<Arm>),
     Block(Block),

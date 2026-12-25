@@ -502,6 +502,9 @@ impl Ctx {
                         value: call(span, "input", Vec::new()),
                     },
                     Stmt::While {
+                        is_loop: false,
+                        invariants: Vec::new(),
+                        variant: None,
                         cond,
                         body: Block {
                             stmts: body,
@@ -843,7 +846,11 @@ impl Ctx {
                 body,
                 span,
                 label,
+                ..
             } => Stmt::While {
+                is_loop: false,
+                invariants: Vec::new(),
+                variant: None,
                 cond: cond.clone(),
                 body: self.instrument_block(body, fn_name, file_idx, scope),
                 span: *span,
@@ -857,6 +864,7 @@ impl Ctx {
                 inclusive,
                 body,
                 label,
+                ..
             } => {
                 scope.push(vec![VarInfo {
                     name: name.clone(),
@@ -866,6 +874,8 @@ impl Ctx {
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
                 scope.pop();
                 Stmt::For {
+                    invariants: Vec::new(),
+                    variant: None,
                     name: name.clone(),
                     span: *span,
                     from: from.clone(),
@@ -881,6 +891,7 @@ impl Ctx {
                 iter,
                 body,
                 label,
+                ..
             } => {
                 let elem_ty = match self.infer(iter, scope) {
                     Some(TypeExpr::List(elem, _)) => Some(*elem),
@@ -898,6 +909,8 @@ impl Ctx {
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
                 scope.pop();
                 Stmt::ForEach {
+                    invariants: Vec::new(),
+                    variant: None,
                     name: name.clone(),
                     span: *span,
                     iter: iter.clone(),
@@ -1068,6 +1081,14 @@ pub fn instrument(
         }
         stmts.push(Stmt::Return(Some(name_expr(span, &result_name)), span));
         items.push(Item::Fn(FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
             body: Block {
                 stmts,
                 tail: None,

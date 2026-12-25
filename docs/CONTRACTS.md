@@ -126,8 +126,9 @@ while i < n
   default, the historical behavior). The level is per
   build, set by `--contracts=<level>` before any `--`
   separator or by `YEV_CONTRACTS`; an unknown level is a
-  usage error (exit 2). `yevc fmt` refuses files with
-  contract clauses rather than printing the desugaring.
+  usage error (exit 2). `yevc fmt` formats files with
+  contract clauses as written (source-preserving parse;
+  see docs/deepen9-fmt.md).
 - The self-hosted compiler (`selfhost/`) implements
   requires/ensures/old for its subset; class/loop
   invariants, variants and contract inheritance are
