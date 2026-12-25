@@ -341,10 +341,11 @@ fn main() -> Int { let o: Option<Int> = Option::Some(1);
         ("while-let moves scrutinee", """
 fn main() -> Int { let o: Option<String> = Option::Some("x");
     while let Some(s) = o { println(s); } return 0; }"""),
-        ("borrowed non-Copy binding", """
+        ("borrowed non-Copy move out", """
 struct Holder { name: String, n: Int }
+fn take(s: String) -> Int { return s.len(); }
 fn main() -> Int { let h: Holder = Holder { name: "a", n: 1 };
-    return match &h { Holder { name, .. } => name.len() }; }"""),
+    return match &h { Holder { name, .. } => take(name) }; }"""),
         ("unknown label", """
 fn main() -> Int { while true { break nowhere; } return 0; }"""),
         ("duplicate label", """

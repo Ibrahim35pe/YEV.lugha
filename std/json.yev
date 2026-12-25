@@ -11,6 +11,22 @@
 // ---------- Full JSON value: parse / stringify / build / access ----------
 // A Json value is a struct tagged by `kind` (Stage 0 cannot match an enum
 // through a borrow, so a tagged struct is the usable representation).
+//
+// Closure pass (yev.data/yev.json, spec 20.8): non-conforming data
+// is rejected, never silently dropped or altered --
+//   * duplicate object keys are a parse Err (the first value used
+//     to be silently overwritten by the second);
+//   * integer tokens keep their exact decimal text in `exact`
+//     (empty for non-integer numbers), so 9007199254740993 and
+//     30-digit integers round-trip exactly like Python int /
+//     serde_json Number instead of rounding through Float;
+//   * input must be valid UTF-8 (RFC 8259 interchange encoding);
+//     raw invalid bytes used to pass through into strings;
+//   * json_stringify_checked rejects NaN/Infinity and invalid
+//     UTF-8 strings/keys instead of emitting null / bad bytes
+//     (json_stringify keeps the documented JavaScript behaviour).
+// Extra-field policy for typed decoding lives in std/data.yev:
+// unknown fields are rejected by default.
 const JSON_NULL: Int = 0;
 const JSON_BOOL: Int = 1;
 const JSON_NUMBER: Int = 2;
@@ -24,25 +40,74 @@ struct Json {
     n: Float,
     s: String,
     items: List<Json>,
-    keys: List<String>
+    keys: List<String>,
+    exact: String
 }
 fn json_null() -> Json {
-    return Json { kind: JSON_NULL, b: false, n: 0.0, s: "", items: [], keys: [] };
+    return Json { kind: JSON_NULL, b: false, n: 0.0, s: "", items: [], keys: [], exact: "" };
 }
 fn json_bool(value: Bool) -> Json {
-    return Json { kind: JSON_BOOL, b: value, n: 0.0, s: "", items: [], keys: [] };
+    return Json { kind: JSON_BOOL, b: value, n: 0.0, s: "", items: [], keys: [], exact: "" };
 }
 fn json_number(value: Float) -> Json {
-    return Json { kind: JSON_NUMBER, b: false, n: value, s: "", items: [], keys: [] };
+    return Json { kind: JSON_NUMBER, b: false, n: value, s: "", items: [], keys: [], exact: "" };
+}
+// Exact integer number: the full Int range round-trips, including
+// values above 2^53 that a Float cannot represent.
+fn json_int(value: Int) -> Json {
+    var out = json_number(toFloat(value));
+    out.exact = json_int_to_string(value);
+    return out;
+}
+// Exact integer from decimal text (optional '-', digits, no leading
+// zeros unless the value is exactly "0"); None when malformed.
+// This is how integers beyond the Int range are built and kept.
+fn json_bigint(text: &String) -> Option<Json> {
+    var i = 0;
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        i = 1;
+    }
+    if i >= text.len() {
+        return Option::None;
+    }
+    if text.byte_at(i) == 48 && text.len() - i > 1 {
+        return Option::None;
+    }
+    var digits = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return Option::None;
+        }
+        if b != 48 {
+            digits = digits + 1;
+        }
+        i = i + 1;
+    }
+    var out = json_number(json_number_value(text));
+    if digits == 0 {
+        out.exact = "0";
+    } else {
+        out.exact = text.slice(0, text.len());
+    }
+    return Option::Some(out);
+}
+// The exact integer text of a number built by json_int/json_bigint
+// or parsed from an integer token; None for other values.
+fn json_exact_int_text(j: &Json) -> Option<String> {
+    if j.kind != JSON_NUMBER || j.exact.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(j.exact.slice(0, j.exact.len()));
 }
 fn json_string(value: &String) -> Json {
-    return Json { kind: JSON_STRING, b: false, n: 0.0, s: value.slice(0, value.len()), items: [], keys: [] };
+    return Json { kind: JSON_STRING, b: false, n: 0.0, s: value.slice(0, value.len()), items: [], keys: [], exact: "" };
 }
 fn json_array() -> Json {
-    return Json { kind: JSON_ARRAY, b: false, n: 0.0, s: "", items: [], keys: [] };
+    return Json { kind: JSON_ARRAY, b: false, n: 0.0, s: "", items: [], keys: [], exact: "" };
 }
 fn json_object() -> Json {
-    return Json { kind: JSON_OBJECT, b: false, n: 0.0, s: "", items: [], keys: [] };
+    return Json { kind: JSON_OBJECT, b: false, n: 0.0, s: "", items: [], keys: [], exact: "" };
 }
 fn json_clone(j: &Json) -> Json {
     var out = Json {
@@ -51,7 +116,8 @@ fn json_clone(j: &Json) -> Json {
         n: j.n,
         s: j.s.slice(0, j.s.len()),
         items: [],
-        keys: []
+        keys: [],
+        exact: j.exact.slice(0, j.exact.len())
     };
     var i = 0;
     while i < j.items.len() {
@@ -911,7 +977,11 @@ fn json_stringify_into(j: &Json, pieces: &mut List<String>) -> Unit {
             pieces.push("false");
         }
     } else if j.kind == JSON_NUMBER {
-        pieces.push(json_float_to_string(j.n));
+        if j.exact.len() > 0 {
+            pieces.push(j.exact.slice(0, j.exact.len()));
+        } else {
+            pieces.push(json_float_to_string(j.n));
+        }
     } else if j.kind == JSON_STRING {
         pieces.push(json_quote(&j.s));
     } else if j.kind == JSON_ARRAY {
@@ -950,7 +1020,8 @@ fn json_stringify(j: &Json) -> String {
 struct JsonParser {
     text: String,
     pos: Int,
-    err: String
+    err: String,
+    max_depth: Int
 }
 fn json_parser_peek(p: &mut JsonParser) -> Int {
     if p.pos >= p.text.len() {
@@ -1211,6 +1282,27 @@ fn json_parse_number(p: &mut JsonParser) -> Json {
     }
     let token = p.text.slice(start, p.pos);
     let value = json_number_value(&token);
+    var integer_form = true;
+    var ti = 0;
+    while ti < token.len() {
+        let tb = token.byte_at(ti);
+        if tb == 46 || tb == 101 || tb == 69 {
+            integer_form = false;
+        }
+        ti = ti + 1;
+    }
+    if integer_form {
+        // Keep the exact digits; the Float view may round (or even
+        // overflow for a several-hundred-digit integer, which is
+        // still a valid JSON number and must not be dropped).
+        match json_bigint(&token) {
+            Some(exact_value) => { return exact_value; },
+            None => {
+                p.err = "invalid number";
+                return json_null();
+            }
+        };
+    }
     if value != 0.0 && value * 2.0 == value && !json_is_nan(value) {
         p.err = "number out of range (overflows Float)";
         return json_null();
@@ -1218,8 +1310,8 @@ fn json_parse_number(p: &mut JsonParser) -> Json {
     return json_number(value);
 }
 fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
-    if depth > 200 {
-        p.err = "nesting deeper than 200 levels";
+    if depth > p.max_depth {
+        p.err = "nesting deeper than the depth limit";
         return json_null();
     }
     json_skip_ws(p);
@@ -1255,6 +1347,10 @@ fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
             p.pos = p.pos + 1;
             let value = json_parse_value(p, depth + 1);
             if p.err.len() > 0 {
+                return json_null();
+            }
+            if json_object_has(&obj, &key) {
+                p.err = "duplicate object key: " + key;
                 return json_null();
             }
             json_object_put(&mut obj, &key, value);
@@ -1338,9 +1434,84 @@ fn json_parse_value(p: &mut JsonParser, depth: Int) -> Json {
     p.err = "unexpected character";
     return json_null();
 }
-// Full JSON parse. Err(message) on any syntax error or trailing content.
+// Strict UTF-8 validation (rejects overlong forms, surrogates and
+// codepoints above U+10FFFF, like Python bytes.decode("utf-8")).
+fn json_utf8_valid(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 128 {
+            i = i + 1;
+        } else {
+            var extra = 0;
+            var lo = 128;
+            var hi = 191;
+            if b >= 194 && b <= 223 {
+                extra = 1;
+            } else if b == 224 {
+                extra = 2;
+                lo = 160;
+            } else if b >= 225 && b <= 236 {
+                extra = 2;
+            } else if b == 237 {
+                extra = 2;
+                hi = 159;
+            } else if b >= 238 && b <= 239 {
+                extra = 2;
+            } else if b == 240 {
+                extra = 3;
+                lo = 144;
+            } else if b >= 241 && b <= 243 {
+                extra = 3;
+            } else if b == 244 {
+                extra = 3;
+                hi = 143;
+            } else {
+                return false;
+            }
+            if i + extra >= s.len() {
+                return false;
+            }
+            let second = s.byte_at(i + 1);
+            if second < lo || second > hi {
+                return false;
+            }
+            var k = 2;
+            while k <= extra {
+                let cont = s.byte_at(i + k);
+                if cont < 128 || cont > 191 {
+                    return false;
+                }
+                k = k + 1;
+            }
+            i = i + extra + 1;
+        }
+    }
+    return true;
+}
+// Full JSON parse. Err(message) on any syntax error, duplicate
+// object key, invalid UTF-8, or trailing content. Nesting is
+// capped at 200 levels (see json_parse_limited for other caps).
 fn json_parse(s: &String) -> Result<Json, String> {
-    var p = JsonParser { text: s.slice(0, s.len()), pos: 0, err: "" };
+    return json_parse_limited(s, 0 - 1, 200);
+}
+// Parse with explicit untrusted-input limits (mobile spec 4.5:
+// size and depth limits, safe handling of untrusted data).
+// max_bytes < 0 means no size cap; max_depth is the nesting cap
+// (a scalar document has depth 0). Exceeding either is an Err,
+// never a truncation.
+fn json_parse_limited(s: &String, max_bytes: Int, max_depth: Int)
+        -> Result<Json, String> {
+    if max_bytes >= 0 && s.len() > max_bytes {
+        return Result::Err("input larger than the size limit");
+    }
+    if !json_utf8_valid(s) {
+        return Result::Err("input is not valid UTF-8");
+    }
+    var p = JsonParser {
+        text: s.slice(0, s.len()), pos: 0, err: "",
+        max_depth: max_depth
+    };
     let value = json_parse_value(&mut p, 0);
     if p.err.len() > 0 {
         return Result::Err(p.err.slice(0, p.err.len()));
@@ -1392,16 +1563,10 @@ fn json_get_int(json: &String, key: &String) -> Int {
     if at < 0 || root.items[at].kind != JSON_NUMBER {
         return 0;
     }
-    let value = root.items[at].n;
-    if value < 0.0 - 9223372036854775808.0
-        || value >= 9223372036854775808.0 {
-        return 0;
-    }
-    let truncated = toInt(value);
-    if toFloat(truncated) != value {
-        return 0;
-    }
-    return truncated;
+    match json_as_int(&root.items[at]) {
+        Some(value) => { return value; },
+        None => { return 0; }
+    };
 }
 fn json_get_bool(json: &String, key: &String) -> Option<Bool> {
     let root = json_flat_root(json);
@@ -1427,6 +1592,21 @@ fn json_deep_equal(a: &Json, b: &Json) -> Bool {
         return a.b == b.b;
     }
     if a.kind == JSON_NUMBER {
+        if a.exact.len() > 0 && b.exact.len() > 0 {
+            return a.exact == b.exact;
+        }
+        if a.exact.len() > 0 || b.exact.len() > 0 {
+            // Exact integer vs Float: equal only when the Float is
+            // that integer exactly (checked via its exact text).
+            let exact_side = if a.exact.len() > 0 { a } else { b };
+            let float_side = if a.exact.len() > 0 { b } else { a };
+            match json_as_int(float_side) {
+                Some(v) => {
+                    return json_int_to_string(v) == exact_side.exact;
+                },
+                None => { return false; }
+            };
+        }
         return a.n == b.n && !json_is_nan(a.n);
     }
     if a.kind == JSON_STRING {
@@ -1805,7 +1985,7 @@ fn json_from_int_list(xs: &List<Int>) -> Json {
     var out = json_array();
     var i = 0;
     while i < xs.len() {
-        json_array_push(&mut out, json_number(toFloat(xs[i])));
+        json_array_push(&mut out, json_int(xs[i]));
         i = i + 1;
     }
     return out;
@@ -1819,17 +1999,10 @@ fn json_to_int_list(j: &Json) -> Option<List<Int> > {
     var out: List<Int> = [];
     var i = 0;
     while i < j.items.len() {
-        let item = &j.items[i];
-        if item.kind != JSON_NUMBER || json_is_nan(item.n)
-            || item.n < 0.0 - 9223372036854775808.0
-            || item.n >= 9223372036854775808.0 {
-            return Option::None;
-        }
-        let value = toInt(item.n);
-        if toFloat(value) != item.n {
-            return Option::None;
-        }
-        out.push(value);
+        match json_as_int(&j.items[i]) {
+            Some(value) => { out.push(value); },
+            None => { return Option::None; }
+        };
         i = i + 1;
     }
     return Option::Some(out);
@@ -2208,6 +2381,34 @@ fn json_patch_apply(doc: &Json, patch: &Json) -> Option<Json> {
 // and inside Int range (the serde_json as_i64 / Python int
 // check). None for non-numbers, fractions, NaN and overflow.
 fn json_as_int(j: &Json) -> Option<Int> {
+    if j.kind == JSON_NUMBER && j.exact.len() > 0 {
+        // Parse the exact digits with overflow rejection, so an
+        // integer above 2^53 inside Int range is exact and one
+        // outside Int range is None (never a rounded value).
+        var i = 0;
+        var negative = false;
+        if j.exact.byte_at(0) == 45 {
+            negative = true;
+            i = 1;
+        }
+        var value = 0;
+        while i < j.exact.len() {
+            let digit = j.exact.byte_at(i) - 48;
+            if negative {
+                if value < (0 - 9223372036854775807 - 1 + digit) / 10 {
+                    return Option::None;
+                }
+                value = value * 10 - digit;
+            } else {
+                if value > (9223372036854775807 - digit) / 10 {
+                    return Option::None;
+                }
+                value = value * 10 + digit;
+            }
+            i = i + 1;
+        }
+        return Option::Some(value);
+    }
     if j.kind != JSON_NUMBER || json_is_nan(j.n)
         || j.n < 0.0 - 9223372036854775808.0
         || j.n >= 9223372036854775808.0 {
@@ -2304,4 +2505,78 @@ fn json_ndjson_stringify(values: &List<Json>) -> String {
         i = i + 1;
     }
     return json_join_pieces(pieces);
+}
+
+// ---------- Checked serialisation (closure pass) ----------
+// json_stringify_checked is the spec-20.8 stringifyJson surface:
+// it rejects values JSON cannot represent instead of silently
+// altering them -- NaN/Infinity numbers (json_stringify emits
+// null, JavaScript-style) and strings/keys that are not valid
+// UTF-8. Duplicate keys cannot exist in a parsed document; a
+// hand-built object with duplicate keys is also rejected here.
+fn json_check_serializable(j: &Json, path: &String) -> String {
+    if j.kind == JSON_NUMBER {
+        if j.exact.len() == 0
+            && (json_is_nan(j.n)
+                || (j.n != 0.0 && j.n * 2.0 == j.n)) {
+            return path + ": number is NaN or Infinity";
+        }
+        return "";
+    }
+    if j.kind == JSON_STRING {
+        if !json_utf8_valid(&j.s) {
+            return path + ": string is not valid UTF-8";
+        }
+        return "";
+    }
+    if j.kind == JSON_ARRAY {
+        var i = 0;
+        while i < j.items.len() {
+            let err = json_check_serializable(&j.items[i],
+                &(path + "[" + json_int_to_string(i) + "]"));
+            if err.len() > 0 {
+                return err;
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+    if j.kind == JSON_OBJECT {
+        var i = 0;
+        while i < j.keys.len() {
+            if !json_utf8_valid(&j.keys[i]) {
+                return path + ": object key is not valid UTF-8";
+            }
+            var k = i + 1;
+            while k < j.keys.len() {
+                if j.keys[k] == j.keys[i] {
+                    return path + ": duplicate object key: "
+                        + j.keys[i];
+                }
+                k = k + 1;
+            }
+            let err = json_check_serializable(&j.items[i],
+                &(path + "." + j.keys[i]));
+            if err.len() > 0 {
+                return err;
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+    return "";
+}
+fn json_stringify_checked(j: &Json) -> Result<String, String> {
+    let err = json_check_serializable(j, &"$");
+    if err.len() > 0 {
+        return Result::Err(err);
+    }
+    return Result::Ok(json_stringify(j));
+}
+fn json_canonical_checked(j: &Json) -> Result<String, String> {
+    let err = json_check_serializable(j, &"$");
+    if err.len() > 0 {
+        return Result::Err(err);
+    }
+    return Result::Ok(json_canonical(j));
 }

@@ -502,9 +502,9 @@ REJECT = [
     ("while_let_moved_scrutinee",
      'fn main() -> Int { let o: Option<String> = Option::Some("x"); while let Some(s) = o { println(s); } return 0; }',
      "E201", "use of moved value `o`"),
-    ("borrowed_noncopy_payload",
-     'fn main() -> Int { let o: Option<String> = Option::Some("x"); if let Some(s) = &o { println(s); } return 0; }',
-     "E201", "cannot move `s` out of a borrowed scrutinee"),
+    ("borrowed_noncopy_move_out",
+     'fn take(s: String) -> Int { return s.len(); } fn main() -> Int { let o: Option<String> = Option::Some("x"); if let Some(s) = &o { return take(s); } return 0; }',
+     "E102", "type mismatch"),
 ]
 
 FMT_SRC = """

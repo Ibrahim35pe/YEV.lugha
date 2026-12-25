@@ -1,5 +1,21 @@
 // YEV standard library: math (written in YEV).
 //
+// Catalogued surface (spec ch20.4 yev.math; signatures there are
+// preliminary and YEV has no overloading, so Int forms keep the
+// plain name and Float forms take the _float suffix):
+//   abs/min/max/clamp/sign/pow          Int, plus *_float forms
+//   floor/ceil/round/trunc/sqrt/exp/ln/log10/sin/cos/tan/asin/
+//   acos/atan2/radians/degrees/lerp     *_float (round_float is
+//                                       round-half-to-even)
+//   random() / random_int(min, max)     OS-entropy, see below
+//   isFinite / isNaN                    math_is_finite / math_is_nan
+// Every catalogued function is pure and permission-free except
+// random/random_int (OS entropy syscall, no permission prompt);
+// domain errors follow IEEE-754 (NaN / +-Infinity results, never
+// an abort) and Int overflow saturates. Per-function effect,
+// errors, approximate cost and permissions are tabulated in
+// docs/closure-math.md.
+//
 // Overflow policy: Int arithmetic in YEV aborts on overflow, so every
 // function here that can overflow SATURATES to Int::MAX / Int::MIN
 // instead of crashing or wrapping. The one exception is a result that
@@ -278,9 +294,20 @@ fn abs_float(x: Float) -> Float {
     }
     return x;
 }
+fn math_is_neg_zero(x: Float) -> Bool {
+    return x == 0.0 && (1.0 / x) < 0.0;
+}
 fn min_float(a: Float, b: Float) -> Float {
     if math_is_nan(a) || math_is_nan(b) {
         return a + b;
+    }
+    if a == b {
+        // Signed zeros compare equal; the minimum is -0.0 if
+        // either operand is (Rust f64::min / IEEE minNum).
+        if math_is_neg_zero(a) || math_is_neg_zero(b) {
+            return copysign_float(0.0, 0.0 - 1.0);
+        }
+        return a;
     }
     if a < b {
         return a;
@@ -291,10 +318,32 @@ fn max_float(a: Float, b: Float) -> Float {
     if math_is_nan(a) || math_is_nan(b) {
         return a + b;
     }
+    if a == b {
+        if a == 0.0 && !(math_is_neg_zero(a)
+            && math_is_neg_zero(b)) {
+            return 0.0;
+        }
+        return a;
+    }
     if a > b {
         return a;
     }
     return b;
+}
+// Sign of a Float as -1.0 / 0.0 / 1.0 (Rust f64::signum shape,
+// catalogued sign(value) for Float): sign_float(-0.0) == -0.0,
+// sign_float(NaN) == NaN, infinities give +-1.0.
+fn sign_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if x > 0.0 {
+        return 1.0;
+    }
+    if x < 0.0 {
+        return 0.0 - 1.0;
+    }
+    return x;
 }
 fn clamp_float(x: Float, lo: Float, hi: Float) -> Float {
     if math_is_nan(x) || math_is_nan(lo) || math_is_nan(hi) {
@@ -305,6 +354,11 @@ fn clamp_float(x: Float, lo: Float, hi: Float) -> Float {
     if low > high {
         low = hi;
         high = lo;
+    }
+    if x >= low && x <= high {
+        // Inside the bounds x is returned unchanged, so
+        // clamp_float(-0.0, 0.0, 1.0) stays -0.0.
+        return x;
     }
     return min_float(max_float(x, low), high);
 }
@@ -677,7 +731,8 @@ fn math_digit_sum(n: Int) -> Int {
 // NaN and infinities pass through; |x| >= 2^63 is already integral
 // at Float precision and passes through unchanged.
 fn trunc_float(x: Float) -> Float {
-    if math_is_nan(x) {
+    if math_is_nan(x) || x == 0.0 {
+        // Preserve -0.0 (C trunc / IEEE roundToIntegral).
         return x;
     }
     if abs_float(x) >= 9223372036854775808.0 {
@@ -736,18 +791,27 @@ fn round_half_even_float(x: Float) -> Float {
     }
     let f = floor_float(x);
     let frac = x - f;
-    if frac < 0.5 {
-        return f;
-    }
+    var result = f;
     if frac > 0.5 {
-        return f + 1.0;
+        result = f + 1.0;
+    } else if frac == 0.5
+        && f / 2.0 != trunc_float(f / 2.0) {
+        // Exactly halfway: pick the even neighbour. f is integral
+        // and |f| < 2^52, so f / 2 is exact and its integrality
+        // is parity.
+        result = f + 1.0;
     }
-    // Exactly halfway: pick the even neighbour. f is integral and
-    // |f| < 2^52, so f / 2 is exact and its integrality is parity.
-    if f / 2.0 == trunc_float(f / 2.0) {
-        return f;
+    if result == 0.0 && x < 0.0 {
+        // round(-0.4) and round(-0.5) are -0.0, not +0.0.
+        return copysign_float(0.0, x);
     }
-    return f + 1.0;
+    return result;
+}
+// Catalogued round(value) for Float: round half to even, like
+// Python round() / IEEE roundToIntegralTiesToEven. NaN and
+// infinities pass through; |x| >= 2^52 is already integral.
+fn round_float(x: Float) -> Float {
+    return round_half_even_float(x);
 }
 // sqrt(a^2 + b^2) without intermediate overflow/underflow, like
 // Python math.hypot. hypot(inf, nan) is inf per IEEE/Python.
@@ -771,7 +835,25 @@ fn hypot_float(a: Float, b: Float) -> Float {
     let rb = bb / m;
     return m * sqrt_float(ra * ra + rb * rb);
 }
+// Linear interpolation. t outside [0, 1] extrapolates.
+// Endpoints are exact (lerp(a, b, 0) == a even for b = Infinity,
+// lerp(a, b, 1) == b), a == b returns a (including infinities),
+// and opposite-sign endpoints use the convex-combination form so
+// lerp(1e308, -1e308, 0.5) == 0 instead of overflowing b - a to
+// -Infinity (the C++ std::lerp guarantees). NaN propagates.
 fn lerp_float(a: Float, b: Float, t: Float) -> Float {
+    if math_is_nan(a) || math_is_nan(b) || math_is_nan(t) {
+        return a + b + t;
+    }
+    if t == 0.0 {
+        return a;
+    }
+    if t == 1.0 || a == b {
+        return b;
+    }
+    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+        return a * (1.0 - t) + b * t;
+    }
     return a + (b - a) * t;
 }
 const MATH_LN2: Float = 0.6931471805599453;
@@ -844,7 +926,11 @@ fn exp_float(x: Float) -> Float {
         sum = sum + term;
         i = i + 1;
     }
-    return sum * pow_float(2.0, k);
+    // Scale in two halves: a single 2^k underflows to 0 for
+    // k < -1074 before the multiplication, losing subnormal
+    // results (exp(-745) is the smallest subnormal, not 0).
+    let half = k / 2;
+    return sum * pow_float(2.0, half) * pow_float(2.0, k - half);
 }
 
 // ---------- Trigonometry / hyperbolic (auto-std wave) ----------
@@ -921,6 +1007,9 @@ fn sin_float(x: Float) -> Float {
     if math_is_nan(x) || x * 2.0 == x && x != 0.0 {
         return 0.0 / 0.0;
     }
+    if x == 0.0 {
+        return x;
+    }
     let (r, k) = math_reduce_pi2(x);
     if k == 0 {
         return math_sin_kernel(r);
@@ -959,7 +1048,7 @@ fn tan_float(x: Float) -> Float {
 // atan via three argument halvings atan(x) = 2*atan(x/(1+sqrt(1+x^2)))
 // then a Taylor series; exact at 0 and +-infinity (+-pi/2).
 fn atan_float(x: Float) -> Float {
-    if math_is_nan(x) {
+    if math_is_nan(x) || x == 0.0 {
         return x;
     }
     if x * 2.0 == x && x != 0.0 {
@@ -1040,11 +1129,18 @@ fn atan2_float(y: Float, x: Float) -> Float {
     if y < 0.0 {
         return 0.0 - MATH_PI_2;
     }
+    if math_is_neg_zero(x) {
+        // atan2(+-0.0, -0.0) == +-pi, not +-0.0.
+        return copysign_float(MATH_PI, y);
+    }
     return copysign_float(0.0, y);
 }
 fn asin_float(x: Float) -> Float {
     if math_is_nan(x) || x > 1.0 || x < 0.0 - 1.0 {
         return 0.0 / 0.0;
+    }
+    if x == 0.0 {
+        return x;
     }
     return atan2_float(x, sqrt_float((1.0 - x) * (1.0 + x)));
 }
@@ -1055,7 +1151,7 @@ fn acos_float(x: Float) -> Float {
     return atan2_float(sqrt_float((1.0 - x) * (1.0 + x)), x);
 }
 fn sinh_float(x: Float) -> Float {
-    if math_is_nan(x) {
+    if math_is_nan(x) || x == 0.0 {
         return x;
     }
     if x < 0.0 {
@@ -1079,7 +1175,7 @@ fn cosh_float(x: Float) -> Float {
     return (e + 1.0 / e) / 2.0;
 }
 fn tanh_float(x: Float) -> Float {
-    if math_is_nan(x) {
+    if math_is_nan(x) || x == 0.0 {
         return x;
     }
     if x > 20.0 {
@@ -1096,7 +1192,7 @@ fn tanh_float(x: Float) -> Float {
 }
 // exp(x) - 1 without cancellation for small |x|.
 fn expm1_float(x: Float) -> Float {
-    if math_is_nan(x) {
+    if math_is_nan(x) || x == 0.0 {
         return x;
     }
     if x > 0.5 || x < 0.0 - 0.5 {
@@ -1488,4 +1584,123 @@ fn erfc_float(x: Float) -> Float {
         return 1.0;
     }
     return math_erfc_positive(x);
+}
+
+// ---------- Catalogued random() / randomInt(min, max) ----------
+// Zero-argument random surface from spec ch20.4. There is no
+// hidden global generator state in YEV, so each call draws fresh
+// bytes from the operating-system CSPRNG (the os_random builtin,
+// getrandom(2) on Linux/Android). Effect: one OS entropy syscall
+// per draw (rejection sampling may repeat it); no permission
+// prompt. Cost is a syscall, not a few arithmetic ops -- for
+// bulk or reproducible sequences use the seeded generator in
+// std/random.yev (rng_new / rng_float01 / rng_range), whose
+// xorshift64 sequence is deterministic per seed. Errors: if the
+// OS cannot supply entropy there is deliberately NO weaker
+// fallback (no time seeding); random() returns NaN and
+// random_int returns None, so failure is visible to the caller.
+fn math_os_u64() -> Option<Int> {
+    let raw = os_random(8);
+    if raw.len() != 8 {
+        return Option::None;
+    }
+    var x = 0;
+    var i = 0;
+    while i < 8 {
+        x = (x << 8) | raw.byte_at(i);
+        i = i + 1;
+    }
+    return Option::Some(x);
+}
+// Uniform Float in [0.0, 1.0) with 53 bits of randomness, like
+// Python random.random(). NaN only if OS entropy is unavailable.
+fn random() -> Float {
+    match math_os_u64() {
+        Some(v) => {
+            let top53 = (v >> 11) & 9007199254740991;
+            return toFloat(top53) / 9007199254740992.0;
+        },
+        None => { return 0.0 / 0.0; }
+    };
+}
+// Wrapping 64-bit pattern arithmetic (same construction as
+// std/random.yev) so widths that overflow Int stay exact.
+fn math_wrap_add(a: Int, b: Int) -> Int {
+    var x = a;
+    var y = b;
+    while y != 0 {
+        let carry = (x & y) << 1;
+        x = x ^ y;
+        y = carry;
+    }
+    return x;
+}
+fn math_wrap_sub(a: Int, b: Int) -> Int {
+    return math_wrap_add(a, math_wrap_add(0 - 1 ^ b, 1));
+}
+fn math_ult(a: Int, b: Int) -> Bool {
+    return (a ^ MATH_INT_MIN) < (b ^ MATH_INT_MIN);
+}
+fn math_umod(a: Int, m: Int) -> Int {
+    var rem = 0;
+    var i = 63;
+    while i >= 0 {
+        rem = (rem << 1) | ((a >> i) & 1);
+        if !math_ult(rem, m) {
+            rem = math_wrap_sub(rem, m);
+        }
+        i = i - 1;
+    }
+    return rem;
+}
+// Uniform offset in [0, width) for a non-zero unsigned 64-bit
+// width pattern, by rejection sampling: unbiased, no modulo
+// bias. None only if OS entropy is unavailable.
+fn math_random_offset(width: Int) -> Option<Int> {
+    let top_mod = math_umod(0 - 1, width);
+    var mod64 = math_wrap_add(top_mod, 1);
+    if mod64 == width {
+        mod64 = 0;
+    }
+    if mod64 == 0 {
+        match math_os_u64() {
+            Some(v) => { return Option::Some(math_umod(v, width)); },
+            None => { return Option::None; }
+        };
+    }
+    let limit = math_wrap_sub(0, mod64);
+    var draw = 0;
+    var have = false;
+    while !have {
+        match math_os_u64() {
+            Some(v) => {
+                draw = v;
+                have = math_ult(draw, limit);
+            },
+            None => { return Option::None; }
+        };
+    }
+    return Option::Some(math_umod(draw, width));
+}
+// Catalogued randomInt(min, max): uniform Int in [min, max],
+// BOTH endpoints inclusive (Python random.randint semantics).
+// Inverted bounds are swapped, as in clamp. The full Int range
+// works. None only if OS entropy is unavailable.
+fn random_int(min: Int, max: Int) -> Option<Int> {
+    var lo = min;
+    var hi = max;
+    if lo > hi {
+        lo = max;
+        hi = min;
+    }
+    if lo == MATH_INT_MIN && hi == MATH_INT_MAX {
+        return math_os_u64();
+    }
+    let width = math_wrap_add(math_wrap_sub(hi, lo), 1);
+    match math_random_offset(width) {
+        Some(offset) => {
+            return Option::Some(math_wrap_add(lo, offset));
+        },
+        None => { return Option::None; }
+    };
 }

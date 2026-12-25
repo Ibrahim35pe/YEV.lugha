@@ -882,7 +882,7 @@ fn main() -> Int {
               &"$1,234.56");
     check_str(&mut c, &"currency ar",
               loc_format_currency(&"ar", 123456, &"ج.م"),
-              &"١٬٢٣٤٫٥٦ ج.م");
+              &"١٬٢٣٤٫٥٦ ج.م");
     check_str(&mut c, &"digits fa",
               loc_digits(&"fa", &"123"), &"۱۲۳");
     check_str(&mut c, &"digits to ascii",

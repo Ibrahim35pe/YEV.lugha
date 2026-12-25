@@ -1,0 +1,2628 @@
+// YEV standard library: yev.time (specification chapter 20.5),
+// written in YEV on top of std/datetime.yev (UTC civil calendar)
+// and std/tzdata.yev (the full embedded IANA database).
+//
+// The chapter's ten types and eight functions, and how they map:
+//   Instant        wall-clock instant (epoch milliseconds)
+//   MonotonicInstant  monotonic reading; only differences mean
+//                  anything. A different type from Instant, so wall
+//                  and monotonic time cannot be mixed by accident
+//                  (the chapter: "separate wall clock from the
+//                  monotonic clock").
+//   LocalDate      calendar date with no zone
+//   LocalTime      time of day with no zone
+//   DateTime       UTC civil date/time (std/datetime.yev); a
+//                  date/time in an explicit zone is
+//                  ZonedDateTime, which always carries its zone,
+//                  offset and abbreviation ("state the time zone
+//                  explicitly").
+//   Duration       exact signed millisecond span
+//   Period         calendar span (years/months/days)
+//   TimeZone       UTC, a fixed offset, an IANA zone from the
+//                  embedded database, or a POSIX TZ rule
+//   Clock          system wall/monotonic, fixed, or offset clock
+//                  (injectable, so time-dependent code is testable)
+//   Timer          monotonic countdown
+//   Stopwatch      monotonic elapsed measurement with laps
+//   now()          -> time_now() / clock_now()
+//   monotonicNow() -> time_monotonic_now()
+//   parseDate(text, format)   -> time_parse_date /
+//                                time_parse_datetime (pattern)
+//   formatDate(date, locale)  -> time_format_date /
+//                                time_format_datetime (locale)
+//   add(duration, to)         -> time_instant_add, zoned_add_*
+//   between(start, end)       -> time_between, period_between
+//   sleep(duration)           -> time_sleep (monotonic deadline)
+//   timeout(duration, operation) -> time_timeout
+//
+// Time model: POSIX time. Every day is 86400 seconds; there are no
+// leap seconds (like Python zoneinfo and java.time). Resolution is
+// one millisecond everywhere, matching the runtime clocks.
+// Calendar: proleptic Gregorian (ISO 8601), including year 0 and
+// negative years in arithmetic; text formats use 4-digit years
+// 0000..9999 unless stated otherwise.
+//
+// Effects, errors, cost, permissions (chapter 20 preamble), per
+// function group:
+// - Pure arithmetic/conversion/formatting/parsing: no effect, no
+//   permission, O(1) except zone lookup (below) and pattern
+//   formatting/parsing O(text length). Invalid input is reported
+//   as Option::None (constructors, parsers, checked arithmetic);
+//   nothing here panics on bad input and nothing silently
+//   normalises an invalid date.
+// - Zone offset lookup: parses the zone's embedded record
+//   (O(transitions) to parse, then binary search); no file or
+//   network access, no permission. The database is embedded
+//   (std/tzdata.yev), never read from the host, so results are
+//   identical on every device. Updating it is a library release,
+//   exactly like a tzdata package update.
+// - time_now / time_monotonic_now / clock reads: read the OS
+//   clock (CLOCK_REALTIME / CLOCK_MONOTONIC), no permission.
+//   Wall time can jump when the device clock is set; monotonic
+//   time never jumps and is the only basis for deadlines,
+//   timers and stopwatches here.
+// - time_sleep / timer_wait: block the calling thread until a
+//   monotonic deadline; no permission. A negative duration
+//   returns immediately. Signal interruption does not shorten
+//   the sleep (the runtime resumes with the remaining span).
+// - time_timeout: runs the operation on a spawned thread and
+//   waits up to the duration (monotonic). On timeout it returns
+//   None; the operation is NOT cancelled (YEV has no forced
+//   thread cancellation) and keeps running detached, its result
+//   discarded. Cost: one thread spawn.
+// - time_zone_local: reads the TZ environment variable and, on
+//   Linux, /etc/timezone; no other file access. Falls back to
+//   UTC when neither names a known zone (documented, never a
+//   guessed offset).
+//
+// Overflow: Duration/Instant arithmetic that would overflow Int
+// is checked and returns Option::None in the *_checked forms;
+// the plain constructors saturate at the Int limits instead of
+// wrapping. Period arithmetic on dates clamps the day to the
+// target month (Jan 31 + 1 month = Feb 28/29), the java.time /
+// dateutil convention.
+
+import "datetime.yev";
+
+import "tzdata.yev";
+
+// ---------------- Types ----------------
+
+struct Instant {
+    epoch_ms: Int,
+}
+
+struct MonotonicInstant {
+    monotonic_ms: Int,
+}
+
+struct LocalDate {
+    year: Int,
+    month: Int,
+    day: Int,
+}
+
+struct LocalTime {
+    hour: Int,
+    minute: Int,
+    second: Int,
+    millisecond: Int,
+}
+
+struct Duration {
+    milliseconds: Int,
+}
+
+struct Period {
+    years: Int,
+    months: Int,
+    days: Int,
+}
+
+// kind: 0 = UTC, 1 = fixed offset, 2 = IANA name, 3 = POSIX rule.
+struct TimeZone {
+    kind: Int,
+    name: String,
+    fixed_offset_seconds: Int,
+    posix: String,
+}
+
+struct TzOffsetInfo {
+    offset_seconds: Int,
+    abbrev: String,
+    is_dst: Bool,
+}
+
+// A date/time in an explicit zone. `local` is the wall reading in
+// the zone; epoch_ms is the instant; offset/abbrev/is_dst are the
+// zone rules in force at that instant.
+struct ZonedDateTime {
+    local: DateTime,
+    zone: TimeZone,
+    offset_seconds: Int,
+    abbrev: String,
+    is_dst: Bool,
+    epoch_ms: Int,
+}
+
+// kind: 0 = system, 1 = fixed at fixed_epoch_ms, 2 = system wall
+// time shifted by offset_ms.
+struct Clock {
+    kind: Int,
+    fixed_epoch_ms: Int,
+    offset_ms: Int,
+}
+
+struct Timer {
+    deadline_monotonic_ms: Int,
+    duration_ms: Int,
+}
+
+struct Stopwatch {
+    started_monotonic_ms: Int,
+    accumulated_ms: Int,
+    lap_started_monotonic_ms: Int,
+    running: Bool,
+}
+
+// ---------------- Small helpers ----------------
+
+fn time_int_max() -> Int {
+    return 9223372036854775807;
+}
+
+fn time_int_min() -> Int {
+    return 0 - 9223372036854775807 - 1;
+}
+
+// Checked a + b; None on overflow.
+fn time_checked_add(a: Int, b: Int) -> Option<Int> {
+    if b > 0 && a > time_int_max() - b {
+        return Option::None;
+    }
+    if b < 0 && a < time_int_min() - b {
+        return Option::None;
+    }
+    return Option::Some(a + b);
+}
+
+fn time_checked_mul(a: Int, b: Int) -> Option<Int> {
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    // Division bounds first: the product itself may overflow,
+    // and YEV traps on integer overflow.
+    if a > 0 && b > 0 && a > time_int_max() / b {
+        return Option::None;
+    }
+    if a > 0 && b < 0 && b < time_int_min() / a {
+        return Option::None;
+    }
+    if a < 0 && b > 0 && a < time_int_min() / b {
+        return Option::None;
+    }
+    if a < 0 && b < 0 && a < time_int_max() / b {
+        return Option::None;
+    }
+    return Option::Some(a * b);
+}
+
+fn time_saturating_mul(a: Int, b: Int) -> Int {
+    match time_checked_mul(a, b) {
+        Some(v) => {
+            return v;
+        },
+        None => {
+            if a < 0 == (b < 0) {
+                return time_int_max();
+            }
+            return time_int_min();
+        },
+    };
+}
+
+// ---------------- Duration ----------------
+
+fn duration_zero() -> Duration {
+    return Duration { milliseconds: 0 };
+}
+
+fn duration_of_ms(ms: Int) -> Duration {
+    return Duration { milliseconds: ms };
+}
+
+fn duration_of_seconds(seconds: Int) -> Duration {
+    return Duration { milliseconds: time_saturating_mul(seconds, 1000) };
+}
+
+fn duration_of_minutes(minutes: Int) -> Duration {
+    return Duration { milliseconds: time_saturating_mul(minutes, 60000) };
+}
+
+fn duration_of_hours(hours: Int) -> Duration {
+    return Duration { milliseconds: time_saturating_mul(hours, 3600000) };
+}
+
+fn duration_of_days(days: Int) -> Duration {
+    return Duration { milliseconds: time_saturating_mul(days, 86400000) };
+}
+
+fn duration_of_weeks(weeks: Int) -> Duration {
+    return Duration { milliseconds: time_saturating_mul(weeks, 604800000) };
+}
+
+fn duration_of_seconds_checked(seconds: Int) -> Option<Duration> {
+    match time_checked_mul(seconds, 1000) {
+        Some(v) => {
+            return Option::Some(Duration { milliseconds: v });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn duration_to_ms(d: &Duration) -> Int {
+    return d.milliseconds;
+}
+
+// Whole units, truncated toward zero (java.time convention).
+fn duration_to_seconds(d: &Duration) -> Int {
+    return d.milliseconds / 1000;
+}
+
+fn duration_to_minutes(d: &Duration) -> Int {
+    return d.milliseconds / 60000;
+}
+
+fn duration_to_hours(d: &Duration) -> Int {
+    return d.milliseconds / 3600000;
+}
+
+fn duration_to_days(d: &Duration) -> Int {
+    return d.milliseconds / 86400000;
+}
+
+fn duration_is_zero(d: &Duration) -> Bool {
+    return d.milliseconds == 0;
+}
+
+fn duration_is_negative(d: &Duration) -> Bool {
+    return d.milliseconds < 0;
+}
+
+fn duration_is_positive(d: &Duration) -> Bool {
+    return d.milliseconds > 0;
+}
+
+fn duration_compare(a: &Duration, b: &Duration) -> Int {
+    if a.milliseconds < b.milliseconds {
+        return 0 - 1;
+    }
+    if a.milliseconds > b.milliseconds {
+        return 1;
+    }
+    return 0;
+}
+
+fn duration_add_checked(a: &Duration, b: &Duration) -> Option<Duration> {
+    match time_checked_add(a.milliseconds, b.milliseconds) {
+        Some(v) => {
+            return Option::Some(Duration { milliseconds: v });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn duration_sub_checked(a: &Duration, b: &Duration) -> Option<Duration> {
+    match time_checked_add(a.milliseconds, 0 - b.milliseconds) {
+        Some(v) => {
+            if b.milliseconds == time_int_min() {
+                return Option::None;
+            }
+            return Option::Some(Duration { milliseconds: v });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn duration_neg_checked(d: &Duration) -> Option<Duration> {
+    if d.milliseconds == time_int_min() {
+        return Option::None;
+    }
+    return Option::Some(Duration { milliseconds: 0 - d.milliseconds });
+}
+
+fn duration_abs_checked(d: &Duration) -> Option<Duration> {
+    if d.milliseconds >= 0 {
+        return Option::Some(duration_of_ms(d.milliseconds));
+    }
+    return duration_neg_checked(d);
+}
+
+fn duration_mul_checked(d: &Duration, factor: Int) -> Option<Duration> {
+    match time_checked_mul(d.milliseconds, factor) {
+        Some(v) => {
+            return Option::Some(Duration { milliseconds: v });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// Division by zero is None; truncation toward zero otherwise.
+fn duration_div_checked(d: &Duration, divisor: Int) -> Option<Duration> {
+    if divisor == 0 {
+        return Option::None;
+    }
+    if d.milliseconds == time_int_min() && divisor == 0 - 1 {
+        return Option::None;
+    }
+    return Option::Some(Duration { milliseconds: d.milliseconds / divisor });
+}
+
+// ISO 8601 duration text ("P1DT2H3M4.500S"); see datetime.yev.
+fn duration_format_iso(d: &Duration) -> String {
+    return dt_format_duration_ms(d.milliseconds);
+}
+
+fn duration_parse_iso(s: &String) -> Option<Duration> {
+    match dt_parse_duration_ms(s) {
+        Some(v) => {
+            return Option::Some(Duration { milliseconds: v });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// ---------------- Period ----------------
+
+fn period_of(years: Int, months: Int, days: Int) -> Period {
+    return Period { years: years, months: months, days: days };
+}
+
+fn period_zero() -> Period {
+    return period_of(0, 0, 0);
+}
+
+fn period_is_zero(p: &Period) -> Bool {
+    return p.years == 0 && p.months == 0 && p.days == 0;
+}
+
+fn period_is_negative(p: &Period) -> Bool {
+    return p.years < 0 || p.months < 0 || p.days < 0;
+}
+
+// Fold months into years (sign-aware); days are left alone
+// because a month has no fixed day count.
+fn period_normalized(p: &Period) -> Period {
+    let total_months = p.years * 12 + p.months;
+    return Period { years: total_months / 12, months: total_months % 12, days: p.days };
+}
+
+fn period_negated(p: &Period) -> Period {
+    return period_of(0 - p.years, 0 - p.months, 0 - p.days);
+}
+
+fn period_plus(a: &Period, b: &Period) -> Period {
+    return period_of(a.years + b.years, a.months + b.months, a.days + b.days);
+}
+
+fn period_minus(a: &Period, b: &Period) -> Period {
+    return period_of(a.years - b.years, a.months - b.months, a.days - b.days);
+}
+
+fn period_multiplied_by(p: &Period, factor: Int) -> Period {
+    return period_of(p.years * factor, p.months * factor, p.days * factor);
+}
+
+// ISO 8601 period text: "P1Y2M3D", "P2W" parses to 14 days,
+// "PT0S" is not a period (that is a Duration). Zero is "P0D".
+fn period_format_iso(p: &Period) -> String {
+    if period_is_zero(p) {
+        return "P0D";
+    }
+    var out = "P";
+    if p.years != 0 {
+        out += to_string(p.years) + "Y";
+    }
+    if p.months != 0 {
+        out += to_string(p.months) + "M";
+    }
+    if p.days != 0 {
+        out += to_string(p.days) + "D";
+    }
+    return out;
+}
+
+fn period_parse_iso(s: &String) -> Option<Period> {
+    var pos = 0;
+    var sign = 1;
+    if pos < s.len() && (s.byte_at(pos) == 43 || s.byte_at(pos) == 45) {
+        if s.byte_at(pos) == 45 {
+            sign = 0 - 1;
+        }
+        pos = pos + 1;
+    }
+    if pos >= s.len() || s.byte_at(pos) != 80 {
+        return Option::None;
+    }
+    pos = pos + 1;
+    var years = 0;
+    var months = 0;
+    var days = 0;
+    var any = false;
+    var last_rank = 0;
+    while pos < s.len() {
+        var value = 0;
+        var digits = 0;
+        var component_sign = sign;
+        if s.byte_at(pos) == 45 {
+            component_sign = 0 - component_sign;
+            pos = pos + 1;
+        } else if s.byte_at(pos) == 43 {
+            pos = pos + 1;
+        }
+        while pos < s.len() && s.byte_at(pos) >= 48 && s.byte_at(pos) <= 57 {
+            if value > 100000000 {
+                return Option::None;
+            }
+            value = value * 10 + (s.byte_at(pos) - 48);
+            digits = digits + 1;
+            pos = pos + 1;
+        }
+        if digits == 0 || pos >= s.len() {
+            return Option::None;
+        }
+        let unit = s.byte_at(pos);
+        pos = pos + 1;
+        var rank = 0;
+        if unit == 89 {
+            rank = 1;
+            years = component_sign * value;
+        } else if unit == 77 {
+            rank = 2;
+            months = component_sign * value;
+        } else if unit == 87 {
+            rank = 3;
+            days = component_sign * value * 7;
+        } else if unit == 68 {
+            rank = 4;
+            days = component_sign * value;
+        } else {
+            return Option::None;
+        }
+        if rank <= last_rank {
+            return Option::None;
+        }
+        // Weeks must stand alone (ISO 8601 / java.time).
+        if unit == 87 && (any || pos != s.len()) {
+            return Option::None;
+        }
+        last_rank = rank;
+        any = true;
+    }
+    if !any {
+        return Option::None;
+    }
+    return Option::Some(period_of(years, months, days));
+}
+
+// ---------------- Instant / monotonic ----------------
+
+// Wall-clock now (CLOCK_REALTIME). Can jump if the device clock
+// is adjusted; use monotonic time for measuring spans.
+fn time_now() -> Instant {
+    return Instant { epoch_ms: time_ms() };
+}
+
+fn instant_from_epoch_ms(ms: Int) -> Instant {
+    return Instant { epoch_ms: ms };
+}
+
+fn instant_from_epoch_seconds(seconds: Int) -> Instant {
+    return Instant { epoch_ms: time_saturating_mul(seconds, 1000) };
+}
+
+fn instant_epoch_ms(i: &Instant) -> Int {
+    return i.epoch_ms;
+}
+
+fn instant_epoch_seconds(i: &Instant) -> Int {
+    return dt_floor_div(i.epoch_ms, 1000);
+}
+
+fn instant_to_utc(i: &Instant) -> DateTime {
+    return dt_from_unix_ms(i.epoch_ms);
+}
+
+fn instant_from_utc(dt: &DateTime) -> Instant {
+    return Instant { epoch_ms: dt_to_unix_ms(dt) };
+}
+
+fn instant_compare(a: &Instant, b: &Instant) -> Int {
+    if a.epoch_ms < b.epoch_ms {
+        return 0 - 1;
+    }
+    if a.epoch_ms > b.epoch_ms {
+        return 1;
+    }
+    return 0;
+}
+
+fn instant_equal(a: &Instant, b: &Instant) -> Bool {
+    return a.epoch_ms == b.epoch_ms;
+}
+
+fn instant_min(a: &Instant, b: &Instant) -> Instant {
+    if a.epoch_ms <= b.epoch_ms {
+        return instant_from_epoch_ms(a.epoch_ms);
+    }
+    return instant_from_epoch_ms(b.epoch_ms);
+}
+
+fn instant_max(a: &Instant, b: &Instant) -> Instant {
+    if a.epoch_ms >= b.epoch_ms {
+        return instant_from_epoch_ms(a.epoch_ms);
+    }
+    return instant_from_epoch_ms(b.epoch_ms);
+}
+
+// add(duration, to) for instants; None on overflow.
+fn time_instant_add(i: &Instant, d: &Duration) -> Option<Instant> {
+    match time_checked_add(i.epoch_ms, d.milliseconds) {
+        Some(v) => {
+            return Option::Some(Instant { epoch_ms: v });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn time_instant_sub(i: &Instant, d: &Duration) -> Option<Instant> {
+    if d.milliseconds == time_int_min() {
+        return Option::None;
+    }
+    return time_instant_add(i, &duration_of_ms(0 - d.milliseconds));
+}
+
+// between(start, end): signed span end - start.
+fn time_between(start: &Instant, end: &Instant) -> Duration {
+    return Duration { milliseconds: end.epoch_ms - start.epoch_ms };
+}
+
+// ISO 8601 in UTC with explicit Z: "2026-12-25T22:00:00.000Z".
+fn instant_format_iso(i: &Instant) -> String {
+    return dt_format_iso(&instant_to_utc(i));
+}
+
+// Parse an ISO 8601 instant. The zone designator is REQUIRED
+// (Z or an explicit offset): a bare local date/time is not an
+// instant, and guessing a zone is exactly what the chapter
+// forbids. Use time_parse_datetime / zoned_from_local for local
+// readings.
+fn instant_parse_iso(s: &String) -> Option<Instant> {
+    var has_zone = false;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 90 || b == 122 {
+            has_zone = true;
+        }
+        if i > 10 && (b == 43 || b == 45) {
+            has_zone = true;
+        }
+        i = i + 1;
+    }
+    if !has_zone {
+        return Option::None;
+    }
+    match dt_parse_iso(s) {
+        Some(dt) => {
+            return Option::Some(instant_from_utc(&dt));
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// Monotonic now (CLOCK_MONOTONIC): never jumps, arbitrary
+// origin, only differences are meaningful.
+fn time_monotonic_now() -> MonotonicInstant {
+    return MonotonicInstant { monotonic_ms: monotonic_ms() };
+}
+
+fn monotonic_from_ms(ms: Int) -> MonotonicInstant {
+    return MonotonicInstant { monotonic_ms: ms };
+}
+
+fn monotonic_elapsed_since(start: &MonotonicInstant, end: &MonotonicInstant) -> Duration {
+    return Duration { milliseconds: end.monotonic_ms - start.monotonic_ms };
+}
+
+fn monotonic_add(m: &MonotonicInstant, d: &Duration) -> MonotonicInstant {
+    return MonotonicInstant { monotonic_ms: m.monotonic_ms + d.milliseconds };
+}
+
+fn monotonic_compare(a: &MonotonicInstant, b: &MonotonicInstant) -> Int {
+    if a.monotonic_ms < b.monotonic_ms {
+        return 0 - 1;
+    }
+    if a.monotonic_ms > b.monotonic_ms {
+        return 1;
+    }
+    return 0;
+}
+
+fn monotonic_deadline_passed(deadline: &MonotonicInstant) -> Bool {
+    return monotonic_ms() >= deadline.monotonic_ms;
+}
+
+fn monotonic_remaining(deadline: &MonotonicInstant) -> Duration {
+    let left = deadline.monotonic_ms - monotonic_ms();
+    if left < 0 {
+        return duration_zero();
+    }
+    return duration_of_ms(left);
+}
+
+// ---------------- LocalDate / LocalTime ----------------
+
+fn local_date_is_valid(year: Int, month: Int, day: Int) -> Bool {
+    if month < 1 || month > 12 {
+        return false;
+    }
+    return day >= 1 && day <= dt_days_in_month(year, month);
+}
+
+fn local_date(year: Int, month: Int, day: Int) -> Option<LocalDate> {
+    if !local_date_is_valid(year, month, day) {
+        return Option::None;
+    }
+    return Option::Some(LocalDate { year: year, month: month, day: day });
+}
+
+fn local_date_from_datetime(dt: &DateTime) -> LocalDate {
+    return LocalDate { year: dt.year, month: dt.month, day: dt.day };
+}
+
+fn local_date_at_start_of_day(d: &LocalDate) -> DateTime {
+    return DateTime { year: d.year, month: d.month, day: d.day, hour: 0, minute: 0, second: 0, millisecond: 0 };
+}
+
+fn local_date_at_time(d: &LocalDate, t: &LocalTime) -> DateTime {
+    return DateTime { year: d.year, month: d.month, day: d.day, hour: t.hour, minute: t.minute, second: t.second, millisecond: t.millisecond };
+}
+
+fn local_date_format_iso(d: &LocalDate) -> String {
+    return dt_format_date(&local_date_at_start_of_day(d));
+}
+
+fn local_date_parse_iso(s: &String) -> Option<LocalDate> {
+    match dt_parse_date(s) {
+        Some(dt) => {
+            return Option::Some(local_date_from_datetime(&dt));
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn local_date_add_days(d: &LocalDate, days: Int) -> LocalDate {
+    return local_date_from_datetime(&dt_add_days(&local_date_at_start_of_day(d), days));
+}
+
+fn local_date_add_months(d: &LocalDate, months: Int) -> LocalDate {
+    return local_date_from_datetime(&dt_add_months(&local_date_at_start_of_day(d), months));
+}
+
+fn local_date_add_years(d: &LocalDate, years: Int) -> LocalDate {
+    return local_date_add_months(d, years * 12);
+}
+
+fn local_date_add_period(d: &LocalDate, p: &Period) -> LocalDate {
+    let after_months = local_date_add_months(d, p.years * 12 + p.months);
+    return local_date_add_days(&after_months, p.days);
+}
+
+fn local_date_days_between(a: &LocalDate, b: &LocalDate) -> Int {
+    return dt_days_between(&local_date_at_start_of_day(a), &local_date_at_start_of_day(b));
+}
+
+fn local_date_compare(a: &LocalDate, b: &LocalDate) -> Int {
+    let diff = local_date_days_between(b, a);
+    if diff < 0 {
+        return 0 - 1;
+    }
+    if diff > 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// 0 = Sunday .. 6 = Saturday.
+fn local_date_day_of_week(d: &LocalDate) -> Int {
+    return dt_day_of_week(&local_date_at_start_of_day(d));
+}
+
+fn local_date_day_of_year(d: &LocalDate) -> Int {
+    return dt_day_of_year(&local_date_at_start_of_day(d));
+}
+
+fn local_date_is_leap_year(d: &LocalDate) -> Bool {
+    return dt_is_leap(d.year);
+}
+
+fn local_date_length_of_month(d: &LocalDate) -> Int {
+    return dt_days_in_month(d.year, d.month);
+}
+
+// Period between two dates, java.time Period.between semantics:
+// whole months first (day clamped), then remaining days; the
+// sign of every component follows the direction.
+fn period_between(start: &LocalDate, end: &LocalDate) -> Period {
+    var total_months = end.year * 12 + end.month - 1 - (start.year * 12 + start.month - 1);
+    var days = end.day - start.day;
+    if total_months > 0 && days < 0 {
+        total_months = total_months - 1;
+        let anchor = local_date_add_months(start, total_months);
+        days = local_date_days_between(&anchor, end);
+    } else if total_months < 0 && days > 0 {
+        total_months = total_months + 1;
+        days = days - dt_days_in_month(end.year, end.month);
+    }
+    return Period { years: total_months / 12, months: total_months % 12, days: days };
+}
+
+fn local_time_is_valid(hour: Int, minute: Int, second: Int, millisecond: Int) -> Bool {
+    return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59 && millisecond >= 0 && millisecond <= 999;
+}
+
+fn local_time(hour: Int, minute: Int, second: Int, millisecond: Int) -> Option<LocalTime> {
+    if !local_time_is_valid(hour, minute, second, millisecond) {
+        return Option::None;
+    }
+    return Option::Some(LocalTime { hour: hour, minute: minute, second: second, millisecond: millisecond });
+}
+
+fn local_time_midnight() -> LocalTime {
+    return LocalTime { hour: 0, minute: 0, second: 0, millisecond: 0 };
+}
+
+fn local_time_from_datetime(dt: &DateTime) -> LocalTime {
+    return LocalTime { hour: dt.hour, minute: dt.minute, second: dt.second, millisecond: dt.millisecond };
+}
+
+fn local_time_to_ms_of_day(t: &LocalTime) -> Int {
+    return t.hour * 3600000 + t.minute * 60000 + t.second * 1000 + t.millisecond;
+}
+
+// Wraps into 0..86399999.
+fn local_time_from_ms_of_day(ms: Int) -> LocalTime {
+    let wrapped = dt_floor_mod(ms, 86400000);
+    return LocalTime { hour: wrapped / 3600000, minute: wrapped % 3600000 / 60000, second: wrapped % 60000 / 1000, millisecond: wrapped % 1000 };
+}
+
+fn local_time_format_iso(t: &LocalTime) -> String {
+    var out = dt_pad(t.hour, 2) + ":" + dt_pad(t.minute, 2) + ":" + dt_pad(t.second, 2);
+    if t.millisecond != 0 {
+        out += "." + dt_pad(t.millisecond, 3);
+    }
+    return out;
+}
+
+// "HH:MM", "HH:MM:SS" or "HH:MM:SS.fff" (fraction truncated to
+// milliseconds). Hour 24 and leap second 60 are rejected.
+fn local_time_parse_iso(s: &String) -> Option<LocalTime> {
+    let (hour, ok_h) = dt_read_fixed(s, 0, 2);
+    if !ok_h || s.len() < 5 || s.byte_at(2) != 58 {
+        return Option::None;
+    }
+    let (minute, ok_m) = dt_read_fixed(s, 3, 2);
+    if !ok_m {
+        return Option::None;
+    }
+    var second = 0;
+    var millisecond = 0;
+    var pos = 5;
+    if pos < s.len() {
+        if s.byte_at(pos) != 58 {
+            return Option::None;
+        }
+        pos = pos + 1;
+        let (sec, ok_s) = dt_read_fixed(s, pos, 2);
+        if !ok_s {
+            return Option::None;
+        }
+        second = sec;
+        pos = pos + 2;
+        if pos < s.len() && s.byte_at(pos) == 46 {
+            pos = pos + 1;
+            var digits = 0;
+            var frac = 0;
+            while pos < s.len() && s.byte_at(pos) >= 48 && s.byte_at(pos) <= 57 {
+                if digits < 3 {
+                    frac = frac * 10 + (s.byte_at(pos) - 48);
+                }
+                digits = digits + 1;
+                pos = pos + 1;
+            }
+            if digits == 0 {
+                return Option::None;
+            }
+            while digits < 3 {
+                frac = frac * 10;
+                digits = digits + 1;
+            }
+            millisecond = frac;
+        }
+    }
+    if pos != s.len() {
+        return Option::None;
+    }
+    return local_time(hour, minute, second, millisecond);
+}
+
+fn local_time_compare(a: &LocalTime, b: &LocalTime) -> Int {
+    let diff = local_time_to_ms_of_day(a) - local_time_to_ms_of_day(b);
+    if diff < 0 {
+        return 0 - 1;
+    }
+    if diff > 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// Add a duration, wrapping around midnight; the second result
+// is the whole-day carry (may be negative).
+fn local_time_add_duration(t: &LocalTime, d: &Duration) -> (LocalTime, Int) {
+    let total = local_time_to_ms_of_day(t) + d.milliseconds;
+    let carry = dt_floor_div(total, 86400000);
+    return (local_time_from_ms_of_day(total), carry);
+}
+
+fn local_time_between(a: &LocalTime, b: &LocalTime) -> Duration {
+    return duration_of_ms(local_time_to_ms_of_day(b) - local_time_to_ms_of_day(a));
+}
+
+// ---------------- TimeZone ----------------
+
+fn time_zone_utc() -> TimeZone {
+    return TimeZone { kind: 0, name: "UTC", fixed_offset_seconds: 0, posix: "" };
+}
+
+// Fixed offset, -18:00..+18:00 (java.time ZoneOffset range);
+// None outside it. The zone id is "+HH:MM" / "-HH:MM" (with
+// ":SS" when the offset has a seconds component, as historical
+// LMT offsets do).
+fn time_zone_fixed_offset(offset_seconds: Int) -> Option<TimeZone> {
+    if offset_seconds < 0 - 64800 || offset_seconds > 64800 {
+        return Option::None;
+    }
+    if offset_seconds == 0 {
+        return Option::Some(time_zone_utc());
+    }
+    return Option::Some(TimeZone { kind: 1, name: time_format_offset(offset_seconds), fixed_offset_seconds: offset_seconds, posix: "" });
+}
+
+// "+02:00", "-05:30", "+00:02:09" (seconds only when nonzero).
+fn time_format_offset(offset_seconds: Int) -> String {
+    var rest = offset_seconds;
+    var sign = "+";
+    if rest < 0 {
+        sign = "-";
+        rest = 0 - rest;
+    }
+    var out = sign + dt_pad(rest / 3600, 2) + ":" + dt_pad(rest % 3600 / 60, 2);
+    if rest % 60 != 0 {
+        out += ":" + dt_pad(rest % 60, 2);
+    }
+    return out;
+}
+
+// IANA zone from the embedded database; None for unknown names
+// (never a guessed offset). Names are case-sensitive, as in
+// zoneinfo: "Africa/Cairo", "America/New_York", "UTC", ...
+fn time_zone_iana(name: &String) -> Option<TimeZone> {
+    if tzdata_record(name).len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(TimeZone { kind: 2, name: name.slice(0, name.len()), fixed_offset_seconds: 0, posix: "" });
+}
+
+fn time_zone_is_known_iana(name: &String) -> Bool {
+    return tzdata_record(name).len() > 0;
+}
+
+fn time_zone_names() -> List<String> {
+    return tzdata_zone_names();
+}
+
+fn time_tzdata_version() -> String {
+    return tzdata_version();
+}
+
+// POSIX TZ rule, e.g. "EST5EDT,M3.2.0,M11.1.0" or "CST-8" or
+// "<+03>-3". None when the rule does not parse.
+fn time_zone_posix(spec: &String) -> Option<TimeZone> {
+    match time_parse_posix(spec) {
+        Some(rule) => {
+            return Option::Some(TimeZone { kind: 3, name: spec.slice(0, spec.len()), fixed_offset_seconds: 0, posix: spec.slice(0, spec.len()) });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn time_zone_id(zone: &TimeZone) -> String {
+    return zone.name.slice(0, zone.name.len());
+}
+
+// The device zone: $TZ when it names an IANA zone or a POSIX
+// rule, else /etc/timezone (Debian/Ubuntu/Android-adjacent
+// Linux), else UTC. Reading /etc/localtime's symlink target is
+// not available to YEV programs, so UTC is the documented
+// fallback rather than a guessed offset; applications that care
+// should store the zone explicitly (that is the chapter's rule).
+fn time_zone_local() -> TimeZone {
+    match env(&"TZ") {
+        Some(tz) => {
+            var name = tz.slice(0, tz.len());
+            if name.len() > 0 && name.byte_at(0) == 58 {
+                name = name.slice(1, name.len());
+            }
+            if name.len() > 0 {
+                match time_zone_iana(&name) {
+                    Some(zone) => {
+                        return zone;
+                    },
+                    None => {},
+                };
+                match time_zone_posix(&name) {
+                    Some(zone) => {
+                        return zone;
+                    },
+                    None => {},
+                };
+            }
+        },
+        None => {},
+    };
+    match read_file(&"/etc/timezone") {
+        Ok(content) => {
+            var name = "";
+            var i = 0;
+            while i < content.len() {
+                let b = content.byte_at(i);
+                if b == 10 || b == 13 || b == 32 || b == 9 {
+                    i = content.len();
+                } else {
+                    name += content.slice(i, i + 1);
+                    i = i + 1;
+                }
+            }
+            match time_zone_iana(&name) {
+                Some(zone) => {
+                    return zone;
+                },
+                None => {},
+            };
+        },
+        Err(e) => {},
+    };
+    return time_zone_utc();
+}
+
+// ---- embedded record decoding ----
+
+struct TzRuleSet {
+    offsets: List<Int>,
+    dsts: List<Bool>,
+    abbrevs: List<String>,
+    trans_times: List<Int>,
+    trans_after: List<Int>,
+    before: Int,
+    footer: String,
+}
+
+fn time_split(s: &String, separator: Int) -> List<String> {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= s.len() {
+        if i == s.len() || s.byte_at(i) == separator {
+            parts.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn time_parse_int_text(s: &String) -> Int {
+    var pos = 0;
+    var sign = 1;
+    if pos < s.len() && s.byte_at(pos) == 45 {
+        sign = 0 - 1;
+        pos = pos + 1;
+    } else if pos < s.len() && s.byte_at(pos) == 43 {
+        pos = pos + 1;
+    }
+    var value = 0;
+    while pos < s.len() && s.byte_at(pos) >= 48 && s.byte_at(pos) <= 57 {
+        value = value * 10 + (s.byte_at(pos) - 48);
+        pos = pos + 1;
+    }
+    return sign * value;
+}
+
+fn time_load_zone(zone: &TimeZone) -> TzRuleSet {
+    if zone.kind == 0 {
+        return TzRuleSet { offsets: [0], dsts: [false], abbrevs: ["UTC"], trans_times: [], trans_after: [], before: 0, footer: "" };
+    }
+    if zone.kind == 1 {
+        return TzRuleSet { offsets: [zone.fixed_offset_seconds], dsts: [false], abbrevs: [time_format_offset(zone.fixed_offset_seconds)], trans_times: [], trans_after: [], before: 0, footer: "" };
+    }
+    if zone.kind == 3 {
+        // Types are synthesised from the rule when needed; the
+        // footer evaluator is authoritative for every instant.
+        return TzRuleSet { offsets: [0], dsts: [false], abbrevs: [""], trans_times: [], trans_after: [], before: 0, footer: zone.posix.slice(0, zone.posix.len()) };
+    }
+    let record = tzdata_record(&zone.name);
+    let fields = time_split(&record, 124);
+    var offsets: List<Int> = [];
+    var dsts: List<Bool> = [];
+    var abbrevs: List<String> = [];
+    let type_parts = time_split(&fields[0], 59);
+    var i = 0;
+    while i < type_parts.len() {
+        let bits = time_split(&type_parts[i], 44);
+        offsets.push(time_parse_int_text(&bits[0]));
+        dsts.push(bits[1] == "1");
+        abbrevs.push(bits[2].slice(0, bits[2].len()));
+        i = i + 1;
+    }
+    var trans_times: List<Int> = [];
+    var trans_after: List<Int> = [];
+    if fields[2].len() > 0 {
+        let trans_parts = time_split(&fields[2], 44);
+        var at = 0;
+        i = 0;
+        while i < trans_parts.len() {
+            let bits = time_split(&trans_parts[i], 58);
+            at = at + time_parse_int_text(&bits[0]);
+            trans_times.push(at);
+            trans_after.push(time_parse_int_text(&bits[1]));
+            i = i + 1;
+        }
+    }
+    return TzRuleSet { offsets: offsets, dsts: dsts, abbrevs: abbrevs, trans_times: trans_times, trans_after: trans_after, before: time_parse_int_text(&fields[1]), footer: fields[3].slice(0, fields[3].len()) };
+}
+
+// ---- POSIX TZ rule ----
+
+// Rule day forms: kind 0 = Mm.w.d, 1 = Jn (1..365, Feb 29 never
+// counted), 2 = n (0..365, Feb 29 counted).
+struct PosixRule {
+    std_abbrev: String,
+    std_offset: Int,
+    has_dst: Bool,
+    dst_abbrev: String,
+    dst_offset: Int,
+    start_kind: Int,
+    start_month: Int,
+    start_week: Int,
+    start_weekday: Int,
+    start_day: Int,
+    start_time: Int,
+    end_kind: Int,
+    end_month: Int,
+    end_week: Int,
+    end_weekday: Int,
+    end_day: Int,
+    end_time: Int,
+}
+
+fn time_posix_name(s: &String, pos: Int) -> (String, Int, Bool) {
+    if pos < s.len() && s.byte_at(pos) == 60 {
+        var end = pos + 1;
+        while end < s.len() && s.byte_at(end) != 62 {
+            end = end + 1;
+        }
+        if end >= s.len() || end == pos + 1 {
+            return ("", pos, false);
+        }
+        return (s.slice(pos + 1, end), end + 1, true);
+    }
+    var end = pos;
+    while end < s.len() {
+        let b = s.byte_at(end);
+        let alpha = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+        if !alpha {
+            break;
+        }
+        end = end + 1;
+    }
+    if end - pos < 3 {
+        return ("", pos, false);
+    }
+    return (s.slice(pos, end), end, true);
+}
+
+// [+-]hh[:mm[:ss]] -> seconds with the written sign. POSIX
+// offsets are "time added to local to get UTC", the opposite
+// sign of a UTC offset; callers negate. Transition times use
+// the written sign directly and may be negative or exceed 24h
+// (tzcode allows -167..167 hours; Asia/Gaza uses /50).
+fn time_posix_offset(s: &String, pos: Int) -> (Int, Int, Bool) {
+    var at = pos;
+    var sign = 1;
+    if at < s.len() && s.byte_at(at) == 45 {
+        sign = 0 - 1;
+        at = at + 1;
+    } else if at < s.len() && s.byte_at(at) == 43 {
+        at = at + 1;
+    }
+    var fields: List<Int> = [];
+    while fields.len() < 3 {
+        var value = 0;
+        var digits = 0;
+        while at < s.len() && s.byte_at(at) >= 48 && s.byte_at(at) <= 57 {
+            value = value * 10 + (s.byte_at(at) - 48);
+            digits = digits + 1;
+            at = at + 1;
+        }
+        if digits == 0 || digits > 3 {
+            return (0, pos, false);
+        }
+        fields.push(value);
+        if at < s.len() && s.byte_at(at) == 58 {
+            at = at + 1;
+        } else {
+            break;
+        }
+    }
+    if fields[0] > 167 {
+        return (0, pos, false);
+    }
+    var total = fields[0] * 3600;
+    if fields.len() > 1 {
+        if fields[1] > 59 {
+            return (0, pos, false);
+        }
+        total = total + fields[1] * 60;
+    }
+    if fields.len() > 2 {
+        if fields[2] > 59 {
+            return (0, pos, false);
+        }
+        total = total + fields[2];
+    }
+    return (sign * total, at, true);
+}
+
+fn time_posix_rule_day(s: &String, pos: Int) -> (Int, Int, Int, Int, Int, Int, Bool) {
+    // Returns (kind, month, week, weekday, day, new_pos, ok).
+    var at = pos;
+    if at < s.len() && s.byte_at(at) == 77 {
+        at = at + 1;
+        var nums: List<Int> = [];
+        while nums.len() < 3 {
+            var value = 0;
+            var digits = 0;
+            while at < s.len() && s.byte_at(at) >= 48 && s.byte_at(at) <= 57 {
+                value = value * 10 + (s.byte_at(at) - 48);
+                digits = digits + 1;
+                at = at + 1;
+            }
+            if digits == 0 {
+                return (0, 0, 0, 0, 0, pos, false);
+            }
+            nums.push(value);
+            if nums.len() < 3 {
+                if at >= s.len() || s.byte_at(at) != 46 {
+                    return (0, 0, 0, 0, 0, pos, false);
+                }
+                at = at + 1;
+            }
+        }
+        if nums[0] < 1 || nums[0] > 12 || nums[1] < 1 || nums[1] > 5 || nums[2] > 6 {
+            return (0, 0, 0, 0, 0, pos, false);
+        }
+        return (0, nums[0], nums[1], nums[2], 0, at, true);
+    }
+    var kind = 2;
+    if at < s.len() && s.byte_at(at) == 74 {
+        kind = 1;
+        at = at + 1;
+    }
+    var value = 0;
+    var digits = 0;
+    while at < s.len() && s.byte_at(at) >= 48 && s.byte_at(at) <= 57 {
+        value = value * 10 + (s.byte_at(at) - 48);
+        digits = digits + 1;
+        at = at + 1;
+    }
+    if digits == 0 {
+        return (0, 0, 0, 0, 0, pos, false);
+    }
+    if kind == 1 && (value < 1 || value > 365) {
+        return (0, 0, 0, 0, 0, pos, false);
+    }
+    if kind == 2 && value > 365 {
+        return (0, 0, 0, 0, 0, pos, false);
+    }
+    return (kind, 0, 0, 0, value, at, true);
+}
+
+fn time_parse_posix(spec: &String) -> Option<PosixRule> {
+    let (std_abbrev, after_std, ok_std) = time_posix_name(spec, 0);
+    if !ok_std {
+        return Option::None;
+    }
+    let (std_written, after_off, ok_off) = time_posix_offset(spec, after_std);
+    if !ok_off {
+        return Option::None;
+    }
+    var has_dst = false;
+    var dst_abbrev = "";
+    var dst_offset = 0 - std_written + 3600;
+    var start_kind = 0;
+    var start_month = 3;
+    var start_week = 2;
+    var start_weekday = 0;
+    var start_day = 0;
+    var start_time = 7200;
+    var end_kind = 0;
+    var end_month = 11;
+    var end_week = 1;
+    var end_weekday = 0;
+    var end_day = 0;
+    var end_time = 7200;
+    var pos = after_off;
+    if pos < spec.len() {
+        let (dst_name, after_dst, ok_dst) = time_posix_name(spec, pos);
+        if !ok_dst {
+            return Option::None;
+        }
+        has_dst = true;
+        dst_abbrev = dst_name;
+        pos = after_dst;
+        if pos < spec.len() && spec.byte_at(pos) != 44 {
+            let (dst_written, after_dst_off, ok_dst_off) = time_posix_offset(spec, pos);
+            if !ok_dst_off {
+                return Option::None;
+            }
+            dst_offset = 0 - dst_written;
+            pos = after_dst_off;
+        }
+        if pos < spec.len() {
+            // DST named with no rules keeps the tzcode default
+            // (current United States rules) set above -- stated,
+            // not hidden.
+            if spec.byte_at(pos) != 44 {
+                return Option::None;
+            }
+            pos = pos + 1;
+            let (sk, sm, sw, swd, sd, after_start, ok_start) = time_posix_rule_day(spec, pos);
+            if !ok_start {
+                return Option::None;
+            }
+            start_kind = sk;
+            start_month = sm;
+            start_week = sw;
+            start_weekday = swd;
+            start_day = sd;
+            pos = after_start;
+            if pos < spec.len() && spec.byte_at(pos) == 47 {
+                let (tv, after_t, ok_t) = time_posix_offset(spec, pos + 1);
+                if !ok_t {
+                    return Option::None;
+                }
+                start_time = tv;
+                pos = after_t;
+            }
+            if pos >= spec.len() || spec.byte_at(pos) != 44 {
+                return Option::None;
+            }
+            pos = pos + 1;
+            let (ek, em, ew, ewd, ed, after_end, ok_end) = time_posix_rule_day(spec, pos);
+            if !ok_end {
+                return Option::None;
+            }
+            end_kind = ek;
+            end_month = em;
+            end_week = ew;
+            end_weekday = ewd;
+            end_day = ed;
+            pos = after_end;
+            if pos < spec.len() && spec.byte_at(pos) == 47 {
+                let (tv, after_t, ok_t) = time_posix_offset(spec, pos + 1);
+                if !ok_t {
+                    return Option::None;
+                }
+                end_time = tv;
+                pos = after_t;
+            }
+            if pos != spec.len() {
+                return Option::None;
+            }
+        }
+    }
+    return Option::Some(PosixRule { std_abbrev: std_abbrev, std_offset: 0 - std_written, has_dst: has_dst, dst_abbrev: dst_abbrev, dst_offset: dst_offset, start_kind: start_kind, start_month: start_month, start_week: start_week, start_weekday: start_weekday, start_day: start_day, start_time: start_time, end_kind: end_kind, end_month: end_month, end_week: end_week, end_weekday: end_weekday, end_day: end_day, end_time: end_time });
+}
+
+// Day number (days since epoch) of a rule day in a year.
+fn time_rule_day_number(kind: Int, month: Int, week: Int, weekday: Int, day: Int, year: Int) -> Int {
+    if kind == 1 {
+        // Jn: Feb 29 is never counted.
+        var n = day;
+        if dt_is_leap(year) && n > 59 {
+            n = n + 1;
+        }
+        return dt_days_from_civil(year, 1, 1) + n - 1;
+    }
+    if kind == 2 {
+        return dt_days_from_civil(year, 1, 1) + day;
+    }
+    let first = dt_days_from_civil(year, month, 1);
+    let first_weekday = dt_floor_mod(first + 4, 7);
+    var delta = dt_floor_mod(weekday - first_weekday, 7) + (week - 1) * 7;
+    if delta >= dt_days_in_month(year, month) {
+        delta = delta - 7;
+    }
+    return first + delta;
+}
+
+// Epoch second at which DST starts/ends in a year. The rule
+// time is local wall time in the offset in force before the
+// transition (standard for start, DST for end).
+fn time_posix_transition(rule: &PosixRule, year: Int, is_start: Bool) -> Int {
+    if is_start {
+        let days = time_rule_day_number(rule.start_kind, rule.start_month, rule.start_week, rule.start_weekday, rule.start_day, year);
+        return days * 86400 + rule.start_time - rule.std_offset;
+    }
+    let days = time_rule_day_number(rule.end_kind, rule.end_month, rule.end_week, rule.end_weekday, rule.end_day, year);
+    return days * 86400 + rule.end_time - rule.dst_offset;
+}
+
+fn time_posix_offset_at(rule: &PosixRule, epoch_seconds: Int) -> TzOffsetInfo {
+    if !rule.has_dst {
+        return TzOffsetInfo { offset_seconds: rule.std_offset, abbrev: rule.std_abbrev.slice(0, rule.std_abbrev.len()), is_dst: false };
+    }
+    let utc = dt_from_unix_ms(epoch_seconds * 1000);
+    var best_at = time_int_min();
+    var best_dst = false;
+    var year = utc.year - 1;
+    while year <= utc.year + 1 {
+        let start = time_posix_transition(rule, year, true);
+        if start <= epoch_seconds && start > best_at {
+            best_at = start;
+            best_dst = true;
+        }
+        let end = time_posix_transition(rule, year, false);
+        if end <= epoch_seconds && end > best_at {
+            best_at = end;
+            best_dst = false;
+        }
+        year = year + 1;
+    }
+    if best_dst {
+        return TzOffsetInfo { offset_seconds: rule.dst_offset, abbrev: rule.dst_abbrev.slice(0, rule.dst_abbrev.len()), is_dst: true };
+    }
+    return TzOffsetInfo { offset_seconds: rule.std_offset, abbrev: rule.std_abbrev.slice(0, rule.std_abbrev.len()), is_dst: false };
+}
+
+// ---- offset lookup ----
+
+fn time_zone_offset_at_seconds(zone: &TimeZone, epoch_seconds: Int) -> TzOffsetInfo {
+    let set = time_load_zone(zone);
+    return time_offset_in_set(&set, epoch_seconds);
+}
+
+fn time_offset_in_set(set: &TzRuleSet, epoch_seconds: Int) -> TzOffsetInfo {
+    let count = set.trans_times.len();
+    if count == 0 {
+        if set.footer.len() > 0 {
+            match time_parse_posix(&set.footer) {
+                Some(rule) => {
+                    return time_posix_offset_at(&rule, epoch_seconds);
+                },
+                None => {},
+            };
+        }
+        return TzOffsetInfo { offset_seconds: set.offsets[0], abbrev: set.abbrevs[0].slice(0, set.abbrevs[0].len()), is_dst: set.dsts[0] };
+    }
+    if epoch_seconds > set.trans_times[count - 1] && set.footer.len() > 0 {
+        match time_parse_posix(&set.footer) {
+            Some(rule) => {
+                return time_posix_offset_at(&rule, epoch_seconds);
+            },
+            None => {},
+        };
+    }
+    var index = set.before;
+    if epoch_seconds >= set.trans_times[0] {
+        var lo = 0;
+        var hi = count - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if set.trans_times[mid] <= epoch_seconds {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        index = set.trans_after[lo];
+    }
+    return TzOffsetInfo { offset_seconds: set.offsets[index], abbrev: set.abbrevs[index].slice(0, set.abbrevs[index].len()), is_dst: set.dsts[index] };
+}
+
+fn time_zone_offset_at(zone: &TimeZone, instant: &Instant) -> TzOffsetInfo {
+    return time_zone_offset_at_seconds(zone, dt_floor_div(instant.epoch_ms, 1000));
+}
+
+fn time_zone_is_dst_at(zone: &TimeZone, instant: &Instant) -> Bool {
+    return time_zone_offset_at(zone, instant).is_dst;
+}
+
+// Next instant at which the zone's offset/abbreviation changes,
+// or None for fixed zones. Searches recorded transitions, then
+// the footer rule year by year.
+fn time_zone_next_transition(zone: &TimeZone, instant: &Instant) -> Option<Instant> {
+    let set = time_load_zone(zone);
+    let epoch_seconds = dt_floor_div(instant.epoch_ms, 1000);
+    var i = 0;
+    while i < set.trans_times.len() {
+        if set.trans_times[i] > epoch_seconds {
+            return Option::Some(Instant { epoch_ms: set.trans_times[i] * 1000 });
+        }
+        i = i + 1;
+    }
+    if set.footer.len() == 0 {
+        return Option::None;
+    }
+    match time_parse_posix(&set.footer) {
+        Some(rule) => {
+            if !rule.has_dst {
+                return Option::None;
+            }
+            let utc = dt_from_unix_ms(epoch_seconds * 1000);
+            var best = time_int_max();
+            var year = utc.year - 1;
+            while year <= utc.year + 2 {
+                let start = time_posix_transition(&rule, year, true);
+                if start > epoch_seconds && start < best {
+                    best = start;
+                }
+                let end = time_posix_transition(&rule, year, false);
+                if end > epoch_seconds && end < best {
+                    best = end;
+                }
+                year = year + 1;
+            }
+            if best == time_int_max() {
+                return Option::None;
+            }
+            return Option::Some(Instant { epoch_ms: best * 1000 });
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// ---- ZonedDateTime ----
+
+fn zoned_from_instant(instant: &Instant, zone: &TimeZone) -> ZonedDateTime {
+    let info = time_zone_offset_at(zone, instant);
+    let local = dt_from_unix_ms(instant.epoch_ms + info.offset_seconds * 1000);
+    return ZonedDateTime { local: local, zone: TimeZone { kind: zone.kind, name: zone.name.slice(0, zone.name.len()), fixed_offset_seconds: zone.fixed_offset_seconds, posix: zone.posix.slice(0, zone.posix.len()) }, offset_seconds: info.offset_seconds, abbrev: info.abbrev.slice(0, info.abbrev.len()), is_dst: info.is_dst, epoch_ms: instant.epoch_ms };
+}
+
+fn zoned_to_instant(z: &ZonedDateTime) -> Instant {
+    return Instant { epoch_ms: z.epoch_ms };
+}
+
+fn zoned_with_zone(z: &ZonedDateTime, zone: &TimeZone) -> ZonedDateTime {
+    return zoned_from_instant(&zoned_to_instant(z), zone);
+}
+
+// Today in a zone (the date a person there would name).
+fn time_today_in_zone(zone: &TimeZone) -> LocalDate {
+    return local_date_from_datetime(&zoned_from_instant(&time_now(), zone).local);
+}
+
+// Local reading -> instant resolution. Gap policies (the local
+// time never occurs, clocks jumped forward):
+//   0 = shift forward by the gap length (java.time default)
+//   1 = shift backward by the gap length
+//   2 = reject (None)
+// Fold policies (the local time occurs twice):
+//   0 = earlier occurrence (java.time / zoneinfo fold=0)
+//   1 = later occurrence (fold=1)
+//   2 = reject (None)
+fn zoned_from_local(local: &DateTime, zone: &TimeZone, gap_policy: Int, fold_policy: Int) -> Option<ZonedDateTime> {
+    if !dt_is_valid(local) {
+        return Option::None;
+    }
+    let set = time_load_zone(zone);
+    let local_ms = dt_to_unix_ms(local);
+    let local_seconds = dt_floor_div(local_ms, 1000);
+    // Candidate offsets: every distinct offset the zone can take.
+    var candidates: List<Int> = [];
+    var i = 0;
+    while i < set.offsets.len() {
+        var seen = false;
+        var j = 0;
+        while j < candidates.len() {
+            if candidates[j] == set.offsets[i] {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            candidates.push(set.offsets[i]);
+        }
+        i = i + 1;
+    }
+    if set.footer.len() > 0 {
+        match time_parse_posix(&set.footer) {
+            Some(rule) => {
+                var extra: List<Int> = [rule.std_offset];
+                if rule.has_dst {
+                    extra.push(rule.dst_offset);
+                }
+                i = 0;
+                while i < extra.len() {
+                    var seen = false;
+                    var j = 0;
+                    while j < candidates.len() {
+                        if candidates[j] == extra[i] {
+                            seen = true;
+                        }
+                        j = j + 1;
+                    }
+                    if !seen {
+                        candidates.push(extra[i]);
+                    }
+                    i = i + 1;
+                }
+            },
+            None => {},
+        };
+    }
+    var valid_epochs: List<Int> = [];
+    i = 0;
+    while i < candidates.len() {
+        let epoch = local_seconds - candidates[i];
+        if time_offset_in_set(&set, epoch).offset_seconds == candidates[i] {
+            valid_epochs.push(epoch);
+        }
+        i = i + 1;
+    }
+    if valid_epochs.len() == 1 {
+        return Option::Some(zoned_from_instant(&Instant { epoch_ms: valid_epochs[0] * 1000 + (local_ms - local_seconds * 1000) }, zone));
+    }
+    if valid_epochs.len() >= 2 {
+        var earliest = valid_epochs[0];
+        var latest = valid_epochs[0];
+        i = 1;
+        while i < valid_epochs.len() {
+            if valid_epochs[i] < earliest {
+                earliest = valid_epochs[i];
+            }
+            if valid_epochs[i] > latest {
+                latest = valid_epochs[i];
+            }
+            i = i + 1;
+        }
+        if fold_policy == 2 {
+            return Option::None;
+        }
+        var chosen = earliest;
+        if fold_policy == 1 {
+            chosen = latest;
+        }
+        return Option::Some(zoned_from_instant(&Instant { epoch_ms: chosen * 1000 + (local_ms - local_seconds * 1000) }, zone));
+    }
+    // Gap: find the transition whose skipped local interval
+    // contains this reading, to learn the gap length.
+    if gap_policy == 2 {
+        return Option::None;
+    }
+    var gap_seconds = 0;
+    var before_index = set.before;
+    i = 0;
+    while i < set.trans_times.len() {
+        let after_index = set.trans_after[i];
+        let before_offset = set.offsets[before_index];
+        let after_offset = set.offsets[after_index];
+        if after_offset > before_offset {
+            let gap_start = set.trans_times[i] + before_offset;
+            let gap_end = set.trans_times[i] + after_offset;
+            if local_seconds >= gap_start && local_seconds < gap_end {
+                gap_seconds = after_offset - before_offset;
+            }
+        }
+        before_index = after_index;
+        i = i + 1;
+    }
+    if gap_seconds == 0 && set.footer.len() > 0 {
+        match time_parse_posix(&set.footer) {
+            Some(rule) => {
+                if rule.has_dst {
+                    var year = local.year - 1;
+                    while year <= local.year + 1 {
+                        // Start transition: std -> dst.
+                        if rule.dst_offset > rule.std_offset {
+                            let at = time_posix_transition(&rule, year, true);
+                            if local_seconds >= at + rule.std_offset && local_seconds < at + rule.dst_offset {
+                                gap_seconds = rule.dst_offset - rule.std_offset;
+                            }
+                        }
+                        // End transition can also skip (negative
+                        // DST zones): dst -> std with std larger.
+                        if rule.std_offset > rule.dst_offset {
+                            let at = time_posix_transition(&rule, year, false);
+                            if local_seconds >= at + rule.dst_offset && local_seconds < at + rule.std_offset {
+                                gap_seconds = rule.std_offset - rule.dst_offset;
+                            }
+                        }
+                        year = year + 1;
+                    }
+                }
+            },
+            None => {},
+        };
+    }
+    if gap_seconds == 0 {
+        return Option::None;
+    }
+    var shift_ms = gap_seconds * 1000;
+    if gap_policy == 1 {
+        shift_ms = 0 - shift_ms;
+    }
+    let shifted = dt_add_ms(local, shift_ms);
+    return zoned_from_local(&shifted, zone, 2, fold_policy);
+}
+
+// java.time default resolution: gap shifts forward, fold takes
+// the earlier occurrence.
+fn zoned_from_local_default(local: &DateTime, zone: &TimeZone) -> Option<ZonedDateTime> {
+    return zoned_from_local(local, zone, 0, 0);
+}
+
+// Exact-duration arithmetic on the instant line: the local
+// reading and offset may change across a transition (adding
+// 24h across spring-forward lands an hour later by the clock).
+fn zoned_add_duration(z: &ZonedDateTime, d: &Duration) -> Option<ZonedDateTime> {
+    match time_instant_add(&zoned_to_instant(z), d) {
+        Some(instant) => {
+            return Option::Some(zoned_from_instant(&instant, &z.zone));
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// Calendar arithmetic on the local reading, then re-resolved in
+// the zone (adding 1 day across spring-forward keeps the clock
+// time; the span is 23 hours). Gap/fold use the default policy.
+fn zoned_add_period(z: &ZonedDateTime, p: &Period) -> Option<ZonedDateTime> {
+    let date = local_date_add_period(&local_date_from_datetime(&z.local), p);
+    let local = local_date_at_time(&date, &local_time_from_datetime(&z.local));
+    return zoned_from_local_default(&local, &z.zone);
+}
+
+fn zoned_between(a: &ZonedDateTime, b: &ZonedDateTime) -> Duration {
+    return Duration { milliseconds: b.epoch_ms - a.epoch_ms };
+}
+
+fn zoned_compare(a: &ZonedDateTime, b: &ZonedDateTime) -> Int {
+    if a.epoch_ms < b.epoch_ms {
+        return 0 - 1;
+    }
+    if a.epoch_ms > b.epoch_ms {
+        return 1;
+    }
+    return 0;
+}
+
+// "2026-12-25T22:00:00.000+02:00[Africa/Cairo]" -- the zone is
+// always explicit; fixed zones print just the offset.
+fn zoned_format_iso(z: &ZonedDateTime) -> String {
+    var out = dt_format_date(&z.local) + "T" + dt_format_time(&z.local) + "." + dt_pad(z.local.millisecond, 3) + time_format_offset(z.offset_seconds);
+    if z.zone.kind == 2 {
+        out += "[" + z.zone.name + "]";
+    }
+    return out;
+}
+
+// Parse zoned_format_iso output, and plain ISO with an offset
+// (zone becomes that fixed offset) or Z (UTC). A bracketed IANA
+// name is honoured and cross-checked against the offset when
+// both are present: a mismatch is None, never silently fixed.
+fn zoned_parse_iso(s: &String) -> Option<ZonedDateTime> {
+    var body = s.slice(0, s.len());
+    var zone_name = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 91 {
+            if s.byte_at(s.len() - 1) != 93 {
+                return Option::None;
+            }
+            body = s.slice(0, i);
+            zone_name = s.slice(i + 1, s.len() - 1);
+            i = s.len();
+        }
+        i = i + 1;
+    }
+    match instant_parse_iso(&body) {
+        Some(instant) => {
+            if zone_name.len() > 0 {
+                match time_zone_iana(&zone_name) {
+                    Some(zone) => {
+                        let zoned = zoned_from_instant(&instant, &zone);
+                        // The printed local reading must agree.
+                        let printed = dt_format_date(&zoned.local) + "T" + dt_format_time(&zoned.local);
+                        if body.slice(0, 19) != printed {
+                            return Option::None;
+                        }
+                        return Option::Some(zoned);
+                    },
+                    None => {
+                        return Option::None;
+                    },
+                };
+            }
+            // Recover the written offset from the text and keep
+            // it as a fixed-offset zone (Z means UTC).
+            let written = time_written_offset_seconds(&body);
+            match time_zone_fixed_offset(written) {
+                Some(zone) => {
+                    return Option::Some(zoned_from_instant(&instant, &zone));
+                },
+                None => {
+                    return Option::None;
+                },
+            };
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// Offset written in an ISO date/time text ("Z" -> 0,
+// "+05:30" -> 19800, "-0330" -> -12600, "+05" -> 18000).
+// The text is assumed already validated by dt_parse_iso.
+fn time_written_offset_seconds(s: &String) -> Int {
+    var i = 10;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 90 || b == 122 {
+            return 0;
+        }
+        if b == 43 || b == 45 {
+            let sign = if b == 43 {
+                1
+            } else {
+                0 - 1
+            };
+            let (oh, ok_h) = dt_read_fixed(s, i + 1, 2);
+            if !ok_h {
+                return 0;
+            }
+            var pos = i + 3;
+            var om = 0;
+            var osec = 0;
+            if pos < s.len() && s.byte_at(pos) == 58 {
+                let (v, ok) = dt_read_fixed(s, pos + 1, 2);
+                if ok {
+                    om = v;
+                }
+                pos = pos + 3;
+                if pos < s.len() && s.byte_at(pos) == 58 {
+                    let (v2, ok2) = dt_read_fixed(s, pos + 1, 2);
+                    if ok2 {
+                        osec = v2;
+                    }
+                }
+            } else if pos + 2 <= s.len() {
+                let (v, ok) = dt_read_fixed(s, pos, 2);
+                if ok {
+                    om = v;
+                }
+            }
+            return sign * (oh * 3600 + om * 60 + osec);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------- Clock / Timer / Stopwatch ----------------
+
+fn clock_system() -> Clock {
+    return Clock { kind: 0, fixed_epoch_ms: 0, offset_ms: 0 };
+}
+
+// A clock frozen at an instant: clock_now always returns it.
+// For tests and simulations. Its monotonic reading is frozen
+// too, so timers built on it never expire -- stated plainly.
+fn clock_fixed(instant: &Instant) -> Clock {
+    return Clock { kind: 1, fixed_epoch_ms: instant.epoch_ms, offset_ms: 0 };
+}
+
+// System wall time shifted by a duration (e.g. previewing
+// "tomorrow" in a UI). Monotonic readings are unshifted.
+fn clock_offset(duration: &Duration) -> Clock {
+    return Clock { kind: 2, fixed_epoch_ms: 0, offset_ms: duration.milliseconds };
+}
+
+fn clock_now(clock: &Clock) -> Instant {
+    if clock.kind == 1 {
+        return Instant { epoch_ms: clock.fixed_epoch_ms };
+    }
+    if clock.kind == 2 {
+        return Instant { epoch_ms: time_ms() + clock.offset_ms };
+    }
+    return time_now();
+}
+
+fn clock_monotonic_now(clock: &Clock) -> MonotonicInstant {
+    if clock.kind == 1 {
+        return MonotonicInstant { monotonic_ms: clock.fixed_epoch_ms };
+    }
+    return time_monotonic_now();
+}
+
+fn clock_now_in_zone(clock: &Clock, zone: &TimeZone) -> ZonedDateTime {
+    return zoned_from_instant(&clock_now(clock), zone);
+}
+
+// A monotonic countdown. Wall-clock changes do not affect it.
+fn timer_start(duration: &Duration) -> Timer {
+    var ms = duration.milliseconds;
+    if ms < 0 {
+        ms = 0;
+    }
+    return Timer { deadline_monotonic_ms: monotonic_ms() + ms, duration_ms: ms };
+}
+
+fn timer_remaining(timer: &Timer) -> Duration {
+    let left = timer.deadline_monotonic_ms - monotonic_ms();
+    if left < 0 {
+        return duration_zero();
+    }
+    return duration_of_ms(left);
+}
+
+fn timer_expired(timer: &Timer) -> Bool {
+    return monotonic_ms() >= timer.deadline_monotonic_ms;
+}
+
+fn timer_elapsed(timer: &Timer) -> Duration {
+    let left = timer_remaining(timer).milliseconds;
+    return duration_of_ms(timer.duration_ms - left);
+}
+
+// Block until the timer expires (monotonic deadline).
+fn timer_wait(timer: &Timer) -> Unit {
+    let left = timer_remaining(timer).milliseconds;
+    if left > 0 {
+        sleep_ms(left);
+    }
+    return;
+}
+
+fn timer_reset(timer: &mut Timer) -> Unit {
+    timer.deadline_monotonic_ms = monotonic_ms() + timer.duration_ms;
+    return;
+}
+
+// A monotonic stopwatch with laps. Wall-clock changes do not
+// affect it. A stopped stopwatch holds its accumulated span.
+fn stopwatch_new() -> Stopwatch {
+    return Stopwatch { started_monotonic_ms: 0, accumulated_ms: 0, lap_started_monotonic_ms: 0, running: false };
+}
+
+fn stopwatch_start(sw: &mut Stopwatch) -> Unit {
+    if !sw.running {
+        let now = monotonic_ms();
+        sw.started_monotonic_ms = now;
+        sw.lap_started_monotonic_ms = now;
+        sw.running = true;
+    }
+    return;
+}
+
+fn stopwatch_stop(sw: &mut Stopwatch) -> Duration {
+    if sw.running {
+        sw.accumulated_ms = sw.accumulated_ms + (monotonic_ms() - sw.started_monotonic_ms);
+        sw.running = false;
+    }
+    return duration_of_ms(sw.accumulated_ms);
+}
+
+fn stopwatch_resume(sw: &mut Stopwatch) -> Unit {
+    return stopwatch_start(sw);
+}
+
+fn stopwatch_reset(sw: &mut Stopwatch) -> Unit {
+    sw.accumulated_ms = 0;
+    sw.running = false;
+    sw.started_monotonic_ms = 0;
+    sw.lap_started_monotonic_ms = 0;
+    return;
+}
+
+fn stopwatch_elapsed(sw: &Stopwatch) -> Duration {
+    var total = sw.accumulated_ms;
+    if sw.running {
+        total = total + (monotonic_ms() - sw.started_monotonic_ms);
+    }
+    return duration_of_ms(total);
+}
+
+fn stopwatch_is_running(sw: &Stopwatch) -> Bool {
+    return sw.running;
+}
+
+// Span since the last lap (or start); starts a new lap. On a
+// stopped stopwatch the lap is the accumulated span.
+fn stopwatch_lap(sw: &mut Stopwatch) -> Duration {
+    if !sw.running {
+        return duration_of_ms(sw.accumulated_ms);
+    }
+    let now = monotonic_ms();
+    let lap = now - sw.lap_started_monotonic_ms;
+    sw.lap_started_monotonic_ms = now;
+    return duration_of_ms(lap);
+}
+
+// ---------------- sleep / timeout ----------------
+
+// sleep(duration): block the calling thread until a monotonic
+// deadline. Negative durations return immediately. Interruption
+// by a signal does not shorten the sleep.
+fn time_sleep(duration: &Duration) -> Unit {
+    if duration.milliseconds > 0 {
+        sleep_ms(duration.milliseconds);
+    }
+    return;
+}
+
+fn time_sleep_until(deadline: &MonotonicInstant) -> Unit {
+    let left = deadline.monotonic_ms - monotonic_ms();
+    if left > 0 {
+        sleep_ms(left);
+    }
+    return;
+}
+
+// timeout(duration, operation): run the operation on a spawned
+// thread; Some(result) when it finishes within the duration
+// (monotonic), None on timeout. The operation is not cancelled
+// on timeout -- YEV threads cannot be force-cancelled -- it
+// keeps running detached and its result is discarded, so the
+// operation must be safe to abandon. A non-positive duration
+// still gives an already-finished operation its chance only if
+// it completes before the first poll; in practice it times out
+// unless the operation is instant.
+fn time_timeout<T>(duration: &Duration, operation: fn() -> T) -> Option<T> {
+    let results: Channel<T> = channel(1);
+    spawn(|| -> Int {
+        let value = operation();
+        results.send(value);
+        return 0;
+    });
+    var ms = duration.milliseconds;
+    if ms < 0 {
+        ms = 0;
+    }
+    var outcome: Option<T> = Option::None;
+    select {
+        received = results.recv() => {
+            outcome = received;
+        },
+        timeout(ms) => {
+            outcome = Option::None;
+        },
+    }
+    return outcome;
+}
+
+// ---------------- Locale names ----------------
+
+// Month/weekday names for the locales this unit formats in
+// words. Other locales format numerically (see
+// time_format_date) -- a stated limit of this unit, not a
+// silent English fallback for word formats: the pattern
+// formatter's MMM/MMMM/EEE/EEEE use English unless the locale
+// is one of ar, de, fr, es.
+fn time_month_name(month: Int, locale: &String) -> String {
+    let lang = time_locale_language(locale);
+    if lang == "ar" {
+        let names = "يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر";
+        return time_nth_field(&names, month - 1);
+    }
+    if lang == "de" {
+        let names = "Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember";
+        return time_nth_field(&names, month - 1);
+    }
+    if lang == "fr" {
+        let names = "janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre";
+        return time_nth_field(&names, month - 1);
+    }
+    if lang == "es" {
+        let names = "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre";
+        return time_nth_field(&names, month - 1);
+    }
+    let names = "January|February|March|April|May|June|July|August|September|October|November|December";
+    return time_nth_field(&names, month - 1);
+}
+
+// weekday: 0 = Sunday .. 6 = Saturday.
+fn time_weekday_name(weekday: Int, locale: &String) -> String {
+    let lang = time_locale_language(locale);
+    if lang == "ar" {
+        let names = "الأحد|الاثنين|الثلاثاء|الأربعاء|الخميس|الجمعة|السبت";
+        return time_nth_field(&names, weekday);
+    }
+    if lang == "de" {
+        let names = "Sonntag|Montag|Dienstag|Mittwoch|Donnerstag|Freitag|Samstag";
+        return time_nth_field(&names, weekday);
+    }
+    if lang == "fr" {
+        let names = "dimanche|lundi|mardi|mercredi|jeudi|vendredi|samedi";
+        return time_nth_field(&names, weekday);
+    }
+    if lang == "es" {
+        let names = "domingo|lunes|martes|miércoles|jueves|viernes|sábado";
+        return time_nth_field(&names, weekday);
+    }
+    let names = "Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday";
+    return time_nth_field(&names, weekday);
+}
+
+fn time_nth_field(s: &String, index: Int) -> String {
+    let parts = time_split(s, 124);
+    if index < 0 || index >= parts.len() {
+        return "";
+    }
+    return parts[index].slice(0, parts[index].len());
+}
+
+fn time_locale_language(locale: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < locale.len() {
+        let b = locale.byte_at(i);
+        if b == 45 || b == 95 {
+            return out;
+        }
+        if b >= 65 && b <= 90 {
+            out += byte_string(b + 32);
+        } else {
+            out += locale.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn time_locale_is(locale: &String, wanted: &String) -> Bool {
+    var lowered = "";
+    var i = 0;
+    while i < locale.len() {
+        let b = locale.byte_at(i);
+        if b == 95 {
+            lowered += "-";
+        } else if b >= 65 && b <= 90 {
+            lowered += byte_string(b + 32);
+        } else {
+            lowered += locale.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return lowered == wanted;
+}
+
+// Arabic-Indic digits (٠١٢٣٤٥٦٧٨٩) for ar-EG numeric output.
+fn time_arabic_digits(s: &String) -> String {
+    let digits = "٠١٢٣٤٥٦٧٨٩";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 48 && b <= 57 {
+            // Each Arabic-Indic digit is 2 bytes in UTF-8.
+            out += digits.slice((b - 48) * 2, (b - 48) * 2 + 2);
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------- Pattern format / parse ----------------
+
+// Pattern letters (java.time DateTimeFormatter subset):
+//   yyyy yy  year        MM M    month number
+//   MMM MMMM month name  dd d    day of month
+//   EEE EEEE weekday     HH H    hour 0-23
+//   hh h     hour 1-12   mm      minute
+//   ss       second      SSS     millisecond
+//   a        AM/PM (locale word for ar: ص/م)
+//   z        zone abbreviation (zoned only)
+//   Z        +HHMM offset        XXX  +HH:MM offset (Z for UTC)
+//   'text'   literal     ''      a quote
+// Unknown letters are copied literally. Locale selects month /
+// weekday names and AM/PM words; digits stay Latin except in
+// time_format_date/datetime for ar-EG.
+fn time_format_pattern(local: &DateTime, pattern: &String, locale: &String) -> String {
+    return time_format_pattern_zoned(local, pattern, locale, &"", 0, false);
+}
+
+fn time_format_pattern_zoned(local: &DateTime, pattern: &String, locale: &String, abbrev: &String, offset_seconds: Int, has_zone: Bool) -> String {
+    var out = "";
+    var i = 0;
+    while i < pattern.len() {
+        let b = pattern.byte_at(i);
+        if b == 39 {
+            if i + 1 < pattern.len() && pattern.byte_at(i + 1) == 39 {
+                out += "'";
+                i = i + 2;
+            } else {
+                i = i + 1;
+                while i < pattern.len() && pattern.byte_at(i) != 39 {
+                    out += pattern.slice(i, i + 1);
+                    i = i + 1;
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+        let is_letter = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+        if !is_letter {
+            out += pattern.slice(i, i + 1);
+            i = i + 1;
+            continue;
+        }
+        var run = 1;
+        while i + run < pattern.len() && pattern.byte_at(i + run) == b {
+            run = run + 1;
+        }
+        i = i + run;
+        if b == 121 {
+            // y
+            if run == 2 {
+                out += dt_pad(dt_floor_mod(local.year, 100), 2);
+            } else {
+                out += dt_pad(local.year, 4);
+            }
+        } else if b == 77 {
+            // M
+            if run >= 4 {
+                out += time_month_name(local.month, locale);
+            } else if run == 3 {
+                out += time_month_name(local.month, locale).slice(0, 3);
+            } else if run == 2 {
+                out += dt_pad(local.month, 2);
+            } else {
+                out += to_string(local.month);
+            }
+        } else if b == 100 {
+            // d
+            if run >= 2 {
+                out += dt_pad(local.day, 2);
+            } else {
+                out += to_string(local.day);
+            }
+        } else if b == 69 {
+            // E
+            let name = time_weekday_name(dt_day_of_week(local), locale);
+            if run >= 4 {
+                out += name;
+            } else {
+                out += name.slice(0, 3);
+            }
+        } else if b == 72 {
+            // H
+            if run >= 2 {
+                out += dt_pad(local.hour, 2);
+            } else {
+                out += to_string(local.hour);
+            }
+        } else if b == 104 {
+            // h
+            var hour12 = local.hour % 12;
+            if hour12 == 0 {
+                hour12 = 12;
+            }
+            if run >= 2 {
+                out += dt_pad(hour12, 2);
+            } else {
+                out += to_string(hour12);
+            }
+        } else if b == 109 {
+            // m
+            out += dt_pad(local.minute, 2);
+        } else if b == 115 {
+            // s
+            out += dt_pad(local.second, 2);
+        } else if b == 83 {
+            // S
+            out += dt_pad(local.millisecond, 3);
+        } else if b == 97 {
+            // a
+            if time_locale_language(locale) == "ar" {
+                if local.hour < 12 {
+                    out += "ص";
+                } else {
+                    out += "م";
+                }
+            } else if local.hour < 12 {
+                out += "AM";
+            } else {
+                out += "PM";
+            }
+        } else if b == 122 {
+            // z
+            if has_zone {
+                out += abbrev.slice(0, abbrev.len());
+            }
+        } else if b == 90 {
+            // Z: +HHMM
+            if has_zone {
+                let text = time_format_offset(offset_seconds);
+                out += text.slice(0, 3) + text.slice(4, 6);
+            }
+        } else if b == 88 {
+            // X: XXX = +HH:MM, Z for zero offset
+            if has_zone {
+                if offset_seconds == 0 {
+                    out += "Z";
+                } else {
+                    out += time_format_offset(offset_seconds).slice(0, 6);
+                }
+            }
+        } else {
+            var k = 0;
+            while k < run {
+                out += byte_string(b);
+                k = k + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn zoned_format_pattern(z: &ZonedDateTime, pattern: &String, locale: &String) -> String {
+    return time_format_pattern_zoned(&z.local, pattern, locale, &z.abbrev, z.offset_seconds, true);
+}
+
+// formatDate(date, locale): locale date conventions.
+//   en-US  MM/dd/yyyy        en / en-GB  dd/MM/yyyy
+//   de     dd.MM.yyyy        fr, es      dd/MM/yyyy
+//   ja     yyyy/MM/dd        ar          dd/MM/yyyy (Latin digits)
+//   ar-EG  dd/MM/yyyy in Arabic-Indic digits
+//   iso (and any unknown locale)  yyyy-MM-dd
+// Unknown locales fall back to ISO, stated here, never to a
+// guessed national convention.
+fn time_format_date(date: &LocalDate, locale: &String) -> String {
+    let local = local_date_at_start_of_day(date);
+    if time_locale_is(locale, &"en-us") {
+        return time_format_pattern(&local, &"MM/dd/yyyy", locale);
+    }
+    if time_locale_is(locale, &"de") {
+        return time_format_pattern(&local, &"dd.MM.yyyy", locale);
+    }
+    if time_locale_is(locale, &"ja") {
+        return time_format_pattern(&local, &"yyyy/MM/dd", locale);
+    }
+    if time_locale_is(locale, &"ar-eg") {
+        return time_arabic_digits(&time_format_pattern(&local, &"dd/MM/yyyy", locale));
+    }
+    let lang = time_locale_language(locale);
+    if lang == "en" || lang == "fr" || lang == "es" || lang == "ar" {
+        return time_format_pattern(&local, &"dd/MM/yyyy", locale);
+    }
+    return local_date_format_iso(date);
+}
+
+// Locale date + time for a zoned value; the zone abbreviation
+// is always appended so the zone stays explicit.
+//   en-US  MM/dd/yyyy, h:mm:ss a ABBR
+//   others dd/MM/yyyy HH:mm:ss ABBR (de with dots, ja slashes,
+//          ar-EG Arabic-Indic digits)
+fn time_format_datetime(z: &ZonedDateTime, locale: &String) -> String {
+    if time_locale_is(locale, &"en-us") {
+        return zoned_format_pattern(z, &"MM/dd/yyyy, h:mm:ss a z", locale);
+    }
+    if time_locale_is(locale, &"de") {
+        return zoned_format_pattern(z, &"dd.MM.yyyy HH:mm:ss z", locale);
+    }
+    if time_locale_is(locale, &"ja") {
+        return zoned_format_pattern(z, &"yyyy/MM/dd HH:mm:ss z", locale);
+    }
+    if time_locale_is(locale, &"ar-eg") {
+        return time_arabic_digits(&zoned_format_pattern(z, &"dd/MM/yyyy HH:mm:ss z", locale));
+    }
+    let lang = time_locale_language(locale);
+    if lang == "en" || lang == "fr" || lang == "es" || lang == "ar" {
+        return zoned_format_pattern(z, &"dd/MM/yyyy HH:mm:ss z", locale);
+    }
+    return zoned_format_iso(z);
+}
+
+// parseDate(text, format): parse with the same pattern letters
+// (yyyy yy MM M dd d HH hh mm ss SSS a MMM). The whole text must
+// match; invalid dates (Feb 30) are None. Missing fields default
+// to 1970-01-01T00:00:00. Two-digit years map to 2000..2099.
+// Month names parse in English and in the ar/de/fr/es tables.
+fn time_parse_datetime_pattern(text: &String, pattern: &String) -> Option<DateTime> {
+    var year = 1970;
+    var month = 1;
+    var day = 1;
+    var hour = 0;
+    var minute = 0;
+    var second = 0;
+    var millisecond = 0;
+    var pm = false;
+    var hour12 = false;
+    var ti = 0;
+    var pi = 0;
+    while pi < pattern.len() {
+        let b = pattern.byte_at(pi);
+        if b == 39 {
+            if pi + 1 < pattern.len() && pattern.byte_at(pi + 1) == 39 {
+                if ti >= text.len() || text.byte_at(ti) != 39 {
+                    return Option::None;
+                }
+                ti = ti + 1;
+                pi = pi + 2;
+            } else {
+                pi = pi + 1;
+                while pi < pattern.len() && pattern.byte_at(pi) != 39 {
+                    if ti >= text.len() || text.byte_at(ti) != pattern.byte_at(pi) {
+                        return Option::None;
+                    }
+                    ti = ti + 1;
+                    pi = pi + 1;
+                }
+                pi = pi + 1;
+            }
+            continue;
+        }
+        let is_letter = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+        if !is_letter {
+            if ti >= text.len() || text.byte_at(ti) != b {
+                return Option::None;
+            }
+            ti = ti + 1;
+            pi = pi + 1;
+            continue;
+        }
+        var run = 1;
+        while pi + run < pattern.len() && pattern.byte_at(pi + run) == b {
+            run = run + 1;
+        }
+        pi = pi + run;
+        if b == 97 {
+            // a: AM/PM or ص/م
+            if ti + 2 <= text.len() && (text.slice(ti, ti + 2) == "AM" || text.slice(ti, ti + 2) == "am") {
+                pm = false;
+                ti = ti + 2;
+            } else if ti + 2 <= text.len() && (text.slice(ti, ti + 2) == "PM" || text.slice(ti, ti + 2) == "pm") {
+                pm = true;
+                ti = ti + 2;
+            } else if ti + 2 <= text.len() && text.slice(ti, ti + 2) == "ص" {
+                pm = false;
+                ti = ti + 2;
+            } else if ti + 2 <= text.len() && text.slice(ti, ti + 2) == "م" {
+                pm = true;
+                ti = ti + 2;
+            } else {
+                return Option::None;
+            }
+            continue;
+        }
+        if b == 77 && run >= 3 {
+            // MMM / MMMM: month name, longest match wins.
+            var matched = 0;
+            var matched_len = 0;
+            let locales: List<String> = ["en", "ar", "de", "fr", "es"];
+            var li = 0;
+            while li < locales.len() {
+                var m = 1;
+                while m <= 12 {
+                    let name = time_month_name(m, &locales[li]);
+                    var forms: List<String> = [name.slice(0, name.len())];
+                    if name.len() > 3 {
+                        forms.push(name.slice(0, 3));
+                    }
+                    var fi = 0;
+                    while fi < forms.len() {
+                        let form = forms[fi].slice(0, forms[fi].len());
+                        if form.len() > matched_len && ti + form.len() <= text.len() && text.slice(ti, ti + form.len()) == form {
+                            matched = m;
+                            matched_len = form.len();
+                        }
+                        fi = fi + 1;
+                    }
+                    m = m + 1;
+                }
+                li = li + 1;
+            }
+            if matched == 0 {
+                return Option::None;
+            }
+            month = matched;
+            ti = ti + matched_len;
+            continue;
+        }
+        if b == 69 {
+            // EEE/EEEE weekday names are accepted and skipped
+            // (not cross-checked, like Python strptime %a).
+            var skipped = 0;
+            let locales: List<String> = ["en", "ar", "de", "fr", "es"];
+            var li = 0;
+            while li < locales.len() {
+                var w = 0;
+                while w < 7 {
+                    let name = time_weekday_name(w, &locales[li]);
+                    var forms: List<String> = [name.slice(0, name.len())];
+                    if name.len() > 3 {
+                        forms.push(name.slice(0, 3));
+                    }
+                    var fi = 0;
+                    while fi < forms.len() {
+                        let form = forms[fi].slice(0, forms[fi].len());
+                        if form.len() > skipped && ti + form.len() <= text.len() && text.slice(ti, ti + form.len()) == form {
+                            skipped = form.len();
+                        }
+                        fi = fi + 1;
+                    }
+                    w = w + 1;
+                }
+                li = li + 1;
+            }
+            if skipped == 0 {
+                return Option::None;
+            }
+            ti = ti + skipped;
+            continue;
+        }
+        // Numeric fields: fixed width for double letters, 1-2
+        // digits (4 for yyyy, 3 for SSS) otherwise.
+        var width = 2;
+        if b == 121 && run != 2 {
+            width = 4;
+        } else if b == 83 {
+            width = 3;
+        } else if run == 1 {
+            width = 2;
+        }
+        var value = 0;
+        var digits = 0;
+        while ti < text.len() && digits < width && text.byte_at(ti) >= 48 && text.byte_at(ti) <= 57 {
+            value = value * 10 + (text.byte_at(ti) - 48);
+            digits = digits + 1;
+            ti = ti + 1;
+        }
+        if digits == 0 {
+            return Option::None;
+        }
+        if run >= 2 && b != 121 && digits != width {
+            return Option::None;
+        }
+        if b == 121 && run != 2 && digits != 4 {
+            return Option::None;
+        }
+        if b == 121 {
+            if run == 2 {
+                year = 2000 + value;
+            } else {
+                year = value;
+            }
+        } else if b == 77 {
+            month = value;
+        } else if b == 100 {
+            day = value;
+        } else if b == 72 {
+            hour = value;
+            hour12 = false;
+        } else if b == 104 {
+            if value < 1 || value > 12 {
+                return Option::None;
+            }
+            hour = value % 12;
+            hour12 = true;
+        } else if b == 109 {
+            minute = value;
+        } else if b == 115 {
+            second = value;
+        } else if b == 83 {
+            millisecond = value;
+        } else {
+            return Option::None;
+        }
+    }
+    if ti != text.len() {
+        return Option::None;
+    }
+    if hour12 && pm {
+        hour = hour + 12;
+    }
+    let result = DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, millisecond: millisecond };
+    if !dt_is_valid(&result) {
+        return Option::None;
+    }
+    return Option::Some(result);
+}
+
+fn time_parse_date(text: &String, format: &String) -> Option<LocalDate> {
+    match time_parse_datetime_pattern(text, format) {
+        Some(dt) => {
+            return Option::Some(local_date_from_datetime(&dt));
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// timeout with cooperative cancellation: the operation receives
+// a CancelToken; on timeout the token is cancelled before
+// returning None, so an operation that checks the token (or
+// sleeps with sleep_cancellable) stops promptly. An operation
+// that ignores the token still cannot be force-cancelled.
+fn time_timeout_cancellable<T>(duration: &Duration, operation: fn(CancelToken) -> T) -> Option<T> {
+    let token = cancel_token();
+    let results: Channel<T> = channel(1);
+    spawn(|| -> Int {
+        let value = operation(token);
+        results.send(value);
+        return 0;
+    });
+    var ms = duration.milliseconds;
+    if ms < 0 {
+        ms = 0;
+    }
+    var outcome: Option<T> = Option::None;
+    select {
+        received = results.recv() => {
+            outcome = received;
+        },
+        timeout(ms) => {
+            token.cancel();
+            outcome = Option::None;
+        },
+    }
+    return outcome;
+}
+
+// Async sleep (specification 13.3): calling it spawns the wait
+// on its own thread and returns a Task; await joins it. The
+// wait itself is the monotonic time_sleep.
+async fn time_sleep_async(duration: Duration) -> Unit {
+    time_sleep(&duration);
+    return;
+}
