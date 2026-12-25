@@ -630,15 +630,19 @@ pub fn render_char_literal(c: char) -> String {
     }
 }
 
-/// One bound of an integer range pattern. `value` is the signed
-/// bound (i128 so UInt64 bounds fit); `suffix` records the
-/// written suffix, if any — a suffixed bound must match the
-/// scrutinee type, an unsuffixed bound adopts any integer
-/// scrutinee type it fits in.
+/// One bound of an integer or Char range pattern. `value` is the
+/// signed bound (i128 so UInt64 bounds fit; a Char bound carries
+/// its codepoint); `suffix` records the written suffix, if any —
+/// a suffixed bound must match the scrutinee type, an unsuffixed
+/// bound adopts any integer scrutinee type it fits in (or Char,
+/// when the value is a valid codepoint range end). `is_char`
+/// marks a bound written as a Char literal (`'a'..='c'`), which
+/// only matches a Char scrutinee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RangeBound {
     pub value: i128,
     pub suffix: Option<NumSuffix>,
+    pub is_char: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -731,14 +735,14 @@ pub enum Pattern {
     Literal(LitPat),
     Tuple(Vec<Pattern>),
     Or(Vec<Pattern>),
-    /// Integer range pattern: `1..=9`, `1..10`, `5..`, `..=0`,
-    /// `..10`, `0u8..=255u8`. At least one bound is present (the
-    /// parser rejects a bare `..`); `inclusive` distinguishes
-    /// `..=` from `..` for the upper bound. Matches any integer
-    /// scrutinee; the checker rejects empty ranges, bounds that
-    /// do not fit the scrutinee type, and suffixed bounds whose
-    /// type differs from the scrutinee. A range never makes a
-    /// match exhaustive by itself.
+    /// Integer or Char range pattern: `1..=9`, `1..10`, `5..`,
+    /// `..=0`, `..10`, `0u8..=255u8`, `'a'..='c'`, `..='z'`.
+    /// At least one bound is present (the parser rejects a bare
+    /// `..`); `inclusive` distinguishes `..=` from `..` for the
+    /// upper bound. Matches any integer or Char scrutinee; the
+    /// checker rejects empty ranges, bounds that do not fit the
+    /// scrutinee type, Char bounds on a non-Char scrutinee, and
+    /// suffixed bounds whose type differs from the scrutinee.
     Range {
         lo: Option<RangeBound>,
         hi: Option<RangeBound>,

@@ -55,6 +55,144 @@ pub fn num_value_type(v: NumValue) -> Type {
 /// integer-to-integer and float-to-integer overflow panics
 /// (decision D5), float-to-integer truncates toward zero, and
 /// there are no implicit conversions between numeric types.
+/// Wave-12 networking builtins: (name, argument kinds, return
+/// kind, runtime symbol). Argument kinds: `I` = Int, `S` =
+/// &String/String, `B` = Bool. Return kinds: `I`/`S`/`B` as
+/// above. One table drives the checker, YIR lowering and the
+/// YIR runtime-call whitelist so the three cannot drift.
+/// Semantics are documented in docs/deepen12-net.md; hosts are
+/// IPv4/IPv6 literals, `localhost`, /etc/hosts names, or DNS
+/// names (system nameservers), resolved by the runtime.
+pub const NET12_BUILTINS: &[(&str, &str, &str, &str)] = &[
+    ("net_resolve", "S", "S", "yev_rt_net_resolve"),
+    ("net_parse_ip", "S", "S", "yev_rt_net_parse_ip"),
+    ("net_last_error", "", "I", "yev_rt_net_last_error"),
+    ("net_error_string", "I", "S", "yev_rt_net_error_string"),
+    ("net_hostname", "", "S", "yev_rt_net_hostname"),
+    (
+        "tcp_connect_timeout",
+        "SII",
+        "I",
+        "yev_rt_tcp_connect_timeout",
+    ),
+    ("tcp_listen_addr", "SI", "I", "yev_rt_tcp_listen_addr"),
+    ("tcp_listen6", "I", "I", "yev_rt_tcp_listen6"),
+    ("tcp_accept_timeout", "II", "I", "yev_rt_tcp_accept_timeout"),
+    ("tcp_peer_host", "I", "S", "yev_rt_tcp_peer_host"),
+    ("tcp_peer_port", "I", "I", "yev_rt_tcp_peer_port"),
+    ("tcp_local_host", "I", "S", "yev_rt_tcp_local_host"),
+    ("tcp_local_port", "I", "I", "yev_rt_tcp_local_port"),
+    ("tcp_recv_n", "II", "S", "yev_rt_tcp_recv_n"),
+    ("tcp_shutdown", "II", "B", "yev_rt_tcp_shutdown"),
+    (
+        "tcp_set_read_timeout",
+        "II",
+        "B",
+        "yev_rt_tcp_set_read_timeout",
+    ),
+    (
+        "tcp_set_write_timeout",
+        "II",
+        "B",
+        "yev_rt_tcp_set_write_timeout",
+    ),
+    (
+        "udp_set_read_timeout",
+        "II",
+        "B",
+        "yev_rt_udp_set_read_timeout",
+    ),
+    (
+        "udp_set_write_timeout",
+        "II",
+        "B",
+        "yev_rt_udp_set_write_timeout",
+    ),
+    ("tcp_set_nodelay", "IB", "B", "yev_rt_tcp_set_nodelay"),
+    ("tcp_get_nodelay", "I", "I", "yev_rt_tcp_get_nodelay"),
+    ("tcp_set_keepalive", "IB", "B", "yev_rt_tcp_set_keepalive"),
+    ("tcp_get_keepalive", "I", "I", "yev_rt_tcp_get_keepalive"),
+    (
+        "tcp_set_keepalive_params",
+        "IIII",
+        "B",
+        "yev_rt_tcp_set_keepalive_params",
+    ),
+    ("udp_bind_addr", "SI", "I", "yev_rt_udp_bind_addr"),
+    ("udp_bind6", "I", "I", "yev_rt_udp_bind6"),
+    (
+        "udp_bind_reuse_addr",
+        "SI",
+        "I",
+        "yev_rt_udp_bind_reuse_addr",
+    ),
+    ("udp_local_host", "I", "S", "yev_rt_udp_local_host"),
+    ("udp_disconnect", "I", "B", "yev_rt_udp_disconnect"),
+    ("udp_peek", "I", "S", "yev_rt_udp_peek"),
+    ("udp_set_broadcast", "IB", "B", "yev_rt_udp_set_broadcast"),
+    ("udp_get_broadcast", "I", "I", "yev_rt_udp_get_broadcast"),
+    ("udp_set_ttl", "II", "B", "yev_rt_udp_set_ttl"),
+    ("udp_get_ttl", "I", "I", "yev_rt_udp_get_ttl"),
+    (
+        "udp_set_multicast_ttl",
+        "II",
+        "B",
+        "yev_rt_udp_set_multicast_ttl",
+    ),
+    (
+        "udp_set_multicast_loop",
+        "IB",
+        "B",
+        "yev_rt_udp_set_multicast_loop",
+    ),
+    ("udp_join_multicast", "IS", "B", "yev_rt_udp_join_multicast"),
+    (
+        "udp_leave_multicast",
+        "IS",
+        "B",
+        "yev_rt_udp_leave_multicast",
+    ),
+    (
+        "sock_set_recv_buffer",
+        "II",
+        "B",
+        "yev_rt_sock_set_recv_buffer",
+    ),
+    (
+        "sock_set_send_buffer",
+        "II",
+        "B",
+        "yev_rt_sock_set_send_buffer",
+    ),
+    (
+        "sock_get_recv_buffer",
+        "I",
+        "I",
+        "yev_rt_sock_get_recv_buffer",
+    ),
+    (
+        "sock_get_send_buffer",
+        "I",
+        "I",
+        "yev_rt_sock_get_send_buffer",
+    ),
+    ("sock_set_reuseaddr", "IB", "B", "yev_rt_sock_set_reuseaddr"),
+    ("sock_get_reuseaddr", "I", "I", "yev_rt_sock_get_reuseaddr"),
+];
+pub fn net12_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    NET12_BUILTINS
+        .iter()
+        .find(|(n, _, _, _)| *n == name)
+        .map(|(_, a, r, rt)| (*a, *r, *rt))
+}
+pub fn net12_ret_type(kind: &str) -> Type {
+    match kind {
+        "S" => Type::Str,
+        "B" => Type::Bool,
+        _ => Type::Int,
+    }
+}
+
 pub fn conversion_target(name: &str) -> Option<Type> {
     Some(match name {
         "toInt" => Type::Int,
@@ -2072,18 +2210,84 @@ impl Checker {
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
                         | "tcp_recv" | "os_random" | "class_name" | "udp_recv"
-                        | "udp_recv_from" | "udp_peer_host" => Some(Type::Str),
+                        | "udp_recv_from" | "udp_peer_host" | "net_resolve" | "net_parse_ip"
+                        | "net_error_string" | "net_hostname" | "tcp_peer_host"
+                        | "tcp_local_host" | "tcp_recv_n" | "udp_local_host" | "udp_peek" => {
+                            Some(Type::Str)
+                        }
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
                         "panic" | "exit" => Some(Type::Never),
                         "read_file" => Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str))),
-                        "write_file" | "append_file" | "file_exists" | "remove_file"
-                        | "tcp_send" | "tcp_close" | "udp_connect" | "udp_send" | "udp_send_to"
-                        | "udp_close" | "tcp_set_timeout" | "udp_set_timeout" | "rename_file"
-                        | "fsync_file" | "fsync_dir" | "file_unlock" => Some(Type::Bool),
-                        "tcp_connect" | "tcp_listen" | "tcp_accept" | "arg_count" | "time_ms"
-                        | "toInt" | "udp_bind" | "udp_peer_port" | "udp_local_port"
+                        "list_dir" => Some(Type::Result(
+                            Box::new(Type::List(Box::new(Type::Str))),
+                            Box::new(Type::Str),
+                        )),
+                        "write_file"
+                        | "append_file"
+                        | "file_exists"
+                        | "remove_file"
+                        | "tcp_send"
+                        | "tcp_close"
+                        | "udp_connect"
+                        | "udp_send"
+                        | "udp_send_to"
+                        | "udp_close"
+                        | "tcp_set_timeout"
+                        | "udp_set_timeout"
+                        | "rename_file"
+                        | "fsync_file"
+                        | "fsync_dir"
+                        | "file_unlock"
+                        | "tcp_shutdown"
+                        | "tcp_set_read_timeout"
+                        | "tcp_set_write_timeout"
+                        | "udp_set_read_timeout"
+                        | "udp_set_write_timeout"
+                        | "tcp_set_nodelay"
+                        | "tcp_set_keepalive"
+                        | "tcp_set_keepalive_params"
+                        | "udp_disconnect"
+                        | "udp_set_broadcast"
+                        | "udp_set_ttl"
+                        | "udp_set_multicast_ttl"
+                        | "udp_set_multicast_loop"
+                        | "udp_join_multicast"
+                        | "udp_leave_multicast"
+                        | "sock_set_recv_buffer"
+                        | "sock_set_send_buffer"
+                        | "sock_set_reuseaddr"
+                        | "is_dir"
+                        | "is_symlink"
+                        | "make_dir"
+                        | "remove_dir" => Some(Type::Bool),
+                        "tcp_connect"
+                        | "tcp_listen"
+                        | "tcp_accept"
+                        | "arg_count"
+                        | "time_ms"
+                        | "toInt"
+                        | "udp_bind"
+                        | "udp_peer_port"
+                        | "udp_local_port"
+                        | "net_last_error"
+                        | "tcp_connect_timeout"
+                        | "tcp_listen_addr"
+                        | "tcp_listen6"
+                        | "tcp_accept_timeout"
+                        | "tcp_peer_port"
+                        | "tcp_local_port"
+                        | "tcp_get_nodelay"
+                        | "tcp_get_keepalive"
+                        | "udp_bind_addr"
+                        | "udp_bind6"
+                        | "udp_bind_reuse_addr"
+                        | "udp_get_broadcast"
+                        | "udp_get_ttl"
+                        | "sock_get_recv_buffer"
+                        | "sock_get_send_buffer"
+                        | "sock_get_reuseaddr"
                         | "file_try_lock" => Some(Type::Int),
                         "toFloat" => Some(Type::Float),
                         "toInt8" => Some(Type::Int8),
@@ -2382,9 +2586,58 @@ impl Checker {
             "udp_local_port",
             "tcp_set_timeout",
             "udp_set_timeout",
+            "net_resolve",
+            "net_parse_ip",
+            "net_last_error",
+            "net_error_string",
+            "net_hostname",
+            "tcp_connect_timeout",
+            "tcp_listen_addr",
+            "tcp_listen6",
+            "tcp_accept_timeout",
+            "tcp_peer_host",
+            "tcp_peer_port",
+            "tcp_local_host",
+            "tcp_local_port",
+            "tcp_recv_n",
+            "tcp_shutdown",
+            "tcp_set_read_timeout",
+            "tcp_set_write_timeout",
+            "udp_set_read_timeout",
+            "udp_set_write_timeout",
+            "tcp_set_nodelay",
+            "tcp_get_nodelay",
+            "tcp_set_keepalive",
+            "tcp_get_keepalive",
+            "tcp_set_keepalive_params",
+            "udp_bind_addr",
+            "udp_bind6",
+            "udp_bind_reuse_addr",
+            "udp_local_host",
+            "udp_disconnect",
+            "udp_peek",
+            "udp_set_broadcast",
+            "udp_get_broadcast",
+            "udp_set_ttl",
+            "udp_get_ttl",
+            "udp_set_multicast_ttl",
+            "udp_set_multicast_loop",
+            "udp_join_multicast",
+            "udp_leave_multicast",
+            "sock_set_recv_buffer",
+            "sock_set_send_buffer",
+            "sock_get_recv_buffer",
+            "sock_get_send_buffer",
+            "sock_set_reuseaddr",
+            "sock_get_reuseaddr",
             "rename_file",
             "fsync_file",
             "fsync_dir",
+            "list_dir",
+            "is_dir",
+            "is_symlink",
+            "make_dir",
+            "remove_dir",
             "file_try_lock",
             "file_unlock",
             "arg_count",
@@ -5558,19 +5811,23 @@ impl Checker {
                 ..
             } => {
                 let ft = self.check_expr(from, None).deref();
-                if !ft.is_integer() && ft != Type::Error {
+                if !ft.is_integer() && ft != Type::Char && ft != Type::Error {
                     self.err(
                         from.span,
                         "E102",
                         format!(
-                            "range start must be an integer type, found {}",
+                            "range start must be an integer type or Char, found {}",
                             ft.display()
                         ),
                     );
                 }
                 let tt = self.check_expr(to, Some(&ft));
                 self.expect_type(to.span, &ft, &tt, "range end");
-                let var_ty = if ft.is_integer() { ft } else { Type::Int };
+                let var_ty = if ft.is_integer() || ft == Type::Char {
+                    ft
+                } else {
+                    Type::Int
+                };
                 self.loop_depth += 1;
                 self.push_loop_label(label, *span);
                 for pass in 0..2 {
@@ -8708,18 +8965,43 @@ impl Checker {
                     }
                     return Type::Bool;
                 }
-                "fsync_file" | "fsync_dir" | "file_try_lock" => {
+                "fsync_file" | "fsync_dir" | "file_try_lock" | "list_dir" | "is_dir"
+                | "is_symlink" | "make_dir" | "remove_dir" => {
                     if args.len() != 1 {
                         self.err(span, "E102", format!("`{name}` takes exactly one argument"));
                     }
                     for arg in args {
                         self.check_arg(arg, &Type::Ref(false, Box::new(Type::Str)));
                     }
-                    return if name == "file_try_lock" {
-                        Type::Int
-                    } else {
-                        Type::Bool
+                    return match name.as_str() {
+                        "file_try_lock" => Type::Int,
+                        "list_dir" => Type::Result(
+                            Box::new(Type::List(Box::new(Type::Str))),
+                            Box::new(Type::Str),
+                        ),
+                        _ => Type::Bool,
                     };
+                }
+                _ if net12_builtin(name).is_some() => {
+                    let (kinds, ret, _) = net12_builtin(name).expect("guarded");
+                    if args.len() != kinds.len() {
+                        self.err(
+                            span,
+                            "E102",
+                            format!("`{name}` takes {} argument(s)", kinds.len()),
+                        );
+                    }
+                    for (arg, kind) in args.iter().zip(kinds.chars()) {
+                        match kind {
+                            'S' => self.check_arg(arg, &Type::Ref(false, Box::new(Type::Str))),
+                            'B' => self.check_arg(arg, &Type::Bool),
+                            _ => self.check_arg(arg, &Type::Int),
+                        };
+                    }
+                    for arg in args.iter().skip(kinds.len()) {
+                        self.check_expr(arg, None);
+                    }
+                    return net12_ret_type(ret);
                 }
                 "append_file" => {
                     if args.len() != 2 {
@@ -9693,18 +9975,29 @@ impl Checker {
                 ),
             },
             Pattern::Range { lo, hi, inclusive } => {
-                if !st.is_integer() && *st != Type::Error {
+                if !st.is_integer() && *st != Type::Char && *st != Type::Error {
                     self.err(
                         span,
                         "E102",
                         format!(
-                            "range pattern can only match an integer type, found {}",
+                            "range pattern can only match an integer type or Char, found {}",
                             st.display()
                         ),
                     );
                 }
                 for bound in [lo, hi].into_iter().flatten() {
-                    if let Some(sfx) = bound.suffix {
+                    if bound.is_char {
+                        if *st != Type::Char && *st != Type::Error {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "range pattern bound type Char does not match scrutinee {}",
+                                    st.display()
+                                ),
+                            );
+                        }
+                    } else if let Some(sfx) = bound.suffix {
                         let bt = Type::from_name(sfx.type_name()).expect("suffix type");
                         if bt != *st && *st != Type::Error {
                             self.err(
@@ -9717,17 +10010,27 @@ impl Checker {
                                 ),
                             );
                         }
-                    } else if let Some((min, max)) = st.int_range() {
-                        if bound.value < min || bound.value > max {
-                            self.err(
-                                span,
-                                "E102",
-                                format!(
-                                    "range pattern bound {} is out of range for {}",
-                                    bound.value,
-                                    st.display()
-                                ),
-                            );
+                    } else {
+                        // An unsuffixed bound adopts the scrutinee
+                        // type: an integer type it fits in, or Char
+                        // when the value is a codepoint range end.
+                        let range = if *st == Type::Char {
+                            Some((0, 0x10FFFF))
+                        } else {
+                            st.int_range()
+                        };
+                        if let Some((min, max)) = range {
+                            if bound.value < min || bound.value > max {
+                                self.err(
+                                    span,
+                                    "E102",
+                                    format!(
+                                        "range pattern bound {} is out of range for {}",
+                                        bound.value,
+                                        st.display()
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -9976,6 +10279,8 @@ impl Checker {
                 self.expect_type(guard.span, &Type::Bool, &gt, "match guard");
                 covered = covered_before;
                 has_wildcard = wild_before;
+            } else if st == Type::Char {
+                collect_int_intervals(&arm.pattern, 0, 0x10FFFF, &mut int_intervals);
             } else if let Some((min, max)) = st.int_range() {
                 collect_int_intervals(&arm.pattern, min, max, &mut int_intervals);
             }
@@ -10013,6 +10318,13 @@ impl Checker {
                         if !(covered.contains("Bool(true)") && covered.contains("Bool(false)")) {
                             self.err(span, "E103", "non-exhaustive match on Bool");
                         }
+                    } else if st == Type::Char
+                        && int_intervals_cover_all(&int_intervals, 0, 0xD7FF)
+                        && int_intervals_cover_all(&int_intervals, 0xE000, 0x10FFFF)
+                    {
+                        // Range/literal arms jointly cover every
+                        // Unicode scalar value (the surrogate gap
+                        // holds no Char).
                     } else if st
                         .int_range()
                         .is_some_and(|(min, max)| int_intervals_cover_all(&int_intervals, min, max))
@@ -10059,6 +10371,8 @@ fn collect_int_intervals(p: &Pattern, min: i128, max: i128, out: &mut Vec<(i128,
         Pattern::Literal(LitPat::Num(v)) => {
             if let Some(n) = v.int_value() {
                 out.push((n, n));
+            } else if let crate::ast::NumValue::Char(c) = v {
+                out.push((*c as i128, *c as i128));
             }
         }
         Pattern::Range { lo, hi, inclusive } => {

@@ -218,9 +218,9 @@ CURATED = [
     (r"\p{White_Space}+", "a\u00a0 b", "1,4"),
     (r"\p{Any}", "\n", "0,1"),
     (r"[\p{L}\d]+", " سلام١٢٣ ", "1,15"),
-    (r"\p{Arabic}", "س", "INVALID"),   # script: not embedded
+    (r"\p{Arabic}", "س", "0,2"),   # script: wave 12
     (r"\p{Foo}", "x", "INVALID"),
-    (r"\p{gc=Lu}", "A", "INVALID"),
+    (r"\p{gc=Lu}", "A", "0,1"),   # gc= form: wave 12
     # braced escapes / verbose
     (r"\u{1f600}", "a😀b", "1,5"), (r"\x{627}", "سلام", "4,6"),
     ("(?x)س ل ا م", "سلام", "0,8"),

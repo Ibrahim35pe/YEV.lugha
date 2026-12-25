@@ -1108,7 +1108,7 @@ fn main() -> Int {
         && dns_dnssec_algorithm_supported(13)
         && dns_dnssec_algorithm_supported(14)
         && dns_dnssec_algorithm_supported(15)
-        && !dns_dnssec_algorithm_supported(16)
+        && dns_dnssec_algorithm_supported(16)
         && !dns_dnssec_algorithm_supported(1));
 
     // Canonical ordering (RFC 4034 6.1 example order).
@@ -1687,7 +1687,9 @@ def main():
     ref(&"alg13_expired", &verdict_of(
         &dns_parse_message_raw(&unhex(&"{expired13.hex()}")),
         &"www.alg.example", 1, now));''')
-        # Unsupported algorithm 16 (Ed448-shaped fake).
+        # Algorithm 16 with a fake key/signature (wave 12:
+        # supported, so the verdict is bogus, not
+        # indeterminate).
         fake_key = Key(16, b"\x01" * 57, lambda data: b"\x02" * 114)
         unsupported = alg_fixture_message(fake_key)
         denial_cases = [
@@ -1832,7 +1834,7 @@ def main():
                   refs[f"alg{alg}_tampered"], "bogus")
         exact("alg13_expired", refs["alg13_expired"], "bogus")
         exact("alg16_verdict", refs["alg16_verdict"],
-              "indeterminate")
+              "bogus")
         # Signed data reference: rebuild canonical bytes.
         key13 = keys["example"]
         head = struct.pack(">HBBIIIH", 1, 13, 3, 3600,

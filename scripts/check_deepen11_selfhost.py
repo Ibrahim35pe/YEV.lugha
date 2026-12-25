@@ -10,9 +10,9 @@ Valid programs: byte-identical stdout/stderr/exit through
 Stage 0 and the self compiler, accepted by self checker and
 parser. Invalid programs: rejected by Stage 0, self checker
 (frozen code) and self compiler. Char range patterns and
-Char for-ranges are required by the wave-11 task but are
-rejected by Stage 0 in this tree (E002/E102); they are
-asserted as a named divergence, not as parity. The new
+Char for-ranges were a named divergence in wave 11 (Stage 0
+rejected them); wave 12 implemented them in Stage 0, so they
+are ordinary valid differential cases now. The new
 runtime builtins have no Stage 0 counterpart in this tree
 (parallel track), so they are exercised self-only against
 their stated signatures/semantics; udp_send_to may return
@@ -561,11 +561,11 @@ def main():
             " for i in 1i16..4i16 { println(i); }"
             " return 0; }",
             "2\n3\n250\n251\n252\n253\n254\n255\n1\n2\n3\n")
-        h.divergence("char-range-pattern",
+        h.valid("char-range-pattern",
             "fn main() -> Int {"
             " match 'b' { 'a'..='c' => println(1),"
             " _ => println(0) }; return 0; }", "1\n")
-        h.divergence("char-for-range",
+        h.valid("char-for-range",
             "fn main() -> Int {"
             " for c in 'a'..='c' { println(c); }"
             " return 0; }", "a\nb\nc\n")

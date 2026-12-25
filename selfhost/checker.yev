@@ -3539,6 +3539,10 @@ fn is_builtin_name(name: &String) -> Bool {
         || str_eq(name, &"udp_set_timeout")
         || str_eq(name, &"rename_file") || str_eq(name, &"fsync_file")
         || str_eq(name, &"fsync_dir")
+        || str_eq(name, &"list_dir") || str_eq(name, &"is_dir")
+        || str_eq(name, &"is_symlink")
+        || str_eq(name, &"make_dir")
+        || str_eq(name, &"remove_dir")
         || str_eq(name, &"file_try_lock")
         || str_eq(name, &"file_unlock")
         || str_eq(name, &"spawn")
@@ -6607,13 +6611,25 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
         return "Bool";
     }
     if str_eq(name, &"fsync_file")
-        || str_eq(name, &"fsync_dir") {
+        || str_eq(name, &"fsync_dir")
+        || str_eq(name, &"is_dir")
+        || str_eq(name, &"is_symlink")
+        || str_eq(name, &"make_dir")
+        || str_eq(name, &"remove_dir") {
         arity_check(c, src, pos, 1, &what);
         if arg_types.len() == 1 {
             expect_compat(c, src, pos, &"String",
                           &strip_ref(&arg_types[0]), &what);
         }
         return "Bool";
+    }
+    if str_eq(name, &"list_dir") {
+        arity_check(c, src, pos, 1, &what);
+        if arg_types.len() == 1 {
+            expect_compat(c, src, pos, &"String",
+                          &strip_ref(&arg_types[0]), &what);
+        }
+        return "(Result (List String) String)";
     }
     if str_eq(name, &"channel") {
         arity_check(c, src, pos, 1, &what);
@@ -10266,6 +10282,13 @@ fn scalar_intervals_cover_all(ty: &String, los: &List<Int>,
     }
     i = 0;
     while i < nlos.len() {
+        if str_eq(ty, &"Char") && need >= 55296
+            && need <= 57343 {
+            // The surrogate gap holds no Char: coverage may
+            // resume at U+E000 (`..='\u{D7FF}'` plus
+            // `'\u{E000}'..` is exhaustive).
+            need = 57344;
+        }
         if nlos[i] > need {
             return false;
         }
@@ -10336,9 +10359,11 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
         p = body_r.pos;
         truncate_locals(c, saved_locals);
         restore_moved(c, &moved_before);
-        if arms == 0 {
+        if arms == 0 && !body_diverges {
             result_type = dup(&body_r.text);
-        } else if c.checking == 1
+        } else if arms > 0 && !body_diverges
+            && !str_eq(&result_type, &"?")
+            && c.checking == 1
             && !compatible(c, &result_type, &body_r.text)
             && lub_name(c, &result_type, &body_r.text).len()
                 == 0 {
@@ -10348,7 +10373,9 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
             msg = msg + display_type(&body_r.text);
             die_sem_int(src, pos, &"E102", &msg);
         }
-        if str_eq(&result_type, &"Unit")
+        if (str_eq(&result_type, &"Unit")
+            || str_eq(&result_type, &"?"))
+            && !body_diverges
             && !str_eq(&body_r.text, &"Unit") {
             result_type = dup(&body_r.text);
         }

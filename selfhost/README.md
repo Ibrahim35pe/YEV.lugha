@@ -309,7 +309,9 @@ cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
   لـInt/Bool/String، `to_string`، `panic`، `exit`،
   `arg_count`/`arg`، `env`، `input`، `read_file`/
   `write_file`/`append_file`/`file_exists`/`remove_file`،
-  `time_ms`/`sleep_ms`، `char_string`/`byte_string`.
+  `list_dir`/`is_dir`/`is_symlink`/`make_dir`/`remove_dir`
+  (الموجة 12)، `time_ms`/`sleep_ms`،
+  `char_string`/`byte_string`.
 - الـAssembly المولّد فيه `_start` وruntime خاص به (syscall
   فقط، بلا libc، مخصّص bump على mmap بحجم 1GiB افتراضيًا لا يحرّر؛ رُفع من 256MiB لأن فحص/ترجمة مصادر selfhost نفسها (~260KB) تجاوزها، والصفحات المقيمة هي الملموسة فقط).
   تمثيل القيم خاص بهذا المترجم وليس ABI 0: كل قيمة خانة 8
@@ -348,12 +350,22 @@ MPMC مع `select` (مسح بترتيب الكتابة، timeout/default)،
 والخصائص `get`/`set` بإرسال افتراضي، وTCP builtins،
 وأي عدد معاملات، وهروب `\u{...}` في الأدوات الثلاث.
 
-ما لا يدعمه، بصراحة: Float وبقية الأنواع الرقمية،
-generics للـclasses/traits/الطرق (الtraits والطرق
-العامة يرفضها Stage 0 أيضًا)، imports في الـcompiler،
-و`@derive`/annotations والماكرو والانعكاس — تُرفض
-برسالة نطاق فرعي واضحة في الأدوات الثلاث. وحدود داخل
-النطاق:
+ويدعم (الموجة 11، `docs/deepen11-selfhost.md`):
+`@derive`/annotations والماكرو الصحي والانعكاس،
+imports نسبية عبر الملفات، والعائلة الرقمية كاملة
+(Float/Float32/Int8..UInt64/Char) بأنماط مدى وحلقات
+`for` على Char (تخطي فجوة surrogates). ويدعم (الموجة
+12، `docs/deepen12-selfhost.md`): imports من نوع
+`import "pkg:name"` تُحل كـStage 0 (تبعيات مسار،
+workspace، سجل محلي/vendor مع yanked وقفل وhashes،
+وHTTP مع cache موثّق؛ HTTPS من cache فقط والحزم
+الموقعة Ed25519 تُرفض برسالة واضحة)، وإصدار AArch64
+بـ`compiler --aarch64 file.yev [out.s]` (يُجمَّع بـclang
+ولم يُنفَّذ على عتاد AArch64 هنا).
+
+ما لا يدعمه، بصراحة: generics للـclasses/traits/الطرق
+(الtraits والطرق العامة يرفضها Stage 0 أيضًا) — تُرفض
+برسالة نطاق فرعي واضحة. وحدود داخل النطاق:
 
 - بدائل Or التي تربط الاسم نفسه من مواضع مختلفة في
   scrutinee (مثل `Point { x: v, y: _ } | Point { x: _, y: v }`)
@@ -373,6 +385,33 @@ generics للـclasses/traits/الطرق (الtraits والطرق
   (Unit مقابل Int)؛ تساهل معروف.
 - لا تحسينات؛ كل متغير خانة مكدس وتُعاد الخانات بين الكتل
   الشقيقة. الذاكرة لا تُحرّر أبدًا (arena).
+
+## نتائج الموجة الثانية عشرة: pkg imports وAArch64 وأنماط مدى Char (2026-12-25)
+
+المعيار المعلن في `docs/deepen12-selfhost.md`: الـcompiler
+الذاتي يحل `import "pkg:name"` كمحمّل Stage 0 (مشروع/
+workspace/تبعيات مسار/سجل/vendor/yanked/قفل/semver/
+hashes، وHTTP مع cache)، ويصدر AArch64 بـ`--aarch64`،
+وأنماط مدى Char وحلقات `for` عليها تعمل في Stage 0
+والأدوات الذاتية معًا (كانت تباعدًا: الذاتية تقبل
+وStage 0 يرفض؛ المواصفة تتطلبها فطُبّقت في Stage 0)،
+مع builtins مجلدات جديدة في كل مكان
+(`list_dir`/`is_dir`/`is_symlink`/`make_dir`/
+`remove_dir`). الاختبار التفاضلي
+`scripts/check_deepen12_selfhost.py`: **179/179 فحصًا
+ناجحًا** — Char صحيح/خاطئ، builtins، تجارب pkg صحيحة
+وخاطئة (مسار/workspace/سجل/قفل/yanked/vendor/HTTP/
+cache/عبث hashes/روابط رمزية)، تجميع AArch64 بـclang،
+ونقطة ثابتة byte-identical ‏(5,450,169 بايت) مع جيل
+ثانٍ يحل pkg ويصدر AArch64. انحدار: موجات 8 ‏(476/476)
+و9 ‏(428/428) و10 ‏(279/279) و11 ‏(187/187)، و`cargo
+test` ‏(78/78). التصنيف صريح: جزئي — لا فصل مواصفة
+مكتمل والعدد يبقى 0/31؛ الباقي القابل للإغلاق: جلب
+HTTPS والتحقق Ed25519 في الـcompiler الذاتي، حل pkg في
+الـchecker (يبقى تدريجيًا)، تنفيذ AArch64 على عتاد/
+محاكاة، فجوات checker التدريجية، ومجموعات تفاضلية
+أوسع. المحظور: classes عامة وتوابعها
+وYAML/Markdown/Template.
 
 ## نتائج الموجة العاشرة: lazy/channels/select وبقية الفجوات القابلة للإغلاق (2026-12-25)
 

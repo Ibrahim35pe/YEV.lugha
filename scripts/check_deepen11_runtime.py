@@ -125,8 +125,10 @@ fn main() -> Int {
     ref(&"send_unconnected", &to_string(udp_send(a, &"x")));
     ref(&"connect_bad1",
         &to_string(udp_connect(a, &"999.1.1.1", 53)));
+    // Wave 12: hostnames resolve (DNS/hosts); only invalid
+    // syntax fails here (udp_bind stays IPv4, wave-11 shape).
     ref(&"connect_bad2",
-        &to_string(udp_connect(a, &"example.com", 53)));
+        &to_string(udp_connect(a, &"bad_host!.example", 53)));
     ref(&"connect_bad3",
         &to_string(udp_connect(a, &"1.2.3", 53)));
     ref(&"connect_bad4",

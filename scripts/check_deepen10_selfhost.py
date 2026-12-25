@@ -659,7 +659,7 @@ def main():
             " println(tcp_close(fd));"
             " println(t.join());"
             " println(tcp_close(server));"
-            " println(tcp_connect(&\"example.com\", 80));"
+            " println(tcp_connect(&\"999.1.1.1\", 80));"
             " return 0; }",
             "true\ntrue\ntrue\npong\ntrue\nping\ntrue\n-1\n")
         h.valid("some-inference",
