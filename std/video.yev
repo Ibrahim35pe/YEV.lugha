@@ -274,7 +274,8 @@ fn vid_config_is_valid(c: &VidConfig) -> Bool {
 // number, not an encoder promise. Invalid inputs give -1.
 fn vid_recommended_bitrate_kbps(width: Int, height: Int, fps: Int,
                                 codec: Int) -> Int {
-    if width <= 0 || height <= 0 || fps <= 0 {
+    if width <= 0 || height <= 0 || fps <= 0 || width > 16384
+        || height > 16384 || fps > 1000 {
         return 0 - 1;
     }
     var divisor = 0;
@@ -306,6 +307,10 @@ fn vid_estimated_bytes(c: &VidConfig, duration_ms: Int) -> Int {
         total_kbps = total_kbps + 128;
     }
     // kbps * ms / 8 = bytes (kbps*1000 bit/s * ms/1000 s / 8).
+    // Saturate instead of overflowing on absurd durations.
+    if duration_ms > 3600000000000000000 / total_kbps {
+        return 450000000000000000;
+    }
     return total_kbps * duration_ms / 8;
 }
 // How long a recording fits in the free space, in ms; -1 when the
@@ -318,6 +323,9 @@ fn vid_max_duration_for_space(c: &VidConfig,
     }
     if total_kbps <= 0 || free_bytes < 0 {
         return 0 - 1;
+    }
+    if free_bytes > 1000000000000000000 {
+        return 8000000000000000000 / total_kbps;
     }
     return free_bytes * 8 / total_kbps;
 }
@@ -423,7 +431,7 @@ fn vid_tick(r: &mut VidRecorder, now_ms: Int,
     if r.state != VID_STATE_RECORDING && r.state != VID_STATE_PAUSED {
         return vid_reject(r, VID_NOT_READY);
     }
-    if bytes_written_total < r.bytes_written
+    if now_ms < 0 || bytes_written_total < r.bytes_written
         || (r.state == VID_STATE_RECORDING
             && now_ms < r.segment_start_ms) {
         return vid_reject(r, VID_INVALID);
@@ -474,6 +482,12 @@ fn vid_stop(r: &mut VidRecorder, now_ms: Int,
         return VidResult { outcome: VID_NOT_READY,
                            duration_ms: 0, bytes: 0 };
     }
+    if now_ms < 0 || (r.state == VID_STATE_RECORDING
+        && now_ms < r.segment_start_ms) {
+        vid_reject(r, VID_INVALID);
+        return VidResult { outcome: VID_INVALID,
+                           duration_ms: 0, bytes: 0 };
+    }
     let duration = vid_elapsed_ms(r, now_ms);
     var outcome = os_outcome;
     if outcome != VID_OK && outcome != VID_CANCELLED
@@ -505,6 +519,10 @@ fn vid_cancel(r: &mut VidRecorder, now_ms: Int) -> Int {
     if r.state != VID_STATE_RECORDING && r.state != VID_STATE_PAUSED
         && r.state != VID_STATE_FINALIZING {
         return vid_reject(r, VID_NOT_READY);
+    }
+    if now_ms < 0 || (r.state == VID_STATE_RECORDING
+        && now_ms < r.segment_start_ms) {
+        return vid_reject(r, VID_INVALID);
     }
     r.accumulated_ms = vid_elapsed_ms(r, now_ms);
     r.state = VID_STATE_CANCELLED;
@@ -571,13 +589,21 @@ fn vid_advance(p: &mut VidPlayer, elapsed_real_ms: Int) -> Int {
     if !p.playing || elapsed_real_ms <= 0 || p.duration_ms <= 0 {
         return p.position_ms;
     }
+    // Saturate absurd elapsed values (~126 years) so the speed
+    // scaling cannot overflow; count every loop crossed, not one.
+    var elapsed = elapsed_real_ms;
+    if elapsed > 4000000000000 {
+        elapsed = 4000000000000;
+    }
     var next = p.position_ms
-        + elapsed_real_ms * p.speed_milli / 1000;
+        + elapsed / 1000 * p.speed_milli
+        + elapsed % 1000 * p.speed_milli / 1000;
     if next >= p.duration_ms {
-        p.ended_count = p.ended_count + 1;
         if p.looping {
+            p.ended_count = p.ended_count + next / p.duration_ms;
             next = next % p.duration_ms;
         } else {
+            p.ended_count = p.ended_count + 1;
             next = p.duration_ms;
             p.playing = false;
         }
@@ -601,11 +627,17 @@ fn vid_buffered_percent(p: &VidPlayer) -> Int {
     if p.duration_ms <= 0 {
         return 0;
     }
+    if p.duration_ms > 1000000000000000 {
+        return p.buffered_ms / (p.duration_ms / 100);
+    }
     return p.buffered_ms * 100 / p.duration_ms;
 }
 fn vid_progress_milli(p: &VidPlayer) -> Int {
     if p.duration_ms <= 0 {
         return 0;
+    }
+    if p.duration_ms > 1000000000000000 {
+        return p.position_ms / (p.duration_ms / 1000);
     }
     return p.position_ms * 1000 / p.duration_ms;
 }
@@ -753,6 +785,7 @@ fn vid_parse_timecode(tc: &String) -> Int {
         } else {
             let b = tc.byte_at(i);
             if b < 48 || b > 57 { return 0 - 1; }
+            if digits >= 9 { return 0 - 1; }
             cur = cur * 10 + (b - 48);
             digits = digits + 1;
         }
@@ -775,11 +808,2536 @@ fn vid_parse_timecode(tc: &String) -> Int {
 }
 // Frame index containing position ms at fps (0-based); -1 bad.
 fn vid_frame_at(ms: Int, fps: Int) -> Int {
-    if ms < 0 || fps <= 0 { return 0 - 1; }
-    return ms * fps / 1000;
+    if ms < 0 || fps <= 0 || fps > 1000
+        || ms > 9000000000000000 { return 0 - 1; }
+    return ms / 1000 * fps + ms % 1000 * fps / 1000;
 }
 // Start ms of a frame index at fps; -1 bad input.
 fn vid_frame_start_ms(frame: Int, fps: Int) -> Int {
-    if frame < 0 || fps <= 0 { return 0 - 1; }
-    return frame * 1000 / fps;
+    if frame < 0 || fps <= 0 || frame > 9000000000000000 {
+        return 0 - 1;
+    }
+    return frame / fps * 1000 + frame % fps * 1000 / fps;
+}
+
+// ============================================================
+// deepen13: streaming playback, subtitles, PiP/DRM decisions,
+// playlists, trickplay, error recovery (wave 13 enumeration).
+// Still no codec/decoder/network here: the adapter fetches
+// manifests/segments and decodes; this layer parses manifests
+// and subtitle files, decides quality/buffering/recovery, and
+// tracks session state exactly. See docs/deepen13-engines.md.
+// ============================================================
+
+// ---- small string/number helpers ----
+fn vid_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            let letters = "abcdefghijklmnopqrstuvwxyz";
+            out += letters.slice(b - 65, b - 64);
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn vid_trim(s: &String) -> String {
+    var start = 0;
+    var end = s.len();
+    var scanning = true;
+    while scanning && start < s.len() {
+        let b = s.byte_at(start);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            start = start + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    scanning = true;
+    while scanning && end > start {
+        let b = s.byte_at(end - 1);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            end = end - 1;
+        } else {
+            scanning = false;
+        }
+    }
+    return s.slice(start, end);
+}
+// Index of needle in haystack at or after `from`, or -1.
+fn vid_index_of(haystack: &String, needle: &String,
+                from: Int) -> Int {
+    if needle.len() == 0 {
+        return from;
+    }
+    var i = from;
+    if i < 0 {
+        i = 0;
+    }
+    while i + needle.len() <= haystack.len() {
+        if haystack.slice(i, i + needle.len()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Split into lines, tolerating CRLF and a final line with no
+// terminator. Empty input yields no lines.
+fn vid_lines(text: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 10 {
+            var end = i;
+            if end > start && text.byte_at(end - 1) == 13 {
+                end = end - 1;
+            }
+            out.push(text.slice(start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < text.len() {
+        var end = text.len();
+        if end > start && text.byte_at(end - 1) == 13 {
+            end = end - 1;
+        }
+        out.push(text.slice(start, end));
+    }
+    return out;
+}
+// Parse a non-negative decimal integer; -1 when malformed.
+// At most 15 digits, so no overflow is possible.
+fn vid_parse_uint(s: &String) -> Int {
+    let t = vid_trim(s);
+    if t.len() == 0 || t.len() > 15 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < t.len() {
+        let b = t.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+// Parse a decimal number ("12", "12.5", ".5", "-3.25") to
+// milli-units; ok=false when malformed. Extra fractional digits
+// beyond 3 are truncated (manifest durations need no more).
+struct VidDecimal {
+    ok: Bool,
+    milli: Int
+}
+fn vid_parse_decimal_milli(s: &String) -> VidDecimal {
+    let t = vid_trim(s);
+    var i = 0;
+    var negative = false;
+    if i < t.len() && t.byte_at(i) == 45 {
+        negative = true;
+        i = i + 1;
+    } else if i < t.len() && t.byte_at(i) == 43 {
+        i = i + 1;
+    }
+    var whole = 0;
+    var whole_digits = 0;
+    while i < t.len() && t.byte_at(i) >= 48 && t.byte_at(i) <= 57 {
+        if whole_digits >= 12 {
+            return VidDecimal { ok: false, milli: 0 };
+        }
+        whole = whole * 10 + (t.byte_at(i) - 48);
+        whole_digits = whole_digits + 1;
+        i = i + 1;
+    }
+    var frac = 0;
+    var frac_digits = 0;
+    var saw_frac_digit = false;
+    if i < t.len() && t.byte_at(i) == 46 {
+        i = i + 1;
+        while i < t.len() && t.byte_at(i) >= 48
+            && t.byte_at(i) <= 57 {
+            saw_frac_digit = true;
+            if frac_digits < 3 {
+                frac = frac * 10 + (t.byte_at(i) - 48);
+                frac_digits = frac_digits + 1;
+            }
+            i = i + 1;
+        }
+        while frac_digits < 3 {
+            frac = frac * 10;
+            frac_digits = frac_digits + 1;
+        }
+    }
+    if i != t.len() {
+        return VidDecimal { ok: false, milli: 0 };
+    }
+    if whole_digits == 0 && !saw_frac_digit {
+        return VidDecimal { ok: false, milli: 0 };
+    }
+    var milli = whole * 1000 + frac;
+    if negative {
+        milli = 0 - milli;
+    }
+    return VidDecimal { ok: true, milli: milli };
+}
+fn vid_clamp_int(value: Int, low: Int, high: Int) -> Int {
+    if value < low {
+        return low;
+    }
+    if value > high {
+        return high;
+    }
+    return value;
+}
+
+// ---- playback session state machine ----
+// ExoPlayer/AVPlayer-shaped states. Every transition is checked:
+// an illegal one is VID_NOT_READY and changes nothing, so the UI
+// can never show "playing" for a released or errored player.
+const VID_PLAY_IDLE: Int = 0;
+const VID_PLAY_LOADING: Int = 1;
+const VID_PLAY_READY: Int = 2;
+const VID_PLAY_PLAYING: Int = 3;
+const VID_PLAY_PAUSED: Int = 4;
+const VID_PLAY_BUFFERING: Int = 5;
+const VID_PLAY_SEEKING: Int = 6;
+const VID_PLAY_ENDED: Int = 7;
+const VID_PLAY_ERROR: Int = 8;
+const VID_PLAY_RELEASED: Int = 9;
+
+struct VidSession {
+    state: Int,
+    duration_ms: Int,
+    position_ms: Int,
+    play_when_ready: Bool,
+    is_live: Bool,
+    error_kind: Int,
+    transitions: Int,
+    rejected: Int
+}
+fn vid_session_new() -> VidSession {
+    return VidSession {
+        state: VID_PLAY_IDLE, duration_ms: 0, position_ms: 0,
+        play_when_ready: false, is_live: false, error_kind: 0,
+        transitions: 0, rejected: 0
+    };
+}
+fn vid_play_state_name(state: Int) -> String {
+    if state == VID_PLAY_IDLE { return "idle"; }
+    if state == VID_PLAY_LOADING { return "loading"; }
+    if state == VID_PLAY_READY { return "ready"; }
+    if state == VID_PLAY_PLAYING { return "playing"; }
+    if state == VID_PLAY_PAUSED { return "paused"; }
+    if state == VID_PLAY_BUFFERING { return "buffering"; }
+    if state == VID_PLAY_SEEKING { return "seeking"; }
+    if state == VID_PLAY_ENDED { return "ended"; }
+    if state == VID_PLAY_ERROR { return "error"; }
+    if state == VID_PLAY_RELEASED { return "released"; }
+    return "unknown";
+}
+fn vid_session_reject(s: &mut VidSession) -> Int {
+    s.rejected = s.rejected + 1;
+    return VID_NOT_READY;
+}
+fn vid_session_move(s: &mut VidSession, state: Int) -> Int {
+    s.state = state;
+    s.transitions = s.transitions + 1;
+    return VID_OK;
+}
+// Open a source: idle/ended/error -> loading. Duration is only
+// known after prepare (0 = unknown/live until then).
+fn vid_session_open(s: &mut VidSession, is_live: Bool) -> Int {
+    if s.state != VID_PLAY_IDLE && s.state != VID_PLAY_ENDED
+        && s.state != VID_PLAY_ERROR {
+        return vid_session_reject(s);
+    }
+    s.is_live = is_live;
+    s.duration_ms = 0;
+    s.position_ms = 0;
+    s.error_kind = 0;
+    return vid_session_move(s, VID_PLAY_LOADING);
+}
+// Adapter reports the source prepared. VOD needs a positive
+// duration; live may report 0 (unbounded). Lands in ready, or
+// straight in playing when play_when_ready was set (autoplay).
+fn vid_session_prepared(s: &mut VidSession,
+                        duration_ms: Int) -> Int {
+    if s.state != VID_PLAY_LOADING && s.state != VID_PLAY_BUFFERING
+        && s.state != VID_PLAY_SEEKING {
+        return vid_session_reject(s);
+    }
+    if duration_ms < 0 || (!s.is_live && duration_ms == 0) {
+        return VID_INVALID;
+    }
+    s.duration_ms = duration_ms;
+    if s.play_when_ready {
+        return vid_session_move(s, VID_PLAY_PLAYING);
+    }
+    return vid_session_move(s, VID_PLAY_READY);
+}
+fn vid_session_play(s: &mut VidSession) -> Int {
+    s.play_when_ready = true;
+    if s.state == VID_PLAY_READY || s.state == VID_PLAY_PAUSED {
+        return vid_session_move(s, VID_PLAY_PLAYING);
+    }
+    if s.state == VID_PLAY_ENDED {
+        s.position_ms = 0;
+        return vid_session_move(s, VID_PLAY_PLAYING);
+    }
+    if s.state == VID_PLAY_LOADING || s.state == VID_PLAY_BUFFERING
+        || s.state == VID_PLAY_SEEKING
+        || s.state == VID_PLAY_PLAYING {
+        // Intent recorded; prepare/buffer-end will honour it.
+        return VID_OK;
+    }
+    s.play_when_ready = false;
+    return vid_session_reject(s);
+}
+fn vid_session_pause(s: &mut VidSession) -> Int {
+    s.play_when_ready = false;
+    if s.state == VID_PLAY_PLAYING || s.state == VID_PLAY_BUFFERING {
+        return vid_session_move(s, VID_PLAY_PAUSED);
+    }
+    if s.state == VID_PLAY_READY || s.state == VID_PLAY_PAUSED
+        || s.state == VID_PLAY_LOADING
+        || s.state == VID_PLAY_SEEKING {
+        return VID_OK;
+    }
+    return vid_session_reject(s);
+}
+// Buffering (rebuffer) only interrupts playing/ready; ending it
+// resumes playing only when the user still wants playback.
+fn vid_session_buffering(s: &mut VidSession, start: Bool) -> Int {
+    if start {
+        if s.state == VID_PLAY_PLAYING || s.state == VID_PLAY_READY {
+            return vid_session_move(s, VID_PLAY_BUFFERING);
+        }
+        return vid_session_reject(s);
+    }
+    if s.state != VID_PLAY_BUFFERING {
+        return vid_session_reject(s);
+    }
+    if s.play_when_ready {
+        return vid_session_move(s, VID_PLAY_PLAYING);
+    }
+    return vid_session_move(s, VID_PLAY_PAUSED);
+}
+fn vid_session_seek_begin(s: &mut VidSession,
+                           position_ms: Int) -> Int {
+    if s.state != VID_PLAY_READY && s.state != VID_PLAY_PLAYING
+        && s.state != VID_PLAY_PAUSED
+        && s.state != VID_PLAY_BUFFERING
+        && s.state != VID_PLAY_ENDED {
+        return vid_session_reject(s);
+    }
+    if position_ms < 0 {
+        return VID_INVALID;
+    }
+    var target = position_ms;
+    if !s.is_live && s.duration_ms > 0 && target > s.duration_ms {
+        target = s.duration_ms;
+    }
+    s.position_ms = target;
+    return vid_session_move(s, VID_PLAY_SEEKING);
+}
+fn vid_session_seek_end(s: &mut VidSession) -> Int {
+    if s.state != VID_PLAY_SEEKING {
+        return vid_session_reject(s);
+    }
+    if !s.is_live && s.duration_ms > 0
+        && s.position_ms >= s.duration_ms {
+        s.play_when_ready = false;
+        return vid_session_move(s, VID_PLAY_ENDED);
+    }
+    if s.play_when_ready {
+        return vid_session_move(s, VID_PLAY_PLAYING);
+    }
+    return vid_session_move(s, VID_PLAY_PAUSED);
+}
+fn vid_session_ended(s: &mut VidSession) -> Int {
+    if s.is_live {
+        // A live stream does not "end" by reaching the edge; the
+        // adapter reports a source error/disconnect instead.
+        return vid_session_reject(s);
+    }
+    if s.state != VID_PLAY_PLAYING && s.state != VID_PLAY_BUFFERING {
+        return vid_session_reject(s);
+    }
+    s.position_ms = s.duration_ms;
+    s.play_when_ready = false;
+    return vid_session_move(s, VID_PLAY_ENDED);
+}
+// Stop returns to idle and forgets the source (ExoPlayer stop);
+// release is terminal: every later call is refused.
+fn vid_session_stop(s: &mut VidSession) -> Int {
+    if s.state == VID_PLAY_RELEASED || s.state == VID_PLAY_IDLE {
+        return vid_session_reject(s);
+    }
+    s.duration_ms = 0;
+    s.position_ms = 0;
+    s.play_when_ready = false;
+    s.error_kind = 0;
+    return vid_session_move(s, VID_PLAY_IDLE);
+}
+fn vid_session_release(s: &mut VidSession) -> Int {
+    if s.state == VID_PLAY_RELEASED {
+        return vid_session_reject(s);
+    }
+    s.play_when_ready = false;
+    return vid_session_move(s, VID_PLAY_RELEASED);
+}
+fn vid_session_is_active(s: &VidSession) -> Bool {
+    return s.state == VID_PLAY_PLAYING
+        || s.state == VID_PLAY_BUFFERING
+        || s.state == VID_PLAY_LOADING
+        || s.state == VID_PLAY_SEEKING;
+}
+
+// ---- buffered ranges + load control ----
+// Downloaded ranges of media time, kept sorted and merged
+// (adjacent ranges within 1 ms merge, like a real buffer).
+struct VidRange {
+    start_ms: Int,
+    end_ms: Int
+}
+struct VidBuffer {
+    ranges: List<VidRange>
+}
+fn vid_buffer_new() -> VidBuffer {
+    return VidBuffer { ranges: [] };
+}
+// Add [start, end); invalid ranges are refused, overlaps merge.
+fn vid_buffer_add(b: &mut VidBuffer, start_ms: Int,
+                  end_ms: Int) -> Int {
+    if start_ms < 0 || end_ms <= start_ms {
+        return VID_INVALID;
+    }
+    var merged_start = start_ms;
+    var merged_end = end_ms;
+    var kept: List<VidRange> = [];
+    var i = 0;
+    while i < b.ranges.len() {
+        let r = b.ranges[i];
+        if r.end_ms + 1 < merged_start || r.start_ms > merged_end + 1 {
+            kept.push(r);
+        } else {
+            if r.start_ms < merged_start {
+                merged_start = r.start_ms;
+            }
+            if r.end_ms > merged_end {
+                merged_end = r.end_ms;
+            }
+        }
+        i = i + 1;
+    }
+    // Insert keeping sort order.
+    var out: List<VidRange> = [];
+    var inserted = false;
+    i = 0;
+    while i < kept.len() {
+        if !inserted && merged_start < kept[i].start_ms {
+            out.push(VidRange { start_ms: merged_start,
+                                end_ms: merged_end });
+            inserted = true;
+        }
+        out.push(kept[i]);
+        i = i + 1;
+    }
+    if !inserted {
+        out.push(VidRange { start_ms: merged_start,
+                            end_ms: merged_end });
+    }
+    b.ranges = out;
+    return VID_OK;
+}
+// Milliseconds buffered contiguously ahead of a position
+// (0 when the position itself is in a gap).
+fn vid_buffer_ahead_ms(b: &VidBuffer, position_ms: Int) -> Int {
+    var i = 0;
+    while i < b.ranges.len() {
+        let r = b.ranges[i];
+        if position_ms >= r.start_ms && position_ms < r.end_ms {
+            return r.end_ms - position_ms;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn vid_buffer_total_ms(b: &VidBuffer) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < b.ranges.len() {
+        total = total + (b.ranges[i].end_ms - b.ranges[i].start_ms);
+        i = i + 1;
+    }
+    return total;
+}
+// Drop everything before a position (played media), splitting a
+// range that straddles it.
+fn vid_buffer_discard_before(b: &mut VidBuffer,
+                             position_ms: Int) -> Unit {
+    var kept: List<VidRange> = [];
+    var i = 0;
+    while i < b.ranges.len() {
+        let r = b.ranges[i];
+        if r.end_ms > position_ms {
+            var start = r.start_ms;
+            if start < position_ms {
+                start = position_ms;
+            }
+            kept.push(VidRange { start_ms: start,
+                                 end_ms: r.end_ms });
+        }
+        i = i + 1;
+    }
+    b.ranges = kept;
+}
+// Buffer health classes for UI/telemetry.
+const VID_BUFFER_EMPTY: Int = 0;
+const VID_BUFFER_CRITICAL: Int = 1;
+const VID_BUFFER_LOW: Int = 2;
+const VID_BUFFER_HEALTHY: Int = 3;
+const VID_BUFFER_FULL: Int = 4;
+fn vid_buffer_health(ahead_ms: Int, target_ms: Int) -> Int {
+    if ahead_ms <= 0 {
+        return VID_BUFFER_EMPTY;
+    }
+    if ahead_ms < 2000 {
+        return VID_BUFFER_CRITICAL;
+    }
+    if ahead_ms < 8000 {
+        return VID_BUFFER_LOW;
+    }
+    if target_ms > 0 && ahead_ms >= target_ms {
+        return VID_BUFFER_FULL;
+    }
+    return VID_BUFFER_HEALTHY;
+}
+// Seconds until the buffer empties when downloading slower than
+// playback consumes: ahead / (1 - download/playback rate).
+// -1 = never (download keeps up), -2 = invalid input.
+fn vid_stall_in_ms(ahead_ms: Int, download_kbps: Int,
+                   playback_kbps: Int) -> Int {
+    if ahead_ms < 0 || download_kbps < 0 || playback_kbps <= 0 {
+        return 0 - 2;
+    }
+    if download_kbps >= playback_kbps {
+        return 0 - 1;
+    }
+    // ahead * playback / (playback - download), overflow-safe
+    // for realistic buffers (< 1 day).
+    if ahead_ms > 86400000 {
+        return 86400000;
+    }
+    return ahead_ms * playback_kbps / (playback_kbps - download_kbps);
+}
+// Load-control decision (ExoPlayer DefaultLoadControl shape):
+// start/resume once min_start buffered, keep loading until
+// max_buffer, rebuffer when below rebuffer_ms while playing.
+struct VidLoadControl {
+    min_start_ms: Int,
+    rebuffer_ms: Int,
+    max_buffer_ms: Int
+}
+fn vid_load_control_new(min_start_ms: Int, rebuffer_ms: Int,
+                        max_buffer_ms: Int) -> VidLoadControl {
+    var min_start = min_start_ms;
+    var rebuffer = rebuffer_ms;
+    var max_buffer = max_buffer_ms;
+    if min_start < 0 { min_start = 0; }
+    if rebuffer < min_start { rebuffer = min_start; }
+    if max_buffer < rebuffer { max_buffer = rebuffer; }
+    return VidLoadControl { min_start_ms: min_start,
+                            rebuffer_ms: rebuffer,
+                            max_buffer_ms: max_buffer };
+}
+fn vid_should_start_playback(lc: &VidLoadControl,
+                             ahead_ms: Int,
+                             at_end: Bool) -> Bool {
+    return at_end || ahead_ms >= lc.min_start_ms;
+}
+fn vid_should_keep_loading(lc: &VidLoadControl,
+                           ahead_ms: Int) -> Bool {
+    return ahead_ms < lc.max_buffer_ms;
+}
+fn vid_should_rebuffer(lc: &VidLoadControl, ahead_ms: Int,
+                        playing: Bool, at_end: Bool) -> Bool {
+    return playing && !at_end && ahead_ms < lc.rebuffer_ms;
+}
+
+// ---- bandwidth estimation + ABR ladder ----
+// EWMA throughput estimate from segment downloads, the input
+// every ABR controller (ExoPlayer/AVFoundation/hls.js) uses.
+struct VidBandwidth {
+    estimate_kbps: Int,
+    samples: Int,
+    total_bytes: Int,
+    total_ms: Int
+}
+fn vid_bandwidth_new(initial_kbps: Int) -> VidBandwidth {
+    var initial = initial_kbps;
+    if initial < 0 {
+        initial = 0;
+    }
+    return VidBandwidth { estimate_kbps: initial, samples: 0,
+                          total_bytes: 0, total_ms: 0 };
+}
+// Record one download; alpha 1/4 for the EWMA so one fast/slow
+// segment cannot swing quality wildly. Invalid samples ignored.
+fn vid_bandwidth_sample(bw: &mut VidBandwidth, bytes: Int,
+                        elapsed_ms: Int) -> Int {
+    if bytes <= 0 || elapsed_ms <= 0 {
+        return VID_INVALID;
+    }
+    // kbps = bytes*8 / elapsed_ms (bits per ms = kbps).
+    var sample_kbps = bytes / elapsed_ms * 8
+        + bytes % elapsed_ms * 8 / elapsed_ms;
+    if sample_kbps <= 0 {
+        sample_kbps = 1;
+    }
+    if bw.samples == 0 || bw.estimate_kbps <= 0 {
+        bw.estimate_kbps = sample_kbps;
+    } else {
+        bw.estimate_kbps = bw.estimate_kbps
+            + (sample_kbps - bw.estimate_kbps) / 4;
+    }
+    bw.samples = bw.samples + 1;
+    bw.total_bytes = bw.total_bytes + bytes;
+    bw.total_ms = bw.total_ms + elapsed_ms;
+    return VID_OK;
+}
+struct VidRendition {
+    bitrate_kbps: Int,
+    width: Int,
+    height: Int,
+    fps: Int,
+    codec: Int
+}
+fn vid_rendition_new(bitrate_kbps: Int, width: Int, height: Int,
+                     fps: Int, codec: Int) -> VidRendition {
+    return VidRendition { bitrate_kbps: bitrate_kbps, width: width,
+                          height: height, fps: fps, codec: codec };
+}
+// A usable ladder: non-empty, strictly increasing bitrate,
+// sane dimensions. Returns "" or the first problem.
+fn vid_ladder_problem(ladder: &List<VidRendition>) -> String {
+    if ladder.len() == 0 {
+        return "empty ladder";
+    }
+    var i = 0;
+    while i < ladder.len() {
+        let r = ladder[i];
+        if r.bitrate_kbps <= 0 || r.width <= 0 || r.height <= 0
+            || r.fps <= 0 || r.width > 7680 || r.height > 4320 {
+            return "invalid rendition";
+        }
+        if i > 0 && r.bitrate_kbps <= ladder[i - 1].bitrate_kbps {
+            return "bitrates not increasing";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+// Highest rendition whose bitrate fits estimate*safety (milli,
+// 800 = use 80% of the estimate), honouring caps: max height
+// (display/data-saver, 0 = none) and a hard bitrate cap
+// (0 = none). Falls back to the lowest rendition -- playing
+// something beats refusing -- or -1 for an unusable ladder.
+fn vid_abr_select(ladder: &List<VidRendition>,
+                  estimate_kbps: Int, safety_milli: Int,
+                  max_height: Int, max_bitrate_kbps: Int) -> Int {
+    if vid_ladder_problem(ladder).len() > 0 {
+        return 0 - 1;
+    }
+    var safety = safety_milli;
+    if safety <= 0 || safety > 1000 {
+        safety = 800;
+    }
+    var budget = estimate_kbps;
+    if budget < 0 {
+        budget = 0;
+    }
+    budget = budget / 1000 * safety
+        + budget % 1000 * safety / 1000;
+    if max_bitrate_kbps > 0 && budget > max_bitrate_kbps {
+        budget = max_bitrate_kbps;
+    }
+    var chosen = 0;
+    var i = 0;
+    while i < ladder.len() {
+        let r = ladder[i];
+        let height_ok = max_height <= 0 || r.height <= max_height;
+        if height_ok && r.bitrate_kbps <= budget {
+            chosen = i;
+        }
+        i = i + 1;
+    }
+    // If even the lowest exceeds the height cap, still return
+    // the lowest (caller may refuse); never return a taller
+    // rendition than the cap when a shorter one exists.
+    if max_height > 0 && ladder[chosen].height > max_height {
+        i = 0;
+        while i < ladder.len() {
+            if ladder[i].height <= max_height {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    return chosen;
+}
+// Buffer-based selection (BOLA-style simplification): a deep
+// buffer earns higher quality, a shallow one forces the floor.
+fn vid_abr_select_by_buffer(ladder: &List<VidRendition>,
+                            ahead_ms: Int,
+                            max_height: Int) -> Int {
+    if vid_ladder_problem(ladder).len() > 0 {
+        return 0 - 1;
+    }
+    var fraction_milli = 0;
+    if ahead_ms >= 30000 {
+        fraction_milli = 1000;
+    } else if ahead_ms > 0 {
+        fraction_milli = ahead_ms * 1000 / 30000;
+    }
+    var target = (ladder.len() - 1) * fraction_milli / 1000;
+    if max_height > 0 {
+        while target > 0 && ladder[target].height > max_height {
+            target = target - 1;
+        }
+    }
+    return target;
+}
+// Switch decision with hysteresis: upgrade only when the target
+// is higher, the buffer is healthy and the minimum dwell since
+// the last switch passed; downgrade immediately (stalls are
+// worse than a soft picture). Returns the index to use now.
+fn vid_abr_switch_decision(ladder: &List<VidRendition>,
+                           current: Int, target: Int,
+                           ahead_ms: Int, since_switch_ms: Int,
+                           min_dwell_ms: Int) -> Int {
+    if current < 0 || current >= ladder.len() {
+        return target;
+    }
+    if target < 0 || target >= ladder.len() || target == current {
+        return current;
+    }
+    if target < current {
+        return target;
+    }
+    if ahead_ms < 8000 {
+        return current;
+    }
+    if min_dwell_ms > 0 && since_switch_ms < min_dwell_ms {
+        return current;
+    }
+    return target;
+}
+// Standard quality ladder for a source: never above the source
+// height, the rungs every service ships (144p..2160p).
+fn vid_standard_ladder(source_height: Int,
+                        codec: Int) -> List<VidRendition> {
+    let heights: List<Int> = [144, 240, 360, 480, 720, 1080, 1440,
+                              2160];
+    let widths: List<Int> = [256, 426, 640, 854, 1280, 1920, 2560,
+                             3840];
+    var out: List<VidRendition> = [];
+    var i = 0;
+    while i < heights.len() {
+        if heights[i] <= source_height {
+            let bitrate = vid_recommended_bitrate_kbps(
+                widths[i], heights[i], 30, codec);
+            if bitrate > 0 {
+                out.push(vid_rendition_new(bitrate, widths[i],
+                                           heights[i], 30, codec));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn vid_quality_label(height: Int) -> String {
+    if height <= 0 {
+        return "unknown";
+    }
+    return to_string(height) + "p";
+}
+
+// ---- HLS manifests (RFC 8216 subset) ----
+// Master playlist -> variant ladder; media playlist -> segment
+// list. Parsing is strict about the lines it claims to read:
+// a malformed BANDWIDTH or EXTINF fails the whole parse rather
+// than inventing a rendition/segment.
+struct VidHlsVariant {
+    bitrate_kbps: Int,
+    width: Int,
+    height: Int,
+    codecs: String,
+    uri: String,
+    audio_group: String,
+    subtitle_group: String
+}
+struct VidHlsMaster {
+    ok: Bool,
+    problem: String,
+    variants: List<VidHlsVariant>,
+    version: Int
+}
+struct VidHlsSegment {
+    uri: String,
+    duration_ms: Int,
+    sequence: Int,
+    discontinuity: Bool
+}
+struct VidHlsMedia {
+    ok: Bool,
+    problem: String,
+    segments: List<VidHlsSegment>,
+    target_duration_ms: Int,
+    media_sequence: Int,
+    is_live: Bool,
+    total_duration_ms: Int,
+    encrypted: Bool,
+    has_init_segment: Bool
+}
+// Attribute value from an HLS tag line: KEY=value or
+// KEY="quoted,value". Returns "" when absent. Keys are matched
+// at a comma/colon boundary so BANDWIDTH does not match inside
+// AVERAGE-BANDWIDTH.
+fn vid_hls_attr(line: &String, key: &String) -> String {
+    var search_from = 0;
+    while true {
+        let at = vid_index_of(line, key, search_from);
+        if at < 0 {
+            return "";
+        }
+        let before_ok = at == 0
+            || line.byte_at(at - 1) == 44
+            || line.byte_at(at - 1) == 58;
+        let eq = at + key.len();
+        if before_ok && eq < line.len() && line.byte_at(eq) == 61 {
+            var start = eq + 1;
+            if start < line.len() && line.byte_at(start) == 34 {
+                let close = vid_index_of(line, &"\"", start + 1);
+                if close < 0 {
+                    return "";
+                }
+                return line.slice(start + 1, close);
+            }
+            var end = start;
+            while end < line.len() && line.byte_at(end) != 44 {
+                end = end + 1;
+            }
+            return vid_trim(&line.slice(start, end));
+        }
+        search_from = at + 1;
+    }
+    return "";
+}
+
+fn vid_hls_master_parse(text: &String) -> VidHlsMaster {
+    var variants: List<VidHlsVariant> = [];
+    var version = 0;
+    var problem = "";
+    let lines = vid_lines(text);
+    if lines.len() == 0 || vid_trim(&lines[0]) != "#EXTM3U" {
+        problem = "missing #EXTM3U";
+    }
+    var i = 1;
+    while problem.len() == 0 && i < lines.len() {
+        let line = vid_trim(&lines[i]);
+        if line.starts_with(&"#EXT-X-VERSION:") {
+            version = vid_parse_uint(&line.slice(15, line.len()));
+        } else if line.starts_with(&"#EXT-X-STREAM-INF:") {
+            let bandwidth = vid_parse_uint(
+                &vid_hls_attr(&line, &"BANDWIDTH"));
+            if bandwidth <= 0 {
+                problem = "variant without BANDWIDTH";
+            } else {
+                var width = 0;
+                var height = 0;
+                let resolution = vid_hls_attr(&line, &"RESOLUTION");
+                if resolution.len() > 0 {
+                    let x = vid_index_of(&resolution, &"x", 0);
+                    if x <= 0 {
+                        problem = "malformed RESOLUTION";
+                    } else {
+                        width = vid_parse_uint(
+                            &resolution.slice(0, x));
+                        height = vid_parse_uint(&resolution.slice(
+                            x + 1, resolution.len()));
+                        if width <= 0 || height <= 0 {
+                            problem = "malformed RESOLUTION";
+                        }
+                    }
+                }
+                var uri = "";
+                var j = i + 1;
+                while j < lines.len() && uri.len() == 0 {
+                    let candidate = vid_trim(&lines[j]);
+                    if candidate.len() > 0
+                        && !candidate.starts_with(&"#") {
+                        uri = candidate;
+                    } else if candidate.starts_with(
+                        &"#EXT-X-STREAM-INF") {
+                        j = lines.len();
+                    }
+                    j = j + 1;
+                }
+                if problem.len() == 0 && uri.len() == 0 {
+                    problem = "variant without URI";
+                }
+                if problem.len() == 0 {
+                    variants.push(VidHlsVariant {
+                        bitrate_kbps: bandwidth / 1000,
+                        width: width, height: height,
+                        codecs: vid_hls_attr(&line, &"CODECS"),
+                        uri: uri,
+                        audio_group: vid_hls_attr(&line, &"AUDIO"),
+                        subtitle_group: vid_hls_attr(
+                            &line, &"SUBTITLES")
+                    });
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if problem.len() == 0 && variants.len() == 0 {
+        problem = "no variants";
+    }
+    return VidHlsMaster { ok: problem.len() == 0,
+                          problem: problem, variants: variants,
+                          version: version };
+}
+
+fn vid_hls_ladder(master: &VidHlsMaster) -> List<VidRendition> {
+    var out: List<VidRendition> = [];
+    var i = 0;
+    while i < master.variants.len() {
+        let bitrate = master.variants[i].bitrate_kbps;
+        var pos = out.len();
+        var j = 0;
+        var duplicate = false;
+        while j < out.len() {
+            if out[j].bitrate_kbps == bitrate {
+                duplicate = true;
+            }
+            if pos == out.len() && bitrate < out[j].bitrate_kbps {
+                pos = j;
+            }
+            j = j + 1;
+        }
+        if !duplicate && bitrate > 0 {
+            out.insert(pos, vid_rendition_new(
+                bitrate, master.variants[i].width,
+                master.variants[i].height, 30, VID_CODEC_H264));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vid_hls_media_parse(text: &String) -> VidHlsMedia {
+    var segments: List<VidHlsSegment> = [];
+    var problem = "";
+    var target_duration_ms = 0;
+    var media_sequence = 0;
+    var is_live = true;
+    var total_duration_ms = 0;
+    var encrypted = false;
+    var has_init_segment = false;
+    let lines = vid_lines(text);
+    if lines.len() == 0 || vid_trim(&lines[0]) != "#EXTM3U" {
+        problem = "missing #EXTM3U";
+    }
+    var pending_duration = 0 - 1;
+    var pending_discontinuity = false;
+    var sequence = 0;
+    var i = 1;
+    while problem.len() == 0 && i < lines.len() {
+        let line = vid_trim(&lines[i]);
+        if line.starts_with(&"#EXT-X-TARGETDURATION:") {
+            let seconds = vid_parse_decimal_milli(
+                &line.slice(22, line.len()));
+            if !seconds.ok || seconds.milli <= 0 {
+                problem = "malformed TARGETDURATION";
+            } else {
+                target_duration_ms = seconds.milli;
+            }
+        } else if line.starts_with(&"#EXT-X-MEDIA-SEQUENCE:") {
+            let seq = vid_parse_uint(&line.slice(22, line.len()));
+            if seq < 0 {
+                problem = "malformed MEDIA-SEQUENCE";
+            } else {
+                media_sequence = seq;
+                sequence = seq;
+            }
+        } else if line.starts_with(&"#EXTINF:") {
+            let rest = line.slice(8, line.len());
+            let comma = vid_index_of(&rest, &",", 0);
+            var dur_text = vid_copy(&rest);
+            if comma >= 0 {
+                dur_text = rest.slice(0, comma);
+            }
+            let dur = vid_parse_decimal_milli(&dur_text);
+            if !dur.ok || dur.milli <= 0 {
+                problem = "malformed EXTINF";
+            } else {
+                pending_duration = dur.milli;
+            }
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            pending_discontinuity = true;
+        } else if line.starts_with(&"#EXT-X-KEY:") {
+            let method = vid_hls_attr(&line, &"METHOD");
+            if method.len() > 0 && method != "NONE" {
+                encrypted = true;
+            }
+        } else if line.starts_with(&"#EXT-X-MAP:") {
+            has_init_segment = true;
+        } else if line == "#EXT-X-ENDLIST" {
+            is_live = false;
+        } else if line.len() > 0 && !line.starts_with(&"#") {
+            if pending_duration < 0 {
+                problem = "segment without EXTINF";
+            } else {
+                segments.push(VidHlsSegment {
+                    uri: line, duration_ms: pending_duration,
+                    sequence: sequence,
+                    discontinuity: pending_discontinuity
+                });
+                total_duration_ms = total_duration_ms
+                    + pending_duration;
+                sequence = sequence + 1;
+                pending_duration = 0 - 1;
+                pending_discontinuity = false;
+            }
+        }
+        i = i + 1;
+    }
+    if problem.len() == 0 && pending_duration >= 0 {
+        problem = "EXTINF without segment";
+    }
+    if problem.len() == 0 && segments.len() == 0 {
+        problem = "no segments";
+    }
+    return VidHlsMedia {
+        ok: problem.len() == 0, problem: problem,
+        segments: segments,
+        target_duration_ms: target_duration_ms,
+        media_sequence: media_sequence, is_live: is_live,
+        total_duration_ms: total_duration_ms,
+        encrypted: encrypted, has_init_segment: has_init_segment
+    };
+}
+fn vid_hls_segment_at(media: &VidHlsMedia,
+                      position_ms: Int) -> Int {
+    if position_ms < 0 {
+        return 0 - 1;
+    }
+    var start = 0;
+    var i = 0;
+    while i < media.segments.len() {
+        let end = start + media.segments[i].duration_ms;
+        if position_ms >= start && position_ms < end {
+            return i;
+        }
+        start = end;
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Live DVR window: how far behind the live edge a viewer may
+// seek, and the earliest seekable position given the edge.
+fn vid_live_seekable_start(live_edge_ms: Int,
+                           window_ms: Int) -> Int {
+    if live_edge_ms < 0 || window_ms < 0 {
+        return 0 - 1;
+    }
+    var start = live_edge_ms - window_ms;
+    if start < 0 {
+        start = 0;
+    }
+    return start;
+}
+// Catch-up playback speed (milli) to return to the target
+// latency: behind by more than the threshold speeds up gently
+// (1.05x..1.25x), ahead of it slows to 0.95x, else 1x.
+fn vid_live_catchup_speed_milli(behind_ms: Int,
+                                target_latency_ms: Int) -> Int {
+    if behind_ms < 0 || target_latency_ms < 0 {
+        return 1000;
+    }
+    let drift = behind_ms - target_latency_ms;
+    if drift > 30000 {
+        return 1250;
+    }
+    if drift > 10000 {
+        return 1100;
+    }
+    if drift > 3000 {
+        return 1050;
+    }
+    if drift < 0 - 3000 {
+        return 950;
+    }
+    return 1000;
+}
+
+// ---- DASH MPD subset ----
+// Representations per AdaptationSet, SegmentTemplate timing and
+// ISO-8601 period duration. Full XML parsing lives in std/xml;
+// this reads the attributes players actually decide on.
+struct VidDashRepresentation {
+    id: String,
+    bitrate_kbps: Int,
+    width: Int,
+    height: Int,
+    codecs: String,
+    mime_type: String
+}
+struct VidDashManifest {
+    ok: Bool,
+    problem: String,
+    representations: List<VidDashRepresentation>,
+    duration_ms: Int,
+    is_live: Bool,
+    segment_duration_ms: Int
+}
+// XML attribute value inside one tag's text.
+fn vid_xml_attr(tag: &String, name: &String) -> String {
+    let needle = name + "=\"";
+    var from = 0;
+    while true {
+        let at = vid_index_of(tag, &needle, from);
+        if at < 0 {
+            return "";
+        }
+        let before_ok = at == 0 || tag.byte_at(at - 1) == 32
+            || tag.byte_at(at - 1) == 9
+            || tag.byte_at(at - 1) == 10;
+        if before_ok {
+            let start = at + needle.len();
+            let close = vid_index_of(tag, &"\"", start);
+            if close < 0 {
+                return "";
+            }
+            return tag.slice(start, close);
+        }
+        from = at + 1;
+    }
+    return "";
+}
+// ISO-8601 duration subset PT#H#M#S (fractions on seconds);
+// -1 when malformed.
+fn vid_parse_iso8601_duration_ms(s: &String) -> Int {
+    let t = vid_trim(s);
+    if !t.starts_with(&"PT") || t.len() <= 2 {
+        return 0 - 1;
+    }
+    var total = 0;
+    var i = 2;
+    var saw_any = false;
+    while i < t.len() {
+        var j = i;
+        while j < t.len() && ((t.byte_at(j) >= 48
+            && t.byte_at(j) <= 57) || t.byte_at(j) == 46) {
+            j = j + 1;
+        }
+        if j == i || j >= t.len() {
+            return 0 - 1;
+        }
+        let number = vid_parse_decimal_milli(&t.slice(i, j));
+        if !number.ok || number.milli < 0 {
+            return 0 - 1;
+        }
+        let unit = t.byte_at(j);
+        if unit == 72 {
+            total = total + number.milli * 3600;
+        } else if unit == 77 {
+            total = total + number.milli * 60;
+        } else if unit == 83 {
+            total = total + number.milli;
+        } else {
+            return 0 - 1;
+        }
+        saw_any = true;
+        i = j + 1;
+    }
+    if !saw_any {
+        return 0 - 1;
+    }
+    return total;
+}
+
+fn vid_dash_parse(text: &String) -> VidDashManifest {
+    var representations: List<VidDashRepresentation> = [];
+    var problem = "";
+    var duration_ms = 0;
+    var is_live = false;
+    var segment_duration_ms = 0;
+    let mpd_at = vid_index_of(text, &"<MPD", 0);
+    if mpd_at < 0 {
+        problem = "missing MPD";
+    }
+    if problem.len() == 0 {
+        let mpd_end = vid_index_of(text, &">", mpd_at);
+        if mpd_end < 0 {
+            problem = "unterminated MPD tag";
+        } else {
+            let mpd_tag = text.slice(mpd_at, mpd_end);
+            if vid_xml_attr(&mpd_tag, &"type") == "dynamic" {
+                is_live = true;
+            }
+            let duration_text = vid_xml_attr(
+                &mpd_tag, &"mediaPresentationDuration");
+            if duration_text.len() > 0 {
+                let duration = vid_parse_iso8601_duration_ms(
+                    &duration_text);
+                if duration < 0 {
+                    problem = "malformed duration";
+                } else {
+                    duration_ms = duration;
+                }
+            }
+        }
+    }
+    if problem.len() == 0 {
+        let template_at = vid_index_of(
+            text, &"<SegmentTemplate", 0);
+        if template_at >= 0 {
+            let template_end = vid_index_of(text, &">", template_at);
+            if template_end > template_at {
+                let tag = text.slice(template_at, template_end);
+                let dur = vid_parse_uint(
+                    &vid_xml_attr(&tag, &"duration"));
+                var timescale = vid_parse_uint(
+                    &vid_xml_attr(&tag, &"timescale"));
+                if timescale <= 0 {
+                    timescale = 1;
+                }
+                if dur > 0 {
+                    segment_duration_ms = dur * 1000 / timescale;
+                }
+            }
+        }
+        var from = 0;
+        var scanning = true;
+        while scanning && problem.len() == 0 {
+            let at = vid_index_of(text, &"<Representation", from);
+            if at < 0 {
+                scanning = false;
+            } else {
+                let end = vid_index_of(text, &">", at);
+                if end < 0 {
+                    problem = "unterminated Representation";
+                } else {
+                    let tag = text.slice(at, end);
+                    let bandwidth = vid_parse_uint(
+                        &vid_xml_attr(&tag, &"bandwidth"));
+                    if bandwidth <= 0 {
+                        problem = "representation without bandwidth";
+                    } else {
+                        var width = vid_parse_uint(
+                            &vid_xml_attr(&tag, &"width"));
+                        var height = vid_parse_uint(
+                            &vid_xml_attr(&tag, &"height"));
+                        if width < 0 { width = 0; }
+                        if height < 0 { height = 0; }
+                        representations.push(
+                            VidDashRepresentation {
+                                id: vid_xml_attr(&tag, &"id"),
+                                bitrate_kbps: bandwidth / 1000,
+                                width: width, height: height,
+                                codecs: vid_xml_attr(&tag, &"codecs"),
+                                mime_type: vid_xml_attr(
+                                    &tag, &"mimeType")
+                            });
+                        from = end + 1;
+                    }
+                }
+            }
+        }
+    }
+    if problem.len() == 0 && representations.len() == 0 {
+        problem = "no representations";
+    }
+    return VidDashManifest {
+        ok: problem.len() == 0, problem: problem,
+        representations: representations,
+        duration_ms: duration_ms, is_live: is_live,
+        segment_duration_ms: segment_duration_ms
+    };
+}
+// ---- subtitles / captions (WebVTT + SRT) ----
+struct VidCue {
+    start_ms: Int,
+    end_ms: Int,
+    text: String,
+    id: String
+}
+struct VidSubtitles {
+    ok: Bool,
+    problem: String,
+    cues: List<VidCue>
+}
+fn vid_parse_cue_time(s: &String) -> Int {
+    var t = vid_trim(s);
+    // SRT uses a comma before milliseconds.
+    var normalized = "";
+    var i = 0;
+    while i < t.len() {
+        if t.byte_at(i) == 44 {
+            normalized += ".";
+        } else {
+            normalized += t.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return vid_parse_timecode(&normalized);
+}
+fn vid_cue_timing(line: &String) -> VidCue {
+    // Returns a cue with start/end set, or start=-1 when the
+    // line is not a timing line.
+    let arrow = vid_index_of(line, &"-->", 0);
+    if arrow < 0 {
+        return VidCue { start_ms: 0 - 1, end_ms: 0 - 1,
+                        text: "", id: "" };
+    }
+    let start = vid_parse_cue_time(&line.slice(0, arrow));
+    let rest = vid_trim(&line.slice(arrow + 3, line.len()));
+    // End time is the first token; cue settings follow it.
+    var end_token = vid_copy(&rest);
+    var i = 0;
+    while i < rest.len() {
+        let b = rest.byte_at(i);
+        if b == 32 || b == 9 {
+            end_token = rest.slice(0, i);
+            i = rest.len();
+        }
+        i = i + 1;
+    }
+    let end = vid_parse_cue_time(&end_token);
+    return VidCue { start_ms: start, end_ms: end,
+                    text: "", id: "" };
+}
+// WebVTT: header required, NOTE/STYLE/REGION blocks skipped,
+// cue identifiers kept, multi-line text joined with "\n".
+
+fn vid_vtt_parse(text: &String) -> VidSubtitles {
+    var cues: List<VidCue> = [];
+    var problem = "";
+    let lines = vid_lines(text);
+    if lines.len() == 0 {
+        problem = "empty";
+    } else {
+        var first = vid_trim(&lines[0]);
+        if first.len() >= 3 && first.byte_at(0) == 239 {
+            first = first.slice(3, first.len());
+        }
+        if !first.starts_with(&"WEBVTT") {
+            problem = "missing WEBVTT header";
+        }
+    }
+    var i = 1;
+    while problem.len() == 0 && i < lines.len() {
+        let line = vid_trim(&lines[i]);
+        if line.len() == 0 {
+            i = i + 1;
+        } else if line.starts_with(&"NOTE")
+            || line.starts_with(&"STYLE")
+            || line.starts_with(&"REGION") {
+            while i < lines.len()
+                && vid_trim(&lines[i]).len() > 0 {
+                i = i + 1;
+            }
+        } else {
+            var id = "";
+            var timing = vid_cue_timing(&line);
+            if timing.start_ms < 0 {
+                id = line;
+                i = i + 1;
+                if i >= lines.len() {
+                    problem = "cue id without timing";
+                } else {
+                    timing = vid_cue_timing(&vid_trim(&lines[i]));
+                    if timing.start_ms < 0 {
+                        problem = "malformed cue timing";
+                    }
+                }
+            }
+            if problem.len() == 0
+                && timing.end_ms <= timing.start_ms {
+                problem = "cue end not after start";
+            }
+            if problem.len() == 0 {
+                i = i + 1;
+                var cue_text = "";
+                while i < lines.len()
+                    && vid_trim(&lines[i]).len() > 0 {
+                    if cue_text.len() > 0 {
+                        cue_text += "\n";
+                    }
+                    cue_text += vid_copy(&lines[i]);
+                    i = i + 1;
+                }
+                if cue_text.len() == 0 {
+                    problem = "cue without text";
+                } else {
+                    cues.push(VidCue {
+                        start_ms: timing.start_ms,
+                        end_ms: timing.end_ms,
+                        text: cue_text, id: id
+                    });
+                }
+            }
+        }
+    }
+    return VidSubtitles { ok: problem.len() == 0,
+                          problem: problem, cues: cues };
+}
+
+fn vid_srt_parse(text: &String) -> VidSubtitles {
+    var cues: List<VidCue> = [];
+    var problem = "";
+    let lines = vid_lines(text);
+    var i = 0;
+    while problem.len() == 0 && i < lines.len() {
+        let line = vid_trim(&lines[i]);
+        if line.len() == 0 {
+            i = i + 1;
+        } else {
+            var timing = vid_cue_timing(&line);
+            var id = "";
+            if timing.start_ms < 0 {
+                if vid_parse_uint(&line) < 0 {
+                    problem = "expected cue number";
+                } else {
+                    id = line;
+                    i = i + 1;
+                    if i >= lines.len() {
+                        problem = "cue number without timing";
+                    } else {
+                        timing = vid_cue_timing(
+                            &vid_trim(&lines[i]));
+                        if timing.start_ms < 0 {
+                            problem = "malformed cue timing";
+                        }
+                    }
+                }
+            }
+            if problem.len() == 0
+                && timing.end_ms <= timing.start_ms {
+                problem = "cue end not after start";
+            }
+            if problem.len() == 0 {
+                i = i + 1;
+                var cue_text = "";
+                while i < lines.len()
+                    && vid_trim(&lines[i]).len() > 0 {
+                    if cue_text.len() > 0 {
+                        cue_text += "\n";
+                    }
+                    cue_text += vid_copy(&lines[i]);
+                    i = i + 1;
+                }
+                if cue_text.len() == 0 {
+                    problem = "cue without text";
+                } else {
+                    cues.push(VidCue {
+                        start_ms: timing.start_ms,
+                        end_ms: timing.end_ms,
+                        text: cue_text, id: id
+                    });
+                }
+            }
+        }
+    }
+    if problem.len() == 0 && cues.len() == 0 {
+        problem = "no cues";
+    }
+    return VidSubtitles { ok: problem.len() == 0,
+                          problem: problem, cues: cues };
+}
+
+fn vid_cues_at(subs: &VidSubtitles,
+                position_ms: Int) -> List<VidCue> {
+    var out: List<VidCue> = [];
+    var i = 0;
+    while i < subs.cues.len() {
+        if position_ms >= subs.cues[i].start_ms
+            && position_ms < subs.cues[i].end_ms {
+            out.push(VidCue {
+                start_ms: subs.cues[i].start_ms,
+                end_ms: subs.cues[i].end_ms,
+                text: vid_copy(&subs.cues[i].text),
+                id: vid_copy(&subs.cues[i].id)
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn vid_next_cue(subs: &VidSubtitles, position_ms: Int) -> Int {
+    var best = 0 - 1;
+    var i = 0;
+    while i < subs.cues.len() {
+        if subs.cues[i].start_ms > position_ms
+            && (best < 0
+                || subs.cues[i].start_ms
+                    < subs.cues[best].start_ms) {
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+// Validation for authoring: sorted, non-overlapping (when the
+// caller requires it), inside the media. "" when fine.
+
+fn vid_subtitles_problem(subs: &VidSubtitles, duration_ms: Int,
+                         allow_overlap: Bool) -> String {
+    if !subs.ok {
+        return vid_copy(&subs.problem);
+    }
+    var i = 0;
+    while i < subs.cues.len() {
+        if subs.cues[i].start_ms < 0
+            || subs.cues[i].end_ms <= subs.cues[i].start_ms {
+            return "invalid cue timing";
+        }
+        if duration_ms > 0 && subs.cues[i].end_ms > duration_ms {
+            return "cue past end of media";
+        }
+        if i > 0 {
+            if subs.cues[i].start_ms < subs.cues[i - 1].start_ms {
+                return "cues not sorted";
+            }
+            if !allow_overlap
+                && subs.cues[i].start_ms < subs.cues[i - 1].end_ms {
+                return "cues overlap";
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn vid_subtitles_shift(subs: &VidSubtitles,
+                       offset_ms: Int) -> VidSubtitles {
+    var cues: List<VidCue> = [];
+    var i = 0;
+    while i < subs.cues.len() {
+        var start = subs.cues[i].start_ms + offset_ms;
+        let end = subs.cues[i].end_ms + offset_ms;
+        if end > 0 {
+            if start < 0 {
+                start = 0;
+            }
+            cues.push(VidCue {
+                start_ms: start, end_ms: end,
+                text: vid_copy(&subs.cues[i].text),
+                id: vid_copy(&subs.cues[i].id)
+            });
+        }
+        i = i + 1;
+    }
+    return VidSubtitles { ok: true, problem: "", cues: cues };
+}
+
+fn vid_format_vtt(subs: &VidSubtitles) -> String {
+    var out = "WEBVTT\n\n";
+    var i = 0;
+    while i < subs.cues.len() {
+        if subs.cues[i].id.len() > 0 {
+            out += vid_copy(&subs.cues[i].id) + "\n";
+        }
+        out += vid_timecode(subs.cues[i].start_ms) + " --> "
+            + vid_timecode(subs.cues[i].end_ms) + "\n"
+            + vid_copy(&subs.cues[i].text) + "\n\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vid_format_srt(subs: &VidSubtitles) -> String {
+    var out = "";
+    var i = 0;
+    while i < subs.cues.len() {
+        out += to_string(i + 1) + "\n"
+            + vid_srt_time(subs.cues[i].start_ms) + " --> "
+            + vid_srt_time(subs.cues[i].end_ms) + "\n"
+            + vid_copy(&subs.cues[i].text) + "\n\n";
+        i = i + 1;
+    }
+    return out;
+}
+fn vid_srt_time(ms: Int) -> String {
+    let tc = vid_timecode(ms);
+    if tc.len() == 0 {
+        return "";
+    }
+    // "HH:MM:SS.mmm" -> comma before milliseconds.
+    return tc.slice(0, tc.len() - 4) + ","
+        + tc.slice(tc.len() - 3, tc.len());
+}
+// Reading-speed sanity: characters per second of a cue
+// (accessibility guidance is roughly <= 20 cps).
+fn vid_cue_chars_per_second(cue: &VidCue) -> Int {
+    let duration = cue.end_ms - cue.start_ms;
+    if duration <= 0 {
+        return 0 - 1;
+    }
+    return cue.text.len() * 1000 / duration;
+}
+
+// ---- audio/subtitle track selection ----
+const VID_TRACK_AUDIO: Int = 1;
+const VID_TRACK_SUBTITLE: Int = 2;
+const VID_TRACK_VIDEO: Int = 3;
+struct VidTrack {
+    kind: Int,
+    language: String,
+    label: String,
+    is_default: Bool,
+    is_forced: Bool,
+    is_sdh: Bool,
+    channels: Int,
+    bitrate_kbps: Int
+}
+fn vid_track_new(kind: Int, language: &String, label: &String,
+                 is_default: Bool, is_forced: Bool,
+                 is_sdh: Bool, channels: Int,
+                 bitrate_kbps: Int) -> VidTrack {
+    return VidTrack {
+        kind: kind, language: vid_lower(&vid_trim(language)),
+        label: vid_copy(label), is_default: is_default,
+        is_forced: is_forced, is_sdh: is_sdh,
+        channels: channels, bitrate_kbps: bitrate_kbps
+    };
+}
+// Language match: exact tag, or same primary subtag ("ar-EG"
+// matches preference "ar"). Empty language never matches.
+fn vid_language_matches(track_language: &String,
+                        preferred: &String) -> Bool {
+    let track = vid_lower(&vid_trim(track_language));
+    let pref = vid_lower(&vid_trim(preferred));
+    if track.len() == 0 || pref.len() == 0 {
+        return false;
+    }
+    if track == pref {
+        return true;
+    }
+    let track_dash = vid_index_of(&track, &"-", 0);
+    let pref_dash = vid_index_of(&pref, &"-", 0);
+    var track_primary = vid_copy(&track);
+    var pref_primary = vid_copy(&pref);
+    if track_dash > 0 {
+        track_primary = track.slice(0, track_dash);
+    }
+    if pref_dash > 0 {
+        pref_primary = pref.slice(0, pref_dash);
+    }
+    return track_primary == pref_primary;
+}
+// Pick a track of a kind: preferred language first (SDH when
+// asked, forced only when asked), then the default track, then
+// the first of the kind. -1 when none exists. For subtitles
+// with no preference and no default, returns -1 (off) rather
+// than forcing captions the user never asked for -- unless a
+// forced track exists, which exists to be shown.
+
+fn vid_select_track(tracks: &List<VidTrack>, kind: Int,
+                    preferred_language: &String,
+                    want_sdh: Bool) -> Int {
+    var first_of_kind = 0 - 1;
+    var default_of_kind = 0 - 1;
+    var forced_of_kind = 0 - 1;
+    var best_match = 0 - 1;
+    var best_match_sdh = 0 - 1;
+    var i = 0;
+    while i < tracks.len() {
+        if tracks[i].kind == kind {
+            if first_of_kind < 0 {
+                first_of_kind = i;
+            }
+            if tracks[i].is_default && default_of_kind < 0 {
+                default_of_kind = i;
+            }
+            if tracks[i].is_forced && forced_of_kind < 0 {
+                forced_of_kind = i;
+            }
+            if vid_language_matches(&tracks[i].language,
+                                    preferred_language) {
+                if tracks[i].is_sdh && best_match_sdh < 0 {
+                    best_match_sdh = i;
+                }
+                if !tracks[i].is_sdh && best_match < 0 {
+                    best_match = i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if want_sdh && best_match_sdh >= 0 {
+        return best_match_sdh;
+    }
+    if best_match >= 0 {
+        return best_match;
+    }
+    if best_match_sdh >= 0 {
+        return best_match_sdh;
+    }
+    if default_of_kind >= 0 {
+        return default_of_kind;
+    }
+    if kind == VID_TRACK_SUBTITLE {
+        return forced_of_kind;
+    }
+    return first_of_kind;
+}
+const VID_DECISION_ALLOW: Int = 1;
+const VID_DECISION_DENY_UNSUPPORTED: Int = 2;
+const VID_DECISION_DENY_PERMISSION: Int = 3;
+const VID_DECISION_DENY_NOT_PLAYING: Int = 4;
+const VID_DECISION_DENY_POLICY: Int = 5;
+fn vid_decision_name(decision: Int) -> String {
+    if decision == VID_DECISION_ALLOW { return "allow"; }
+    if decision == VID_DECISION_DENY_UNSUPPORTED {
+        return "deny-unsupported";
+    }
+    if decision == VID_DECISION_DENY_PERMISSION {
+        return "deny-permission";
+    }
+    if decision == VID_DECISION_DENY_NOT_PLAYING {
+        return "deny-not-playing";
+    }
+    if decision == VID_DECISION_DENY_POLICY {
+        return "deny-policy";
+    }
+    return "unknown";
+}
+// PiP needs platform support, the user permission/setting, and
+// something actually playing (or paused with intent) -- entering
+// PiP from an idle player is the classic empty-window bug.
+fn vid_pip_decision(platform_supports: Bool,
+                    permission_granted: Bool,
+                    session_state: Int) -> Int {
+    if !platform_supports {
+        return VID_DECISION_DENY_UNSUPPORTED;
+    }
+    if !permission_granted {
+        return VID_DECISION_DENY_PERMISSION;
+    }
+    if session_state != VID_PLAY_PLAYING
+        && session_state != VID_PLAY_PAUSED
+        && session_state != VID_PLAY_BUFFERING {
+        return VID_DECISION_DENY_NOT_PLAYING;
+    }
+    return VID_DECISION_ALLOW;
+}
+// Android PiP aspect ratio must be within [1:2.39, 2.39:1];
+// returns the clamped ratio in milli-units, -1 invalid.
+fn vid_pip_aspect_milli(width: Int, height: Int) -> Int {
+    if width <= 0 || height <= 0 {
+        return 0 - 1;
+    }
+    var ratio = width * 1000 / height;
+    if ratio < 418 {
+        ratio = 418;
+    }
+    if ratio > 2390 {
+        ratio = 2390;
+    }
+    return ratio;
+}
+// Background playback: policy (entitlement), platform support
+// and a visible media notification are all required; without
+// the notification the OS kills it and the user cannot stop it.
+fn vid_background_decision(platform_supports: Bool,
+                           policy_allows: Bool,
+                           notification_shown: Bool,
+                           session_state: Int) -> Int {
+    if !platform_supports {
+        return VID_DECISION_DENY_UNSUPPORTED;
+    }
+    if !policy_allows {
+        return VID_DECISION_DENY_POLICY;
+    }
+    if !notification_shown {
+        return VID_DECISION_DENY_PERMISSION;
+    }
+    if session_state != VID_PLAY_PLAYING
+        && session_state != VID_PLAY_BUFFERING
+        && session_state != VID_PLAY_PAUSED {
+        return VID_DECISION_DENY_NOT_PLAYING;
+    }
+    return VID_DECISION_ALLOW;
+}
+// What to do when the app leaves the foreground.
+const VID_LIFECYCLE_KEEP_PLAYING: Int = 1;
+const VID_LIFECYCLE_PAUSE: Int = 2;
+const VID_LIFECYCLE_ENTER_PIP: Int = 3;
+const VID_LIFECYCLE_RELEASE: Int = 4;
+fn vid_background_action(pip_decision: Int,
+                         background_decision: Int,
+                         user_left_via_home: Bool) -> Int {
+    if user_left_via_home
+        && pip_decision == VID_DECISION_ALLOW {
+        return VID_LIFECYCLE_ENTER_PIP;
+    }
+    if background_decision == VID_DECISION_ALLOW {
+        return VID_LIFECYCLE_KEEP_PLAYING;
+    }
+    return VID_LIFECYCLE_PAUSE;
+}
+// Memory pressure: shrink buffers, never drop the session.
+fn vid_memory_pressure_max_buffer_ms(current_max_ms: Int,
+                                    severe: Bool) -> Int {
+    if current_max_ms <= 0 {
+        return 0;
+    }
+    if severe {
+        var reduced = current_max_ms / 4;
+        if reduced < 2000 {
+            reduced = 2000;
+        }
+        return reduced;
+    }
+    var half = current_max_ms / 2;
+    if half < 5000 {
+        half = 5000;
+    }
+    return half;
+}
+
+// ---- DRM decision layer ----
+// No keys or crypto here: which scheme, whether the device's
+// security level and output protection satisfy the content
+// policy, and whether to play, downgrade or refuse.
+const VID_DRM_NONE: Int = 0;
+const VID_DRM_WIDEVINE: Int = 1;
+const VID_DRM_FAIRPLAY: Int = 2;
+const VID_DRM_PLAYREADY: Int = 3;
+const VID_DRM_CLEARKEY: Int = 4;
+const VID_DRM_LEVEL_SOFTWARE: Int = 1;
+const VID_DRM_LEVEL_HARDWARE: Int = 2;
+const VID_DRM_PLAY: Int = 1;
+const VID_DRM_PLAY_DOWNGRADED: Int = 2;
+const VID_DRM_DENY_NO_SCHEME: Int = 3;
+const VID_DRM_DENY_LEVEL: Int = 4;
+const VID_DRM_DENY_HDCP: Int = 5;
+const VID_DRM_DENY_LICENSE_EXPIRED: Int = 6;
+fn vid_drm_scheme_name(scheme: Int) -> String {
+    if scheme == VID_DRM_NONE { return "none"; }
+    if scheme == VID_DRM_WIDEVINE { return "widevine"; }
+    if scheme == VID_DRM_FAIRPLAY { return "fairplay"; }
+    if scheme == VID_DRM_PLAYREADY { return "playready"; }
+    if scheme == VID_DRM_CLEARKEY { return "clearkey"; }
+    return "unknown";
+}
+struct VidDrmPolicy {
+    scheme: Int,
+    min_level: Int,
+    requires_hdcp: Bool,
+    max_height_software: Int,
+    license_expires_at_ms: Int
+}
+// Decide playback: scheme must be supported by the device;
+// hardware-level content on a software-only device is refused;
+// HDCP-required content without HDCP is refused; a software
+// device may still play up to the policy's height cap
+// (downgraded), which is how L3 devices get SD instead of an
+// error. license_expires_at_ms 0 = no offline expiry known.
+fn vid_drm_decision(policy: &VidDrmPolicy,
+                    device_supports_scheme: Bool,
+                    device_level: Int, hdcp_active: Bool,
+                    requested_height: Int,
+                    now_ms: Int) -> Int {
+    if policy.scheme == VID_DRM_NONE {
+        return VID_DRM_PLAY;
+    }
+    if policy.scheme < VID_DRM_WIDEVINE
+        || policy.scheme > VID_DRM_CLEARKEY
+        || !device_supports_scheme {
+        return VID_DRM_DENY_NO_SCHEME;
+    }
+    if policy.license_expires_at_ms > 0
+        && now_ms >= policy.license_expires_at_ms {
+        return VID_DRM_DENY_LICENSE_EXPIRED;
+    }
+    if policy.requires_hdcp && !hdcp_active {
+        return VID_DRM_DENY_HDCP;
+    }
+    if device_level < policy.min_level {
+        if policy.max_height_software > 0
+            && requested_height > policy.max_height_software {
+            return VID_DRM_PLAY_DOWNGRADED;
+        }
+        if policy.max_height_software > 0 {
+            return VID_DRM_PLAY;
+        }
+        return VID_DRM_DENY_LEVEL;
+    }
+    return VID_DRM_PLAY;
+}
+// Height cap that follows from a DRM decision; -1 = no cap,
+// 0 = must not play.
+fn vid_drm_max_height(policy: &VidDrmPolicy,
+                       decision: Int) -> Int {
+    if decision == VID_DRM_PLAY {
+        return 0 - 1;
+    }
+    if decision == VID_DRM_PLAY_DOWNGRADED {
+        return policy.max_height_software;
+    }
+    return 0;
+}
+// Renew a license before it expires: renew when within the
+// lead window (or already expired).
+fn vid_drm_should_renew(expires_at_ms: Int, now_ms: Int,
+                         lead_ms: Int) -> Bool {
+    if expires_at_ms <= 0 {
+        return false;
+    }
+    var lead = lead_ms;
+    if lead < 0 {
+        lead = 0;
+    }
+    return now_ms + lead >= expires_at_ms;
+}
+
+// ---- playlist / queue ----
+const VID_REPEAT_OFF: Int = 0;
+const VID_REPEAT_ONE: Int = 1;
+const VID_REPEAT_ALL: Int = 2;
+struct VidQueueItem {
+    id: String,
+    title: String,
+    duration_ms: Int
+}
+struct VidQueue {
+    items: List<VidQueueItem>,
+    current: Int,
+    repeat_mode: Int,
+    shuffle: Bool,
+    shuffle_order: List<Int>
+}
+fn vid_queue_new() -> VidQueue {
+    return VidQueue { items: [], current: 0 - 1,
+                      repeat_mode: VID_REPEAT_OFF, shuffle: false,
+                      shuffle_order: [] };
+}
+fn vid_queue_add(q: &mut VidQueue, id: &String, title: &String,
+                  duration_ms: Int) -> Int {
+    if vid_is_blank(id) || duration_ms < 0 {
+        return VID_INVALID;
+    }
+    var i = 0;
+    while i < q.items.len() {
+        if q.items[i].id == id {
+            return VID_INVALID;
+        }
+        i = i + 1;
+    }
+    q.items.push(VidQueueItem { id: vid_copy(id),
+                                title: vid_copy(title),
+                                duration_ms: duration_ms });
+    if q.current < 0 {
+        q.current = 0;
+    }
+    if q.shuffle {
+        q.shuffle_order.push(q.items.len() - 1);
+    }
+    return VID_OK;
+}
+fn vid_queue_total_duration_ms(q: &VidQueue) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < q.items.len() {
+        total = total + q.items[i].duration_ms;
+        i = i + 1;
+    }
+    return total;
+}
+// Deterministic shuffle (seeded LCG Fisher-Yates) so tests and
+// "up next" previews agree; the current item stays first.
+fn vid_queue_set_shuffle(q: &mut VidQueue, enabled: Bool,
+                          seed: Int) -> Unit {
+    q.shuffle = enabled;
+    q.shuffle_order = [];
+    if !enabled {
+        return;
+    }
+    var i = 0;
+    while i < q.items.len() {
+        q.shuffle_order.push(i);
+        i = i + 1;
+    }
+    var state = seed;
+    if state <= 0 {
+        state = 123456789;
+    }
+    i = q.shuffle_order.len() - 1;
+    while i > 0 {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        if state < 0 {
+            state = 0 - state;
+        }
+        let j = state % (i + 1);
+        let tmp = q.shuffle_order[i];
+        q.shuffle_order[i] = q.shuffle_order[j];
+        q.shuffle_order[j] = tmp;
+        i = i - 1;
+    }
+    // Move current to the front of the play order.
+    if q.current >= 0 {
+        var at = 0;
+        while at < q.shuffle_order.len()
+            && q.shuffle_order[at] != q.current {
+            at = at + 1;
+        }
+        if at < q.shuffle_order.len() && at > 0 {
+            let tmp = q.shuffle_order[0];
+            q.shuffle_order[0] = q.shuffle_order[at];
+            q.shuffle_order[at] = tmp;
+        }
+    }
+}
+fn vid_queue_order_position(q: &VidQueue) -> Int {
+    if !q.shuffle {
+        return q.current;
+    }
+    var i = 0;
+    while i < q.shuffle_order.len() {
+        if q.shuffle_order[i] == q.current {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Advance to the next item honouring repeat mode. Returns the
+// new current index, or -1 when playback should stop. Repeat
+// one returns the same index (caller restarts it).
+fn vid_queue_next(q: &mut VidQueue, user_requested: Bool) -> Int {
+    if q.items.len() == 0 || q.current < 0 {
+        return 0 - 1;
+    }
+    if q.repeat_mode == VID_REPEAT_ONE && !user_requested {
+        return q.current;
+    }
+    let pos = vid_queue_order_position(q);
+    if pos < 0 {
+        return 0 - 1;
+    }
+    var next_pos = pos + 1;
+    if next_pos >= q.items.len() {
+        if q.repeat_mode == VID_REPEAT_ALL || user_requested
+            && q.repeat_mode == VID_REPEAT_ONE {
+            next_pos = 0;
+        } else {
+            return 0 - 1;
+        }
+    }
+    if q.shuffle {
+        q.current = q.shuffle_order[next_pos];
+    } else {
+        q.current = next_pos;
+    }
+    return q.current;
+}
+fn vid_queue_previous(q: &mut VidQueue,
+                       position_ms: Int) -> Int {
+    if q.items.len() == 0 || q.current < 0 {
+        return 0 - 1;
+    }
+    // Like every player: well into the item, "previous" restarts
+    // it instead of jumping back.
+    if position_ms > 3000 {
+        return q.current;
+    }
+    let pos = vid_queue_order_position(q);
+    if pos <= 0 {
+        return q.current;
+    }
+    if q.shuffle {
+        q.current = q.shuffle_order[pos - 1];
+    } else {
+        q.current = pos - 1;
+    }
+    return q.current;
+}
+fn vid_queue_remove(q: &mut VidQueue, index: Int) -> Int {
+    if index < 0 || index >= q.items.len() {
+        return VID_INVALID;
+    }
+    q.items.remove(index);
+    if q.items.len() == 0 {
+        q.current = 0 - 1;
+    } else if index < q.current {
+        q.current = q.current - 1;
+    } else if q.current >= q.items.len() {
+        q.current = q.items.len() - 1;
+    }
+    // Rebuild shuffle order without the removed index.
+    if q.shuffle {
+        var order: List<Int> = [];
+        var i = 0;
+        while i < q.shuffle_order.len() {
+            let entry = q.shuffle_order[i];
+            if entry < index {
+                order.push(entry);
+            } else if entry > index {
+                order.push(entry - 1);
+            }
+            i = i + 1;
+        }
+        q.shuffle_order = order;
+    }
+    return VID_OK;
+}
+fn vid_queue_move(q: &mut VidQueue, from: Int, to: Int) -> Int {
+    if from < 0 || from >= q.items.len() || to < 0
+        || to >= q.items.len() {
+        return VID_INVALID;
+    }
+    if from == to {
+        return VID_OK;
+    }
+    let item = VidQueueItem {
+        id: vid_copy(&q.items[from].id),
+        title: vid_copy(&q.items[from].title),
+        duration_ms: q.items[from].duration_ms
+    };
+    q.items.remove(from);
+    q.items.insert(to, item);
+    if q.current == from {
+        q.current = to;
+    } else if from < q.current && to >= q.current {
+        q.current = q.current - 1;
+    } else if from > q.current && to <= q.current {
+        q.current = q.current + 1;
+    }
+    if q.shuffle {
+        vid_queue_set_shuffle(q, true, 987654321);
+    }
+    return VID_OK;
+}
+
+// ---- seek, trickplay, storyboard, skip ranges ----
+const VID_SEEK_EXACT: Int = 1;
+const VID_SEEK_KEYFRAME_BEFORE: Int = 2;
+const VID_SEEK_KEYFRAME_NEAREST: Int = 3;
+// Resolve a seek target against a keyframe index (sorted ms).
+fn vid_seek_resolve(keyframes: &List<Int>, target_ms: Int,
+                     mode: Int, duration_ms: Int) -> Int {
+    if target_ms < 0 || duration_ms <= 0 {
+        return 0 - 1;
+    }
+    var target = target_ms;
+    if target > duration_ms {
+        target = duration_ms;
+    }
+    if mode == VID_SEEK_EXACT || keyframes.len() == 0 {
+        return target;
+    }
+    var before = 0;
+    var after = duration_ms;
+    var i = 0;
+    while i < keyframes.len() {
+        let kf = keyframes[i];
+        if kf <= target && kf > before {
+            before = kf;
+        }
+        if kf >= target && kf < after {
+            after = kf;
+        }
+        i = i + 1;
+    }
+    if mode == VID_SEEK_KEYFRAME_BEFORE {
+        return before;
+    }
+    if mode == VID_SEEK_KEYFRAME_NEAREST {
+        if target - before <= after - target {
+            return before;
+        }
+        return after;
+    }
+    return 0 - 1;
+}
+// Seek-bar mapping both ways (milli fraction).
+fn vid_position_to_fraction_milli(position_ms: Int,
+                                   duration_ms: Int) -> Int {
+    if duration_ms <= 0 || position_ms < 0 {
+        return 0;
+    }
+    if position_ms >= duration_ms {
+        return 1000;
+    }
+    return position_ms * 1000 / duration_ms;
+}
+fn vid_fraction_milli_to_position(fraction_milli: Int,
+                                   duration_ms: Int) -> Int {
+    if duration_ms <= 0 {
+        return 0;
+    }
+    let fraction = vid_clamp_int(fraction_milli, 0, 1000);
+    return duration_ms / 1000 * fraction
+        + duration_ms % 1000 * fraction / 1000;
+}
+// Double-tap seek steps grow with repeated taps (10s, 20s, 30s
+// cap), the YouTube behaviour users expect.
+fn vid_tap_seek_step_ms(consecutive_taps: Int) -> Int {
+    if consecutive_taps <= 1 {
+        return 10000;
+    }
+    if consecutive_taps == 2 {
+        return 20000;
+    }
+    return 30000;
+}
+// Storyboard sprite planning: thumbnails every interval_ms in a
+// cols x rows sheet; tile rectangle for a scrub position.
+struct VidStoryboard {
+    interval_ms: Int,
+    cols: Int,
+    rows: Int,
+    tile_width: Int,
+    tile_height: Int,
+    count: Int
+}
+struct VidTileRect {
+    index: Int,
+    sheet: Int,
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int,
+    at_ms: Int
+}
+fn vid_storyboard_plan(duration_ms: Int, interval_ms: Int,
+                        cols: Int, rows: Int, tile_width: Int,
+                        tile_height: Int) -> VidStoryboard {
+    var plan = VidStoryboard { interval_ms: 0, cols: 0, rows: 0,
+                               tile_width: 0, tile_height: 0,
+                               count: 0 };
+    if duration_ms <= 0 || interval_ms <= 0 || cols <= 0
+        || rows <= 0 || tile_width <= 0 || tile_height <= 0 {
+        return plan;
+    }
+    plan.interval_ms = interval_ms;
+    plan.cols = cols;
+    plan.rows = rows;
+    plan.tile_width = tile_width;
+    plan.tile_height = tile_height;
+    plan.count = (duration_ms + interval_ms - 1) / interval_ms;
+    return plan;
+}
+fn vid_storyboard_tile(plan: &VidStoryboard,
+                        position_ms: Int) -> VidTileRect {
+    var rect = VidTileRect { index: 0 - 1, sheet: 0, x: 0, y: 0,
+                             width: 0, height: 0, at_ms: 0 };
+    if plan.count <= 0 || position_ms < 0 {
+        return rect;
+    }
+    var index = position_ms / plan.interval_ms;
+    if index >= plan.count {
+        index = plan.count - 1;
+    }
+    let per_sheet = plan.cols * plan.rows;
+    let in_sheet = index % per_sheet;
+    rect.index = index;
+    rect.sheet = index / per_sheet;
+    rect.x = (in_sheet % plan.cols) * plan.tile_width;
+    rect.y = (in_sheet / plan.cols) * plan.tile_height;
+    rect.width = plan.tile_width;
+    rect.height = plan.tile_height;
+    rect.at_ms = index * plan.interval_ms;
+    return rect;
+}
+// Skip-intro/credits ranges and A-B loop share one shape.
+struct VidSkipRange {
+    start_ms: Int,
+    end_ms: Int,
+    kind: Int
+}
+const VID_SKIP_INTRO: Int = 1;
+const VID_SKIP_CREDITS: Int = 2;
+const VID_SKIP_RECAP: Int = 3;
+fn vid_skip_range_valid(range: &VidSkipRange,
+                         duration_ms: Int) -> Bool {
+    return range.start_ms >= 0 && range.end_ms > range.start_ms
+        && duration_ms > 0 && range.end_ms <= duration_ms
+        && range.kind >= VID_SKIP_INTRO
+        && range.kind <= VID_SKIP_RECAP;
+}
+// Range the position is inside (offer the skip button), or -1.
+fn vid_skip_range_at(ranges: &List<VidSkipRange>,
+                      position_ms: Int) -> Int {
+    var i = 0;
+    while i < ranges.len() {
+        if position_ms >= ranges[i].start_ms
+            && position_ms < ranges[i].end_ms {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// A-B loop: when position reaches B, jump back to A.
+fn vid_ab_loop_target(a_ms: Int, b_ms: Int,
+                        position_ms: Int) -> Int {
+    if a_ms < 0 || b_ms <= a_ms {
+        return 0 - 1;
+    }
+    if position_ms >= b_ms {
+        return a_ms;
+    }
+    return position_ms;
+}
+
+// ---- error taxonomy + recovery ----
+const VID_ERROR_NETWORK: Int = 1;
+const VID_ERROR_SOURCE: Int = 2;
+const VID_ERROR_DECODER: Int = 3;
+const VID_ERROR_DRM: Int = 4;
+const VID_ERROR_RENDER: Int = 5;
+const VID_ERROR_TIMEOUT: Int = 6;
+fn vid_error_name(kind: Int) -> String {
+    if kind == VID_ERROR_NETWORK { return "network"; }
+    if kind == VID_ERROR_SOURCE { return "source"; }
+    if kind == VID_ERROR_DECODER { return "decoder"; }
+    if kind == VID_ERROR_DRM { return "drm"; }
+    if kind == VID_ERROR_RENDER { return "render"; }
+    if kind == VID_ERROR_TIMEOUT { return "timeout"; }
+    return "unknown";
+}
+// Retryable: transient network/timeout and decoder hiccups.
+// Source (404/format) and DRM refusals do not heal by retrying.
+fn vid_error_is_retryable(kind: Int) -> Bool {
+    return kind == VID_ERROR_NETWORK || kind == VID_ERROR_TIMEOUT
+        || kind == VID_ERROR_DECODER || kind == VID_ERROR_RENDER;
+}
+// Exponential backoff with deterministic jitter (seeded, so
+// tests are exact): base * 2^attempt capped, plus 0..25%.
+fn vid_retry_delay_ms(attempt: Int, base_ms: Int, cap_ms: Int,
+                       seed: Int) -> Int {
+    if attempt < 0 || base_ms <= 0 || cap_ms < base_ms {
+        return 0 - 1;
+    }
+    var delay = base_ms;
+    var i = 0;
+    while i < attempt && delay < cap_ms {
+        delay = delay * 2;
+        i = i + 1;
+    }
+    if delay > cap_ms {
+        delay = cap_ms;
+    }
+    var state = seed + attempt * 7919;
+    if state < 0 {
+        state = 0 - state;
+    }
+    let jitter = delay / 4 * (state % 1000) / 1000;
+    return delay + jitter;
+}
+struct VidRecovery {
+    error_kind: Int,
+    attempts: Int,
+    max_attempts: Int,
+    resume_position_ms: Int,
+    downgrade_steps: Int
+}
+fn vid_recovery_new(max_attempts: Int) -> VidRecovery {
+    var max = max_attempts;
+    if max < 0 {
+        max = 0;
+    }
+    return VidRecovery { error_kind: 0, attempts: 0,
+                         max_attempts: max, resume_position_ms: 0,
+                         downgrade_steps: 0 };
+}
+const VID_RECOVER_RETRY: Int = 1;
+const VID_RECOVER_RETRY_DOWNGRADED: Int = 2;
+const VID_RECOVER_GIVE_UP: Int = 3;
+// On error: remember where to resume; network errors retry at
+// the same quality first, then downgraded; decoder errors
+// downgrade immediately (the rendition itself may be the
+// problem); non-retryable or exhausted attempts give up with
+// the position preserved for a manual retry.
+fn vid_session_error(s: &mut VidSession, rec: &mut VidRecovery,
+                      error_kind: Int) -> Int {
+    if s.state == VID_PLAY_RELEASED || s.state == VID_PLAY_IDLE {
+        return VID_RECOVER_GIVE_UP;
+    }
+    rec.error_kind = error_kind;
+    rec.resume_position_ms = s.position_ms;
+    s.error_kind = error_kind;
+    s.state = VID_PLAY_ERROR;
+    s.transitions = s.transitions + 1;
+    if !vid_error_is_retryable(error_kind)
+        || rec.attempts >= rec.max_attempts {
+        return VID_RECOVER_GIVE_UP;
+    }
+    rec.attempts = rec.attempts + 1;
+    if error_kind == VID_ERROR_DECODER
+        || error_kind == VID_ERROR_RENDER
+        || rec.attempts > 1 {
+        rec.downgrade_steps = rec.downgrade_steps + 1;
+        return VID_RECOVER_RETRY_DOWNGRADED;
+    }
+    return VID_RECOVER_RETRY;
+}
+// Successful playback resets the recovery budget.
+fn vid_recovery_reset(rec: &mut VidRecovery) -> Unit {
+    rec.error_kind = 0;
+    rec.attempts = 0;
+    rec.downgrade_steps = 0;
+}
+// Stall watchdog: buffering longer than the limit is an error
+// worth recovering from, not a spinner forever.
+fn vid_stall_is_fatal(buffering_for_ms: Int,
+                       limit_ms: Int) -> Bool {
+    return limit_ms > 0 && buffering_for_ms >= limit_ms;
+}
+
+// ---- display fit, rotation, download, QoE ----
+const VID_FIT_CONTAIN: Int = 1;
+const VID_FIT_COVER: Int = 2;
+const VID_FIT_STRETCH: Int = 3;
+struct VidRect {
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int
+}
+// Rectangle the video occupies inside a viewport.
+fn vid_display_rect(video_w: Int, video_h: Int, view_w: Int,
+                     view_h: Int, fit: Int) -> VidRect {
+    var rect = VidRect { x: 0, y: 0, width: 0, height: 0 };
+    if video_w <= 0 || video_h <= 0 || view_w <= 0 || view_h <= 0 {
+        return rect;
+    }
+    if fit == VID_FIT_STRETCH {
+        rect.width = view_w;
+        rect.height = view_h;
+        return rect;
+    }
+    // Compare aspect ratios without floats:
+    // view_w/view_h vs video_w/video_h.
+    let view_wider = view_w * video_h > view_h * video_w;
+    var width = view_w;
+    var height = view_h;
+    if fit == VID_FIT_CONTAIN {
+        if view_wider {
+            height = view_h;
+            width = view_h * video_w / video_h;
+        } else {
+            width = view_w;
+            height = view_w * video_h / video_w;
+        }
+    } else if fit == VID_FIT_COVER {
+        if view_wider {
+            width = view_w;
+            height = view_w * video_h / video_w;
+        } else {
+            height = view_h;
+            width = view_h * video_w / video_h;
+        }
+    } else {
+        return rect;
+    }
+    rect.width = width;
+    rect.height = height;
+    rect.x = (view_w - width) / 2;
+    rect.y = (view_h - height) / 2;
+    return rect;
+}
+// Effective dimensions after rotation metadata (portrait phone
+// video stored landscape with a 90-degree flag).
+fn vid_effective_width(width: Int, height: Int,
+                        rotation_deg: Int) -> Int {
+    if rotation_deg == 90 || rotation_deg == 270 {
+        return height;
+    }
+    return width;
+}
+fn vid_effective_height(width: Int, height: Int,
+                         rotation_deg: Int) -> Int {
+    if rotation_deg == 90 || rotation_deg == 270 {
+        return width;
+    }
+    return height;
+}
+fn vid_rotation_is_valid(rotation_deg: Int) -> Bool {
+    return rotation_deg == 0 || rotation_deg == 90
+        || rotation_deg == 180 || rotation_deg == 270;
+}
+// Offline download decision: size vs free space and the
+// metered-connection policy.
+const VID_DOWNLOAD_ALLOW: Int = 1;
+const VID_DOWNLOAD_DENY_SPACE: Int = 2;
+const VID_DOWNLOAD_DENY_METERED: Int = 3;
+const VID_DOWNLOAD_DENY_EXPIRED: Int = 4;
+fn vid_download_decision(estimated_bytes: Int, free_bytes: Int,
+                          metered: Bool,
+                          allow_metered: Bool,
+                          expires_at_ms: Int,
+                          now_ms: Int) -> Int {
+    if expires_at_ms > 0 && now_ms >= expires_at_ms {
+        return VID_DOWNLOAD_DENY_EXPIRED;
+    }
+    if estimated_bytes < 0 || free_bytes < 0
+        || estimated_bytes > free_bytes {
+        return VID_DOWNLOAD_DENY_SPACE;
+    }
+    if metered && !allow_metered {
+        return VID_DOWNLOAD_DENY_METERED;
+    }
+    return VID_DOWNLOAD_ALLOW;
+}
+// QoE counters a player reports (startup, rebuffering, switches,
+// dropped frames); ratios in milli-units.
+struct VidQoe {
+    startup_ms: Int,
+    watch_ms: Int,
+    rebuffer_count: Int,
+    rebuffer_ms: Int,
+    switches: Int,
+    dropped_frames: Int,
+    total_frames: Int
+}
+fn vid_qoe_new() -> VidQoe {
+    return VidQoe { startup_ms: 0, watch_ms: 0, rebuffer_count: 0,
+                    rebuffer_ms: 0, switches: 0, dropped_frames: 0,
+                    total_frames: 0 };
+}
+fn vid_qoe_rebuffer_ratio_milli(q: &VidQoe) -> Int {
+    let total = q.watch_ms + q.rebuffer_ms;
+    if total <= 0 {
+        return 0;
+    }
+    return q.rebuffer_ms * 1000 / total;
+}
+fn vid_qoe_dropped_ratio_milli(q: &VidQoe) -> Int {
+    if q.total_frames <= 0 {
+        return 0;
+    }
+    return q.dropped_frames * 1000 / q.total_frames;
+}
+// A session is "healthy" by common QoE bars: startup < 2 s,
+// rebuffer ratio < 1%, dropped frames < 1%.
+fn vid_qoe_is_healthy(q: &VidQoe) -> Bool {
+    return q.startup_ms >= 0 && q.startup_ms < 2000
+        && vid_qoe_rebuffer_ratio_milli(q) < 10
+        && vid_qoe_dropped_ratio_milli(q) < 10;
 }

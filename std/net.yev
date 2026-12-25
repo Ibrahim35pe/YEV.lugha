@@ -515,3 +515,1408 @@ fn udp_conn_peer_addr(conn: &UdpConn) -> String {
 fn udp_conn_close(conn: &UdpConn) -> Bool {
     return udp_close(conn.fd);
 }
+
+// ---- wave 13: typed errors, deadlines, Happy Eyeballs,
+// ---- IDNA, search domains, service names, poll/cancel,
+// ---- scatter/gather + batching, options, multicast
+// ---- interface/source selection, async/actor/channel
+// ---- integration, and a permission policy (mobile
+// ---- broker shape). See docs/deepen13-net.md.
+
+// Typed error surface: every fallible operation below has
+// a Result<_, NetFailure> form; NetFailure.kind is the
+// stable classification (Go net.Error / Rust ErrorKind
+// parity), code is the errno, op names the operation.
+enum NetErrorKind {
+    None,
+    Timeout,
+    Refused,
+    Reset,
+    Aborted,
+    Unreachable,
+    AddressInUse,
+    AddressNotAvailable,
+    Permission,
+    Invalid,
+    NotConnected,
+    BrokenPipe,
+    Dns,
+    Cancelled,
+    Other
+}
+
+struct NetFailure {
+    kind: NetErrorKind,
+    code: Int,
+    message: String,
+    op: String,
+}
+
+fn net_error_kind(code: Int) -> NetErrorKind {
+    if code == 0 {
+        return NetErrorKind::None;
+    }
+    if code == 110 || code == 11 {
+        return NetErrorKind::Timeout;
+    }
+    if code == 111 {
+        return NetErrorKind::Refused;
+    }
+    if code == 104 {
+        return NetErrorKind::Reset;
+    }
+    if code == 103 {
+        return NetErrorKind::Aborted;
+    }
+    if code == 101 || code == 100 || code == 113 {
+        return NetErrorKind::Unreachable;
+    }
+    if code == 98 {
+        return NetErrorKind::AddressInUse;
+    }
+    if code == 99 {
+        return NetErrorKind::AddressNotAvailable;
+    }
+    if code == 13 || code == 1 {
+        return NetErrorKind::Permission;
+    }
+    if code == 22 || code == 9 {
+        return NetErrorKind::Invalid;
+    }
+    if code == 107 {
+        return NetErrorKind::NotConnected;
+    }
+    if code == 32 {
+        return NetErrorKind::BrokenPipe;
+    }
+    if code == 2 {
+        return NetErrorKind::Dns;
+    }
+    if code == 125 {
+        return NetErrorKind::Cancelled;
+    }
+    return NetErrorKind::Other;
+}
+
+fn net_error_kind_name(kind: NetErrorKind) -> String {
+    match kind {
+        None => {
+            return "none";
+        },
+        Timeout => {
+            return "timeout";
+        },
+        Refused => {
+            return "refused";
+        },
+        Reset => {
+            return "reset";
+        },
+        Aborted => {
+            return "aborted";
+        },
+        Unreachable => {
+            return "unreachable";
+        },
+        AddressInUse => {
+            return "address_in_use";
+        },
+        AddressNotAvailable => {
+            return "address_not_available";
+        },
+        Permission => {
+            return "permission";
+        },
+        Invalid => {
+            return "invalid";
+        },
+        NotConnected => {
+            return "not_connected";
+        },
+        BrokenPipe => {
+            return "broken_pipe";
+        },
+        Dns => {
+            return "dns";
+        },
+        Cancelled => {
+            return "cancelled";
+        },
+        Other => {
+            return "other";
+        },
+    };
+    return "other";
+}
+
+// The failure recorded by the last builtin call.
+fn net_failure(op: &String) -> NetFailure {
+    let code = net_last_error();
+    return NetFailure {
+        kind: net_error_kind(code),
+        code: code,
+        message: net_error_string(code),
+        op: op.slice(0, op.len()),
+    };
+}
+
+fn net_failure_from_code(op: &String, code: Int) -> NetFailure {
+    return NetFailure {
+        kind: net_error_kind(code),
+        code: code,
+        message: net_error_string(code),
+        op: op.slice(0, op.len()),
+    };
+}
+
+fn net_failure_ok(f: &NetFailure) -> Bool {
+    return f.code == 0;
+}
+
+// Result-returning forms. A recv Ok("") is a clean EOF;
+// a timeout is Err(Timeout), never confused with EOF
+// because the error slot is cleared before the call.
+fn tcp_dial_result(host: &String, port: Int,
+                   timeout_ms: Int) -> Result<TcpConn, NetFailure> {
+    net_clear_error();
+    let conn = tcp_dial(host, port, timeout_ms);
+    if conn.fd >= 0 {
+        return Result::Ok(conn);
+    }
+    return Result::Err(net_failure(&"tcp_dial"));
+}
+
+fn tcp_dial_happy(host: &String, port: Int, timeout_ms: Int,
+                  delay_ms: Int) -> TcpConn {
+    return TcpConn {
+        fd: tcp_connect_happy(host, port, timeout_ms, delay_ms),
+    };
+}
+
+fn tcp_dial_happy_result(host: &String, port: Int,
+                         timeout_ms: Int,
+                         delay_ms: Int) -> Result<TcpConn, NetFailure> {
+    net_clear_error();
+    let conn = tcp_dial_happy(host, port, timeout_ms, delay_ms);
+    if conn.fd >= 0 {
+        return Result::Ok(conn);
+    }
+    return Result::Err(net_failure(&"tcp_dial_happy"));
+}
+
+fn tcp_listen_result(host: &String,
+                     port: Int) -> Result<TcpListener, NetFailure> {
+    net_clear_error();
+    let listener = tcp_listen_on(host, port);
+    if listener.fd >= 0 {
+        return Result::Ok(listener);
+    }
+    return Result::Err(net_failure(&"tcp_listen"));
+}
+
+fn tcp_accept_result(listener: &TcpListener,
+                     timeout_ms: Int) -> Result<TcpConn, NetFailure> {
+    net_clear_error();
+    let conn = tcp_listener_accept(listener, timeout_ms);
+    if conn.fd >= 0 {
+        return Result::Ok(conn);
+    }
+    return Result::Err(net_failure(&"tcp_accept"));
+}
+
+fn tcp_conn_send_result(conn: &TcpConn,
+                        data: &String) -> Result<Int, NetFailure> {
+    net_clear_error();
+    if tcp_conn_send(conn, data) {
+        return Result::Ok(data.len());
+    }
+    return Result::Err(net_failure(&"tcp_send"));
+}
+
+fn tcp_conn_recv_result(conn: &TcpConn) -> Result<String, NetFailure> {
+    net_clear_error();
+    let data = tcp_conn_recv(conn);
+    if data.len() > 0 {
+        return Result::Ok(data.slice(0, data.len()));
+    }
+    let code = net_last_error();
+    if code == 0 {
+        return Result::Ok(data.slice(0, data.len()));
+    }
+    return Result::Err(net_failure_from_code(&"tcp_recv", code));
+}
+
+fn udp_dial_result(host: &String,
+                   port: Int) -> Result<UdpConn, NetFailure> {
+    net_clear_error();
+    let conn = udp_dial(host, port);
+    if conn.fd >= 0 {
+        return Result::Ok(conn);
+    }
+    return Result::Err(net_failure(&"udp_dial"));
+}
+
+fn udp_listen_result(host: &String, port: Int,
+                     reuse: Bool) -> Result<UdpConn, NetFailure> {
+    net_clear_error();
+    let conn = udp_listen_on(host, port, reuse);
+    if conn.fd >= 0 {
+        return Result::Ok(conn);
+    }
+    return Result::Err(net_failure(&"udp_listen"));
+}
+
+fn net_resolve_result(host: &String) -> Result<List<String>, NetFailure> {
+    net_clear_error();
+    let addresses = net_resolve_host(host);
+    if addresses.len() > 0 {
+        return Result::Ok(addresses);
+    }
+    var code = net_last_error();
+    if code == 0 {
+        code = 2;
+    }
+    return Result::Err(net_failure_from_code(&"net_resolve", code));
+}
+
+// Absolute deadlines (time_ms epoch, like Go time.Time
+// deadlines): net_deadline_after(500) is 500 ms from now.
+fn net_deadline_after(ms: Int) -> Int {
+    return time_ms() + ms;
+}
+
+fn net_deadline_remaining(deadline_ms: Int) -> Int {
+    let remaining = deadline_ms - time_ms();
+    if remaining < 0 {
+        return 0;
+    }
+    return remaining;
+}
+
+fn net_deadline_expired(deadline_ms: Int) -> Bool {
+    return time_ms() >= deadline_ms;
+}
+
+fn tcp_dial_deadline(host: &String, port: Int,
+                     deadline_ms: Int) -> TcpConn {
+    return TcpConn {
+        fd: tcp_connect_deadline(host, port, deadline_ms),
+    };
+}
+
+fn tcp_dial_deadline_result(host: &String, port: Int,
+                            deadline_ms: Int) -> Result<TcpConn, NetFailure> {
+    net_clear_error();
+    let conn = tcp_dial_deadline(host, port, deadline_ms);
+    if conn.fd >= 0 {
+        return Result::Ok(conn);
+    }
+    return Result::Err(net_failure(&"tcp_dial_deadline"));
+}
+
+fn tcp_listener_accept_deadline(listener: &TcpListener,
+                                deadline_ms: Int) -> TcpConn {
+    return TcpConn {
+        fd: tcp_accept_deadline(listener.fd, deadline_ms),
+    };
+}
+
+fn tcp_conn_set_read_deadline(conn: &TcpConn,
+                              deadline_ms: Int) -> Bool {
+    return sock_set_read_deadline(conn.fd, deadline_ms);
+}
+
+fn tcp_conn_set_write_deadline(conn: &TcpConn,
+                               deadline_ms: Int) -> Bool {
+    return sock_set_write_deadline(conn.fd, deadline_ms);
+}
+
+fn udp_conn_set_read_deadline(conn: &UdpConn,
+                              deadline_ms: Int) -> Bool {
+    return sock_set_read_deadline(conn.fd, deadline_ms);
+}
+
+fn udp_conn_set_write_deadline(conn: &UdpConn,
+                               deadline_ms: Int) -> Bool {
+    return sock_set_write_deadline(conn.fd, deadline_ms);
+}
+
+// Read with an overall deadline: the read timeout is set
+// from the deadline, so a slow drip cannot extend it.
+fn tcp_conn_recv_deadline(conn: &TcpConn,
+                          deadline_ms: Int) -> Result<String, NetFailure> {
+    if !tcp_conn_set_read_deadline(conn, deadline_ms) {
+        return Result::Err(net_failure(&"tcp_set_read_deadline"));
+    }
+    return tcp_conn_recv_result(conn);
+}
+
+fn tcp_conn_recv_exact_deadline(conn: &TcpConn, n: Int,
+                                deadline_ms: Int) -> Result<String, NetFailure> {
+    var out = "";
+    while out.len() < n {
+        if net_deadline_expired(deadline_ms) {
+            return Result::Err(net_failure_from_code(&"tcp_recv_exact", 110));
+        }
+        if !tcp_conn_set_read_deadline(conn, deadline_ms) {
+            return Result::Err(net_failure(&"tcp_set_read_deadline"));
+        }
+        net_clear_error();
+        let chunk = tcp_recv_n(conn.fd, n - out.len());
+        if chunk.len() == 0 {
+            let code = net_last_error();
+            if code == 0 {
+                return Result::Ok(out);
+            }
+            return Result::Err(net_failure_from_code(&"tcp_recv_exact", code));
+        }
+        out += chunk;
+    }
+    return Result::Ok(out);
+}
+
+// IDNA: net_idna_to_ascii is the runtime builtin (the
+// resolver applies it to every host argument); decoding
+// back to Unicode is here in YEV.
+fn net_utf8_encode_cp(cp: Int) -> String {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp < 57344) {
+        return "";
+    }
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    if cp < 2048 {
+        return byte_string(192 + cp / 64)
+            + byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return byte_string(224 + cp / 4096)
+            + byte_string(128 + (cp / 64) % 64)
+            + byte_string(128 + cp % 64);
+    }
+    return byte_string(240 + cp / 262144)
+        + byte_string(128 + (cp / 4096) % 64)
+        + byte_string(128 + (cp / 64) % 64)
+        + byte_string(128 + cp % 64);
+}
+
+fn net_puny_adapt(delta: Int, numpoints: Int, first: Bool) -> Int {
+    var d = delta;
+    if first {
+        d = d / 700;
+    } else {
+        d = d / 2;
+    }
+    d = d + d / numpoints;
+    var k = 0;
+    while d > 455 {
+        d = d / 35;
+        k = k + 36;
+    }
+    return k + 36 * d / (d + 38);
+}
+
+fn net_puny_digit_value(b: Int) -> Int {
+    if b >= 97 && b <= 122 {
+        return b - 97;
+    }
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 48 && b <= 57 {
+        return b - 48 + 26;
+    }
+    return 0 - 1;
+}
+
+// Decode one xn-- label to a Unicode label; "" when the
+// label is not valid punycode. Non-xn-- labels pass
+// through unchanged.
+fn net_idna_label_to_unicode(label: &String) -> String {
+    if label.len() < 4 || label.byte_at(0) != 120
+        || label.byte_at(1) != 110 || label.byte_at(2) != 45
+        || label.byte_at(3) != 45 {
+        return label.slice(0, label.len());
+    }
+    let body = label.slice(4, label.len());
+    var cps: List<Int> = [];
+    var idx = 0;
+    var last_delim = 0 - 1;
+    var i = 0;
+    while i < body.len() {
+        if body.byte_at(i) == 45 {
+            last_delim = i;
+        }
+        i = i + 1;
+    }
+    if last_delim >= 0 {
+        var j = 0;
+        while j < last_delim {
+            let b = body.byte_at(j);
+            if b >= 128 {
+                return "";
+            }
+            cps.push(b);
+            j = j + 1;
+        }
+        idx = last_delim + 1;
+    }
+    var n = 128;
+    var bias = 72;
+    var out_i = 0;
+    while idx < body.len() {
+        let old_i = out_i;
+        var w = 1;
+        var k = 36;
+        var done = false;
+        while !done {
+            if idx >= body.len() {
+                return "";
+            }
+            let digit = net_puny_digit_value(body.byte_at(idx));
+            idx = idx + 1;
+            if digit < 0 {
+                return "";
+            }
+            out_i = out_i + digit * w;
+            var t = 1;
+            if k > bias {
+                if k - bias >= 26 {
+                    t = 26;
+                } else {
+                    t = k - bias;
+                }
+            }
+            if digit < t {
+                done = true;
+            } else {
+                w = w * (36 - t);
+                k = k + 36;
+                if w > 100000000 {
+                    return "";
+                }
+            }
+        }
+        let out_len = cps.len() + 1;
+        bias = net_puny_adapt(out_i - old_i, out_len, old_i == 0);
+        n = n + out_i / out_len;
+        out_i = out_i % out_len;
+        if n > 1114111 || (n >= 55296 && n < 57344) {
+            return "";
+        }
+        var inserted: List<Int> = [];
+        var j2 = 0;
+        while j2 < cps.len() {
+            if j2 == out_i {
+                inserted.push(n);
+            }
+            inserted.push(cps[j2]);
+            j2 = j2 + 1;
+        }
+        if out_i == cps.len() {
+            inserted.push(n);
+        }
+        cps = inserted;
+        out_i = out_i + 1;
+    }
+    var out = "";
+    var m = 0;
+    while m < cps.len() {
+        out += net_utf8_encode_cp(cps[m]);
+        m = m + 1;
+    }
+    return out;
+}
+
+fn net_idna_to_unicode(host: &String) -> String {
+    var out = "";
+    var start = 0;
+    var i = 0;
+    while i <= host.len() {
+        if i == host.len() || host.byte_at(i) == 46 {
+            if i > start {
+                let label = net_idna_label_to_unicode(
+                    &host.slice(start, i));
+                if label.len() == 0 {
+                    return "";
+                }
+                out += label;
+            }
+            if i < host.len() {
+                out += ".";
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Search domains: the runtime resolver applies them;
+// these expose the configuration and the candidate order
+// (glibc ndots rule) for inspection and testing.
+fn net_ndots() -> Int {
+    let config = net_search_domains();
+    var value = 0;
+    var i = 6;
+    while i < config.len() && config.byte_at(i) >= 48
+        && config.byte_at(i) <= 57 {
+        value = value * 10 + config.byte_at(i) - 48;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn net_search_domain_list() -> List<String> {
+    let config = net_search_domains();
+    var out: List<String> = [];
+    var i = 0;
+    while i < config.len() && config.byte_at(i) != 32 {
+        i = i + 1;
+    }
+    var start = i + 1;
+    i = start;
+    while i <= config.len() {
+        if i == config.len() || config.byte_at(i) == 32 {
+            if i > start {
+                out.push(config.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn net_candidates_for(host: &String,
+                      config: &String) -> List<String> {
+    var ndots = 0;
+    var i = 6;
+    while i < config.len() && config.byte_at(i) >= 48
+        && config.byte_at(i) <= 57 {
+        ndots = ndots * 10 + config.byte_at(i) - 48;
+        i = i + 1;
+    }
+    var domains: List<String> = [];
+    var start = i + 1;
+    i = start;
+    while i <= config.len() {
+        if i == config.len() || config.byte_at(i) == 32 {
+            if i > start {
+                domains.push(config.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var out: List<String> = [];
+    if host.len() > 0 && host.byte_at(host.len() - 1) == 46 {
+        out.push(host.slice(0, host.len()));
+        domains = [];
+        ndots = 999;
+    }
+    var dots = 0;
+    var j = 0;
+    while j < host.len() {
+        if host.byte_at(j) == 46 {
+            dots = dots + 1;
+        }
+        j = j + 1;
+    }
+    if dots >= ndots {
+        out.push(host.slice(0, host.len()));
+    }
+    var d = 0;
+    while d < domains.len() {
+        out.push(host.slice(0, host.len()) + "." + (&domains[d]));
+        d = d + 1;
+    }
+    if dots < ndots && ndots != 999 {
+        out.push(host.slice(0, host.len()));
+    }
+    return out;
+}
+
+// Service names (Go LookupPort parity): /etc/services
+// first, then the well-known table.
+fn net_parse_service_port(text: &String, name: &String,
+                          proto: &String) -> Int {
+    var i = 0;
+    while i < text.len() {
+        var line_end = i;
+        while line_end < text.len()
+            && text.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        let line = text.slice(i, line_end);
+        i = line_end + 1;
+        if line.len() == 0 || line.byte_at(0) == 35 {
+            continue;
+        }
+        var tokens: List<String> = [];
+        var start = 0;
+        var j = 0;
+        while j <= line.len() {
+            if j == line.len() || line.byte_at(j) == 32
+                || line.byte_at(j) == 9 {
+                if j > start {
+                    tokens.push(line.slice(start, j));
+                }
+                start = j + 1;
+            }
+            if j < line.len() && line.byte_at(j) == 35 {
+                j = line.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if tokens.len() < 2 {
+            continue;
+        }
+        let port_proto = tokens[1].slice(0, tokens[1].len());
+        var slash = 0 - 1;
+        var k = 0;
+        while k < port_proto.len() {
+            if port_proto.byte_at(k) == 47 {
+                slash = k;
+            }
+            k = k + 1;
+        }
+        if slash < 0 {
+            continue;
+        }
+        let port = net_parse_port(&port_proto.slice(0, slash));
+        let line_proto = port_proto.slice(slash + 1,
+                                          port_proto.len());
+        if port < 0 || line_proto != proto.slice(0, proto.len()) {
+            continue;
+        }
+        var t = 0;
+        while t < tokens.len() {
+            if t != 1 && tokens[t] == name.slice(0, name.len()) {
+                return port;
+            }
+            t = t + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+fn net_well_known_port(name: &String) -> Int {
+    if name.slice(0, name.len()) == "http" {
+        return 80;
+    }
+    if name.slice(0, name.len()) == "https" {
+        return 443;
+    }
+    if name.slice(0, name.len()) == "ssh" {
+        return 22;
+    }
+    if name.slice(0, name.len()) == "ftp" {
+        return 21;
+    }
+    if name.slice(0, name.len()) == "smtp" {
+        return 25;
+    }
+    if name.slice(0, name.len()) == "domain" {
+        return 53;
+    }
+    if name.slice(0, name.len()) == "pop3" {
+        return 110;
+    }
+    if name.slice(0, name.len()) == "imap" {
+        return 143;
+    }
+    if name.slice(0, name.len()) == "imaps" {
+        return 993;
+    }
+    if name.slice(0, name.len()) == "pop3s" {
+        return 995;
+    }
+    if name.slice(0, name.len()) == "mysql" {
+        return 3306;
+    }
+    if name.slice(0, name.len()) == "postgres"
+        || name.slice(0, name.len()) == "postgresql" {
+        return 5432;
+    }
+    if name.slice(0, name.len()) == "redis" {
+        return 6379;
+    }
+    if name.slice(0, name.len()) == "mongodb" {
+        return 27017;
+    }
+    return 0 - 1;
+}
+
+fn net_service_port(name: &String, proto: &String) -> Int {
+    let numeric = net_parse_port(name);
+    if numeric >= 0 {
+        return numeric;
+    }
+    match read_file(&"/etc/services") {
+        Ok(content) => {
+            let port = net_parse_service_port(&content, name, proto);
+            if port >= 0 {
+                return port;
+            }
+        },
+        Err(e) => {
+        },
+    };
+    return net_well_known_port(name);
+}
+
+fn tcp_dial_service(host: &String, service: &String,
+                    timeout_ms: Int) -> Result<TcpConn, NetFailure> {
+    let port = net_service_port(service, &"tcp");
+    if port < 0 {
+        return Result::Err(net_failure_from_code(&"tcp_dial_service", 22));
+    }
+    return tcp_dial_result(host, port, timeout_ms);
+}
+
+// IP classification + permission policy (the mobile
+// Permission Broker shape: a policy checked before dial,
+// every resolved address must be allowed, like Go's
+// Dialer.Control hook).
+fn net_ipv4_octets(ip: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var value = 0;
+    var digits = 0;
+    var i = 0;
+    while i <= ip.len() {
+        if i == ip.len() || ip.byte_at(i) == 46 {
+            if digits == 0 {
+                return [];
+            }
+            out.push(value);
+            value = 0;
+            digits = 0;
+        } else {
+            let b = ip.byte_at(i);
+            if b < 48 || b > 57 {
+                return [];
+            }
+            value = value * 10 + b - 48;
+            digits = digits + 1;
+        }
+        i = i + 1;
+    }
+    if out.len() != 4 {
+        return [];
+    }
+    return out;
+}
+
+fn net_ip_class(ip: &String) -> String {
+    let canonical = net_parse_ip(ip);
+    if canonical.len() == 0 {
+        return "invalid";
+    }
+    if net_is_ipv4(&canonical) {
+        let o = net_ipv4_octets(&canonical);
+        if o[0] == 127 {
+            return "loopback";
+        }
+        if o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0 {
+            return "unspecified";
+        }
+        if o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+            || (o[0] == 192 && o[1] == 168) {
+            return "private";
+        }
+        if o[0] == 169 && o[1] == 254 {
+            return "link_local";
+        }
+        if o[0] >= 224 && o[0] <= 239 {
+            return "multicast";
+        }
+        if (o[0] == 192 && o[1] == 0 && o[2] == 2)
+            || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+            || (o[0] == 203 && o[1] == 0 && o[2] == 113) {
+            return "documentation";
+        }
+        if o[0] == 100 && o[1] >= 64 && o[1] <= 127 {
+            return "shared";
+        }
+        if o[0] >= 240 {
+            return "reserved";
+        }
+        return "public";
+    }
+    if canonical == "::1" {
+        return "loopback";
+    }
+    if canonical == "::" {
+        return "unspecified";
+    }
+    if canonical.slice(0, 2) == "ff" {
+        return "multicast";
+    }
+    if canonical.slice(0, 4) == "fe80" {
+        return "link_local";
+    }
+    if canonical.slice(0, 2) == "fc"
+        || canonical.slice(0, 2) == "fd" {
+        return "private";
+    }
+    if canonical.slice(0, 9) == "2001:db8:" {
+        return "documentation";
+    }
+    return "public";
+}
+
+struct NetPolicy {
+    allow_loopback: Bool,
+    allow_private: Bool,
+    allow_public: Bool,
+    allow_multicast: Bool,
+    min_port: Int,
+    max_port: Int,
+}
+
+fn net_policy_default() -> NetPolicy {
+    return NetPolicy {
+        allow_loopback: true,
+        allow_private: true,
+        allow_public: true,
+        allow_multicast: false,
+        min_port: 0,
+        max_port: 65535,
+    };
+}
+
+fn net_policy_loopback_only() -> NetPolicy {
+    return NetPolicy {
+        allow_loopback: true,
+        allow_private: false,
+        allow_public: false,
+        allow_multicast: false,
+        min_port: 0,
+        max_port: 65535,
+    };
+}
+
+fn net_policy_no_private() -> NetPolicy {
+    return NetPolicy {
+        allow_loopback: false,
+        allow_private: false,
+        allow_public: true,
+        allow_multicast: false,
+        min_port: 0,
+        max_port: 65535,
+    };
+}
+
+// Ok failure (code 0) when allowed; Permission otherwise.
+fn net_check_policy(host: &String, port: Int,
+                    policy: &NetPolicy) -> NetFailure {
+    if port < policy.min_port || port > policy.max_port {
+        return net_failure_from_code(&"net_policy", 13);
+    }
+    let addresses = net_resolve_host(host);
+    if addresses.len() == 0 {
+        return net_failure_from_code(&"net_policy", 2);
+    }
+    var i = 0;
+    while i < addresses.len() {
+        let ip_class = net_ip_class(&addresses[i]);
+        var allowed = false;
+        if ip_class == "loopback" {
+            allowed = policy.allow_loopback;
+        } else if ip_class == "private" || ip_class == "link_local"
+            || ip_class == "shared" {
+            allowed = policy.allow_private;
+        } else if ip_class == "multicast" {
+            allowed = policy.allow_multicast;
+        } else if ip_class == "public" || ip_class == "documentation" {
+            allowed = policy.allow_public;
+        }
+        if !allowed {
+            return net_failure_from_code(&"net_policy", 13);
+        }
+        i = i + 1;
+    }
+    return net_failure_from_code(&"net_policy", 0);
+}
+
+fn tcp_dial_policy(host: &String, port: Int, timeout_ms: Int,
+                   policy: &NetPolicy) -> Result<TcpConn, NetFailure> {
+    let verdict = net_check_policy(host, port, policy);
+    if verdict.code != 0 {
+        return Result::Err(verdict);
+    }
+    return tcp_dial_result(host, port, timeout_ms);
+}
+
+// Poll + cancellation. events: 1 readable, 2 writable.
+// Mask: 1 readable, 2 writable, 4 error/hangup,
+// 8 cancelled; 0 timeout, -1 error.
+struct NetCancel {
+    fd: Int,
+}
+
+fn net_cancel_new_token() -> NetCancel {
+    return NetCancel { fd: net_cancel_new() };
+}
+
+fn net_cancel_signal_token(token: &NetCancel) -> Bool {
+    return net_cancel_signal(token.fd);
+}
+
+fn net_cancel_close(token: &NetCancel) -> Bool {
+    return tcp_close(token.fd);
+}
+
+fn tcp_conn_poll(conn: &TcpConn, events: Int,
+                 timeout_ms: Int) -> Int {
+    return sock_poll(conn.fd, events, timeout_ms);
+}
+
+fn udp_conn_poll(conn: &UdpConn, events: Int,
+                 timeout_ms: Int) -> Int {
+    return sock_poll(conn.fd, events, timeout_ms);
+}
+
+enum NetIoStatus {
+    Data,
+    Eof,
+    Timeout,
+    Cancelled,
+    Failed
+}
+
+struct NetIoResult {
+    status: NetIoStatus,
+    data: String,
+    error: NetFailure,
+}
+
+// Receive that another task can cancel by signalling the
+// token (the blocked-UDP-receive cancellation path: poll
+// on socket+eventfd, then recv only when readable).
+fn tcp_conn_recv_cancellable(conn: &TcpConn, token: &NetCancel,
+                             timeout_ms: Int) -> NetIoResult {
+    net_clear_error();
+    let mask = sock_poll_cancel(conn.fd, 1, token.fd, timeout_ms);
+    if mask == 0 {
+        return NetIoResult {
+            status: NetIoStatus::Timeout,
+            data: "",
+            error: net_failure_from_code(&"tcp_recv", 110),
+        };
+    }
+    if mask < 0 {
+        return NetIoResult {
+            status: NetIoStatus::Failed,
+            data: "",
+            error: net_failure(&"tcp_recv"),
+        };
+    }
+    if mask >= 8 {
+        return NetIoResult {
+            status: NetIoStatus::Cancelled,
+            data: "",
+            error: net_failure_from_code(&"tcp_recv", 125),
+        };
+    }
+    match tcp_conn_recv_result(conn) {
+        Ok(data) => {
+            if data.len() == 0 {
+                return NetIoResult {
+                    status: NetIoStatus::Eof,
+                    data: data.slice(0, data.len()),
+                    error: net_failure_from_code(&"tcp_recv", 0),
+                };
+            }
+            return NetIoResult {
+                status: NetIoStatus::Data,
+                data: data.slice(0, data.len()),
+                error: net_failure_from_code(&"tcp_recv", 0),
+            };
+        },
+        Err(f) => {
+            return NetIoResult {
+                status: NetIoStatus::Failed,
+                data: "",
+                error: f,
+            };
+        },
+    };
+    return NetIoResult {
+        status: NetIoStatus::Failed,
+        data: "",
+        error: net_failure(&"tcp_recv"),
+    };
+}
+
+fn udp_conn_recv_cancellable(conn: &UdpConn, token: &NetCancel,
+                             timeout_ms: Int) -> NetIoResult {
+    net_clear_error();
+    let mask = sock_poll_cancel(conn.fd, 1, token.fd, timeout_ms);
+    if mask == 0 {
+        return NetIoResult {
+            status: NetIoStatus::Timeout,
+            data: "",
+            error: net_failure_from_code(&"udp_recv", 110),
+        };
+    }
+    if mask < 0 {
+        return NetIoResult {
+            status: NetIoStatus::Failed,
+            data: "",
+            error: net_failure(&"udp_recv"),
+        };
+    }
+    if mask >= 8 {
+        return NetIoResult {
+            status: NetIoStatus::Cancelled,
+            data: "",
+            error: net_failure_from_code(&"udp_recv", 125),
+        };
+    }
+    net_clear_error();
+    let data = udp_conn_recv(conn);
+    let code = net_last_error();
+    if code != 0 && data.len() == 0 {
+        return NetIoResult {
+            status: NetIoStatus::Failed,
+            data: "",
+            error: net_failure_from_code(&"udp_recv", code),
+        };
+    }
+    return NetIoResult {
+        status: NetIoStatus::Data,
+        data: data.slice(0, data.len()),
+        error: net_failure_from_code(&"udp_recv", 0),
+    };
+}
+
+// Nonblocking connect (async integration primitive).
+fn tcp_dial_start(host: &String, port: Int) -> TcpConn {
+    return TcpConn { fd: tcp_connect_start(host, port) };
+}
+
+// 0 connected (blocking restored), 1 still connecting,
+// negative -errno.
+fn tcp_conn_connect_result(conn: &TcpConn) -> Int {
+    return sock_connect_result(conn.fd);
+}
+
+fn tcp_conn_wait_connected(conn: &TcpConn,
+                           timeout_ms: Int) -> NetFailure {
+    let mask = sock_poll(conn.fd, 2, timeout_ms);
+    if mask == 0 {
+        return net_failure_from_code(&"tcp_connect", 110);
+    }
+    if mask < 0 {
+        return net_failure(&"tcp_connect");
+    }
+    let result = sock_connect_result(conn.fd);
+    if result == 0 {
+        return net_failure_from_code(&"tcp_connect", 0);
+    }
+    if result == 1 {
+        return net_failure_from_code(&"tcp_connect", 115);
+    }
+    return net_failure_from_code(&"tcp_connect", 0 - result);
+}
+
+// Scatter/gather + batched datagrams.
+fn tcp_conn_send_parts(conn: &TcpConn,
+                       parts: List<String>) -> Int {
+    return tcp_send_parts(conn.fd, parts);
+}
+
+fn udp_conn_send_parts(conn: &UdpConn,
+                       parts: List<String>) -> Bool {
+    return udp_send_parts(conn.fd, parts);
+}
+
+fn udp_conn_send_batch(conn: &UdpConn,
+                       datagrams: List<String>) -> Int {
+    return udp_send_batch(conn.fd, datagrams);
+}
+
+fn net_decode_batch(encoded: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    var valid = true;
+    while valid && i < encoded.len() {
+        var length = 0;
+        var digits = 0;
+        while i < encoded.len() && encoded.byte_at(i) != 58 {
+            let b = encoded.byte_at(i);
+            if b < 48 || b > 57 {
+                valid = false;
+            } else {
+                length = length * 10 + b - 48;
+                digits = digits + 1;
+            }
+            i = i + 1;
+        }
+        if digits == 0 || i >= encoded.len() {
+            valid = false;
+        } else {
+            i = i + 1;
+            if i + length > encoded.len() {
+                valid = false;
+            } else {
+                out.push(encoded.slice(i, i + length));
+                i = i + length;
+                if i < encoded.len() && encoded.byte_at(i) == 59 {
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn udp_conn_recv_batch(conn: &UdpConn, count: Int,
+                       max_bytes: Int) -> List<String> {
+    return net_decode_batch(&udp_recv_batch(conn.fd, count,
+                                            max_bytes));
+}
+
+struct UdpTruncPacket {
+    data: String,
+    host: String,
+    port: Int,
+    full_len: Int,
+    truncated: Bool,
+}
+
+fn udp_conn_recv_trunc(conn: &UdpConn,
+                       max_bytes: Int) -> UdpTruncPacket {
+    net_clear_error();
+    let data = udp_recv_trunc(conn.fd, max_bytes);
+    let full = udp_last_datagram_len();
+    let was_truncated = full > data.len();
+    return UdpTruncPacket {
+        data: data,
+        host: udp_peer_host(conn.fd),
+        port: udp_peer_port(conn.fd),
+        full_len: full,
+        truncated: was_truncated,
+    };
+}
+
+// Options + multicast selection wrappers.
+fn tcp_conn_set_nonblocking(conn: &TcpConn, on: Bool) -> Bool {
+    return sock_set_nonblocking(conn.fd, on);
+}
+
+fn udp_conn_set_nonblocking(conn: &UdpConn, on: Bool) -> Bool {
+    return sock_set_nonblocking(conn.fd, on);
+}
+
+fn tcp_listener_set_reuseport(listener: &TcpListener,
+                              on: Bool) -> Bool {
+    return sock_set_reuseport(listener.fd, on);
+}
+
+fn tcp_listener_set_v6only(listener: &TcpListener,
+                           on: Bool) -> Bool {
+    return sock_set_v6only(listener.fd, on);
+}
+
+fn tcp_conn_set_linger(conn: &TcpConn, on: Bool,
+                       seconds: Int) -> Bool {
+    return sock_set_linger(conn.fd, on, seconds);
+}
+
+fn tcp_conn_set_quickack(conn: &TcpConn, on: Bool) -> Bool {
+    return tcp_set_quickack(conn.fd, on);
+}
+
+fn tcp_conn_set_cork(conn: &TcpConn, on: Bool) -> Bool {
+    return tcp_set_cork(conn.fd, on);
+}
+
+fn tcp_conn_info(conn: &TcpConn) -> String {
+    return tcp_info(conn.fd);
+}
+
+fn net_tcp_info_value(info: &String, key: &String) -> Int {
+    var i = 0;
+    while i < info.len() {
+        var end = i;
+        while end < info.len() && info.byte_at(end) != 32 {
+            end = end + 1;
+        }
+        let field = info.slice(i, end);
+        var eq = 0 - 1;
+        var j = 0;
+        while j < field.len() {
+            if field.byte_at(j) == 61 {
+                eq = j;
+            }
+            j = j + 1;
+        }
+        if eq > 0 && field.slice(0, eq) == key.slice(0, key.len()) {
+            var value = 0;
+            var k = eq + 1;
+            while k < field.len() {
+                let b = field.byte_at(k);
+                if b < 48 || b > 57 {
+                    return 0 - 1;
+                }
+                value = value * 10 + b - 48;
+                k = k + 1;
+            }
+            return value;
+        }
+        i = end + 1;
+    }
+    return 0 - 1;
+}
+
+fn udp_conn_join_multicast_if(conn: &UdpConn, group: &String,
+                              iface: &String) -> Bool {
+    return udp_join_multicast_if(conn.fd, group, iface);
+}
+
+fn udp_conn_leave_multicast_if(conn: &UdpConn, group: &String,
+                               iface: &String) -> Bool {
+    return udp_leave_multicast_if(conn.fd, group, iface);
+}
+
+fn udp_conn_join_source_multicast(conn: &UdpConn,
+                                  group: &String,
+                                  source: &String,
+                                  iface: &String) -> Bool {
+    return udp_join_source_multicast(conn.fd, group, source,
+                                     iface);
+}
+
+fn udp_conn_leave_source_multicast(conn: &UdpConn,
+                                   group: &String,
+                                   source: &String,
+                                   iface: &String) -> Bool {
+    return udp_leave_source_multicast(conn.fd, group, source,
+                                      iface);
+}
+
+fn udp_conn_set_multicast_if(conn: &UdpConn,
+                             iface: &String) -> Bool {
+    return udp_set_multicast_if(conn.fd, iface);
+}
+
+fn udp_conn_join_multicast6(conn: &UdpConn, group: &String,
+                            ifindex: Int) -> Bool {
+    return udp_join_multicast6(conn.fd, group, ifindex);
+}
+
+fn udp_conn_leave_multicast6(conn: &UdpConn, group: &String,
+                             ifindex: Int) -> Bool {
+    return udp_leave_multicast6(conn.fd, group, ifindex);
+}
+
+fn udp_conn_shutdown(conn: &UdpConn, how: Int) -> Bool {
+    return udp_shutdown(conn.fd, how);
+}
+
+// Async integration: async fns run on their own thread
+// (YEV async semantics) and return Task<T>; await joins.
+// Channel producers compose with select directly.
+async fn tcp_dial_async(host: String, port: Int,
+                        timeout_ms: Int) -> TcpConn {
+    return tcp_dial(&host, port, timeout_ms);
+}
+
+async fn tcp_dial_happy_async(host: String, port: Int,
+                              timeout_ms: Int) -> TcpConn {
+    return tcp_dial_happy(&host, port, timeout_ms, 250);
+}
+
+async fn tcp_accept_async(fd: Int, timeout_ms: Int) -> TcpConn {
+    return TcpConn { fd: tcp_accept_timeout(fd, timeout_ms) };
+}
+
+async fn tcp_recv_async(fd: Int) -> String {
+    return tcp_recv(fd);
+}
+
+async fn udp_recv_async(fd: Int) -> String {
+    return udp_recv(fd);
+}
+
+// Pump a TCP connection into a channel until EOF/error,
+// then close the channel: select over the channel is
+// select over the socket, with timeout/default arms.
+fn tcp_recv_to_channel(fd: Int,
+                       ch: Channel<String>) -> Task<Unit> {
+    return spawn(|| -> Unit {
+        var done = false;
+        while !done {
+            let data = tcp_recv(fd);
+            if data.len() == 0 {
+                done = true;
+            } else {
+                ch.send(data);
+            }
+        }
+        ch.close();
+    });
+}
+
+fn udp_recv_to_channel(fd: Int,
+                       ch: Channel<String>) -> Task<Unit> {
+    return spawn(|| -> Unit {
+        var done = false;
+        while !done {
+            let data = udp_recv(fd);
+            if data.len() == 0 {
+                done = true;
+            } else {
+                ch.send(data);
+            }
+        }
+        ch.close();
+    });
+}
+
+// Actor integration: a listener owned by an actor; asks
+// are serialized on the actor thread, so accept counts
+// and the fd need no locks.
+actor TcpListenerActor {
+    fd: Int,
+    accepted: Int,
+    fn accept_one(self: &mut Self, timeout_ms: Int) -> Int {
+        let conn = tcp_accept_timeout(self.fd, timeout_ms);
+        if conn >= 0 {
+            self.accepted = self.accepted + 1;
+        }
+        return conn;
+    }
+    fn accepted_count(self: &Self) -> Int {
+        return self.accepted;
+    }
+    fn local_port(self: &Self) -> Int {
+        return tcp_local_port(self.fd);
+    }
+    fn close_listener(self: &mut Self) -> Bool {
+        return tcp_close(self.fd);
+    }
+}
+
+actor UdpConnActor {
+    fd: Int,
+    received: Int,
+    fn recv_one(self: &mut Self, timeout_ms: Int) -> String {
+        udp_set_timeout(self.fd, timeout_ms);
+        let data = udp_recv(self.fd);
+        if data.len() > 0 {
+            self.received = self.received + 1;
+        }
+        return data;
+    }
+    fn received_count(self: &Self) -> Int {
+        return self.received;
+    }
+    fn close_conn(self: &mut Self) -> Bool {
+        return udp_close(self.fd);
+    }
+}

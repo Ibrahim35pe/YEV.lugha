@@ -36,6 +36,14 @@ const ADP_LOCATION: Int = 2;
 const ADP_AUDIO_RECORD: Int = 3;
 const ADP_BIOMETRIC: Int = 4;
 const ADP_AUDIO_PLAYBACK: Int = 5;
+// Wave 13: bluetooth + NFC join the same tables (Mobile
+// Extensions ch. 6 enumeration); session policy for all
+// seven kinds is std/hardware_sessions.yev.
+const ADP_BLUETOOTH: Int = 6;
+const ADP_NFC: Int = 7;
+const ADP_BT_SCAN: Int = 0;
+const ADP_BT_CONNECT: Int = 1;
+const ADP_BT_ADVERTISE: Int = 2;
 
 const ADP_LOC_COARSE: Int = 0;
 const ADP_LOC_FINE: Int = 1;
@@ -111,6 +119,10 @@ const ADP_FACT_MIC_PERM: Int = 128;
 const ADP_FACT_FINGERPRINT_HW: Int = 256;
 const ADP_FACT_FACE_HW: Int = 512;
 const ADP_FACT_VULKAN_HW: Int = 1024;
+const ADP_FACT_BLUETOOTH_HW: Int = 2048;
+const ADP_FACT_NFC_HW: Int = 4096;
+const ADP_FACT_BT_SCAN_PERM: Int = 8192;
+const ADP_FACT_BT_CONNECT_PERM: Int = 16384;
 
 fn adp_copy(s: &String) -> String {
     return s.slice(0, s.len());
@@ -139,6 +151,21 @@ fn adp_permission(adapter: Int, variant: Int) -> String {
     if adapter == ADP_BIOMETRIC {
         return "android.permission.USE_BIOMETRIC";
     }
+    if adapter == ADP_BLUETOOTH {
+        // Modern (API 31+) names; the per-SDK choice,
+        // including legacy BLUETOOTH/BLUETOOTH_ADMIN, is
+        // hs_permission in std/hardware_sessions.yev.
+        if variant == ADP_BT_CONNECT {
+            return "android.permission.BLUETOOTH_CONNECT";
+        }
+        if variant == ADP_BT_ADVERTISE {
+            return "android.permission.BLUETOOTH_ADVERTISE";
+        }
+        return "android.permission.BLUETOOTH_SCAN";
+    }
+    if adapter == ADP_NFC {
+        return "android.permission.NFC";
+    }
     return "";
 }
 
@@ -162,6 +189,15 @@ fn adp_feature(adapter: Int, variant: Int) -> String {
         }
         return "android.hardware.fingerprint";
     }
+    if adapter == ADP_BLUETOOTH {
+        if variant == 1 {
+            return "android.hardware.bluetooth";
+        }
+        return "android.hardware.bluetooth_le";
+    }
+    if adapter == ADP_NFC {
+        return "android.hardware.nfc";
+    }
     return "";
 }
 
@@ -169,7 +205,7 @@ fn adp_min_sdk(adapter: Int) -> Int {
     if adapter == ADP_BIOMETRIC {
         return 28;
     }
-    if adapter >= ADP_CAMERA && adapter <= ADP_AUDIO_PLAYBACK {
+    if adapter >= ADP_CAMERA && adapter <= ADP_NFC {
         return 21;
     }
     return 0;
@@ -178,8 +214,12 @@ fn adp_min_sdk(adapter: Int) -> Int {
 // Runtime (dangerous) permission on this SDK?
 fn adp_permission_is_runtime(adapter: Int, sdk: Int) -> Bool {
     if adapter == ADP_BIOMETRIC
-        || adapter == ADP_AUDIO_PLAYBACK {
+        || adapter == ADP_AUDIO_PLAYBACK
+        || adapter == ADP_NFC {
         return false;
+    }
+    if adapter == ADP_BLUETOOTH {
+        return sdk >= 31;
     }
     if adp_permission(adapter, 0) == "" {
         return false;
@@ -251,7 +291,8 @@ fn adp_capability(adapter: Int, sdk: Int, has_hardware: Bool,
         return ADP_CAP_OS_DISABLED;
     }
     if adapter == ADP_BIOMETRIC
-        || adapter == ADP_AUDIO_PLAYBACK {
+        || adapter == ADP_AUDIO_PLAYBACK
+        || adapter == ADP_NFC {
         return ADP_CAP_READY;
     }
     if perm_state == ADP_PERM_GRANTED {
@@ -542,7 +583,8 @@ fn adp_revocation_forces_stop(s: &mut AdpSession,
         return false;
     }
     if s.adapter == ADP_BIOMETRIC
-        || s.adapter == ADP_AUDIO_PLAYBACK {
+        || s.adapter == ADP_AUDIO_PLAYBACK
+        || s.adapter == ADP_NFC {
         return false;
     }
     if s.state == ADP_SESS_ACTIVE

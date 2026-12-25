@@ -43,6 +43,18 @@ const SENS_TYPE_LINEAR_ACCEL: Int = 10;
 const SENS_TYPE_ROTATION: Int = 11;
 const SENS_TYPE_HUMIDITY: Int = 12;
 const SENS_TYPE_TEMPERATURE: Int = 13;
+// deepen13: the rest of the platform vocabulary (Android
+// Sensor.TYPE_* / CoreMotion equivalents).
+const SENS_TYPE_STEP_DETECTOR: Int = 14;
+const SENS_TYPE_SIGNIFICANT_MOTION: Int = 15;
+const SENS_TYPE_GAME_ROTATION: Int = 16;
+const SENS_TYPE_GEOMAGNETIC_ROTATION: Int = 17;
+const SENS_TYPE_GYRO_UNCALIBRATED: Int = 18;
+const SENS_TYPE_MAG_UNCALIBRATED: Int = 19;
+const SENS_TYPE_ACCEL_UNCALIBRATED: Int = 20;
+const SENS_TYPE_STATIONARY_DETECT: Int = 21;
+const SENS_TYPE_MOTION_DETECT: Int = 22;
+const SENS_TYPE_TILT_DETECTOR: Int = 23;
 
 // Conventional requested periods, milliseconds.
 const SENS_PERIOD_NORMAL_MS: Int = 200;
@@ -201,13 +213,44 @@ fn sens_type_name(kind: Int) -> String {
     if kind == SENS_TYPE_TEMPERATURE {
         return "temperature";
     }
+    if kind == SENS_TYPE_STEP_DETECTOR {
+        return "step-detector";
+    }
+    if kind == SENS_TYPE_SIGNIFICANT_MOTION {
+        return "significant-motion";
+    }
+    if kind == SENS_TYPE_GAME_ROTATION {
+        return "game-rotation-vector";
+    }
+    if kind == SENS_TYPE_GEOMAGNETIC_ROTATION {
+        return "geomagnetic-rotation-vector";
+    }
+    if kind == SENS_TYPE_GYRO_UNCALIBRATED {
+        return "gyroscope-uncalibrated";
+    }
+    if kind == SENS_TYPE_MAG_UNCALIBRATED {
+        return "magnetometer-uncalibrated";
+    }
+    if kind == SENS_TYPE_ACCEL_UNCALIBRATED {
+        return "accelerometer-uncalibrated";
+    }
+    if kind == SENS_TYPE_STATIONARY_DETECT {
+        return "stationary-detect";
+    }
+    if kind == SENS_TYPE_MOTION_DETECT {
+        return "motion-detect";
+    }
+    if kind == SENS_TYPE_TILT_DETECTOR {
+        return "tilt-detector";
+    }
     return "unknown";
 }
 // Body sensors need an explicit OS permission (health data);
 // motion/environment sensors do not on current platforms.
 fn sens_requires_permission(kind: Int) -> Bool {
     return kind == SENS_TYPE_HEART_RATE
-        || kind == SENS_TYPE_STEP_COUNTER;
+        || kind == SENS_TYPE_STEP_COUNTER
+        || kind == SENS_TYPE_STEP_DETECTOR;
 }
 // Scalar sensors report in x only; vector sensors in x/y/z.
 fn sens_is_scalar(kind: Int) -> Bool {
@@ -216,13 +259,21 @@ fn sens_is_scalar(kind: Int) -> Bool {
         || kind == SENS_TYPE_STEP_COUNTER
         || kind == SENS_TYPE_HEART_RATE
         || kind == SENS_TYPE_HUMIDITY
-        || kind == SENS_TYPE_TEMPERATURE;
+        || kind == SENS_TYPE_TEMPERATURE
+        || kind == SENS_TYPE_STEP_DETECTOR
+        || kind == SENS_TYPE_SIGNIFICANT_MOTION
+        || kind == SENS_TYPE_STATIONARY_DETECT
+        || kind == SENS_TYPE_MOTION_DETECT
+        || kind == SENS_TYPE_TILT_DETECTOR;
 }
 
 // ---- float helpers (self-contained) ----
 
 fn sens_is_nan(x: Float) -> Bool {
-    return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
+    return x != x;
+}
+fn sens_is_inf(x: Float) -> Bool {
+    return x != 0.0 && x * 2.0 == x;
 }
 fn sens_abs(x: Float) -> Float {
     if x < 0.0 {
@@ -326,6 +377,9 @@ fn sens_ln(x: Float) -> Float {
     if sens_is_nan(x) || x <= 0.0 {
         return 0.0 / 0.0;
     }
+    if sens_is_inf(x) {
+        return x;
+    }
     var v = x;
     var k = 0;
     while v >= 2.0 {
@@ -351,6 +405,12 @@ fn sens_ln(x: Float) -> Float {
 fn sens_exp(x: Float) -> Float {
     if sens_is_nan(x) {
         return x;
+    }
+    if x > 709.0 {
+        return 1.0 / 0.0;
+    }
+    if x < 0.0 - 745.0 {
+        return 0.0;
     }
     var k = toInt(x / 0.6931471805599453);
     if x < 0.0 && toFloat(k) * 0.6931471805599453 > x {
@@ -378,14 +438,32 @@ fn sens_exp(x: Float) -> Float {
     return sum * scale;
 }
 fn sens_pow(base: Float, exponent: Float) -> Float {
+    if exponent == 0.0 && !sens_is_nan(base) {
+        return 1.0;
+    }
     if sens_is_nan(base) || sens_is_nan(exponent) || base < 0.0 {
         return 0.0 / 0.0;
     }
     if base == 0.0 {
-        if exponent == 0.0 {
-            return 1.0;
+        if exponent < 0.0 {
+            return 1.0 / 0.0;
         }
         return 0.0;
+    }
+    if sens_is_inf(base) {
+        if exponent > 0.0 {
+            return base;
+        }
+        return 0.0;
+    }
+    if sens_is_inf(exponent) {
+        if base > 1.0 {
+            return 1.0 / 0.0;
+        }
+        if base < 1.0 {
+            return 0.0;
+        }
+        return 1.0;
     }
     return sens_exp(exponent * sens_ln(base));
 }
@@ -412,15 +490,20 @@ fn sens_info_new(kind: Int, name: &String, present: Bool,
 }
 fn sens_info_is_valid(info: &SensInfo) -> Bool {
     if info.kind < SENS_TYPE_ACCELEROMETER
-        || info.kind > SENS_TYPE_TEMPERATURE {
+        || info.kind > SENS_TYPE_TILT_DETECTOR {
         return false;
     }
     if sens_is_blank(&info.name) || sens_is_nan(info.max_range)
         || sens_is_nan(info.resolution) {
         return false;
     }
+    if sens_is_inf(info.max_range) || sens_is_inf(info.resolution) {
+        return false;
+    }
     if info.present && (info.max_range <= 0.0
-        || info.resolution < 0.0 || info.min_period_ms < 0
+        || info.resolution < 0.0
+        || info.resolution > info.max_range
+        || info.min_period_ms < 0 || info.min_period_ms > 3600000
         || info.power_ma_milli < 0) {
         return false;
     }
@@ -555,7 +638,8 @@ fn sens_power_estimate_ma_milli(info: &SensInfo,
     if info.min_period_ms <= 0 || period_ms <= info.min_period_ms {
         return info.power_ma_milli;
     }
-    return info.power_ma_milli * info.min_period_ms / period_ms;
+    return toInt(toFloat(info.power_ma_milli)
+        * toFloat(info.min_period_ms) / toFloat(period_ms));
 }
 
 // ---- readings ----
@@ -633,6 +717,12 @@ fn sens_lowpass_new(alpha_milli: Int) -> SensLowPass {
 }
 fn sens_lowpass_apply(f: &mut SensLowPass,
                       r: &SensReading) -> SensReading {
+    if sens_is_nan(r.x) || sens_is_nan(r.y) || sens_is_nan(r.z)
+        || sens_is_inf(r.x) || sens_is_inf(r.y)
+        || sens_is_inf(r.z) {
+        return sens_reading_new(r.kind, r.x, r.y, r.z, r.time_ms,
+                                r.accuracy);
+    }
     if !f.initialized {
         f.x = r.x;
         f.y = r.y;
@@ -684,6 +774,12 @@ fn sens_average(values: &List<Float>) -> Float {
 }
 fn sens_moving_average_apply(f: &mut SensMovingAverage,
                              r: &SensReading) -> SensReading {
+    if sens_is_nan(r.x) || sens_is_nan(r.y) || sens_is_nan(r.z)
+        || sens_is_inf(r.x) || sens_is_inf(r.y)
+        || sens_is_inf(r.z) {
+        return sens_reading_new(r.kind, r.x, r.y, r.z, r.time_ms,
+                                r.accuracy);
+    }
     f.xs.push(r.x);
     f.ys.push(r.y);
     f.zs.push(r.z);
@@ -757,10 +853,20 @@ fn sens_step_update(sc: &mut SensStepCounter, raw: Int) -> Int {
 // the top away pitches positive. Heading needs a magnetometer and
 // is deliberately not faked from acceleration alone.
 fn sens_pitch_deg(r: &SensReading) -> Float {
+    let magnitude = sens_magnitude(r);
+    if magnitude == 0.0 || sens_is_nan(magnitude)
+        || sens_is_inf(magnitude) {
+        return 0.0 / 0.0;
+    }
     return sens_rad_to_deg(sens_atan2(
         0.0 - r.x, sens_sqrt(r.y * r.y + r.z * r.z)));
 }
 fn sens_roll_deg(r: &SensReading) -> Float {
+    let magnitude = sens_magnitude(r);
+    if magnitude == 0.0 || sens_is_nan(magnitude)
+        || sens_is_inf(magnitude) {
+        return 0.0 / 0.0;
+    }
     return sens_rad_to_deg(sens_atan2(r.y, r.z));
 }
 // Angle between the device z axis and straight up, 0..180.
@@ -809,7 +915,8 @@ fn sens_shake_detector_new(threshold_mps2: Float, window_ms: Int,
 fn sens_shake_update(d: &mut SensShakeDetector,
                      r: &SensReading) -> Bool {
     let magnitude = sens_magnitude(r);
-    if sens_is_nan(magnitude)
+    if r.time_ms < 0 || sens_is_nan(d.threshold_mps2)
+        || d.threshold_mps2 < 0.0 || sens_is_nan(magnitude)
         || sens_abs(magnitude - SENS_GRAVITY_MPS2)
             <= d.threshold_mps2 {
         return false;
@@ -817,7 +924,8 @@ fn sens_shake_update(d: &mut SensShakeDetector,
     var kept: List<Int> = [];
     var i = 0;
     while i < d.hit_times.len() {
-        if r.time_ms - d.hit_times[i] <= d.window_ms {
+        if r.time_ms >= d.hit_times[i]
+            && r.time_ms - d.hit_times[i] <= d.window_ms {
             kept.push(d.hit_times[i]);
         }
         i = i + 1;
@@ -919,6 +1027,8 @@ fn sens_median3(a: Float, b: Float, c: Float) -> Float {
 fn sens_complementary_pitch(prev_deg: Float, gyro_dps: Float,
                             accel_pitch_deg: Float, dt_ms: Int,
                             alpha_milli: Int) -> Float {
+    if sens_is_nan(prev_deg) || sens_is_nan(gyro_dps)
+        || sens_is_nan(accel_pitch_deg) { return 0.0 / 0.0; }
     if dt_ms < 0 { return prev_deg; }
     var alpha = toFloat(alpha_milli) / 1000.0;
     if alpha < 0.0 { alpha = 0.0; }
@@ -932,7 +1042,9 @@ fn sens_complementary_pitch(prev_deg: Float, gyro_dps: Float,
 // equal to the median; zero MAD with x != median is an outlier.
 fn sens_is_outlier(samples: &List<Float>, x: Float,
                    k_milli: Int) -> Bool {
-    if samples.len() < 3 { return false; }
+    if samples.len() < 3 || k_milli <= 0 || sens_is_nan(x) {
+        return false;
+    }
     let med = sens_median_of(samples);
     var devs: List<Float> = [];
     var i = 0;
@@ -947,6 +1059,11 @@ fn sens_is_outlier(samples: &List<Float>, x: Float,
 }
 fn sens_median_of(values: &List<Float>) -> Float {
     if values.len() == 0 { return 0.0; }
+    var check_i = 0;
+    while check_i < values.len() {
+        if sens_is_nan(values[check_i]) { return 0.0 / 0.0; }
+        check_i = check_i + 1;
+    }
     var sorted: List<Float> = [];
     var i = 0;
     while i < values.len() { sorted.push(values[i]); i = i + 1; }
@@ -969,5 +1086,1802 @@ fn sens_median_of(values: &List<Float>) -> Float {
 // constant: alpha = dt / (tau + dt).
 fn sens_alpha_for_tau(dt_ms: Int, tau_ms: Int) -> Int {
     if dt_ms <= 0 || tau_ms < 0 { return 0; }
-    return dt_ms * 1000 / (tau_ms + dt_ms);
+    return toInt(1000.0 * toFloat(dt_ms)
+        / (toFloat(tau_ms) + toFloat(dt_ms)));
+}
+
+// ============================================================
+// deepen13: orientation/fusion, calibration, batching,
+// activity, environment and health interpretation.
+// Still no hardware here: the adapter enumerates sensors and
+// feeds readings; this layer does the math platforms expose
+// through SensorManager/CoreMotion. See
+// docs/deepen13-engines.md for the enumeration.
+// ============================================================
+
+// ---- trig (range-reduced Taylor; |x| > 1e6 is NaN, honestly) ----
+fn sens_sin(x: Float) -> Float {
+    if sens_is_nan(x) || sens_is_inf(x)
+        || sens_abs(x) > 1000000.0 {
+        return 0.0 / 0.0;
+    }
+    var v = x;
+    let turns = toInt(v / (2.0 * SENS_PI));
+    v = v - toFloat(turns) * 2.0 * SENS_PI;
+    if v > SENS_PI {
+        v = v - 2.0 * SENS_PI;
+    }
+    if v < 0.0 - SENS_PI {
+        v = v + 2.0 * SENS_PI;
+    }
+    let v2 = v * v;
+    var term = v;
+    var sum = v;
+    var n = 1;
+    while n <= 9 {
+        term = 0.0 - term * v2
+            / toFloat((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+fn sens_cos(x: Float) -> Float {
+    if sens_is_nan(x) || sens_is_inf(x)
+        || sens_abs(x) > 1000000.0 {
+        return 0.0 / 0.0;
+    }
+    var v = x;
+    let turns = toInt(v / (2.0 * SENS_PI));
+    v = v - toFloat(turns) * 2.0 * SENS_PI;
+    if v > SENS_PI {
+        v = v - 2.0 * SENS_PI;
+    }
+    if v < 0.0 - SENS_PI {
+        v = v + 2.0 * SENS_PI;
+    }
+    let v2 = v * v;
+    var term: Float = 1.0;
+    var sum: Float = 1.0;
+    var n = 1;
+    while n <= 9 {
+        term = 0.0 - term * v2
+            / toFloat((2 * n - 1) * (2 * n));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+fn sens_deg_to_rad(deg: Float) -> Float {
+    return deg * SENS_PI / 180.0;
+}
+fn sens_asin(x: Float) -> Float {
+    if sens_is_nan(x) || x < 0.0 - 1.0 || x > 1.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 1.0 {
+        return SENS_PI / 2.0;
+    }
+    if x == 0.0 - 1.0 {
+        return 0.0 - SENS_PI / 2.0;
+    }
+    return sens_atan(x / sens_sqrt(1.0 - x * x));
+}
+fn sens_acos(x: Float) -> Float {
+    if sens_is_nan(x) || x < 0.0 - 1.0 || x > 1.0 {
+        return 0.0 / 0.0;
+    }
+    return sens_atan2(sens_sqrt(1.0 - x * x), x);
+}
+fn sens_clamp_float(value: Float, low: Float,
+                    high: Float) -> Float {
+    if sens_is_nan(value) {
+        return value;
+    }
+    if value < low {
+        return low;
+    }
+    if value > high {
+        return high;
+    }
+    return value;
+}
+// Normalize an angle to [0, 360).
+fn sens_normalize_deg(deg: Float) -> Float {
+    if sens_is_nan(deg) || sens_is_inf(deg) {
+        return 0.0 / 0.0;
+    }
+    var v = deg;
+    let turns = toInt(v / 360.0);
+    v = v - toFloat(turns) * 360.0;
+    if v < 0.0 {
+        v = v + 360.0;
+    }
+    if v >= 360.0 {
+        v = v - 360.0;
+    }
+    if v == 0.0 {
+        return 0.0;
+    }
+    return v;
+}
+// Smallest signed difference a-b in (-180, 180].
+fn sens_angle_diff_deg(a: Float, b: Float) -> Float {
+    var diff = sens_normalize_deg(a - b);
+    if sens_is_nan(diff) {
+        return diff;
+    }
+    if diff > 180.0 {
+        diff = diff - 360.0;
+    }
+    return diff;
+}
+
+// ---- vectors ----
+struct SensVec {
+    x: Float,
+    y: Float,
+    z: Float
+}
+fn sens_vec(x: Float, y: Float, z: Float) -> SensVec {
+    return SensVec { x: x, y: y, z: z };
+}
+fn sens_vec_of(r: &SensReading) -> SensVec {
+    return SensVec { x: r.x, y: r.y, z: r.z };
+}
+fn sens_vec_dot(a: &SensVec, b: &SensVec) -> Float {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+fn sens_vec_cross(a: &SensVec, b: &SensVec) -> SensVec {
+    return SensVec {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    };
+}
+fn sens_vec_norm(a: &SensVec) -> Float {
+    return sens_sqrt(sens_vec_dot(a, a));
+}
+// Unit vector, or NaN components for a zero/invalid vector --
+// never an invented direction.
+fn sens_vec_normalize(a: &SensVec) -> SensVec {
+    let norm = sens_vec_norm(a);
+    if norm == 0.0 || sens_is_nan(norm) || sens_is_inf(norm) {
+        return SensVec { x: 0.0 / 0.0, y: 0.0 / 0.0,
+                         z: 0.0 / 0.0 };
+    }
+    return SensVec { x: a.x / norm, y: a.y / norm,
+                     z: a.z / norm };
+}
+fn sens_vec_angle_deg(a: &SensVec, b: &SensVec) -> Float {
+    let na = sens_vec_norm(a);
+    let nb = sens_vec_norm(b);
+    if na == 0.0 || nb == 0.0 || sens_is_nan(na)
+        || sens_is_nan(nb) {
+        return 0.0 / 0.0;
+    }
+    let cosine = sens_clamp_float(
+        sens_vec_dot(a, b) / (na * nb), 0.0 - 1.0, 1.0);
+    return sens_rad_to_deg(sens_acos(cosine));
+}
+fn sens_vec_is_valid(a: &SensVec) -> Bool {
+    return !sens_is_nan(a.x) && !sens_is_nan(a.y)
+        && !sens_is_nan(a.z) && !sens_is_inf(a.x)
+        && !sens_is_inf(a.y) && !sens_is_inf(a.z);
+}
+
+// ---- compass heading + rotation matrix ----
+// Tilt-compensated heading from accelerometer + magnetometer,
+// the SensorManager.getRotationMatrix/getOrientation math:
+// H = E x A (east), M = A x H (north), azimuth from H/M.
+// Returns degrees clockwise from magnetic north, [0,360),
+// or NaN in free fall / when the field is parallel to gravity
+// (near the magnetic poles heading is genuinely undefined).
+fn sens_heading_deg(accel: &SensReading,
+                    mag: &SensReading) -> Float {
+    let a = sens_vec_normalize(&sens_vec_of(accel));
+    let e = sens_vec_of(mag);
+    if !sens_vec_is_valid(&a) || !sens_vec_is_valid(&e) {
+        return 0.0 / 0.0;
+    }
+    let h_raw = sens_vec_cross(&e, &a);
+    let h = sens_vec_normalize(&h_raw);
+    if !sens_vec_is_valid(&h) {
+        return 0.0 / 0.0;
+    }
+    // Field nearly parallel to gravity: cross product tiny
+    // relative to the field -> heading unreliable.
+    if sens_vec_norm(&h_raw) < 0.1 * sens_vec_norm(&e) {
+        return 0.0 / 0.0;
+    }
+    let m = sens_vec_cross(&a, &h);
+    return sens_normalize_deg(
+        sens_rad_to_deg(sens_atan2(h.y, m.y)));
+}
+// Magnetic -> true heading with declination (east positive).
+fn sens_true_heading_deg(magnetic_deg: Float,
+                         declination_deg: Float) -> Float {
+    return sens_normalize_deg(magnetic_deg + declination_deg);
+}
+// Inclination (dip) of the magnetic field, degrees below
+// horizontal; NaN when either vector is degenerate.
+fn sens_magnetic_inclination_deg(accel: &SensReading,
+                                 mag: &SensReading) -> Float {
+    let a = sens_vec_normalize(&sens_vec_of(accel));
+    let e = sens_vec_normalize(&sens_vec_of(mag));
+    if !sens_vec_is_valid(&a) || !sens_vec_is_valid(&e) {
+        return 0.0 / 0.0;
+    }
+    // Field pointing down along -a when dipping north-hemisphere
+    // style; inclination is asin of the component along -up.
+    return sens_rad_to_deg(sens_asin(sens_clamp_float(
+        0.0 - sens_vec_dot(&e, &a), 0.0 - 1.0, 1.0)));
+}
+// 16-wind cardinal name for a heading.
+fn sens_cardinal_name(heading_deg: Float) -> String {
+    if sens_is_nan(heading_deg) {
+        return "unknown";
+    }
+    let names: List<String> = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"
+    ];
+    let normalized = sens_normalize_deg(heading_deg);
+    var index = toInt((normalized + 11.25) / 22.5);
+    if index >= 16 {
+        index = index - 16;
+    }
+    return names[index].slice(0, names[index].len());
+}
+// Circular mean of headings (350 and 10 average to 0, not 180).
+fn sens_heading_mean_deg(headings: &List<Float>) -> Float {
+    if headings.len() == 0 {
+        return 0.0 / 0.0;
+    }
+    var sum_sin: Float = 0.0;
+    var sum_cos: Float = 0.0;
+    var i = 0;
+    while i < headings.len() {
+        if sens_is_nan(headings[i]) {
+            return 0.0 / 0.0;
+        }
+        let rad = sens_deg_to_rad(headings[i]);
+        sum_sin = sum_sin + sens_sin(rad);
+        sum_cos = sum_cos + sens_cos(rad);
+        i = i + 1;
+    }
+    if sum_sin == 0.0 && sum_cos == 0.0 {
+        return 0.0 / 0.0;
+    }
+    return sens_normalize_deg(
+        sens_rad_to_deg(sens_atan2(sum_sin, sum_cos)));
+}
+// Rotation matrix rows (east H, north M, up A) as 9 values,
+// row-major; ok=false when heading is undefined.
+struct SensRotationMatrix {
+    ok: Bool,
+    m: List<Float>
+}
+fn sens_rotation_matrix(accel: &SensReading,
+                        mag: &SensReading) -> SensRotationMatrix {
+    let a = sens_vec_normalize(&sens_vec_of(accel));
+    let e = sens_vec_of(mag);
+    if !sens_vec_is_valid(&a) || !sens_vec_is_valid(&e) {
+        var empty: List<Float> = [];
+        return SensRotationMatrix { ok: false, m: empty };
+    }
+    let h_raw = sens_vec_cross(&e, &a);
+    if sens_vec_norm(&h_raw) < 0.1 * sens_vec_norm(&e) {
+        var empty2: List<Float> = [];
+        return SensRotationMatrix { ok: false, m: empty2 };
+    }
+    let h = sens_vec_normalize(&h_raw);
+    let m = sens_vec_cross(&a, &h);
+    var values: List<Float> = [];
+    values.push(h.x);
+    values.push(h.y);
+    values.push(h.z);
+    values.push(m.x);
+    values.push(m.y);
+    values.push(m.z);
+    values.push(a.x);
+    values.push(a.y);
+    values.push(a.z);
+    return SensRotationMatrix { ok: true, m: values };
+}
+struct SensOrientation {
+    ok: Bool,
+    azimuth_deg: Float,
+    pitch_deg: Float,
+    roll_deg: Float
+}
+// Azimuth/pitch/roll from a rotation matrix (Android
+// getOrientation conventions).
+fn sens_orientation_from_matrix(
+    matrix: &SensRotationMatrix) -> SensOrientation {
+    if !matrix.ok || matrix.m.len() != 9 {
+        return SensOrientation { ok: false, azimuth_deg: 0.0 / 0.0,
+                                 pitch_deg: 0.0 / 0.0,
+                                 roll_deg: 0.0 / 0.0 };
+    }
+    let azimuth = sens_normalize_deg(sens_rad_to_deg(
+        sens_atan2(matrix.m[1], matrix.m[4])));
+    let pitch = sens_rad_to_deg(sens_asin(sens_clamp_float(
+        0.0 - matrix.m[7], 0.0 - 1.0, 1.0)));
+    let roll = sens_rad_to_deg(
+        sens_atan2(0.0 - matrix.m[6], matrix.m[8]));
+    return SensOrientation { ok: true, azimuth_deg: azimuth,
+                             pitch_deg: pitch, roll_deg: roll };
+}
+fn sens_orientation(accel: &SensReading,
+                    mag: &SensReading) -> SensOrientation {
+    return sens_orientation_from_matrix(
+        &sens_rotation_matrix(accel, mag));
+}
+// Remap azimuth for display rotation (portrait 0, landscape
+// 90/270, upside-down 180): heading relative to the screen top.
+fn sens_remap_azimuth_deg(azimuth_deg: Float,
+                          display_rotation_deg: Int) -> Float {
+    if display_rotation_deg != 0 && display_rotation_deg != 90
+        && display_rotation_deg != 180
+        && display_rotation_deg != 270 {
+        return 0.0 / 0.0;
+    }
+    return sens_normalize_deg(
+        azimuth_deg - toFloat(display_rotation_deg));
+}
+
+// ---- quaternions ----
+struct SensQuat {
+    w: Float,
+    x: Float,
+    y: Float,
+    z: Float
+}
+fn sens_quat_identity() -> SensQuat {
+    return SensQuat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
+}
+fn sens_quat_norm(q: &SensQuat) -> Float {
+    return sens_sqrt(q.w * q.w + q.x * q.x + q.y * q.y
+        + q.z * q.z);
+}
+fn sens_quat_normalize(q: &SensQuat) -> SensQuat {
+    let norm = sens_quat_norm(q);
+    if norm == 0.0 || sens_is_nan(norm) || sens_is_inf(norm) {
+        return SensQuat { w: 0.0 / 0.0, x: 0.0 / 0.0,
+                          y: 0.0 / 0.0, z: 0.0 / 0.0 };
+    }
+    return SensQuat { w: q.w / norm, x: q.x / norm,
+                      y: q.y / norm, z: q.z / norm };
+}
+fn sens_quat_is_valid(q: &SensQuat) -> Bool {
+    return !sens_is_nan(q.w) && !sens_is_nan(q.x)
+        && !sens_is_nan(q.y) && !sens_is_nan(q.z)
+        && sens_quat_norm(q) > 0.0;
+}
+// Hamilton product a (x) b: apply b first, then a.
+fn sens_quat_multiply(a: &SensQuat, b: &SensQuat) -> SensQuat {
+    return SensQuat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    };
+}
+fn sens_quat_conjugate(q: &SensQuat) -> SensQuat {
+    return SensQuat { w: q.w, x: 0.0 - q.x, y: 0.0 - q.y,
+                      z: 0.0 - q.z };
+}
+fn sens_quat_from_axis_angle(axis: &SensVec,
+                             angle_deg: Float) -> SensQuat {
+    let unit = sens_vec_normalize(axis);
+    if !sens_vec_is_valid(&unit) || sens_is_nan(angle_deg) {
+        return SensQuat { w: 0.0 / 0.0, x: 0.0 / 0.0,
+                          y: 0.0 / 0.0, z: 0.0 / 0.0 };
+    }
+    let half = sens_deg_to_rad(angle_deg) / 2.0;
+    let s = sens_sin(half);
+    return SensQuat { w: sens_cos(half), x: unit.x * s,
+                      y: unit.y * s, z: unit.z * s };
+}
+// Rotation-vector reading (axis*sin(theta/2)) -> quaternion;
+// w recovered as sqrt(1-|v|^2) when the reading carries none.
+fn sens_quat_from_rotation_vector(r: &SensReading) -> SensQuat {
+    let sum = r.x * r.x + r.y * r.y + r.z * r.z;
+    if sens_is_nan(sum) || sum > 1.0 {
+        return SensQuat { w: 0.0 / 0.0, x: 0.0 / 0.0,
+                          y: 0.0 / 0.0, z: 0.0 / 0.0 };
+    }
+    return sens_quat_normalize(&SensQuat {
+        w: sens_sqrt(1.0 - sum), x: r.x, y: r.y, z: r.z
+    });
+}
+// Rotate a vector by a quaternion (q v q*).
+fn sens_quat_rotate(q: &SensQuat, v: &SensVec) -> SensVec {
+    let unit = sens_quat_normalize(q);
+    if !sens_quat_is_valid(&unit) || !sens_vec_is_valid(v) {
+        return SensVec { x: 0.0 / 0.0, y: 0.0 / 0.0,
+                         z: 0.0 / 0.0 };
+    }
+    let p = SensQuat { w: 0.0, x: v.x, y: v.y, z: v.z };
+    let rotated = sens_quat_multiply(
+        &sens_quat_multiply(&unit, &p),
+        &sens_quat_conjugate(&unit));
+    return SensVec { x: rotated.x, y: rotated.y, z: rotated.z };
+}
+// Spherical interpolation; t clamped to [0,1], shortest arc.
+fn sens_quat_slerp(a: &SensQuat, b: &SensQuat,
+                   t_milli: Int) -> SensQuat {
+    let qa = sens_quat_normalize(a);
+    var qb = sens_quat_normalize(b);
+    if !sens_quat_is_valid(&qa) || !sens_quat_is_valid(&qb) {
+        return SensQuat { w: 0.0 / 0.0, x: 0.0 / 0.0,
+                          y: 0.0 / 0.0, z: 0.0 / 0.0 };
+    }
+    var t = toFloat(t_milli) / 1000.0;
+    if t < 0.0 { t = 0.0; }
+    if t > 1.0 { t = 1.0; }
+    var dot = qa.w * qb.w + qa.x * qb.x + qa.y * qb.y
+        + qa.z * qb.z;
+    if dot < 0.0 {
+        qb = SensQuat { w: 0.0 - qb.w, x: 0.0 - qb.x,
+                        y: 0.0 - qb.y, z: 0.0 - qb.z };
+        dot = 0.0 - dot;
+    }
+    if dot > 0.9995 {
+        // Nearly identical: normalized lerp is accurate here.
+        return sens_quat_normalize(&SensQuat {
+            w: qa.w + t * (qb.w - qa.w),
+            x: qa.x + t * (qb.x - qa.x),
+            y: qa.y + t * (qb.y - qa.y),
+            z: qa.z + t * (qb.z - qa.z)
+        });
+    }
+    let theta = sens_acos(sens_clamp_float(dot, 0.0 - 1.0, 1.0));
+    let sin_theta = sens_sin(theta);
+    let wa = sens_sin((1.0 - t) * theta) / sin_theta;
+    let wb = sens_sin(t * theta) / sin_theta;
+    return SensQuat {
+        w: wa * qa.w + wb * qb.w,
+        x: wa * qa.x + wb * qb.x,
+        y: wa * qa.y + wb * qb.y,
+        z: wa * qa.z + wb * qb.z
+    };
+}
+// Angle between two orientations, degrees [0,180].
+fn sens_quat_angle_between_deg(a: &SensQuat,
+                               b: &SensQuat) -> Float {
+    let qa = sens_quat_normalize(a);
+    let qb = sens_quat_normalize(b);
+    if !sens_quat_is_valid(&qa) || !sens_quat_is_valid(&qb) {
+        return 0.0 / 0.0;
+    }
+    var dot = qa.w * qb.w + qa.x * qb.x + qa.y * qb.y
+        + qa.z * qb.z;
+    if dot < 0.0 {
+        dot = 0.0 - dot;
+    }
+    return sens_rad_to_deg(
+        2.0 * sens_acos(sens_clamp_float(dot, 0.0, 1.0)));
+}
+// ZYX Euler angles from a quaternion. Pitch matches
+// sens_pitch_deg's convention for a gravity-aligned device.
+fn sens_quat_to_orientation(q: &SensQuat) -> SensOrientation {
+    let unit = sens_quat_normalize(q);
+    if !sens_quat_is_valid(&unit) {
+        return SensOrientation { ok: false, azimuth_deg: 0.0 / 0.0,
+                                 pitch_deg: 0.0 / 0.0,
+                                 roll_deg: 0.0 / 0.0 };
+    }
+    let yaw = sens_rad_to_deg(sens_atan2(
+        2.0 * (unit.w * unit.z + unit.x * unit.y),
+        1.0 - 2.0 * (unit.y * unit.y + unit.z * unit.z)));
+    let pitch = sens_rad_to_deg(sens_asin(sens_clamp_float(
+        2.0 * (unit.w * unit.y - unit.z * unit.x),
+        0.0 - 1.0, 1.0)));
+    let roll = sens_rad_to_deg(sens_atan2(
+        2.0 * (unit.w * unit.x + unit.y * unit.z),
+        1.0 - 2.0 * (unit.x * unit.x + unit.y * unit.y)));
+    return SensOrientation {
+        ok: true, azimuth_deg: sens_normalize_deg(yaw),
+        pitch_deg: pitch, roll_deg: roll
+    };
+}
+
+// ---- gyro integration, bias, Mahony fusion ----
+// Integrate angular velocity (rad/s, device frame) into an
+// orientation quaternion. dt is capped at 1 s: a longer gap is
+// a stall, and integrating across it invents rotation.
+fn sens_gyro_integrate(q: &SensQuat, gyro: &SensReading,
+                       dt_ms: Int) -> SensQuat {
+    let unit = sens_quat_normalize(q);
+    if !sens_quat_is_valid(&unit) || dt_ms <= 0
+        || sens_is_nan(gyro.x) || sens_is_nan(gyro.y)
+        || sens_is_nan(gyro.z) {
+        return SensQuat { w: 0.0 / 0.0, x: 0.0 / 0.0,
+                          y: 0.0 / 0.0, z: 0.0 / 0.0 };
+    }
+    var dt = toFloat(dt_ms) / 1000.0;
+    if dt > 1.0 {
+        dt = 1.0;
+    }
+    let omega = SensQuat { w: 0.0, x: gyro.x, y: gyro.y,
+                           z: gyro.z };
+    let dq = sens_quat_multiply(&unit, &omega);
+    return sens_quat_normalize(&SensQuat {
+        w: unit.w + 0.5 * dq.w * dt,
+        x: unit.x + 0.5 * dq.x * dt,
+        y: unit.y + 0.5 * dq.y * dt,
+        z: unit.z + 0.5 * dq.z * dt
+    });
+}
+// Gyro bias estimation: average samples taken while the device
+// is known still. Feeding moving samples is refused by the
+// caller-visible stillness check, not silently averaged in.
+struct SensGyroBias {
+    sum_x: Float,
+    sum_y: Float,
+    sum_z: Float,
+    samples: Int
+}
+fn sens_gyro_bias_new() -> SensGyroBias {
+    return SensGyroBias { sum_x: 0.0, sum_y: 0.0, sum_z: 0.0,
+                          samples: 0 };
+}
+fn sens_gyro_bias_add(bias: &mut SensGyroBias,
+                      gyro: &SensReading,
+                      accel: &SensReading) -> Int {
+    if !sens_is_at_rest(accel, 0.5)
+        || sens_is_nan(gyro.x) || sens_is_nan(gyro.y)
+        || sens_is_nan(gyro.z) {
+        return SENS_INVALID;
+    }
+    bias.sum_x = bias.sum_x + gyro.x;
+    bias.sum_y = bias.sum_y + gyro.y;
+    bias.sum_z = bias.sum_z + gyro.z;
+    bias.samples = bias.samples + 1;
+    return SENS_OK;
+}
+fn sens_gyro_bias_value(bias: &SensGyroBias) -> SensVec {
+    if bias.samples == 0 {
+        return SensVec { x: 0.0 / 0.0, y: 0.0 / 0.0,
+                         z: 0.0 / 0.0 };
+    }
+    let n = toFloat(bias.samples);
+    return SensVec { x: bias.sum_x / n, y: bias.sum_y / n,
+                     z: bias.sum_z / n };
+}
+// Uncalibrated reading minus its bias = calibrated reading
+// (the TYPE_*_UNCALIBRATED contract).
+fn sens_apply_bias(r: &SensReading,
+                   bias: &SensVec) -> SensReading {
+    return sens_reading_new(r.kind, r.x - bias.x, r.y - bias.y,
+                            r.z - bias.z, r.time_ms, r.accuracy);
+}
+// Mahony complementary fusion: gyro integration corrected by
+// the accelerometer's gravity direction (and optionally the
+// magnetometer). kp/ki in milli-units (2000/50 typical).
+struct SensFusion {
+    q: SensQuat,
+    integral_x: Float,
+    integral_y: Float,
+    integral_z: Float,
+    kp_milli: Int,
+    ki_milli: Int,
+    updates: Int,
+    rejected: Int
+}
+fn sens_fusion_new(kp_milli: Int, ki_milli: Int) -> SensFusion {
+    var kp = kp_milli;
+    var ki = ki_milli;
+    if kp < 0 { kp = 0; }
+    if ki < 0 { ki = 0; }
+    return SensFusion {
+        q: sens_quat_identity(), integral_x: 0.0,
+        integral_y: 0.0, integral_z: 0.0, kp_milli: kp,
+        ki_milli: ki, updates: 0, rejected: 0
+    };
+}
+// One fusion step. Accel correction is skipped (gyro-only)
+// when the device is accelerating hard -- |a| far from g means
+// the vector is not gravity -- which is the standard guard
+// against fusion chasing linear acceleration.
+fn sens_fusion_update(f: &mut SensFusion, gyro: &SensReading,
+                      accel: &SensReading, dt_ms: Int) -> Int {
+    if dt_ms <= 0 || sens_is_nan(gyro.x) || sens_is_nan(gyro.y)
+        || sens_is_nan(gyro.z) {
+        f.rejected = f.rejected + 1;
+        return SENS_INVALID;
+    }
+    var gx = gyro.x;
+    var gy = gyro.y;
+    var gz = gyro.z;
+    let magnitude = sens_magnitude(accel);
+    if !sens_is_nan(magnitude)
+        && sens_abs(magnitude - SENS_GRAVITY_MPS2) < 2.0 {
+        let a = sens_vec_normalize(&sens_vec_of(accel));
+        let q = sens_quat_normalize(&f.q);
+        // Estimated gravity direction in the device frame.
+        let vx = 2.0 * (q.x * q.z - q.w * q.y);
+        let vy = 2.0 * (q.w * q.x + q.y * q.z);
+        let vz = q.w * q.w - q.x * q.x - q.y * q.y + q.z * q.z;
+        let ex = a.y * vz - a.z * vy;
+        let ey = a.z * vx - a.x * vz;
+        let ez = a.x * vy - a.y * vx;
+        var dt = toFloat(dt_ms) / 1000.0;
+        if dt > 1.0 {
+            dt = 1.0;
+        }
+        let ki = toFloat(f.ki_milli) / 1000.0;
+        f.integral_x = f.integral_x + ex * ki * dt;
+        f.integral_y = f.integral_y + ey * ki * dt;
+        f.integral_z = f.integral_z + ez * ki * dt;
+        let kp = toFloat(f.kp_milli) / 1000.0;
+        gx = gx + kp * ex + f.integral_x;
+        gy = gy + kp * ey + f.integral_y;
+        gz = gz + kp * ez + f.integral_z;
+    }
+    let corrected = sens_reading_new(
+        gyro.kind, gx, gy, gz, gyro.time_ms, gyro.accuracy);
+    let next = sens_gyro_integrate(&f.q, &corrected, dt_ms);
+    if !sens_quat_is_valid(&next) {
+        f.rejected = f.rejected + 1;
+        return SENS_INVALID;
+    }
+    f.q = next;
+    f.updates = f.updates + 1;
+    return SENS_OK;
+}
+fn sens_fusion_orientation(f: &SensFusion) -> SensOrientation {
+    return sens_quat_to_orientation(&f.q);
+}
+// Drift estimate: degrees of orientation change while the
+// device was still -- the number that tells you bias remains.
+fn sens_drift_deg_per_minute(angle_change_deg: Float,
+                             elapsed_ms: Int) -> Float {
+    if elapsed_ms <= 0 || sens_is_nan(angle_change_deg) {
+        return 0.0 / 0.0;
+    }
+    return sens_abs(angle_change_deg) * 60000.0
+        / toFloat(elapsed_ms);
+}
+
+// ---- calibration estimation ----
+// Hard-iron magnetometer calibration from min/max extremes
+// collected while rotating the device (figure-8): offset is
+// the centre, per-axis scale equalises the ranges.
+struct SensMagCalibration {
+    ok: Bool,
+    offset: SensVec,
+    scale_x_milli: Int,
+    scale_y_milli: Int,
+    scale_z_milli: Int,
+    field_ut: Float
+}
+fn sens_mag_calibrate(min_v: &SensVec,
+                      max_v: &SensVec) -> SensMagCalibration {
+    var result = SensMagCalibration {
+        ok: false,
+        offset: SensVec { x: 0.0, y: 0.0, z: 0.0 },
+        scale_x_milli: 1000, scale_y_milli: 1000,
+        scale_z_milli: 1000, field_ut: 0.0
+    };
+    if !sens_vec_is_valid(min_v) || !sens_vec_is_valid(max_v) {
+        return result;
+    }
+    let range_x = max_v.x - min_v.x;
+    let range_y = max_v.y - min_v.y;
+    let range_z = max_v.z - min_v.z;
+    // A real sweep covers most of the field on every axis; a
+    // tiny range means the user did not actually rotate.
+    if range_x < 10.0 || range_y < 10.0 || range_z < 10.0 {
+        return result;
+    }
+    let avg_range = (range_x + range_y + range_z) / 3.0;
+    result.offset = SensVec {
+        x: (max_v.x + min_v.x) / 2.0,
+        y: (max_v.y + min_v.y) / 2.0,
+        z: (max_v.z + min_v.z) / 2.0
+    };
+    result.scale_x_milli = toInt(avg_range * 1000.0 / range_x);
+    result.scale_y_milli = toInt(avg_range * 1000.0 / range_y);
+    result.scale_z_milli = toInt(avg_range * 1000.0 / range_z);
+    result.field_ut = avg_range / 2.0;
+    result.ok = true;
+    return result;
+}
+fn sens_mag_calibrate_apply(cal: &SensMagCalibration,
+                            r: &SensReading) -> SensReading {
+    if !cal.ok {
+        return sens_reading_new(r.kind, r.x, r.y, r.z, r.time_ms,
+                                r.accuracy);
+    }
+    return sens_reading_new(
+        r.kind,
+        (r.x - cal.offset.x)
+            * toFloat(cal.scale_x_milli) / 1000.0,
+        (r.y - cal.offset.y)
+            * toFloat(cal.scale_y_milli) / 1000.0,
+        (r.z - cal.offset.z)
+            * toFloat(cal.scale_z_milli) / 1000.0,
+        r.time_ms, r.accuracy);
+}
+// Earth field sanity: total field 25..65 uT on the surface.
+// Far outside means nearby magnets/steel, not a compass.
+fn sens_field_strength_plausible(mag: &SensReading) -> Bool {
+    let magnitude = sens_magnitude(mag);
+    return !sens_is_nan(magnitude) && magnitude >= 25.0
+        && magnitude <= 65.0;
+}
+// Six-position accelerometer calibration from +g/-g pairs on
+// each axis: offset and scale per axis.
+struct SensAccelCalibration {
+    ok: Bool,
+    offset: SensVec,
+    scale_x_milli: Int,
+    scale_y_milli: Int,
+    scale_z_milli: Int
+}
+fn sens_accel_calibrate(plus_x: Float, minus_x: Float,
+                        plus_y: Float, minus_y: Float,
+                        plus_z: Float,
+                        minus_z: Float) -> SensAccelCalibration {
+    var result = SensAccelCalibration {
+        ok: false, offset: SensVec { x: 0.0, y: 0.0, z: 0.0 },
+        scale_x_milli: 1000, scale_y_milli: 1000,
+        scale_z_milli: 1000
+    };
+    let span_x = plus_x - minus_x;
+    let span_y = plus_y - minus_y;
+    let span_z = plus_z - minus_z;
+    // Each span must be near 2g; otherwise the positions were
+    // not actually held axis-aligned.
+    if sens_is_nan(span_x) || sens_is_nan(span_y)
+        || sens_is_nan(span_z)
+        || sens_abs(span_x - 2.0 * SENS_GRAVITY_MPS2) > 2.0
+        || sens_abs(span_y - 2.0 * SENS_GRAVITY_MPS2) > 2.0
+        || sens_abs(span_z - 2.0 * SENS_GRAVITY_MPS2) > 2.0 {
+        return result;
+    }
+    result.offset = SensVec {
+        x: (plus_x + minus_x) / 2.0,
+        y: (plus_y + minus_y) / 2.0,
+        z: (plus_z + minus_z) / 2.0
+    };
+    result.scale_x_milli = toInt(
+        2.0 * SENS_GRAVITY_MPS2 * 1000.0 / span_x);
+    result.scale_y_milli = toInt(
+        2.0 * SENS_GRAVITY_MPS2 * 1000.0 / span_y);
+    result.scale_z_milli = toInt(
+        2.0 * SENS_GRAVITY_MPS2 * 1000.0 / span_z);
+    result.ok = true;
+    return result;
+}
+fn sens_calibration_is_valid(cal: &SensCalibration) -> Bool {
+    return !sens_is_nan(cal.offset_x)
+        && !sens_is_nan(cal.offset_y)
+        && !sens_is_nan(cal.offset_z)
+        && cal.scale_milli > 0;
+}
+// Accuracy-change tracking (onAccuracyChanged): counts changes,
+// remembers the last, and decides when to ask the user to
+// recalibrate (figure-8) -- low/unreliable magnetometer.
+struct SensAccuracyTracker {
+    current: Int,
+    changes: Int,
+    last_change_ms: Int,
+    started: Bool
+}
+fn sens_accuracy_tracker_new() -> SensAccuracyTracker {
+    return SensAccuracyTracker { current: 0 - 1, changes: 0,
+                                 last_change_ms: 0,
+                                 started: false };
+}
+// Returns true when this update is an accuracy-change event.
+fn sens_accuracy_update(t: &mut SensAccuracyTracker,
+                        accuracy: Int, time_ms: Int) -> Bool {
+    if accuracy < SENS_ACCURACY_UNRELIABLE
+        || accuracy > SENS_ACCURACY_HIGH || time_ms < 0 {
+        return false;
+    }
+    if !t.started {
+        t.started = true;
+        t.current = accuracy;
+        t.last_change_ms = time_ms;
+        return true;
+    }
+    if accuracy != t.current {
+        t.current = accuracy;
+        t.changes = t.changes + 1;
+        t.last_change_ms = time_ms;
+        return true;
+    }
+    return false;
+}
+fn sens_needs_recalibration(kind: Int, accuracy: Int) -> Bool {
+    if kind == SENS_TYPE_MAGNETOMETER
+        || kind == SENS_TYPE_GEOMAGNETIC_ROTATION {
+        return accuracy <= SENS_ACCURACY_LOW;
+    }
+    return accuracy == SENS_ACCURACY_UNRELIABLE;
+}
+
+// ---- categories, permission states, batching ----
+// Motion / environment / position / body grouping for UI and
+// privacy review (mobile spec: sensitive use is declared).
+const SENS_CATEGORY_MOTION: Int = 1;
+const SENS_CATEGORY_ENVIRONMENT: Int = 2;
+const SENS_CATEGORY_POSITION: Int = 3;
+const SENS_CATEGORY_BODY: Int = 4;
+fn sens_category(kind: Int) -> Int {
+    if kind == SENS_TYPE_BAROMETER || kind == SENS_TYPE_LIGHT
+        || kind == SENS_TYPE_HUMIDITY
+        || kind == SENS_TYPE_TEMPERATURE {
+        return SENS_CATEGORY_ENVIRONMENT;
+    }
+    if kind == SENS_TYPE_PROXIMITY
+        || kind == SENS_TYPE_ROTATION
+        || kind == SENS_TYPE_GAME_ROTATION
+        || kind == SENS_TYPE_GEOMAGNETIC_ROTATION
+        || kind == SENS_TYPE_MAGNETOMETER
+        || kind == SENS_TYPE_MAG_UNCALIBRATED {
+        return SENS_CATEGORY_POSITION;
+    }
+    if kind == SENS_TYPE_HEART_RATE
+        || kind == SENS_TYPE_STEP_COUNTER
+        || kind == SENS_TYPE_STEP_DETECTOR {
+        return SENS_CATEGORY_BODY;
+    }
+    if kind >= SENS_TYPE_ACCELEROMETER
+        && kind <= SENS_TYPE_TILT_DETECTOR {
+        return SENS_CATEGORY_MOTION;
+    }
+    return 0;
+}
+fn sens_category_name(category: Int) -> String {
+    if category == SENS_CATEGORY_MOTION { return "motion"; }
+    if category == SENS_CATEGORY_ENVIRONMENT {
+        return "environment";
+    }
+    if category == SENS_CATEGORY_POSITION { return "position"; }
+    if category == SENS_CATEGORY_BODY { return "body"; }
+    return "unknown";
+}
+// Permission-broker states (mobile spec 6.1) mapped to a
+// subscribe decision: only granted/limited proceed.
+const SENS_PERM_GRANTED: Int = 1;
+const SENS_PERM_DENIED: Int = 2;
+const SENS_PERM_DENIED_PERMANENT: Int = 3;
+const SENS_PERM_LIMITED: Int = 4;
+const SENS_PERM_UNAVAILABLE: Int = 5;
+const SENS_PERM_NEEDS_SETTINGS: Int = 6;
+const SENS_PERM_CANCELLED: Int = 7;
+fn sens_permission_decision(kind: Int,
+                            permission_state: Int) -> Int {
+    if !sens_requires_permission(kind) {
+        return SENS_OK;
+    }
+    if permission_state == SENS_PERM_GRANTED
+        || permission_state == SENS_PERM_LIMITED {
+        return SENS_OK;
+    }
+    if permission_state == SENS_PERM_UNAVAILABLE {
+        return SENS_UNAVAILABLE;
+    }
+    return SENS_DENIED;
+}
+// FIFO batching: the sensor hub buffers samples and wakes the
+// CPU at most every max_latency_ms (or when the FIFO fills).
+// Wake-up sensors may wake a sleeping device; others may not
+// run in the background at all.
+struct SensBatchPlan {
+    period_ms: Int,
+    max_latency_ms: Int,
+    fifo_size: Int,
+    wake_up: Bool
+}
+fn sens_batch_plan_new(period_ms: Int, max_latency_ms: Int,
+                       fifo_size: Int,
+                       wake_up: Bool) -> SensBatchPlan {
+    var period = period_ms;
+    var latency = max_latency_ms;
+    var fifo = fifo_size;
+    if period < 1 { period = 1; }
+    if latency < 0 { latency = 0; }
+    if fifo < 1 { fifo = 1; }
+    return SensBatchPlan { period_ms: period,
+                           max_latency_ms: latency,
+                           fifo_size: fifo, wake_up: wake_up };
+}
+// Samples buffered before a flush is forced.
+fn sens_batch_capacity(plan: &SensBatchPlan) -> Int {
+    var by_latency = plan.fifo_size;
+    if plan.max_latency_ms > 0 {
+        by_latency = plan.max_latency_ms / plan.period_ms;
+        if by_latency < 1 {
+            by_latency = 1;
+        }
+    } else {
+        by_latency = 1;
+    }
+    if by_latency < plan.fifo_size {
+        return by_latency;
+    }
+    return plan.fifo_size;
+}
+fn sens_batch_should_flush(plan: &SensBatchPlan,
+                           buffered: Int,
+                           oldest_age_ms: Int) -> Bool {
+    if buffered <= 0 {
+        return false;
+    }
+    if buffered >= plan.fifo_size {
+        return true;
+    }
+    if plan.max_latency_ms <= 0 {
+        return true;
+    }
+    return oldest_age_ms >= plan.max_latency_ms;
+}
+// CPU wake-ups per hour this plan causes (battery planning).
+fn sens_batch_wakeups_per_hour(plan: &SensBatchPlan) -> Int {
+    let capacity = sens_batch_capacity(plan);
+    let flush_period_ms = capacity * plan.period_ms;
+    if flush_period_ms <= 0 {
+        return 0;
+    }
+    return 3600000 / flush_period_ms;
+}
+// Background rule: only wake-up variants (and one-shot
+// significant-motion style triggers) may deliver while the
+// device sleeps; continuous non-wake-up streams pause.
+fn sens_background_decision(kind: Int, wake_up: Bool,
+                            app_in_background: Bool) -> Int {
+    if !app_in_background {
+        return SENS_OK;
+    }
+    if wake_up || kind == SENS_TYPE_SIGNIFICANT_MOTION
+        || kind == SENS_TYPE_STATIONARY_DETECT
+        || kind == SENS_TYPE_MOTION_DETECT
+        || kind == SENS_TYPE_TILT_DETECTOR {
+        return SENS_OK;
+    }
+    return SENS_NOT_READY;
+}
+// Requested rate (milli-Hz) -> period ms, clamped to hardware.
+fn sens_period_for_rate_milli_hz(rate_milli_hz: Int,
+                                 min_period_ms: Int) -> Int {
+    if rate_milli_hz <= 0 {
+        return 0 - 1;
+    }
+    var period = 1000000 / rate_milli_hz;
+    if period < 1 {
+        period = 1;
+    }
+    if min_period_ms > period {
+        period = min_period_ms;
+    }
+    return period;
+}
+
+// ---- sampling quality: jitter, decimation, interpolation ----
+struct SensTimingStats {
+    ok: Bool,
+    samples: Int,
+    mean_period_ms_milli: Int,
+    max_gap_ms: Int,
+    dropped_estimate: Int
+}
+// Timing quality of a timestamp stream against the requested
+// period: mean period, worst gap, estimated dropped samples
+// (gaps beyond 1.5x the period). Out-of-order is invalid.
+fn sens_timing_stats(timestamps: &List<Int>,
+                     requested_period_ms: Int) -> SensTimingStats {
+    var result = SensTimingStats { ok: false, samples: 0,
+                                   mean_period_ms_milli: 0,
+                                   max_gap_ms: 0,
+                                   dropped_estimate: 0 };
+    if timestamps.len() < 2 || requested_period_ms <= 0 {
+        return result;
+    }
+    var total_gap = 0;
+    var i = 1;
+    while i < timestamps.len() {
+        let gap = timestamps[i] - timestamps[i - 1];
+        if gap < 0 {
+            return result;
+        }
+        total_gap = total_gap + gap;
+        if gap > result.max_gap_ms {
+            result.max_gap_ms = gap;
+        }
+        if gap * 2 > requested_period_ms * 3 {
+            result.dropped_estimate = result.dropped_estimate
+                + gap / requested_period_ms - 1;
+        }
+        i = i + 1;
+    }
+    result.samples = timestamps.len();
+    result.mean_period_ms_milli = total_gap * 1000
+        / (timestamps.len() - 1);
+    result.ok = true;
+    return result;
+}
+// Decimation state: keep every n-th sample (downsampling a
+// fast stream for a slow consumer without aliasing surprises
+// being hidden -- pair with a low-pass first).
+struct SensDecimator {
+    keep_every: Int,
+    seen: Int,
+    kept: Int
+}
+fn sens_decimator_new(keep_every: Int) -> SensDecimator {
+    var keep = keep_every;
+    if keep < 1 {
+        keep = 1;
+    }
+    return SensDecimator { keep_every: keep, seen: 0, kept: 0 };
+}
+fn sens_decimator_accept(d: &mut SensDecimator) -> Bool {
+    let accept = d.seen % d.keep_every == 0;
+    d.seen = d.seen + 1;
+    if accept {
+        d.kept = d.kept + 1;
+    }
+    return accept;
+}
+// Linear interpolation between two readings at a time between
+// them (resampling); outside the interval clamps to the ends.
+fn sens_interpolate(a: &SensReading, b: &SensReading,
+                    time_ms: Int) -> SensReading {
+    if b.time_ms <= a.time_ms || time_ms <= a.time_ms {
+        return sens_reading_new(a.kind, a.x, a.y, a.z,
+                                a.time_ms, a.accuracy);
+    }
+    if time_ms >= b.time_ms {
+        return sens_reading_new(b.kind, b.x, b.y, b.z,
+                                b.time_ms, b.accuracy);
+    }
+    let t = toFloat(time_ms - a.time_ms)
+        / toFloat(b.time_ms - a.time_ms);
+    return sens_reading_new(
+        a.kind, a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
+        a.z + t * (b.z - a.z), time_ms, a.accuracy);
+}
+// Monotonic timestamp guard for a stream: equal is allowed
+// (batched delivery), backwards is a broken adapter clock.
+fn sens_timestamp_is_monotonic(last_ms: Int,
+                               next_ms: Int) -> Bool {
+    return next_ms >= last_ms && last_ms >= 0;
+}
+
+// ---- step detector, significant motion, activity ----
+// Step-detector semantics (event per step, unlike the
+// cumulative counter): magnitude peak above threshold with a
+// refractory period so one footfall is one event.
+struct SensStepDetector {
+    threshold_mps2: Float,
+    refractory_ms: Int,
+    last_step_ms: Int,
+    steps: Int,
+    above: Bool
+}
+fn sens_step_detector_new(threshold_mps2: Float,
+                          refractory_ms: Int) -> SensStepDetector {
+    var threshold = threshold_mps2;
+    if sens_is_nan(threshold) || threshold < 0.0 {
+        threshold = 2.0;
+    }
+    var refractory = refractory_ms;
+    if refractory < 0 {
+        refractory = 0;
+    }
+    return SensStepDetector {
+        threshold_mps2: threshold, refractory_ms: refractory,
+        last_step_ms: 0 - 1000000, steps: 0, above: false
+    };
+}
+fn sens_step_detector_update(d: &mut SensStepDetector,
+                             r: &SensReading) -> Bool {
+    let magnitude = sens_magnitude(r);
+    if sens_is_nan(magnitude) || r.time_ms < 0 {
+        return false;
+    }
+    let deviation = sens_abs(magnitude - SENS_GRAVITY_MPS2);
+    if deviation <= d.threshold_mps2 {
+        d.above = false;
+        return false;
+    }
+    if d.above {
+        return false;
+    }
+    d.above = true;
+    if r.time_ms - d.last_step_ms < d.refractory_ms {
+        return false;
+    }
+    d.last_step_ms = r.time_ms;
+    d.steps = d.steps + 1;
+    return true;
+}
+// Significant motion: one-shot trigger. Fires once when motion
+// energy crosses the threshold, then disarms until re-armed
+// (the platform contract; it is not a stream).
+struct SensSignificantMotion {
+    threshold_mps2: Float,
+    armed: Bool,
+    triggers: Int,
+    last_trigger_ms: Int
+}
+fn sens_significant_motion_new(
+    threshold_mps2: Float) -> SensSignificantMotion {
+    var threshold = threshold_mps2;
+    if sens_is_nan(threshold) || threshold <= 0.0 {
+        threshold = 1.0;
+    }
+    return SensSignificantMotion {
+        threshold_mps2: threshold, armed: true, triggers: 0,
+        last_trigger_ms: 0 - 1
+    };
+}
+fn sens_significant_motion_update(
+    s: &mut SensSignificantMotion, r: &SensReading) -> Bool {
+    if !s.armed {
+        return false;
+    }
+    let magnitude = sens_magnitude(r);
+    if sens_is_nan(magnitude) || r.time_ms < 0 {
+        return false;
+    }
+    if sens_abs(magnitude - SENS_GRAVITY_MPS2)
+        > s.threshold_mps2 {
+        s.armed = false;
+        s.triggers = s.triggers + 1;
+        s.last_trigger_ms = r.time_ms;
+        return true;
+    }
+    return false;
+}
+fn sens_significant_motion_rearm(
+    s: &mut SensSignificantMotion) -> Unit {
+    s.armed = true;
+}
+// Activity recognition from window features (accel deviation
+// stddev, step cadence, ground speed when location is known).
+// Confidence in milli-units; unknown is an honest answer.
+const SENS_ACTIVITY_UNKNOWN: Int = 0;
+const SENS_ACTIVITY_STILL: Int = 1;
+const SENS_ACTIVITY_WALKING: Int = 2;
+const SENS_ACTIVITY_RUNNING: Int = 3;
+const SENS_ACTIVITY_CYCLING: Int = 4;
+const SENS_ACTIVITY_VEHICLE: Int = 5;
+struct SensActivity {
+    kind: Int,
+    confidence_milli: Int
+}
+fn sens_activity_name(kind: Int) -> String {
+    if kind == SENS_ACTIVITY_STILL { return "still"; }
+    if kind == SENS_ACTIVITY_WALKING { return "walking"; }
+    if kind == SENS_ACTIVITY_RUNNING { return "running"; }
+    if kind == SENS_ACTIVITY_CYCLING { return "cycling"; }
+    if kind == SENS_ACTIVITY_VEHICLE { return "vehicle"; }
+    return "unknown";
+}
+fn sens_classify_activity(accel_stddev_mps2: Float,
+                          cadence_spm: Int,
+                          speed_milli_mps: Int) -> SensActivity {
+    if sens_is_nan(accel_stddev_mps2)
+        || accel_stddev_mps2 < 0.0 {
+        return SensActivity { kind: SENS_ACTIVITY_UNKNOWN,
+                              confidence_milli: 0 };
+    }
+    // Fast ground speed with no steps is a vehicle, however
+    // bumpy the road is.
+    if speed_milli_mps > 12000 && cadence_spm < 40 {
+        return SensActivity { kind: SENS_ACTIVITY_VEHICLE,
+                              confidence_milli: 850 };
+    }
+    if accel_stddev_mps2 < 0.15 && cadence_spm < 10 {
+        return SensActivity { kind: SENS_ACTIVITY_STILL,
+                              confidence_milli: 950 };
+    }
+    if cadence_spm >= 140 {
+        return SensActivity { kind: SENS_ACTIVITY_RUNNING,
+                              confidence_milli: 900 };
+    }
+    if cadence_spm >= 70 {
+        return SensActivity { kind: SENS_ACTIVITY_WALKING,
+                              confidence_milli: 900 };
+    }
+    if speed_milli_mps > 3000 && cadence_spm < 40
+        && accel_stddev_mps2 >= 0.15 {
+        return SensActivity { kind: SENS_ACTIVITY_CYCLING,
+                              confidence_milli: 650 };
+    }
+    if accel_stddev_mps2 < 0.5 {
+        return SensActivity { kind: SENS_ACTIVITY_STILL,
+                              confidence_milli: 600 };
+    }
+    return SensActivity { kind: SENS_ACTIVITY_UNKNOWN,
+                          confidence_milli: 300 };
+}
+// Cadence (steps/minute) from step timestamps in a window.
+fn sens_cadence_spm(step_times: &List<Int>,
+                    window_ms: Int) -> Int {
+    if step_times.len() < 2 || window_ms <= 0 {
+        return 0;
+    }
+    let span = step_times[step_times.len() - 1] - step_times[0];
+    if span <= 0 || span > window_ms {
+        return 0;
+    }
+    return (step_times.len() - 1) * 60000 / span;
+}
+// Distance from steps and stride; stride defaults by height
+// (0.415 x height walking) when not measured.
+fn sens_stride_length_mm(height_mm: Int,
+                         running: Bool) -> Int {
+    if height_mm <= 0 {
+        return 0;
+    }
+    if running {
+        return height_mm * 600 / 1000;
+    }
+    return height_mm * 415 / 1000;
+}
+fn sens_distance_from_steps_mm(steps: Int,
+                               stride_mm: Int) -> Int {
+    if steps < 0 || stride_mm < 0 {
+        return 0 - 1;
+    }
+    return steps * stride_mm;
+}
+// Floors climbed from barometric altitude change (3 m/floor).
+fn sens_floors_from_altitude_change(change_m: Float) -> Int {
+    if sens_is_nan(change_m) {
+        return 0;
+    }
+    return toInt(change_m / 3.0);
+}
+
+// ---- device orientation classification ----
+const SENS_ORIENT_PORTRAIT: Int = 1;
+const SENS_ORIENT_PORTRAIT_REVERSE: Int = 2;
+const SENS_ORIENT_LANDSCAPE_LEFT: Int = 3;
+const SENS_ORIENT_LANDSCAPE_RIGHT: Int = 4;
+const SENS_ORIENT_FACE_UP: Int = 5;
+const SENS_ORIENT_FACE_DOWN: Int = 6;
+fn sens_orientation_class_name(orientation: Int) -> String {
+    if orientation == SENS_ORIENT_PORTRAIT { return "portrait"; }
+    if orientation == SENS_ORIENT_PORTRAIT_REVERSE {
+        return "portrait-reverse";
+    }
+    if orientation == SENS_ORIENT_LANDSCAPE_LEFT {
+        return "landscape-left";
+    }
+    if orientation == SENS_ORIENT_LANDSCAPE_RIGHT {
+        return "landscape-right";
+    }
+    if orientation == SENS_ORIENT_FACE_UP { return "face-up"; }
+    if orientation == SENS_ORIENT_FACE_DOWN {
+        return "face-down";
+    }
+    return "unknown";
+}
+// Dominant-axis classification; 0 when no axis dominates
+// (device diagonal / in motion) rather than guessing.
+fn sens_device_orientation(accel: &SensReading) -> Int {
+    let magnitude = sens_magnitude(accel);
+    if sens_is_nan(magnitude)
+        || sens_abs(magnitude - SENS_GRAVITY_MPS2) > 2.0 {
+        return 0;
+    }
+    let ax = sens_abs(accel.x);
+    let ay = sens_abs(accel.y);
+    let az = sens_abs(accel.z);
+    let threshold = SENS_GRAVITY_MPS2 * 0.7;
+    if az > threshold {
+        if accel.z > 0.0 {
+            return SENS_ORIENT_FACE_UP;
+        }
+        return SENS_ORIENT_FACE_DOWN;
+    }
+    if ay > threshold {
+        if accel.y > 0.0 {
+            return SENS_ORIENT_PORTRAIT;
+        }
+        return SENS_ORIENT_PORTRAIT_REVERSE;
+    }
+    if ax > threshold {
+        if accel.x > 0.0 {
+            return SENS_ORIENT_LANDSCAPE_RIGHT;
+        }
+        return SENS_ORIENT_LANDSCAPE_LEFT;
+    }
+    return 0;
+}
+// Screen-rotation decision with hysteresis: rotate only when
+// the new orientation is held and differs, never to face
+// up/down (flat devices keep the last rotation).
+fn sens_screen_rotation_decision(current_deg: Int,
+                                 orientation: Int,
+                                 held_ms: Int) -> Int {
+    if held_ms < 300 {
+        return current_deg;
+    }
+    if orientation == SENS_ORIENT_PORTRAIT {
+        return 0;
+    }
+    if orientation == SENS_ORIENT_LANDSCAPE_LEFT {
+        return 90;
+    }
+    if orientation == SENS_ORIENT_PORTRAIT_REVERSE {
+        return 180;
+    }
+    if orientation == SENS_ORIENT_LANDSCAPE_RIGHT {
+        return 270;
+    }
+    return current_deg;
+}
+
+// ---- more filters: high-pass, Kalman, biquad, gravity ----
+struct SensHighPass {
+    alpha_milli: Int,
+    prev_in_x: Float,
+    prev_in_y: Float,
+    prev_in_z: Float,
+    out_x: Float,
+    out_y: Float,
+    out_z: Float,
+    initialized: Bool
+}
+fn sens_highpass_new(alpha_milli: Int) -> SensHighPass {
+    var alpha = alpha_milli;
+    if alpha < 0 { alpha = 0; }
+    if alpha > 1000 { alpha = 1000; }
+    return SensHighPass {
+        alpha_milli: alpha, prev_in_x: 0.0, prev_in_y: 0.0,
+        prev_in_z: 0.0, out_x: 0.0, out_y: 0.0, out_z: 0.0,
+        initialized: false
+    };
+}
+// y = alpha * (y_prev + x - x_prev): removes gravity/DC,
+// keeps motion. First sample outputs zero (no DC invented).
+fn sens_highpass_apply(f: &mut SensHighPass,
+                       r: &SensReading) -> SensReading {
+    if sens_is_nan(r.x) || sens_is_nan(r.y) || sens_is_nan(r.z) {
+        return sens_reading_new(r.kind, r.x, r.y, r.z, r.time_ms,
+                                r.accuracy);
+    }
+    if !f.initialized {
+        f.prev_in_x = r.x;
+        f.prev_in_y = r.y;
+        f.prev_in_z = r.z;
+        f.initialized = true;
+        return sens_reading_new(r.kind, 0.0, 0.0, 0.0,
+                                r.time_ms, r.accuracy);
+    }
+    let alpha = toFloat(f.alpha_milli) / 1000.0;
+    f.out_x = alpha * (f.out_x + r.x - f.prev_in_x);
+    f.out_y = alpha * (f.out_y + r.y - f.prev_in_y);
+    f.out_z = alpha * (f.out_z + r.z - f.prev_in_z);
+    f.prev_in_x = r.x;
+    f.prev_in_y = r.y;
+    f.prev_in_z = r.z;
+    return sens_reading_new(r.kind, f.out_x, f.out_y, f.out_z,
+                            r.time_ms, r.accuracy);
+}
+// 1-D Kalman filter for a scalar stream (barometer, light):
+// process noise q, measurement noise r, both milli-units.
+struct SensKalman {
+    estimate: Float,
+    variance: Float,
+    process_noise_milli: Int,
+    measurement_noise_milli: Int,
+    initialized: Bool
+}
+fn sens_kalman_new(process_noise_milli: Int,
+                   measurement_noise_milli: Int) -> SensKalman {
+    var q = process_noise_milli;
+    var r = measurement_noise_milli;
+    if q < 0 { q = 0; }
+    if r <= 0 { r = 1; }
+    return SensKalman { estimate: 0.0, variance: 1.0,
+                        process_noise_milli: q,
+                        measurement_noise_milli: r,
+                        initialized: false };
+}
+fn sens_kalman_update(k: &mut SensKalman,
+                      measurement: Float) -> Float {
+    if sens_is_nan(measurement) || sens_is_inf(measurement) {
+        return k.estimate;
+    }
+    if !k.initialized {
+        k.estimate = measurement;
+        k.initialized = true;
+        return k.estimate;
+    }
+    let q = toFloat(k.process_noise_milli) / 1000.0;
+    let r = toFloat(k.measurement_noise_milli) / 1000.0;
+    k.variance = k.variance + q;
+    let gain = k.variance / (k.variance + r);
+    k.estimate = k.estimate + gain * (measurement - k.estimate);
+    k.variance = (1.0 - gain) * k.variance;
+    return k.estimate;
+}
+// RBJ biquad low-pass (Butterworth Q=1/sqrt2 default shape),
+// coefficients computed from sample rate and cutoff.
+struct SensBiquad {
+    b0: Float,
+    b1: Float,
+    b2: Float,
+    a1: Float,
+    a2: Float,
+    x1: Float,
+    x2: Float,
+    y1: Float,
+    y2: Float,
+    valid: Bool
+}
+fn sens_biquad_lowpass_new(sample_rate_hz: Float,
+                           cutoff_hz: Float) -> SensBiquad {
+    var result = SensBiquad {
+        b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+        x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0, valid: false
+    };
+    if sens_is_nan(sample_rate_hz) || sens_is_nan(cutoff_hz)
+        || sample_rate_hz <= 0.0 || cutoff_hz <= 0.0
+        || cutoff_hz >= sample_rate_hz / 2.0 {
+        return result;
+    }
+    let w0 = 2.0 * SENS_PI * cutoff_hz / sample_rate_hz;
+    let cos_w0 = sens_cos(w0);
+    let alpha = sens_sin(w0) / (2.0 * 0.7071067811865476);
+    let a0 = 1.0 + alpha;
+    result.b0 = (1.0 - cos_w0) / 2.0 / a0;
+    result.b1 = (1.0 - cos_w0) / a0;
+    result.b2 = result.b0;
+    result.a1 = 0.0 - 2.0 * cos_w0 / a0;
+    result.a2 = (1.0 - alpha) / a0;
+    result.valid = true;
+    return result;
+}
+fn sens_biquad_apply(f: &mut SensBiquad,
+                     value: Float) -> Float {
+    if !f.valid || sens_is_nan(value) {
+        return value;
+    }
+    let out = f.b0 * value + f.b1 * f.x1 + f.b2 * f.x2
+        - f.a1 * f.y1 - f.a2 * f.y2;
+    f.x2 = f.x1;
+    f.x1 = value;
+    f.y2 = f.y1;
+    f.y1 = out;
+    return out;
+}
+// Gravity separation: low-pass tracks gravity, linear
+// acceleration is the remainder (TYPE_GRAVITY /
+// TYPE_LINEAR_ACCELERATION from one accelerometer).
+struct SensGravitySeparator {
+    gravity: SensLowPass
+}
+fn sens_gravity_separator_new(
+    alpha_milli: Int) -> SensGravitySeparator {
+    return SensGravitySeparator {
+        gravity: sens_lowpass_new(alpha_milli)
+    };
+}
+fn sens_gravity_estimate(s: &mut SensGravitySeparator,
+                         r: &SensReading) -> SensReading {
+    let g = sens_lowpass_apply(&mut s.gravity, r);
+    return sens_reading_new(SENS_TYPE_GRAVITY, g.x, g.y, g.z,
+                            r.time_ms, r.accuracy);
+}
+fn sens_linear_acceleration(s: &mut SensGravitySeparator,
+                            r: &SensReading) -> SensReading {
+    let g = sens_lowpass_apply(&mut s.gravity, r);
+    return sens_reading_new(SENS_TYPE_LINEAR_ACCEL,
+                            r.x - g.x, r.y - g.y, r.z - g.z,
+                            r.time_ms, r.accuracy);
+}
+// Median window filter over a scalar stream.
+struct SensMedianWindow {
+    window: Int,
+    values: List<Float>
+}
+fn sens_median_window_new(window: Int) -> SensMedianWindow {
+    var w = window;
+    if w < 1 { w = 1; }
+    if w > 31 { w = 31; }
+    if w % 2 == 0 { w = w + 1; }
+    return SensMedianWindow { window: w, values: [] };
+}
+fn sens_median_window_apply(f: &mut SensMedianWindow,
+                            value: Float) -> Float {
+    if sens_is_nan(value) {
+        return value;
+    }
+    f.values.push(value);
+    while f.values.len() > f.window {
+        f.values.remove(0);
+    }
+    return sens_median_of(&f.values);
+}
+
+// ---- environment + health interpretation ----
+// Dew point (Magnus formula), degrees C.
+fn sens_dew_point_c(temperature_c: Float,
+                    humidity_percent: Float) -> Float {
+    if sens_is_nan(temperature_c) || sens_is_nan(humidity_percent)
+        || humidity_percent <= 0.0 || humidity_percent > 100.0 {
+        return 0.0 / 0.0;
+    }
+    let a = 17.27;
+    let b = 237.7;
+    let alpha = sens_ln(humidity_percent / 100.0)
+        + a * temperature_c / (b + temperature_c);
+    return b * alpha / (a - alpha);
+}
+// Absolute humidity, g/m^3.
+fn sens_absolute_humidity_g_m3(temperature_c: Float,
+                               humidity_percent: Float) -> Float {
+    if sens_is_nan(temperature_c) || sens_is_nan(humidity_percent)
+        || humidity_percent < 0.0 || humidity_percent > 100.0 {
+        return 0.0 / 0.0;
+    }
+    let saturation = 6.112
+        * sens_exp(17.67 * temperature_c
+            / (temperature_c + 243.5));
+    let vapour = humidity_percent / 100.0 * saturation;
+    return 216.7 * vapour / (temperature_c + 273.15);
+}
+// Pressure trend: slope hPa/hour from first/last samples and
+// a rising/steady/falling class (weather tendency).
+const SENS_PRESSURE_FALLING: Int = 1;
+const SENS_PRESSURE_STEADY: Int = 2;
+const SENS_PRESSURE_RISING: Int = 3;
+fn sens_pressure_trend_hpa_per_hour(
+    first_hpa: Float, last_hpa: Float,
+    elapsed_ms: Int) -> Float {
+    if elapsed_ms <= 0 || sens_is_nan(first_hpa)
+        || sens_is_nan(last_hpa) {
+        return 0.0 / 0.0;
+    }
+    return (last_hpa - first_hpa) * 3600000.0
+        / toFloat(elapsed_ms);
+}
+fn sens_pressure_trend_class(
+    slope_hpa_per_hour: Float) -> Int {
+    if sens_is_nan(slope_hpa_per_hour) {
+        return 0;
+    }
+    if slope_hpa_per_hour > 0.5 {
+        return SENS_PRESSURE_RISING;
+    }
+    if slope_hpa_per_hour < 0.0 - 0.5 {
+        return SENS_PRESSURE_FALLING;
+    }
+    return SENS_PRESSURE_STEADY;
+}
+// Screen brightness recommendation from ambient lux: log
+// curve, 5% floor in darkness to 100% in sunlight (milli).
+fn sens_brightness_for_lux_milli(lux: Float) -> Int {
+    if sens_is_nan(lux) || lux < 0.0 {
+        return 0 - 1;
+    }
+    if lux < 1.0 {
+        return 50;
+    }
+    // log10(lux) mapped: 1 lux -> 100, 10000 lux -> 1000.
+    let log10_lux = sens_ln(lux) / sens_ln(10.0);
+    var milli = 100 + toInt(log10_lux * 225.0);
+    if milli < 50 {
+        milli = 50;
+    }
+    if milli > 1000 {
+        milli = 1000;
+    }
+    return milli;
+}
+// Proximity with hysteresis: near below near_cm, far above
+// far_cm, unchanged between (no flicker at the boundary).
+struct SensProximityState {
+    near: Bool,
+    changes: Int
+}
+fn sens_proximity_new() -> SensProximityState {
+    return SensProximityState { near: false, changes: 0 };
+}
+fn sens_proximity_update(s: &mut SensProximityState,
+                         distance_cm: Float, near_cm: Float,
+                         far_cm: Float) -> Bool {
+    if sens_is_nan(distance_cm) || near_cm < 0.0
+        || far_cm <= near_cm {
+        return s.near;
+    }
+    var next = s.near;
+    if distance_cm < near_cm {
+        next = true;
+    } else if distance_cm > far_cm {
+        next = false;
+    }
+    if next != s.near {
+        s.near = next;
+        s.changes = s.changes + 1;
+    }
+    return s.near;
+}
+// Heart-rate zones by percent of max (220-age estimate or a
+// measured max the caller supplies). Zone 0 = below zone 1.
+fn sens_heart_rate_zone(bpm: Float, max_bpm: Float) -> Int {
+    if sens_is_nan(bpm) || sens_is_nan(max_bpm)
+        || max_bpm <= 0.0 || bpm < 0.0 {
+        return 0 - 1;
+    }
+    let fraction = bpm / max_bpm;
+    if fraction < 0.5 { return 0; }
+    if fraction < 0.6 { return 1; }
+    if fraction < 0.7 { return 2; }
+    if fraction < 0.8 { return 3; }
+    if fraction < 0.9 { return 4; }
+    return 5;
+}
+fn sens_max_heart_rate_estimate(age_years: Int) -> Int {
+    if age_years < 5 || age_years > 100 {
+        return 0 - 1;
+    }
+    return 220 - age_years;
+}
+// HRV from RR intervals (ms): RMSSD and SDNN, the standard
+// time-domain measures. NaN for fewer than 2 intervals.
+fn sens_hrv_rmssd_ms(rr_ms: &List<Float>) -> Float {
+    if rr_ms.len() < 2 {
+        return 0.0 / 0.0;
+    }
+    var sum_sq: Float = 0.0;
+    var i = 1;
+    while i < rr_ms.len() {
+        if sens_is_nan(rr_ms[i]) || rr_ms[i] <= 0.0 {
+            return 0.0 / 0.0;
+        }
+        let diff = rr_ms[i] - rr_ms[i - 1];
+        sum_sq = sum_sq + diff * diff;
+        i = i + 1;
+    }
+    return sens_sqrt(sum_sq / toFloat(rr_ms.len() - 1));
+}
+fn sens_hrv_sdnn_ms(rr_ms: &List<Float>) -> Float {
+    if rr_ms.len() < 2 {
+        return 0.0 / 0.0;
+    }
+    var sum: Float = 0.0;
+    var i = 0;
+    while i < rr_ms.len() {
+        if sens_is_nan(rr_ms[i]) || rr_ms[i] <= 0.0 {
+            return 0.0 / 0.0;
+        }
+        sum = sum + rr_ms[i];
+        i = i + 1;
+    }
+    let mean = sum / toFloat(rr_ms.len());
+    var sum_sq: Float = 0.0;
+    i = 0;
+    while i < rr_ms.len() {
+        let diff = rr_ms[i] - mean;
+        sum_sq = sum_sq + diff * diff;
+        i = i + 1;
+    }
+    return sens_sqrt(sum_sq / toFloat(rr_ms.len()));
+}
+
+// ---- stream statistics (Welford) + subscription manager ----
+struct SensStats {
+    count: Int,
+    mean: Float,
+    m2: Float,
+    min_value: Float,
+    max_value: Float
+}
+fn sens_stats_new() -> SensStats {
+    return SensStats { count: 0, mean: 0.0, m2: 0.0,
+                       min_value: 0.0, max_value: 0.0 };
+}
+fn sens_stats_add(s: &mut SensStats, value: Float) -> Unit {
+    if sens_is_nan(value) || sens_is_inf(value) {
+        return;
+    }
+    s.count = s.count + 1;
+    if s.count == 1 {
+        s.min_value = value;
+        s.max_value = value;
+    } else {
+        if value < s.min_value {
+            s.min_value = value;
+        }
+        if value > s.max_value {
+            s.max_value = value;
+        }
+    }
+    let delta = value - s.mean;
+    s.mean = s.mean + delta / toFloat(s.count);
+    let delta2 = value - s.mean;
+    s.m2 = s.m2 + delta * delta2;
+}
+fn sens_stats_variance(s: &SensStats) -> Float {
+    if s.count == 0 {
+        return 0.0 / 0.0;
+    }
+    return s.m2 / toFloat(s.count);
+}
+fn sens_stats_stddev(s: &SensStats) -> Float {
+    return sens_sqrt(sens_stats_variance(s));
+}
+// Several subscriptions at once: total estimated power and a
+// single pause/resume for lifecycle transitions.
+struct SensManager {
+    subscriptions: List<SensSubscription>
+}
+fn sens_manager_new() -> SensManager {
+    return SensManager { subscriptions: [] };
+}
+fn sens_manager_add(m: &mut SensManager,
+                    sub: SensSubscription) -> Int {
+    if !sub.active {
+        return SENS_INVALID;
+    }
+    var i = 0;
+    while i < m.subscriptions.len() {
+        if m.subscriptions[i].kind == sub.kind
+            && m.subscriptions[i].active {
+            return SENS_INVALID;
+        }
+        i = i + 1;
+    }
+    m.subscriptions.push(sub);
+    return SENS_OK;
+}
+fn sens_manager_active_count(m: &SensManager) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < m.subscriptions.len() {
+        if m.subscriptions[i].active {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Pause every non-wake-up stream for background; returns how
+// many were paused. Wake-up kinds keep running per
+// sens_background_decision.
+fn sens_manager_pause_background(m: &mut SensManager) -> Int {
+    var paused = 0;
+    var i = 0;
+    while i < m.subscriptions.len() {
+        if m.subscriptions[i].active
+            && sens_background_decision(
+                m.subscriptions[i].kind, false, true)
+                != SENS_OK {
+            m.subscriptions[i].active = false;
+            paused = paused + 1;
+        }
+        i = i + 1;
+    }
+    return paused;
+}
+fn sens_manager_total_power_ma_milli(
+    m: &SensManager, reg: &SensRegistry) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < m.subscriptions.len() {
+        if m.subscriptions[i].active {
+            let at = sens_find(reg, m.subscriptions[i].kind);
+            if at >= 0 {
+                total = total + sens_power_estimate_ma_milli(
+                    &reg.sensors[at],
+                    m.subscriptions[i].period_ms);
+            }
+        }
+        i = i + 1;
+    }
+    return total;
 }

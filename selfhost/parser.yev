@@ -8140,7 +8140,15 @@ fn mt_pattern_range(m: &mut Meta, toks: &List<MTok>, i: Int,
 fn mt_fstring(m: &mut Meta, tok: MTok,
               out: &mut List<MTok>, env: &mut MEnv) -> Unit {
     let raw: String = dup(&tok.text);
-    if !meta_contains(&raw, &"!(") {
+    // Holes must also be processed when hygiene renaming is
+    // active: locals are renamed in the expanded source, so
+    // an unrenamed hole would name a variable that no longer
+    // exists (this broke every f-string in a file with an
+    // import, including compiler.yev itself once it imported
+    // std/https.yev).
+    if !meta_contains(&raw, &"!(")
+        && env.ren_old.len() == 0
+        && env.names.len() == 0 {
         out.push(mt_clone(&tok));
         return;
     }

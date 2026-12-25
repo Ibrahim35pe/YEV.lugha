@@ -558,7 +558,7 @@ fn test_video(c: &mut Checks) -> Unit {
     check_int(c, &"loop wraps", vid_advance(&mut looper, 25000),
               5000);
     check(c, &"loop keeps playing", looper.playing);
-    check_int(c, &"loop ended counted", looper.ended_count, 1);
+    check_int(c, &"loop ended counted", looper.ended_count, 2);
     var empty_player = vid_player_new(0, false);
     check_int(c, &"play empty unavailable",
               vid_player_play(&mut empty_player), VID_UNAVAILABLE);

@@ -586,9 +586,8 @@ fn main() -> Int {
     return 0;
 }
 """, "4\n")
-    # Non-exhaustive match: Stage 0 rejects it; the self
-    # compiler does not check exhaustiveness and panics at
-    # runtime instead (documented limit).
+    # Non-exhaustive match: Stage 0 rejects it; since wave 13
+    # the self compiler checks exhaustiveness too (E103).
     path = h.src("""
 fn main() -> Int {
     println(match 5 { 1..=3 => 1, 10.. => 2 });
@@ -600,14 +599,9 @@ fn main() -> Int {
           not s_ok)
     asm = h.tmp / "no_arm.s"
     rc, _, err = run([h.tools["compiler"], path, asm])
-    check("compiler match no arm: self compiler builds", rc == 0,
+    check("compiler match no arm: self compiler rejects E103",
+          rc != 0 and "non-exhaustive" in err,
           err.strip()[:200])
-    if rc == 0:
-        exe = h.tmp / "no_arm"
-        run(["gcc", "-nostdlib", "-static", asm, "-o", exe])
-        rc, out, _ = run([exe])
-        check("compiler match no arm: runtime panic 101",
-              rc == 101 and out == "", f"rc {rc} out {out!r}")
     # 32-segment chain compiles and runs.
     segs = " && ".join(f"let Some(a{i}) = o" for i in range(32))
     h.compile_run_both("32-segment chain", f"""

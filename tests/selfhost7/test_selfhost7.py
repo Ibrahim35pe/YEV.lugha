@@ -9,10 +9,10 @@ parser. Invalid programs: rejected by Stage 0, self checker
 async/actors/lazy generators/CancelToken/Float/const values/
 composite contains subset-reject clearly in the compiler
 while Stage 0 accepts (the self checker also subset-rejects
-async). Named gaps are asserted as such: ownership and
-exhaustiveness are checker territory, so the self compiler
-alone accepts a moved Box<String>, a non-exhaustive match
-and an abstractly invalid never-instantiated impl method
+async). Named gaps are asserted as such: ownership is checker
+territory, so the self compiler alone accepts a moved
+Box<String> and an abstractly invalid never-instantiated
+impl method
 while Stage 0 and the self checker reject them; the self
 checker's gradual limits (no expected-type propagation) let
 uninferable construction pass it while Stage 0 and the self
@@ -594,6 +594,14 @@ fn main() -> Int {
 ]
 
 INVALID = [
+    ("non-exhaustive-match", """
+enum Wrap<T> { Empty, Full(T) }
+fn main() -> Int {
+    let w: Wrap<Int> = Wrap::Full(9);
+    match w { Full(v) => println(v) };
+    return 0;
+}
+""", "E103"),
     ("bound-on-struct", """
 trait Show { fn show(self: &Self) -> String; }
 struct Box<T: Show> { value: T }
@@ -790,14 +798,6 @@ fn main() -> Int {
     let c: Box<String> = b;
     println(b.value);
     println(c.value);
-    return 0;
-}
-"""),
-    ("non-exhaustive-match", """
-enum Wrap<T> { Empty, Full(T) }
-fn main() -> Int {
-    let w: Wrap<Int> = Wrap::Full(9);
-    match w { Full(v) => println(v) };
     return 0;
 }
 """),

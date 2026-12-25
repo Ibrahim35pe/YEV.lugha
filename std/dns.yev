@@ -2141,8 +2141,17 @@ fn dns_parse_raw_section(msg: &String, offset: Int,
         }
         // Same strictness as the presentation parser: a record
         // whose RDATA is malformed for its type is an error,
-        // never silently carried.
-        let formatted = dns_format_rdata(msg, rtype, pos, rdlen);
+        // never silently carried. Empty RDATA is the one
+        // exception: DNS UPDATE prerequisites and RRset
+        // deletions carry rdlen 0 for any type (RFC 2136).
+        var formatted = dns_format_rdata(msg, rtype, pos,
+            rdlen);
+        if rdlen == 0 {
+            formatted = DnsNameResult {
+                ok: true, name: "", next_offset: pos,
+                error: ""
+            };
+        }
         if !formatted.ok {
             return DnsRawSection {
                 ok: false,
@@ -2150,8 +2159,14 @@ fn dns_parse_raw_section(msg: &String, offset: Int,
                 records: [], next_offset: pos
             };
         }
-        let canonical = dns_canonical_rdata(msg, rtype, pos,
+        var canonical = dns_canonical_rdata(msg, rtype, pos,
                                             rdlen, true);
+        if rdlen == 0 {
+            canonical = DnsNameResult {
+                ok: true, name: "", next_offset: pos,
+                error: ""
+            };
+        }
         if !canonical.ok {
             return DnsRawSection {
                 ok: false,
@@ -8329,4 +8344,1232 @@ fn dns_serve_once_udp(port: Int,
     dns_rt_udp_close(fd);
     return served;
 }
+// ---- Wave 13: DoQ transport, mDNS multicast operation,
+// IXFR and DNS UPDATE ----
+// Imported here, inside the runtime section, so the
+// pre-merge stripped build of this unit (which has no UDP
+// runtime) does not need the QUIC unit either.
+import "quic.yev";
+
+
+// DNS over QUIC transport (RFC 9250 over std/quic.yev).
+// The wave-12 message layer above (framing, ID 0, padding,
+// validation) now runs over a real QUIC connection: ALPN
+// "doq" is mandatory, certificate verification is mandatory
+// (caller-supplied trust anchors, hostname checked), each
+// query uses its own client-initiated bidirectional stream
+// and the client closes its sending side after the query,
+// exactly as RFC 9250 section 4.2 requires.
+
+struct DnsDoqClient {
+    conn: QuicConn
+}
+fn dns_doq_connect(host: &String, port: Int,
+        server_name: &String, ca_pem: &String,
+        timeout_ms: Int) -> Result<DnsDoqClient, String> {
+    var config = quic_client_config(ca_pem, &"doq");
+    config.timeout_ms = timeout_ms;
+    match quic_client_connect(host, port, server_name,
+            &config) {
+        Ok(conn) => {
+            return Result::Ok(DnsDoqClient { conn: conn });
+        },
+        Err(problem) => {
+            return Result::Err(problem);
+        }
+    };
+    return Result::Err("unreachable");
+}
+fn dns_doq_close(client: &mut DnsDoqClient) -> Unit {
+    quic_close(&mut client.conn, 0, &"");
+}
+// One query on its own stream. pad_to > 0 pads the query
+// (RFC 9250 4.3; 128 is the usual target).
+fn dns_doq_query(client: &mut DnsDoqClient, name: &String,
+        qtype: Int, do_bit: Bool, pad_to: Int,
+        timeout_ms: Int) -> DnsRawMessage {
+    let framed = dns_doq_build_query(name, qtype, do_bit,
+        pad_to);
+    if framed.len() == 0 {
+        return dns_raw_message_error(&"invalid DoQ query");
+    }
+    let stream = quic_stream_open(&mut client.conn, true);
+    if stream < 0 {
+        return dns_raw_message_error(
+            &"cannot open DoQ stream (peer stream limit?)");
+    }
+    if !quic_stream_send(&mut client.conn, stream, &framed,
+            true, timeout_ms) {
+        let problem = "DoQ stream send failed: "
+            + quic_conn_error(&client.conn);
+        return dns_raw_message_error(&problem);
+    }
+    var received = "";
+    let deadline = time_ms() + timeout_ms;
+    var fin = false;
+    while !fin && time_ms() < deadline {
+        let remaining = deadline - time_ms();
+        let read = quic_stream_recv(&mut client.conn,
+            stream, remaining);
+        if read.error.len() > 0 {
+            let problem = "DoQ stream receive failed: "
+                + read.error;
+            return dns_raw_message_error(&problem);
+        }
+        if read.reset {
+            let problem = "DoQ stream reset by server, code "
+                + to_string(read.error_code) + " ("
+                + dns_doq_error_name(read.error_code) + ")";
+            return dns_raw_message_error(&problem);
+        }
+        received += dns_copy_str(&read.data);
+        fin = read.fin;
+        let decoded = dns_doq_decode_stream(&received);
+        if !decoded.ok {
+            return dns_raw_message_error(&decoded.error);
+        }
+        if decoded.messages.len() > 0 {
+            let query = received.slice(2,
+                2 + dns_read_u16(&received, 0));
+            let problem = dns_doq_validate_response(
+                &dns_doq_unframe(&framed),
+                &decoded.messages[0]);
+            if problem.len() > 0 {
+                return dns_raw_message_error(&problem);
+            }
+            return dns_parse_message_raw(
+                &decoded.messages[0]);
+        }
+    }
+    return dns_raw_message_error(&"DoQ query timed out");
+}
+fn dns_doq_unframe(framed: &String) -> String {
+    if framed.len() < 2 {
+        return "";
+    }
+    return framed.slice(2, framed.len());
+}
+fn dns_doq_query_once(host: &String, port: Int,
+        server_name: &String, ca_pem: &String,
+        name: &String, qtype: Int, timeout_ms: Int)
+        -> DnsRawMessage {
+    var client = match dns_doq_connect(host, port,
+            server_name, ca_pem, timeout_ms) {
+        Ok(connected) => connected,
+        Err(problem) => {
+            return dns_raw_message_error(&problem);
+        }
+    };
+    let result = dns_doq_query(&mut client, name, qtype,
+        false, 128, timeout_ms);
+    dns_doq_close(&mut client);
+    return result;
+}
+// Answer a query from a fixed record set (shared by the
+// DoQ server and tests): matching name+type (or ANY) in
+// answers, other records for the name in additionals,
+// NXDOMAIN when the name is absent entirely, NODATA
+// (empty answer) when the name exists without the type.
+fn dns_answer_from_records(query: &String,
+        records: &List<DnsRawRecord>) -> String {
+    let parsed = dns_parse_message_raw(query);
+    if !parsed.ok || parsed.is_response {
+        return "";
+    }
+    var answers: List<DnsRawRecord> = [];
+    var additionals: List<DnsRawRecord> = [];
+    var name_exists = false;
+    var i = 0;
+    while i < records.len() {
+        if &records[i].name_wire
+            == &parsed.question_name_wire {
+            name_exists = true;
+            if parsed.question_type == DNS_TYPE_ANY
+                || records[i].rtype
+                    == parsed.question_type {
+                answers.push(dns_clone_raw_record(
+                    &records[i]));
+            } else {
+                additionals.push(dns_clone_raw_record(
+                    &records[i]));
+            }
+        }
+        i = i + 1;
+    }
+    var authorities: List<DnsRawRecord> = [];
+    let rcode = if name_exists { 0 } else { 3 };
+    return dns_build_response(query, rcode, true, false,
+        &answers, &authorities, &additionals, 0);
+}
+struct DnsDoqServeResult {
+    ok: Bool,
+    error: String,
+    queries: Int
+}
+// Serve DoQ queries from a record set: accept one QUIC
+// connection on port, answer up to max_queries streams,
+// then close. ALPN "doq" is required of the client.
+fn dns_doq_serve(port: Int, cert_chain_pem: &String,
+        private_key_pem: &String,
+        records: &List<DnsRawRecord>, max_queries: Int,
+        timeout_ms: Int) -> DnsDoqServeResult {
+    var config = quic_server_config(cert_chain_pem,
+        private_key_pem, &"doq");
+    config.timeout_ms = timeout_ms;
+    var conn = match quic_server_accept(port, &config) {
+        Ok(accepted) => accepted,
+        Err(problem) => {
+            return DnsDoqServeResult {
+                ok: false, error: problem, queries: 0
+            };
+        }
+    };
+    var queries = 0;
+    let deadline = time_ms() + timeout_ms;
+    while queries < max_queries && time_ms() < deadline
+        && quic_is_established(&conn) {
+        let stream = quic_accept_stream(&mut conn, 200);
+        if stream < 0 {
+            continue;
+        }
+        var received = "";
+        var fin = false;
+        while !fin && time_ms() < deadline {
+            let read = quic_stream_recv(&mut conn, stream,
+                1000);
+            if read.error.len() > 0 || read.reset {
+                fin = true;
+            } else {
+                received += dns_copy_str(&read.data);
+                fin = read.fin;
+            }
+        }
+        let decoded = dns_doq_decode_stream(&received);
+        if !decoded.ok || decoded.messages.len() == 0 {
+            quic_stream_reset(&mut conn, stream, 2);
+            continue;
+        }
+        var answered = 0;
+        while answered < decoded.messages.len() {
+            let response = dns_answer_from_records(
+                &decoded.messages[answered], records);
+            if response.len() == 0 {
+                quic_stream_reset(&mut conn, stream, 2);
+            } else {
+                let framed = dns_doq_encode(&response);
+                let last = answered
+                    == decoded.messages.len() - 1;
+                quic_stream_send(&mut conn, stream, &framed,
+                    last, 5000);
+            }
+            answered = answered + 1;
+            queries = queries + 1;
+        }
+    }
+    // Give the client a moment to read the final response
+    // and ACK before closing.
+    quic_pump_until(&mut conn, time_ms() + 300);
+    quic_close(&mut conn, 0, &"");
+    return DnsDoqServeResult {
+        ok: queries > 0,
+        error: if queries > 0 {
+            ""
+        } else {
+            "no DoQ queries served"
+        },
+        queries: queries
+    };
+}
+
+// mDNS multicast operation layer (RFC 6762/6763 over the
+// wave-12 UDP multicast socket options). Every operation
+// reports the OS error by name and number: in this
+// sandbox, group join/leave and TTL/loop options succeed
+// but explicit-address sendto is refused with EPERM, so
+// multicast sending fails here with that named error and
+// the querier falls back to unicast when a fallback server
+// is given. Nothing is faked: via says which path answered.
+
+struct DnsMdnsResult {
+    ok: Bool,
+    error: String,
+    errno: Int
+}
+fn dns_mdns_ok() -> DnsMdnsResult {
+    return DnsMdnsResult { ok: true, error: "", errno: 0 };
+}
+fn dns_mdns_failure(what: &String) -> DnsMdnsResult {
+    let errno = net_last_error();
+    return DnsMdnsResult {
+        ok: false,
+        error: what + " failed: "
+            + net_error_string(errno),
+        errno: errno
+    };
+}
+struct DnsMdnsSocket {
+    fd: Int,
+    ipv6: Bool,
+    error: String,
+    errno: Int
+}
+// Open a multicast socket bound to port (5353 for mDNS),
+// joined to 224.0.0.251 / ff02::fb, multicast TTL 255
+// (RFC 6762 11), loopback delivery on.
+fn dns_mdns_open_multicast(port: Int, ipv6: Bool)
+        -> DnsMdnsSocket {
+    var fd = 0 - 1;
+    if ipv6 {
+        fd = udp_bind_reuse_addr(&"::", port);
+    } else {
+        fd = udp_bind_reuse_addr(&"0.0.0.0", port);
+    }
+    if fd < 0 {
+        let failure = dns_mdns_failure(
+            &"multicast bind");
+        return DnsMdnsSocket {
+            fd: 0 - 1, ipv6: ipv6,
+            error: dns_copy_str(&failure.error),
+            errno: failure.errno
+        };
+    }
+    let group = if ipv6 {
+        dns_mdns_multicast_ipv6()
+    } else {
+        dns_mdns_multicast_ipv4()
+    };
+    if !udp_join_multicast(fd, &group) {
+        let failure = dns_mdns_failure(
+            &"multicast group join");
+        udp_close(fd);
+        return DnsMdnsSocket {
+            fd: 0 - 1, ipv6: ipv6,
+            error: dns_copy_str(&failure.error),
+            errno: failure.errno
+        };
+    }
+    udp_set_multicast_ttl(fd, 255);
+    udp_set_multicast_loop(fd, true);
+    return DnsMdnsSocket {
+        fd: fd, ipv6: ipv6, error: "", errno: 0
+    };
+}
+fn dns_mdns_close_multicast(socket: &DnsMdnsSocket)
+        -> Unit {
+    if socket.fd >= 0 {
+        let group = if socket.ipv6 {
+            dns_mdns_multicast_ipv6()
+        } else {
+            dns_mdns_multicast_ipv4()
+        };
+        udp_leave_multicast(socket.fd, &group);
+        udp_close(socket.fd);
+    }
+}
+fn dns_mdns_send_multicast(socket: &DnsMdnsSocket,
+        message: &String) -> DnsMdnsResult {
+    let group = if socket.ipv6 {
+        dns_mdns_multicast_ipv6()
+    } else {
+        dns_mdns_multicast_ipv4()
+    };
+    if udp_send_to(socket.fd, &group, DNS_MDNS_PORT,
+            message) {
+        return dns_mdns_ok();
+    }
+    return dns_mdns_failure(&"multicast send");
+}
+// Unicast reply to one querier. Explicit-address sendto
+// first; on EPERM, connected send then disconnect so the
+// socket can keep receiving multicast.
+fn dns_mdns_reply_unicast(fd: Int, host: &String,
+        port: Int, message: &String) -> DnsMdnsResult {
+    if udp_send_to(fd, host, port, message) {
+        return dns_mdns_ok();
+    }
+    let errno = net_last_error();
+    if errno == 1 && udp_connect(fd, host, port) {
+        let sent = udp_send(fd, message);
+        udp_disconnect(fd);
+        if sent {
+            return dns_mdns_ok();
+        }
+    }
+    return dns_mdns_failure(&"unicast reply");
+}
+struct DnsMdnsQueryResult {
+    message: DnsRawMessage,
+    via: String,
+    error: String,
+    errno: Int
+}
+// Query over multicast; when the multicast send is
+// refused by the environment and a fallback unicast
+// server is named, resolve through it instead and say so.
+fn dns_mdns_query_multicast(name: &String, qtype: Int,
+        timeout_ms: Int, fallback_server: &String,
+        fallback_port: Int) -> DnsMdnsQueryResult {
+    if !dns_mdns_is_local(name) {
+        return DnsMdnsQueryResult {
+            message: dns_raw_message_error(
+                &"not a .local name"),
+            via: "", error: "not a .local name", errno: 0
+        };
+    }
+    let query = dns_mdns_build_query(name, qtype, false);
+    if query.len() == 0 {
+        return DnsMdnsQueryResult {
+            message: dns_raw_message_error(
+                &"invalid mDNS query"),
+            via: "", error: "invalid mDNS query", errno: 0
+        };
+    }
+    let socket = dns_mdns_open_multicast(0, false);
+    if socket.fd < 0 {
+        if fallback_server.len() > 0 {
+            let message = dns_mdns_resolve_unicast(
+                fallback_server, fallback_port, name,
+                qtype, timeout_ms);
+            return DnsMdnsQueryResult {
+                message: message,
+                via: "unicast-fallback",
+                error: dns_copy_str(&socket.error),
+                errno: socket.errno
+            };
+        }
+        return DnsMdnsQueryResult {
+            message: dns_raw_message_error(&socket.error),
+            via: "", error: dns_copy_str(&socket.error),
+            errno: socket.errno
+        };
+    }
+    let sent = dns_mdns_send_multicast(&socket, &query);
+    if !sent.ok {
+        dns_mdns_close_multicast(&socket);
+        if fallback_server.len() > 0 {
+            let message = dns_mdns_resolve_unicast(
+                fallback_server, fallback_port, name,
+                qtype, timeout_ms);
+            return DnsMdnsQueryResult {
+                message: message,
+                via: "unicast-fallback",
+                error: dns_copy_str(&sent.error),
+                errno: sent.errno
+            };
+        }
+        return DnsMdnsQueryResult {
+            message: dns_raw_message_error(&sent.error),
+            via: "", error: dns_copy_str(&sent.error),
+            errno: sent.errno
+        };
+    }
+    let deadline = time_ms() + timeout_ms;
+    var result = dns_raw_message_error(&"mDNS timeout");
+    while time_ms() < deadline {
+        udp_set_timeout(socket.fd, 100);
+        let packet = udp_recv_from(socket.fd);
+        if packet.len() >= 12 {
+            let message = dns_parse_message_raw(&packet);
+            if message.ok && message.is_response
+                && message.id == 0 {
+                result = message;
+                break;
+            }
+        }
+    }
+    dns_mdns_close_multicast(&socket);
+    return DnsMdnsQueryResult {
+        message: result, via: "multicast", error: "",
+        errno: 0
+    };
+}
+// Announce records (or goodbye with TTL 0, RFC 6762 10.1)
+// to the multicast group.
+fn dns_mdns_announce(socket: &DnsMdnsSocket,
+        records: &List<DnsRawRecord>, goodbye: Bool)
+        -> DnsMdnsResult {
+    var announced: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < records.len() {
+        var record = dns_clone_raw_record(&records[i]);
+        if goodbye {
+            record.ttl = 0;
+        }
+        announced.push(record);
+        i = i + 1;
+    }
+    var additionals: List<DnsRawRecord> = [];
+    let message = dns_mdns_build_response(&announced,
+        &additionals);
+    if message.len() == 0 {
+        return DnsMdnsResult {
+            ok: false, error: "invalid announcement records",
+            errno: 0
+        };
+    }
+    return dns_mdns_send_multicast(socket, &message);
+}
+struct DnsMdnsServeStats {
+    ok: Bool,
+    error: String,
+    errno: Int,
+    queries: Int,
+    responses: Int,
+    send_failures: Int,
+    announce_error: String
+}
+// Run a multicast responder for duration_ms: announce on
+// entry, answer queries (multicast response, or unicast
+// when the QU bit is set or the querier used a legacy
+// source port), goodbye on exit. Send failures are
+// counted and named, never hidden.
+fn dns_mdns_serve_multicast(port: Int,
+        records: &List<DnsRawRecord>, duration_ms: Int)
+        -> DnsMdnsServeStats {
+    let socket = dns_mdns_open_multicast(port, false);
+    if socket.fd < 0 {
+        return DnsMdnsServeStats {
+            ok: false,
+            error: dns_copy_str(&socket.error),
+            errno: socket.errno, queries: 0, responses: 0,
+            send_failures: 0, announce_error: ""
+        };
+    }
+    var stats = DnsMdnsServeStats {
+        ok: true, error: "", errno: 0, queries: 0,
+        responses: 0, send_failures: 0, announce_error: ""
+    };
+    let announced = dns_mdns_announce(&socket, records,
+        false);
+    if !announced.ok {
+        stats.announce_error =
+            dns_copy_str(&announced.error);
+        stats.errno = announced.errno;
+        stats.send_failures = stats.send_failures + 1;
+    }
+    let deadline = time_ms() + duration_ms;
+    while time_ms() < deadline {
+        udp_set_timeout(socket.fd, 100);
+        let packet = udp_recv_from(socket.fd);
+        if packet.len() < 12 {
+            continue;
+        }
+        let peer_host = udp_peer_host(socket.fd);
+        let peer_port = udp_peer_port(socket.fd);
+        let parsed = dns_parse_message_raw(&packet);
+        if !parsed.ok || parsed.is_response {
+            continue;
+        }
+        stats.queries = stats.queries + 1;
+        let response = dns_mdns_answer_query(&packet,
+            records);
+        if response.len() == 0 {
+            continue;
+        }
+        // QU bit lives in the question class top bit.
+        var qu_bit = false;
+        let qd = dns_read_u16(&packet, 4);
+        if qd > 0 {
+            let name = dns_decode_labels(&packet, 12, true);
+            if name.ok
+                && name.next_offset + 4 <= packet.len() {
+                let qclass = dns_read_u16(&packet,
+                    name.next_offset + 2);
+                qu_bit = (qclass & 32768) != 0;
+            }
+        }
+        var sent = dns_mdns_ok();
+        if qu_bit || peer_port != DNS_MDNS_PORT {
+            sent = dns_mdns_reply_unicast(socket.fd,
+                &peer_host, peer_port, &response);
+        } else {
+            sent = dns_mdns_send_multicast(&socket,
+                &response);
+        }
+        if sent.ok {
+            stats.responses = stats.responses + 1;
+        } else {
+            stats.send_failures = stats.send_failures + 1;
+            stats.error = dns_copy_str(&sent.error);
+            stats.errno = sent.errno;
+        }
+    }
+    let goodbye = dns_mdns_announce(&socket, records, true);
+    if !goodbye.ok {
+        stats.send_failures = stats.send_failures + 1;
+    }
+    dns_mdns_close_multicast(&socket);
+    return stats;
+}
+// Browsing cache with TTL expiry and goodbye handling
+// (RFC 6762 10). Pure logic over parsed messages.
+struct DnsMdnsCacheEntry {
+    record: DnsRawRecord,
+    expires_ms: Int
+}
+struct DnsMdnsCache {
+    entries: List<DnsMdnsCacheEntry>
+}
+fn dns_mdns_cache_new() -> DnsMdnsCache {
+    return DnsMdnsCache { entries: [] };
+}
+fn dns_mdns_cache_add_message(cache: &mut DnsMdnsCache,
+        message: &DnsRawMessage, now_ms: Int) -> Unit {
+    var sections: List<List<DnsRawRecord>> = [];
+    sections.push(dns_clone_records(&message.answers));
+    sections.push(dns_clone_records(&message.additionals));
+    var s = 0;
+    while s < sections.len() {
+        var i = 0;
+        while i < sections[s].len() {
+            let record = dns_clone_raw_record(
+                &sections[s][i]);
+            // Remove any existing copy of this record.
+            var kept: List<DnsMdnsCacheEntry> = [];
+            var k = 0;
+            while k < cache.entries.len() {
+                let existing = dns_clone_raw_record(
+                    &cache.entries[k].record);
+                let same = &existing.name_wire
+                        == &record.name_wire
+                    && existing.rtype == record.rtype
+                    && &existing.rdata_canonical
+                        == &record.rdata_canonical;
+                if !same {
+                    kept.push(DnsMdnsCacheEntry {
+                        record: dns_clone_raw_record(
+                            &existing),
+                        expires_ms:
+                            cache.entries[k].expires_ms
+                    });
+                }
+                k = k + 1;
+            }
+            cache.entries = kept;
+            if record.ttl > 0 {
+                cache.entries.push(DnsMdnsCacheEntry {
+                    record: dns_clone_raw_record(&record),
+                    expires_ms: now_ms + record.ttl * 1000
+                });
+            }
+            i = i + 1;
+        }
+        s = s + 1;
+    }
+}
+fn dns_mdns_cache_lookup(cache: &DnsMdnsCache,
+        name: &String, qtype: Int, now_ms: Int)
+        -> List<DnsRawRecord> {
+    let wire = dns_canonical_wire(name);
+    var out: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < cache.entries.len() {
+        if cache.entries[i].expires_ms > now_ms
+            && &cache.entries[i].record.name_wire == &wire
+            && (qtype == DNS_TYPE_ANY
+                || cache.entries[i].record.rtype == qtype) {
+            out.push(dns_clone_raw_record(
+                &cache.entries[i].record));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn dns_mdns_cache_expire(cache: &mut DnsMdnsCache,
+        now_ms: Int) -> Int {
+    var kept: List<DnsMdnsCacheEntry> = [];
+    var removed = 0;
+    var i = 0;
+    while i < cache.entries.len() {
+        if cache.entries[i].expires_ms > now_ms {
+            kept.push(DnsMdnsCacheEntry {
+                record: dns_clone_raw_record(
+                    &cache.entries[i].record),
+                expires_ms: cache.entries[i].expires_ms
+            });
+        } else {
+            removed = removed + 1;
+        }
+        i = i + 1;
+    }
+    cache.entries = kept;
+    return removed;
+}
+// Conflict renaming (RFC 6762 9): "Printer" -> "Printer
+// (2)" -> "Printer (3)".
+fn dns_mdns_next_instance_name(instance: &String) -> String {
+    let length = instance.len();
+    if length > 4
+        && instance.byte_at(length - 1) == 41 {
+        var i = length - 2;
+        var number = 0;
+        var digits = 0;
+        var place = 1;
+        while i >= 0 {
+            let b = instance.byte_at(i);
+            if b >= 48 && b <= 57 {
+                number = number + (b - 48) * place;
+                place = place * 10;
+                digits = digits + 1;
+                i = i - 1;
+            } else {
+                break;
+            }
+        }
+        if digits > 0 && i >= 2
+            && instance.byte_at(i) == 40
+            && instance.byte_at(i - 1) == 32 {
+            return instance.slice(0, i - 1) + " ("
+                + to_string(number + 1) + ")";
+        }
+    }
+    return instance + " (2)";
+}
+// Probe decision: no conflict, we win the tie-break, or
+// rename and probe again.
+fn dns_mdns_probe_decision(ours: &List<DnsRawRecord>,
+        seen: &List<DnsRawRecord>) -> String {
+    var conflict = false;
+    var i = 0;
+    while i < ours.len() && !conflict {
+        var j = 0;
+        while j < seen.len() {
+            if &ours[i].name_wire == &seen[j].name_wire
+                && ours[i].rtype == seen[j].rtype
+                && &ours[i].rdata_canonical
+                    != &seen[j].rdata_canonical {
+                conflict = true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if !conflict {
+        return "no-conflict";
+    }
+    if dns_mdns_probe_wins(ours, seen) {
+        return "win";
+    }
+    return "rename";
+}
+
+// IXFR (RFC 1995) and DNS UPDATE (RFC 2136), the wave-11
+// DNS remainders closable here.
+
+fn dns_soa_rdata(mname: &String, rname: &String,
+        serial: Int) -> String {
+    let mname_wire = dns_encode_name(mname);
+    let rname_wire = dns_encode_name(rname);
+    if mname_wire.len() == 0 || rname_wire.len() == 0 {
+        return "";
+    }
+    return mname_wire + rname_wire
+        + dns_u16be((serial >> 16) & 65535)
+        + dns_u16be(serial & 65535)
+        + dns_u16be(0) + dns_u16be(7200)
+        + dns_u16be(0) + dns_u16be(3600)
+        + dns_u16be((1209600 >> 16) & 65535)
+        + dns_u16be(1209600 & 65535)
+        + dns_u16be(0) + dns_u16be(3600);
+}
+// Serial from a parsed SOA record, -1 when malformed.
+fn dns_soa_serial(record: &DnsRawRecord) -> Int {
+    if record.rtype != DNS_TYPE_SOA {
+        return 0 - 1;
+    }
+    let rdata = dns_copy_str(&record.rdata_canonical);
+    var at = 0;
+    var names = 0;
+    while names < 2 {
+        var done = false;
+        while !done {
+            if at >= rdata.len() {
+                return 0 - 1;
+            }
+            let label_len = rdata.byte_at(at);
+            at = at + 1;
+            if label_len == 0 {
+                done = true;
+            } else if label_len > 63 {
+                return 0 - 1;
+            } else {
+                at = at + label_len;
+            }
+        }
+        names = names + 1;
+    }
+    if at + 20 > rdata.len() {
+        return 0 - 1;
+    }
+    return (dns_read_u16(&rdata, at) << 16)
+        | dns_read_u16(&rdata, at + 2);
+}
+// IXFR query: zone question plus the client's current SOA
+// in the authority section (RFC 1995 3).
+fn dns_ixfr_build_query(id: Int, zone: &String,
+        serial: Int) -> String {
+    let rdata = dns_soa_rdata(zone, zone, serial);
+    if rdata.len() == 0 {
+        return "";
+    }
+    var answers: List<DnsRawRecord> = [];
+    var authorities: List<DnsRawRecord> = [
+        dns_make_record(zone, DNS_TYPE_SOA, 0, &rdata)
+    ];
+    var additionals: List<DnsRawRecord> = [];
+    return dns_build_message(id, 0, zone, DNS_TYPE_IXFR,
+        DNS_CLASS_IN, &answers, &authorities,
+        &additionals);
+}
+struct DnsIxfrResult {
+    ok: Bool,
+    error: String,
+    is_axfr: Bool,
+    up_to_date: Bool,
+    from_serial: Int,
+    to_serial: Int,
+    deleted: List<DnsRawRecord>,
+    added: List<DnsRawRecord>,
+    records: List<DnsRawRecord>
+}
+// Parse an IXFR response message sequence (RFC 1995 4):
+// either a single SOA (already up to date), an AXFR-style
+// full zone, or delta sequences bracketed by SOA records
+// with the new serial, each delta being
+// SOA(old) deleted... SOA(new) added...
+fn dns_ixfr_parse(messages: &List<String>)
+        -> DnsIxfrResult {
+    var all: List<DnsRawRecord> = [];
+    var m = 0;
+    while m < messages.len() {
+        let parsed = dns_parse_message_raw(&messages[m]);
+        if !parsed.ok {
+            return DnsIxfrResult {
+                ok: false, error: dns_copy_str(&parsed.error),
+                is_axfr: false, up_to_date: false,
+                from_serial: 0 - 1, to_serial: 0 - 1,
+                deleted: [], added: [], records: []
+            };
+        }
+        if parsed.rcode != 0 {
+            let problem = "IXFR refused: "
+                + dns_rcode_name(parsed.rcode);
+            return DnsIxfrResult {
+                ok: false, error: problem,
+                is_axfr: false, up_to_date: false,
+                from_serial: 0 - 1, to_serial: 0 - 1,
+                deleted: [], added: [], records: []
+            };
+        }
+        var i = 0;
+        while i < parsed.answers.len() {
+            all.push(dns_clone_raw_record(
+                &parsed.answers[i]));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    if all.len() == 0 || all[0].rtype != DNS_TYPE_SOA {
+        return DnsIxfrResult {
+            ok: false,
+            error: "IXFR response does not start with SOA",
+            is_axfr: false, up_to_date: false,
+            from_serial: 0 - 1, to_serial: 0 - 1,
+            deleted: [], added: [], records: []
+        };
+    }
+    let to_serial = dns_soa_serial(&all[0]);
+    if all.len() == 1 {
+        return DnsIxfrResult {
+            ok: true, error: "", is_axfr: false,
+            up_to_date: true, from_serial: to_serial,
+            to_serial: to_serial, deleted: [], added: [],
+            records: []
+        };
+    }
+    if all[1].rtype != DNS_TYPE_SOA {
+        // AXFR-style: SOA, zone records, SOA.
+        if all[all.len() - 1].rtype != DNS_TYPE_SOA {
+            return DnsIxfrResult {
+                ok: false,
+                error: "AXFR-style IXFR response lacks closing SOA",
+                is_axfr: true, up_to_date: false,
+                from_serial: 0 - 1, to_serial: to_serial,
+                deleted: [], added: [], records: []
+            };
+        }
+        return DnsIxfrResult {
+            ok: true, error: "", is_axfr: true,
+            up_to_date: false, from_serial: 0 - 1,
+            to_serial: to_serial, deleted: [], added: [],
+            records: dns_clone_records(&all)
+        };
+    }
+    var deleted: List<DnsRawRecord> = [];
+    var added: List<DnsRawRecord> = [];
+    var from_serial = dns_soa_serial(&all[1]);
+    var mode = 1;
+    var i = 2;
+    while i < all.len() {
+        if all[i].rtype == DNS_TYPE_SOA {
+            let serial = dns_soa_serial(&all[i]);
+            if mode == 1 && serial == to_serial {
+                mode = 2;
+            } else if mode == 2 && serial == to_serial
+                && i == all.len() - 1 {
+                mode = 3;
+            } else if mode == 2 {
+                // Next delta starts with its old SOA.
+                mode = 1;
+            } else {
+                return DnsIxfrResult {
+                    ok: false,
+                    error: "IXFR delta SOA sequence invalid",
+                    is_axfr: false, up_to_date: false,
+                    from_serial: from_serial,
+                    to_serial: to_serial,
+                    deleted: [], added: [], records: []
+                };
+            }
+        } else if mode == 1 {
+            deleted.push(dns_clone_raw_record(&all[i]));
+        } else if mode == 2 {
+            added.push(dns_clone_raw_record(&all[i]));
+        }
+        i = i + 1;
+    }
+    if mode != 3 {
+        return DnsIxfrResult {
+            ok: false,
+            error: "IXFR response lacks final SOA",
+            is_axfr: false, up_to_date: false,
+            from_serial: from_serial, to_serial: to_serial,
+            deleted: [], added: [], records: []
+        };
+    }
+    return DnsIxfrResult {
+        ok: true, error: "", is_axfr: false,
+        up_to_date: false, from_serial: from_serial,
+        to_serial: to_serial, deleted: deleted,
+        added: added, records: []
+    };
+}
+// IXFR over TCP (RFC 1995 2: TCP is the reliable choice;
+// a UDP IXFR may truncate into AXFR-over-TCP anyway).
+fn dns_ixfr(server: &String, port: Int, zone: &String,
+        serial: Int) -> DnsIxfrResult {
+    let id = dns_random_id();
+    let query = dns_ixfr_build_query(id, zone, serial);
+    if query.len() == 0 {
+        return DnsIxfrResult {
+            ok: false, error: "invalid zone name",
+            is_axfr: false, up_to_date: false,
+            from_serial: 0 - 1, to_serial: 0 - 1,
+            deleted: [], added: [], records: []
+        };
+    }
+    let fd: Int = tcp_connect(server, port);
+    if fd < 0 {
+        return DnsIxfrResult {
+            ok: false, error: "connect failed",
+            is_axfr: false, up_to_date: false,
+            from_serial: 0 - 1, to_serial: 0 - 1,
+            deleted: [], added: [], records: []
+        };
+    }
+    if !tcp_send(fd, &(dns_u16be(query.len()) + query)) {
+        tcp_close(fd);
+        return DnsIxfrResult {
+            ok: false, error: "send failed",
+            is_axfr: false, up_to_date: false,
+            from_serial: 0 - 1, to_serial: 0 - 1,
+            deleted: [], added: [], records: []
+        };
+    }
+    var messages: List<String> = [];
+    var buffer = "";
+    var soa_count = 0;
+    var done = false;
+    while !done {
+        if buffer.len() >= 2 {
+            let wanted = dns_read_u16(&buffer, 0);
+            if wanted < 12 || wanted > DNS_MAX_MESSAGE {
+                tcp_close(fd);
+                return DnsIxfrResult {
+                    ok: false,
+                    error: "implausible IXFR message length",
+                    is_axfr: false, up_to_date: false,
+                    from_serial: 0 - 1, to_serial: 0 - 1,
+                    deleted: [], added: [], records: []
+                };
+            }
+            if buffer.len() >= 2 + wanted {
+                let raw = buffer.slice(2, 2 + wanted);
+                buffer = buffer.slice(2 + wanted,
+                    buffer.len());
+                let parsed = dns_parse_message_raw(&raw);
+                if parsed.ok {
+                    var i = 0;
+                    while i < parsed.answers.len() {
+                        if parsed.answers[i].rtype
+                            == DNS_TYPE_SOA {
+                            soa_count = soa_count + 1;
+                        }
+                        i = i + 1;
+                    }
+                }
+                messages.push(raw);
+                if soa_count >= 2
+                    && parsed.answers.len() > 0
+                    && parsed.answers[parsed.answers.len() - 1]
+                        .rtype == DNS_TYPE_SOA {
+                    done = true;
+                }
+            } else {
+                let chunk: String = tcp_recv(fd);
+                if chunk.len() == 0 {
+                    done = true;
+                } else {
+                    buffer += chunk;
+                }
+            }
+        } else {
+            let chunk: String = tcp_recv(fd);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                buffer += chunk;
+            }
+        }
+    }
+    tcp_close(fd);
+    return dns_ixfr_parse(&messages);
+}
+
+// DNS UPDATE (RFC 2136): opcode 5, Zone / Prerequisite /
+// Update / Additional sections.
+const DNS_OPCODE_UPDATE: Int = 5;
+const DNS_UPDATE_ADD: Int = 0;
+const DNS_UPDATE_DELETE_RRSET: Int = 1;
+const DNS_UPDATE_DELETE_RR: Int = 2;
+const DNS_UPDATE_DELETE_ALL: Int = 3;
+struct DnsUpdateOp {
+    kind: Int,
+    name: String,
+    rtype: Int,
+    ttl: Int,
+    rdata: String
+}
+fn dns_update_record(name: &String, rtype: Int,
+        rclass: Int, ttl: Int, rdata: &String)
+        -> DnsRawRecord {
+    return DnsRawRecord {
+        name: dns_copy_str(name),
+        name_wire: dns_canonical_wire(name),
+        rtype: rtype, rclass: rclass, ttl: ttl,
+        rdata: dns_copy_str(rdata),
+        rdata_canonical: dns_copy_str(rdata)
+    };
+}
+// Prerequisite helpers (RFC 2136 2.4): RRset exists (value
+// independent), RRset does not exist, name in use / not in
+// use, and value-dependent RRset exists.
+fn dns_update_prereq_rrset_exists(name: &String,
+        rtype: Int) -> DnsRawRecord {
+    return dns_update_record(name, rtype, DNS_CLASS_ANY,
+        0, &"");
+}
+fn dns_update_prereq_rrset_absent(name: &String,
+        rtype: Int) -> DnsRawRecord {
+    return dns_update_record(name, rtype, DNS_CLASS_NONE,
+        0, &"");
+}
+fn dns_update_prereq_name_in_use(name: &String)
+        -> DnsRawRecord {
+    return dns_update_record(name, DNS_TYPE_ANY,
+        DNS_CLASS_ANY, 0, &"");
+}
+fn dns_update_prereq_name_not_in_use(name: &String)
+        -> DnsRawRecord {
+    return dns_update_record(name, DNS_TYPE_ANY,
+        DNS_CLASS_NONE, 0, &"");
+}
+fn dns_update_prereq_rr_exists(name: &String, rtype: Int,
+        rdata: &String) -> DnsRawRecord {
+    return dns_update_record(name, rtype, DNS_CLASS_IN,
+        0, rdata);
+}
+fn dns_update_op_record(op: &DnsUpdateOp) -> DnsRawRecord {
+    if op.kind == DNS_UPDATE_ADD {
+        return dns_update_record(&op.name, op.rtype,
+            DNS_CLASS_IN, op.ttl, &op.rdata);
+    }
+    if op.kind == DNS_UPDATE_DELETE_RRSET {
+        return dns_update_record(&op.name, op.rtype,
+            DNS_CLASS_ANY, 0, &"");
+    }
+    if op.kind == DNS_UPDATE_DELETE_RR {
+        return dns_update_record(&op.name, op.rtype,
+            DNS_CLASS_NONE, 0, &op.rdata);
+    }
+    return dns_update_record(&op.name, DNS_TYPE_ANY,
+        DNS_CLASS_ANY, 0, &"");
+}
+fn dns_update_build(id: Int, zone: &String,
+        prerequisites: &List<DnsRawRecord>,
+        updates: &List<DnsUpdateOp>) -> String {
+    var update_records: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < updates.len() {
+        update_records.push(dns_update_op_record(
+            &updates[i]));
+        i = i + 1;
+    }
+    var additionals: List<DnsRawRecord> = [];
+    return dns_build_message(id, DNS_OPCODE_UPDATE << 11,
+        zone, DNS_TYPE_SOA, DNS_CLASS_IN, prerequisites,
+        &update_records, &additionals);
+}
+struct DnsUpdateMessage {
+    ok: Bool,
+    error: String,
+    id: Int,
+    is_response: Bool,
+    rcode: Int,
+    zone: String,
+    prerequisites: List<DnsRawRecord>,
+    updates: List<DnsRawRecord>
+}
+fn dns_update_parse(message: &String) -> DnsUpdateMessage {
+    let parsed = dns_parse_message_raw(message);
+    if !parsed.ok {
+        return DnsUpdateMessage {
+            ok: false, error: dns_copy_str(&parsed.error),
+            id: 0, is_response: false, rcode: 0, zone: "",
+            prerequisites: [], updates: []
+        };
+    }
+    if parsed.opcode != DNS_OPCODE_UPDATE {
+        return DnsUpdateMessage {
+            ok: false, error: "opcode is not UPDATE",
+            id: parsed.id, is_response: parsed.is_response,
+            rcode: parsed.rcode, zone: "", prerequisites: [],
+            updates: []
+        };
+    }
+    return DnsUpdateMessage {
+        ok: true, error: "", id: parsed.id,
+        is_response: parsed.is_response,
+        rcode: parsed.rcode,
+        zone: dns_copy_str(&parsed.question_name),
+        prerequisites: dns_clone_records(&parsed.answers),
+        updates: dns_clone_records(&parsed.authorities)
+    };
+}
+// Apply update operations to a record set (the zone model
+// a primary would mutate; SOA/NS at the apex are protected
+// from delete-all, per RFC 2136 3.4.2.3).
+fn dns_update_apply(records: &List<DnsRawRecord>,
+        zone: &String, updates: &List<DnsUpdateOp>)
+        -> List<DnsRawRecord> {
+    var out: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < records.len() {
+        out.push(dns_clone_raw_record(&records[i]));
+        i = i + 1;
+    }
+    let zone_wire = dns_canonical_wire(zone);
+    var u = 0;
+    while u < updates.len() {
+        let op = DnsUpdateOp {
+            kind: updates[u].kind,
+            name: dns_copy_str(&updates[u].name),
+            rtype: updates[u].rtype,
+            ttl: updates[u].ttl,
+            rdata: dns_copy_str(&updates[u].rdata)
+        };
+        let op_wire = dns_canonical_wire(&op.name);
+        if op.kind == DNS_UPDATE_ADD {
+            var exists = false;
+            var k = 0;
+            while k < out.len() {
+                if &out[k].name_wire == &op_wire
+                    && out[k].rtype == op.rtype
+                    && &out[k].rdata_canonical == &op.rdata {
+                    exists = true;
+                }
+                k = k + 1;
+            }
+            if !exists {
+                out.push(dns_make_record(&op.name, op.rtype,
+                    op.ttl, &op.rdata));
+            }
+        } else {
+            var kept: List<DnsRawRecord> = [];
+            var k = 0;
+            while k < out.len() {
+                let record = dns_clone_raw_record(&out[k]);
+                var remove = false;
+                if &record.name_wire == &op_wire {
+                    if op.kind
+                        == DNS_UPDATE_DELETE_RRSET
+                        && record.rtype == op.rtype {
+                        remove = true;
+                    }
+                    if op.kind == DNS_UPDATE_DELETE_RR
+                        && record.rtype == op.rtype
+                        && &record.rdata_canonical
+                            == &op.rdata {
+                        remove = true;
+                    }
+                    if op.kind == DNS_UPDATE_DELETE_ALL {
+                        remove = true;
+                        if &op_wire == &zone_wire
+                            && (record.rtype == DNS_TYPE_SOA
+                                || record.rtype
+                                    == DNS_TYPE_NS) {
+                            remove = false;
+                        }
+                    }
+                }
+                if !remove {
+                    kept.push(dns_clone_raw_record(&record));
+                }
+                k = k + 1;
+            }
+            out = kept;
+        }
+        u = u + 1;
+    }
+    return out;
+}
+// Send an UPDATE over UDP and return the response rcode
+// (-1 on transport failure).
+fn dns_update_send(server: &String, port: Int,
+        message: &String, timeout_ms: Int) -> Int {
+    let fd = dns_rt_udp_bind(0);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if !dns_rt_udp_connect(fd, server, port) {
+        dns_rt_udp_close(fd);
+        return 0 - 1;
+    }
+    dns_rt_udp_set_timeout(fd, timeout_ms);
+    if !dns_rt_udp_send(fd, message) {
+        dns_rt_udp_close(fd);
+        return 0 - 1;
+    }
+    let response = dns_rt_udp_recv(fd);
+    dns_rt_udp_close(fd);
+    if response.len() < 12 {
+        return 0 - 1;
+    }
+    let parsed = dns_update_parse(&response);
+    if !parsed.ok || !parsed.is_response {
+        return 0 - 1;
+    }
+    return parsed.rcode;
+}
+
 // WAVE11-RUNTIME-END

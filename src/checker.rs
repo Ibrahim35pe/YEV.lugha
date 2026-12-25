@@ -178,6 +178,128 @@ pub const NET12_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ),
     ("sock_set_reuseaddr", "IB", "B", "yev_rt_sock_set_reuseaddr"),
     ("sock_get_reuseaddr", "I", "I", "yev_rt_sock_get_reuseaddr"),
+    // Wave-13 networking remainders (docs/deepen13-net.md):
+    // typed-error support, IDNA, search domains, Happy
+    // Eyeballs, absolute deadlines, poll/cancellation,
+    // scatter/gather + batched datagrams, more options,
+    // multicast interface/source selection. Kind `L` =
+    // List<String>.
+    ("net_clear_error", "", "I", "yev_rt_net_clear_error"),
+    ("net_idna_to_ascii", "S", "S", "yev_rt_net_idna_to_ascii"),
+    ("net_search_domains", "", "S", "yev_rt_net_search_domains"),
+    ("tcp_connect_happy", "SIII", "I", "yev_rt_tcp_connect_happy"),
+    ("tcp_connect_start", "SI", "I", "yev_rt_tcp_connect_start"),
+    (
+        "sock_connect_result",
+        "I",
+        "I",
+        "yev_rt_sock_connect_result",
+    ),
+    (
+        "tcp_connect_deadline",
+        "SII",
+        "I",
+        "yev_rt_tcp_connect_deadline",
+    ),
+    (
+        "tcp_accept_deadline",
+        "II",
+        "I",
+        "yev_rt_tcp_accept_deadline",
+    ),
+    ("sock_poll", "III", "I", "yev_rt_sock_poll"),
+    ("sock_poll_cancel", "IIII", "I", "yev_rt_sock_poll_cancel"),
+    ("net_cancel_new", "", "I", "yev_rt_net_cancel_new"),
+    ("net_cancel_signal", "I", "B", "yev_rt_net_cancel_signal"),
+    (
+        "sock_set_nonblocking",
+        "IB",
+        "B",
+        "yev_rt_sock_set_nonblocking",
+    ),
+    (
+        "sock_get_nonblocking",
+        "I",
+        "I",
+        "yev_rt_sock_get_nonblocking",
+    ),
+    (
+        "sock_set_read_deadline",
+        "II",
+        "B",
+        "yev_rt_sock_set_read_deadline",
+    ),
+    (
+        "sock_set_write_deadline",
+        "II",
+        "B",
+        "yev_rt_sock_set_write_deadline",
+    ),
+    ("udp_shutdown", "II", "B", "yev_rt_udp_shutdown"),
+    ("udp_recv_trunc", "II", "S", "yev_rt_udp_recv_trunc"),
+    (
+        "udp_last_datagram_len",
+        "",
+        "I",
+        "yev_rt_udp_last_datagram_len",
+    ),
+    ("tcp_send_parts", "IL", "I", "yev_rt_tcp_send_parts"),
+    ("udp_send_parts", "IL", "B", "yev_rt_udp_send_parts"),
+    ("udp_send_batch", "IL", "I", "yev_rt_udp_send_batch"),
+    ("udp_recv_batch", "III", "S", "yev_rt_udp_recv_batch"),
+    ("sock_set_reuseport", "IB", "B", "yev_rt_sock_set_reuseport"),
+    ("sock_get_reuseport", "I", "I", "yev_rt_sock_get_reuseport"),
+    ("sock_set_v6only", "IB", "B", "yev_rt_sock_set_v6only"),
+    ("sock_get_v6only", "I", "I", "yev_rt_sock_get_v6only"),
+    ("sock_set_linger", "IBI", "B", "yev_rt_sock_set_linger"),
+    ("sock_get_linger", "I", "I", "yev_rt_sock_get_linger"),
+    ("tcp_info", "I", "S", "yev_rt_tcp_info"),
+    ("tcp_set_quickack", "IB", "B", "yev_rt_tcp_set_quickack"),
+    ("tcp_get_quickack", "I", "I", "yev_rt_tcp_get_quickack"),
+    ("tcp_set_cork", "IB", "B", "yev_rt_tcp_set_cork"),
+    (
+        "udp_join_multicast_if",
+        "ISS",
+        "B",
+        "yev_rt_udp_join_multicast_if",
+    ),
+    (
+        "udp_leave_multicast_if",
+        "ISS",
+        "B",
+        "yev_rt_udp_leave_multicast_if",
+    ),
+    (
+        "udp_join_source_multicast",
+        "ISSS",
+        "B",
+        "yev_rt_udp_join_source_multicast",
+    ),
+    (
+        "udp_leave_source_multicast",
+        "ISSS",
+        "B",
+        "yev_rt_udp_leave_source_multicast",
+    ),
+    (
+        "udp_set_multicast_if",
+        "IS",
+        "B",
+        "yev_rt_udp_set_multicast_if",
+    ),
+    (
+        "udp_join_multicast6",
+        "ISI",
+        "B",
+        "yev_rt_udp_join_multicast6",
+    ),
+    (
+        "udp_leave_multicast6",
+        "ISI",
+        "B",
+        "yev_rt_udp_leave_multicast6",
+    ),
+    ("sock_family", "I", "I", "yev_rt_sock_family"),
 ];
 pub fn net12_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     NET12_BUILTINS
@@ -2212,9 +2334,9 @@ impl Checker {
                         | "tcp_recv" | "os_random" | "class_name" | "udp_recv"
                         | "udp_recv_from" | "udp_peer_host" | "net_resolve" | "net_parse_ip"
                         | "net_error_string" | "net_hostname" | "tcp_peer_host"
-                        | "tcp_local_host" | "tcp_recv_n" | "udp_local_host" | "udp_peek" => {
-                            Some(Type::Str)
-                        }
+                        | "tcp_local_host" | "tcp_recv_n" | "udp_local_host" | "udp_peek"
+                        | "net_idna_to_ascii" | "net_search_domains" | "udp_recv_trunc"
+                        | "udp_recv_batch" | "tcp_info" => Some(Type::Str),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
@@ -2258,6 +2380,24 @@ impl Checker {
                         | "sock_set_recv_buffer"
                         | "sock_set_send_buffer"
                         | "sock_set_reuseaddr"
+                        | "net_cancel_signal"
+                        | "sock_set_nonblocking"
+                        | "sock_set_read_deadline"
+                        | "sock_set_write_deadline"
+                        | "udp_shutdown"
+                        | "udp_send_parts"
+                        | "sock_set_reuseport"
+                        | "sock_set_v6only"
+                        | "sock_set_linger"
+                        | "tcp_set_quickack"
+                        | "tcp_set_cork"
+                        | "udp_join_multicast_if"
+                        | "udp_leave_multicast_if"
+                        | "udp_join_source_multicast"
+                        | "udp_leave_source_multicast"
+                        | "udp_set_multicast_if"
+                        | "udp_join_multicast6"
+                        | "udp_leave_multicast6"
                         | "is_dir"
                         | "is_symlink"
                         | "make_dir"
@@ -2288,6 +2428,24 @@ impl Checker {
                         | "sock_get_recv_buffer"
                         | "sock_get_send_buffer"
                         | "sock_get_reuseaddr"
+                        | "net_clear_error"
+                        | "tcp_connect_happy"
+                        | "tcp_connect_start"
+                        | "sock_connect_result"
+                        | "tcp_connect_deadline"
+                        | "tcp_accept_deadline"
+                        | "sock_poll"
+                        | "sock_poll_cancel"
+                        | "net_cancel_new"
+                        | "sock_get_nonblocking"
+                        | "udp_last_datagram_len"
+                        | "tcp_send_parts"
+                        | "udp_send_batch"
+                        | "sock_get_reuseport"
+                        | "sock_get_v6only"
+                        | "sock_get_linger"
+                        | "tcp_get_quickack"
+                        | "sock_family"
                         | "file_try_lock" => Some(Type::Int),
                         "toFloat" => Some(Type::Float),
                         "toInt8" => Some(Type::Int8),
@@ -2630,6 +2788,47 @@ impl Checker {
             "sock_get_send_buffer",
             "sock_set_reuseaddr",
             "sock_get_reuseaddr",
+            "net_clear_error",
+            "net_idna_to_ascii",
+            "net_search_domains",
+            "tcp_connect_happy",
+            "tcp_connect_start",
+            "sock_connect_result",
+            "tcp_connect_deadline",
+            "tcp_accept_deadline",
+            "sock_poll",
+            "sock_poll_cancel",
+            "net_cancel_new",
+            "net_cancel_signal",
+            "sock_set_nonblocking",
+            "sock_get_nonblocking",
+            "sock_set_read_deadline",
+            "sock_set_write_deadline",
+            "udp_shutdown",
+            "udp_recv_trunc",
+            "udp_last_datagram_len",
+            "tcp_send_parts",
+            "udp_send_parts",
+            "udp_send_batch",
+            "udp_recv_batch",
+            "sock_set_reuseport",
+            "sock_get_reuseport",
+            "sock_set_v6only",
+            "sock_get_v6only",
+            "sock_set_linger",
+            "sock_get_linger",
+            "tcp_info",
+            "tcp_set_quickack",
+            "tcp_get_quickack",
+            "tcp_set_cork",
+            "udp_join_multicast_if",
+            "udp_leave_multicast_if",
+            "udp_join_source_multicast",
+            "udp_leave_source_multicast",
+            "udp_set_multicast_if",
+            "udp_join_multicast6",
+            "udp_leave_multicast6",
+            "sock_family",
             "rename_file",
             "fsync_file",
             "fsync_dir",
@@ -8995,6 +9194,7 @@ impl Checker {
                         match kind {
                             'S' => self.check_arg(arg, &Type::Ref(false, Box::new(Type::Str))),
                             'B' => self.check_arg(arg, &Type::Bool),
+                            'L' => self.check_arg(arg, &Type::List(Box::new(Type::Str))),
                             _ => self.check_arg(arg, &Type::Int),
                         };
                     }

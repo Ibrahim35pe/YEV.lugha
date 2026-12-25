@@ -1,0 +1,1504 @@
+// YEV hardware-session decision/state layer (written in YEV):
+// the complete session policy for every device-capability
+// adapter enumerated in the specification documents (Mobile
+// Extensions ch. 6 engines: camera, location, audio record /
+// playback, biometric, bluetooth, NFC -- the per-engine models
+// are std/camera.yev, std/location.yev, std/audio.yev +
+// std/media_session.yev, std/biometric.yev and
+// std/bluetooth_nfc.yev; the permission/capability tables are
+// std/device_adapters.yev, which this unit builds on).
+//
+// Honest scope: this layer decides; it does not touch
+// hardware. The platform adapter (Android bridge + toolchain
+// Java shim, developer writes YEV only) supplies facts and OS
+// outcomes -- permission state, provider/adapter on-off,
+// lifecycle events, OS error codes, fix/frame/tag events --
+// and acts on the verdicts returned here. Codes mirror
+// android/yev_android_logic.h (yev_hs_*) and the pure-Java
+// mirror android/java/com/yev/tasks/YevSessionPolicy.java.
+//
+// Rules enforced here, per kind and in general:
+//   * a session opens only on a READY / LIMITED_READY
+//     capability verdict; opening otherwise is rejected and
+//     changes nothing;
+//   * callbacks carry the session generation: a callback from
+//     a previous open (stale generation) is rejected as
+//     HS_STALE_CALLBACK, never applied to the new session;
+//   * lifecycle interruption is explicit per kind: camera /
+//     mic capture stops in the background unless a foreground
+//     service of the matching type runs, a biometric prompt
+//     is cancelled (it cannot pause), NFC reader mode is
+//     foreground-only, location continues only with a
+//     background grant or FGS, playback may continue;
+//   * process-death restore never auto-restarts camera, mic,
+//     biometric or NFC (privacy / user presence); location
+//     and a bonded bluetooth connection may resume when the
+//     permission is still granted;
+//   * permission revocation mid-session forces an immediate
+//     stop of capture/radio sessions (device_adapters);
+//   * every OS error maps into one taxonomy (category +
+//     retryable + user action); unknown codes are ERROR and
+//     never retryable-by-default;
+//   * biometrics: NO raw biometric data exists in this layer
+//     or may reach app code -- verdict + optional crypto
+//     binding only (see std/device_adapters.yev);
+//   * manifest planning is least-privilege per SDK level and
+//     INTERNET is never justified by any of these adapters.
+
+import "device_adapters.yev";
+
+// ---- kinds (values are the ADP_* adapter ids) ----
+const HS_CAMERA: Int = 1;
+const HS_LOCATION: Int = 2;
+const HS_AUDIO_RECORD: Int = 3;
+const HS_BIOMETRIC: Int = 4;
+const HS_AUDIO_PLAYBACK: Int = 5;
+const HS_BLUETOOTH: Int = 6;
+const HS_NFC: Int = 7;
+
+// Bluetooth variants (permission differs per variant + SDK).
+const HS_BT_SCAN: Int = 0;
+const HS_BT_CONNECT: Int = 1;
+const HS_BT_ADVERTISE: Int = 2;
+
+// ---- session states (ADP_SESS_* 0..5, extended) ----
+const HS_IDLE: Int = 0;
+const HS_OPENING: Int = 1;
+const HS_ACTIVE: Int = 2;
+const HS_PAUSED: Int = 3;
+const HS_CLOSING: Int = 4;
+const HS_ERROR: Int = 5;
+const HS_INTERRUPTED: Int = 6;
+const HS_RECOVERING: Int = 7;
+
+// ---- session events (ADP_EV_* 1..8, extended) ----
+const HS_EV_OPEN: Int = 1;
+const HS_EV_OPENED: Int = 2;
+const HS_EV_PAUSE: Int = 3;
+const HS_EV_RESUME: Int = 4;
+const HS_EV_CLOSE: Int = 5;
+const HS_EV_CLOSED: Int = 6;
+const HS_EV_ERROR: Int = 7;
+const HS_EV_RESET: Int = 8;
+const HS_EV_INTERRUPT: Int = 9;
+const HS_EV_RECOVER: Int = 10;
+const HS_EV_RECOVERED: Int = 11;
+const HS_EV_CONFIGURE: Int = 12;
+const HS_EV_START_WORK: Int = 13;
+const HS_EV_WORK_DONE: Int = 14;
+
+// ---- outcomes (ADP_* 1..10, extended) ----
+const HS_OK: Int = 1;
+const HS_DENIED: Int = 2;
+const HS_CANCELLED: Int = 3;
+const HS_UNAVAILABLE: Int = 4;
+const HS_INVALID: Int = 5;
+const HS_BUSY: Int = 6;
+const HS_ERROR_OUT: Int = 7;
+const HS_NOT_READY: Int = 8;
+const HS_LOCKED_OUT: Int = 9;
+const HS_TIMEOUT: Int = 10;
+const HS_STALE_CALLBACK: Int = 11;
+const HS_INTERRUPTED_OUT: Int = 12;
+const HS_CONFLICT: Int = 14;
+
+// ---- lifecycle events from the platform adapter ----
+const HS_LC_RESUME: Int = 1;
+const HS_LC_PAUSE: Int = 2;
+const HS_LC_STOP: Int = 3;
+const HS_LC_DESTROY: Int = 4;
+const HS_LC_CONFIG_CHANGE: Int = 5;
+const HS_LC_PROCESS_DEATH: Int = 6;
+const HS_LC_FOCUS_GAIN: Int = 7;
+const HS_LC_FOCUS_LOSS: Int = 8;
+
+// ---- actions the adapter must take ----
+const HS_ACT_CONTINUE: Int = 0;
+const HS_ACT_PAUSE: Int = 1;
+const HS_ACT_STOP: Int = 2;
+const HS_ACT_CANCEL: Int = 3;
+const HS_ACT_KEEP_FGS: Int = 4;
+const HS_ACT_RESTART: Int = 5;
+const HS_ACT_RECONFIGURE: Int = 6;
+const HS_ACT_USER_ACTION: Int = 7;
+
+// ---- interruption reasons ----
+const HS_INT_NONE: Int = 0;
+const HS_INT_LIFECYCLE: Int = 1;
+const HS_INT_AUDIO_FOCUS: Int = 2;
+const HS_INT_PHONE_CALL: Int = 3;
+const HS_INT_OTHER_APP: Int = 4;
+const HS_INT_PROVIDER_OFF: Int = 5;
+const HS_INT_ADAPTER_OFF: Int = 6;
+const HS_INT_PERM_REVOKED: Int = 7;
+const HS_INT_THERMAL: Int = 8;
+const HS_INT_LOW_BATTERY: Int = 9;
+const HS_INT_ROUTE_CHANGE: Int = 10;
+const HS_INT_SURFACE_LOST: Int = 11;
+const HS_INT_ENROLLMENT: Int = 12;
+const HS_INT_TAG_LOST: Int = 13;
+const HS_INT_DISCONNECTED: Int = 14;
+
+// ---- error taxonomy ----
+const HS_CAT_NONE: Int = 0;
+const HS_CAT_USER: Int = 1;
+const HS_CAT_PERMISSION: Int = 2;
+const HS_CAT_HARDWARE: Int = 3;
+const HS_CAT_OS_SERVICE: Int = 4;
+const HS_CAT_CONFIG: Int = 5;
+const HS_CAT_TRANSIENT: Int = 6;
+const HS_CAT_FATAL: Int = 7;
+const HS_CAT_SECURITY: Int = 8;
+
+// ---- recovery decisions ----
+const HS_REC_NONE: Int = 0;
+const HS_REC_RETRY_NOW: Int = 1;
+const HS_REC_RETRY_BACKOFF: Int = 2;
+const HS_REC_USER_ACTION: Int = 3;
+const HS_REC_SETTINGS: Int = 4;
+const HS_REC_RECONFIGURE: Int = 5;
+const HS_REC_GIVE_UP: Int = 6;
+
+const HS_MAX_RECOVERIES: Int = 5;
+
+fn hs_kind_valid(kind: Int) -> Bool {
+    return kind >= HS_CAMERA && kind <= HS_NFC;
+}
+
+fn hs_kind_name(kind: Int) -> String {
+    if kind == HS_CAMERA {
+        return "camera";
+    }
+    if kind == HS_LOCATION {
+        return "location";
+    }
+    if kind == HS_AUDIO_RECORD {
+        return "audio-record";
+    }
+    if kind == HS_BIOMETRIC {
+        return "biometric";
+    }
+    if kind == HS_AUDIO_PLAYBACK {
+        return "audio-playback";
+    }
+    if kind == HS_BLUETOOTH {
+        return "bluetooth";
+    }
+    if kind == HS_NFC {
+        return "nfc";
+    }
+    return "unknown";
+}
+
+// Privacy-sensitive capture: the OS indicator (API 31+) does
+// not replace the app's own visible recording state, and
+// background capture needs a matching foreground service.
+fn hs_is_capture(kind: Int) -> Bool {
+    return kind == HS_CAMERA || kind == HS_AUDIO_RECORD;
+}
+
+fn hs_requires_foreground(kind: Int, background_granted: Bool,
+                          fgs_of_type_running: Bool) -> Bool {
+    if hs_is_capture(kind) {
+        return !fgs_of_type_running;
+    }
+    if kind == HS_LOCATION {
+        return !background_granted && !fgs_of_type_running;
+    }
+    if kind == HS_BIOMETRIC || kind == HS_NFC {
+        return true;
+    }
+    return false;
+}
+
+// ---- resource arbitration ----
+// One exclusive resource per kind; location subscriptions
+// merge, camera+mic is the video pair, a biometric prompt
+// conflicts with active capture (it interrupts it), and
+// bluetooth/NFC radios do not conflict with each other.
+fn hs_conflicts(a: Int, b: Int) -> Bool {
+    if !hs_kind_valid(a) || !hs_kind_valid(b) {
+        return true;
+    }
+    if a == b {
+        return a != HS_LOCATION;
+    }
+    if a == HS_BIOMETRIC || b == HS_BIOMETRIC {
+        var other = a;
+        if a == HS_BIOMETRIC {
+            other = b;
+        }
+        return hs_is_capture(other);
+    }
+    return false;
+}
+
+// Arbitration verdicts.
+const HS_ARB_ALLOW: Int = 0;
+const HS_ARB_DENY_BUSY: Int = 1;
+const HS_ARB_PREEMPT: Int = 2;
+const HS_ARB_MERGE: Int = 3;
+
+fn hs_arbitrate(existing_kind: Int, existing_state: Int,
+                new_kind: Int, existing_priority: Int,
+                new_priority: Int) -> Int {
+    if existing_state == HS_IDLE
+        || existing_state == HS_CLOSING
+        || existing_state == HS_ERROR {
+        return HS_ARB_ALLOW;
+    }
+    if existing_kind == HS_LOCATION
+        && new_kind == HS_LOCATION {
+        return HS_ARB_MERGE;
+    }
+    if !hs_conflicts(existing_kind, new_kind) {
+        return HS_ARB_ALLOW;
+    }
+    // A prompt and an NFC tag exchange are never preempted:
+    // both are short, user-present operations.
+    if existing_kind == HS_BIOMETRIC
+        || existing_kind == HS_NFC {
+        return HS_ARB_DENY_BUSY;
+    }
+    if new_priority > existing_priority {
+        return HS_ARB_PREEMPT;
+    }
+    return HS_ARB_DENY_BUSY;
+}
+
+// ---- unified session state machine ----
+// Returns the new state, the same state for configure/work
+// events in ACTIVE, or -1 (invalid; caller counts the
+// rejection and changes nothing). A biometric prompt cannot
+// pause or sit interrupted: interruption cancels it into
+// ERROR (outcome CANCELLED, set by hs_session_event).
+fn hs_transition(kind: Int, state: Int, event: Int) -> Int {
+    if state == HS_IDLE {
+        if event == HS_EV_OPEN {
+            return HS_OPENING;
+        }
+        if event == HS_EV_CONFIGURE {
+            return HS_IDLE;
+        }
+        return 0 - 1;
+    }
+    if state == HS_OPENING {
+        if event == HS_EV_OPENED {
+            return HS_ACTIVE;
+        }
+        if event == HS_EV_CLOSE {
+            return HS_CLOSING;
+        }
+        if event == HS_EV_INTERRUPT {
+            if kind == HS_BIOMETRIC {
+                return HS_ERROR;
+            }
+            return HS_INTERRUPTED;
+        }
+        if event == HS_EV_ERROR {
+            return HS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == HS_ACTIVE {
+        if event == HS_EV_PAUSE {
+            if kind == HS_BIOMETRIC {
+                return 0 - 1;
+            }
+            return HS_PAUSED;
+        }
+        if event == HS_EV_INTERRUPT {
+            if kind == HS_BIOMETRIC {
+                return HS_ERROR;
+            }
+            return HS_INTERRUPTED;
+        }
+        if event == HS_EV_START_WORK
+            || event == HS_EV_WORK_DONE {
+            return HS_ACTIVE;
+        }
+        if event == HS_EV_CLOSE {
+            return HS_CLOSING;
+        }
+        if event == HS_EV_ERROR {
+            return HS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == HS_PAUSED {
+        if event == HS_EV_RESUME {
+            return HS_ACTIVE;
+        }
+        if event == HS_EV_CONFIGURE {
+            return HS_PAUSED;
+        }
+        if event == HS_EV_INTERRUPT {
+            return HS_INTERRUPTED;
+        }
+        if event == HS_EV_CLOSE {
+            return HS_CLOSING;
+        }
+        if event == HS_EV_ERROR {
+            return HS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == HS_INTERRUPTED {
+        if event == HS_EV_RECOVER || event == HS_EV_RESUME {
+            return HS_RECOVERING;
+        }
+        if event == HS_EV_CLOSE {
+            return HS_CLOSING;
+        }
+        if event == HS_EV_ERROR {
+            return HS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == HS_RECOVERING {
+        if event == HS_EV_RECOVERED {
+            return HS_ACTIVE;
+        }
+        if event == HS_EV_INTERRUPT {
+            return HS_INTERRUPTED;
+        }
+        if event == HS_EV_CLOSE {
+            return HS_CLOSING;
+        }
+        if event == HS_EV_ERROR {
+            return HS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == HS_CLOSING {
+        if event == HS_EV_CLOSED {
+            return HS_IDLE;
+        }
+        if event == HS_EV_ERROR {
+            return HS_ERROR;
+        }
+        return 0 - 1;
+    }
+    if state == HS_ERROR {
+        if event == HS_EV_RESET {
+            return HS_IDLE;
+        }
+        if event == HS_EV_CLOSE {
+            return HS_CLOSING;
+        }
+        return 0 - 1;
+    }
+    return 0 - 1;
+}
+
+struct HsSession {
+    kind: Int,
+    state: Int,
+    generation: Int,
+    work_state: Int,
+    rejected: Int,
+    stale_callbacks: Int,
+    opens: Int,
+    interrupts: Int,
+    recoveries: Int,
+    consecutive_failures: Int,
+    last_outcome: Int,
+    last_category: Int,
+    last_interrupt: Int,
+    started_ms: Int,
+    last_event_ms: Int,
+    max_duration_ms: Int,
+    units: Int,
+    dropped: Int,
+    config_ok: Bool
+}
+
+fn hs_session_new(kind: Int, max_duration_ms: Int) -> HsSession {
+    return HsSession {
+        kind: kind,
+        state: HS_IDLE,
+        generation: 0,
+        work_state: 0,
+        rejected: 0,
+        stale_callbacks: 0,
+        opens: 0,
+        interrupts: 0,
+        recoveries: 0,
+        consecutive_failures: 0,
+        last_outcome: HS_OK,
+        last_category: HS_CAT_NONE,
+        last_interrupt: HS_INT_NONE,
+        started_ms: 0,
+        last_event_ms: 0,
+        max_duration_ms: max_duration_ms,
+        units: 0,
+        dropped: 0,
+        config_ok: false
+    };
+}
+
+fn hs_is_callback_event(event: Int) -> Bool {
+    return event == HS_EV_OPENED || event == HS_EV_CLOSED
+        || event == HS_EV_WORK_DONE
+        || event == HS_EV_RECOVERED || event == HS_EV_ERROR;
+}
+
+// Apply an event. `generation` is the generation the callback
+// belongs to (0 = local command, not a callback). Returns the
+// new state, -1 for an invalid transition, or -2 for a stale
+// callback; in both rejection cases the state is unchanged.
+fn hs_session_event(s: &mut HsSession, event: Int,
+                    capability: Int, generation: Int,
+                    now_ms: Int) -> Int {
+    if hs_is_callback_event(event) && generation != 0
+        && generation != s.generation {
+        s.stale_callbacks = s.stale_callbacks + 1;
+        s.last_outcome = HS_STALE_CALLBACK;
+        return 0 - 2;
+    }
+    if event == HS_EV_OPEN
+        && capability != ADP_CAP_READY
+        && capability != ADP_CAP_LIMITED_READY {
+        s.rejected = s.rejected + 1;
+        if capability == ADP_CAP_DENIED_FOREVER
+            || capability == ADP_CAP_NEEDS_PERMISSION {
+            s.last_outcome = HS_DENIED;
+            s.last_category = HS_CAT_PERMISSION;
+        } else {
+            s.last_outcome = HS_UNAVAILABLE;
+            s.last_category = HS_CAT_HARDWARE;
+        }
+        return 0 - 1;
+    }
+    if event == HS_EV_START_WORK && !s.config_ok {
+        s.rejected = s.rejected + 1;
+        s.last_outcome = HS_INVALID;
+        s.last_category = HS_CAT_CONFIG;
+        return 0 - 1;
+    }
+    let next = hs_transition(s.kind, s.state, event);
+    if next < 0 {
+        s.rejected = s.rejected + 1;
+        return 0 - 1;
+    }
+    if event == HS_EV_OPEN {
+        s.generation = s.generation + 1;
+        s.started_ms = now_ms;
+        s.consecutive_failures = 0;
+    }
+    if event == HS_EV_OPENED {
+        s.opens = s.opens + 1;
+        s.last_outcome = HS_OK;
+        s.last_category = HS_CAT_NONE;
+    }
+    if event == HS_EV_INTERRUPT {
+        s.interrupts = s.interrupts + 1;
+        if s.kind == HS_BIOMETRIC {
+            s.last_outcome = HS_CANCELLED;
+            s.last_category = HS_CAT_USER;
+        } else {
+            s.last_outcome = HS_INTERRUPTED_OUT;
+        }
+    }
+    if event == HS_EV_RECOVERED {
+        s.recoveries = s.recoveries + 1;
+        s.last_outcome = HS_OK;
+        s.consecutive_failures = 0;
+    }
+    if event == HS_EV_ERROR {
+        s.consecutive_failures = s.consecutive_failures + 1;
+    }
+    s.state = next;
+    s.last_event_ms = now_ms;
+    return next;
+}
+
+// Record an interruption with its reason (lifecycle, focus,
+// provider/adapter off, revocation, ...). Returns the new
+// state or -1 when the session was not interruptible.
+fn hs_interrupt(s: &mut HsSession, reason: Int,
+                now_ms: Int) -> Int {
+    let next = hs_session_event(s, HS_EV_INTERRUPT,
+                                ADP_CAP_READY, 0, now_ms);
+    if next >= 0 {
+        s.last_interrupt = reason;
+        if reason == HS_INT_PERM_REVOKED {
+            s.last_outcome = HS_DENIED;
+            s.last_category = HS_CAT_PERMISSION;
+        }
+        if reason == HS_INT_PROVIDER_OFF
+            || reason == HS_INT_ADAPTER_OFF
+            || reason == HS_INT_DISCONNECTED
+            || reason == HS_INT_TAG_LOST {
+            s.last_category = HS_CAT_HARDWARE;
+        }
+    }
+    return next;
+}
+
+// A session past its declared max duration (scan window,
+// recording cap, prompt bound) must be interrupted with
+// TIMEOUT, not left running. Returns true when it fired.
+fn hs_check_deadline(s: &mut HsSession, now_ms: Int) -> Bool {
+    if s.max_duration_ms <= 0 {
+        return false;
+    }
+    if s.state != HS_ACTIVE && s.state != HS_OPENING {
+        return false;
+    }
+    if now_ms - s.started_ms < s.max_duration_ms {
+        return false;
+    }
+    let next = hs_interrupt(s, HS_INT_LIFECYCLE, now_ms);
+    if next < 0 {
+        return false;
+    }
+    s.last_outcome = HS_TIMEOUT;
+    s.last_category = HS_CAT_TRANSIENT;
+    return true;
+}
+
+// Deterministic capped exponential backoff with a fixed
+// per-attempt spread (no RNG: reproducible decisions).
+fn hs_backoff_ms(consecutive_failures: Int) -> Int {
+    var attempt = consecutive_failures;
+    if attempt < 1 {
+        attempt = 1;
+    }
+    if attempt > 6 {
+        attempt = 6;
+    }
+    var delay = 250;
+    var i = 1;
+    while i < attempt {
+        delay = delay * 2;
+        i = i + 1;
+    }
+    if delay > 8000 {
+        delay = 8000;
+    }
+    return delay + (attempt * 137) % 250;
+}
+
+// May an interrupted session recover now, given current
+// facts? Capture/biometric/NFC need the foreground again;
+// location needs its grant; radios need the adapter on.
+fn hs_may_recover(kind: Int, reason: Int, perm_state: Int,
+                  in_foreground: Bool,
+                  fgs_of_type_running: Bool,
+                  adapter_or_provider_on: Bool) -> Bool {
+    if reason == HS_INT_PERM_REVOKED {
+        return false;
+    }
+    if kind == HS_BIOMETRIC {
+        return false;
+    }
+    if hs_is_capture(kind) {
+        return perm_state == ADP_PERM_GRANTED
+            && (in_foreground || fgs_of_type_running);
+    }
+    if kind == HS_LOCATION {
+        return adapter_or_provider_on
+            && (perm_state == ADP_PERM_GRANTED
+                || perm_state == ADP_PERM_LIMITED);
+    }
+    if kind == HS_BLUETOOTH {
+        return adapter_or_provider_on
+            && perm_state == ADP_PERM_GRANTED;
+    }
+    if kind == HS_NFC {
+        return adapter_or_provider_on && in_foreground;
+    }
+    return true;
+}
+
+fn hs_recovery_decision(category: Int, outcome: Int,
+                        consecutive_failures: Int) -> Int {
+    if category == HS_CAT_PERMISSION {
+        if outcome == HS_DENIED {
+            return HS_REC_SETTINGS;
+        }
+        return HS_REC_USER_ACTION;
+    }
+    if category == HS_CAT_USER || category == HS_CAT_SECURITY {
+        return HS_REC_USER_ACTION;
+    }
+    if category == HS_CAT_CONFIG {
+        return HS_REC_RECONFIGURE;
+    }
+    if category == HS_CAT_FATAL {
+        return HS_REC_GIVE_UP;
+    }
+    if consecutive_failures >= HS_MAX_RECOVERIES {
+        return HS_REC_GIVE_UP;
+    }
+    if category == HS_CAT_TRANSIENT
+        || outcome == HS_BUSY || outcome == HS_TIMEOUT {
+        if consecutive_failures <= 1 {
+            return HS_REC_RETRY_NOW;
+        }
+        return HS_REC_RETRY_BACKOFF;
+    }
+    if category == HS_CAT_HARDWARE
+        || category == HS_CAT_OS_SERVICE {
+        return HS_REC_RETRY_BACKOFF;
+    }
+    return HS_REC_GIVE_UP;
+}
+
+// ---- lifecycle interruption / recovery matrix ----
+fn hs_lifecycle_action(kind: Int, lc_event: Int, state: Int,
+                       fgs_of_type_running: Bool,
+                       background_granted: Bool) -> Int {
+    if state == HS_IDLE || state == HS_CLOSING {
+        return HS_ACT_CONTINUE;
+    }
+    if lc_event == HS_LC_DESTROY {
+        return HS_ACT_STOP;
+    }
+    if lc_event == HS_LC_RESUME || lc_event == HS_LC_FOCUS_GAIN {
+        if state == HS_INTERRUPTED || state == HS_PAUSED {
+            return HS_ACT_RESTART;
+        }
+        return HS_ACT_CONTINUE;
+    }
+    if lc_event == HS_LC_CONFIG_CHANGE {
+        if kind == HS_CAMERA {
+            return HS_ACT_RECONFIGURE;
+        }
+        return HS_ACT_CONTINUE;
+    }
+    if lc_event == HS_LC_PROCESS_DEATH {
+        return HS_ACT_STOP;
+    }
+    // PAUSE / STOP / FOCUS_LOSS: going to background.
+    if kind == HS_BIOMETRIC {
+        return HS_ACT_CANCEL;
+    }
+    if kind == HS_NFC {
+        return HS_ACT_STOP;
+    }
+    if hs_is_capture(kind) {
+        if fgs_of_type_running {
+            return HS_ACT_KEEP_FGS;
+        }
+        return HS_ACT_STOP;
+    }
+    if kind == HS_LOCATION {
+        if background_granted || fgs_of_type_running {
+            return HS_ACT_CONTINUE;
+        }
+        return HS_ACT_PAUSE;
+    }
+    if kind == HS_BLUETOOTH {
+        // A connection may continue; scanning is paused by
+        // the caller passing state ACTIVE for a scan session
+        // only in the foreground (scan config gate below).
+        return HS_ACT_CONTINUE;
+    }
+    return HS_ACT_CONTINUE;
+}
+
+// After process death, what may restart without the user?
+// Never capture, prompt or NFC. Location / bonded bluetooth
+// may, with the grant still present. Playback resumes only
+// when it was playing and focus is re-granted (caller fact).
+fn hs_restore_action(kind: Int, was_active: Bool,
+                     perm_state: Int,
+                     focus_regranted: Bool) -> Int {
+    if !was_active {
+        return HS_ACT_CONTINUE;
+    }
+    if kind == HS_LOCATION {
+        if perm_state == ADP_PERM_GRANTED
+            || perm_state == ADP_PERM_LIMITED {
+            return HS_ACT_RESTART;
+        }
+        return HS_ACT_USER_ACTION;
+    }
+    if kind == HS_BLUETOOTH {
+        if perm_state == ADP_PERM_GRANTED {
+            return HS_ACT_RESTART;
+        }
+        return HS_ACT_USER_ACTION;
+    }
+    if kind == HS_AUDIO_PLAYBACK {
+        if focus_regranted {
+            return HS_ACT_RESTART;
+        }
+        return HS_ACT_USER_ACTION;
+    }
+    return HS_ACT_USER_ACTION;
+}
+
+// ---- permission flows (per kind, per SDK) ----
+// Android permission an opted-in app must declare, or "".
+// Bluetooth: BLUETOOTH_SCAN/CONNECT/ADVERTISE are runtime
+// from API 31; before that BLUETOOTH + BLUETOOTH_ADMIN are
+// normal and scanning additionally needed location (the
+// sequence gate below). NFC is a normal permission.
+fn hs_permission(kind: Int, variant: Int, sdk: Int) -> String {
+    if kind == HS_BLUETOOTH {
+        if sdk >= 31 {
+            if variant == HS_BT_CONNECT {
+                return "android.permission.BLUETOOTH_CONNECT";
+            }
+            if variant == HS_BT_ADVERTISE {
+                return "android.permission.BLUETOOTH_ADVERTISE";
+            }
+            return "android.permission.BLUETOOTH_SCAN";
+        }
+        if variant == HS_BT_SCAN {
+            return "android.permission.BLUETOOTH";
+        }
+        return "android.permission.BLUETOOTH_ADMIN";
+    }
+    if kind == HS_NFC {
+        return "android.permission.NFC";
+    }
+    return adp_permission(kind, variant);
+}
+
+fn hs_permission_is_runtime(kind: Int, variant: Int,
+                            sdk: Int) -> Bool {
+    if kind == HS_NFC || kind == HS_BIOMETRIC
+        || kind == HS_AUDIO_PLAYBACK {
+        return false;
+    }
+    if kind == HS_BLUETOOTH {
+        return sdk >= 31;
+    }
+    return adp_permission_is_runtime(kind, sdk);
+}
+
+// Sequencing rules the OS enforces and this layer mirrors:
+// background location after foreground; legacy bluetooth
+// scan needs a location grant; video needs camera AND mic.
+fn hs_permission_sequence_ok(kind: Int, variant: Int,
+                             sdk: Int, foreground_state: Int,
+                             second_state: Int) -> Bool {
+    if kind == HS_LOCATION
+        && variant == ADP_LOC_BACKGROUND {
+        return adp_background_location_may_request(
+            sdk, foreground_state, second_state);
+    }
+    if kind == HS_BLUETOOTH && variant == HS_BT_SCAN
+        && sdk < 31 {
+        return foreground_state == ADP_PERM_GRANTED
+            || foreground_state == ADP_PERM_LIMITED;
+    }
+    if kind == HS_CAMERA && variant == 1 {
+        // variant 1 = video: camera (foreground_state) and
+        // mic (second_state) both granted.
+        return foreground_state == ADP_PERM_GRANTED
+            && second_state == ADP_PERM_GRANTED;
+    }
+    return true;
+}
+
+// Map an OS permission result to a permission state. An
+// empty grant array (request interrupted) is CANCELLED, not
+// denied; rationale=false after a denial means the OS will
+// not show the prompt again (denied-forever).
+fn hs_perm_result_state(granted: Bool, rationale: Bool,
+                        result_present: Bool) -> Int {
+    if !result_present {
+        return ADP_PERM_CANCELLED;
+    }
+    if granted {
+        return ADP_PERM_GRANTED;
+    }
+    if rationale {
+        return ADP_PERM_DENIED;
+    }
+    return ADP_PERM_DENIED_FOREVER;
+}
+
+// Capability verdict from bridge fact bits (ADP_FACT_*).
+fn hs_capability_from_facts(kind: Int, sdk: Int, facts: Int,
+                            os_enabled: Bool) -> Int {
+    var has_hw = false;
+    var perm = ADP_PERM_UNKNOWN;
+    if kind == HS_CAMERA {
+        has_hw = (facts & ADP_FACT_CAMERA_HW) != 0;
+        if (facts & ADP_FACT_CAMERA_PERM) != 0 {
+            perm = ADP_PERM_GRANTED;
+        }
+    } else if kind == HS_LOCATION {
+        has_hw = (facts & ADP_FACT_LOCATION_HW) != 0;
+        if (facts & ADP_FACT_FINE_PERM) != 0 {
+            perm = ADP_PERM_GRANTED;
+        } else if (facts & ADP_FACT_COARSE_PERM) != 0 {
+            perm = ADP_PERM_LIMITED;
+        }
+    } else if kind == HS_AUDIO_RECORD {
+        has_hw = (facts & ADP_FACT_MIC_HW) != 0;
+        if (facts & ADP_FACT_MIC_PERM) != 0 {
+            perm = ADP_PERM_GRANTED;
+        }
+    } else if kind == HS_BIOMETRIC {
+        has_hw = (facts & (ADP_FACT_FINGERPRINT_HW
+                          | ADP_FACT_FACE_HW)) != 0;
+        perm = ADP_PERM_GRANTED;
+    } else if kind == HS_AUDIO_PLAYBACK {
+        has_hw = true;
+        perm = ADP_PERM_GRANTED;
+    } else if kind == HS_BLUETOOTH {
+        has_hw = (facts & ADP_FACT_BLUETOOTH_HW) != 0;
+        if (facts & ADP_FACT_BT_SCAN_PERM) != 0
+            || (facts & ADP_FACT_BT_CONNECT_PERM) != 0 {
+            perm = ADP_PERM_GRANTED;
+        }
+    } else if kind == HS_NFC {
+        has_hw = (facts & ADP_FACT_NFC_HW) != 0;
+        perm = ADP_PERM_GRANTED;
+    }
+    return adp_capability(kind, sdk, has_hw, os_enabled, perm);
+}
+
+// ---- camera capture session ----
+const HS_CAM_FMT_JPEG: Int = 1;
+const HS_CAM_FMT_YUV: Int = 2;
+const HS_CAM_FMT_RAW: Int = 3;
+const HS_CAM_WORK_PREVIEW: Int = 0;
+const HS_CAM_WORK_CAPTURING: Int = 1;
+const HS_CAM_WORK_PROCESSING: Int = 2;
+const HS_CAM_WORK_RECORDING: Int = 3;
+
+fn hs_camera_config_outcome(width: Int, height: Int, fps: Int,
+                            max_width: Int, max_height: Int,
+                            max_fps: Int, format: Int,
+                            flash_on: Bool,
+                            has_flash: Bool) -> Int {
+    if width <= 0 || height <= 0 || fps <= 0 {
+        return HS_INVALID;
+    }
+    if width > max_width || height > max_height
+        || fps > max_fps {
+        return HS_INVALID;
+    }
+    if format < HS_CAM_FMT_JPEG || format > HS_CAM_FMT_RAW {
+        return HS_INVALID;
+    }
+    if flash_on && !has_flash {
+        return HS_INVALID;
+    }
+    return HS_OK;
+}
+
+fn hs_camera_zoom_ok(zoom_milli: Int, min_milli: Int,
+                     max_milli: Int) -> Bool {
+    return zoom_milli >= min_milli && zoom_milli <= max_milli
+        && min_milli > 0;
+}
+
+// Work sub-state: preview -> capturing -> processing ->
+// preview; recording only from preview; a second capture
+// while processing is BUSY (rejected), never queued silently.
+fn hs_camera_work_transition(work: Int, event: Int) -> Int {
+    if work == HS_CAM_WORK_PREVIEW {
+        if event == HS_EV_START_WORK {
+            return HS_CAM_WORK_CAPTURING;
+        }
+        return 0 - 1;
+    }
+    if work == HS_CAM_WORK_CAPTURING {
+        if event == HS_EV_WORK_DONE {
+            return HS_CAM_WORK_PROCESSING;
+        }
+        if event == HS_EV_INTERRUPT {
+            return HS_CAM_WORK_PREVIEW;
+        }
+        return 0 - 1;
+    }
+    if work == HS_CAM_WORK_PROCESSING {
+        if event == HS_EV_WORK_DONE {
+            return HS_CAM_WORK_PREVIEW;
+        }
+        return 0 - 1;
+    }
+    if work == HS_CAM_WORK_RECORDING {
+        if event == HS_EV_WORK_DONE
+            || event == HS_EV_INTERRUPT {
+            return HS_CAM_WORK_PREVIEW;
+        }
+        return 0 - 1;
+    }
+    return 0 - 1;
+}
+
+// CaptureCallback.onCaptureFailed reasons: 0 ERROR,
+// 1 FLUSHED (request flushed by a session change).
+fn hs_camera_capture_failure(reason: Int) -> Int {
+    if reason == 1 {
+        return HS_CANCELLED;
+    }
+    return HS_ERROR_OUT;
+}
+
+// ---- location updates ----
+const HS_FIX_ACCEPT: Int = 0;
+const HS_FIX_STALE: Int = 1;
+const HS_FIX_INACCURATE: Int = 2;
+const HS_FIX_MOCK: Int = 3;
+const HS_FIX_OUT_OF_ORDER: Int = 4;
+const HS_FIX_THROTTLED: Int = 5;
+const HS_FIX_TOO_CLOSE: Int = 6;
+const HS_FIX_NO_PRECISION: Int = 7;
+
+fn hs_location_config_outcome(interval_ms: Int,
+                              min_interval_ms: Int,
+                              min_distance_milli: Int,
+                              max_wait_ms: Int,
+                              batch_count: Int,
+                              priority: Int,
+                              background: Bool,
+                              background_granted: Bool)
+                              -> Int {
+    if interval_ms <= 0 || min_interval_ms < 0
+        || min_interval_ms > interval_ms {
+        return HS_INVALID;
+    }
+    if min_distance_milli < 0 || max_wait_ms < 0
+        || batch_count < 0 || batch_count > 100 {
+        return HS_INVALID;
+    }
+    if priority < 1 || priority > 4 {
+        return HS_INVALID;
+    }
+    if background && !background_granted {
+        return HS_DENIED;
+    }
+    return HS_OK;
+}
+
+// Fix acceptance. Precision is the delivered precision cap
+// (adp_location_precision): 0 delivers nothing. Accuracy is
+// metres; a coarse grant can never accept a fix as fine.
+fn hs_location_fix_decision(now_ms: Int, fix_ms: Int,
+                            accuracy_m: Int,
+                            max_accuracy_m: Int,
+                            precision: Int, is_mock: Bool,
+                            allow_mock: Bool,
+                            last_fix_ms: Int,
+                            min_interval_ms: Int,
+                            moved_milli: Int,
+                            min_distance_milli: Int) -> Int {
+    if precision <= 0 {
+        return HS_FIX_NO_PRECISION;
+    }
+    if is_mock && !allow_mock {
+        return HS_FIX_MOCK;
+    }
+    if fix_ms > now_ms {
+        return HS_FIX_OUT_OF_ORDER;
+    }
+    if last_fix_ms > 0 && fix_ms <= last_fix_ms {
+        return HS_FIX_OUT_OF_ORDER;
+    }
+    if now_ms - fix_ms > 30000 {
+        return HS_FIX_STALE;
+    }
+    if accuracy_m <= 0 || accuracy_m > max_accuracy_m {
+        return HS_FIX_INACCURATE;
+    }
+    if last_fix_ms > 0
+        && fix_ms - last_fix_ms < min_interval_ms {
+        return HS_FIX_THROTTLED;
+    }
+    if min_distance_milli > 0 && last_fix_ms > 0
+        && moved_milli < min_distance_milli {
+        return HS_FIX_TOO_CLOSE;
+    }
+    return HS_FIX_ACCEPT;
+}
+
+// LocationProvider status: 0 OUT_OF_SERVICE,
+// 1 TEMPORARILY_UNAVAILABLE, 2 AVAILABLE.
+fn hs_location_provider_status(status: Int) -> Int {
+    if status == 2 {
+        return HS_OK;
+    }
+    if status == 1 {
+        return HS_NOT_READY;
+    }
+    if status == 0 {
+        return HS_UNAVAILABLE;
+    }
+    return HS_ERROR_OUT;
+}
+
+// ---- audio record / playback sessions ----
+fn hs_audio_rate_ok(rate: Int) -> Bool {
+    return rate == 8000 || rate == 11025 || rate == 16000
+        || rate == 22050 || rate == 32000 || rate == 44100
+        || rate == 48000;
+}
+
+fn hs_audio_config_outcome(rate: Int, channels: Int,
+                           bits: Int, buffer_frames: Int,
+                           min_buffer_frames: Int) -> Int {
+    if !hs_audio_rate_ok(rate) {
+        return HS_INVALID;
+    }
+    if channels < 1 || channels > 2 {
+        return HS_INVALID;
+    }
+    if bits != 8 && bits != 16 && bits != 32 {
+        return HS_INVALID;
+    }
+    if buffer_frames < min_buffer_frames
+        || min_buffer_frames <= 0 {
+        return HS_INVALID;
+    }
+    return HS_OK;
+}
+
+fn hs_audio_frames_for_ms(rate: Int, ms: Int) -> Int {
+    if rate <= 0 || ms <= 0 {
+        return 0;
+    }
+    return rate * ms / 1000;
+}
+
+fn hs_audio_bytes(rate: Int, channels: Int, bits: Int,
+                  ms: Int) -> Int {
+    return hs_audio_frames_for_ms(rate, ms) * channels
+        * (bits / 8);
+}
+
+fn hs_recording_cap_reached(bytes: Int, max_bytes: Int,
+                            duration_ms: Int,
+                            max_duration_ms: Int) -> Bool {
+    if max_bytes > 0 && bytes >= max_bytes {
+        return true;
+    }
+    if max_duration_ms > 0
+        && duration_ms >= max_duration_ms {
+        return true;
+    }
+    return false;
+}
+
+// Audio focus events / playback actions.
+const HS_FOCUS_GAIN: Int = 1;
+const HS_FOCUS_LOSS: Int = 2;
+const HS_FOCUS_LOSS_TRANSIENT: Int = 3;
+const HS_FOCUS_LOSS_DUCK: Int = 4;
+const HS_PLAY_CONTINUE: Int = 0;
+const HS_PLAY_PAUSE: Int = 1;
+const HS_PLAY_DUCK: Int = 2;
+const HS_PLAY_RESUME: Int = 3;
+const HS_PLAY_STOP: Int = 4;
+
+fn hs_playback_focus_action(focus_event: Int,
+                            duckable: Bool,
+                            was_playing: Bool) -> Int {
+    if focus_event == HS_FOCUS_GAIN {
+        if was_playing {
+            return HS_PLAY_RESUME;
+        }
+        return HS_PLAY_CONTINUE;
+    }
+    if focus_event == HS_FOCUS_LOSS {
+        return HS_PLAY_STOP;
+    }
+    if focus_event == HS_FOCUS_LOSS_TRANSIENT {
+        return HS_PLAY_PAUSE;
+    }
+    if focus_event == HS_FOCUS_LOSS_DUCK {
+        if duckable {
+            return HS_PLAY_DUCK;
+        }
+        return HS_PLAY_PAUSE;
+    }
+    return HS_PLAY_PAUSE;
+}
+
+fn hs_playback_position_clamp(position_ms: Int,
+                              duration_ms: Int) -> Int {
+    if position_ms < 0 {
+        return 0;
+    }
+    if duration_ms > 0 && position_ms > duration_ms {
+        return duration_ms;
+    }
+    return position_ms;
+}
+
+// ---- biometric prompt session ----
+// Negative button and device-credential fallback are
+// mutually exclusive in the platform prompt; sensitive
+// operations need STRONG + crypto binding. No raw biometric
+// data is an input or output anywhere in this unit.
+fn hs_biometric_config_outcome(strength: Int,
+                               required_strength: Int,
+                               crypto_bound: Bool,
+                               sensitive: Bool,
+                               negative_button: Bool,
+                               device_credential: Bool)
+                               -> Int {
+    if negative_button && device_credential {
+        return HS_INVALID;
+    }
+    if strength <= 0 || strength < required_strength {
+        return HS_NOT_READY;
+    }
+    if !adp_biometric_binding_ok(strength, crypto_bound,
+                                 sensitive) {
+        return HS_DENIED;
+    }
+    return HS_OK;
+}
+
+// Prompt may start only outside lockout. Permanent lockout
+// needs the device credential (user action), never a retry.
+fn hs_biometric_may_prompt(now_ms: Int, lockout_until_ms: Int,
+                           permanent_lockout: Bool,
+                           enrolled: Bool) -> Int {
+    if !enrolled {
+        return HS_NOT_READY;
+    }
+    if permanent_lockout {
+        return HS_LOCKED_OUT;
+    }
+    if now_ms < lockout_until_ms {
+        return HS_LOCKED_OUT;
+    }
+    return HS_OK;
+}
+
+// An enrollment change invalidates every outstanding
+// authorization (new finger/face added by whoever held the
+// unlocked phone must not inherit old approvals).
+fn hs_biometric_enrollment_valid(issued_version: Int,
+                                 current_version: Int) -> Bool {
+    return issued_version == current_version
+        && issued_version > 0;
+}
+
+// ---- bluetooth session ----
+// Scan throttling: the OS blocks scanning started more than
+// 5 times in 30 s; a scan window is capped here at 30 s.
+fn hs_bt_scan_may_start(adapter_on: Bool, perm_state: Int,
+                        scans_in_window: Int,
+                        window_ms: Int,
+                        requested_duration_ms: Int) -> Int {
+    if !adapter_on {
+        return HS_UNAVAILABLE;
+    }
+    if perm_state != ADP_PERM_GRANTED {
+        return HS_DENIED;
+    }
+    if requested_duration_ms <= 0
+        || requested_duration_ms > 30000 {
+        return HS_INVALID;
+    }
+    if scans_in_window >= 5 && window_ms < 30000 {
+        return HS_BUSY;
+    }
+    return HS_OK;
+}
+
+fn hs_bt_sighting_accept(rssi: Int, min_rssi: Int,
+                         duplicate: Bool,
+                         last_seen_ms: Int, now_ms: Int,
+                         dedup_window_ms: Int) -> Bool {
+    if rssi == 0 || rssi < -127 || rssi > 20 {
+        return false;
+    }
+    if rssi < min_rssi {
+        return false;
+    }
+    if duplicate && dedup_window_ms > 0
+        && now_ms - last_seen_ms < dedup_window_ms {
+        return false;
+    }
+    return true;
+}
+
+fn hs_bt_mtu_clamp(requested: Int) -> Int {
+    if requested < 23 {
+        return 23;
+    }
+    if requested > 517 {
+        return 517;
+    }
+    return requested;
+}
+
+// GATT operation gate: property bits are the Bluetooth
+// assigned values (read 2, write-no-response 4, write 8,
+// notify 16, indicate 32); op uses the same bit.
+fn hs_bt_gatt_may(connected: Bool, properties: Int,
+                  op: Int) -> Int {
+    if !connected {
+        return HS_NOT_READY;
+    }
+    if op != 2 && op != 4 && op != 8 && op != 16
+        && op != 32 {
+        return HS_INVALID;
+    }
+    if (properties & op) == 0 {
+        return HS_DENIED;
+    }
+    return HS_OK;
+}
+
+// ScanCallback.onScanFailed codes 1..6.
+fn hs_bt_scan_failure(error_code: Int) -> Int {
+    if error_code == 1 || error_code == 5
+        || error_code == 6 {
+        return HS_BUSY;
+    }
+    if error_code == 4 {
+        return HS_UNAVAILABLE;
+    }
+    return HS_ERROR_OUT;
+}
+
+// GATT status subset: 0 success, 8 connection timeout,
+// 19 peer terminated, 22 local terminated, 133 generic
+// (transient in practice; recovery decides the retry).
+fn hs_bt_gatt_status(status: Int) -> Int {
+    if status == 0 {
+        return HS_OK;
+    }
+    if status == 8 {
+        return HS_TIMEOUT;
+    }
+    if status == 19 || status == 22 {
+        return HS_CANCELLED;
+    }
+    if status == 133 {
+        return HS_ERROR_OUT;
+    }
+    return HS_ERROR_OUT;
+}
+
+fn hs_bt_reconnect_decision(attempts: Int, adapter_on: Bool,
+                            perm_state: Int,
+                            bonded: Bool) -> Int {
+    if !adapter_on {
+        return HS_REC_USER_ACTION;
+    }
+    if perm_state != ADP_PERM_GRANTED {
+        return HS_REC_SETTINGS;
+    }
+    if attempts >= HS_MAX_RECOVERIES {
+        return HS_REC_GIVE_UP;
+    }
+    if bonded {
+        return HS_REC_RETRY_BACKOFF;
+    }
+    return HS_REC_USER_ACTION;
+}
+
+// ---- NFC session ----
+// Reader mode is foreground-only; a tag write larger than
+// the tag capacity or to a read-only tag is refused before
+// it reaches the controller.
+fn hs_nfc_may_start(adapter_on: Bool, in_foreground: Bool,
+                    reader_mode: Bool) -> Int {
+    if !adapter_on {
+        return HS_UNAVAILABLE;
+    }
+    if reader_mode && !in_foreground {
+        return HS_DENIED;
+    }
+    return HS_OK;
+}
+
+fn hs_nfc_tag_decision(tag_present: Bool, write: Bool,
+                       writable: Bool, capacity_bytes: Int,
+                       payload_bytes: Int) -> Int {
+    if !tag_present {
+        return HS_NOT_READY;
+    }
+    if payload_bytes < 0 {
+        return HS_INVALID;
+    }
+    if write {
+        if !writable {
+            return HS_DENIED;
+        }
+        if capacity_bytes <= 0
+            || payload_bytes > capacity_bytes {
+            return HS_INVALID;
+        }
+    }
+    return HS_OK;
+}
+
+// NFC error families fed by the adapter: 1 tag lost,
+// 2 I/O, 3 format, 4 read-only, 5 capacity.
+fn hs_nfc_error(family: Int) -> Int {
+    if family == 1 {
+        return HS_INTERRUPTED_OUT;
+    }
+    if family == 3 || family == 5 {
+        return HS_INVALID;
+    }
+    if family == 4 {
+        return HS_DENIED;
+    }
+    return HS_ERROR_OUT;
+}
+
+// ---- error taxonomy over outcomes ----
+fn hs_outcome_category(outcome: Int) -> Int {
+    if outcome == HS_OK {
+        return HS_CAT_NONE;
+    }
+    if outcome == HS_CANCELLED {
+        return HS_CAT_USER;
+    }
+    if outcome == HS_DENIED {
+        return HS_CAT_PERMISSION;
+    }
+    if outcome == HS_UNAVAILABLE
+        || outcome == HS_INTERRUPTED_OUT {
+        return HS_CAT_HARDWARE;
+    }
+    if outcome == HS_INVALID {
+        return HS_CAT_CONFIG;
+    }
+    if outcome == HS_BUSY || outcome == HS_TIMEOUT
+        || outcome == HS_NOT_READY {
+        return HS_CAT_TRANSIENT;
+    }
+    if outcome == HS_LOCKED_OUT {
+        return HS_CAT_SECURITY;
+    }
+    if outcome == HS_STALE_CALLBACK {
+        return HS_CAT_TRANSIENT;
+    }
+    if outcome == HS_CONFLICT {
+        return HS_CAT_TRANSIENT;
+    }
+    return HS_CAT_FATAL;
+}
+
+fn hs_error_retryable(category: Int, outcome: Int) -> Bool {
+    if category == HS_CAT_TRANSIENT {
+        return true;
+    }
+    if category == HS_CAT_HARDWARE
+        && outcome == HS_INTERRUPTED_OUT {
+        return true;
+    }
+    if category == HS_CAT_OS_SERVICE {
+        return true;
+    }
+    return false;
+}
+
+// A SecurityException from the platform always means the
+// grant is not there (revoked, never declared, or one-time
+// grant expired): permission category, settings path.
+fn hs_security_exception_outcome() -> Int {
+    return HS_DENIED;
+}
+
+fn hs_outcome_name(outcome: Int) -> String {
+    if outcome == HS_STALE_CALLBACK {
+        return "stale-callback";
+    }
+    if outcome == HS_INTERRUPTED_OUT {
+        return "interrupted";
+    }
+    if outcome == HS_CONFLICT {
+        return "conflict";
+    }
+    return adp_outcome_name(outcome);
+}
+
+// ---- manifest planning (least privilege, per SDK) ----
+// bt_variant_mask: bit0 scan, bit1 connect, bit2 advertise.
+// An app opting into none declares none (the reference app).
+fn hs_manifest_permissions(kinds: &List<Int>,
+                           location_variant: Int,
+                           bt_variant_mask: Int,
+                           sdk: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < kinds.len() {
+        var variants: List<Int> = [0];
+        if kinds[i] == HS_LOCATION {
+            variants = [location_variant];
+            if location_variant == ADP_LOC_BACKGROUND {
+                // Background is declared in addition to a
+                // foreground permission, never instead of it.
+                variants = [ADP_LOC_FINE, ADP_LOC_BACKGROUND];
+            }
+        }
+        if kinds[i] == HS_BLUETOOTH {
+            variants = [];
+            if (bt_variant_mask & 1) != 0 {
+                variants.push(HS_BT_SCAN);
+            }
+            if (bt_variant_mask & 2) != 0 {
+                variants.push(HS_BT_CONNECT);
+            }
+            if (bt_variant_mask & 4) != 0 {
+                variants.push(HS_BT_ADVERTISE);
+            }
+            if variants.len() == 0 {
+                variants = [HS_BT_SCAN];
+            }
+        }
+        var v = 0;
+        while v < variants.len() {
+            let perm = hs_permission(kinds[i], variants[v], sdk);
+            if perm != "" {
+                var seen = false;
+                var j = 0;
+                while j < out.len() {
+                    if out[j] == perm {
+                        seen = true;
+                    }
+                    j = j + 1;
+                }
+                if !seen {
+                    out.push(adp_copy(&perm));
+                }
+            }
+            v = v + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_manifest_features(kinds: &List<Int>,
+                        location_variant: Int)
+                        -> List<String> {
+    return adp_manifest_features(kinds, location_variant);
+}
+
+fn hs_overdeclared_count(declared: &List<String>,
+                         kinds: &List<Int>,
+                         location_variant: Int,
+                         bt_variant_mask: Int,
+                         sdk: Int) -> Int {
+    let needed = hs_manifest_permissions(kinds,
+                                         location_variant,
+                                         bt_variant_mask, sdk);
+    var extra = 0;
+    var i = 0;
+    while i < declared.len() {
+        var ok = false;
+        var j = 0;
+        while j < needed.len() {
+            if declared[i] == needed[j] {
+                ok = true;
+            }
+            j = j + 1;
+        }
+        if !ok {
+            extra = extra + 1;
+        }
+        i = i + 1;
+    }
+    return extra;
+}
