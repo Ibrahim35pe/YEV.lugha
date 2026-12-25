@@ -7,7 +7,15 @@ integrity_check, exact rows/typeof, schema SQL, index usage,
 page/freelist counts, header fields, transaction visibility,
 rollback byte-identity, rollback-journal crash recovery (by
 SQLite itself and by YEV), modification of a Python-written
-database, drop/vacuum, YEV-reader read-back, WAL refusal.
+database, drop/vacuum, YEV-reader read-back, WAL mode in
+both directions (YEV writes WAL Python reads/checkpoints and
+vice versa, torn/uncommitted WAL tails, reader snapshot
+isolation, journal-mode switching), CHECK / FOREIGN KEY
+enforcement (incl. cascade/set-null/set-default/restrict,
+deferred, composite, self-referencing) and trigger firing
+(BEFORE/AFTER, UPDATE OF, WHEN, RAISE
+ABORT/FAIL/IGNORE/ROLLBACK, recursive on/off), plus the SQL
+expression evaluator checked against SQLite itself.
 
 Usage: python3 scripts/check_sqlite_write.py   (from repo root)
 Uses ./target/debug/yevc; builds it with cargo if missing.
@@ -109,14 +117,17 @@ def header_fields(path):
     }
 
 
-def check_header(path, label, page_size):
+def check_header(path, label, page_size, wal=False):
     h = header_fields(path)
     check(f"{label} header magic",
           h["magic"] == b"SQLite format 3\x00", repr(h["magic"]))
     check(f"{label} header page_size",
           h["page_size"] == page_size, str(h))
-    check(f"{label} header read/write versions 1 (rollback)",
-          h["write_version"] == 1 and h["read_version"] == 1)
+    want_version = 2 if wal else 1
+    check(f"{label} header read/write versions "
+          f"{want_version} ({'wal' if wal else 'rollback'})",
+          h["write_version"] == want_version
+          and h["read_version"] == want_version)
     check(f"{label} header schema format 4, utf-8",
           h["schema_format"] == 4 and h["encoding"] == 1)
     check(f"{label} header db size matches file",
@@ -519,9 +530,8 @@ def main() -> int:
         out = run_scenario(exe, "modify", modify)
         for marker in [
                 "inserted_rowid 202",
-                "trigger_error table has triggers",
-                "fk_error table has FOREIGN KEY constraints",
-                "check_error table has CHECK constraints",
+                "fk_error FOREIGN KEY constraint failed",
+                "check_error CHECK constraint failed: x>0",
                 "wor_error WITHOUT ROWID table is not supported",
                 "expr_error table has an expression index"]:
             check(f"modify marker {marker[:28]!r}",
@@ -559,6 +569,15 @@ def main() -> int:
                ("table", "without_rowid_t"),
                ("table", "with_expr_index"),
                ("index", "idx_expr")} <= objects, str(objects))
+        check("modify trigger/fk/check tables enforced",
+              conn.execute("SELECT id,v FROM with_trigger")
+              .fetchall() == [(1, "x")]
+              and conn.execute("SELECT id,pid FROM with_fk")
+              .fetchall() == [(1, 1)]
+              and conn.execute("SELECT x FROM with_check")
+              .fetchall() == [(5,)]
+              and conn.execute("SELECT id FROM parent")
+              .fetchall() == [(1,)])
         check("modify preserved data + view works",
               conn.execute("SELECT k,v FROM without_rowid_t")
               .fetchall() == [("keep", 7)]
@@ -589,27 +608,474 @@ def main() -> int:
               .fetchone()[0] > 0)
         conn.close()
 
-        # ---- WAL refusal ----
+        # ---- WAL: Python writes, YEV opens/writes ----
         wal = tmp / "wal.db"
         conn = sqlite3.connect(wal)
         mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
         check("wal fixture is WAL", mode == ("wal",), str(mode))
-        conn.execute("CREATE TABLE t (x TEXT)")
-        conn.execute("INSERT INTO t VALUES ('wal-row')")
+        conn.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        conn.execute("INSERT INTO t VALUES (1, 'wal-row')")
         conn.commit()
         conn.close()
-        before = hashlib.sha256(wal.read_bytes()).hexdigest()
         out = run_scenario(exe, "wal_refusal", wal)
-        check("wal refusal message",
-              "wal_error WAL-mode database: writing is not "
-              "supported" in out, out)
-        check("wal file untouched by refusal",
-              hashlib.sha256(wal.read_bytes()).hexdigest()
-              == before)
+        check("wal open rows marker", "wal_open_rows 1" in out,
+              out)
         conn = sqlite3.connect(wal)
-        check("wal db still usable by SQLite",
-              conn.execute("SELECT x FROM t").fetchall()
-              == [("wal-row",)])
+        integrity(conn, "wal-python-after-yev")
+        check("wal db still WAL with YEV row",
+              conn.execute("PRAGMA journal_mode").fetchone()
+              == ("wal",)
+              and conn.execute("SELECT v FROM t ORDER BY id")
+              .fetchall() == [("wal-row",), ("yev-row",)])
+        conn.close()
+
+        # ---- WAL: YEV creates, Python verifies ----
+        wal_create = tmp / "wal_create.db"
+        out = run_scenario(exe, "wal_create", wal_create)
+        frames = printed_int(out, "wal_frames_before_checkpoint")
+        check("wal_create frames before checkpoint",
+              frames is not None and frames > 0, out)
+        check("wal_create checkpointed all frames",
+              printed_int(out, "wal_checkpointed") == frames,
+              out)
+        check_header(wal_create, "wal_create", 512, wal=True)
+        wal_file = Path(str(wal_create) + "-wal")
+        check("wal_create wal truncated by close checkpoint",
+              not wal_file.exists()
+              or wal_file.stat().st_size == 0)
+        conn = sqlite3.connect(wal_create)
+        integrity(conn, "wal_create")
+        check("wal_create journal_mode wal in SQLite",
+              conn.execute("PRAGMA journal_mode").fetchone()
+              == ("wal",))
+        check("wal_create rows exact",
+              conn.execute("SELECT id,v FROM t ORDER BY id")
+              .fetchall() == [
+                  (1, "before-wal"), (2, "in-wal-1"),
+                  (3, "in-wal-2"), (4, "auto-ckpt"),
+                  (5, "tail")])
+        check("wal_create ghost row absent",
+              conn.execute("SELECT count(*) FROM t WHERE "
+                           "v='ghost'").fetchone() == (0,))
+        conn.close()
+
+        # ---- WAL: YEV commits without checkpoint, Python
+        # replays the -wal file ----
+        wal_nc = tmp / "wal_no_close.db"
+        shutil.copy(wal_create, wal_nc)
+        out = run_scenario(exe, "wal_no_close", wal_nc)
+        check("wal_no_close count before",
+              printed_int(out, "wal_count_before") == 5, out)
+        check("wal_no_close left frames",
+              (printed_int(out, "wal_frames") or 0) > 0, out)
+        wal_nc_file = Path(str(wal_nc) + "-wal")
+        check("wal_no_close wal file non-empty",
+              wal_nc_file.exists()
+              and wal_nc_file.stat().st_size > 32)
+        # YEV reader (std/db.yev) replays the same WAL.
+        out = run_scenario(exe, "reader_wal", wal_nc)
+        check("reader_wal rows include uncheckpointed",
+              printed_int(out, "reader_wal_rows") == 6, out)
+        check("reader_wal frames reported",
+              (printed_int(out, "reader_wal_frames") or 0) > 0,
+              out)
+        conn = sqlite3.connect(wal_nc)
+        integrity(conn, "wal_no_close-python-replay")
+        check("python replays YEV wal frames",
+              conn.execute("SELECT count(*) FROM t").fetchone()
+              == (6,)
+              and conn.execute(
+                  "SELECT v FROM t WHERE id=6").fetchone()
+              == ("yev-wal-row",))
+        ckpt = conn.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        check("python checkpoints YEV wal",
+              ckpt[0] == 0 and ckpt[1] == ckpt[2], str(ckpt))
+        conn.close()
+
+        # ---- WAL: Python uncheckpointed frames, YEV replays
+        # and checkpoints ----
+        wal_src = tmp / "wal_src.db"
+        conn = sqlite3.connect(wal_src)
+        conn.execute("PRAGMA page_size=512")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        conn.executemany("INSERT INTO t VALUES (?,?)",
+                         [(i, f"py-{i}") for i in range(1, 51)])
+        conn.commit()
+        # Copy db+wal while frames are uncheckpointed.
+        wal_py = tmp / "wal_python.db"
+        shutil.copy(wal_src, wal_py)
+        shutil.copy(str(wal_src) + "-wal", str(wal_py) + "-wal")
+        conn.close()
+        out = run_scenario(exe, "wal_open_write", wal_py)
+        check("yev replays python wal count",
+              printed_int(out, "wal_open_count") == 50, out)
+        check("yev saw python wal frames",
+              (printed_int(out, "wal_open_frames") or 0) > 0,
+              out)
+        conn = sqlite3.connect(wal_py)
+        integrity(conn, "wal_python-after-yev")
+        check("wal_python rows after YEV insert+checkpoint",
+              conn.execute("SELECT count(*) FROM t").fetchone()
+              == (51,)
+              and conn.execute(
+                  "SELECT v FROM t WHERE id=51").fetchone()
+              == ("yev-added",)
+              and conn.execute(
+                  "SELECT v FROM t WHERE id=50").fetchone()
+              == ("py-50",))
+        conn.close()
+
+        # ---- WAL crash recovery: torn tail, bad checksum,
+        # uncommitted frames are ignored by YEV ----
+        for label, mutate in [
+                ("torn", lambda data: data + b"\x00" * 100),
+                ("truncated", lambda data: data[:-100]),
+                ("badcksum", lambda data: data[:-1]
+                 + bytes([data[-1] ^ 0xFF]))]:
+            crash_wal = tmp / f"wal_crash_{label}.db"
+            shutil.copy(wal_src, crash_wal)
+            # wal_src was checkpointed on close; rebuild an
+            # uncheckpointed wal via YEV no-close instead.
+            run_scenario(exe, "wal_no_close", crash_wal)
+            wal_bytes = Path(
+                str(crash_wal) + "-wal").read_bytes()
+            Path(str(crash_wal) + "-wal").write_bytes(
+                mutate(wal_bytes))
+            out = run_scenario(exe, "wal_open_write",
+                               crash_wal)
+            count = printed_int(out, "wal_open_count")
+            if label == "torn":
+                # Committed frames intact, garbage tail cut.
+                check("wal torn tail keeps committed row",
+                      count == 51, out)
+            else:
+                # Last commit frame damaged: that transaction
+                # is rolled back by recovery.
+                check(f"wal {label} drops damaged commit",
+                      count == 50, out)
+            conn = sqlite3.connect(crash_wal)
+            integrity(conn, f"wal_crash_{label}")
+            conn.close()
+
+        # Uncommitted frame (commit size 0) appended with a
+        # valid checksum chain must not become visible.
+        uncommitted = tmp / "wal_uncommitted.db"
+        shutil.copy(wal_src, uncommitted)
+        run_scenario(exe, "wal_no_close", uncommitted)
+        wal_path = Path(str(uncommitted) + "-wal")
+        data = wal_path.read_bytes()
+        page_size = struct.unpack(">I", data[8:12])[0]
+        salt1, salt2 = struct.unpack(">II", data[16:24])
+        # Recover checksum state from the last frame.
+        last = data[-(24 + page_size):]
+        s1, s2 = struct.unpack(">II", last[16:24])
+
+        def wal_cksum(blob, s1, s2, big_endian=False):
+            for i in range(0, len(blob), 8):
+                fmt = ">II" if big_endian else "<II"
+                x, y = struct.unpack(fmt, blob[i:i + 8])
+                s1 = (s1 + x + s2) & 0xFFFFFFFF
+                s2 = (s2 + y + s1) & 0xFFFFFFFF
+            return s1, s2
+
+        ghost_page = bytearray(last[24:])
+        frame_head = struct.pack(">IIII", 2, 0, salt1, salt2)
+        s1, s2 = wal_cksum(frame_head[:8], s1, s2)
+        s1, s2 = wal_cksum(bytes(ghost_page), s1, s2)
+        frame = frame_head + struct.pack(">II", s1, s2) \
+            + bytes(ghost_page)
+        wal_path.write_bytes(data + frame)
+        out = run_scenario(exe, "wal_open_write", uncommitted)
+        check("wal uncommitted frame invisible to YEV",
+              printed_int(out, "wal_open_count") == 51, out)
+        conn = sqlite3.connect(uncommitted)
+        integrity(conn, "wal_uncommitted")
+        check("wal uncommitted frame invisible to SQLite",
+              conn.execute("SELECT count(*) FROM t").fetchone()
+              == (52,))  # 51 + wal_open_write's yev-added
+        conn.close()
+
+        # ---- WAL reader snapshot isolation (YEV handles) ----
+        snap = tmp / "wal_snapshot.db"
+        shutil.copy(wal_create, snap)
+        out = run_scenario(exe, "wal_snapshot", snap)
+        check("snapshot stale writer refused by name",
+              "stale_error WAL changed by another writer"
+              in out, out)
+        conn = sqlite3.connect(snap)
+        integrity(conn, "wal_snapshot")
+        check("snapshot writer row present, stale absent",
+              conn.execute("SELECT count(*) FROM t WHERE "
+                           "v='writer-row'").fetchone() == (1,)
+              and conn.execute("SELECT count(*) FROM t WHERE "
+                               "v='stale-row'").fetchone()
+              == (0,))
+        conn.close()
+
+        # ---- WAL: SQLite reader snapshot vs YEV writer ----
+        live = tmp / "wal_live.db"
+        shutil.copy(wal_create, live)
+        conn = sqlite3.connect(live)
+        conn.isolation_level = None
+        conn.execute("BEGIN")
+        before = conn.execute(
+            "SELECT count(*) FROM t").fetchone()[0]
+        # YEV does not maintain the -shm wal-index, so while
+        # a SQLite connection is live it refuses WAL writes
+        # by name rather than risk losing frames when that
+        # connection checkpoints on close.
+        out = run_scenario(exe, "wal_try_write", live)
+        check("yev wal write refused while sqlite connected",
+              "-shm present" in out, out)
+        during = conn.execute(
+            "SELECT count(*) FROM t").fetchone()[0]
+        check("sqlite reader snapshot not disturbed",
+              during == before, f"{before} -> {during}")
+        conn.execute("COMMIT")
+        conn.close()
+        # Once the SQLite connection is gone, YEV writes and
+        # SQLite replays on reconnect.
+        run_scenario(exe, "wal_no_close", live)
+        conn = sqlite3.connect(live)
+        check("sqlite reconnect sees YEV wal commit",
+              conn.execute("SELECT count(*) FROM t").fetchone()
+              == (before + 1,))
+        integrity(conn, "wal_live")
+        conn.close()
+
+        # ---- journal mode switch back to delete ----
+        to_delete = tmp / "wal_to_delete.db"
+        shutil.copy(wal_create, to_delete)
+        run_scenario(exe, "wal_to_delete", to_delete)
+        check_header(to_delete, "wal_to_delete", 512)
+        check("wal file removed after switch to delete",
+              not Path(str(to_delete) + "-wal").exists())
+        conn = sqlite3.connect(to_delete)
+        integrity(conn, "wal_to_delete")
+        check("to_delete journal_mode delete, rows kept",
+              conn.execute("PRAGMA journal_mode").fetchone()
+              == ("delete",)
+              and conn.execute("SELECT count(*) FROM t")
+              .fetchone() == (6,))
+        conn.close()
+
+        # ---- WAL-only image: main file deleted, log remains
+        wal_only = tmp / "wal_only.db"
+        shutil.copy(wal_create, wal_only)
+        run_scenario(exe, "wal_no_close", wal_only)
+        wal_only.unlink()
+        out = run_scenario(exe, "wal_open_write", wal_only)
+        check("wal-only image recovered by YEV",
+              printed_int(out, "wal_open_count") == 6, out)
+        conn = sqlite3.connect(wal_only)
+        integrity(conn, "wal_only")
+        check("wal-only rows after checkpoint",
+              conn.execute("SELECT count(*) FROM t").fetchone()
+              == (7,))
+        conn.close()
+
+        # ---- VACUUM in WAL mode ----
+        wal_vac = tmp / "wal_vacuum.db"
+        shutil.copy(wal_create, wal_vac)
+        out = run_scenario(exe, "vacuum_only", wal_vac)
+        check("vacuum ran in wal mode",
+              "vacuum_mode wal" in out, out)
+        conn = sqlite3.connect(wal_vac)
+        integrity(conn, "wal_vacuum")
+        check("wal_vacuum still wal, rows kept",
+              conn.execute("PRAGMA journal_mode").fetchone()
+              == ("wal",)
+              and conn.execute("SELECT count(*) FROM t")
+              .fetchone() == (5,))
+        conn.close()
+
+        # ---- CHECK / FOREIGN KEY enforcement ----
+        check_fk = tmp / "check_fk.db"
+        out = run_scenario(exe, "check_fk", check_fk)
+        for marker in [
+                "check_error CHECK constraint failed: "
+                "amount > 0",
+                "named_check_error CHECK constraint failed: "
+                "note_len",
+                "fk_error FOREIGN KEY constraint failed",
+                "restrict_error FOREIGN KEY constraint failed",
+                "deferred_error FOREIGN KEY constraint failed",
+                "drop_parent_error FOREIGN KEY constraint "
+                "failed"]:
+            check(f"check_fk marker {marker[:30]!r}",
+                  marker in out, out)
+        conn = sqlite3.connect(check_fk)
+        conn.execute("PRAGMA foreign_keys=ON")
+        integrity(conn, "check_fk")
+        check("check_fk parent rows",
+              conn.execute("SELECT id FROM parent ORDER BY id")
+              .fetchall() == [(7,), (12345,)])
+        check("check_fk child rows (set-null + orphan cleaned)",
+              conn.execute(
+                  "SELECT id,pid,amount FROM child ORDER BY id")
+              .fetchall() == [(1, None, 10), (2, None, None)])
+        check("check_fk guard/defchild/deferred rows",
+              conn.execute("SELECT pid FROM guard").fetchall()
+              == [(7,)]
+              and conn.execute("SELECT pid FROM defchild")
+              .fetchall() == [(7,)]
+              and conn.execute(
+                  "SELECT pid FROM deferred_t").fetchall()
+              == [(12345,)])
+        check("check_fk node cascade emptied table",
+              conn.execute("SELECT count(*) FROM node")
+              .fetchone() == (0,))
+        check("check_fk composite rows",
+              conn.execute("SELECT x,y FROM cc").fetchall()
+              == [(1, "one")])
+        schema_sql = dict(conn.execute(
+            "SELECT name,sql FROM sqlite_schema "
+            "WHERE type='table'").fetchall())
+        check("check_fk schema carries CHECK/REFERENCES",
+              "CHECK (amount > 0)" in schema_sql["child"]
+              and "REFERENCES" in schema_sql["child"]
+              and "ON DELETE CASCADE" in schema_sql["child"]
+              and "DEFERRABLE INITIALLY DEFERRED"
+              in schema_sql["deferred_t"],
+              str(schema_sql.get("child")))
+        fk_list = conn.execute(
+            "PRAGMA foreign_key_list(child)").fetchall()
+        check("check_fk foreign_key_list from SQLite",
+              len(fk_list) == 1 and fk_list[0][2] == "parent"
+              and fk_list[0][6] == "CASCADE"
+              and fk_list[0][5] == "SET NULL", str(fk_list))
+        # SQLite enforces the same constraints on YEV's file.
+        try:
+            conn.execute(
+                "INSERT INTO child VALUES (99, 7, 0, 'ok')")
+            check("sqlite enforces YEV check", False)
+        except sqlite3.IntegrityError as e:
+            check("sqlite enforces YEV check",
+                  "CHECK constraint failed" in str(e), str(e))
+        conn.rollback()
+        conn.close()
+
+        # ---- triggers ----
+        triggers = tmp / "triggers.db"
+        out = run_scenario(exe, "triggers", triggers)
+        for marker in ["raise_error negative balance",
+                       "fail_error fail at 99",
+                       "rollback_error rollback now"]:
+            check(f"triggers marker {marker!r}",
+                  marker in out, out)
+        conn = sqlite3.connect(triggers)
+        integrity(conn, "triggers")
+        check("triggers acct/nums/chain final rows",
+              conn.execute("SELECT id,balance FROM acct")
+              .fetchall() == [(5, 10)]
+              and conn.execute(
+                  "SELECT x FROM nums ORDER BY x").fetchall()
+              == [(5,), (7,)]
+              and conn.execute(
+                  "SELECT x FROM chain ORDER BY x").fetchall()
+              == [(0,), (0,), (1,), (1,), (2,), (3,), (4,),
+                  (5,)])
+        check("triggers audit trail",
+              conn.execute(
+                  "SELECT msg,amount FROM audit ORDER BY rowid")
+              .fetchall() == [("insert", 100),
+                              ("balance", 30),
+                              ("delete", 130)])
+        check("triggers counter/failt/child_t final",
+              conn.execute("SELECT n FROM counter").fetchall()
+              == [(1,)]
+              and conn.execute("SELECT x FROM failt")
+              .fetchall() == [(1,)]
+              and conn.execute("SELECT pid FROM child_t")
+              .fetchall() == [(2,)])
+        trigger_names = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_schema "
+            "WHERE type='trigger' ORDER BY name")]
+        check("triggers schema objects (audit dropped)",
+              trigger_names == [
+                  "acct_balance_audit", "acct_del",
+                  "acct_guard", "chain_trg", "fail_trg",
+                  "nums_skip", "parent_del", "rb_trg"],
+              str(trigger_names))
+        # SQLite fires YEV-created triggers itself.
+        conn.execute("INSERT INTO nums VALUES (-3)")
+        conn.execute("INSERT INTO nums VALUES (11)")
+        conn.commit()
+        check("sqlite fires YEV ignore trigger",
+              conn.execute(
+                  "SELECT x FROM nums ORDER BY x").fetchall()
+              == [(5,), (7,), (11,)])
+        try:
+            conn.execute("INSERT INTO acct VALUES (6, -1)")
+            check("sqlite fires YEV guard trigger", False)
+        except sqlite3.IntegrityError as e:
+            check("sqlite fires YEV guard trigger",
+                  str(e) == "negative balance", str(e))
+        conn.rollback()
+        conn.close()
+
+        # ---- Python-written FK cascade + trigger, YEV DML --
+        py_fk = tmp / "py_fk.db"
+        conn = sqlite3.connect(py_fk)
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE c (pid INTEGER REFERENCES p(id) "
+            "ON DELETE CASCADE)")
+        conn.execute("CREATE TABLE log (m TEXT)")
+        conn.execute(
+            "CREATE TRIGGER c_del AFTER DELETE ON c "
+            "BEGIN INSERT INTO log VALUES ('child gone'); END")
+        conn.execute("INSERT INTO p VALUES (1)")
+        conn.executemany("INSERT INTO c VALUES (1)",
+                         [(), ()])
+        conn.commit()
+        conn.close()
+        out = run_scenario(exe, "py_fk_cascade", py_fk)
+        conn = sqlite3.connect(py_fk)
+        integrity(conn, "py_fk_cascade")
+        check("yev cascade + python trigger fired twice",
+              conn.execute("SELECT count(*) FROM c").fetchone()
+              == (0,)
+              and conn.execute("SELECT m FROM log").fetchall()
+              == [("child gone",), ("child gone",)])
+        conn.close()
+
+        # ---- expression evaluator vs SQLite ----
+        out = run_scenario(exe, "expr")
+        conn = sqlite3.connect(":memory:")
+        expr_cases = 0
+        for line in out.splitlines():
+            if line.startswith("expr ") and " = " in line:
+                expr, _, shown = line[5:].rpartition(" = ")
+                expr_cases += 1
+                value = conn.execute(
+                    f"SELECT {expr}").fetchone()[0]
+                if value is None:
+                    want = "NULL"
+                elif isinstance(value, float):
+                    want = None  # compare numerically below
+                elif isinstance(value, bytes):
+                    want = value.decode("latin1")
+                else:
+                    want = str(value)
+                if want is None:
+                    try:
+                        same = abs(float(shown) - value) \
+                            <= abs(value) * 1e-12 + 1e-12
+                    except ValueError:
+                        same = False
+                else:
+                    same = shown == want
+                check(f"expr matches sqlite: {expr}", same,
+                      f"yev={shown!r} sqlite={value!r}")
+        check("expr cases compared", expr_cases >= 50,
+              str(expr_cases))
         conn.close()
 
     print(f"YEV scenario checks: {yev_checks}, "

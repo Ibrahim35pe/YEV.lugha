@@ -46,7 +46,10 @@
 //   * actors: fields/handlers, `self: &Self`/`&mut Self`
 //     handlers with owned message parameters, reserved
 //     generated names, tell (Unit handler -> Bool) vs ask
-//     (T handler -> T) handle calls, `Name::spawn(capacity,
+//     (R handler -> R) handle calls, generic actors
+//     `actor Name<T, ...>` (no bounds, no duplicate/`Self`
+//     parameters; spawn infers the type arguments from the
+//     initial fields), `Name::spawn(capacity,
 //     fields...) -> (Name, Task<State>)`, generated
 //     stop/is_stopped/mailbox_len/mailbox_capacity, state
 //     fields readable on the joined state but actor fields
@@ -147,7 +150,7 @@ fn is_keyword(word: &String) -> Bool {
 
 fn is_reserved_later(word: &String) -> Bool {
     return word == "async" || word == "await"
-        || word == "module" || word == "pub" || word == "unsafe"
+        || word == "module" || word == "unsafe"
         || word == "throws" || word == "try";
 }
 
@@ -1056,6 +1059,7 @@ struct Checker {
     checking: Int,
     allow_self: Int,
     expr_kind: Int,
+    expr_ctor: Int,
     expr_recv_place: Int,
     last_place: Int,
     last_borrow_mut: Int,
@@ -1073,7 +1077,29 @@ struct Checker {
     last_block_diverges: Int,
     last_stmt_diverges: Int,
     expr_diverges: Int,
-    pat_let_counts: List<Int>
+    pat_let_counts: List<Int>,
+    type_parent: List<String>,
+    type_flags: List<Int>,
+    type_file: List<String>,
+    field_vis: List<Int>,
+    field_def: List<Int>,
+    meth_vis: List<Int>,
+    meth_flags: List<Int>,
+    meth_trait: List<String>,
+    impls_owner: List<String>,
+    impls_trait: List<String>,
+    trait_impl_owner: List<String>,
+    trait_impl_trait: List<String>,
+    cur_meth_vis: Int,
+    cur_meth_flags: Int,
+    cur_meth_trait: String,
+    super_next: Int,
+    expr_super: Int,
+    in_closure: Int,
+    type_pos: List<Int>,
+    meth_pos: List<Int>,
+    impls_pos: List<Int>,
+    cur_meth_pos: Int
 }
 
 fn new_checker() -> Checker {
@@ -1092,7 +1118,8 @@ fn new_checker() -> Checker {
         expr_recv_bare: "",
         last_bare: "", last_borrow: "",
         loop_depth: 0, return_count: 0, unknown_import: 0,
-        checking: 1, allow_self: 0, expr_kind: 0, expr_recv_place: 0,
+        checking: 1, allow_self: 0, expr_kind: 0, expr_ctor: 0,
+        expr_recv_place: 0,
         last_place: 0, last_borrow_mut: 0,
         suppress_moved: 0, last_was_moved: 0,
         loop_labels: [], pat_borrowed: 0,
@@ -1101,7 +1128,16 @@ fn new_checker() -> Checker {
         chain_bares: [], chain_bare_tys: [],
         last_block_diverges: 0, last_stmt_diverges: 0,
         expr_diverges: 0,
-        pat_let_counts: []
+        pat_let_counts: [],
+        type_parent: [], type_flags: [], type_file: [],
+        field_vis: [], field_def: [],
+        meth_vis: [], meth_flags: [], meth_trait: [],
+        impls_owner: [], impls_trait: [],
+        trait_impl_owner: [], trait_impl_trait: [],
+        cur_meth_vis: 0, cur_meth_flags: 0, cur_meth_trait: "",
+        super_next: 0, expr_super: 0, in_closure: 0,
+        type_pos: [], meth_pos: [], impls_pos: [],
+        cur_meth_pos: 0
     };
 }
 
@@ -1443,7 +1479,17 @@ fn type_has_tparam(c: &Checker, t: &String) -> Bool {
     return false;
 }
 
+// Directional compatibility: `a` is the expected type, `b`
+// the found type. At the top level (allow_sub) a subclass
+// value/reference may be used where an ancestor is expected
+// (upcast); inside containers types stay invariant
+// (List<Dog> is not List<Animal>).
 fn compatible(c: &Checker, a_in: &String, b_in: &String) -> Bool {
+    return compatible_inner(c, a_in, b_in, true);
+}
+
+fn compatible_inner(c: &Checker, a_in: &String, b_in: &String,
+                    allow_sub: Bool) -> Bool {
     if str_eq(a_in, b_in) {
         return true;
     }
@@ -1462,10 +1508,20 @@ fn compatible(c: &Checker, a_in: &String, b_in: &String) -> Bool {
     // &mut T where &T is expected, and &String where String is
     // expected (the builtin/stdlib convention), are accepted.
     if starts_with(&a, &"(&mut ") && starts_with(&b, &"(& ") {
-        return compatible(c, &strip_ref(&a), &strip_ref(&b));
+        return compatible_inner(c, &strip_ref(&a), &strip_ref(&b), allow_sub);
     }
     if starts_with(&b, &"(&mut ") && starts_with(&a, &"(& ") {
-        return compatible(c, &strip_ref(&a), &strip_ref(&b));
+        return compatible_inner(c, &strip_ref(&a), &strip_ref(&b), allow_sub);
+    }
+    if allow_sub && is_bare_type(&a) && is_bare_type(&b)
+        && is_subtype_name(c, &b, &a) {
+        return true;
+    }
+    if allow_sub && is_ref_type(&a) && is_ref_type(&b)
+        && !(starts_with(&a, &"(&mut ")
+             && !starts_with(&b, &"(&mut "))
+        && is_subtype_name(c, &strip_ref(&b), &strip_ref(&a)) {
+        return true;
     }
     if str_eq(&b, &"String")
         && str_eq(&strip_ref(&a), &"String") {
@@ -1504,7 +1560,17 @@ fn compatible(c: &Checker, a_in: &String, b_in: &String) -> Bool {
     }
     var i: Int = 0;
     while i < args_a.len() {
-        if str_eq(&head_a, &"fn-type") && i == 0 {
+        if allow_sub && c.expr_ctor != 0
+            && (str_eq(&head_a, &"Option")
+                || str_eq(&head_a, &"Result")) {
+            // `Option::Some(dog)` where Option<Animal> is
+            // expected: payload upcast at the constructor.
+            // Option<Dog> itself stays invariant.
+            if !compatible_inner(c, &args_a[i], &args_b[i],
+                                 true) {
+                return false;
+            }
+        } else if str_eq(&head_a, &"fn-type") && i == 0 {
             let pa: List<String> = type_args(&args_a[0]);
             let pb: List<String> = type_args(&args_b[0]);
             if pa.len() != pb.len() {
@@ -1512,12 +1578,12 @@ fn compatible(c: &Checker, a_in: &String, b_in: &String) -> Bool {
             }
             var j: Int = 0;
             while j < pa.len() {
-                if !compatible(c, &pa[j], &pb[j]) {
+                if !compatible_inner(c, &pa[j], &pb[j], false) {
                     return false;
                 }
                 j = j + 1;
             }
-        } else if !compatible(c, &args_a[i], &args_b[i]) {
+        } else if !compatible_inner(c, &args_a[i], &args_b[i], false) {
             return false;
         }
         i = i + 1;
@@ -1541,6 +1607,13 @@ fn expect_compat(c: &Checker, src: &String, pos: Int,
 }
 
 fn is_copy_type(c: &Checker, t_in: &String) -> Bool {
+    return is_copy_type_d(c, t_in, 0);
+}
+
+fn is_copy_type_d(c: &Checker, t_in: &String, depth: Int) -> Bool {
+    if depth > 32 {
+        return false;
+    }
     let t: String = expand_alias(c, t_in, 0);
     if str_eq(&t, &"Int") || str_eq(&t, &"Bool") || str_eq(&t, &"Float")
         || str_eq(&t, &"Unit") || str_eq(&t, &"?") || str_eq(&t, &"!") {
@@ -1558,6 +1631,43 @@ fn is_copy_type(c: &Checker, t_in: &String) -> Bool {
     if tidx >= 0 && str_eq(&c.type_kinds[tidx], &"actor") {
         return true;
     }
+    if tidx >= 0
+        && (str_eq(&c.type_kinds[tidx], &"struct")
+            || str_eq(&c.type_kinds[tidx], &"class")) {
+        // Copy iff every field (inherited included) is Copy.
+        var fi: Int = 0;
+        while fi < c.field_names.len() {
+            let fowner: String = dup(&c.field_owners[fi]);
+            if is_subtype_name(c, &t, &fowner)
+                && !is_copy_type_d(c, &c.field_types[fi],
+                                   depth + 1) {
+                return false;
+            }
+            fi = fi + 1;
+        }
+        return true;
+    }
+    if tidx >= 0 && str_eq(&c.type_kinds[tidx], &"enum") {
+        // Copy iff every variant payload is Copy.
+        var vi: Int = 0;
+        while vi < c.var_names.len() {
+            if str_eq(&c.var_owners[vi], &t) {
+                let payload: List<String> =
+                    split_char(&c.var_payloads[vi], 59);
+                var pi: Int = 0;
+                while pi < payload.len() {
+                    if payload[pi].len() > 0
+                        && !is_copy_type_d(c, &payload[pi],
+                                           depth + 1) {
+                        return false;
+                    }
+                    pi = pi + 1;
+                }
+            }
+            vi = vi + 1;
+        }
+        return true;
+    }
     let head: String = type_head(&t);
     if str_eq(&head, &"fn-type") {
         return true;
@@ -1568,13 +1678,63 @@ fn is_copy_type(c: &Checker, t_in: &String) -> Bool {
         if args.len() >= 1 && str_eq(&args[0], &"Channel") {
             return true;
         }
+        if args.len() >= 1 {
+            // A generic instantiation is Copy iff the
+            // substituted field/payload types are: Box<Int>
+            // copies, Box<String> moves.
+            let oidx: Int = find_in(&c.type_names, &args[0]);
+            if oidx >= 0
+                && (str_eq(&c.type_kinds[oidx], &"struct")
+                    || str_eq(&c.type_kinds[oidx], &"enum")) {
+                let tps: List<String> =
+                    tparam_names(&c.type_tparams[oidx]);
+                var gargs: List<String> = [];
+                var ai: Int = 1;
+                while ai < args.len() {
+                    gargs.push(dup(&args[ai]));
+                    ai = ai + 1;
+                }
+                var fi: Int = 0;
+                while fi < c.field_names.len() {
+                    if str_eq(&c.field_owners[fi], &args[0]) {
+                        let fty: String = subst_type(
+                            &c.field_types[fi], &tps, &gargs);
+                        if !is_copy_type_d(c, &fty, depth + 1) {
+                            return false;
+                        }
+                    }
+                    fi = fi + 1;
+                }
+                var vi: Int = 0;
+                while vi < c.var_names.len() {
+                    if str_eq(&c.var_owners[vi], &args[0]) {
+                        let payload: List<String> = split_char(
+                            &c.var_payloads[vi], 59);
+                        var pi: Int = 0;
+                        while pi < payload.len() {
+                            if payload[pi].len() > 0 {
+                                let pty: String = subst_type(
+                                    &payload[pi], &tps, &gargs);
+                                if !is_copy_type_d(c, &pty,
+                                                   depth + 1) {
+                                    return false;
+                                }
+                            }
+                            pi = pi + 1;
+                        }
+                    }
+                    vi = vi + 1;
+                }
+                return true;
+            }
+        }
     }
     if str_eq(&head, &"Option") || str_eq(&head, &"Result")
         || str_eq(&head, &"tuple-type") {
         let args: List<String> = type_args(&t);
         var i: Int = 0;
         while i < args.len() {
-            if !is_copy_type(c, &args[i]) {
+            if !is_copy_type_d(c, &args[i], depth + 1) {
                 return false;
             }
             i = i + 1;
@@ -1615,7 +1775,26 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
         if contains_str(&c.tparams, t) {
             return pos;
         }
-        if find_in(&c.type_names, t) >= 0 {
+        let tidx: Int = find_in(&c.type_names, t);
+        if tidx >= 0 {
+            let tps: List<String> =
+                tparam_names(&c.type_tparams[tidx]);
+            if tps.len() > 0
+                && (str_eq(&c.type_kinds[tidx], &"struct")
+                    || str_eq(&c.type_kinds[tidx], &"enum")) {
+                var gmsg: String = "generic type `";
+                gmsg = gmsg + t;
+                gmsg = gmsg + "` needs type arguments, e.g. `";
+                gmsg = gmsg + t;
+                gmsg = gmsg + "<Int";
+                var extra: Int = 1;
+                while extra < tps.len() {
+                    gmsg = gmsg + ", Int";
+                    extra = extra + 1;
+                }
+                gmsg = gmsg + ">`";
+                return die_sem_int(src, pos, &"E102", &gmsg);
+            }
             return pos;
         }
         if c.unknown_import == 1 {
@@ -1633,14 +1812,34 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
             return pos;
         }
         let name: String = dup(&args[0]);
+        let nidx: Int = find_in(&c.type_names, &name);
         if !str_eq(&name, &"Task") && !str_eq(&name, &"Channel")
             && !str_eq(&name, &"Generator")
-            && find_in(&c.type_names, &name) < 0
+            && nidx < 0
             && c.unknown_import == 0 {
             var msg: String = "unknown generic type `";
             msg = msg + &name;
             msg = msg + "`";
             return die_sem_int(src, pos, &"E101", &msg);
+        }
+        if nidx >= 0 {
+            let tps: List<String> =
+                tparam_names(&c.type_tparams[nidx]);
+            if tps.len() == 0 {
+                var msg: String = "unknown generic type `";
+                msg = msg + &name;
+                msg = msg + "`";
+                return die_sem_int(src, pos, &"E101", &msg);
+            }
+            if args.len() - 1 != tps.len() {
+                var msg: String = "`";
+                msg = msg + &name;
+                msg = msg + "` takes ";
+                msg = msg + int_to_string(tps.len());
+                msg = msg + " type argument(s), found ";
+                msg = msg + int_to_string(args.len() - 1);
+                return die_sem_int(src, pos, &"E102", &msg);
+            }
         }
         var i: Int = 1;
         while i < args.len() {
@@ -1734,6 +1933,140 @@ fn find_method(c: &Checker, owner: &String, name: &String) -> Int {
         i = i + 1;
     }
     return 0 - 1;
+}
+
+// ---------- inheritance helpers ----------
+// type_flags bits: 1 abstract, 2 final, 4 sealed, 8 class,
+// 16 extended form. Member flags: 1 abstract, 2 final,
+// 4 override. Visibility: 0 pub, 1 protected, 2 private
+// (-1 unspecified field, resolved after registration).
+
+fn class_parent(c: &Checker, name: &String) -> String {
+    let idx: Int = find_in(&c.type_names, name);
+    if idx < 0 {
+        return "";
+    }
+    return dup(&c.type_parent[idx]);
+}
+
+fn is_subtype_name(c: &Checker, got: &String,
+                   want: &String) -> Bool {
+    if str_eq(got, want) {
+        return true;
+    }
+    var cur: String = class_parent(c, got);
+    var steps: Int = 0;
+    while cur.len() > 0 && steps <= c.type_names.len() {
+        if str_eq(&cur, want) {
+            return true;
+        }
+        cur = class_parent(c, &cur);
+        steps = steps + 1;
+    }
+    return false;
+}
+
+// Least upper bound of two types (bare class names, possibly
+// referenced), or "" when there is none.
+fn lub_name(c: &Checker, a_in: &String, b_in: &String) -> String {
+    let a: String = expand_alias(c, &strip_ref(a_in), 0);
+    let b: String = expand_alias(c, &strip_ref(b_in), 0);
+    if !is_bare_type(&a) || !is_bare_type(&b) {
+        return "";
+    }
+    var result: String = "";
+    if is_subtype_name(c, &a, &b) {
+        result = dup(&b);
+    } else if is_subtype_name(c, &b, &a) {
+        result = dup(&a);
+    } else {
+        var cur: String = class_parent(c, &a);
+        var steps: Int = 0;
+        while cur.len() > 0 && result.len() == 0
+            && steps <= c.type_names.len() {
+            if is_subtype_name(c, &b, &cur) {
+                result = dup(&cur);
+            }
+            cur = class_parent(c, &cur);
+            steps = steps + 1;
+        }
+    }
+    if result.len() == 0 {
+        return "";
+    }
+    let a_ref: Bool = is_ref_type(a_in);
+    let b_ref: Bool = is_ref_type(b_in);
+    if a_ref && b_ref {
+        if starts_with(a_in, &"(&mut ")
+            && starts_with(b_in, &"(&mut ") {
+            return "(&mut " + result + ")";
+        }
+        return "(& " + result + ")";
+    }
+    if a_ref || b_ref {
+        return "";
+    }
+    return result;
+}
+
+fn find_field_chain(c: &Checker, owner: &String,
+                    name: &String) -> Int {
+    var cur: String = dup(owner);
+    var steps: Int = 0;
+    while cur.len() > 0 && steps <= c.type_names.len() {
+        let idx: Int = find_field(c, &cur, name);
+        if idx >= 0 {
+            return idx;
+        }
+        cur = class_parent(c, &cur);
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+fn find_method_chain(c: &Checker, owner: &String,
+                     name: &String) -> Int {
+    var cur: String = dup(owner);
+    var steps: Int = 0;
+    while cur.len() > 0 && steps <= c.type_names.len() {
+        let idx: Int = find_method(c, &cur, name);
+        if idx >= 0 {
+            return idx;
+        }
+        cur = class_parent(c, &cur);
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+fn visibility_ok(c: &Checker, decl: &String, vis: Int) -> Bool {
+    if vis == 0 {
+        return true;
+    }
+    if c.cur_self.len() == 0 {
+        return false;
+    }
+    if vis == 2 {
+        return str_eq(&c.cur_self, decl);
+    }
+    return is_subtype_name(c, &c.cur_self, decl);
+}
+
+fn check_visibility(c: &Checker, src: &String, pos: Int,
+                    decl: &String, vis: Int, kind: &String,
+                    name: &String) -> Int {
+    if c.checking == 1 && !visibility_ok(c, decl, vis) {
+        var msg: String = dup(kind);
+        msg = msg + " `";
+        msg = msg + name;
+        msg = msg + "` is ";
+        msg = msg + if vis == 2 { "private" } else { "protected" };
+        msg = msg + " in class `";
+        msg = msg + decl;
+        msg = msg + "` and cannot be accessed here";
+        return die_sem_int(src, pos, &"E104", &msg);
+    }
+    return pos;
 }
 
 fn find_variant(c: &Checker, owner: &String, name: &String) -> Int {
@@ -1846,6 +2179,8 @@ fn is_builtin_name(name: &String) -> Bool {
         || str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
         || str_eq(name, &"spawn")
         || str_eq(name, &"channel")
+        || str_eq(name, &"downcast") || str_eq(name, &"is_a")
+        || str_eq(name, &"class_name")
         || str_eq(name, &"cancel_token")
         || str_eq(name, &"sleep_cancellable")
         || str_eq(name, &"spawn_cancellable");
@@ -1896,6 +2231,14 @@ fn parse_tparams(src: &String, pos: Int, allow_bounds: Bool,
     while more {
         var name_r: Res = expect_ident(src, p);
         p = name_r.pos;
+        if contains_str(&names, &name_r.text) {
+            var dup_msg: String = "duplicate type parameter `";
+            dup_msg = dup_msg + &name_r.text;
+            dup_msg = dup_msg + "`";
+            return Res { text: "",
+                         pos: die_sem_int(src, pos, &"E101",
+                                          &dup_msg) };
+        }
         names.push(name_r.text);
         let colon_end: Int = eat(src, p, &":");
         if colon_end != p {
@@ -2064,6 +2407,12 @@ fn header_parts(encoded: &String) -> List<String> {
 fn register_type(c: &mut Checker, src: &String, pos: Int,
                  name: String, kind: String, tparams: String,
                  alias: String) -> Int {
+    if find_in(&c.fn_names, &name) >= 0 {
+        var msg: String = "duplicate definition of `";
+        msg = msg + &name;
+        msg = msg + "` (already defined as a function)";
+        return die_sem_int(src, pos, &"E101", &msg);
+    }
     if find_in(&c.type_names, &name) >= 0 {
         var msg: String = "duplicate type `";
         msg = msg + &name;
@@ -2074,6 +2423,10 @@ fn register_type(c: &mut Checker, src: &String, pos: Int,
     c.type_kinds.push(kind);
     c.type_tparams.push(tparams);
     c.type_alias.push(alias);
+    c.type_parent.push("");
+    c.type_flags.push(0);
+    c.type_file.push("");
+    c.type_pos.push(pos);
     return pos;
 }
 
@@ -2085,6 +2438,12 @@ fn register_fn(c: &mut Checker, src: &String, pos: Int,
         var msg: String = "`";
         msg = msg + &name;
         msg = msg + "` is a builtin and cannot be redefined";
+        return die_sem_int(src, pos, &"E101", &msg);
+    }
+    if find_in(&c.type_names, &name) >= 0 {
+        var msg: String = "duplicate definition of `";
+        msg = msg + &name;
+        msg = msg + "` (already defined as a type)";
         return die_sem_int(src, pos, &"E101", &msg);
     }
     if find_in(&c.fn_names, &name) >= 0 {
@@ -2103,6 +2462,14 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
                    owner: &String, header: &String) -> Int {
     let parts: List<String> = header_parts(header);
     let name: String = dup(&parts[0]);
+    if parts[1].len() > 0 {
+        var gen_msg: String = "generic methods are not supported (`";
+        gen_msg = gen_msg + owner;
+        gen_msg = gen_msg + "::";
+        gen_msg = gen_msg + &name;
+        gen_msg = gen_msg + "`)";
+        return die_sem_int(src, pos, &"E102", &gen_msg);
+    }
     if str_eq(owner, &"Generator")
         && (str_eq(&name, &"next") || str_eq(&name, &"take")
             || str_eq(&name, &"collect") || str_eq(&name, &"close")
@@ -2132,11 +2499,16 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
     c.meth_names.push(name);
     c.meth_sigs.push(dup(&parts[3]));
     c.meth_tparams.push(dup(&parts[1]));
+    c.meth_vis.push(c.cur_meth_vis);
+    c.meth_flags.push(c.cur_meth_flags);
+    c.meth_trait.push(dup(&c.cur_meth_trait));
+    c.meth_pos.push(c.cur_meth_pos);
     return pos;
 }
 
 fn register_field(c: &mut Checker, src: &String, pos: Int,
-                  owner: &String, name: String, ty: String) -> Int {
+                  owner: &String, name: String, ty: String,
+                  vis: Int, has_def: Int) -> Int {
     if find_field(c, owner, &name) >= 0 {
         var msg: String = "duplicate field `";
         msg = msg + &name;
@@ -2148,6 +2520,8 @@ fn register_field(c: &mut Checker, src: &String, pos: Int,
     c.field_owners.push(dup(owner));
     c.field_names.push(name);
     c.field_types.push(ty);
+    c.field_vis.push(vis);
+    c.field_def.push(has_def);
     return pos;
 }
 
@@ -2244,28 +2618,49 @@ fn validate_actor_handler(c: &mut Checker, src: &String,
     return pos;
 }
 
-// Register `actor Name { fields, handlers }`: the handle
-// type (kind "actor"), its fields (readable only via `self`
-// inside handlers), handler methods, and the synthetic final
-// state type `$Name$State` whose fields mirror the actor's.
+// Register `actor Name { fields, handlers }` (or the generic
+// `actor Name<T, ...> { ... }`): the handle type (kind
+// "actor"), its fields (readable only via `self` inside
+// handlers), handler methods, and the synthetic final state
+// type `$Name$State` whose fields mirror the actor's.
 fn register_actor(c: &mut Checker, src: &String, pos: Int,
                   item_pos: Int) -> Int {
     var p: Int = eat_word(src, pos, &"actor");
     var name_r: Res = expect_ident(src, p);
     p = name_r.pos;
     let owner: String = dup(&name_r.text);
-    if at_text(src, p, &"<") {
-        var msg: String = "generic actors are not supported yet: write `actor ";
-        msg = msg + &owner;
-        msg = msg + " { ... }` with concrete field types";
-        return die_sem_int(src, pos, &"E002", &msg);
+    var tp_r: Res = parse_tparams(src, p, false, &"actor");
+    p = tp_r.pos;
+    let params: List<String> = tparam_names(&tp_r.text);
+    var i: Int = 0;
+    while i < params.len() {
+        if str_eq(&params[i], &"Self") || str_eq(&params[i], &owner) {
+            var msg: String = "actor type parameter `";
+            msg = msg + &params[i];
+            msg = msg + "` collides with the actor's own name or `Self`; rename it";
+            return die_sem_int(src, pos, &"E002", &msg);
+        }
+        var j: Int = 0;
+        while j < i {
+            if str_eq(&params[j], &params[i]) {
+                var msg: String = "duplicate type parameter `";
+                msg = msg + &params[i];
+                msg = msg + "` in actor `";
+                msg = msg + &owner;
+                msg = msg + "`";
+                return die_sem_int(src, pos, &"E002", &msg);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
     }
-    register_type(c, src, item_pos, dup(&owner), "actor", "", "");
+    register_type(c, src, item_pos, dup(&owner), "actor",
+                  dup(&tp_r.text), "");
     var state_name: String = "$";
     state_name = state_name + &owner;
     state_name = state_name + "$State";
     register_type(c, src, item_pos, dup(&state_name), "struct",
-                  "", "");
+                  dup(&tp_r.text), "");
     p = expect(src, p, &"{");
     while !at_text(src, p, &"}") {
         if at_text(src, p, &"fn") || at_word(src, p, &"generator")
@@ -2291,9 +2686,11 @@ fn register_actor(c: &mut Checker, src: &String, pos: Int,
             var type_r: Res = parse_type(src, p, 1);
             p = type_r.pos;
             register_field(c, src, item_pos, &owner,
-                           dup(&field_r.text), dup(&type_r.text));
+                           dup(&field_r.text), dup(&type_r.text),
+                           0, 0);
             register_field(c, src, item_pos, &state_name,
-                           dup(&field_r.text), dup(&type_r.text));
+                           dup(&field_r.text), dup(&type_r.text),
+                           0, 0);
             let comma_end: Int = eat(src, p, &",");
             if comma_end != p {
                 p = comma_end;
@@ -2315,6 +2712,144 @@ fn is_actor_handler(c: &Checker, owner: &String,
         i = i + 1;
     }
     return false;
+}
+
+
+// Member modifiers: visibility + abstract/final/override,
+// contextual words (a field named `final` is not a modifier).
+// Res text: "vis,flags", vis -1 unspecified.
+fn parse_member_mods(src: &String, pos: Int) -> Res {
+    var p: Int = pos;
+    var vis: Int = 0 - 1;
+    var flags: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        let next_tok: Tok = peek_n(src, p, 1);
+        if str_eq(&next_tok.text, &":") {
+            scanning = false;
+        } else if at_word(src, p, &"pub")
+            || at_word(src, p, &"protected")
+            || at_word(src, p, &"private") {
+            var v: Int = 0;
+            if at_word(src, p, &"protected") {
+                v = 1;
+            } else if at_word(src, p, &"private") {
+                v = 2;
+            }
+            if vis >= 0 {
+                die_sem_int(src, p, &"E002",
+                    &"duplicate visibility modifier on a class member");
+            }
+            vis = v;
+            p = peek(src, p).end;
+        } else if at_word(src, p, &"abstract")
+            || at_word(src, p, &"final")
+            || at_word(src, p, &"override") {
+            var bit: Int = 4;
+            if at_word(src, p, &"abstract") {
+                bit = 1;
+            } else if at_word(src, p, &"final") {
+                bit = 2;
+            }
+            if (flags & bit) != 0 {
+                die_sem_int(src, p, &"E002",
+                    &"duplicate modifier on a class member");
+            }
+            flags = flags | bit;
+            p = peek(src, p).end;
+        } else {
+            scanning = false;
+        }
+    }
+    var out: String = int_to_string(vis);
+    out = out + ",";
+    out = out + int_to_string(flags);
+    return Res { text: out, pos: p };
+}
+
+fn mods_vis_of(encoded: &String) -> Int {
+    let parts: List<String> = split_char(encoded, 44);
+    if str_eq(&parts[0], &"-1") {
+        return 0 - 1;
+    }
+    return parse_int_text(&parts[0]);
+}
+
+fn mods_flags_of(encoded: &String) -> Int {
+    let parts: List<String> = split_char(encoded, 44);
+    return parse_int_text(&parts[1]);
+}
+
+// Class header up to `{`: optional abstract/final/sealed,
+// `class Name`, optional `extends Parent`, optional
+// `implements Trait, ...`.
+// Res text lines: flags, name, parent, implements-csv.
+fn parse_class_header(src: &String, pos: Int) -> Res {
+    var p: Int = pos;
+    var flags: Int = 0;
+    var scanning: Bool = true;
+    while scanning {
+        if at_word(src, p, &"abstract")
+            || at_word(src, p, &"final")
+            || at_word(src, p, &"sealed") {
+            var bit: Int = 4;
+            if at_word(src, p, &"abstract") {
+                bit = 1;
+            } else if at_word(src, p, &"final") {
+                bit = 2;
+            }
+            if flags != 0 {
+                die_sem_int(src, pos, &"E002",
+                    &"`abstract`, `final` and `sealed` cannot be combined on a class");
+            }
+            flags = bit;
+            p = peek(src, p).end;
+        } else {
+            scanning = false;
+        }
+    }
+    p = expect(src, p, &"class");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    if at_text(src, p, &"<") {
+        die_sem_int(src, pos, &"E002",
+            &"generic classes are not supported");
+    }
+    var parent: String = "";
+    if at_word(src, p, &"extends") {
+        p = eat_word(src, p, &"extends");
+        var parent_r: Res = expect_ident(src, p);
+        p = parent_r.pos;
+        parent = dup(&parent_r.text);
+        if at_text(src, p, &",") || at_word(src, p, &"extends") {
+            die_sem_int(src, pos, &"E002",
+                &"a class extends exactly one parent class; use `implements` for traits");
+        }
+    }
+    var impls: List<String> = [];
+    if at_word(src, p, &"implements") {
+        p = eat_word(src, p, &"implements");
+        var more: Bool = true;
+        while more {
+            var trait_r: Res = expect_ident(src, p);
+            p = trait_r.pos;
+            impls.push(dup(&trait_r.text));
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end == p {
+                more = false;
+            } else {
+                p = comma_end;
+            }
+        }
+    }
+    var out: String = int_to_string(flags);
+    out = out + "\n";
+    out = out + &name_r.text;
+    out = out + "\n";
+    out = out + &parent;
+    out = out + "\n";
+    out = out + join_strs(&impls, &",");
+    return Res { text: out, pos: p };
 }
 
 fn register_program(c: &mut Checker, src: &String,
@@ -2388,7 +2923,8 @@ fn register_program(c: &mut Checker, src: &String,
                 var type_r: Res = parse_type(src, p, 1);
                 p = type_r.pos;
                 register_field(c, src, item_pos, &owner,
-                               dup(&field_r.text), dup(&type_r.text));
+                               dup(&field_r.text), dup(&type_r.text),
+                               0, 0);
                 let comma_end: Int = eat(src, p, &",");
                 if comma_end == p {
                     done = true;
@@ -2479,20 +3015,56 @@ fn register_program(c: &mut Checker, src: &String,
             p = first_r.pos;
             var owner: String = dup(&first_r.text);
             let for_end: Int = eat(src, p, &"for");
-            if for_end != p {
+            let is_trait_impl: Bool = for_end != p;
+            if is_trait_impl {
                 p = for_end;
                 var type_r: Res = expect_ident(src, p);
                 p = type_r.pos;
                 owner = dup(&type_r.text);
             }
+            if is_trait_impl {
+                c.trait_impl_owner.push(dup(&owner));
+                // first_r holds the trait name in this form.
+                c.trait_impl_trait.push(dup(&first_r.text));
+            }
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
+                let member_pos: Int = skip_space(src, p);
+                var mods_r: Res = parse_member_mods(src, p);
+                p = mods_r.pos;
+                let vis: Int = mods_vis_of(&mods_r.text);
+                let mflags: Int = mods_flags_of(&mods_r.text);
+                if is_trait_impl && (vis >= 0 || mflags != 0) {
+                    die_sem_int(src, member_pos, &"E002",
+                        &"visibility/`abstract`/`final`/`override` modifiers are not allowed in a trait `impl` block");
+                }
+                if (at_word(src, p, &"get")
+                    || at_word(src, p, &"set"))
+                    && peek_n(src, p, 1).kind == K_IDENT {
+                    die_sem_int(src, p, &"E102",
+                        &"checker subset: properties (`get`/`set`) are not supported; check with Stage 0");
+                }
+                c.cur_meth_vis = if vis >= 0 { vis } else { 0 };
+                c.cur_meth_flags = mflags;
+                c.cur_meth_pos = member_pos;
+                c.cur_meth_trait = if is_trait_impl {
+                    dup(&first_r.text)
+                } else {
+                    ""
+                };
                 var header_r: Res = parse_fn_header(src, p);
                 p = header_r.pos;
                 register_method(c, src, item_pos, &owner,
                                 &header_r.text);
-                p = skip_contract_clauses(c, src, p);
-                p = skip_block(src, p);
+                c.cur_meth_vis = 0;
+                c.cur_meth_flags = 0;
+                c.cur_meth_trait = "";
+                if (mflags & 1) != 0 {
+                    p = expect(src, p, &";");
+                } else {
+                    p = skip_contract_clauses(c, src, p);
+                    p = skip_block(src, p);
+                }
             }
             p = expect(src, p, &"}");
         } else if at_text(src, p, &"trait")
@@ -2518,47 +3090,100 @@ fn register_program(c: &mut Checker, src: &String,
             p = expect(src, p, &"}");
         } else if at_word(src, p, &"abstract")
             || at_word(src, p, &"final")
-            || at_word(src, p, &"sealed") {
-            p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
-        } else if at_text(src, p, &"class") {
-            p = expect(src, p, &"class");
-            var name_r: Res = expect_ident(src, p);
-            p = name_r.pos;
-            if at_word(src, p, &"extends")
-                || at_word(src, p, &"implements") {
-                p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
-            }
-            let owner: String = dup(&name_r.text);
+            || at_word(src, p, &"sealed")
+            || at_text(src, p, &"class") {
+            var header_r: Res = parse_class_header(src, p);
+            p = header_r.pos;
+            let hparts: List<String> =
+                split_char(&header_r.text, 10);
+            let class_flags: Int = parse_int_text(&hparts[0]);
+            let owner: String = dup(&hparts[1]);
+            let parent: String = dup(&hparts[2]);
             register_type(c, src, item_pos, dup(&owner), "class",
                           "", "");
+            let oidx: Int = find_in(&c.type_names, &owner);
+            c.type_parent[oidx] = dup(&parent);
+            var flags: Int = 8 | class_flags;
+            if class_flags != 0 || parent.len() > 0
+                || hparts[3].len() > 0 {
+                flags = flags | 16;
+            }
+            c.type_flags[oidx] = flags;
+            c.type_file[oidx] = dup(path);
+            if hparts[3].len() > 0 {
+                let impl_names: List<String> =
+                    split_char(&hparts[3], 44);
+                var ii: Int = 0;
+                while ii < impl_names.len() {
+                    c.impls_owner.push(dup(&owner));
+                    c.impls_trait.push(dup(&impl_names[ii]));
+                    c.impls_pos.push(item_pos);
+                    ii = ii + 1;
+                }
+            }
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
-                if at_word(src, p, &"pub")
-                    || at_word(src, p, &"protected")
-                    || at_word(src, p, &"private")
-                    || at_word(src, p, &"abstract")
-                    || at_word(src, p, &"final")
-                    || at_word(src, p, &"override") {
-                    p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
+                let member_pos: Int = skip_space(src, p);
+                var mods_r: Res = parse_member_mods(src, p);
+                p = mods_r.pos;
+                let vis: Int = mods_vis_of(&mods_r.text);
+                let mflags: Int = mods_flags_of(&mods_r.text);
+                if vis >= 0 || mflags != 0 {
+                    c.type_flags[oidx] =
+                        c.type_flags[oidx] | 16;
+                }
+                if (at_word(src, p, &"get")
+                    || at_word(src, p, &"set"))
+                    && peek_n(src, p, 1).kind == K_IDENT {
+                    die_sem_int(src, p, &"E102",
+                        &"checker subset: properties (`get`/`set`) are not supported; check with Stage 0");
                 }
                 if at_text(src, p, &"fn")
                     || at_word(src, p, &"generator")
                     || at_word(src, p, &"lazy") {
-                    var header_r: Res = parse_fn_header(src, p);
-                    p = header_r.pos;
+                    c.cur_meth_vis =
+                        if vis >= 0 { vis } else { 0 };
+                    c.cur_meth_flags = mflags;
+                    c.cur_meth_pos = member_pos;
+                    c.cur_meth_trait = "";
+                    var mheader_r: Res = parse_fn_header(src, p);
+                    p = mheader_r.pos;
                     register_method(c, src, item_pos, &owner,
-                                    &header_r.text);
-                    p = skip_contract_clauses(c, src, p);
-                    p = skip_block(src, p);
+                                    &mheader_r.text);
+                    c.cur_meth_vis = 0;
+                    c.cur_meth_flags = 0;
+                    if (mflags & 1) != 0 {
+                        p = expect(src, p, &";");
+                    } else {
+                        p = skip_contract_clauses(c, src, p);
+                        p = skip_block(src, p);
+                    }
                 } else {
+                    if mflags != 0 {
+                        die_sem_int(src, member_pos, &"E002",
+                            &"`abstract`/`final`/`override` apply to methods, not fields");
+                    }
                     var field_r: Res = expect_ident(src, p);
                     p = field_r.pos;
                     p = expect(src, p, &":");
                     var type_r: Res = parse_type(src, p, 1);
                     p = type_r.pos;
+                    var has_def: Int = 0;
+                    let eq_end: Int = eat(src, p, &"=");
+                    if eq_end != p {
+                        has_def = 1;
+                        c.type_flags[oidx] =
+                            c.type_flags[oidx] | 16;
+                        let saved_checking: Int = c.checking;
+                        c.checking = 0;
+                        var def_r: Res =
+                            parse_expr(c, src, eq_end, false, 1);
+                        p = def_r.pos;
+                        c.checking = saved_checking;
+                    }
                     register_field(c, src, item_pos, &owner,
                                    dup(&field_r.text),
-                                   dup(&type_r.text));
+                                   dup(&type_r.text), vis, has_def);
                     let comma_end: Int = eat(src, p, &",");
                     if comma_end != p {
                         p = comma_end;
@@ -2566,6 +3191,7 @@ fn register_program(c: &mut Checker, src: &String,
                 }
             }
             p = expect(src, p, &"}");
+            check_infinite_size(c, src, item_pos, &owner);
         } else if at_text(src, p, &"type") {
             p = expect(src, p, &"type");
             var name_r: Res = expect_ident(src, p);
@@ -2600,6 +3226,7 @@ fn reset_shape(c: &mut Checker) -> Unit {
     c.last_borrow = "";
     c.last_borrow_mut = 0;
     c.expr_kind = 0;
+    c.expr_ctor = 0;
     c.expr_name = "";
     c.expr_recv = "";
     c.expr_recv_bare = "";
@@ -2629,6 +3256,29 @@ fn bin_type(c: &Checker, src: &String, pos: Int, op: &String,
         return "Bool";
     }
     if str_eq(op, &"==") || str_eq(op, &"!=") {
+        let eq_head: String = type_head(&strip_ref(&lt));
+        var eq_bad: Bool = str_eq(&eq_head, &"fn-type")
+            || str_eq(&eq_head, &"tuple-type")
+            || str_eq(&eq_head, &"List")
+            || str_eq(&eq_head, &"Option")
+            || str_eq(&eq_head, &"Result")
+            || str_eq(&eq_head, &"generic");
+        if !eq_bad && is_bare_type(&strip_ref(&lt)) {
+            let eq_idx: Int =
+                find_in(&c.type_names, &strip_ref(&lt));
+            if eq_idx >= 0
+                && (str_eq(&c.type_kinds[eq_idx], &"struct")
+                    || str_eq(&c.type_kinds[eq_idx], &"class")
+                    || str_eq(&c.type_kinds[eq_idx], &"enum")
+                    || str_eq(&c.type_kinds[eq_idx], &"actor")) {
+                eq_bad = true;
+            }
+        }
+        if eq_bad && !type_has_tparam(c, &lt) {
+            var msg: String = display_type(&strip_ref(&lt));
+            msg = msg + " does not support equality";
+            die_sem_int(src, pos, &"E102", &msg);
+        }
         if !compatible(c, &strip_ref(&lt), &strip_ref(&rt)) {
             var msg: String = "operator `";
             msg = msg + op;
@@ -3231,6 +3881,31 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
         || str_eq(name, &"eprint") || str_eq(name, &"eprintln")
         || str_eq(name, &"to_string") {
         arity_check(c, src, pos, 1, &what);
+        if c.checking == 1 && arg_types.len() == 1 {
+            let arg_ty: String =
+                expand_alias(c, &strip_ref(&arg_types[0]), 0);
+            let printable: Bool = str_eq(&arg_ty, &"Int")
+                || str_eq(&arg_ty, &"Bool")
+                || str_eq(&arg_ty, &"String")
+                || str_eq(&arg_ty, &"Float")
+                || str_eq(&arg_ty, &"Float32")
+                || str_eq(&arg_ty, &"Int8")
+                || str_eq(&arg_ty, &"Int16")
+                || str_eq(&arg_ty, &"Int32")
+                || str_eq(&arg_ty, &"Byte")
+                || str_eq(&arg_ty, &"UInt16")
+                || str_eq(&arg_ty, &"UInt32")
+                || str_eq(&arg_ty, &"UInt64")
+                || str_eq(&arg_ty, &"Char")
+                || str_eq(&arg_ty, &"?");
+            if !printable {
+                var msg: String = "`";
+                msg = msg + name;
+                msg = msg + "` cannot print ";
+                msg = msg + display_type(&arg_ty);
+                die_sem_int(src, pos, &"E102", &msg);
+            }
+        }
         if str_eq(name, &"to_string") {
             return "String";
         }
@@ -3338,6 +4013,21 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
             return dup(&arg_types[0]);
         }
         return "?";
+    }
+    if str_eq(name, &"class_name") {
+        arity_check(c, src, pos, 1, &what);
+        if arg_types.len() == 1 && c.checking == 1 {
+            let arg_ty: String =
+                expand_alias(c, &strip_ref(&arg_types[0]), 0);
+            let aidx: Int = find_in(&c.type_names, &arg_ty);
+            if aidx < 0
+                || !str_eq(&c.type_kinds[aidx], &"class") {
+                var msg: String = "`class_name` needs a class value, found ";
+                msg = msg + display_type(&arg_types[0]);
+                die_sem_int(src, pos, &"E102", &msg);
+            }
+        }
+        return "String";
     }
     if str_eq(name, &"cancel_token") {
         arity_check(c, src, pos, 0, &what);
@@ -3668,8 +4358,23 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
             return "Int";
         }
     }
-    let midx: Int = find_method(c, &owner, method);
+    let midx: Int = find_method_chain(c, &owner, method);
     if midx >= 0 {
+        let decl: String = dup(&c.meth_owners[midx]);
+        check_visibility(c, src, pos, &decl, c.meth_vis[midx],
+                         &"method", method);
+        if c.expr_super == 1
+            && (c.meth_flags[midx] & 1) != 0 {
+            var msg: String = "`super.";
+            msg = msg + method;
+            msg = msg + "(...)` has no parent implementation: `";
+            msg = msg + &decl;
+            msg = msg + "::";
+            msg = msg + method;
+            msg = msg + "` is abstract";
+            die_sem_int(src, pos, &"E102", &msg);
+        }
+        c.expr_super = 0;
         let sig: String = dup(&c.meth_sigs[midx]);
         let mtparams: String = dup(&c.meth_tparams[midx]);
         var params: List<String> = sig_params(&sig);
@@ -3696,8 +4401,17 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
             params = rest;
         }
         // Substitute Self and the owner's type parameters.
+        // For a generic owner Self is the receiver
+        // instantiation itself, so `same(other: Self)` on a
+        // Box<Int> rejects a Box<String>.
+        var self_value: String = dup(&decl);
+        let decl_idx: Int = find_in(&c.type_names, &decl);
+        if decl_idx >= 0
+            && tparam_names(&c.type_tparams[decl_idx]).len() > 0 {
+            self_value = dup(&recv);
+        }
         var subst_names: List<String> = ["Self"];
-        var subst_values: List<String> = [dup(&recv)];
+        var subst_values: List<String> = [self_value];
         let oidx: Int = find_in(&c.type_names, &owner);
         if oidx >= 0 {
             let owner_tparams: List<String> =
@@ -3806,8 +4520,16 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
         var i: Int = 0;
         while i < owner_tparams.len() {
             out = out + " ";
-            out = out + subst_from_encoded(&owner_tparams[i],
-                                           &encoded);
+            let arg: String = subst_from_encoded(
+                &owner_tparams[i], &encoded);
+            // A parameter the payload does not mention
+            // (Either::Right binds R, not L) stays unknown
+            // here; the expected type pins it in Stage 0.
+            out = out + if str_eq(&arg, &owner_tparams[i]) {
+                "?"
+            } else {
+                dup(&arg)
+            };
             i = i + 1;
         }
         out = out + ")";
@@ -3817,7 +4539,9 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
     if oidx2 >= 0 && str_eq(&c.type_kinds[oidx2], &"actor")
         && str_eq(variant, &"spawn") {
         // Name::spawn(capacity, initial_fields...)
-        //   -> (Name, Task<$Name$State>)
+        //   -> (Name, Task<$Name$State>); for a generic actor
+        // the type arguments are inferred from the initial
+        // field values, as in Stage 0.
         var field_types: List<String> = ["Int"];
         var i: Int = 0;
         while i < c.field_names.len() {
@@ -3826,18 +4550,42 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
             }
             i = i + 1;
         }
-        var empty: List<String> = [];
-        check_args(c, src, pos, &field_types, &empty, &what);
-        var out: String = "(tuple-type ";
+        let owner_tparams: List<String> =
+            tparam_names(&c.type_tparams[oidx2]);
+        let encoded: String = check_args(c, src, pos, &field_types,
+                                         &owner_tparams, &what);
+        if owner_tparams.len() == 0 {
+            var out: String = "(tuple-type ";
+            out = out + owner;
+            out = out + " (generic Task $";
+            out = out + owner;
+            out = out + "$State))";
+            return out;
+        }
+        var args: String = "";
+        var j: Int = 0;
+        while j < owner_tparams.len() {
+            args = args + " ";
+            args = args + subst_from_encoded(&owner_tparams[j],
+                                             &encoded);
+            j = j + 1;
+        }
+        var out: String = "(tuple-type (generic ";
         out = out + owner;
-        out = out + " (generic Task $";
+        out = out + &args;
+        out = out + ") (generic Task (generic $";
         out = out + owner;
-        out = out + "$State))";
+        out = out + "$State";
+        out = out + &args;
+        out = out + ")))";
         return out;
     }
     // Associated function Type::name(...)
-    let midx: Int = find_method(c, owner, variant);
+    let midx: Int = find_method_chain(c, owner, variant);
     if midx >= 0 {
+        let decl: String = dup(&c.meth_owners[midx]);
+        check_visibility(c, src, pos, &decl, c.meth_vis[midx],
+                         &"method", variant);
         let sig: String = dup(&c.meth_sigs[midx]);
         let mtparams: String = dup(&c.meth_tparams[midx]);
         var params: List<String> = sig_params(&sig);
@@ -3848,8 +4596,27 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
                 die_sem_int(src, pos, &"E102", &msg);
             }
         }
+        // For a generic owner, Self is the instantiation over
+        // its own parameters and those parameters are inferred
+        // from the arguments: Box::make(7) is a Box<Int>.
+        let decl_idx: Int = find_in(&c.type_names, &decl);
+        var owner_tps: List<String> = [];
+        var self_value: String = dup(&decl);
+        if decl_idx >= 0 {
+            owner_tps = tparam_names(&c.type_tparams[decl_idx]);
+            if owner_tps.len() > 0 {
+                self_value = "(generic " + &decl;
+                var oi: Int = 0;
+                while oi < owner_tps.len() {
+                    self_value = self_value + " "
+                        + &owner_tps[oi];
+                    oi = oi + 1;
+                }
+                self_value = self_value + ")";
+            }
+        }
         var subst_names: List<String> = ["Self"];
-        var subst_values: List<String> = [dup(owner)];
+        var subst_values: List<String> = [self_value];
         var i: Int = 0;
         while i < params.len() {
             params[i] = subst_type(&params[i], &subst_names,
@@ -3858,10 +4625,30 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
         }
         let ret: String = subst_type(&sig_ret(&sig), &subst_names,
                                      &subst_values);
+        var infer_tps: List<String> = tparam_names(&mtparams);
+        i = 0;
+        while i < owner_tps.len() {
+            if !contains_str(&infer_tps, &owner_tps[i]) {
+                infer_tps.push(dup(&owner_tps[i]));
+            }
+            i = i + 1;
+        }
         let encoded: String = check_args(c, src, pos, &params,
-                                         &tparam_names(&mtparams),
+                                         &infer_tps,
                                          &what);
-        return subst_from_encoded(&ret, &encoded);
+        var result: String = subst_from_encoded(&ret, &encoded);
+        i = 0;
+        while i < owner_tps.len() {
+            if contains_name(&result, &owner_tps[i]) {
+                var q_names: List<String> = [
+                    dup(&owner_tps[i])];
+                var q_values: List<String> = ["?"];
+                result = subst_type(&result, &q_names,
+                                    &q_values);
+            }
+            i = i + 1;
+        }
+        return result;
     }
     if c.checking == 1 && c.unknown_import == 0 {
         if find_in(&c.type_names, owner) < 0
@@ -3881,8 +4668,8 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
     return "?";
 }
 
-fn field_type(c: &Checker, recv_type: &String,
-              field: &String) -> String {
+fn field_type(c: &mut Checker, src: &String, pos: Int,
+              recv_type: &String, field: &String) -> String {
     let recv: String = expand_alias(c, &strip_ref(recv_type), 0);
     if str_eq(&type_head(&recv), &"tuple-type") {
         let args: List<String> = type_args(&recv);
@@ -3904,10 +4691,13 @@ fn field_type(c: &Checker, recv_type: &String,
         return "?";
     }
     let owner: String = owner_of(&recv);
-    let fidx: Int = find_field(c, &owner, field);
+    let fidx: Int = find_field_chain(c, &owner, field);
     if fidx < 0 {
         return "?";
     }
+    let decl: String = dup(&c.field_owners[fidx]);
+    check_visibility(c, src, pos, &decl, c.field_vis[fidx],
+                     &"field", field);
     var ty: String = dup(&c.field_types[fidx]);
     let oidx: Int = find_in(&c.type_names, &owner);
     if oidx >= 0 {
@@ -3929,7 +4719,7 @@ fn field_type(c: &Checker, recv_type: &String,
     }
     if contains_name(&ty, &"Self") {
         var names: List<String> = ["Self"];
-        var values: List<String> = [dup(&recv)];
+        var values: List<String> = [dup(&decl)];
         ty = subst_type(&ty, &names, &values);
     }
     return ty;
@@ -3999,19 +4789,94 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                         c, src, call_pos, &sig_params(&sig),
                         &tparam_names(&ftp), &what);
                     ty = subst_from_encoded(&sig_ret(&sig), &encoded);
+                    // Bound satisfaction for inferred type
+                    // arguments, and unbound parameters (only
+                    // inferable from the expected type, which
+                    // this checker does not propagate) become
+                    // the gradual unknown instead of leaking a
+                    // bare parameter name into later checks.
+                    let tp_names: List<String> =
+                        tparam_names(&ftp);
+                    let tp_bounds: List<String> =
+                        tparam_bounds(&ftp);
+                    let enc_parts: List<String> =
+                        split_char(&encoded, 10);
+                    var enc_names: List<String> = [];
+                    var enc_values: List<String> = [];
+                    if enc_parts.len() >= 2
+                        && enc_parts[0].len() > 0 {
+                        enc_names = split_char(&enc_parts[0], 44);
+                        enc_values = split_char(&enc_parts[1], 59);
+                    }
+                    var tpi: Int = 0;
+                    while tpi < tp_names.len() {
+                        let bound: String =
+                            if tpi < tp_bounds.len() {
+                                dup(&tp_bounds[tpi])
+                            } else {
+                                ""
+                            };
+                        let bound_idx: Int =
+                            find_in(&enc_names, &tp_names[tpi]);
+                        if bound.len() > 0 && bound_idx >= 0
+                            && c.checking == 1 {
+                            let value_ty: String = expand_alias(
+                                c,
+                                &strip_ref(
+                                    &enc_values[bound_idx]),
+                                0);
+                            if !str_eq(&value_ty, &"?")
+                                && !type_has_tparam(c, &value_ty) {
+                                var satisfied: Bool = false;
+                                let value_owner: String =
+                                    owner_of(&value_ty);
+                                var mi: Int = 0;
+                                while mi < c.trait_impl_owner.len() {
+                                    let meth_owner: String =
+                                        dup(&c.trait_impl_owner[mi]);
+                                    if str_eq(
+                                            &c.trait_impl_trait[mi],
+                                            &bound)
+                                        && (str_eq(&meth_owner,
+                                                   &value_owner)
+                                            || is_subtype_name(
+                                                c, &value_owner,
+                                                &meth_owner)) {
+                                        satisfied = true;
+                                    }
+                                    mi = mi + 1;
+                                }
+                                if !satisfied {
+                                    var msg: String =
+                                        display_type(&value_ty);
+                                    msg = msg
+                                        + " does not implement trait `";
+                                    msg = msg + &bound;
+                                    msg = msg + "` (bound on `";
+                                    msg = msg + &tp_names[tpi];
+                                    msg = msg + "`)";
+                                    die_sem_int(src, call_pos,
+                                                &"E102", &msg);
+                                }
+                            }
+                        }
+                        if bound_idx < 0 {
+                            var q_names: List<String> = [
+                                dup(&tp_names[tpi])];
+                            var q_values: List<String> = ["?"];
+                            ty = subst_type(&ty, &q_names,
+                                            &q_values);
+                        }
+                        tpi = tpi + 1;
+                    }
                 } else if is_builtin_name(&name)
                     || str_eq(&name, &"old") {
                     ty = builtin_call_type(c, src, call_pos, &name);
                 } else {
-                    // Variant constructor by bare name: Some(x),
-                    // Full(x), Ok(x), ...
-                    let vidx: Int = find_variant_any(c, &name);
-                    if vidx >= 0 {
-                        let owner: String =
-                            dup(&c.var_owners[vidx]);
-                        ty = constructor_type(c, src, call_pos,
-                                              &owner, &name);
-                    } else if str_eq(&name, &"Some") {
+                    // Bare variant constructors are only
+                    // Some/Ok/Err; Full(x) is an unknown
+                    // function in Stage 0 (write Wrap::Full(x)).
+                    if str_eq(&name, &"Some") {
                         ty = constructor_type(c, src, call_pos,
                                               &"Option", &name);
                     } else if str_eq(&name, &"Ok")
@@ -4052,6 +4917,18 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 ty = "?";
             }
             reset_shape(c);
+            if kind == 2 {
+                let cparts: List<String> = split_char(&name, 58);
+                if cparts.len() == 2
+                    && ((str_eq(&cparts[0], &"Option")
+                         && str_eq(&cparts[1], &"Some"))
+                        || (str_eq(&cparts[0], &"Result")
+                            && (str_eq(&cparts[1], &"Ok")
+                                || str_eq(&cparts[1],
+                                          &"Err")))) {
+                    c.expr_ctor = 1;
+                }
+            }
             if kind == 1 && (str_eq(&name, &"panic")
                 || str_eq(&name, &"exit")) {
                 c.expr_diverges = 1;
@@ -4139,12 +5016,19 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             let recv_type: String = dup(&ty);
             let recv_place: Int = c.last_place;
             let recv_bare: String = dup(&c.last_bare);
-            let fty: String = field_type(c, &recv_type, &field);
+            let fty: String = field_type(c, src, dot_pos, &recv_type, &field);
             let is_method: Bool =
-                find_method(c, &owner_of(&strip_ref(&recv_type)),
-                            &field) >= 0;
-            let field_exists: Bool = find_field(
+                find_method_chain(
+                    c, &owner_of(&strip_ref(&recv_type)),
+                    &field) >= 0;
+            let field_exists: Bool = find_field_chain(
                 c, &owner_of(&strip_ref(&recv_type)), &field) >= 0;
+            if c.super_next == 1 {
+                c.super_next = 0;
+                if at_text(src, p, &"(") {
+                    c.expr_super = 1;
+                }
+            }
             if !at_text(src, p, &"(") && c.checking == 1
                 && !str_eq(&recv_bare, &"self") {
                 let recv0: String =
@@ -4187,14 +5071,24 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                     die_sem_int(src, dot_pos, &"E101", &msg);
                 }
             }
+            let is_fn_field: Bool = at_text(src, p, &"(")
+                && !is_method
+                && str_eq(&type_head(&fty), &"fn-type");
             ty = fty;
             reset_shape(c);
-            c.expr_kind = 3;
-            c.expr_name = field;
-            c.expr_recv = recv_type;
-            c.expr_recv_place = recv_place;
-            c.expr_recv_bare = recv_bare;
-            c.last_place = place_of(recv_place);
+            if is_fn_field {
+                // Calling an fn-valued field; the call case
+                // sees the fn type as the callee type. A
+                // same-named method would have won above.
+                c.last_place = place_of(recv_place);
+            } else {
+                c.expr_kind = 3;
+                c.expr_name = field;
+                c.expr_recv = recv_type;
+                c.expr_recv_place = recv_place;
+                c.expr_recv_bare = recv_bare;
+                c.last_place = place_of(recv_place);
+            }
         } else {
             more = false;
         }
@@ -4215,6 +5109,10 @@ fn is_struct_lit_start(src: &String, pos: Int) -> Bool {
         return false;
     }
     let field_tok: Tok = peek_n(src, pos, 2);
+    if field_tok.kind == K_SYMBOL
+        && str_eq(&field_tok.text, &"}") {
+        return true;
+    }
     if field_tok.kind != K_IDENT {
         return false;
     }
@@ -4304,12 +5202,19 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 if str_eq(&elem_type, &"?") {
                     elem_type = dup(&elem_r.text);
                 } else if c.checking == 1
-                    && !compatible(c, &elem_type, &elem_r.text) {
+                    && !compatible(c, &elem_type, &elem_r.text)
+                    && lub_name(c, &elem_type, &elem_r.text).len()
+                        == 0 {
                     var msg: String = "list element type mismatch: expected ";
                     msg = msg + display_type(&elem_type);
                     msg = msg + ", found ";
                     msg = msg + display_type(&elem_r.text);
                     die_sem_int(src, pos, &"E102", &msg);
+                }
+                let lub: String =
+                    lub_name(c, &elem_type, &elem_r.text);
+                if lub.len() > 0 {
+                    elem_type = lub;
                 }
                 let comma_end: Int = eat(src, p, &",");
                 if comma_end == p {
@@ -4355,7 +5260,9 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         let moved_else: List<Int> = snapshot_moved(c);
         merge_moved(c, &moved_then, &moved_else);
         if c.checking == 1
-            && !compatible(c, &then_r.text, &else_r.text) {
+            && !compatible(c, &then_r.text, &else_r.text)
+            && lub_name(c, &then_r.text, &else_r.text).len()
+                == 0 {
             var msg: String = "if branches have different types: ";
             msg = msg + display_type(&then_r.text);
             msg = msg + " and ";
@@ -4365,12 +5272,14 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         reset_shape(c);
         c.expr_diverges = if then_diverges == 1
             && else_diverges == 1 { 1 } else { 0 };
-        let result: String = if str_eq(&then_r.text, &"Unit")
+        let lub: String = lub_name(c, &then_r.text, &else_r.text);
+        var result: String = dup(&then_r.text);
+        if lub.len() > 0 {
+            result = lub;
+        } else if str_eq(&then_r.text, &"Unit")
             || str_eq(&then_r.text, &"!") {
-            dup(&else_r.text)
-        } else {
-            dup(&then_r.text)
-        };
+            result = dup(&else_r.text);
+        }
         return Res { text: result, pos: p };
     }
     if at_text(src, pos, &"match") {
@@ -4383,6 +5292,51 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         var name_r: Res = expect_ident(src, pos);
         var p: Int = name_r.pos;
         let name: String = dup(&name_r.text);
+        if str_eq(&name, &"super")
+            && find_local(c, &name) < 0 {
+            if c.in_closure == 1 && c.checking == 1 {
+                die_sem_int(src, pos, &"E102",
+                    &"`super` cannot be used inside a closure; call the parent method outside the closure and capture the result");
+            }
+            let cur_self: String = dup(&c.cur_self);
+            let parent: String = class_parent(c, &cur_self);
+            if parent.len() == 0 {
+                if c.checking == 1 {
+                    die_sem_int(src, pos, &"E102",
+                        &"`super` is only available inside a method of a class that extends another class");
+                }
+                return Res { text: "?", pos: p };
+            }
+            if at_text(src, p, &"::") {
+                p = expect(src, p, &"::");
+                var part_r: Res = expect_ident(src, p);
+                p = part_r.pos;
+                reset_shape(c);
+                c.expr_kind = 2;
+                c.expr_name = parent + ":" + &part_r.text;
+                return Res { text: "?", pos: p };
+            }
+            if at_text(src, p, &"(") {
+                die_sem_int(src, pos, &"E102",
+                    &"there is no `super(...)` constructor call; initialise inherited fields in the struct literal");
+            }
+            if !at_text(src, p, &".") {
+                die_sem_int(src, pos, &"E102",
+                    &"`super` is not a value; use `super.method(...)`, `super.field` or `super::associated(...)`");
+            }
+            reset_shape(c);
+            c.super_next = 1;
+            c.last_bare = "self";
+            let self_idx: Int = find_local(c, &"self");
+            c.last_place = 2;
+            if self_idx >= 0 && c.loc_mut[self_idx] == 3 {
+                c.last_place = 5;
+            } else if self_idx >= 0
+                && c.loc_mut[self_idx] == 1 {
+                c.last_place = 1;
+            }
+            return Res { text: parent, pos: p };
+        }
         if at_text(src, p, &"::")
             && at_text(src, expect(src, p, &"::"), &"<") {
             // Turbofish generic call.
@@ -4405,6 +5359,61 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             p = expect(src, p, &">");
             p = parse_args(c, src, p, ns, depth);
             reset_shape(c);
+            if (str_eq(&name, &"downcast")
+                || str_eq(&name, &"is_a"))
+                && find_in(&c.fn_names, &name) < 0 {
+                var what: String = "`";
+                what = what + &name;
+                what = what + "`";
+                arity_check(c, src, pos, 1, &what);
+                if type_args.len() != 1 {
+                    die_sem_int(src, pos, &"E102",
+                        &"`downcast`/`is_a` take exactly one target class");
+                }
+                let target: String = dup(&type_args[0]);
+                let tidx: Int = find_in(&c.type_names, &target);
+                if c.checking == 1
+                    && (tidx < 0
+                        || !str_eq(&c.type_kinds[tidx],
+                                   &"class")) {
+                    var msg: String = "unknown class `";
+                    msg = msg + &target;
+                    msg = msg + "` in `";
+                    msg = msg + &name;
+                    msg = msg + "::<...>`";
+                    die_sem_int(src, pos, &"E101", &msg);
+                }
+                var arg_ty: String = "?";
+                if c.arg_types.len() == 1 {
+                    arg_ty = expand_alias(
+                        c, &strip_ref(&c.arg_types[0]), 0);
+                }
+                if c.checking == 1 && !str_eq(&arg_ty, &"?")
+                    && !is_subtype_name(c, &arg_ty, &target)
+                    && !is_subtype_name(c, &target, &arg_ty) {
+                    var msg: String = "`";
+                    msg = msg + &name;
+                    msg = msg + "::<";
+                    msg = msg + &target;
+                    msg = msg + ">` target is unrelated to ";
+                    msg = msg + display_type(&arg_ty);
+                    die_sem_int(src, pos, &"E102", &msg);
+                }
+                if str_eq(&name, &"is_a") {
+                    return Res { text: "Bool", pos: p };
+                }
+                if c.arg_bares.len() == 1 {
+                    let arg_bare: String = dup(&c.arg_bares[0]);
+                    let arg_type0: String = dup(&c.arg_types[0]);
+                    maybe_move(c, &arg_bare, &arg_type0);
+                }
+                var out: String = "(Result ";
+                out = out + &target;
+                out = out + " ";
+                out = out + &arg_ty;
+                out = out + ")";
+                return Res { text: out, pos: p };
+            }
             if str_eq(&name, &"channel") && type_args.len() == 1 {
                 return Res {
                     text: "(generic Channel " + &type_args[0] + ")",
@@ -4495,10 +5504,14 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 }
                 return Res { text: "?", pos: p };
             }
-            let midx: Int = find_method(c, &name, &part);
+            let midx: Int = find_method_chain(c, &name, &part);
             if midx >= 0 {
+                let decl: String = dup(&c.meth_owners[midx]);
+                check_visibility(c, src, pos, &decl,
+                                 c.meth_vis[midx], &"method",
+                                 &part);
                 var names: List<String> = ["Self"];
-                var values: List<String> = [dup(&name)];
+                var values: List<String> = [dup(&decl)];
                 let sig: String = subst_type(&c.meth_sigs[midx],
                                              &names, &values);
                 return Res { text: fn_type_of_sig(&sig), pos: p };
@@ -4555,15 +5568,15 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
         if is_builtin_name(&name) || str_eq(&name, &"old") {
             return Res { text: "?", pos: p };
         }
+        // A bare variant name (Empty) is not a value in
+        // Stage 0 either; only None is.
         let vidx: Int = find_variant_any(c, &name);
-        if vidx >= 0 {
-            let owner: String = dup(&c.var_owners[vidx]);
-            let payload: List<String> =
-                split_char(&c.var_payloads[vidx], 59);
-            if payload.len() == 0 {
-                return Res { text: owner, pos: p };
-            }
-            return Res { text: "?", pos: p };
+        if vidx >= 0 && c.checking == 1
+            && c.unknown_import == 0 {
+            var msg: String = "unknown name `";
+            msg = msg + &name;
+            msg = msg + "`";
+            die_sem_int(src, pos, &"E101", &msg);
         }
         if str_eq(&name, &"None") {
             return Res { text: "(Option ?)", pos: p };
@@ -4597,8 +5610,26 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
         msg = msg + "`";
         die_sem_int(src, pos, &"E101", &msg);
     }
+    if c.checking == 1 && oidx >= 0
+        && str_eq(&c.type_kinds[oidx], &"class")
+        && (c.type_flags[oidx] & 5) != 0 {
+        var msg: String = "cannot instantiate `";
+        msg = msg + if (c.type_flags[oidx] & 1) != 0 {
+            "abstract"
+        } else {
+            "sealed"
+        };
+        msg = msg + "` class `";
+        msg = msg + &name;
+        msg = msg + "`";
+        die_sem_int(src, pos, &"E102", &msg);
+    }
     var seen: List<String> = [];
-    var more: Bool = true;
+    var lit_fields: List<String> = [];
+    var lit_ftys: List<String> = [];
+    var lit_vtys: List<String> = [];
+    var lit_bares: List<String> = [];
+    var more: Bool = !at_text(src, p, &"}");
     while more {
         var field_r: Res = expect_ident(src, p);
         p = field_r.pos;
@@ -4614,7 +5645,7 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
                 msg = msg + "` in struct literal";
                 die_sem_int(src, pos, &"E101", &msg);
             }
-            let fidx: Int = find_field(c, &name, &field);
+            let fidx: Int = find_field_chain(c, &name, &field);
             if fidx < 0 {
                 if oidx >= 0 {
                     var msg: String = "`";
@@ -4625,27 +5656,14 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
                     die_sem_int(src, pos, &"E101", &msg);
                 }
             } else {
-                let fty: String = dup(&c.field_types[fidx]);
-                var mentions_tparam: Bool = false;
-                if oidx >= 0 {
-                    let otps: List<String> =
-                        tparam_names(&c.type_tparams[oidx]);
-                    var i: Int = 0;
-                    while i < otps.len() {
-                        if contains_name(&fty, &otps[i]) {
-                            mentions_tparam = true;
-                        }
-                        i = i + 1;
-                    }
-                }
-                if !mentions_tparam {
-                    var what: String = "field `";
-                    what = what + &field;
-                    what = what + "`";
-                    expect_compat(c, src, pos, &fty, &value_r.text,
-                                  &what);
-                }
-                maybe_move(c, &bare, &value_r.text);
+                let decl: String = dup(&c.field_owners[fidx]);
+                check_visibility(c, src, pos, &decl,
+                                 c.field_vis[fidx], &"field",
+                                 &field);
+                lit_fields.push(dup(&field));
+                lit_ftys.push(dup(&c.field_types[fidx]));
+                lit_vtys.push(dup(&value_r.text));
+                lit_bares.push(dup(&bare));
             }
         }
         seen.push(field);
@@ -4663,7 +5681,9 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
     if c.checking == 1 && oidx >= 0 {
         var i: Int = 0;
         while i < c.field_names.len() {
-            if str_eq(&c.field_owners[i], &name)
+            let fowner: String = dup(&c.field_owners[i]);
+            if is_subtype_name(c, &name, &fowner)
+                && c.field_def[i] == 0
                 && !contains_str(&seen, &c.field_names[i]) {
                 var msg: String = "missing field `";
                 msg = msg + &c.field_names[i];
@@ -4673,6 +5693,54 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
                 die_sem_int(src, pos, &"E102", &msg);
             }
             i = i + 1;
+        }
+    }
+    if c.checking == 1 && oidx >= 0 {
+        // Infer the owner's type arguments from the field
+        // values, then check every field against its
+        // substituted type: Box { value: "s" } is a
+        // Box<String>, and Box2 { a: 1, b: "s" } conflicts.
+        let otps: List<String> =
+            tparam_names(&c.type_tparams[oidx]);
+        var inf_names: List<String> = [];
+        var inf_values: List<String> = [];
+        var i: Int = 0;
+        while i < lit_fields.len() {
+            unify(c, &lit_ftys[i], &lit_vtys[i], &otps,
+                  &mut inf_names, &mut inf_values);
+            i = i + 1;
+        }
+        i = 0;
+        while i < lit_fields.len() {
+            let expected: String = subst_type(&lit_ftys[i],
+                                              &inf_names,
+                                              &inf_values);
+            var what: String = "field `";
+            what = what + &lit_fields[i];
+            what = what + "`";
+            expect_compat(c, src, pos, &expected, &lit_vtys[i],
+                          &what);
+            maybe_move(c, &lit_bares[i], &lit_vtys[i]);
+            i = i + 1;
+        }
+        if otps.len() > 0 {
+            var out: String = "(generic ";
+            out = out + &name;
+            i = 0;
+            while i < otps.len() {
+                out = out + " ";
+                let bound_idx: Int = find_in(&inf_names,
+                                             &otps[i]);
+                if bound_idx >= 0 {
+                    out = out + &inf_values[bound_idx];
+                } else {
+                    out = out + "?";
+                }
+                i = i + 1;
+            }
+            out = out + ")";
+            reset_shape(c);
+            return Res { text: out, pos: p };
         }
     }
     reset_shape(c);
@@ -4729,6 +5797,8 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     let saved_loop_labels: List<String> = copy_strs(&c.loop_labels);
     let saved_pat_borrowed: Int = c.pat_borrowed;
     let saved_gen_kind: Int = c.gen_kind;
+    let saved_in_closure: Int = c.in_closure;
+    c.in_closure = 1;
     c.gen_kind = 0;
     c.loop_depth = 0;
     c.loop_labels = [];
@@ -4769,6 +5839,7 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     c.loop_labels = saved_loop_labels;
     c.pat_borrowed = saved_pat_borrowed;
     c.gen_kind = saved_gen_kind;
+    c.in_closure = saved_in_closure;
     reset_shape(c);
     var out: String = "(fn-type (params";
     i = 0;
@@ -5483,7 +6554,7 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                     let known_type: Bool =
                         find_in(&c.type_names, &name) >= 0;
                     if c.checking == 1 && known_type
-                        && find_field(c, &name, &field_r.text) < 0
+                        && find_field_chain(c, &name, &field_r.text) < 0
                         && c.unknown_import == 0 {
                         var msg: String = "`";
                         msg = msg + &name;
@@ -5492,7 +6563,7 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                         msg = msg + "`";
                         die_sem_int(src, field_pos, &"E101", &msg);
                     }
-                    let fty: String = field_type(c, &scrut,
+                    let fty: String = field_type(c, src, pos, &scrut,
                                                  &field_r.text);
                     let colon_end: Int = eat(src, p, &":");
                     if colon_end != p {
@@ -5522,7 +6593,8 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                 var missing: List<String> = [];
                 var fi: Int = 0;
                 while fi < c.field_names.len() {
-                    if str_eq(&c.field_owners[fi], &name)
+                    let fowner: String = dup(&c.field_owners[fi]);
+                    if is_subtype_name(c, &name, &fowner)
                         && !contains_str(&seen, &c.field_names[fi]) {
                         missing.push(dup(&c.field_names[fi]));
                     }
@@ -5756,7 +6828,9 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
         if arms == 0 {
             result_type = dup(&body_r.text);
         } else if c.checking == 1
-            && !compatible(c, &result_type, &body_r.text) {
+            && !compatible(c, &result_type, &body_r.text)
+            && lub_name(c, &result_type, &body_r.text).len()
+                == 0 {
             var msg: String = "match arms have different types: ";
             msg = msg + display_type(&result_type);
             msg = msg + " and ";
@@ -5766,6 +6840,10 @@ fn parse_match_check(c: &mut Checker, src: &String, pos: Int,
         if str_eq(&result_type, &"Unit")
             && !str_eq(&body_r.text, &"Unit") {
             result_type = dup(&body_r.text);
+        }
+        let lub: String = lub_name(c, &result_type, &body_r.text);
+        if lub.len() > 0 {
+            result_type = lub;
         }
         arms = arms + 1;
         if !guarded {
@@ -6868,6 +7946,7 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
     let param_names: List<String> = split_char(&parts[2], 44);
     var params: List<String> = sig_params(&parts[3]);
     var ret: String = sig_ret(&parts[3]);
+    var self_ty_all: String = dup(owner);
     if owner.len() > 0 {
         var self_names: List<String> = ["Self"];
         var self_ty: String = dup(owner);
@@ -6875,7 +7954,25 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
             || str_eq(owner, &"Channel")
             || str_eq(owner, &"Task") {
             self_ty = "(generic " + owner + " ?)";
+        } else {
+            let oidx: Int = find_in(&c.type_names, owner);
+            if oidx >= 0
+                && (str_eq(&c.type_kinds[oidx], &"struct")
+                    || str_eq(&c.type_kinds[oidx], &"enum")) {
+                let otps: List<String> =
+                    tparam_names(&c.type_tparams[oidx]);
+                if otps.len() > 0 {
+                    self_ty = "(generic " + owner;
+                    var oi: Int = 0;
+                    while oi < otps.len() {
+                        self_ty = self_ty + " " + &otps[oi];
+                        oi = oi + 1;
+                    }
+                    self_ty = self_ty + ")";
+                }
+            }
         }
+        self_ty_all = dup(&self_ty);
         var self_values: List<String> = [self_ty];
         ret = subst_type(&ret, &self_names, &self_values);
         var k: Int = 0;
@@ -6924,11 +8021,13 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
         var elem_ty: String = dup(&parts[5]);
         if owner.len() > 0 {
             var self_names2: List<String> = ["Self"];
-            var self_values2: List<String> = [dup(owner)];
+            var self_values2: List<String> = [dup(&self_ty_all)];
             elem_ty = subst_type(&elem_ty, &self_names2,
                                  &self_values2);
         }
-        validate_type(c, src, pos, &elem_ty);
+        if gen_kind > 0 {
+            validate_type(c, src, pos, &elem_ty);
+        }
         c.gen_elem = elem_ty;
     }
     if c.checking == 1 {
@@ -7052,6 +8151,543 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
     return p;
 }
 
+
+// Inheritance validation after registration (all files):
+// parent resolution, cycles, sealed same-file rule, field
+// visibility defaults, shadowing/collisions, override and
+// abstract rules, and `implements` satisfaction. Diagnostic
+// codes match Stage 0's frozen mapping.
+fn sig_self_kind(sig: &String) -> Int {
+    let params: List<String> = sig_params(sig);
+    if params.len() == 0 {
+        return 0;
+    }
+    if str_eq(&params[0], &"Self") {
+        return 1;
+    }
+    if str_eq(&params[0], &"(& Self)") {
+        return 2;
+    }
+    if str_eq(&params[0], &"(&mut Self)") {
+        return 3;
+    }
+    return 0;
+}
+
+fn override_sig_matches(c: &Checker, child_sig: &String,
+                        parent_sig: &String) -> Bool {
+    let cp: List<String> = sig_params(child_sig);
+    let pp: List<String> = sig_params(parent_sig);
+    if cp.len() != pp.len() {
+        return false;
+    }
+    if !str_eq(&sig_ret(child_sig), &sig_ret(parent_sig)) {
+        return false;
+    }
+    var i: Int = 1;
+    while i < cp.len() {
+        if !str_eq(&cp[i], &pp[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
+    var ti: Int = 0;
+    while ti < c.type_names.len() {
+        if str_eq(&c.type_kinds[ti], &"class")
+            && c.type_parent[ti].len() > 0 {
+            let parent: String = dup(&c.type_parent[ti]);
+            let pidx: Int = find_in(&c.type_names, &parent);
+            if pidx < 0 {
+                if c.unknown_import == 0 {
+                    var msg: String = "unknown parent class `";
+                    msg = msg + &parent;
+                    msg = msg + "` for class `";
+                    msg = msg + &c.type_names[ti];
+                    msg = msg + "`";
+                    die_sem_int(src, c.type_pos[ti], &"E101",
+                                &msg);
+                }
+            } else if !str_eq(&c.type_kinds[pidx], &"class") {
+                var msg: String = "class `";
+                msg = msg + &c.type_names[ti];
+                msg = msg + "` cannot extend ";
+                msg = msg + &c.type_kinds[pidx];
+                msg = msg + " `";
+                msg = msg + &parent;
+                msg = msg + "`";
+                die_sem_int(src, c.type_pos[ti], &"E101", &msg);
+            } else if str_eq(&parent, &c.type_names[ti]) {
+                var msg: String = "class `";
+                msg = msg + &parent;
+                msg = msg + "` cannot extend itself";
+                die_sem_int(src, c.type_pos[ti], &"E102", &msg);
+            } else if (c.type_flags[pidx] & 2) != 0 {
+                var msg: String = "class `";
+                msg = msg + &c.type_names[ti];
+                msg = msg + "` cannot extend `final` class `";
+                msg = msg + &parent;
+                msg = msg + "`";
+                die_sem_int(src, c.type_pos[ti], &"E102", &msg);
+            } else if (c.type_flags[pidx] & 4) != 0
+                && !str_eq(&c.type_file[pidx],
+                           &c.type_file[ti]) {
+                var msg: String = "class `";
+                msg = msg + &c.type_names[ti];
+                msg = msg + "` cannot extend `sealed` class `";
+                msg = msg + &parent;
+                msg = msg + "` from another file";
+                die_sem_int(src, c.type_pos[ti], &"E102", &msg);
+            }
+            // Cycle check.
+            var cur: String = dup(&parent);
+            var steps: Int = 0;
+            while cur.len() > 0 {
+                steps = steps + 1;
+                if steps > c.type_names.len() {
+                    var msg: String = "inheritance cycle involving class `";
+                    msg = msg + &c.type_names[ti];
+                    msg = msg + "`";
+                    die_sem_int(src, c.type_pos[ti], &"E102",
+                                &msg);
+                }
+                cur = class_parent(c, &cur);
+            }
+        }
+        ti = ti + 1;
+    }
+    // Resolve unspecified field visibility.
+    var fi: Int = 0;
+    while fi < c.field_names.len() {
+        if c.field_vis[fi] < 0 {
+            let oidx: Int = find_in(&c.type_names,
+                                    &c.field_owners[fi]);
+            c.field_vis[fi] = if oidx >= 0
+                && (c.type_flags[oidx] & 16) != 0 { 2 } else { 0 };
+        }
+        fi = fi + 1;
+    }
+    // Field shadowing and field/method collisions.
+    ti = 0;
+    while ti < c.type_names.len() {
+        if str_eq(&c.type_kinds[ti], &"class") {
+            let owner: String = dup(&c.type_names[ti]);
+            fi = 0;
+            while fi < c.field_names.len() {
+                let fowner: String = dup(&c.field_owners[fi]);
+                if is_subtype_name(c, &owner, &fowner) {
+                    let fname: String = dup(&c.field_names[fi]);
+                    var fj: Int = fi + 1;
+                    while fj < c.field_names.len() {
+                        let fjowner: String =
+                            dup(&c.field_owners[fj]);
+                        if str_eq(&c.field_names[fj], &fname)
+                            && is_subtype_name(c, &owner,
+                                               &fjowner) {
+                            var msg: String = "field `";
+                            msg = msg + &fname;
+                            msg = msg + "` shadows an inherited field in class `";
+                            msg = msg + &owner;
+                            msg = msg + "`";
+                            die_sem_int(src, c.type_pos[ti],
+                                        &"E101", &msg);
+                        }
+                        fj = fj + 1;
+                    }
+                    if find_method_chain(c, &owner, &fname) >= 0 {
+                        var msg: String = "field `";
+                        msg = msg + &fname;
+                        msg = msg + "` collides with a method of the same name in class `";
+                        msg = msg + &owner;
+                        msg = msg + "`";
+                        die_sem_int(src, c.type_pos[ti],
+                                    &"E101", &msg);
+                    }
+                }
+                fi = fi + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+    // Method rules.
+    var mi: Int = 0;
+    while mi < c.meth_names.len() {
+        let owner: String = dup(&c.meth_owners[mi]);
+        let oidx: Int = find_in(&c.type_names, &owner);
+        if oidx >= 0 && str_eq(&c.type_kinds[oidx], &"class") {
+            let mname: String = dup(&c.meth_names[mi]);
+            let msig: String = dup(&c.meth_sigs[mi]);
+            if (c.meth_flags[mi] & 1) != 0 {
+                if (c.type_flags[oidx] & 5) == 0 {
+                    var msg: String = "`abstract` method `";
+                    msg = msg + &mname;
+                    msg = msg + "` in class `";
+                    msg = msg + &owner;
+                    msg = msg + "`, which is not `abstract` or `sealed`";
+                    die_sem_int(src, c.meth_pos[mi], &"E102",
+                                &msg);
+                }
+                let sk: Int = sig_self_kind(&msig);
+                if sk != 2 && sk != 3 {
+                    var msg: String = "`abstract` method `";
+                    msg = msg + &mname;
+                    msg = msg + "` must take `self: &Self` or `self: &mut Self`";
+                    die_sem_int(src, c.meth_pos[mi], &"E102",
+                                &msg);
+                }
+                if c.meth_vis[mi] == 2 {
+                    var msg: String = "`abstract` method `";
+                    msg = msg + &mname;
+                    msg = msg + "` cannot be `private`";
+                    die_sem_int(src, c.meth_pos[mi], &"E102",
+                                &msg);
+                }
+                if (c.meth_flags[mi] & 2) != 0 {
+                    var msg: String = "method `";
+                    msg = msg + &mname;
+                    msg = msg + "` cannot be both `abstract` and `final`";
+                    die_sem_int(src, c.meth_pos[mi], &"E102",
+                                &msg);
+                }
+            }
+            let parent: String = class_parent(c, &owner);
+            var ancestor: Int = 0 - 1;
+            if parent.len() > 0 {
+                ancestor = find_method_chain(c, &parent, &mname);
+            }
+            if ancestor >= 0 && c.meth_vis[ancestor] != 2 {
+                let asig: String = dup(&c.meth_sigs[ancestor]);
+                let ask: Int = sig_self_kind(&asig);
+                let msk: Int = sig_self_kind(&msig);
+                if ask == 0 && msk == 0 {
+                    if (c.meth_flags[mi] & 4) != 0 {
+                        var msg: String = "associated function `";
+                        msg = msg + &mname;
+                        msg = msg + "` cannot be marked `override`";
+                        die_sem_int(src, c.meth_pos[mi],
+                                    &"E102", &msg);
+                    }
+                } else if ask == 0 || msk == 0 {
+                    var msg: String = "method `";
+                    msg = msg + &mname;
+                    msg = msg + "` in class `";
+                    msg = msg + &owner;
+                    msg = msg + "` conflicts with an ancestor associated function/method";
+                    die_sem_int(src, c.meth_pos[mi], &"E102",
+                                &msg);
+                } else {
+                    if c.meth_trait[mi].len() == 0
+                        && (c.meth_flags[mi] & 4) == 0 {
+                        var msg: String = "method `";
+                        msg = msg + &mname;
+                        msg = msg + "` in class `";
+                        msg = msg + &owner;
+                        msg = msg + "` overrides an ancestor method; mark it `override`";
+                        die_sem_int(src, c.meth_pos[mi],
+                                    &"E102", &msg);
+                    }
+                    if (c.meth_flags[ancestor] & 2) != 0 {
+                        var msg: String = "method `";
+                        msg = msg + &mname;
+                        msg = msg + "` cannot override a `final` method";
+                        die_sem_int(src, c.meth_pos[mi],
+                                    &"E102", &msg);
+                    }
+                    if msk == 1 {
+                        var msg: String = "method `";
+                        msg = msg + &mname;
+                        msg = msg + "` takes `self` by value and cannot override a virtual method";
+                        die_sem_int(src, c.meth_pos[mi],
+                                    &"E102", &msg);
+                    }
+                    if msk != ask
+                        || !override_sig_matches(c, &msig, &asig) {
+                        var msg: String = "override `";
+                        msg = msg + &mname;
+                        msg = msg + "` in class `";
+                        msg = msg + &owner;
+                        msg = msg + "` does not match the ancestor signature";
+                        die_sem_int(src, c.meth_pos[mi],
+                                    &"E102", &msg);
+                    }
+                    if c.meth_vis[mi] > c.meth_vis[ancestor] {
+                        var msg: String = "override `";
+                        msg = msg + &mname;
+                        msg = msg + "` in class `";
+                        msg = msg + &owner;
+                        msg = msg + "` narrows the visibility of the ancestor method";
+                        die_sem_int(src, c.meth_pos[mi],
+                                    &"E104", &msg);
+                    }
+                }
+            } else if (c.meth_flags[mi] & 4) != 0 {
+                var msg: String = "`override` method `";
+                msg = msg + &mname;
+                msg = msg + "` in class `";
+                msg = msg + &owner;
+                msg = msg + "` overrides nothing: no ancestor declares it";
+                die_sem_int(src, c.meth_pos[mi], &"E102", &msg);
+            }
+        } else if c.meth_flags[mi] != 0 {
+            var msg: String = "`abstract`/`final`/`override` method `";
+            msg = msg + &c.meth_names[mi];
+            msg = msg + "` is only allowed in a class or an inherent `impl` of a class";
+            die_sem_int(src, c.meth_pos[mi], &"E102", &msg);
+        }
+        mi = mi + 1;
+    }
+    // Abstract obligation.
+    ti = 0;
+    while ti < c.type_names.len() {
+        if str_eq(&c.type_kinds[ti], &"class")
+            && (c.type_flags[ti] & 5) == 0 {
+            let owner: String = dup(&c.type_names[ti]);
+            mi = 0;
+            while mi < c.meth_names.len() {
+                let mowner: String = dup(&c.meth_owners[mi]);
+                if (c.meth_flags[mi] & 1) != 0
+                    && is_subtype_name(c, &owner, &mowner) {
+                    let mname: String = dup(&c.meth_names[mi]);
+                    if find_method_chain(c, &owner, &mname)
+                        == mi {
+                        var msg: String = "class `";
+                        msg = msg + &owner;
+                        msg = msg + "` does not implement `abstract` method `";
+                        msg = msg + &mname;
+                        msg = msg + "`; implement it with `override` or declare the class `abstract`";
+                        die_sem_int(src, c.type_pos[ti],
+                                    &"E102", &msg);
+                    }
+                }
+                mi = mi + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+    // Implements satisfaction.
+    var ii: Int = 0;
+    while ii < c.impls_owner.len() {
+        let owner: String = dup(&c.impls_owner[ii]);
+        let trait_name: String = dup(&c.impls_trait[ii]);
+        let tidx: Int = find_in(&c.type_names, &trait_name);
+        if tidx < 0 || !str_eq(&c.type_kinds[tidx], &"trait") {
+            if c.unknown_import == 0 {
+                var msg: String = "unknown trait `";
+                msg = msg + &trait_name;
+                msg = msg + "` in `implements` of class `";
+                msg = msg + &owner;
+                msg = msg + "`";
+                die_sem_int(src, c.impls_pos[ii], &"E101",
+                            &msg);
+            }
+        } else {
+            var satisfied: Bool = false;
+            var b: Int = 0;
+            while b < c.trait_impl_owner.len() {
+                let bowner: String =
+                    dup(&c.trait_impl_owner[b]);
+                if str_eq(&c.trait_impl_trait[b], &trait_name)
+                    && is_subtype_name(c, &owner, &bowner) {
+                    satisfied = true;
+                }
+                b = b + 1;
+            }
+            let oidx: Int = find_in(&c.type_names, &owner);
+            if !satisfied && oidx >= 0
+                && (c.type_flags[oidx] & 5) != 0 {
+                var all_abstract: Bool = true;
+                mi = 0;
+                while mi < c.meth_names.len() {
+                    if str_eq(&c.meth_owners[mi], &trait_name) {
+                        let mname: String =
+                            dup(&c.meth_names[mi]);
+                        let nearest: Int =
+                            find_method_chain(c, &owner, &mname);
+                        if nearest < 0
+                            || (c.meth_flags[nearest] & 1) == 0 {
+                            all_abstract = false;
+                        } else {
+                            let decl: String =
+                                dup(&c.meth_owners[nearest]);
+                            var names: List<String> = ["Self"];
+                            var values: List<String> =
+                                [dup(&decl)];
+                            let want_sig: String = subst_type(
+                                &c.meth_sigs[mi], &names, &values);
+                            let got_sig: String = subst_type(
+                                &c.meth_sigs[nearest], &names,
+                                &values);
+                            if sig_self_kind(&got_sig)
+                                != sig_self_kind(&want_sig)
+                                || !override_sig_matches(
+                                       c, &got_sig, &want_sig) {
+                                all_abstract = false;
+                            }
+                        }
+                    }
+                    mi = mi + 1;
+                }
+                satisfied = all_abstract;
+            }
+            if !satisfied {
+                var msg: String = "class `";
+                msg = msg + &owner;
+                msg = msg + "` declares `implements ";
+                msg = msg + &trait_name;
+                msg = msg + "` but there is no `impl ";
+                msg = msg + &trait_name;
+                msg = msg + " for ";
+                msg = msg + &owner;
+                msg = msg + "` (or for an ancestor)";
+                die_sem_int(src, c.impls_pos[ii], &"E102",
+                            &msg);
+            }
+        }
+        ii = ii + 1;
+    }
+    return 0;
+}
+
+// Infinite-size types: a struct/enum/class that contains
+// itself by value (directly, mutually, or through a generic
+// instantiation such as Box<Node<T>> or Option<Node>) has no
+// finite layout. List, references, fn types and the
+// Channel/Task/Generator handles break the cycle.
+fn merge_edges(a: List<String>, b: List<String>) -> List<String> {
+    var out: List<String> = copy_strs(&a);
+    var i: Int = 0;
+    while i < b.len() {
+        if !contains_str(&out, &b[i]) {
+            out.push(dup(&b[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn collect_size_edges(c: &Checker, t: &String,
+                      owner_tps: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    if is_bare_type(t) {
+        if !contains_str(owner_tps, t) {
+            let idx: Int = find_in(&c.type_names, t);
+            if idx >= 0
+                && (str_eq(&c.type_kinds[idx], &"struct")
+                    || str_eq(&c.type_kinds[idx], &"enum")
+                    || str_eq(&c.type_kinds[idx], &"class")) {
+                out.push(dup(t));
+            }
+        }
+    } else {
+        let head: String = type_head(t);
+        if !str_eq(&head, &"List") && !str_eq(&head, &"&")
+            && !str_eq(&head, &"&mut")
+            && !str_eq(&head, &"fn-type") {
+            let args: List<String> = type_args(t);
+            if str_eq(&head, &"generic") {
+                if args.len() > 0
+                    && !str_eq(&args[0], &"Channel")
+                    && !str_eq(&args[0], &"Task")
+                    && !str_eq(&args[0], &"Generator") {
+                    out = merge_edges(copy_strs(&out),
+                        collect_size_edges(c, &args[0],
+                                           owner_tps));
+                    var i: Int = 1;
+                    while i < args.len() {
+                        out = merge_edges(copy_strs(&out),
+                            collect_size_edges(c, &args[i],
+                                               owner_tps));
+                        i = i + 1;
+                    }
+                }
+            } else {
+                var i: Int = 0;
+                while i < args.len() {
+                    out = merge_edges(copy_strs(&out),
+                        collect_size_edges(c, &args[i],
+                                           owner_tps));
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn size_edges_of(c: &Checker, name: &String) -> List<String> {
+    var out: List<String> = [];
+    let idx: Int = find_in(&c.type_names, name);
+    if idx >= 0 {
+        let tps: List<String> =
+            tparam_names(&c.type_tparams[idx]);
+        if c.type_parent[idx].len() > 0 {
+            out = merge_edges(copy_strs(&out),
+                collect_size_edges(c, &c.type_parent[idx],
+                                   &tps));
+        }
+        var i: Int = 0;
+        while i < c.field_names.len() {
+            if str_eq(&c.field_owners[i], name) {
+                out = merge_edges(copy_strs(&out),
+                    collect_size_edges(c, &c.field_types[i],
+                                       &tps));
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < c.var_names.len() {
+            if str_eq(&c.var_owners[i], name) {
+                let payload: List<String> =
+                    split_char(&c.var_payloads[i], 59);
+                var j: Int = 0;
+                while j < payload.len() {
+                    if payload[j].len() > 0 {
+                        out = merge_edges(copy_strs(&out),
+                            collect_size_edges(c, &payload[j],
+                                               &tps));
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn size_cycle(c: &Checker, name: &String,
+              stack: List<String>) -> Bool {
+    if contains_str(&stack, name) {
+        return true;
+    }
+    var next: List<String> = copy_strs(&stack);
+    next.push(dup(name));
+    let edges: List<String> = size_edges_of(c, name);
+    var i: Int = 0;
+    while i < edges.len() {
+        if size_cycle(c, &edges[i], copy_strs(&next)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn check_infinite_size(c: &Checker, src: &String, pos: Int,
+                       name: &String) -> Int {
+    if c.checking == 1 && size_cycle(c, name, []) {
+        var msg: String = "type `";
+        msg = msg + name;
+        msg = msg + "` has infinite size; break the cycle "
+            + "with a `List<...>`";
+        return die_sem_int(src, pos, &"E102", &msg);
+    }
+    return 0;
+}
+
 fn check_program(c: &mut Checker, src: &String) -> Int {
     var p: Int = 0;
     while !at_kind(src, p, K_EOF) {
@@ -7071,6 +8707,10 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             var name_r: Res = expect_ident(src, p);
             p = name_r.pos;
             let owner: String = dup(&name_r.text);
+            var tp_r: Res = parse_tparams(src, p, false, &"actor");
+            p = tp_r.pos;
+            let saved_tparams: List<String> = copy_strs(&c.tparams);
+            c.tparams = tparam_names(&tp_r.text);
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
                 if at_text(src, p, &"fn")
@@ -7091,6 +8731,7 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                 }
             }
             p = expect(src, p, &"}");
+            c.tparams = saved_tparams;
         } else if at_text(src, p, &"struct")
             || at_text(src, p, &"enum") {
             let is_struct: Bool = at_text(src, p, &"struct");
@@ -7161,6 +8802,7 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             }
             p = expect(src, p, &"}");
             c.tparams = saved_tparams;
+            check_infinite_size(c, src, item_pos, &name_r.text);
         } else if at_text(src, p, &"const") {
             p = expect(src, p, &"const");
             var name_r: Res = expect_ident(src, p);
@@ -7231,6 +8873,9 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             p = expect(src, p, &"{");
             var impl_methods: List<String> = [];
             while !at_text(src, p, &"}") {
+                var mods_r: Res = parse_member_mods(src, p);
+                p = mods_r.pos;
+                let mflags: Int = mods_flags_of(&mods_r.text);
                 // Peek the method name for trait completeness.
                 var name_pos: Int = p;
                 if at_word(src, name_pos, &"lazy") {
@@ -7244,7 +8889,12 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                 impl_methods.push(dup(&mname_r.text));
                 let ictx: Int = if trait_name.len() > 0 { 2 }
                                 else { 0 };
-                p = check_fn_ctx(c, src, p, &owner, ictx);
+                if (mflags & 1) != 0 {
+                    var aheader_r: Res = parse_fn_header(src, p);
+                    p = expect(src, aheader_r.pos, &";");
+                } else {
+                    p = check_fn_ctx(c, src, p, &owner, ictx);
+                }
             }
             p = expect(src, p, &"}");
             if trait_name.len() > 0 && c.checking == 1 {
@@ -7296,31 +8946,52 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             p = expect(src, p, &"}");
         } else if at_word(src, p, &"abstract")
             || at_word(src, p, &"final")
-            || at_word(src, p, &"sealed") {
-            p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
-        } else if at_text(src, p, &"class") {
-            p = expect(src, p, &"class");
-            var name_r: Res = expect_ident(src, p);
-            p = name_r.pos;
-            if at_word(src, p, &"extends")
-                || at_word(src, p, &"implements") {
-                p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
-            }
-            let owner: String = dup(&name_r.text);
+            || at_word(src, p, &"sealed")
+            || at_text(src, p, &"class") {
+            var header_r: Res = parse_class_header(src, p);
+            p = header_r.pos;
+            let hparts: List<String> =
+                split_char(&header_r.text, 10);
+            let owner: String = dup(&hparts[1]);
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
-                if at_word(src, p, &"pub")
-                    || at_word(src, p, &"protected")
-                    || at_word(src, p, &"private")
-                    || at_word(src, p, &"abstract")
-                    || at_word(src, p, &"final")
-                    || at_word(src, p, &"override") {
-                    p = die_sem_int(src, p, &"E102", &"checker subset: class inheritance (`extends`/`implements`/`abstract`/`final`/`sealed`/`override`/visibility) is not supported; check with Stage 0");
+                var mods_r: Res = parse_member_mods(src, p);
+                p = mods_r.pos;
+                let mflags: Int = mods_flags_of(&mods_r.text);
+                if (at_word(src, p, &"get")
+                    || at_word(src, p, &"set"))
+                    && peek_n(src, p, 1).kind == K_IDENT {
+                    die_sem_int(src, p, &"E102",
+                        &"checker subset: properties (`get`/`set`) are not supported; check with Stage 0");
                 }
                 if at_text(src, p, &"fn")
                     || at_word(src, p, &"generator")
                     || at_word(src, p, &"lazy") {
-                    p = check_fn(c, src, p, &owner);
+                    if (mflags & 1) != 0 {
+                        var aheader_r: Res =
+                            parse_fn_header(src, p);
+                        let aparts: List<String> =
+                            header_parts(&aheader_r.text);
+                        let saved_self: String = dup(&c.cur_self);
+                        let saved_allow: Int = c.allow_self;
+                        c.cur_self = dup(&owner);
+                        c.allow_self = 1;
+                        let aparams: List<String> =
+                            sig_params(&aparts[3]);
+                        var ai: Int = 0;
+                        while ai < aparams.len() {
+                            validate_type(c, src, item_pos,
+                                          &aparams[ai]);
+                            ai = ai + 1;
+                        }
+                        validate_type(c, src, item_pos,
+                                      &sig_ret(&aparts[3]));
+                        c.cur_self = saved_self;
+                        c.allow_self = saved_allow;
+                        p = expect(src, aheader_r.pos, &";");
+                    } else {
+                        p = check_fn(c, src, p, &owner);
+                    }
                 } else {
                     var field_r: Res = expect_ident(src, p);
                     p = field_r.pos;
@@ -7328,6 +8999,23 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                     var type_r: Res = parse_type(src, p, 1);
                     p = type_r.pos;
                     validate_type(c, src, item_pos, &type_r.text);
+                    let eq_end: Int = eat(src, p, &"=");
+                    if eq_end != p {
+                        let saved_self: String = dup(&c.cur_self);
+                        c.cur_self = dup(&owner);
+                        var def_r: Res =
+                            parse_expr(c, src, eq_end, false, 1);
+                        p = def_r.pos;
+                        c.cur_self = saved_self;
+                        if c.checking == 1 {
+                            var what: String = "default of field `";
+                            what = what + &field_r.text;
+                            what = what + "`";
+                            expect_compat(c, src, item_pos,
+                                          &type_r.text,
+                                          &def_r.text, &what);
+                        }
+                    }
                     let comma_end: Int = eat(src, p, &",");
                     if comma_end != p {
                         p = comma_end;
@@ -7378,6 +9066,7 @@ fn main() -> Int {
     var checker: Checker = new_checker();
     checker.visited.push(normalize_path(&path));
     register_program(&mut checker, &source, &path);
+    validate_inheritance(&mut checker, &source);
     check_program(&mut checker, &source);
     if !lib {
         let midx: Int = find_in(&checker.fn_names, &"main");

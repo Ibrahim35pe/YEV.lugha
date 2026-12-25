@@ -609,6 +609,11 @@ pub struct Checker {
     closure_depth: usize,
     pub instantiations: Vec<(FnDecl, String, HashMap<String, Type>)>,
     pub call_instantiations: HashMap<(usize, usize), (String, Vec<Type>)>,
+    /// Concrete owner (`Store$String`) inferred for an associated
+    /// function call on a generic type (`Store::spawn(...)`),
+    /// keyed by call span, so YIR lowers the right monomorphized
+    /// method even when no expected type drove the inference.
+    pub assoc_instantiations: HashMap<(usize, usize), String>,
     pub lambda_captures: HashMap<(usize, usize), Vec<(String, Type, bool)>>,
     current_type_params: Vec<(String, Option<String>)>,
     pub method_decls: HashMap<(String, String), FnDecl>,
@@ -677,6 +682,7 @@ impl Checker {
             closure_depth: 0,
             instantiations: Vec::new(),
             call_instantiations: HashMap::new(),
+            assoc_instantiations: HashMap::new(),
             lambda_captures: HashMap::new(),
             current_type_params: Vec::new(),
             method_decls: HashMap::new(),
@@ -845,13 +851,25 @@ impl Checker {
     /// (declaring owner, fn key, has self). Falls back to the
     /// generic-template base owner (`Box<Int>` -> `impl Box`)
     /// exactly as before for non-class owners.
+    /// Template/base name of a (possibly monomorphized) owner:
+    /// `Box$String` -> `Box`, `$Store$State$String` ->
+    /// `$Store$State`. Splitting on `$` is wrong for generated
+    /// names that themselves contain `$` (actor state/message
+    /// types), so go through the generic-instance registry.
+    pub fn base_owner_name(owner: &str) -> String {
+        match generic_instance(owner) {
+            Some((base, _)) => base,
+            None => owner.to_string(),
+        }
+    }
+
     pub fn lookup_method(&self, owner: &str, method: &str) -> Option<(String, String, bool)> {
         let mut candidates: Vec<String> = Vec::new();
         if self.classes.contains_key(owner) {
             candidates.extend(self.class_chain(owner));
         } else {
             candidates.push(owner.to_string());
-            let base = owner.split('$').next().unwrap_or(owner).to_string();
+            let base = Self::base_owner_name(owner);
             if base != owner {
                 candidates.push(base);
             }
@@ -1125,7 +1143,7 @@ impl Checker {
     /// Owner name used for method dispatch / trait impl lookup.
     pub fn type_owner_name(ty: &Type) -> Option<String> {
         match ty {
-            Type::Named(n) => Some(n.split('$').next().unwrap_or(n).to_string()),
+            Type::Named(n) => Some(Self::base_owner_name(n)),
             Type::Str => Some("String".into()),
             Type::Int => Some("Int".into()),
             Type::Int8 => Some("Int8".into()),
@@ -1653,6 +1671,44 @@ impl Checker {
         }
         self.err(span, "E101", format!("unknown generic type `{name}`"));
         Type::Error
+    }
+
+    /// Materialize every generic instantiation inside `ty`
+    /// (struct/enum entries for encoded names like
+    /// `$Store$State$String`). Substitution re-encodes names
+    /// without creating those entries, so a type that only ever
+    /// appears as a substituted signature type — an actor's
+    /// final state, say — would otherwise have no fields.
+    fn materialize_type(&mut self, ty: &Type, span: Span) {
+        match ty {
+            Type::Option(t) | Type::List(t) | Type::Ref(_, t) => self.materialize_type(t, span),
+            Type::Result(a, b) => {
+                self.materialize_type(a, span);
+                self.materialize_type(b, span);
+            }
+            Type::Tuple(ts) => {
+                for t in ts {
+                    self.materialize_type(t, span);
+                }
+            }
+            Type::Fn(_, params, ret) => {
+                for t in params {
+                    self.materialize_type(t, span);
+                }
+                self.materialize_type(ret, span);
+            }
+            Type::Named(n) => {
+                if let Some((base, args)) = generic_instance(n) {
+                    for a in &args {
+                        self.materialize_type(a, span);
+                    }
+                    if !args.iter().any(type_contains_param) {
+                        self.instantiate_named(&base, &args, span);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn unify(pattern: &Type, actual: &Type, subst: &mut HashMap<String, Type>) -> bool {
@@ -5943,7 +5999,7 @@ impl Checker {
                 if self.classes.contains_key(name) {
                     (name.clone(), self.class_chain(name))
                 } else {
-                    let base_owner = name.split('$').next().unwrap_or(name).to_string();
+                    let base_owner = Self::base_owner_name(name);
                     (name.clone(), vec![name.clone(), base_owner])
                 }
             }
@@ -7187,8 +7243,8 @@ impl Checker {
                         );
                     }
                     let sig = self.fns.get(&key).cloned().unwrap();
-                    // Associated function on a generic type: substitute
-                    // from the expected type when available. An async
+                    // Associated function on a generic type: infer
+                    // the owner's type arguments (below). An async
                     // associated fn's expected type is `Task<Owner<..>>`.
                     let expected_owned;
                     let expected = if sig.is_async {
@@ -7200,31 +7256,84 @@ impl Checker {
                     } else {
                         expected
                     };
-                    let sig = match expected {
-                        Some(Type::Named(n)) if n.starts_with(&format!("{owner}$")) => {
-                            match generic_instance(n) {
-                                Some((_, arg_tys)) => {
-                                    let tpl_params = self.impl_type_params(owner);
-                                    let subst: HashMap<String, Type> = tpl_params
-                                        .iter()
-                                        .map(|(name, _)| name.clone())
-                                        .zip(arg_tys)
-                                        .collect();
-                                    FnSig {
-                                        params: sig
-                                            .params
-                                            .iter()
-                                            .map(|t| subst_type(t, &subst))
-                                            .collect(),
-                                        ret: subst_type(&sig.ret, &subst),
-                                        is_async: sig.is_async,
-                                    }
+                    // Infer the owner's type arguments, in order:
+                    // the expected type (the owner itself, or any
+                    // type the return value unifies with, e.g. an
+                    // annotated tuple), then the argument types.
+                    // This is what makes `Store::spawn(8, "init", 0)`
+                    // work for a generic actor, whose final-state
+                    // type cannot be named in an annotation.
+                    let tpl_params = self.impl_type_params(owner);
+                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    if let Some(Type::Named(n)) = expected {
+                        if let Some((base, arg_tys)) = generic_instance(n) {
+                            if base == *owner {
+                                for ((name, _), ty) in tpl_params.iter().zip(arg_tys) {
+                                    subst.insert(name.clone(), ty);
                                 }
-                                None => sig,
                             }
                         }
-                        _ => sig,
+                    }
+                    if subst.len() < tpl_params.len() {
+                        if let Some(exp) = expected {
+                            Self::unify(&sig.ret, exp, &mut subst);
+                        }
+                    }
+                    let mut prechecked: Option<Vec<Type>> = None;
+                    if tpl_params.iter().any(|(n, _)| !subst.contains_key(n)) {
+                        for (arg, pattern) in args.iter().zip(sig.params.iter()) {
+                            if let Some(actual) = self.guess_type(arg) {
+                                Self::unify(pattern, &actual, &mut subst);
+                            }
+                        }
+                    }
+                    if tpl_params.iter().any(|(n, _)| !subst.contains_key(n)) {
+                        // Check the arguments once and unify their
+                        // real types (the generic-enum-variant path).
+                        let mut actuals = Vec::new();
+                        for (arg, pattern) in args.iter().zip(sig.params.iter()) {
+                            let exp = if type_contains_param(pattern) {
+                                None
+                            } else {
+                                Some(pattern)
+                            };
+                            let saved = self.reborrow;
+                            self.reborrow = matches!(pattern, Type::Ref(_, _));
+                            actuals.push(self.check_expr(arg, exp));
+                            self.reborrow = saved;
+                        }
+                        for (pattern, actual) in sig.params.iter().zip(actuals.iter()) {
+                            if !type_contains_param(actual) {
+                                Self::unify(pattern, actual, &mut subst);
+                            }
+                        }
+                        prechecked = Some(actuals);
+                    }
+                    let sig = if subst.is_empty() {
+                        sig
+                    } else {
+                        FnSig {
+                            params: sig.params.iter().map(|t| subst_type(t, &subst)).collect(),
+                            ret: subst_type(&sig.ret, &subst),
+                            is_async: sig.is_async,
+                        }
                     };
+                    for t in sig.params.iter().chain(std::iter::once(&sig.ret)) {
+                        let t = t.clone();
+                        self.materialize_type(&t, span);
+                    }
+                    if !tpl_params.is_empty()
+                        && tpl_params.iter().all(|(n, _)| subst.contains_key(n))
+                        && subst.values().all(|t| !type_contains_param(t))
+                    {
+                        let arg_tys: Vec<Type> =
+                            tpl_params.iter().map(|(n, _)| subst[n].clone()).collect();
+                        if let Type::Named(concrete) = self.instantiate_named(owner, &arg_tys, span)
+                        {
+                            self.assoc_instantiations
+                                .insert((span.line, span.col), concrete);
+                        }
+                    }
                     if type_contains_param(&sig.ret) || sig.params.iter().any(type_contains_param) {
                         self.err(
                             span,
@@ -7243,8 +7352,19 @@ impl Checker {
                             ),
                         );
                     }
-                    for (arg, pty) in args.iter().zip(sig.params.iter()) {
-                        self.check_arg(arg, pty);
+                    match &prechecked {
+                        Some(actuals) => {
+                            for ((arg, pty), got) in
+                                args.iter().zip(sig.params.iter()).zip(actuals.iter())
+                            {
+                                self.expect_type(arg.span, pty, got, "argument");
+                            }
+                        }
+                        None => {
+                            for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                                self.check_arg(arg, pty);
+                            }
+                        }
                     }
                     for arg in args.iter().skip(sig.params.len()) {
                         self.check_expr(arg, None);
@@ -7951,6 +8071,10 @@ impl Checker {
             }
         }
         let concrete = self.fns.get(&mangled).cloned().unwrap();
+        for t in concrete.params.iter().chain(std::iter::once(&concrete.ret)) {
+            let t = t.clone();
+            self.materialize_type(&t, span);
+        }
         if self.contains_ref(&concrete.ret) {
             self.err(
                 span,
@@ -8639,7 +8763,7 @@ impl Checker {
             let decl_owner = self
                 .lookup_method(owner, method)
                 .map(|(d, _, _)| d)
-                .unwrap_or_else(|| owner.split('$').next().unwrap_or(owner).to_string());
+                .unwrap_or_else(|| Self::base_owner_name(owner));
             let key = format!("{decl_owner}${method}");
             self.check_deprecated(span, &key, &format!("method `{decl_owner}::{method}`"));
             self.check_must_use(span, &key, &format!("`{decl_owner}::{method}`"), discarded);

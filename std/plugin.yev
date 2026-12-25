@@ -40,6 +40,7 @@ struct PluginManifest {
     entry: String,
     capabilities: List<String>,
     permissions: List<String>,
+    depends: List<String>,
     source_sha256: String,
     valid: Bool,
     error: String
@@ -47,6 +48,7 @@ struct PluginManifest {
 struct Plugin {
     manifest: PluginManifest,
     granted: List<String>,
+    cap_calls: List<Int>,
     calls: Int,
     call_limit: Int,
     enabled: Bool
@@ -113,27 +115,12 @@ fn plugin_name_valid(name: &String) -> Bool {
     let first = name.byte_at(0);
     return first >= 97 && first <= 122;
 }
-// MAJOR.MINOR.PATCH, digits only.
+// Strict Semantic Versioning 2.0.0 (semver.org): MAJOR.MINOR.
+// PATCH with no leading zeros, optional -prerelease and +build.
+// The original digits-only check accepted "01.02.003" and
+// unbounded components that overflowed plugin_version_parts.
 fn plugin_version_valid(version: &String) -> Bool {
-    var parts = 1;
-    var digits = 0;
-    var i = 0;
-    while i < version.len() {
-        let b = version.byte_at(i);
-        if b == 46 {
-            if digits == 0 {
-                return false;
-            }
-            parts = parts + 1;
-            digits = 0;
-        } else if b >= 48 && b <= 57 {
-            digits = digits + 1;
-        } else {
-            return false;
-        }
-        i = i + 1;
-    }
-    return parts == 3 && digits > 0;
+    return plugin_semver_parse(version).ok;
 }
 fn plugin_trim(s: &String) -> String {
     var start = 0;
@@ -187,7 +174,7 @@ fn plugin_words(line: &String) -> List<String> {
 fn plugin_invalid_manifest(source: &String, error: &String) -> PluginManifest {
     return PluginManifest {
         name: "", version: "", entry: "",
-        capabilities: [], permissions: [],
+        capabilities: [], permissions: [], depends: [],
         source_sha256: sha256_hex(source),
         valid: false, error: plugin_copy(error)
     };
@@ -203,7 +190,10 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
     var entry = "";
     var capabilities: List<String> = [];
     var permissions: List<String> = [];
+    var depends: List<String> = [];
     var seen_plugin = false;
+    var seen_name = false;
+    var seen_version = false;
     let lines = plugin_lines(source);
     var li = 0;
     while li < lines.len() {
@@ -225,8 +215,20 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
                 while w < words.len() {
                     let word = &words[w];
                     if word.starts_with(&"name=") {
+                        // Duplicate fields were silently
+                        // overwritten (last won).
+                        if seen_name {
+                            return plugin_invalid_manifest(source,
+                                &"duplicate name= field");
+                        }
+                        seen_name = true;
                         name = word.slice(5, word.len());
                     } else if word.starts_with(&"version=") {
+                        if seen_version {
+                            return plugin_invalid_manifest(source,
+                                &"duplicate version= field");
+                        }
+                        seen_version = true;
                         version = word.slice(8, word.len());
                     } else {
                         return plugin_invalid_manifest(source,
@@ -259,6 +261,17 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
                         &"duplicate permission");
                 }
                 permissions.push(plugin_copy(&words[1]));
+            } else if directive == &"@depends" {
+                if words.len() != 2
+                    || !plugin_depends_valid(&words[1]) {
+                    return plugin_invalid_manifest(source,
+                        &"malformed @depends (want capability@range)");
+                }
+                if plugin_depends_cap_seen(&depends, &words[1]) {
+                    return plugin_invalid_manifest(source,
+                        &"duplicate @depends capability");
+                }
+                depends.push(plugin_copy(&words[1]));
             } else if directive == &"@entry" {
                 if words.len() != 2 || entry.len() > 0 {
                     return plugin_invalid_manifest(source,
@@ -290,10 +303,14 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
     if entry.len() == 0 {
         return plugin_invalid_manifest(source, &"missing @entry directive");
     }
-    var needle = "fn ";
-    needle += &entry;
-    needle += "(";
-    if !source.contains(&needle) {
+    if !plugin_entry_valid(&entry) {
+        return plugin_invalid_manifest(source,
+            &"invalid @entry name");
+    }
+    // The entry must be declared on a code line. The old
+    // substring search accepted "fn entry(" inside a comment
+    // (or as part of a longer identifier).
+    if !plugin_entry_declared(source, &entry) {
         var msg = "entry function not declared in source: ";
         msg += &entry;
         return plugin_invalid_manifest(source, &msg);
@@ -301,6 +318,7 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
     return PluginManifest {
         name: name, version: version, entry: entry,
         capabilities: capabilities, permissions: permissions,
+        depends: depends,
         source_sha256: sha256_hex(source),
         valid: true, error: ""
     };
@@ -403,8 +421,15 @@ fn plugin_load_with_limit(reg: &mut PluginRegistry, source: &String,
         limit = 0;
     }
     let name = plugin_copy(&manifest.name);
+    var cap_calls: List<Int> = [];
+    i = 0;
+    while i < manifest.capabilities.len() {
+        cap_calls.push(0);
+        i = i + 1;
+    }
     reg.plugins.push(Plugin {
         manifest: manifest, granted: granted,
+        cap_calls: cap_calls,
         calls: 0, call_limit: limit, enabled: true
     });
     return PluginResult { ok: true, name: name, error: "" };
@@ -543,74 +568,46 @@ fn plugin_call(reg: &mut PluginRegistry, capability: &String,
         return PluginCallResult { ok: false, output: "", error: msg };
     }
     reg.plugins[owner].calls = reg.plugins[owner].calls + 1;
+    var ci = 0;
+    while ci < reg.plugins[owner].manifest.capabilities.len() {
+        if &reg.plugins[owner].manifest.capabilities[ci]
+            == capability {
+            reg.plugins[owner].cap_calls[ci] =
+                reg.plugins[owner].cap_calls[ci] + 1;
+        }
+        ci = ci + 1;
+    }
     let output = handler(plugin_copy(argument));
     return PluginCallResult { ok: true, output: output, error: "" };
 }
 
-// ---- deepen_pkg: semver compare + range satisfaction ----
-// Parse "MAJOR.MINOR.PATCH" into [major, minor, patch]; empty
-// list when malformed (plugin_version_valid gates the shape).
+// ---- semver (wave-7: full semver.org + npm range grammar;
+// the parser/range engine is in the wave-7 section below) ----
+// Parse "MAJOR.MINOR.PATCH[-prerelease][+build]" into
+// [major, minor, patch]; empty list when malformed.
 fn plugin_version_parts(version: &String) -> List<Int> {
-    var out: List<Int> = [];
-    if !plugin_version_valid(version) { return []; }
-    var cur = 0;
-    var i = 0;
-    while i < version.len() {
-        let b = version.byte_at(i);
-        if b == 46 {
-            out.push(cur);
-            cur = 0;
-        } else {
-            cur = cur * 10 + (b - 48);
-        }
-        i = i + 1;
+    let parsed = plugin_semver_parse(version);
+    if !parsed.ok {
+        return [];
     }
-    out.push(cur);
-    return out;
+    return [parsed.major, parsed.minor, parsed.patch];
 }
-// -1 / 0 / 1 numeric semver order; 2 when either is malformed.
+// -1 / 0 / 1 semver precedence (prerelease rules of semver.org
+// section 11; build metadata ignored); 2 when either malformed.
 fn plugin_version_compare(a: &String, b: &String) -> Int {
-    let pa = plugin_version_parts(a);
-    let pb = plugin_version_parts(b);
-    if pa.len() != 3 || pb.len() != 3 { return 2; }
-    var i = 0;
-    while i < 3 {
-        if pa[i] < pb[i] { return 0 - 1; }
-        if pa[i] > pb[i] { return 1; }
-        i = i + 1;
+    let pa = plugin_semver_parse(a);
+    let pb = plugin_semver_parse(b);
+    if !pa.ok || !pb.ok {
+        return 2;
     }
-    return 0;
+    return plugin_semver_compare_parsed(&pa, &pb);
 }
-// Range check: "^1.2.3" (>=1.2.3, same major; for 0.x same
-// minor), "~1.2.3" (>=1.2.3, same major+minor), ">=1.2.3",
-// "=1.2.3", or a bare version meaning exact.
+// npm semver range satisfaction: comparators (<, <=, >, >=, =),
+// wildcards (1.2.x, 1.x, *), tilde, caret, hyphen ranges,
+// space-AND sets and || unions, with npm's prerelease gating.
 fn plugin_version_satisfies(version: &String,
                             range: &String) -> Bool {
-    var op = 0; // 0 exact, 1 caret, 2 tilde, 3 >=
-    var base_start = 0;
-    if range.len() >= 1 && range.byte_at(0) == 94 {
-        op = 1; base_start = 1;
-    } else if range.len() >= 1 && range.byte_at(0) == 126 {
-        op = 2; base_start = 1;
-    } else if range.len() >= 2 && range.byte_at(0) == 62
-        && range.byte_at(1) == 61 {
-        op = 3; base_start = 2;
-    } else if range.len() >= 1 && range.byte_at(0) == 61 {
-        op = 0; base_start = 1;
-    }
-    let base = range.slice(base_start, range.len());
-    let cmp = plugin_version_compare(version, &base);
-    if cmp == 2 { return false; }
-    if op == 0 { return cmp == 0; }
-    if cmp < 0 { return false; }
-    if op == 3 { return true; }
-    let pv = plugin_version_parts(version);
-    let pb = plugin_version_parts(&base);
-    if op == 2 { return pv[0] == pb[0] && pv[1] == pb[1]; }
-    // caret
-    if pb[0] > 0 { return pv[0] == pb[0]; }
-    if pb[1] > 0 { return pv[0] == 0 && pv[1] == pb[1]; }
-    return cmp == 0;
+    return plugin_range_satisfies(version, range);
 }
 // Dependency check: each requirement is "capability@range"
 // (range as in plugin_version_satisfies). Returns the first
@@ -645,4 +642,1183 @@ fn plugin_first_unmet(registry: &PluginRegistry,
         i = i + 1;
     }
     return "";
+}
+
+// ============================================================
+// Wave-7 completion: strict Semantic Versioning 2.0.0 with
+// prerelease precedence, the npm range grammar, @depends with
+// load ordering, plugin upgrade, permission grant/revoke with
+// implication, per-capability call accounting, and a registry
+// snapshot. Criteria: docs/WAVE7_ENGINES.md.
+// ============================================================
+fn plugin_split_char(s: &String, sep: Int) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= s.len() {
+        if i == s.len() || s.byte_at(i) == sep {
+            out.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn plugin_index_of_byte(s: &String, b: Int) -> Int {
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn plugin_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+fn plugin_all_digits(s: &String) -> Bool {
+    if s.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < s.len() {
+        if !plugin_is_digit(s.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Numeric component: digits, no leading zero unless "0" itself,
+// at most 9 digits (overflow-safe in Int). -1 when invalid.
+fn plugin_parse_component(s: &String) -> Int {
+    if !plugin_all_digits(s) || s.len() > 9 {
+        return 0 - 1;
+    }
+    if s.len() > 1 && s.byte_at(0) == 48 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn plugin_ident_chars_ok(s: &String) -> Bool {
+    if s.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let ok = plugin_is_digit(b)
+            || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+struct PluginSemver {
+    ok: Bool,
+    major: Int,
+    minor: Int,
+    patch: Int,
+    prerelease: String
+}
+fn plugin_semver_bad() -> PluginSemver {
+    return PluginSemver {
+        ok: false, major: 0, minor: 0, patch: 0, prerelease: ""
+    };
+}
+// Strict semver.org grammar. Build metadata is validated then
+// discarded (it never affects precedence).
+fn plugin_semver_parse(version: &String) -> PluginSemver {
+    var rest = plugin_copy(version);
+    let plus = plugin_index_of_byte(&rest, 43);
+    if plus >= 0 {
+        let build = rest.slice(plus + 1, rest.len());
+        let ids = plugin_split_char(&build, 46);
+        var i = 0;
+        while i < ids.len() {
+            if !plugin_ident_chars_ok(&ids[i]) {
+                return plugin_semver_bad();
+            }
+            i = i + 1;
+        }
+        rest = rest.slice(0, plus);
+    }
+    var prerelease = "";
+    let dash = plugin_index_of_byte(&rest, 45);
+    if dash >= 0 {
+        prerelease = rest.slice(dash + 1, rest.len());
+        rest = rest.slice(0, dash);
+        let ids = plugin_split_char(&prerelease, 46);
+        var i = 0;
+        while i < ids.len() {
+            if !plugin_ident_chars_ok(&ids[i]) {
+                return plugin_semver_bad();
+            }
+            // Numeric prerelease identifiers: no leading zeros.
+            if plugin_all_digits(&ids[i]) && ids[i].len() > 1
+                && ids[i].byte_at(0) == 48 {
+                return plugin_semver_bad();
+            }
+            i = i + 1;
+        }
+    }
+    let parts = plugin_split_char(&rest, 46);
+    if parts.len() != 3 {
+        return plugin_semver_bad();
+    }
+    let major = plugin_parse_component(&parts[0]);
+    let minor = plugin_parse_component(&parts[1]);
+    let patch = plugin_parse_component(&parts[2]);
+    if major < 0 || minor < 0 || patch < 0 {
+        return plugin_semver_bad();
+    }
+    return PluginSemver {
+        ok: true, major: major, minor: minor, patch: patch,
+        prerelease: prerelease
+    };
+}
+fn plugin_compare_ints(a: Int, b: Int) -> Int {
+    if a < b {
+        return 0 - 1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+// Byte-wise lexical order, -1/0/1.
+fn plugin_compare_text(a: &String, b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            return plugin_compare_ints(a.byte_at(i),
+                                       b.byte_at(i));
+        }
+        i = i + 1;
+    }
+    return plugin_compare_ints(a.len(), b.len());
+}
+// semver.org section 11 prerelease precedence.
+fn plugin_prerelease_compare(a: &String, b: &String) -> Int {
+    if a.len() == 0 && b.len() == 0 {
+        return 0;
+    }
+    if a.len() == 0 {
+        return 1;
+    }
+    if b.len() == 0 {
+        return 0 - 1;
+    }
+    let ids_a = plugin_split_char(a, 46);
+    let ids_b = plugin_split_char(b, 46);
+    var i = 0;
+    while i < ids_a.len() && i < ids_b.len() {
+        let x = &ids_a[i];
+        let y = &ids_b[i];
+        let x_num = plugin_all_digits(x);
+        let y_num = plugin_all_digits(y);
+        if x_num && y_num {
+            // No leading zeros: longer means larger.
+            if x.len() != y.len() {
+                return plugin_compare_ints(x.len(), y.len());
+            }
+            let c = plugin_compare_text(x, y);
+            if c != 0 {
+                return c;
+            }
+        } else if x_num {
+            return 0 - 1;
+        } else if y_num {
+            return 1;
+        } else {
+            let c = plugin_compare_text(x, y);
+            if c != 0 {
+                return c;
+            }
+        }
+        i = i + 1;
+    }
+    return plugin_compare_ints(ids_a.len(), ids_b.len());
+}
+fn plugin_semver_compare_parsed(a: &PluginSemver,
+                                b: &PluginSemver) -> Int {
+    var c = plugin_compare_ints(a.major, b.major);
+    if c != 0 {
+        return c;
+    }
+    c = plugin_compare_ints(a.minor, b.minor);
+    if c != 0 {
+        return c;
+    }
+    c = plugin_compare_ints(a.patch, b.patch);
+    if c != 0 {
+        return c;
+    }
+    return plugin_prerelease_compare(&a.prerelease,
+                                     &b.prerelease);
+}
+fn plugin_semver_format(v: &PluginSemver) -> String {
+    var out = to_string(v.major);
+    out += ".";
+    out += to_string(v.minor);
+    out += ".";
+    out += to_string(v.patch);
+    if v.prerelease.len() > 0 {
+        out += "-";
+        out += &v.prerelease;
+    }
+    return out;
+}
+
+// ---- npm semver range grammar ----
+// A range is || -separated comparator sets; a set is
+// space-separated comparators (AND) or one hyphen range.
+// Each comparator expands to primitive comparators
+// (">=1.2.3", "<2.0.0-0", ...) exactly as npm documents.
+struct PluginPartial {
+    ok: Bool,
+    level: Int,
+    major: Int,
+    minor: Int,
+    patch: Int,
+    prerelease: String
+}
+fn plugin_partial_bad() -> PluginPartial {
+    return PluginPartial {
+        ok: false, level: 0, major: 0, minor: 0, patch: 0,
+        prerelease: ""
+    };
+}
+fn plugin_is_wildcard(s: &String) -> Bool {
+    return s == &"x" || s == &"X" || s == &"*";
+}
+// Partial version: "1", "1.2", "1.2.3", "1.2.x", "*", with an
+// optional prerelease on a full version. level = how many
+// numeric components were given (0 = any).
+fn plugin_parse_partial(text: &String) -> PluginPartial {
+    var rest = plugin_copy(text);
+    let plus = plugin_index_of_byte(&rest, 43);
+    if plus >= 0 {
+        let build = rest.slice(plus + 1, rest.len());
+        if !plugin_ident_chars_ok(&build) {
+            return plugin_partial_bad();
+        }
+        rest = rest.slice(0, plus);
+    }
+    var prerelease = "";
+    let dash = plugin_index_of_byte(&rest, 45);
+    if dash >= 0 {
+        prerelease = rest.slice(dash + 1, rest.len());
+        rest = rest.slice(0, dash);
+        let ids = plugin_split_char(&prerelease, 46);
+        var i = 0;
+        while i < ids.len() {
+            if !plugin_ident_chars_ok(&ids[i]) {
+                return plugin_partial_bad();
+            }
+            if plugin_all_digits(&ids[i]) && ids[i].len() > 1
+                && ids[i].byte_at(0) == 48 {
+                return plugin_partial_bad();
+            }
+            i = i + 1;
+        }
+    }
+    if rest.len() == 0 {
+        return plugin_partial_bad();
+    }
+    let parts = plugin_split_char(&rest, 46);
+    if parts.len() > 3 {
+        return plugin_partial_bad();
+    }
+    var nums: List<Int> = [0, 0, 0];
+    var level = 0;
+    var seen_wild = false;
+    var i = 0;
+    while i < parts.len() {
+        if plugin_is_wildcard(&parts[i]) {
+            seen_wild = true;
+        } else {
+            if seen_wild {
+                return plugin_partial_bad();
+            }
+            let value = plugin_parse_component(&parts[i]);
+            if value < 0 {
+                return plugin_partial_bad();
+            }
+            nums[i] = value;
+            level = i + 1;
+        }
+        i = i + 1;
+    }
+    if prerelease.len() > 0 && level != 3 {
+        return plugin_partial_bad();
+    }
+    return PluginPartial {
+        ok: true, level: level, major: nums[0], minor: nums[1],
+        patch: nums[2], prerelease: prerelease
+    };
+}
+struct PluginExpansion {
+    ok: Bool,
+    primitives: List<String>
+}
+fn plugin_expansion_bad() -> PluginExpansion {
+    return PluginExpansion { ok: false, primitives: [] };
+}
+fn plugin_primitive(op: &String, major: Int, minor: Int,
+                    patch: Int, prerelease: &String) -> String {
+    var out = plugin_copy(op);
+    out += to_string(major);
+    out += ".";
+    out += to_string(minor);
+    out += ".";
+    out += to_string(patch);
+    if prerelease.len() > 0 {
+        out += "-";
+        out += prerelease;
+    }
+    return out;
+}
+// Expand one comparator word ("^1.2.3", ">=1.2", "1.2.x", ...).
+fn plugin_expand_comparator(word: &String) -> PluginExpansion {
+    var op = "=";
+    var start = 0;
+    if word.len() >= 2 && word.byte_at(0) == 62
+        && word.byte_at(1) == 61 {
+        op = ">=";
+        start = 2;
+    } else if word.len() >= 2 && word.byte_at(0) == 60
+        && word.byte_at(1) == 61 {
+        op = "<=";
+        start = 2;
+    } else if word.len() >= 1 && word.byte_at(0) == 62 {
+        op = ">";
+        start = 1;
+    } else if word.len() >= 1 && word.byte_at(0) == 60 {
+        op = "<";
+        start = 1;
+    } else if word.len() >= 1 && word.byte_at(0) == 61 {
+        op = "=";
+        start = 1;
+    } else if word.len() >= 1 && word.byte_at(0) == 126 {
+        op = "~";
+        start = 1;
+    } else if word.len() >= 1 && word.byte_at(0) == 94 {
+        op = "^";
+        start = 1;
+    }
+    let partial = plugin_parse_partial(
+        &word.slice(start, word.len()));
+    if !partial.ok {
+        return plugin_expansion_bad();
+    }
+    var prims: List<String> = [];
+    let m = partial.major;
+    let n = partial.minor;
+    let p = partial.patch;
+    let pre = &partial.prerelease;
+    if partial.level == 0 {
+        // "*" with < or > is invalid in npm; the rest mean any.
+        if op == &"<" || op == &">" {
+            return plugin_expansion_bad();
+        }
+        prims.push(">=0.0.0");
+    } else if partial.level == 1 {
+        if op == &"=" || op == &"~" || op == &"^" {
+            prims.push(plugin_primitive(&">=", m, 0, 0, &""));
+            prims.push(plugin_primitive(&"<", m + 1, 0, 0,
+                                        &"0"));
+        } else if op == &">=" {
+            prims.push(plugin_primitive(&">=", m, 0, 0, &""));
+        } else if op == &">" {
+            prims.push(plugin_primitive(&">=", m + 1, 0, 0,
+                                        &""));
+        } else if op == &"<=" {
+            prims.push(plugin_primitive(&"<", m + 1, 0, 0,
+                                        &"0"));
+        } else {
+            prims.push(plugin_primitive(&"<", m, 0, 0, &"0"));
+        }
+    } else if partial.level == 2 {
+        if op == &"=" || op == &"~" {
+            prims.push(plugin_primitive(&">=", m, n, 0, &""));
+            prims.push(plugin_primitive(&"<", m, n + 1, 0,
+                                        &"0"));
+        } else if op == &"^" {
+            prims.push(plugin_primitive(&">=", m, n, 0, &""));
+            if m > 0 {
+                prims.push(plugin_primitive(&"<", m + 1, 0, 0,
+                                            &"0"));
+            } else {
+                prims.push(plugin_primitive(&"<", 0, n + 1, 0,
+                                            &"0"));
+            }
+        } else if op == &">=" {
+            prims.push(plugin_primitive(&">=", m, n, 0, &""));
+        } else if op == &">" {
+            prims.push(plugin_primitive(&">=", m, n + 1, 0,
+                                        &""));
+        } else if op == &"<=" {
+            prims.push(plugin_primitive(&"<", m, n + 1, 0,
+                                        &"0"));
+        } else {
+            prims.push(plugin_primitive(&"<", m, n, 0, &"0"));
+        }
+    } else if op == &"~" {
+        prims.push(plugin_primitive(&">=", m, n, p, pre));
+        prims.push(plugin_primitive(&"<", m, n + 1, 0, &"0"));
+    } else if op == &"^" {
+        prims.push(plugin_primitive(&">=", m, n, p, pre));
+        if m > 0 {
+            prims.push(plugin_primitive(&"<", m + 1, 0, 0,
+                                        &"0"));
+        } else if n > 0 {
+            prims.push(plugin_primitive(&"<", 0, n + 1, 0,
+                                        &"0"));
+        } else {
+            prims.push(plugin_primitive(&"<", 0, 0, p + 1,
+                                        &"0"));
+        }
+    } else {
+        prims.push(plugin_primitive(&op, m, n, p, pre));
+    }
+    return PluginExpansion { ok: true, primitives: prims };
+}
+// Expand a hyphen range "low - high" (partials allowed).
+fn plugin_expand_hyphen(low_text: &String,
+                        high_text: &String) -> PluginExpansion {
+    let low = plugin_parse_partial(low_text);
+    let high = plugin_parse_partial(high_text);
+    if !low.ok || !high.ok {
+        return plugin_expansion_bad();
+    }
+    var prims: List<String> = [];
+    prims.push(plugin_primitive(&">=", low.major, low.minor,
+                                low.patch, &low.prerelease));
+    if high.level == 3 {
+        prims.push(plugin_primitive(&"<=", high.major,
+                                    high.minor, high.patch,
+                                    &high.prerelease));
+    } else if high.level == 2 {
+        prims.push(plugin_primitive(&"<", high.major,
+                                    high.minor + 1, 0, &"0"));
+    } else if high.level == 1 {
+        prims.push(plugin_primitive(&"<", high.major + 1, 0, 0,
+                                    &"0"));
+    }
+    return PluginExpansion { ok: true, primitives: prims };
+}
+// Expand one comparator set (no || inside).
+fn plugin_expand_set(set_text: &String) -> PluginExpansion {
+    let trimmed = plugin_trim(set_text);
+    if trimmed.len() == 0 {
+        return plugin_expansion_bad();
+    }
+    // Hyphen range: " - " separator (spaces are significant;
+    // prerelease hyphens have no surrounding spaces).
+    var i = 0;
+    while i + 2 < trimmed.len() {
+        if trimmed.byte_at(i) == 32
+            && trimmed.byte_at(i + 1) == 45
+            && trimmed.byte_at(i + 2) == 32 {
+            let low = plugin_trim(&trimmed.slice(0, i));
+            let high = plugin_trim(
+                &trimmed.slice(i + 3, trimmed.len()));
+            if low.len() == 0 || high.len() == 0
+                || plugin_words(&low).len() != 1
+                || plugin_words(&high).len() != 1 {
+                return plugin_expansion_bad();
+            }
+            return plugin_expand_hyphen(&low, &high);
+        }
+        i = i + 1;
+    }
+    let words = plugin_words(&trimmed);
+    var prims: List<String> = [];
+    i = 0;
+    while i < words.len() {
+        let expanded = plugin_expand_comparator(&words[i]);
+        if !expanded.ok {
+            return plugin_expansion_bad();
+        }
+        var j = 0;
+        while j < expanded.primitives.len() {
+            prims.push(plugin_copy(&expanded.primitives[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return PluginExpansion { ok: true, primitives: prims };
+}
+// Split a range into || sets and expand each. The empty range
+// is npm's "*" (any non-prerelease version).
+fn plugin_expand_range(range: &String) -> List<PluginExpansion> {
+    var sets: List<PluginExpansion> = [];
+    let trimmed = plugin_trim(range);
+    if trimmed.len() == 0 {
+        var prims: List<String> = [">=0.0.0"];
+        sets.push(PluginExpansion {
+            ok: true, primitives: prims
+        });
+        var only: List<PluginExpansion> = [];
+        only.push(PluginExpansion {
+            ok: true, primitives: [">=0.0.0"]
+        });
+        return only;
+    }
+    var start = 0;
+    var i = 0;
+    while i < trimmed.len() {
+        if trimmed.byte_at(i) == 124 && i + 1 < trimmed.len()
+            && trimmed.byte_at(i + 1) == 124 {
+            sets.push(plugin_expand_set(
+                &trimmed.slice(start, i)));
+            start = i + 2;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    sets.push(plugin_expand_set(
+        &trimmed.slice(start, trimmed.len())));
+    return sets;
+}
+fn plugin_range_valid(range: &String) -> Bool {
+    let sets = plugin_expand_range(range);
+    var i = 0;
+    while i < sets.len() {
+        if !sets[i].ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return sets.len() > 0;
+}
+fn plugin_primitive_satisfied(version: &PluginSemver,
+                              primitive: &String) -> Bool {
+    var op = "=";
+    var start = 1;
+    if primitive.len() >= 2 && primitive.byte_at(1) == 61 {
+        op = primitive.slice(0, 2);
+        start = 2;
+    } else {
+        op = primitive.slice(0, 1);
+    }
+    let target = plugin_semver_parse(
+        &primitive.slice(start, primitive.len()));
+    if !target.ok {
+        return false;
+    }
+    let cmp = plugin_semver_compare_parsed(version, &target);
+    if op == &"=" {
+        return cmp == 0;
+    }
+    if op == &">" {
+        return cmp > 0;
+    }
+    if op == &">=" {
+        return cmp >= 0;
+    }
+    if op == &"<" {
+        return cmp < 0;
+    }
+    return cmp <= 0;
+}
+fn plugin_range_satisfies(version: &String,
+                          range: &String) -> Bool {
+    let parsed = plugin_semver_parse(version);
+    if !parsed.ok {
+        return false;
+    }
+    let sets = plugin_expand_range(range);
+    var s = 0;
+    while s < sets.len() {
+        if sets[s].ok {
+            var all = true;
+            var i = 0;
+            while i < sets[s].primitives.len() {
+                if !plugin_primitive_satisfied(
+                        &parsed, &sets[s].primitives[i]) {
+                    all = false;
+                }
+                i = i + 1;
+            }
+            if all && parsed.prerelease.len() > 0 {
+                // npm prerelease gating: a prerelease version
+                // only satisfies a set containing a comparator
+                // with the same [major, minor, patch] tuple
+                // that itself carries a prerelease.
+                var gated_ok = false;
+                i = 0;
+                while i < sets[s].primitives.len() {
+                    let prim = &sets[s].primitives[i];
+                    var start = 1;
+                    if prim.len() >= 2
+                        && prim.byte_at(1) == 61 {
+                        start = 2;
+                    }
+                    let target = plugin_semver_parse(
+                        &prim.slice(start, prim.len()));
+                    if target.ok
+                        && target.prerelease.len() > 0
+                        && target.major == parsed.major
+                        && target.minor == parsed.minor
+                        && target.patch == parsed.patch {
+                        gated_ok = true;
+                    }
+                    i = i + 1;
+                }
+                all = gated_ok;
+            }
+            if all {
+                return true;
+            }
+        }
+        s = s + 1;
+    }
+    return false;
+}
+
+// ---- manifest helpers (entry / depends) ----
+fn plugin_entry_valid(entry: &String) -> Bool {
+    if entry.len() == 0 || entry.len() > 64 {
+        return false;
+    }
+    let first = entry.byte_at(0);
+    if !((first >= 65 && first <= 90)
+        || (first >= 97 && first <= 122) || first == 95) {
+        return false;
+    }
+    var i = 1;
+    while i < entry.len() {
+        let b = entry.byte_at(i);
+        if !(plugin_is_digit(b) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 95) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Declared on a code line: comment text is stripped first, so
+// "// fn entry(" does not count, and the name must be followed
+// by '(' (optionally after spaces), so "fn entry_extra(" does
+// not count for entry "entry" either.
+fn plugin_entry_declared(source: &String,
+                         entry: &String) -> Bool {
+    let lines = plugin_lines(source);
+    var li = 0;
+    while li < lines.len() {
+        var line = plugin_copy(&lines[li]);
+        var i = 0;
+        while i + 1 < line.len() {
+            if line.byte_at(i) == 47
+                && line.byte_at(i + 1) == 47 {
+                line = line.slice(0, i);
+                i = line.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        let trimmed = plugin_trim(&line);
+        var rest = plugin_copy(&trimmed);
+        if rest.starts_with(&"pub ") {
+            rest = plugin_trim(&rest.slice(4, rest.len()));
+        }
+        if rest.starts_with(&"fn ") {
+            let after = plugin_trim(&rest.slice(3, rest.len()));
+            if after.starts_with(entry) {
+                var j = entry.len();
+                while j < after.len()
+                    && (after.byte_at(j) == 32
+                        || after.byte_at(j) == 9) {
+                    j = j + 1;
+                }
+                if j < after.len() && after.byte_at(j) == 40 {
+                    return true;
+                }
+            }
+        }
+        li = li + 1;
+    }
+    return false;
+}
+// "capability@range" with a valid capability name and a valid
+// npm range. The range is a single token (no spaces), so
+// comparator sets use ^/~/comparators, not ">=a <b".
+fn plugin_depends_valid(req: &String) -> Bool {
+    let at = plugin_index_of_byte(req, 64);
+    if at <= 0 || at == req.len() - 1 {
+        return false;
+    }
+    let cap = req.slice(0, at);
+    let range = req.slice(at + 1, req.len());
+    return plugin_name_valid(&cap)
+        && plugin_range_valid(&range);
+}
+fn plugin_depends_cap(req: &String) -> String {
+    let at = plugin_index_of_byte(req, 64);
+    if at < 0 {
+        return plugin_copy(req);
+    }
+    return req.slice(0, at);
+}
+fn plugin_depends_cap_seen(depends: &List<String>,
+                           req: &String) -> Bool {
+    let cap = plugin_depends_cap(req);
+    var i = 0;
+    while i < depends.len() {
+        if plugin_depends_cap(&depends[i]) == cap {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// ---- registry: quota / permissions / dependencies ----
+fn plugin_calls_remaining(reg: &PluginRegistry,
+                          name: &String) -> Int {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return 0 - 2;
+    }
+    if reg.plugins[at].call_limit == 0 {
+        return 0 - 1;
+    }
+    var left = reg.plugins[at].call_limit
+        - reg.plugins[at].calls;
+    if left < 0 {
+        left = 0;
+    }
+    return left;
+}
+fn plugin_reset_calls(reg: &mut PluginRegistry,
+                      name: &String) -> Bool {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return false;
+    }
+    reg.plugins[at].calls = 0;
+    var i = 0;
+    while i < reg.plugins[at].cap_calls.len() {
+        reg.plugins[at].cap_calls[i] = 0;
+        i = i + 1;
+    }
+    return true;
+}
+fn plugin_capability_calls(reg: &PluginRegistry,
+                           capability: &String) -> Int {
+    let owner = plugin_capability_owner(reg, capability);
+    if owner < 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < reg.plugins[owner].manifest.capabilities.len() {
+        if &reg.plugins[owner].manifest.capabilities[i]
+            == capability {
+            return reg.plugins[owner].cap_calls[i];
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Permission check with implication: storage-write implies
+// storage-read. Unknown permissions are never held.
+fn plugin_has_permission(reg: &PluginRegistry,
+                         name: &String,
+                         permission: &String) -> Bool {
+    let at = plugin_index_of(reg, name);
+    if at < 0 || !plugin_permission_known(permission) {
+        return false;
+    }
+    if plugin_contains(&reg.plugins[at].granted, permission) {
+        return true;
+    }
+    if permission == &"storage-read"
+        && plugin_contains(&reg.plugins[at].granted,
+                           &"storage-write") {
+        return true;
+    }
+    return false;
+}
+fn plugin_permissions_of(reg: &PluginRegistry,
+                         name: &String) -> List<String> {
+    var out: List<String> = [];
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return [];
+    }
+    var i = 0;
+    while i < reg.plugins[at].granted.len() {
+        out.push(plugin_copy(&reg.plugins[at].granted[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// Grant a permission the plugin requested in its manifest and
+// the host allows. Granting anything else is refused, so a
+// plugin can never accumulate permissions it did not declare.
+fn plugin_grant_permission(reg: &mut PluginRegistry,
+                           name: &String,
+                           permission: &String) -> Bool {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return false;
+    }
+    if !plugin_contains(&reg.plugins[at].manifest.permissions,
+                        permission) {
+        return false;
+    }
+    if !plugin_contains(&reg.allowed_permissions, permission) {
+        return false;
+    }
+    if plugin_contains(&reg.plugins[at].granted, permission) {
+        return true;
+    }
+    reg.plugins[at].granted.push(plugin_copy(permission));
+    return true;
+}
+fn plugin_revoke_permission(reg: &mut PluginRegistry,
+                            name: &String,
+                            permission: &String) -> Bool {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return false;
+    }
+    var i = 0;
+    while i < reg.plugins[at].granted.len() {
+        if &reg.plugins[at].granted[i] == permission {
+            reg.plugins[at].granted.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Names of loaded plugins that depend on a capability this
+// plugin provides (the ones an unload/disable would break).
+fn plugin_dependents(reg: &PluginRegistry,
+                     name: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < reg.plugins.len() {
+        if &reg.plugins[i].manifest.name != name {
+            var j = 0;
+            var depends_on = false;
+            while j < reg.plugins[i].manifest.depends.len() {
+                let cap = plugin_depends_cap(
+                    &reg.plugins[i].manifest.depends[j]);
+                let owner = plugin_capability_owner(reg, &cap);
+                if owner >= 0
+                    && &reg.plugins[owner].manifest.name
+                        == name {
+                    depends_on = true;
+                }
+                j = j + 1;
+            }
+            if depends_on {
+                out.push(plugin_copy(
+                    &reg.plugins[i].manifest.name));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// This plugin's @depends requirements that are not currently
+// met by a loaded, enabled plugin at a satisfying version.
+fn plugin_unmet_dependencies(reg: &PluginRegistry,
+                             name: &String) -> List<String> {
+    var out: List<String> = [];
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return [];
+    }
+    var i = 0;
+    while i < reg.plugins[at].manifest.depends.len() {
+        let req = &reg.plugins[at].manifest.depends[i];
+        let cap = plugin_depends_cap(req);
+        let range = req.slice(cap.len() + 1, req.len());
+        let owner = plugin_capability_owner(reg, &cap);
+        var met = false;
+        if owner >= 0 && reg.plugins[owner].enabled
+            && plugin_version_satisfies(
+                &reg.plugins[owner].manifest.version, &range) {
+            met = true;
+        }
+        if !met {
+            out.push(plugin_copy(req));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn plugin_dependencies_met(reg: &PluginRegistry,
+                           name: &String) -> Bool {
+    return plugin_index_of(reg, name) >= 0
+        && plugin_unmet_dependencies(reg, name).len() == 0;
+}
+// Topological load order (dependencies before dependents),
+// earliest-loaded first on ties. Empty when a dependency cycle
+// exists; plugin_cycle_members names the plugins in it.
+// Dependencies on missing capabilities do not block ordering
+// (they are reported by plugin_unmet_dependencies instead).
+fn plugin_load_order(reg: &PluginRegistry) -> List<String> {
+    var order: List<String> = [];
+    var emitted: List<Bool> = [];
+    var i = 0;
+    while i < reg.plugins.len() {
+        emitted.push(false);
+        i = i + 1;
+    }
+    var progress = true;
+    while order.len() < reg.plugins.len() && progress {
+        progress = false;
+        i = 0;
+        while i < reg.plugins.len() {
+            if !emitted[i] {
+                var ready = true;
+                var j = 0;
+                while j < reg.plugins[i].manifest.depends.len() {
+                    let cap = plugin_depends_cap(
+                        &reg.plugins[i].manifest.depends[j]);
+                    let owner = plugin_capability_owner(
+                        reg, &cap);
+                    if owner >= 0 && owner != i
+                        && !emitted[owner] {
+                        ready = false;
+                    }
+                    j = j + 1;
+                }
+                if ready {
+                    emitted[i] = true;
+                    order.push(plugin_copy(
+                        &reg.plugins[i].manifest.name));
+                    progress = true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if order.len() != reg.plugins.len() {
+        return [];
+    }
+    return order;
+}
+fn plugin_cycle_members(reg: &PluginRegistry) -> List<String> {
+    var out: List<String> = [];
+    if plugin_load_order(reg).len() == reg.plugins.len() {
+        return [];
+    }
+    // Re-run Kahn and report whatever could not be emitted.
+    var emitted: List<Bool> = [];
+    var i = 0;
+    while i < reg.plugins.len() {
+        emitted.push(false);
+        i = i + 1;
+    }
+    var progress = true;
+    while progress {
+        progress = false;
+        i = 0;
+        while i < reg.plugins.len() {
+            if !emitted[i] {
+                var ready = true;
+                var j = 0;
+                while j < reg.plugins[i].manifest.depends.len() {
+                    let cap = plugin_depends_cap(
+                        &reg.plugins[i].manifest.depends[j]);
+                    let owner = plugin_capability_owner(
+                        reg, &cap);
+                    if owner >= 0 && owner != i
+                        && !emitted[owner] {
+                        ready = false;
+                    }
+                    j = j + 1;
+                }
+                if ready {
+                    emitted[i] = true;
+                    progress = true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < reg.plugins.len() {
+        if !emitted[i] {
+            out.push(plugin_copy(
+                &reg.plugins[i].manifest.name));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Upgrade a loaded plugin in place to a strictly newer version
+// of the same plugin. Refused (registry unchanged) when the
+// plugin is not loaded, the version does not increase, a
+// requested permission is not host-allowed, or a new capability
+// collides with another plugin. Call count, quota and enabled
+// state are preserved; handlers for capabilities the new
+// version dropped are removed, kept capabilities keep theirs.
+fn plugin_upgrade(reg: &mut PluginRegistry,
+                  source: &String) -> PluginResult {
+    let manifest = plugin_parse_manifest(source);
+    if !manifest.valid {
+        return plugin_result_error(&manifest.error);
+    }
+    let at = plugin_index_of(reg, &manifest.name);
+    if at < 0 {
+        var msg = "plugin not loaded: ";
+        msg += &manifest.name;
+        return plugin_result_error(&msg);
+    }
+    if plugin_version_compare(
+            &manifest.version,
+            &reg.plugins[at].manifest.version) <= 0 {
+        var msg = "upgrade version is not newer: ";
+        msg += &manifest.version;
+        return plugin_result_error(&msg);
+    }
+    var i = 0;
+    while i < manifest.capabilities.len() {
+        let owner = plugin_capability_owner(
+            reg, &manifest.capabilities[i]);
+        if owner >= 0 && owner != at {
+            var msg = "capability already registered: ";
+            msg += &manifest.capabilities[i];
+            return plugin_result_error(&msg);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < manifest.permissions.len() {
+        if !plugin_contains(&reg.allowed_permissions,
+                            &manifest.permissions[i]) {
+            var msg = "permission not granted by host: ";
+            msg += &manifest.permissions[i];
+            return plugin_result_error(&msg);
+        }
+        i = i + 1;
+    }
+    // Preserve per-capability counts for retained capabilities.
+    var cap_calls: List<Int> = [];
+    i = 0;
+    while i < manifest.capabilities.len() {
+        var count = 0;
+        var j = 0;
+        while j < reg.plugins[at].manifest.capabilities.len() {
+            if &reg.plugins[at].manifest.capabilities[j]
+                == &manifest.capabilities[i] {
+                count = reg.plugins[at].cap_calls[j];
+            }
+            j = j + 1;
+        }
+        cap_calls.push(count);
+        i = i + 1;
+    }
+    var granted: List<String> = [];
+    i = 0;
+    while i < manifest.permissions.len() {
+        granted.push(plugin_copy(&manifest.permissions[i]));
+        i = i + 1;
+    }
+    let name = plugin_copy(&manifest.name);
+    reg.plugins[at].manifest = manifest;
+    reg.plugins[at].granted = granted;
+    reg.plugins[at].cap_calls = cap_calls;
+    // Drop handlers for capabilities no longer declared.
+    i = 0;
+    while i < reg.handlers.len() {
+        if &reg.handlers[i].plugin_name == &name
+            && !plugin_contains(
+                &reg.plugins[at].manifest.capabilities,
+                &reg.handlers[i].capability) {
+            reg.handlers.remove(i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return PluginResult { ok: true, name: name, error: "" };
+}
+fn plugin_version_of(reg: &PluginRegistry,
+                     name: &String) -> String {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return "";
+    }
+    return plugin_copy(&reg.plugins[at].manifest.version);
+}
+fn plugin_is_enabled(reg: &PluginRegistry,
+                     name: &String) -> Bool {
+    let at = plugin_index_of(reg, name);
+    return at >= 0 && reg.plugins[at].enabled;
+}
+fn plugin_join_csv(items: &List<String>) -> String {
+    var out = "";
+    var i = 0;
+    while i < items.len() {
+        if i > 0 {
+            out += ",";
+        }
+        out += &items[i];
+        i = i + 1;
+    }
+    return out;
+}
+// Deterministic registry snapshot, one line per plugin sorted
+// by name: "name version enabled calls limit caps perms deps".
+fn plugin_snapshot(reg: &PluginRegistry) -> String {
+    var names = plugin_list(reg);
+    var i = 1;
+    while i < names.len() {
+        var k = i;
+        while k > 0
+            && plugin_compare_text(&names[k], &names[k - 1]) < 0 {
+            let tmp = plugin_copy(&names[k]);
+            names[k] = plugin_copy(&names[k - 1]);
+            names[k - 1] = tmp;
+            k = k - 1;
+        }
+        i = i + 1;
+    }
+    var out = "";
+    i = 0;
+    while i < names.len() {
+        let at = plugin_index_of(reg, &names[i]);
+        let plugin = &reg.plugins[at];
+        out += &plugin.manifest.name;
+        out += " ";
+        out += &plugin.manifest.version;
+        out += " enabled=";
+        if plugin.enabled {
+            out += "1";
+        } else {
+            out += "0";
+        }
+        out += " calls=";
+        out += to_string(plugin.calls);
+        out += " limit=";
+        out += to_string(plugin.call_limit);
+        out += " caps=";
+        out += &plugin_join_csv(&plugin.manifest.capabilities);
+        out += " perms=";
+        out += &plugin_join_csv(&plugin.granted);
+        out += " deps=";
+        out += &plugin_join_csv(&plugin.manifest.depends);
+        out += "\n";
+        i = i + 1;
+    }
+    return out;
 }

@@ -456,7 +456,9 @@ impl Loader {
                 .map(|d| FileDiag::new(display, d))
                 .collect::<Vec<_>>()
         })?;
-        let prog = parser::Parser::new(toks)
+        let mut file_parser = parser::Parser::new(toks);
+        file_parser.set_source_name(display);
+        let prog = file_parser
             .parse_program()
             .map_err(|e| vec![FileDiag::new(display, e)])?;
         let parent = canonical
@@ -646,16 +648,16 @@ fn usage_text() -> String {
     format!(
         "yevc {VERSION} (YEV Stage 0 compiler)\n\
          usage:\n\
-         \x20 yevc check <file.yev>\n\
+         \x20 yevc check <file.yev> [--contracts=<level>]\n\
          \x20 yevc emit-yir <file.yev> [--opt]\n\
          \x20 yevc emit-asm <file.yev> [--opt]\n\
          \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
-         \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map]\n\
+         \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map] [--contracts=<level>]\n\
          \x20 yevc disasm <executable> [--check]\n\
          \x20 yevc build <project-dir>\n\
          \x20 yevc new <name>\n\
          \x20 yevc init [dir] [--name <name>]\n\
-         \x20 yevc run [<file.yev|project-dir>] [-- args...]\n\
+         \x20 yevc run [<file.yev|project-dir>] [--contracts=<level>] [-- args...]\n\
          \x20 yevc remove [<project-dir>] <name>\n\
          \x20 yevc update [<project-dir>] [<name>]\n\
          \x20 yevc lock [<project-dir>] [--check]\n\
@@ -670,7 +672,14 @@ fn usage_text() -> String {
          \x20 yevc doc <file.yev>\n\
          \x20 yevc test <project-dir>\n\
          \x20 yevc publish <project-dir> <registry-dir> [--sign-key <file>]\n\
+         \x20 yevc publish <project-dir> https://<registry-host> --sign-key <file>\n\
+         \x20 yevc yank <name> <version> <registry-dir|https://<registry-host>>\n\
+         \x20 yevc unyank <name> <version> <registry-dir|https://<registry-host>>\n\
          \x20 yevc registry serve <registry-dir> --port <n> --cert <chain.pem> --key <key.pem> [--max-requests <n>]\n\
+         \x20 yevc registry token add <registry-dir> --owner <name>\n\
+         \x20 yevc registry token list <registry-dir>\n\
+         \x20 yevc registry token revoke <registry-dir> --owner <name> [--id <prefix>]\n\
+         \x20 yevc registry audit <registry-dir>\n\
          \x20 yevc add <project-dir> <name> <version>\n\
          \x20 yevc keygen <key-file>\n\
          \x20 yevc verify <package-dir>\n\
@@ -690,7 +699,12 @@ fn usage_text() -> String {
          signing: publish --sign-key (or YEV_SIGNING_KEY_FILE) Ed25519-signs;\n\
          \x20 consumers verify signatures automatically; YEV_REQUIRE_SIGNATURE=1\n\
          \x20 refuses unsigned packages, YEV_TRUSTED_PUBLIC_KEYS=<hex>[,...] pins signers\n\
+         registry: https publish/yank need YEV_REGISTRY_TOKEN (never a flag);\n\
+         \x20 https fetch/publish verify certificates against YEV_REGISTRY_CA_FILE\n\
+         \x20 or the system CA bundle (no skip-verify); YEV_ALLOW_YANKED=1 resolves\n\
+         \x20 yanked versions only to reproduce an existing lockfile\n\
          \x20 yevc --help | --version\n\
+         contracts: --contracts=off|pre|ensure|invariant|all (default all, or YEV_CONTRACTS)\n\
          exit codes: 0 success, 1 compile/test/lint/format errors, 2 usage or I/O errors\n"
     )
 }
@@ -740,7 +754,56 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
-    let rest = &args[2..];
+    // Contract checking level for this build: `--contracts=<level>`
+    // (or `--contracts <level>`) anywhere before a `--` separator,
+    // else `YEV_CONTRACTS`, else `all`. The flag is stripped here
+    // so every subcommand sees its historical argument shape;
+    // arguments after `--` belong to the program being run.
+    let mut filtered: Vec<String> = Vec::new();
+    let mut contracts_flag: Option<String> = None;
+    {
+        let raw = &args[2..];
+        let mut i = 0;
+        let mut seen_separator = false;
+        while i < raw.len() {
+            let a = &raw[i];
+            if seen_separator {
+                filtered.push(a.clone());
+            } else if a == "--" {
+                seen_separator = true;
+                filtered.push(a.clone());
+            } else if let Some(level) = a.strip_prefix("--contracts=") {
+                contracts_flag = Some(level.to_string());
+            } else if a == "--contracts" {
+                match raw.get(i + 1) {
+                    Some(level) => {
+                        contracts_flag = Some(level.clone());
+                        i += 1;
+                    }
+                    None => {
+                        return usage_error(
+                            "`--contracts` needs a level: off, pre, ensure, invariant, or all",
+                        )
+                    }
+                }
+            } else {
+                filtered.push(a.clone());
+            }
+            i += 1;
+        }
+    }
+    let contracts_value = contracts_flag.or_else(|| std::env::var("YEV_CONTRACTS").ok());
+    if let Some(value) = contracts_value {
+        match parser::parse_contract_level(&value) {
+            Some(level) => parser::set_contract_level(level),
+            None => {
+                return usage_error(&format!(
+                    "unknown contract level `{value}`: use off, pre, ensure, invariant, or all"
+                ))
+            }
+        }
+    }
+    let rest: &[String] = &filtered;
     let help_scope: &[String] = if cmd == "run" {
         let end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
         &rest[..end]
@@ -772,6 +835,8 @@ fn main() -> ExitCode {
         "profile" => return cmd_trace(rest, true),
         "debug" => return cmd_debug(rest),
         "publish" => return cmd_publish_args(rest),
+        "yank" => return cmd_yank_args(rest, true),
+        "unyank" => return cmd_yank_args(rest, false),
         "registry" => return cmd_registry(rest),
         "init" => return cmd_init(rest),
         "run" => return cmd_run(rest),
@@ -946,7 +1011,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
         return cmd_build_project(first);
     }
-    // build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map]
+    // build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map] [--contracts=<level>]
     let mut output: Option<String> = None;
     let mut opt = false;
     let mut opt_stats = false;
@@ -1555,10 +1620,195 @@ fn cmd_publish_args(args: &[String]) -> ExitCode {
         }
     }
     if positional.len() != 2 {
-        return usage_error("`publish` takes <project-dir> <registry-dir> [--sign-key <file>]");
+        return usage_error(
+            "`publish` takes <project-dir> <registry-dir|https://registry> [--sign-key <file>]",
+        );
     }
-    let sign_key = sign_key.or_else(|| std::env::var("YEV_SIGNING_KEY_FILE").ok());
+    let sign_key = sign_key
+        .or_else(|| std::env::var("YEV_SIGNING_KEY_FILE").ok())
+        .filter(|key| !key.is_empty());
+    if positional[1].starts_with("https://") || positional[1].starts_with("http://") {
+        return cmd_publish_https(&positional[0], &positional[1], sign_key.as_deref());
+    }
     cmd_publish(&positional[0], &positional[1], sign_key.as_deref())
+}
+
+/// Publish to an https registry: the package must check and be
+/// signed (the registry pins owner + signer), the bearer token
+/// comes from YEV_REGISTRY_TOKEN (never argv), and the upload
+/// goes over TLS with mandatory certificate verification.
+fn cmd_publish_https(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCode {
+    if registry.starts_with("http://") {
+        eprintln!(
+            "yevc: refusing to publish over plain http ({registry}); \
+             publishing requires an https:// registry"
+        );
+        return ExitCode::from(2);
+    }
+    let Some(sign_key) = sign_key else {
+        eprintln!(
+            "yevc: publishing to a registry requires a signing key: \
+             --sign-key <file> or YEV_SIGNING_KEY_FILE (see `yevc keygen`)"
+        );
+        return ExitCode::from(2);
+    };
+    let token = std::env::var("YEV_REGISTRY_TOKEN").unwrap_or_default();
+    if token.trim().is_empty() {
+        eprintln!(
+            "yevc: no registry token: set YEV_REGISTRY_TOKEN \
+             (created by the operator with `yevc registry token add`)"
+        );
+        return ExitCode::from(2);
+    }
+    let dirp = std::path::Path::new(project);
+    if !dirp.is_dir() {
+        eprintln!("yevc: project directory {project} does not exist");
+        return ExitCode::from(2);
+    }
+    let manifest = match tools::read_manifest(dirp) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = validate_manifest(&manifest, true) {
+        eprintln!("yevc: {e}");
+        return ExitCode::from(2);
+    }
+    let entry = dirp.join(&manifest.entry);
+    let entry_src = match read_source(&entry.to_string_lossy()) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    if let Err(errors) = frontend_opts(&entry.to_string_lossy(), &entry_src, false) {
+        eprintln!("yevc: package does not check; not publishing:");
+        print_errors(&errors);
+        return ExitCode::from(1);
+    }
+    let seed = match tools::load_signing_seed(std::path::Path::new(sign_key)) {
+        Ok(seed) => seed,
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    // Stage a clean copy (secrets/build output skipped, as local
+    // publish), sign it, and tar exactly the publishable files.
+    let staging = std::env::temp_dir().join(format!(
+        "yev-publish-{}-{}",
+        std::process::id(),
+        tools::fnv_hash(format!("{project}{registry}").as_bytes())
+    ));
+    let archive = (|| -> Result<Vec<u8>, String> {
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+        }
+        copy_tree(dirp, &staging).map_err(|e| e.to_string())?;
+        let files = tools::collect_package_files(&staging, false)?;
+        if !files.iter().any(|f| f.path == manifest.entry) {
+            return Err(format!(
+                "entry {} is not among the publishable files",
+                manifest.entry
+            ));
+        }
+        let entry_hash = tools::fnv_hash(entry_src.as_bytes());
+        let signature = tools::sign_package(
+            &seed,
+            &manifest.name,
+            &manifest.version,
+            &manifest.entry,
+            &entry_hash,
+            &files,
+        );
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for file in &files {
+            let bytes = std::fs::read(staging.join(&file.path)).map_err(|e| e.to_string())?;
+            entries.push((file.path.clone(), bytes));
+        }
+        entries.push((
+            "yev-package.json".to_string(),
+            tools::package_meta_json(
+                &manifest.name,
+                &manifest.version,
+                &manifest.entry,
+                &entry_hash,
+                &files,
+                Some(&signature),
+            )
+            .into_bytes(),
+        ));
+        entries.push((
+            "yev-files.json".to_string(),
+            format!("{{\"files\":{}}}\n", tools::package_files_json(&files)).into_bytes(),
+        ));
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        tools::tar_bytes(&entries)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    let archive = match archive {
+        Ok(archive) => archive,
+        Err(e) => {
+            eprintln!("yevc: publish failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match tools::registry_publish_https(
+        registry,
+        &manifest.name,
+        &manifest.version,
+        &archive,
+        &token,
+    ) {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_yank_args(args: &[String], yank: bool) -> ExitCode {
+    let command = if yank { "yank" } else { "unyank" };
+    if args.len() != 3 || args.iter().any(|a| a.starts_with('-')) {
+        return usage_error(&format!(
+            "`{command}` takes <name> <version> <registry-dir|https://registry>"
+        ));
+    }
+    let (name, version, registry) = (&args[0], &args[1], &args[2]);
+    if registry.starts_with("https://") || registry.starts_with("http://") {
+        let token = std::env::var("YEV_REGISTRY_TOKEN").unwrap_or_default();
+        if token.trim().is_empty() {
+            eprintln!(
+                "yevc: no registry token: set YEV_REGISTRY_TOKEN \
+                 (created by the operator with `yevc registry token add`)"
+            );
+            return ExitCode::from(2);
+        }
+        return match tools::registry_yank_https(registry, name, version, yank, &token) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("yevc: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    match tools::registry_yank_local(std::path::Path::new(registry), name, version, yank) {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn cmd_publish(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCode {
@@ -1693,16 +1943,155 @@ fn cmd_publish(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCod
     }
 }
 
-/// `yevc registry serve <registry-dir> --port <n> --cert <chain.pem>
-/// --key <key.pem> [--max-requests <n>]`: serve a snapshot of the
-/// registry over TLS 1.3 (std/https.yev). Clients use
-/// YEV_REGISTRY=https://host:port with YEV_REGISTRY_CA_FILE set to
-/// the issuing CA (or a system-trusted certificate).
-fn cmd_registry(rest: &[String]) -> ExitCode {
-    if rest.first().map(|a| a.as_str()) != Some("serve") {
+/// `yevc registry token add|list|revoke`: operator-side token
+/// management. Only SHA-256 hashes are stored; the token text is
+/// printed once at creation.
+fn cmd_registry_token(args: &[String]) -> ExitCode {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut owner: Option<&str> = None;
+    let mut id: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--owner" | "--id" => {
+                let Some(value) = args.get(i + 1) else {
+                    return usage_error(&format!("`registry token {}` takes a value", args[i]));
+                };
+                if args[i] == "--owner" {
+                    owner = Some(value);
+                } else {
+                    id = Some(value);
+                }
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{other}` for `registry token`"));
+            }
+            other => {
+                positional.push(other);
+                i += 1;
+            }
+        }
+    }
+    let (Some(action), Some(registry)) = (positional.first(), positional.get(1)) else {
         return usage_error(
-            "`registry` takes `serve <registry-dir> --port <n> --cert <chain.pem> --key <key.pem> [--max-requests <n>]`",
+            "`registry token` takes `add|list|revoke <registry-dir> [--owner <name>] [--id <prefix>]`",
         );
+    };
+    if positional.len() != 2 {
+        return usage_error("`registry token` takes exactly an action and a registry directory");
+    }
+    let registry = std::path::Path::new(registry);
+    match *action {
+        "add" => {
+            let Some(owner) = owner else {
+                return usage_error("`registry token add` takes --owner <name>");
+            };
+            match tools::registry_token_add(registry, owner) {
+                Ok(token) => {
+                    println!("token for {owner} (shown once; only its SHA-256 is stored):");
+                    println!("{token}");
+                    println!("give it to the publisher as YEV_REGISTRY_TOKEN; never commit it");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("yevc: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "list" => match tools::registry_token_list(registry) {
+            Ok(tokens) => {
+                if tokens.is_empty() {
+                    println!("no tokens configured (registry is read-only)");
+                }
+                for token in &tokens {
+                    println!(
+                        "{} owner={} created={} {}",
+                        token.id(),
+                        token.owner,
+                        token.created,
+                        if token.revoked { "revoked" } else { "active" }
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("yevc: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "revoke" => {
+            let Some(owner) = owner else {
+                return usage_error("`registry token revoke` takes --owner <name>");
+            };
+            match tools::registry_token_revoke(registry, owner, id) {
+                Ok(0) => {
+                    eprintln!("yevc: no active token matched owner {owner}");
+                    ExitCode::from(1)
+                }
+                Ok(count) => {
+                    println!("revoked {count} token(s) for {owner}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("yevc: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        other => usage_error(&format!(
+            "unknown `registry token` action `{other}` (add|list|revoke)"
+        )),
+    }
+}
+
+/// `yevc registry audit <registry-dir>`: verify the hash-chained
+/// audit log and print it. Nonzero exit when the chain is broken.
+fn cmd_registry_audit(args: &[String]) -> ExitCode {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return usage_error("`registry audit` takes <registry-dir>");
+    }
+    match tools::registry_audit_verify(std::path::Path::new(&args[0])) {
+        Ok(entries) => {
+            for entry in &entries {
+                println!(
+                    "#{} {} {} {} {} owner={} {} {}",
+                    entry.seq,
+                    entry.ts,
+                    entry.action,
+                    entry.package,
+                    entry.version,
+                    entry.owner,
+                    entry.result,
+                    entry.detail
+                );
+            }
+            println!(
+                "audit log ok: {} entr(ies), hash chain verified",
+                entries.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `yevc registry serve <registry-dir> --port <n> --cert <chain.pem>
+/// --key <key.pem> [--max-requests <n>]`: serve the live registry
+/// over TLS (std/https.yev terminates TLS; publish/yank are
+/// authenticated). Clients use YEV_REGISTRY=https://host:port
+/// with YEV_REGISTRY_CA_FILE set to the issuing CA (or a
+/// system-trusted certificate).
+fn cmd_registry(rest: &[String]) -> ExitCode {
+    match rest.first().map(|a| a.as_str()) {
+        Some("serve") => {}
+        Some("token") => return cmd_registry_token(&rest[1..]),
+        Some("audit") => return cmd_registry_audit(&rest[1..]),
+        _ => return usage_error("`registry` takes `serve|token|audit ...` (see usage)"),
     }
     let args = &rest[1..];
     let mut registry: Option<&str> = None;

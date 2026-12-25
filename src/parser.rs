@@ -35,6 +35,86 @@ pub struct Parser {
     /// Identity of this source file for `sealed` classes: one
     /// id per parser (imports are parsed by their own parsers).
     file_id: u64,
+    /// Display name of this source file, baked into contract
+    /// violation messages so a panic names file:line:col.
+    /// Empty when the caller does not know it (unit tests, LSP
+    /// snippets); the message then carries line:col only.
+    source_name: String,
+    /// Effective (inheritance-merged) method contracts declared
+    /// earlier in this file, keyed by class/trait name then
+    /// method name. Contract inheritance is resolved here, at
+    /// parse time, by inlining the ancestor clauses into the
+    /// override wrapper (precondition weakened with `||`,
+    /// postcondition strengthened by conjunction, Eiffel-style).
+    /// An ancestor declared in another file, or later in this
+    /// file, is not in the registry: the override then carries
+    /// only its own clauses (documented in docs/CONTRACTS.md).
+    contract_registry:
+        std::collections::HashMap<String, std::collections::HashMap<String, MethodContract>>,
+    /// Classes declared earlier in this file that carry at
+    /// least one `invariant` clause, so a subclass check can
+    /// chain to the parent check. Same same-file limit as
+    /// `contract_registry`.
+    classes_with_invariant: std::collections::HashSet<String>,
+    /// Set by `parse_class`/`parse_impl` around a method parse:
+    /// the ancestor/trait whose contract this method inherits
+    /// (`override` methods and trait implementations only).
+    pending_contract_parent: Option<String>,
+    /// Parent class of each class declared earlier in this
+    /// file, so an `override` method in a later inherent
+    /// `impl` block can find the contract it inherits.
+    class_parents: std::collections::HashMap<String, String>,
+}
+
+/// One method's effective contract clauses as written (before
+/// `old(...)` extraction), with the declaring parameter names
+/// so an override with renamed parameters can substitute.
+#[derive(Clone)]
+struct MethodContract {
+    param_names: Vec<String>,
+    requires: Vec<Expr>,
+    ensures: Vec<Expr>,
+}
+
+/// Contract checking level for this build (Eiffel assertion
+/// levels, cumulative): `off` < `pre` (requires) < `ensure`
+/// (+ ensures/old) < `invariant` (+ class/loop invariants) <
+/// `all` (+ loop variants). The default is `all`, preserving
+/// the historical always-check behavior. Set once per process
+/// by the CLI (`--contracts=<level>` / `YEV_CONTRACTS`); a
+/// disabled clause is still parsed and type-checked (it is
+/// emitted under `if false && ...`) but never evaluated.
+pub const CONTRACT_OFF: u8 = 0;
+pub const CONTRACT_PRE: u8 = 1;
+pub const CONTRACT_ENSURE: u8 = 2;
+pub const CONTRACT_INVARIANT: u8 = 3;
+pub const CONTRACT_ALL: u8 = 4;
+static CONTRACT_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(CONTRACT_ALL);
+
+pub fn set_contract_level(level: u8) {
+    CONTRACT_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn contract_level() -> u8 {
+    CONTRACT_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn parse_contract_level(s: &str) -> Option<u8> {
+    match s {
+        "off" | "none" | "no" => Some(CONTRACT_OFF),
+        "pre" | "require" | "requires" => Some(CONTRACT_PRE),
+        "ensure" | "ensures" | "post" => Some(CONTRACT_ENSURE),
+        "invariant" | "invariants" => Some(CONTRACT_INVARIANT),
+        "all" => Some(CONTRACT_ALL),
+        _ => None,
+    }
+}
+pub fn contract_level_name(level: u8) -> &'static str {
+    match level {
+        CONTRACT_OFF => "off",
+        CONTRACT_PRE => "pre",
+        CONTRACT_ENSURE => "ensure",
+        CONTRACT_INVARIANT => "invariant",
+        _ => "all",
+    }
 }
 
 /// Process-wide source-file counter for `sealed` checking.
@@ -108,7 +188,16 @@ impl Parser {
             let_pattern_depth: 0,
             meta_expanded: false,
             file_id: NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            source_name: String::new(),
+            contract_registry: std::collections::HashMap::new(),
+            classes_with_invariant: std::collections::HashSet::new(),
+            pending_contract_parent: None,
+            class_parents: std::collections::HashMap::new(),
         }
+    }
+
+    pub fn set_source_name(&mut self, name: &str) {
+        self.source_name = name.to_string();
     }
 
     fn peek(&self) -> &Tok {
@@ -279,10 +368,10 @@ impl Parser {
             && matches!(self.peek_at(2), Tok::Fn | Tok::Async)
     }
 
-    /// `actor` is contextual: only `actor Name { ... }` (or the
-    /// rejected generic form `actor Name<...> { ... }`) at item
-    /// position starts an actor declaration, so `actor` stays
-    /// usable as an ordinary identifier everywhere else.
+    /// `actor` is contextual: only `actor Name { ... }` or
+    /// `actor Name<T, ...> { ... }` at item position starts an
+    /// actor declaration, so `actor` stays usable as an ordinary
+    /// identifier everywhere else.
     fn at_actor_decl(&self) -> bool {
         matches!(self.peek(), Tok::Ident(n) if n == "actor")
             && matches!(self.peek2(), Tok::Ident(_))
@@ -503,6 +592,7 @@ impl Parser {
             decl: FnDecl,
         }
         let mut fields: Vec<RawField> = Vec::new();
+        let mut invariants: Vec<Expr> = Vec::new();
         let mut methods: Vec<RawMethod> = Vec::new();
         let mut extra = Vec::new();
         let mut extra_methods: Vec<FnDecl> = Vec::new();
@@ -572,6 +662,43 @@ impl Parser {
                     "a method cannot be both `abstract` and `final`",
                 ));
             }
+            // `invariant expr` class member (chapter 12): a
+            // Bool expression over `self` that must hold on
+            // entry to and exit from every exported method, and
+            // after construction. Contextual: a field named
+            // `invariant` (`invariant: Int`) stays a field.
+            if matches!(self.peek(), Tok::Ident(n) if n == "invariant")
+                && *self.peek2() != Tok::Colon
+            {
+                let ispan = self.span();
+                if vis.is_some() || m_abstract || m_final || m_override {
+                    return Err(Diagnostic::new(
+                        ispan,
+                        "E002",
+                        "an `invariant` clause takes no visibility or method modifiers; write `invariant self.field >= 0`",
+                    ));
+                }
+                if !manns.is_empty() {
+                    return Err(Diagnostic::new(
+                        manns[0].span,
+                        "E205",
+                        "annotations on an `invariant` clause are not supported",
+                    ));
+                }
+                self.bump(); // `invariant`
+                let clause = self.parse_cond()?;
+                if contains_old_call(&clause) {
+                    return Err(Diagnostic::new(
+                        clause.span,
+                        "E002",
+                        "`old(...)` is only allowed in `ensures`; an invariant reads the current `self`",
+                    ));
+                }
+                invariants.push(clause);
+                self.meta_expanded = true;
+                self.eat(&Tok::Semi);
+                continue;
+            }
             if matches!(self.peek(), Tok::Fn | Tok::Async)
                 || self.at_generator_decl()
                 || self.at_lazy_generator_decl()
@@ -584,7 +711,14 @@ impl Parser {
                             "annotations are not supported on an abstract method; annotate the implementation",
                         ));
                     }
-                    let decl = self.parse_abstract_method(&name)?;
+                    self.pending_contract_parent = if m_override {
+                        parent.as_ref().map(|(p, _)| p.clone())
+                    } else {
+                        None
+                    };
+                    let decl = self.parse_abstract_method(&name);
+                    self.pending_contract_parent = None;
+                    let decl = decl?;
                     methods.push(RawMethod {
                         vis,
                         is_abstract: true,
@@ -593,7 +727,14 @@ impl Parser {
                         decl,
                     });
                 } else {
-                    let (method, meta, extras) = self.parse_fn(Some(&name), manns, false)?;
+                    self.pending_contract_parent = if m_override {
+                        parent.as_ref().map(|(p, _)| p.clone())
+                    } else {
+                        None
+                    };
+                    let parsed = self.parse_fn(Some(&name), manns, false);
+                    self.pending_contract_parent = None;
+                    let (method, meta, extras) = parsed?;
                     methods.push(RawMethod {
                         vis,
                         is_abstract: false,
@@ -666,6 +807,53 @@ impl Parser {
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
+        if let Some((pname, _)) = &parent {
+            self.class_parents.insert(name.clone(), pname.clone());
+        }
+        // Class invariants accumulate down the hierarchy: a
+        // subclass with no clause of its own still checks the
+        // parent invariant around its exported methods (when
+        // the parent invariant is known from this file).
+        let parent_with_invariant = parent
+            .as_ref()
+            .filter(|(pname, _)| self.classes_with_invariant.contains(pname))
+            .map(|(pname, _)| pname.clone());
+        let has_invariant = !invariants.is_empty() || parent_with_invariant.is_some();
+        let mut invariant_check: Option<FnDecl> = None;
+        if has_invariant {
+            self.classes_with_invariant.insert(name.clone());
+            let source = self.source_name.clone();
+            invariant_check = Some(invariant_check_decl(
+                &name,
+                parent_with_invariant.as_deref(),
+                &invariants,
+                span,
+                &source,
+            ));
+            for m in methods.iter_mut() {
+                let decl = std::mem::replace(
+                    &mut m.decl,
+                    FnDecl {
+                        name: String::new(),
+                        is_async: false,
+                        span,
+                        type_params: Vec::new(),
+                        params: Vec::new(),
+                        ret: named_ty("Unit", span),
+                        body: Block {
+                            stmts: Vec::new(),
+                            tail: None,
+                            span,
+                        },
+                    },
+                );
+                let (wrapped, inner) = invariant_wrap_decl(&name, decl, m.vis, m.is_abstract);
+                m.decl = wrapped;
+                if let Some(inner) = inner {
+                    extra_methods.push(inner);
+                }
+            }
+        }
         let extended = is_abstract
             || is_final
             || is_sealed
@@ -688,6 +876,9 @@ impl Parser {
                 fields: fields.into_iter().map(|f| (f.name, f.ty, f.span)).collect(),
             };
             let mut plain_methods: Vec<FnDecl> = methods.into_iter().map(|m| m.decl).collect();
+            if let Some(check) = invariant_check {
+                plain_methods.push(check);
+            }
             plain_methods.extend(extra_methods);
             let mut items = vec![Item::Struct(decl.clone())];
             items.extend(derive_items_struct(&decl, &anns)?);
@@ -717,6 +908,25 @@ impl Parser {
                 },
             ));
         }
+        let mut class_methods: Vec<ClassMethod> = methods
+            .into_iter()
+            .map(|m| ClassMethod {
+                vis: m.vis.unwrap_or(Visibility::Public),
+                is_abstract: m.is_abstract,
+                is_final: m.is_final,
+                is_override: m.is_override,
+                decl: m.decl,
+            })
+            .collect();
+        if let Some(check) = invariant_check {
+            class_methods.push(ClassMethod {
+                vis: Visibility::Protected,
+                is_abstract: false,
+                is_final: true,
+                is_override: false,
+                decl: check,
+            });
+        }
         let decl = ClassDecl {
             name: name.clone(),
             span,
@@ -738,16 +948,7 @@ impl Parser {
                     default: f.default,
                 })
                 .collect(),
-            methods: methods
-                .into_iter()
-                .map(|m| ClassMethod {
-                    vis: m.vis.unwrap_or(Visibility::Public),
-                    is_abstract: m.is_abstract,
-                    is_final: m.is_final,
-                    is_override: m.is_override,
-                    decl: m.decl,
-                })
-                .collect(),
+            methods: class_methods,
             file_id: self.file_id,
         };
         let mut items = vec![Item::Class(decl)];
@@ -769,7 +970,7 @@ impl Parser {
     /// `abstract fn name(params) -> Type;` — a signature with no
     /// body. The returned declaration carries an empty body that
     /// the checker never checks and YIR never lowers.
-    fn parse_abstract_method(&mut self, _owner: &str) -> PResult<FnDecl> {
+    fn parse_abstract_method(&mut self, owner: &str) -> PResult<FnDecl> {
         if self.at_generator_decl() || self.at_lazy_generator_decl() {
             return Err(Diagnostic::new(
                 self.span(),
@@ -812,6 +1013,47 @@ impl Parser {
         }
         self.expect(&Tok::Arrow, "`->`")?;
         let ret = self.parse_type()?;
+        // An abstract method may declare the contract every
+        // implementation must honor; it is registered here and
+        // merged into each override later in this file.
+        let (requires, ensures) = self.parse_contract_clauses()?;
+        let (requires, ensures) = self.inherit_contract(&name, &params, requires, ensures);
+        if (!requires.is_empty() || !ensures.is_empty()) && (async_prefix || async_postfix) {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body or wrap the call",
+            ));
+        }
+        if !ensures.is_empty() && params.iter().any(|(n, _, _)| n == "result") {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "a parameter named `result` conflicts with the `result` binding in `ensures`; rename the parameter",
+            ));
+        }
+        for clause in &requires {
+            if contains_old_call(clause) {
+                return Err(Diagnostic::new(
+                    clause.span,
+                    "E002",
+                    "`old(...)` is only allowed in `ensures`; in `requires` the value is already the entry value",
+                ));
+            }
+        }
+        if !requires.is_empty() || !ensures.is_empty() {
+            self.contract_registry
+                .entry(owner.to_string())
+                .or_default()
+                .insert(
+                    name.clone(),
+                    MethodContract {
+                        param_names: params.iter().map(|(n, _, _)| n.clone()).collect(),
+                        requires,
+                        ensures,
+                    },
+                );
+        }
         self.expect(&Tok::Semi, "`;` after an abstract method signature")?;
         Ok(FnDecl {
             name,
@@ -887,54 +1129,84 @@ impl Parser {
         })
     }
 
-    /// `actor Name { fields..., fn methods... }` declares an actor:
+    /// `actor Name { fields..., fn methods... }` (or the generic
+    /// `actor Name<T, ...> { ... }`, where fields and handler
+    /// signatures may use the type parameters) declares an actor:
     /// a state value confined to its own OS thread, reached only
     /// through a typed mailbox. It desugars here into ordinary
     /// items, so the checker/YIR/codegen see plain code:
     ///
-    /// - `$Name$State`: struct holding the fields; the written
-    ///   methods become its impl, so `self` in a handler is the
-    ///   state and `self.other()` is a direct synchronous call on
-    ///   the actor thread (never a mailbox round-trip, so a handler
-    ///   cannot deadlock asking itself).
-    /// - `$Name$Msg`: enum with one variant per method carrying
-    ///   the argument values (plus a reply `Channel<T>` for ask
-    ///   methods), and a dummy variant so a methodless actor still
-    ///   has a non-empty message type.
-    /// - `Name`: the handle struct, one hidden field
-    ///   `$mailbox: Channel<$Name$Msg>`. It is Copy like a channel
-    ///   handle: copies share the same mailbox, like an actor
-    ///   reference. Its impl carries one method per handler plus
-    ///   `stop`/`is_stopped`/`mailbox_len`/`mailbox_capacity` and
-    ///   the associated `spawn`.
-    /// - `$Name$run(state, mailbox) -> $Name$State`: the actor
-    ///   loop. Messages are handled one at a time, in mailbox
-    ///   (enqueue) order. Closing the mailbox (`stop`) is
+    /// - `$Name$State<T...>`: struct holding the fields; the
+    ///   written methods become its impl, so `self` in a handler
+    ///   is the state and `self.other()` is a direct synchronous
+    ///   call on the actor thread (never a mailbox round-trip, so
+    ///   a handler cannot deadlock asking itself).
+    /// - `$Name$Msg<T...>`: enum with one variant per method
+    ///   carrying the argument values (plus a reply `Channel<R>`
+    ///   for ask methods), and a dummy variant so a methodless
+    ///   actor still has a non-empty message type.
+    /// - `Name<T...>`: the handle struct, one hidden field
+    ///   `$mailbox: Channel<$Name$Msg<T...>>`. It is Copy like a
+    ///   channel handle: copies share the same mailbox, like an
+    ///   actor reference. Its impl carries one method per handler
+    ///   plus `stop`/`is_stopped`/`mailbox_len`/`mailbox_capacity`
+    ///   and the associated `spawn`, whose type arguments are
+    ///   inferred from the initial field values.
+    /// - `$Name$run<T...>(state, mailbox) -> $Name$State<T...>`:
+    ///   the actor loop. Messages are handled one at a time, in
+    ///   mailbox (enqueue) order. Closing the mailbox (`stop`) is
     ///   graceful: queued messages are still handled, then the
     ///   loop returns the final state, which `spawn`'s
-    ///   `Task<$Name$State>` yields on `join`.
+    ///   `Task<$Name$State<T...>>` yields on `join`.
     ///
     /// A handler returning `Unit` is a tell: the handle method
     /// returns `Bool` (`true` = enqueued, blocking while the
     /// bounded mailbox is full; `false` = actor already stopped,
-    /// payload dropped). A handler returning `T` is an ask: the
-    /// handle method returns `T`, blocking for the reply; asking a
+    /// payload dropped). A handler returning `R` is an ask: the
+    /// handle method returns `R`, blocking for the reply; asking a
     /// stopped actor panics, because the declared return type has
-    /// no room for "no answer". There is no supervision/restart,
-    /// and a handler that blocks forever blocks the actor (and
-    /// `join`): `stop` drains, it does not preempt.
+    /// no room for "no answer". Supervision/restart lives in
+    /// `std/supervision.yev` over the generic `GenActor<S, M>`
+    /// runtime (a mailbox that survives restart); a handler that
+    /// blocks forever blocks the actor (and `join`): `stop`
+    /// drains, it does not preempt, and a handler `panic` exits
+    /// the whole process, as everywhere in YEV.
+    ///
+    /// Generic-actor limit, shared with generic structs: there is
+    /// no `Copy` bound in the language, so a handler cannot move
+    /// a `T` field out of borrowed `self` (`fn get(self: &Self)
+    /// -> T { return self.value; }` is rejected); handlers may
+    /// store, replace, echo and compute over `T` values they own.
     fn parse_actor(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
         reject_annotations(&anns, "an `actor` declaration")?;
         let span = self.bump().span; // `actor`
         let (name, _) = self.ident()?;
-        if *self.peek() == Tok::Lt {
+        let raw_params = self.parse_type_params()?;
+        if raw_params.iter().any(|(_, b)| b.is_some()) {
             return Err(Diagnostic::new(
-                self.span(),
+                span,
                 "E002",
-                format!(
-                    "generic actors are not supported yet: write `actor {name} {{ ... }}` with concrete field types"
-                ),
+                "trait bounds on actor type parameters are not supported; bound the generic functions that use it",
             ));
+        }
+        let type_params: Vec<String> = raw_params.into_iter().map(|(n, _)| n).collect();
+        for (i, param) in type_params.iter().enumerate() {
+            if param == "Self" || param == &name {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    format!(
+                        "actor type parameter `{param}` collides with the actor's own name or `Self`; rename it"
+                    ),
+                ));
+            }
+            if type_params[..i].contains(param) {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    format!("duplicate type parameter `{param}` in actor `{name}`"),
+                ));
+            }
         }
         self.expect(&Tok::LBrace, "`{` after actor name")?;
         let state_name = format!("${name}$State");
@@ -1340,8 +1612,12 @@ impl Parser {
             params: spawn_params,
             ret: TypeExpr::Tuple(
                 vec![
-                    named_ty(&name, span),
-                    TypeExpr::Generic("Task".to_string(), vec![named_ty(&state_name, span)], span),
+                    applied_ty(&name, &type_params, span),
+                    TypeExpr::Generic(
+                        "Task".to_string(),
+                        vec![applied_ty(&state_name, &type_params, span)],
+                        span,
+                    ),
                 ],
                 span,
             ),
@@ -1353,7 +1629,7 @@ impl Parser {
                         mutable: false,
                         ty: Some(TypeExpr::Generic(
                             "Channel".to_string(),
-                            vec![named_ty(&msg_name, span)],
+                            vec![applied_ty(&msg_name, &type_params, span)],
                             span,
                         )),
                         value: call_ex(
@@ -1366,7 +1642,7 @@ impl Parser {
                         name: "$state".to_string(),
                         span,
                         mutable: false,
-                        ty: None,
+                        ty: Some(applied_ty(&state_name, &type_params, span)),
                         value: state_lit,
                     },
                     Stmt::Let {
@@ -1379,7 +1655,7 @@ impl Parser {
                             vec![ex(
                                 ExprKind::Lambda {
                                     params: Vec::new(),
-                                    ret: Some(named_ty(&state_name, span)),
+                                    ret: Some(applied_ty(&state_name, &type_params, span)),
                                     body: Box::new(ex(
                                         ExprKind::Block(Block {
                                             stmts: Vec::new(),
@@ -1472,16 +1748,24 @@ impl Parser {
             name: run_name,
             is_async: false,
             span,
-            type_params: Vec::new(),
+            type_params: type_params.iter().map(|n| (n.clone(), None)).collect(),
             params: vec![
-                ("$state".to_string(), named_ty(&state_name, span), span),
+                (
+                    "$state".to_string(),
+                    applied_ty(&state_name, &type_params, span),
+                    span,
+                ),
                 (
                     "$mailbox".to_string(),
-                    TypeExpr::Generic("Channel".to_string(), vec![named_ty(&msg_name, span)], span),
+                    TypeExpr::Generic(
+                        "Channel".to_string(),
+                        vec![applied_ty(&msg_name, &type_params, span)],
+                        span,
+                    ),
                     span,
                 ),
             ],
-            ret: named_ty(&state_name, span),
+            ret: applied_ty(&state_name, &type_params, span),
             body: Block {
                 stmts: vec![
                     Stmt::Let {
@@ -1555,24 +1839,24 @@ impl Parser {
             Item::Struct(StructDecl {
                 name: state_name.clone(),
                 span,
-                type_params: Vec::new(),
+                type_params: type_params.clone(),
                 fields,
             }),
             Item::Enum(EnumDecl {
-                name: msg_name,
+                name: msg_name.clone(),
                 span,
-                type_params: Vec::new(),
+                type_params: type_params.clone(),
                 variants,
             }),
             Item::Struct(StructDecl {
                 name: name.clone(),
                 span,
-                type_params: Vec::new(),
+                type_params: type_params.clone(),
                 fields: vec![(
                     "$mailbox".to_string(),
                     TypeExpr::Generic(
                         "Channel".to_string(),
-                        vec![named_ty(&format!("${name}$Msg"), span)],
+                        vec![applied_ty(&msg_name, &type_params, span)],
                         span,
                     ),
                     span,
@@ -1685,6 +1969,95 @@ impl Parser {
     /// `take(n)` — but it is thread-backed, not a stackless
     /// coroutine: the producer may run ahead by one buffered
     /// value and its side effects happen concurrently.
+    /// `requires expr` / `ensures expr` clauses between a
+    /// signature and its body (or `;` for abstract/trait
+    /// methods), any number of each in any order.
+    fn parse_contract_clauses(&mut self) -> PResult<(Vec<Expr>, Vec<Expr>)> {
+        let mut requires: Vec<Expr> = Vec::new();
+        let mut ensures: Vec<Expr> = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Tok::Ident(kw) if kw == "requires" => {
+                    self.bump();
+                    requires.push(self.parse_cond()?);
+                }
+                Tok::Ident(kw) if kw == "ensures" => {
+                    self.bump();
+                    ensures.push(self.parse_cond()?);
+                }
+                _ => break,
+            }
+        }
+        if !requires.is_empty() || !ensures.is_empty() {
+            // Clauses desugar to a wrapper + synthetic inner;
+            // fmt must refuse rather than print (and with -w,
+            // destroy) the desugaring.
+            self.meta_expanded = true;
+        }
+        Ok((requires, ensures))
+    }
+
+    /// Merge the ancestor contract named by
+    /// `pending_contract_parent` (set around an `override`
+    /// method, abstract override, or trait implementation
+    /// parse) into this method's own clauses.
+    fn inherit_contract(
+        &self,
+        name: &str,
+        params: &[(String, TypeExpr, Span)],
+        mut requires: Vec<Expr>,
+        mut ensures: Vec<Expr>,
+    ) -> (Vec<Expr>, Vec<Expr>) {
+        // Contract inheritance: an `override` method or trait
+        // implementation inherits the ancestor contract declared
+        // earlier in this file. The effective precondition is
+        // the ancestor's OR this method's (an override may
+        // weaken, never strengthen); the effective
+        // postcondition is the ancestor's AND this method's
+        // (an override may strengthen, never weaken).
+        if let Some(parent) = self.pending_contract_parent.clone() {
+            if let Some(inherited) = self
+                .contract_registry
+                .get(&parent)
+                .and_then(|m| m.get(name))
+                .cloned()
+            {
+                if inherited.param_names.len() == params.len() {
+                    let subst: std::collections::HashMap<String, Expr> = inherited
+                        .param_names
+                        .iter()
+                        .zip(params.iter())
+                        .filter(|(old, (new, _, _))| *old != new)
+                        .map(|(old, (new, _, pspan))| (old.clone(), name_ex(new, *pspan)))
+                        .collect();
+                    let mut inh_requires = inherited.requires;
+                    let mut inh_ensures = inherited.ensures;
+                    for c in inh_requires.iter_mut().chain(inh_ensures.iter_mut()) {
+                        rename_names(c, &subst);
+                    }
+                    requires = if inh_requires.is_empty() {
+                        requires
+                    } else if requires.is_empty() {
+                        inh_requires
+                    } else {
+                        let s = requires[0].span;
+                        vec![ex(
+                            ExprKind::Binary(
+                                BinOp::Or,
+                                Box::new(conjoin(inh_requires, s)),
+                                Box::new(conjoin(requires, s)),
+                            ),
+                            s,
+                        )]
+                    };
+                    inh_ensures.extend(ensures);
+                    ensures = inh_ensures;
+                }
+            }
+        }
+        (requires, ensures)
+    }
+
     fn parse_fn(
         &mut self,
         owner: Option<&str>,
@@ -1781,21 +2154,7 @@ impl Parser {
         // Copy parameters; a non-Copy parameter was moved into the
         // body, so reading it in `ensures` is the usual E201).
         // A violated clause panics, naming the function and clause.
-        let mut requires: Vec<Expr> = Vec::new();
-        let mut ensures: Vec<Expr> = Vec::new();
-        loop {
-            match self.peek().clone() {
-                Tok::Ident(kw) if kw == "requires" => {
-                    self.bump();
-                    requires.push(self.parse_cond()?);
-                }
-                Tok::Ident(kw) if kw == "ensures" => {
-                    self.bump();
-                    ensures.push(self.parse_cond()?);
-                }
-                _ => break,
-            }
-        }
+        let (mut requires, mut ensures) = self.parse_contract_clauses()?;
         let is_async = async_prefix || async_postfix;
         if self.in_actor && is_async {
             return Err(Diagnostic::new(
@@ -1834,6 +2193,9 @@ impl Parser {
                 }
             }
         }
+        let (requires2, ensures2) = self.inherit_contract(&name, &params, requires, ensures);
+        requires = requires2;
+        ensures = ensures2;
         if !requires.is_empty() || !ensures.is_empty() {
             if self.in_actor {
                 return Err(Diagnostic::new(
@@ -1856,13 +2218,10 @@ impl Parser {
                     "contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body or wrap the call",
                 ));
             }
-            if in_trait_impl {
-                return Err(Diagnostic::new(
-                    span,
-                    "E002",
-                    "contract clauses (`requires`/`ensures`) cannot be declared in a trait implementation; put them on an inherent method or a free function",
-                ));
-            }
+            // Trait implementations may carry clauses: they are
+            // merged with the trait's contract (precondition
+            // weakened, postcondition strengthened) by
+            // `merge_inherited_contract` below.
             if !ensures.is_empty() && params.iter().any(|(n, _, _)| n == "result") {
                 return Err(Diagnostic::new(
                     span,
@@ -1924,6 +2283,22 @@ impl Parser {
         if requires.is_empty() && ensures.is_empty() {
             return Ok((decl, meta, extra));
         }
+        // Record the effective contract so a subclass override
+        // or trait implementation later in this file inherits it.
+        if let Some(owner) = owner {
+            self.contract_registry
+                .entry(owner.to_string())
+                .or_default()
+                .insert(
+                    name.clone(),
+                    MethodContract {
+                        param_names: params.iter().map(|(n, _, _)| n.clone()).collect(),
+                        requires: requires.clone(),
+                        ensures: ensures.clone(),
+                    },
+                );
+        }
+        let source = self.source_name.clone();
         let (wrapper, inner) = contract_wrap(
             decl,
             owner,
@@ -1933,6 +2308,7 @@ impl Parser {
             &params,
             &ret,
             span,
+            &source,
         )?;
         extra.push(inner);
         Ok((wrapper, meta, extra))
@@ -2164,6 +2540,7 @@ impl Parser {
         };
         self.expect(&Tok::LBrace, "`{`")?;
         let mut methods = Vec::new();
+        let mut inherent_extra: Vec<FnDecl> = Vec::new();
         let mut extra = Vec::new();
         while *self.peek() != Tok::RBrace {
             let anns = self.parse_annotations()?;
@@ -2272,20 +2649,42 @@ impl Parser {
                 extra.extend(meta);
                 continue;
             }
-            let (method, meta, extra_methods) =
-                self.parse_fn(Some(&type_name), anns, trait_name.is_some())?;
+            self.pending_contract_parent = match &trait_name {
+                Some(t) => Some(t.clone()),
+                None if m_override => self.class_parents.get(&type_name).cloned(),
+                None => None,
+            };
+            let parsed = self.parse_fn(Some(&type_name), anns, trait_name.is_some());
+            self.pending_contract_parent = None;
+            let (method, meta, extra_methods) = parsed?;
             record_mods(&mut extra, &method);
             methods.push(method);
-            methods.extend(extra_methods);
+            // Contract inners of a trait implementation travel
+            // in a separate inherent impl: the trait fixes the
+            // method set of its impl block, and the synthetic
+            // `$contract$…` body is not a trait method.
+            if trait_name.is_some() {
+                inherent_extra.extend(extra_methods);
+            } else {
+                methods.extend(extra_methods);
+            }
             extra.extend(meta);
         }
         self.expect(&Tok::RBrace, "`}`")?;
         let mut items = vec![Item::Impl(ImplDecl {
-            type_name,
+            type_name: type_name.clone(),
             trait_name,
             span,
             methods,
         })];
+        if !inherent_extra.is_empty() {
+            items.push(Item::Impl(ImplDecl {
+                type_name,
+                trait_name: None,
+                span,
+                methods: inherent_extra,
+            }));
+        }
         items.extend(extra);
         Ok(items)
     }
@@ -2342,6 +2741,46 @@ impl Parser {
             }
             self.expect(&Tok::Arrow, "`->`")?;
             let ret = self.parse_type()?;
+            // A trait method may declare the contract every
+            // implementation must honor (merged into each
+            // `impl Trait for Type` later in this file).
+            let (requires, ensures) = self.parse_contract_clauses()?;
+            if (!requires.is_empty() || !ensures.is_empty()) && (async_prefix || async_postfix) {
+                return Err(Diagnostic::new(
+                    mspan,
+                    "E002",
+                    "contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body or wrap the call",
+                ));
+            }
+            if !ensures.is_empty() && params.iter().any(|(n, _, _)| n == "result") {
+                return Err(Diagnostic::new(
+                    mspan,
+                    "E002",
+                    "a parameter named `result` conflicts with the `result` binding in `ensures`; rename the parameter",
+                ));
+            }
+            for clause in &requires {
+                if contains_old_call(clause) {
+                    return Err(Diagnostic::new(
+                        clause.span,
+                        "E002",
+                        "`old(...)` is only allowed in `ensures`; in `requires` the value is already the entry value",
+                    ));
+                }
+            }
+            if !requires.is_empty() || !ensures.is_empty() {
+                self.contract_registry
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(
+                        mname.clone(),
+                        MethodContract {
+                            param_names: params.iter().map(|(n, _, _)| n.clone()).collect(),
+                            requires,
+                            ensures,
+                        },
+                    );
+            }
             self.expect(&Tok::Semi, "`;`")?;
             methods.push(TraitMethod {
                 name: mname,
@@ -3150,6 +3589,57 @@ impl Parser {
         Ok(Self::build_let_chain(segs, then, els, span))
     }
 
+    /// Loop contract clauses between the loop header and its
+    /// body: any number of `invariant expr` and at most one
+    /// `variant expr` (an Int that must stay >= 0 and strictly
+    /// decrease each iteration). Contextual keywords: they are
+    /// only clauses here, after a complete header.
+    fn parse_loop_clauses(&mut self) -> PResult<(Vec<Expr>, Option<Expr>)> {
+        let mut invariants: Vec<Expr> = Vec::new();
+        let mut variant: Option<Expr> = None;
+        loop {
+            match self.peek().clone() {
+                Tok::Ident(kw) if kw == "invariant" => {
+                    self.bump();
+                    let clause = self.parse_cond()?;
+                    if contains_old_call(&clause) {
+                        return Err(Diagnostic::new(
+                            clause.span,
+                            "E002",
+                            "`old(...)` is only allowed in `ensures`; a loop invariant reads the current state",
+                        ));
+                    }
+                    invariants.push(clause);
+                }
+                Tok::Ident(kw) if kw == "variant" => {
+                    let vspan = self.span();
+                    self.bump();
+                    if variant.is_some() {
+                        return Err(Diagnostic::new(
+                            vspan,
+                            "E002",
+                            "a loop has at most one `variant` clause; combine measures into one Int expression",
+                        ));
+                    }
+                    let clause = self.parse_cond()?;
+                    if contains_old_call(&clause) {
+                        return Err(Diagnostic::new(
+                            clause.span,
+                            "E002",
+                            "`old(...)` is only allowed in `ensures`; a loop variant reads the current state",
+                        ));
+                    }
+                    variant = Some(clause);
+                }
+                _ => break,
+            }
+        }
+        if !invariants.is_empty() || variant.is_some() {
+            self.meta_expanded = true;
+        }
+        Ok((invariants, variant))
+    }
+
     fn parse_while(&mut self, label: Option<String>) -> PResult<Stmt> {
         let span = self.expect(&Tok::While, "`while`")?;
         if *self.peek() == Tok::Let {
@@ -3180,27 +3670,47 @@ impl Parser {
             });
         }
         let cond = self.parse_cond()?;
+        let (invariants, variant) = self.parse_loop_clauses()?;
         let body = self.parse_block()?;
-        Ok(Stmt::While {
-            cond,
-            body,
-            span,
+        let source = self.source_name.clone();
+        Ok(loop_contract_stmt(
+            Stmt::While {
+                cond,
+                body,
+                span,
+                label: label.clone(),
+            },
+            invariants,
+            variant,
             label,
-        })
+            span,
+            &source,
+            true,
+        ))
     }
 
     fn parse_loop(&mut self, label: Option<String>) -> PResult<Stmt> {
         let span = self.expect(&Tok::Loop, "`loop`")?;
+        let (invariants, variant) = self.parse_loop_clauses()?;
         let body = self.parse_block()?;
-        Ok(Stmt::While {
-            cond: Expr {
-                kind: ExprKind::Bool(true),
+        let source = self.source_name.clone();
+        Ok(loop_contract_stmt(
+            Stmt::While {
+                cond: Expr {
+                    kind: ExprKind::Bool(true),
+                    span,
+                },
+                body,
                 span,
+                label: label.clone(),
             },
-            body,
-            span,
+            invariants,
+            variant,
             label,
-        })
+            span,
+            &source,
+            true,
+        ))
     }
 
     fn parse_for(&mut self, label: Option<String>) -> PResult<Stmt> {
@@ -3212,25 +3722,45 @@ impl Parser {
             let inclusive = *self.peek() == Tok::DotDotEq;
             self.bump();
             let to = self.parse_cond()?;
+            let (invariants, variant) = self.parse_loop_clauses()?;
             let body = self.parse_block()?;
-            Ok(Stmt::For {
-                name,
-                span,
-                from,
-                to,
-                inclusive,
-                body,
+            let source = self.source_name.clone();
+            Ok(loop_contract_stmt(
+                Stmt::For {
+                    name,
+                    span,
+                    from,
+                    to,
+                    inclusive,
+                    body,
+                    label: label.clone(),
+                },
+                invariants,
+                variant,
                 label,
-            })
+                span,
+                &source,
+                false,
+            ))
         } else {
+            let (invariants, variant) = self.parse_loop_clauses()?;
             let body = self.parse_block()?;
-            Ok(Stmt::ForEach {
-                name,
-                span,
-                iter: from,
-                body,
+            let source = self.source_name.clone();
+            Ok(loop_contract_stmt(
+                Stmt::ForEach {
+                    name,
+                    span,
+                    iter: from,
+                    body,
+                    label: label.clone(),
+                },
+                invariants,
+                variant,
                 label,
-            })
+                span,
+                &source,
+                false,
+            ))
         }
     }
 
@@ -4458,6 +4988,204 @@ fn pipeline_insert(lhs: Expr, rhs: Expr, span: Span) -> PResult<Expr> {
 
 // ---- contracts and generators (chapters 12 and 8/10) ----
 
+/// Violation message for one clause: kind (with its 1-based
+/// index among clauses of that kind), the owning declaration
+/// when there is one, and the clause's declared location as
+/// file:line:col (line:col when the source name is unknown).
+fn contract_msg(kind: &str, display: &str, span: Span, source: &str) -> String {
+    let at = if source.is_empty() {
+        format!("{}:{}", span.line, span.col)
+    } else {
+        format!("{source}:{}:{}", span.line, span.col)
+    };
+    if display.is_empty() {
+        format!("contract violation: {kind} failed (declared at {at})")
+    } else {
+        format!("contract violation: {kind} of `{display}` failed (declared at {at})")
+    }
+}
+
+/// `if !(clause) { panic(&msg) }`, or under a disabled level
+/// `if false && !(clause) { panic(&msg) }`: the clause is
+/// still type-checked but never evaluated (short-circuit), so
+/// `--contracts=off` cannot hide a clause type error and a
+/// clause with side effects does not run.
+fn contract_check_stmt(clause: Expr, msg: String, enabled: bool) -> Stmt {
+    let cspan = clause.span;
+    let negated = ex(ExprKind::Unary(UnOp::Not, Box::new(clause)), cspan);
+    let cond = if enabled {
+        negated
+    } else {
+        ex(
+            ExprKind::Binary(
+                BinOp::And,
+                Box::new(ex(ExprKind::Bool(false), cspan)),
+                Box::new(negated),
+            ),
+            cspan,
+        )
+    };
+    Stmt::If {
+        cond,
+        then: Block {
+            stmts: vec![Stmt::Expr(call_ex(
+                name_ex("panic", cspan),
+                vec![ex(
+                    ExprKind::Unary(UnOp::Ref, Box::new(str_ex(&msg, cspan))),
+                    cspan,
+                )],
+                cspan,
+            ))],
+            tail: None,
+            span: cspan,
+        },
+        els: None,
+        span: cspan,
+    }
+}
+
+/// Conjunction of clauses as one expression (`true` when empty).
+fn conjoin(clauses: Vec<Expr>, span: Span) -> Expr {
+    let mut iter = clauses.into_iter();
+    match iter.next() {
+        None => ex(ExprKind::Bool(true), span),
+        Some(first) => iter.fold(first, |acc, c| {
+            let s = c.span;
+            ex(ExprKind::Binary(BinOp::And, Box::new(acc), Box::new(c)), s)
+        }),
+    }
+}
+
+/// Rename free names in a clause expression (parameter
+/// substitution for inherited contracts, `self` -> `result`
+/// for constructor invariant checks, `$oldN` -> snapshot for
+/// disabled ensures). Lambda parameters shadow: a renamed
+/// name bound by an inner lambda is left alone inside it.
+/// Block `let` bindings are not tracked; clauses are expected
+/// to be plain expressions over parameters/`self`/`result`.
+fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
+    match &mut e.kind {
+        ExprKind::Name(n) => {
+            if let Some(replacement) = map.get(n) {
+                *e = replacement.clone();
+            }
+        }
+        ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
+            let inner: std::collections::HashMap<String, Expr> = map
+                .iter()
+                .filter(|(k, _)| !params.iter().any(|(p, _, _)| p == *k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !inner.is_empty() {
+                rename_names(body, &inner);
+            }
+        }
+        ExprKind::Unary(_, i)
+        | ExprKind::Try(i)
+        | ExprKind::Await(i)
+        | ExprKind::Yield(i)
+        | ExprKind::Field(i, _) => rename_names(i, map),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            rename_names(a, map);
+            rename_names(b, map);
+        }
+        ExprKind::Call(callee, args) => {
+            rename_names(callee, map);
+            for a in args {
+                rename_names(a, map);
+            }
+        }
+        ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
+            for a in args {
+                rename_names(a, map);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, v, _) in fields {
+                rename_names(v, map);
+            }
+        }
+        ExprKind::If(c, t, el) => {
+            rename_names(c, map);
+            rename_names_block(t, map);
+            rename_names_block(el, map);
+        }
+        ExprKind::Match(scrut, arms) => {
+            rename_names(scrut, map);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    rename_names(g, map);
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(e) => rename_names(e, map),
+                    ArmBody::Block(b) => rename_names_block(b, map),
+                }
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Defer(b) => rename_names_block(b, map),
+        ExprKind::Guard { cond, els } => {
+            rename_names(cond, map);
+            rename_names_block(els, map);
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                rename_names_block(&mut arm.body, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rename_names_block(b: &mut Block, map: &std::collections::HashMap<String, Expr>) {
+    for stmt in &mut b.stmts {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => rename_names(value, map),
+            Stmt::Assign { place, value, .. } => {
+                rename_names(place, map);
+                rename_names(value, map);
+            }
+            Stmt::Return(Some(e), _) | Stmt::Expr(e) => rename_names(e, map),
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                rename_names(cond, map);
+                rename_names_block(then, map);
+                if let Some(e) = els {
+                    match &mut **e {
+                        StmtOrBlock::Block(b) => rename_names_block(b, map),
+                        StmtOrBlock::If(s) => {
+                            let mut holder = Block {
+                                stmts: vec![(**s).clone()],
+                                tail: None,
+                                span: e_span(s),
+                            };
+                            rename_names_block(&mut holder, map);
+                            **s = holder.stmts.remove(0);
+                        }
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                rename_names(cond, map);
+                rename_names_block(body, map);
+            }
+            Stmt::For { from, to, body, .. } => {
+                rename_names(from, map);
+                rename_names(to, map);
+                rename_names_block(body, map);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                rename_names(iter, map);
+                rename_names_block(body, map);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &mut b.tail {
+        rename_names(tail, map);
+    }
+}
+
 /// Build the checking wrapper + inner function for a declaration
 /// with `requires`/`ensures` clauses. The wrapper keeps the
 /// written name/signature; the body moves to `$contract$<name>`.
@@ -4474,7 +5202,9 @@ fn contract_wrap(
     params: &[(String, TypeExpr, Span)],
     ret: &TypeExpr,
     span: Span,
+    source: &str,
 ) -> PResult<(FnDecl, FnDecl)> {
+    let level = contract_level();
     // `old(expr)` in `ensures`: snapshot the value on entry
     // (after `requires` passes, before the body runs), because a
     // non-Copy parameter is moved into the body and cannot be read
@@ -4496,43 +5226,50 @@ fn contract_wrap(
         Some(owner) => format!("{owner}::{}", decl.name),
         None => decl.name.clone(),
     };
-    let inner_name = format!("$contract${}", decl.name);
-    let check_stmt = |clause: Expr, kind: &str| -> Stmt {
-        let cspan = clause.span;
-        let msg = format!(
-            "contract violation: {kind} of `{display}` failed (declared at {}:{})",
-            cspan.line, cspan.col
-        );
-        Stmt::If {
-            cond: ex(ExprKind::Unary(UnOp::Not, Box::new(clause)), cspan),
-            then: Block {
-                stmts: vec![Stmt::Expr(call_ex(
-                    name_ex("panic", cspan),
-                    vec![ex(
-                        ExprKind::Unary(UnOp::Ref, Box::new(str_ex(&msg, cspan))),
-                        cspan,
-                    )],
-                    cspan,
-                ))],
-                tail: None,
-                span: cspan,
-            },
-            els: None,
-            span: cspan,
-        }
+    // Owner-unique inner name: with a plain `$contract$<name>`,
+    // a `super.m()` call from a subclass that overrides `m`
+    // would dispatch the wrapper's inner call to the override
+    // body. The `$` names cannot be written in source, so this
+    // is invisible outside the compiler.
+    let inner_name = match owner {
+        Some(owner) => format!("$contract${owner}${}", decl.name),
+        None => format!("$contract${}", decl.name),
     };
     let mut stmts: Vec<Stmt> = requires
         .into_iter()
-        .map(|c| check_stmt(c, "precondition"))
+        .enumerate()
+        .map(|(i, c)| {
+            let msg = contract_msg(
+                &format!("precondition #{}", i + 1),
+                &display,
+                c.span,
+                source,
+            );
+            contract_check_stmt(c, msg, level >= CONTRACT_PRE)
+        })
         .collect();
-    for (i, snapshot) in old_snapshots.into_iter().enumerate() {
-        stmts.push(Stmt::Let {
-            name: format!("$old{i}"),
-            span: snapshot.span,
-            mutable: false,
-            ty: None,
-            value: snapshot,
-        });
+    if level >= CONTRACT_ENSURE {
+        for (i, snapshot) in old_snapshots.into_iter().enumerate() {
+            stmts.push(Stmt::Let {
+                name: format!("$old{i}"),
+                span: snapshot.span,
+                mutable: false,
+                ty: None,
+                value: snapshot,
+            });
+        }
+    } else {
+        // Ensures disabled: no snapshot is evaluated. The dead
+        // clause still type-checks with the snapshot expression
+        // inlined where `$oldN` stood.
+        let map: std::collections::HashMap<String, Expr> = old_snapshots
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (format!("$old{i}"), s))
+            .collect();
+        for clause in &mut ensures {
+            rename_names(clause, &map);
+        }
     }
     let args: Vec<Expr> = params
         .iter()
@@ -4570,7 +5307,15 @@ fn contract_wrap(
         ty: None,
         value: call,
     });
-    stmts.extend(ensures.into_iter().map(|c| check_stmt(c, "postcondition")));
+    stmts.extend(ensures.into_iter().enumerate().map(|(i, c)| {
+        let msg = contract_msg(
+            &format!("postcondition #{}", i + 1),
+            &display,
+            c.span,
+            source,
+        );
+        contract_check_stmt(c, msg, level >= CONTRACT_ENSURE)
+    }));
     stmts.push(Stmt::Return(Some(name_ex("result", span)), span));
     let wrapper = FnDecl {
         name: decl.name.clone(),
@@ -4595,6 +5340,558 @@ fn contract_wrap(
         body: decl.body,
     };
     Ok((wrapper, inner))
+}
+
+/// Synthetic per-class invariant checker name. Unique per
+/// class (not one virtual slot) so a subclass in another file
+/// never collides with a parent checker it cannot see; the
+/// chain to the parent checker is explicit (`super.…`) when
+/// the parent invariant is known from this file.
+fn invariant_check_name(class: &str) -> String {
+    format!("$invariant$check${class}")
+}
+
+fn invariant_check_stmt(class: &str, receiver: &str, span: Span) -> Stmt {
+    Stmt::Expr(method_ex(
+        name_ex(receiver, span),
+        &invariant_check_name(class),
+        Vec::new(),
+        span,
+    ))
+}
+
+/// The `$invariant$check$<Class>(self: &Self) -> Unit` method:
+/// parent chain first (when known), then this class's clauses.
+fn invariant_check_decl(
+    class: &str,
+    parent_with_invariant: Option<&str>,
+    invariants: &[Expr],
+    span: Span,
+    source: &str,
+) -> FnDecl {
+    let mut stmts = Vec::new();
+    if let Some(parent) = parent_with_invariant {
+        stmts.push(Stmt::Expr(method_ex(
+            name_ex("super", span),
+            &invariant_check_name(parent),
+            Vec::new(),
+            span,
+        )));
+    }
+    for (i, clause) in invariants.iter().enumerate() {
+        let msg = contract_msg(
+            &format!("class invariant #{}", i + 1),
+            class,
+            clause.span,
+            source,
+        );
+        stmts.push(contract_check_stmt(
+            clause.clone(),
+            msg,
+            contract_level() >= CONTRACT_INVARIANT,
+        ));
+    }
+    FnDecl {
+        name: invariant_check_name(class),
+        is_async: false,
+        span,
+        type_params: Vec::new(),
+        params: vec![(
+            "self".to_string(),
+            TypeExpr::Ref(false, Box::new(named_ty("Self", span)), span),
+            span,
+        )],
+        ret: named_ty("Unit", span),
+        body: Block {
+            stmts,
+            tail: None,
+            span,
+        },
+    }
+}
+
+enum InvariantMode {
+    None,
+    /// Prepend the check to the body (async, lazy generator,
+    /// owning receiver: no exit point where `self` is usable).
+    EntryOnly,
+    /// Wrapper checks on entry and exit around an inner body.
+    EntryExit,
+    /// Associated constructor returning the class: check the
+    /// constructed `result` on exit.
+    ConstructorExit,
+}
+
+fn invariant_mode(
+    class: &str,
+    decl: &FnDecl,
+    vis: Option<Visibility>,
+    is_abstract: bool,
+) -> InvariantMode {
+    if is_abstract {
+        return InvariantMode::None;
+    }
+    let has_self = decl
+        .params
+        .first()
+        .map(|(n, _, _)| n == "self")
+        .unwrap_or(false);
+    if !has_self {
+        let returns_class = matches!(&decl.ret, TypeExpr::Named(n, _) if n == class || n == "Self");
+        return if returns_class {
+            InvariantMode::ConstructorExit
+        } else {
+            InvariantMode::None
+        };
+    }
+    // Eiffel rule: the invariant is checked around exported
+    // routines only; a private helper may run while the object
+    // is temporarily inconsistent.
+    if vis == Some(Visibility::Private) {
+        return InvariantMode::None;
+    }
+    if decl.is_async {
+        return InvariantMode::EntryOnly;
+    }
+    if matches!(&decl.ret, TypeExpr::Generic(n, _, _) if n == "Generator") {
+        return InvariantMode::EntryOnly;
+    }
+    match &decl.params[0].1 {
+        TypeExpr::Ref(..) => InvariantMode::EntryExit,
+        _ => InvariantMode::EntryOnly,
+    }
+}
+
+/// Wrap one method for class-invariant checking. Returns the
+/// declaration to keep under the written name plus, for the
+/// wrapper modes, the inner body declaration (owner-unique
+/// name, like contract inners, so `super.m()` cannot dispatch
+/// into an override body).
+fn invariant_wrap_decl(
+    class: &str,
+    mut decl: FnDecl,
+    vis: Option<Visibility>,
+    is_abstract: bool,
+) -> (FnDecl, Option<FnDecl>) {
+    let span = decl.span;
+    match invariant_mode(class, &decl, vis, is_abstract) {
+        InvariantMode::None => (decl, None),
+        InvariantMode::EntryOnly => {
+            decl.body
+                .stmts
+                .insert(0, invariant_check_stmt(class, "self", span));
+            (decl, None)
+        }
+        mode @ (InvariantMode::EntryExit | InvariantMode::ConstructorExit) => {
+            let inner_name = format!("$invwrap${class}${}", decl.name);
+            let args: Vec<Expr> = decl
+                .params
+                .iter()
+                .map(|(n, _, pspan)| name_ex(n, *pspan))
+                .collect();
+            let call = match mode {
+                InvariantMode::EntryExit => call_ex(
+                    field_ex(name_ex("self", span), &inner_name, span),
+                    args.into_iter().skip(1).collect(),
+                    span,
+                ),
+                _ => call_ex(
+                    ex(
+                        ExprKind::Qualified(vec![class.to_string(), inner_name.clone()]),
+                        span,
+                    ),
+                    args,
+                    span,
+                ),
+            };
+            let mut stmts = Vec::new();
+            if matches!(mode, InvariantMode::EntryExit) {
+                stmts.push(invariant_check_stmt(class, "self", span));
+            }
+            stmts.push(Stmt::Let {
+                name: "result".to_string(),
+                span,
+                mutable: false,
+                ty: None,
+                value: call,
+            });
+            let receiver = match mode {
+                InvariantMode::EntryExit => "self",
+                _ => "result",
+            };
+            stmts.push(invariant_check_stmt(class, receiver, span));
+            stmts.push(Stmt::Return(Some(name_ex("result", span)), span));
+            let inner = FnDecl {
+                name: inner_name,
+                is_async: false,
+                span: decl.span,
+                type_params: decl.type_params.clone(),
+                params: decl.params.clone(),
+                ret: decl.ret.clone(),
+                body: std::mem::replace(
+                    &mut decl.body,
+                    Block {
+                        stmts,
+                        tail: None,
+                        span,
+                    },
+                ),
+            };
+            (decl, Some(inner))
+        }
+    }
+}
+
+/// Desugar loop contract clauses around a parsed loop
+/// statement. Invariants are checked before the loop (while/
+/// loop only: a `for` invariant may read the loop variable),
+/// at the start and end of every iteration, and on `break`/
+/// `return` exits from the body, so `continue` (which reaches
+/// the next iteration start) and every other exit path are
+/// covered. The variant is evaluated at each iteration start:
+/// it must be >= 0 and strictly smaller than at the previous
+/// iteration start. With no clauses the statement is returned
+/// untouched.
+fn loop_contract_stmt(
+    stmt: Stmt,
+    invariants: Vec<Expr>,
+    variant: Option<Expr>,
+    label: Option<String>,
+    span: Span,
+    source: &str,
+    check_before: bool,
+) -> Stmt {
+    if invariants.is_empty() && variant.is_none() {
+        return stmt;
+    }
+    let level = contract_level();
+    let inv_checks = |invariants: &[Expr]| -> Vec<Stmt> {
+        invariants
+            .iter()
+            .enumerate()
+            .map(|(i, clause)| {
+                let msg = contract_msg(
+                    &format!("loop invariant #{}", i + 1),
+                    "",
+                    clause.span,
+                    source,
+                );
+                contract_check_stmt(clause.clone(), msg, level >= CONTRACT_INVARIANT)
+            })
+            .collect()
+    };
+    let (mut stmt, body) = match stmt {
+        Stmt::While {
+            cond,
+            body,
+            span: s,
+            label: l,
+        } => (
+            Stmt::While {
+                cond,
+                body: Block {
+                    stmts: Vec::new(),
+                    tail: None,
+                    span: s,
+                },
+                span: s,
+                label: l,
+            },
+            body,
+        ),
+        Stmt::For {
+            name,
+            span: s,
+            from,
+            to,
+            inclusive,
+            body,
+            label: l,
+        } => (
+            Stmt::For {
+                name,
+                span: s,
+                from,
+                to,
+                inclusive,
+                body: Block {
+                    stmts: Vec::new(),
+                    tail: None,
+                    span: s,
+                },
+                label: l,
+            },
+            body,
+        ),
+        Stmt::ForEach {
+            name,
+            span: s,
+            iter,
+            body,
+            label: l,
+        } => (
+            Stmt::ForEach {
+                name,
+                span: s,
+                iter,
+                body: Block {
+                    stmts: Vec::new(),
+                    tail: None,
+                    span: s,
+                },
+                label: l,
+            },
+            body,
+        ),
+        other => return other,
+    };
+    let mut body = body;
+    // `break`/`return` exits check the invariant first.
+    rewrite_loop_exits_block(&mut body, label.as_deref(), &inv_checks(&invariants), 0);
+    let mut new_stmts: Vec<Stmt> = Vec::new();
+    if let Some(variant) = &variant {
+        let vspan = variant.span;
+        if level >= CONTRACT_ALL {
+            new_stmts.push(Stmt::Let {
+                name: "$variant".to_string(),
+                span: vspan,
+                mutable: false,
+                ty: None,
+                value: variant.clone(),
+            });
+            let non_negative = ex(
+                ExprKind::Binary(
+                    BinOp::Ge,
+                    Box::new(name_ex("$variant", vspan)),
+                    Box::new(ex(ExprKind::Int(0), vspan)),
+                ),
+                vspan,
+            );
+            new_stmts.push(contract_check_stmt(
+                non_negative,
+                format!(
+                    "contract violation: loop variant is negative (declared at {})",
+                    contract_at(vspan, source)
+                ),
+                true,
+            ));
+            let decreases = ex(
+                ExprKind::Binary(
+                    BinOp::Or,
+                    Box::new(name_ex("$variant$first", vspan)),
+                    Box::new(ex(
+                        ExprKind::Binary(
+                            BinOp::Lt,
+                            Box::new(name_ex("$variant", vspan)),
+                            Box::new(name_ex("$variant$prev", vspan)),
+                        ),
+                        vspan,
+                    )),
+                ),
+                vspan,
+            );
+            new_stmts.push(contract_check_stmt(
+                decreases,
+                format!(
+                    "contract violation: loop variant did not decrease (declared at {})",
+                    contract_at(vspan, source)
+                ),
+                true,
+            ));
+            new_stmts.push(Stmt::Assign {
+                place: name_ex("$variant$prev", vspan),
+                value: name_ex("$variant", vspan),
+                span: vspan,
+                compound: None,
+            });
+            new_stmts.push(Stmt::Assign {
+                place: name_ex("$variant$first", vspan),
+                value: ex(ExprKind::Bool(false), vspan),
+                span: vspan,
+                compound: None,
+            });
+        } else {
+            // Variant disabled: type-check it, never evaluate.
+            let non_negative = ex(
+                ExprKind::Binary(
+                    BinOp::Ge,
+                    Box::new(variant.clone()),
+                    Box::new(ex(ExprKind::Int(0), vspan)),
+                ),
+                vspan,
+            );
+            new_stmts.push(contract_check_stmt(
+                non_negative,
+                format!(
+                    "contract violation: loop variant is negative (declared at {})",
+                    contract_at(vspan, source)
+                ),
+                false,
+            ));
+        }
+    }
+    new_stmts.extend(inv_checks(&invariants));
+    new_stmts.extend(body.stmts);
+    if let Some(tail) = body.tail {
+        new_stmts.push(Stmt::Expr(*tail));
+    }
+    new_stmts.extend(inv_checks(&invariants));
+    let new_body = Block {
+        stmts: new_stmts,
+        tail: None,
+        span: body.span,
+    };
+    match &mut stmt {
+        Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
+            *body = new_body;
+        }
+        _ => unreachable!(),
+    }
+    let mut outer: Vec<Stmt> = Vec::new();
+    if variant.is_some() && level >= CONTRACT_ALL {
+        outer.push(Stmt::Let {
+            name: "$variant$prev".to_string(),
+            span,
+            mutable: true,
+            ty: None,
+            value: ex(ExprKind::Int(0), span),
+        });
+        outer.push(Stmt::Let {
+            name: "$variant$first".to_string(),
+            span,
+            mutable: true,
+            ty: None,
+            value: ex(ExprKind::Bool(true), span),
+        });
+    }
+    if check_before {
+        outer.extend(inv_checks(&invariants));
+    }
+    outer.push(stmt);
+    Stmt::Expr(ex(
+        ExprKind::Block(Block {
+            stmts: outer,
+            tail: None,
+            span,
+        }),
+        span,
+    ))
+}
+
+fn contract_at(span: Span, source: &str) -> String {
+    if source.is_empty() {
+        format!("{}:{}", span.line, span.col)
+    } else {
+        format!("{source}:{}:{}", span.line, span.col)
+    }
+}
+
+/// Insert invariant checks before `break` (targeting this
+/// loop) and `return` statements in a loop body. `depth` is
+/// the nested-loop depth: an unlabeled `break` only targets
+/// this loop at depth 0, a labeled one targets it by name at
+/// any depth. Closures and `defer` blocks are not entered:
+/// their exits are not this loop's exits.
+fn rewrite_loop_exits_block(block: &mut Block, label: Option<&str>, checks: &[Stmt], depth: usize) {
+    if checks.is_empty() {
+        return;
+    }
+    let mut out: Vec<Stmt> = Vec::with_capacity(block.stmts.len());
+    for mut stmt in std::mem::take(&mut block.stmts) {
+        match &mut stmt {
+            Stmt::Break(break_label, _) => {
+                let targets = match break_label {
+                    None => depth == 0,
+                    Some(l) => Some(l.as_str()) == label,
+                };
+                if targets {
+                    out.extend(checks.iter().cloned());
+                }
+                out.push(stmt);
+            }
+            Stmt::Return(value, rspan) => {
+                let rspan = *rspan;
+                let mut inner: Vec<Stmt> = Vec::new();
+                let ret = match value.take() {
+                    Some(e) => {
+                        inner.push(Stmt::Let {
+                            name: "$loopret".to_string(),
+                            span: rspan,
+                            mutable: false,
+                            ty: None,
+                            value: e,
+                        });
+                        Stmt::Return(Some(name_ex("$loopret", rspan)), rspan)
+                    }
+                    None => Stmt::Return(None, rspan),
+                };
+                inner.extend(checks.iter().cloned());
+                inner.push(ret);
+                out.push(Stmt::Expr(ex(
+                    ExprKind::Block(Block {
+                        stmts: inner,
+                        tail: None,
+                        span: rspan,
+                    }),
+                    rspan,
+                )));
+            }
+            _ => {
+                rewrite_loop_exits_stmt(&mut stmt, label, checks, depth);
+                out.push(stmt);
+            }
+        }
+    }
+    block.stmts = out;
+    if let Some(tail) = &mut block.tail {
+        rewrite_loop_exits_expr(tail, label, checks, depth);
+    }
+}
+
+fn rewrite_loop_exits_stmt(stmt: &mut Stmt, label: Option<&str>, checks: &[Stmt], depth: usize) {
+    match stmt {
+        Stmt::If { then, els, .. } => {
+            rewrite_loop_exits_block(then, label, checks, depth);
+            if let Some(e) = els {
+                match &mut **e {
+                    StmtOrBlock::Block(b) => rewrite_loop_exits_block(b, label, checks, depth),
+                    StmtOrBlock::If(s) => rewrite_loop_exits_stmt(s, label, checks, depth),
+                }
+            }
+        }
+        Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
+            rewrite_loop_exits_block(body, label, checks, depth + 1);
+        }
+        Stmt::Expr(e) | Stmt::Let { value: e, .. } | Stmt::LetTuple { value: e, .. } => {
+            rewrite_loop_exits_expr(e, label, checks, depth);
+        }
+        Stmt::Assign { value, .. } => rewrite_loop_exits_expr(value, label, checks, depth),
+        _ => {}
+    }
+}
+
+fn rewrite_loop_exits_expr(e: &mut Expr, label: Option<&str>, checks: &[Stmt], depth: usize) {
+    match &mut e.kind {
+        ExprKind::Block(b) => rewrite_loop_exits_block(b, label, checks, depth),
+        ExprKind::If(_, t, el) => {
+            rewrite_loop_exits_block(t, label, checks, depth);
+            rewrite_loop_exits_block(el, label, checks, depth);
+        }
+        ExprKind::Match(_, arms) => {
+            for arm in arms {
+                if let ArmBody::Block(b) = &mut arm.body {
+                    rewrite_loop_exits_block(b, label, checks, depth);
+                }
+            }
+        }
+        ExprKind::Guard { els, .. } => rewrite_loop_exits_block(els, label, checks, depth),
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                rewrite_loop_exits_block(&mut arm.body, label, checks, depth);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn contains_old_call(e: &Expr) -> bool {
@@ -5462,6 +6759,20 @@ fn concat_ex(parts: Vec<Expr>, span: Span) -> Expr {
 }
 fn named_ty(name: &str, span: Span) -> TypeExpr {
     TypeExpr::Named(name.to_string(), span)
+}
+
+/// `Name` or `Name<P1, P2, ...>` for a (possibly generic) actor's
+/// generated state/message/handle types.
+fn applied_ty(name: &str, params: &[String], span: Span) -> TypeExpr {
+    if params.is_empty() {
+        named_ty(name, span)
+    } else {
+        TypeExpr::Generic(
+            name.to_string(),
+            params.iter().map(|p| named_ty(p, span)).collect(),
+            span,
+        )
+    }
 }
 fn self_ref_ty(span: Span) -> TypeExpr {
     TypeExpr::Ref(false, Box::new(named_ty("Self", span)), span)

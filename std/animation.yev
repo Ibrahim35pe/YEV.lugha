@@ -16,6 +16,8 @@
 // means repeat forever. A finished tween reports finished and holds
 // its end value (for ping-pong with an even play count that is the
 // start value).
+// Wave 5 (docs/WAVE5_ENGINES.md): complete Penner set, CSS
+// steps()/linear(), OKLab colour, WAAPI-style transport.
 
 const ANIM_EASE_LINEAR: Int = 0;
 const ANIM_EASE_IN_QUAD: Int = 1;
@@ -42,6 +44,16 @@ const ANIM_EASE_OUT_EXPO: Int = 21;
 const ANIM_EASE_INOUT_EXPO: Int = 22;
 const ANIM_EASE_STEP_END: Int = 23;
 const ANIM_EASE_STEP_START: Int = 24;
+// Wave 5: the rest of the Penner set (quart/quint, elastic in and
+// in-out; out-elastic above was the only elastic before).
+const ANIM_EASE_IN_QUART: Int = 25;
+const ANIM_EASE_OUT_QUART: Int = 26;
+const ANIM_EASE_INOUT_QUART: Int = 27;
+const ANIM_EASE_IN_QUINT: Int = 28;
+const ANIM_EASE_OUT_QUINT: Int = 29;
+const ANIM_EASE_INOUT_QUINT: Int = 30;
+const ANIM_EASE_IN_ELASTIC: Int = 31;
+const ANIM_EASE_INOUT_ELASTIC: Int = 32;
 
 const ANIM_ONCE: Int = 0;
 const ANIM_LOOP: Int = 1;
@@ -52,6 +64,11 @@ const ANIM_PI: Float = 3.141592653589793;
 // ---- small Float helpers (self-contained; no imports) ----
 
 fn anim_clamp01(t: Float) -> Float {
+    if t != t {
+        // NaN progress is treated as 0 everywhere (documented
+        // robustness policy) instead of poisoning the value.
+        return 0.0;
+    }
     if t < 0.0 {
         return 0.0;
     }
@@ -284,6 +301,54 @@ fn anim_ease(kind: Int, t_in: Float) -> Float {
         }
         return (2.0 - anim_pow2(0.0 - 20.0 * t + 10.0)) / 2.0;
     }
+    if kind == ANIM_EASE_IN_QUART {
+        return t * t * t * t;
+    }
+    if kind == ANIM_EASE_OUT_QUART {
+        let u = 1.0 - t;
+        return 1.0 - u * u * u * u;
+    }
+    if kind == ANIM_EASE_INOUT_QUART {
+        if t < 0.5 {
+            return 8.0 * t * t * t * t;
+        }
+        let u = 0.0 - 2.0 * t + 2.0;
+        return 1.0 - u * u * u * u / 2.0;
+    }
+    if kind == ANIM_EASE_IN_QUINT {
+        return t * t * t * t * t;
+    }
+    if kind == ANIM_EASE_OUT_QUINT {
+        let u = 1.0 - t;
+        return 1.0 - u * u * u * u * u;
+    }
+    if kind == ANIM_EASE_INOUT_QUINT {
+        if t < 0.5 {
+            return 16.0 * t * t * t * t * t;
+        }
+        let u = 0.0 - 2.0 * t + 2.0;
+        return 1.0 - u * u * u * u * u / 2.0;
+    }
+    if kind == ANIM_EASE_IN_ELASTIC {
+        if t == 0.0 || t == 1.0 {
+            return t;
+        }
+        let c4 = 2.0 * ANIM_PI / 3.0;
+        return 0.0 - anim_pow2(10.0 * t - 10.0)
+            * anim_sin((t * 10.0 - 10.75) * c4);
+    }
+    if kind == ANIM_EASE_INOUT_ELASTIC {
+        if t == 0.0 || t == 1.0 {
+            return t;
+        }
+        let c5 = 2.0 * ANIM_PI / 4.5;
+        if t < 0.5 {
+            return 0.0 - anim_pow2(20.0 * t - 10.0)
+                * anim_sin((20.0 * t - 11.125) * c5) / 2.0;
+        }
+        return anim_pow2(0.0 - 20.0 * t + 10.0)
+            * anim_sin((20.0 * t - 11.125) * c5) / 2.0 + 1.0;
+    }
     if kind == ANIM_EASE_STEP_END {
         if t >= 1.0 {
             return 1.0;
@@ -364,6 +429,30 @@ fn anim_ease_name(kind: Int) -> String {
     }
     if kind == ANIM_EASE_INOUT_EXPO {
         return "inout-expo";
+    }
+    if kind == ANIM_EASE_IN_QUART {
+        return "in-quart";
+    }
+    if kind == ANIM_EASE_OUT_QUART {
+        return "out-quart";
+    }
+    if kind == ANIM_EASE_INOUT_QUART {
+        return "inout-quart";
+    }
+    if kind == ANIM_EASE_IN_QUINT {
+        return "in-quint";
+    }
+    if kind == ANIM_EASE_OUT_QUINT {
+        return "out-quint";
+    }
+    if kind == ANIM_EASE_INOUT_QUINT {
+        return "inout-quint";
+    }
+    if kind == ANIM_EASE_IN_ELASTIC {
+        return "in-elastic";
+    }
+    if kind == ANIM_EASE_INOUT_ELASTIC {
+        return "inout-elastic";
     }
     if kind == ANIM_EASE_STEP_END {
         return "step-end";
@@ -862,15 +951,25 @@ struct AnimSpring {
 fn anim_spring_new(value: Float, target: Float, stiffness: Float,
                    damping: Float, mass: Float) -> AnimSpring {
     var m = mass;
-    if m <= 0.0 {
+    if !(m > 0.0) {
         m = 1.0;
+    }
+    // Negative/NaN stiffness or damping would inject energy and
+    // diverge; clamp to 0 (a free / undamped spring) instead.
+    var k = stiffness;
+    if !(k >= 0.0) {
+        k = 0.0;
+    }
+    var c = damping;
+    if !(c >= 0.0) {
+        c = 0.0;
     }
     return AnimSpring {
         value: value,
         velocity: 0.0,
         target: target,
-        stiffness: stiffness,
-        damping: damping,
+        stiffness: k,
+        damping: c,
         mass: m
     };
 }
@@ -890,11 +989,13 @@ fn anim_spring_update(spring: &mut AnimSpring, dt_ms: Int) -> Float {
     if dt_ms <= 0 {
         return spring.value;
     }
+    // 1ms substeps, but a huge dt widens the substep instead of
+    // silently simulating only the first 10 seconds.
     var steps = dt_ms;
     if steps > 10000 {
         steps = 10000;
     }
-    let h: Float = 0.001;
+    let h: Float = toFloat(dt_ms) / toFloat(steps) / 1000.0;
     var i = 0;
     while i < steps {
         let force = 0.0 - spring.stiffness
@@ -1002,11 +1103,19 @@ fn anim_stagger_delay(index: Int, count: Int, base_ms: Int,
     if origin == 1 {
         distance = count - 1 - idx;
     } else if origin == 2 {
-        let centre = (count - 1) / 2;
-        distance = idx - centre;
-        if distance < 0 {
-            distance = 0 - distance;
+        // Centre of an even count sits between the two middle
+        // items, so their delays are equal (half a step each);
+        // the old integer centre made the right half wait longer.
+        let centre2 = count - 1;
+        var dist2 = 2 * idx - centre2;
+        if dist2 < 0 {
+            dist2 = 0 - dist2;
         }
+        var delay = base_ms + (step_ms * dist2 + 1) / 2;
+        if delay < 0 {
+            delay = 0;
+        }
+        return delay;
     }
     var delay = base_ms + step_ms * distance;
     if delay < 0 {
@@ -1025,4 +1134,516 @@ fn anim_group_stagger(group: &mut AnimGroup, base_ms: Int,
             anim_stagger_delay(i, count, base_ms, step_ms, origin));
         i = i + 1;
     }
+}
+
+
+// --- Wave 5: CSS steps()/linear(), interpolation parity, transport ---
+// Criteria in docs/WAVE5_ENGINES.md. References: CSS Easing
+// Functions Level 1 (steps jump terms, linear() stops), the
+// Penner equations (easings.net forms), Bjorn Ottosson's OKLab,
+// and the Web Animations transport model (finish/cancel/seek).
+
+const ANIM_JUMP_END: Int = 0;
+const ANIM_JUMP_START: Int = 1;
+const ANIM_JUMP_NONE: Int = 2;
+const ANIM_JUMP_BOTH: Int = 3;
+
+// CSS steps(n, jump-*): n intervals. jump-end holds each value
+// until the interval ends (steps(1, jump-end) == step-end),
+// jump-start jumps at each interval start, jump-none removes
+// both endpoint jumps (n >= 2; n < 2 is treated as 2), jump-both
+// jumps at both ends. Invalid n (<= 0) and unknown jump terms
+// fall back to steps(1, jump-end) / jump-end. t clamps to 0..1
+// (NaN -> 0 via anim_clamp01) and t == 1 always yields 1.
+fn anim_steps(count: Int, jump: Int, t_in: Float) -> Float {
+    let t = anim_clamp01(t_in);
+    var n = count;
+    if n <= 0 {
+        n = 1;
+    }
+    if jump == ANIM_JUMP_NONE && n < 2 {
+        n = 2;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    // floor(t * n), with t < 1 so this is in 0..n-1.
+    let step = toInt(t * toFloat(n));
+    if jump == ANIM_JUMP_START {
+        return toFloat(step + 1) / toFloat(n);
+    }
+    if jump == ANIM_JUMP_NONE {
+        return toFloat(step) / toFloat(n - 1);
+    }
+    if jump == ANIM_JUMP_BOTH {
+        return toFloat(step + 1) / toFloat(n + 1);
+    }
+    return toFloat(step) / toFloat(n);
+}
+
+// CSS linear() easing: piecewise-linear stops (position 0..1,
+// value usually 0..1 but may overshoot). Stops are kept sorted;
+// outside the first/last stop the end values hold, matching how
+// CSS extends a stop list whose ends are not at 0/1.
+struct AnimStop {
+    position: Float,
+    value: Float
+}
+struct AnimLinearEasing {
+    stops: List<AnimStop>
+}
+fn anim_linear_new() -> AnimLinearEasing {
+    return AnimLinearEasing { stops: [] };
+}
+fn anim_linear_add(easing: &mut AnimLinearEasing, position: Float,
+                   value: Float) -> Unit {
+    let pos = anim_clamp01(position);
+    var i = 0;
+    while i < easing.stops.len() {
+        if easing.stops[i].position == pos {
+            easing.stops[i].value = value;
+            return;
+        }
+        if easing.stops[i].position > pos {
+            easing.stops.insert(i, AnimStop {
+                position: pos, value: value
+            });
+            return;
+        }
+        i = i + 1;
+    }
+    easing.stops.push(AnimStop { position: pos, value: value });
+}
+fn anim_linear_count(easing: &AnimLinearEasing) -> Int {
+    return easing.stops.len();
+}
+// Empty easing is identity; one stop is constant.
+fn anim_linear_value(easing: &AnimLinearEasing,
+                     t_in: Float) -> Float {
+    let t = anim_clamp01(t_in);
+    let n = easing.stops.len();
+    if n == 0 {
+        return t;
+    }
+    if t <= easing.stops[0].position {
+        return easing.stops[0].value;
+    }
+    if t >= easing.stops[n - 1].position {
+        return easing.stops[n - 1].value;
+    }
+    var i = 0;
+    while i + 1 < n {
+        if t < easing.stops[i + 1].position {
+            let span = easing.stops[i + 1].position
+                - easing.stops[i].position;
+            let f = (t - easing.stops[i].position) / span;
+            return easing.stops[i].value
+                + (easing.stops[i + 1].value
+                   - easing.stops[i].value) * f;
+        }
+        i = i + 1;
+    }
+    return easing.stops[n - 1].value;
+}
+
+// ---- interpolation parity ----
+
+fn anim_clamp_float(v: Float, lo: Float, hi: Float) -> Float {
+    if v != v {
+        return lo;
+    }
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+// Inverse of lerp: where v sits between a and b (unclamped, so
+// values outside report < 0 or > 1). Degenerate range gives 0.
+fn anim_inverse_lerp(a: Float, b: Float, v: Float) -> Float {
+    if b == a || v != v {
+        return 0.0;
+    }
+    return (v - a) / (b - a);
+}
+// Shortest-path angle interpolation in degrees: 350 -> 10 passes
+// through 0, not backwards through 180. Result in [0, 360).
+fn anim_lerp_angle_deg(a: Float, b: Float, t_in: Float) -> Float {
+    let t = anim_clamp01(t_in);
+    var delta = b - a;
+    while delta > 180.0 {
+        delta = delta - 360.0;
+    }
+    while delta <= 0.0 - 180.0 {
+        delta = delta + 360.0;
+    }
+    var result = a + delta * t;
+    while result >= 360.0 {
+        result = result - 360.0;
+    }
+    while result < 0.0 {
+        result = result + 360.0;
+    }
+    return result;
+}
+// Frame-rate independent exponential smoothing (the "damp" of
+// game/UI toolkits): moving current toward target with rate
+// lambda per second for dt_ms. Two half steps land where one
+// full step lands, unlike a fixed lerp factor per frame.
+fn anim_damp(current: Float, target: Float, lambda: Float,
+             dt_ms: Int) -> Float {
+    if dt_ms <= 0 || !(lambda > 0.0) {
+        return current;
+    }
+    let f = anim_exp(0.0 - lambda * toFloat(dt_ms) / 1000.0);
+    return target + (current - target) * f;
+}
+
+// OKLab colour interpolation: perceptually uniform, so red ->
+// blue passes through purple instead of the muddy grey of naive
+// sRGB channel lerp (anim_lerp_color, kept for compatibility).
+// Matrices are Ottosson's published constants; channels are
+// linearised with the sRGB EOTF (same threshold as WCAG).
+fn anim_cbrt(x: Float) -> Float {
+    if x == 0.0 || x != x {
+        return 0.0;
+    }
+    var sign: Float = 1.0;
+    var v = x;
+    if v < 0.0 {
+        sign = 0.0 - 1.0;
+        v = 0.0 - v;
+    }
+    var scale: Float = 1.0;
+    while v >= 8.0 {
+        v = v / 8.0;
+        scale = scale * 2.0;
+    }
+    while v < 1.0 {
+        v = v * 8.0;
+        scale = scale / 2.0;
+    }
+    var guess = 1.0 + (v - 1.0) / 3.0;
+    var i = 0;
+    while i < 24 {
+        let next = (2.0 * guess + v / (guess * guess)) / 3.0;
+        if next == guess {
+            i = 24;
+        } else {
+            guess = next;
+            i = i + 1;
+        }
+    }
+    return sign * guess * scale;
+}
+fn anim_srgb_to_linear(byte: Int) -> Float {
+    let c = toFloat(byte & 255) / 255.0;
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    // ((c + 0.055) / 1.055) ^ 2.4 via exp(2.4 * ln x); ln by
+    // repeated square roots: ln x = 2^k * ln(x^(1/2^k)) and the
+    // atanh series for the reduced value near 1.
+    let x = (c + 0.055) / 1.055;
+    return anim_exp(2.4 * anim_ln(x));
+}
+fn anim_ln(x: Float) -> Float {
+    if !(x > 0.0) {
+        return 0.0;
+    }
+    var v = x;
+    var k = 0;
+    while k < 8 {
+        v = anim_sqrt(v);
+        k = k + 1;
+    }
+    // ln(v) = 2 * atanh((v-1)/(v+1)); v is within 1 +- 0.01 of 1
+    // for x in (0, 2], so the series converges immediately.
+    let u = (v - 1.0) / (v + 1.0);
+    let u2 = u * u;
+    var term = u;
+    var sum = u;
+    var n = 1;
+    while n <= 6 {
+        term = term * u2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    return 256.0 * 2.0 * sum;
+}
+fn anim_linear_to_srgb_byte(c_in: Float) -> Int {
+    var c = c_in;
+    if c != c || c < 0.0 {
+        c = 0.0;
+    }
+    if c > 1.0 {
+        c = 1.0;
+    }
+    var s: Float = 0.0;
+    if c <= 0.0031308 {
+        s = c * 12.92;
+    } else {
+        s = 1.055 * anim_exp(anim_ln(c) / 2.4) - 0.055;
+    }
+    return toInt(s * 255.0 + 0.5);
+}
+// OKLab coordinates of a packed 0xRRGGBB colour, per-mille
+// (L 0..1000 for black..white; a/b roughly -400..400). Exposed
+// so callers/tests can compare against published OKLab values.
+fn anim_oklab_milli(color: Int, component: Int) -> Int {
+    let r = anim_srgb_to_linear((color >> 16) & 255);
+    let g = anim_srgb_to_linear((color >> 8) & 255);
+    let b = anim_srgb_to_linear(color & 255);
+    let l = anim_cbrt(0.4122214708 * r + 0.5363325363 * g
+                      + 0.0514459929 * b);
+    let m = anim_cbrt(0.2119034982 * r + 0.6806995451 * g
+                      + 0.1073969566 * b);
+    let s = anim_cbrt(0.0883024619 * r + 0.2817188376 * g
+                      + 0.6299787005 * b);
+    var v: Float = 0.0;
+    if component == 0 {
+        v = 0.2104542553 * l + 0.7936177850 * m
+            - 0.0040720468 * s;
+    } else if component == 1 {
+        v = 1.9779984951 * l - 2.4285922050 * m
+            + 0.4505937099 * s;
+    } else {
+        v = 0.0259040371 * l + 0.7827717662 * m
+            - 0.8086757660 * s;
+    }
+    if v >= 0.0 {
+        return toInt(v * 1000.0 + 0.5);
+    }
+    return toInt(v * 1000.0 - 0.5);
+}
+fn anim_lerp_color_oklab(c1: Int, c2: Int, t_in: Float) -> Int {
+    let t = anim_clamp01(t_in);
+    if t <= 0.0 {
+        return c1 & 16777215;
+    }
+    if t >= 1.0 {
+        return c2 & 16777215;
+    }
+    let lab1_l = toFloat(anim_oklab_milli(c1, 0)) / 1000.0;
+    let lab1_a = toFloat(anim_oklab_milli(c1, 1)) / 1000.0;
+    let lab1_b = toFloat(anim_oklab_milli(c1, 2)) / 1000.0;
+    let lab2_l = toFloat(anim_oklab_milli(c2, 0)) / 1000.0;
+    let lab2_a = toFloat(anim_oklab_milli(c2, 1)) / 1000.0;
+    let lab2_b = toFloat(anim_oklab_milli(c2, 2)) / 1000.0;
+    let big_l = lab1_l + (lab2_l - lab1_l) * t;
+    let big_a = lab1_a + (lab2_a - lab1_a) * t;
+    let big_b = lab1_b + (lab2_b - lab1_b) * t;
+    let l_ = big_l + 0.3963377774 * big_a + 0.2158037573 * big_b;
+    let m_ = big_l - 0.1055613458 * big_a - 0.0638541728 * big_b;
+    let s_ = big_l - 0.0894841775 * big_a - 1.2914855480 * big_b;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r = anim_linear_to_srgb_byte(
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s);
+    let g = anim_linear_to_srgb_byte(
+        0.0 - 1.2684380046 * l + 2.6097574011 * m
+        - 0.3413193965 * s);
+    let b = anim_linear_to_srgb_byte(
+        0.0 - 0.0041960863 * l - 0.7034186147 * m
+        + 1.7076147010 * s);
+    return (r << 16) | (g << 8) | b;
+}
+
+// ---- tween transport (Web Animations model) ----
+
+// Total timeline length including delay, or -1 when repeating
+// forever.
+fn anim_tween_total_ms(tw: &AnimTween) -> Int {
+    if tw.repeats_total <= 0 {
+        return 0 - 1;
+    }
+    return tw.delay_ms + tw.repeats_total * tw.duration_ms;
+}
+fn anim_tween_elapsed_ms(tw: &AnimTween) -> Int {
+    if tw.elapsed_ms <= 0.0 {
+        return 0;
+    }
+    return toInt(tw.elapsed_ms + 0.5);
+}
+// Jump straight to the end and finish (WAAPI finish(), which
+// throws for infinite animations; here an infinitely repeating
+// tween instead ends after its current play -- repeats_total is
+// set to that play count, so a later restart replays finitely).
+fn anim_tween_finish(tw: &mut AnimTween) -> Float {
+    if tw.repeats_total > 0 {
+        tw.elapsed_ms = toFloat(anim_tween_total_ms(tw));
+    } else {
+        let local = tw.elapsed_ms - toFloat(tw.delay_ms);
+        var plays = 0;
+        if local > 0.0 {
+            plays = toInt(local / toFloat(tw.duration_ms));
+        }
+        tw.elapsed_ms = toFloat(tw.delay_ms
+            + (plays + 1) * tw.duration_ms);
+        tw.repeats_total = plays + 1;
+    }
+    tw.playing = false;
+    anim_tween_sync(tw);
+    return anim_tween_value(tw);
+}
+// WAAPI cancel(): back to the start, paused, not finished --
+// the value returns to from_value (fill-none behaviour).
+fn anim_tween_cancel(tw: &mut AnimTween) -> Float {
+    anim_tween_restart(tw);
+    return anim_tween_value(tw);
+}
+// Seek by fraction of the whole timeline (finite tweens) or of
+// the current play (infinite). Fraction clamps to 0..1.
+fn anim_tween_seek_fraction(tw: &mut AnimTween,
+                            fraction: Float) -> Float {
+    let f = anim_clamp01(fraction);
+    if tw.repeats_total > 0 {
+        anim_tween_seek(tw,
+            toInt(f * toFloat(anim_tween_total_ms(tw)) + 0.5));
+    } else {
+        let local = tw.elapsed_ms - toFloat(tw.delay_ms);
+        var plays = 0;
+        if local > 0.0 {
+            plays = toInt(local / toFloat(tw.duration_ms));
+        }
+        let pos = tw.delay_ms + plays * tw.duration_ms
+            + toInt(f * toFloat(tw.duration_ms) + 0.5);
+        anim_tween_seek(tw, pos);
+    }
+    return anim_tween_value(tw);
+}
+// Overall fraction through the timeline, 0..1 (finite tweens);
+// infinite tweens report progress within the current play.
+fn anim_tween_fraction(tw: &AnimTween) -> Float {
+    if tw.finished {
+        return 1.0;
+    }
+    if tw.repeats_total <= 0 {
+        return anim_tween_progress(tw);
+    }
+    let total = toFloat(anim_tween_total_ms(tw));
+    if total <= 0.0 {
+        return 1.0;
+    }
+    return anim_clamp01(tw.elapsed_ms / total);
+}
+
+// ---- timeline / sequence / group completion ----
+
+fn anim_timeline_clear(tl: &mut AnimTimeline) -> Unit {
+    var empty: List<AnimKeyframe> = [];
+    tl.keys = empty;
+}
+// Remove the keyframe at an exact time; true when one was there.
+fn anim_timeline_remove(tl: &mut AnimTimeline,
+                        time_ms: Int) -> Bool {
+    var i = 0;
+    while i < tl.keys.len() {
+        if tl.keys[i].time_ms == time_ms {
+            tl.keys.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Looping / ping-pong sampling of a timeline at any time
+// (negative times wrap too). A zero-duration timeline holds its
+// only value.
+fn anim_timeline_value_loop(tl: &AnimTimeline,
+                            time_ms: Int) -> Float {
+    let dur = anim_timeline_duration(tl);
+    if dur <= 0 {
+        return anim_timeline_value_at(tl, 0);
+    }
+    var t = time_ms % dur;
+    if t < 0 {
+        t = t + dur;
+    }
+    return anim_timeline_value_at(tl, t);
+}
+fn anim_timeline_value_pingpong(tl: &AnimTimeline,
+                                time_ms: Int) -> Float {
+    let dur = anim_timeline_duration(tl);
+    if dur <= 0 {
+        return anim_timeline_value_at(tl, 0);
+    }
+    let period = 2 * dur;
+    var t = time_ms % period;
+    if t < 0 {
+        t = t + period;
+    }
+    if t > dur {
+        t = period - t;
+    }
+    return anim_timeline_value_at(tl, t);
+}
+fn anim_sequence_total_ms(seq: &AnimSequence) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < seq.tweens.len() {
+        let part = anim_tween_total_ms(&seq.tweens[i]);
+        if part < 0 {
+            return 0 - 1;
+        }
+        total = total + part;
+        i = i + 1;
+    }
+    return total;
+}
+fn anim_sequence_restart(seq: &mut AnimSequence) -> Unit {
+    var i = 0;
+    while i < seq.tweens.len() {
+        anim_tween_restart(&mut seq.tweens[i]);
+        i = i + 1;
+    }
+    seq.current = 0;
+    seq.playing = false;
+}
+fn anim_group_restart(group: &mut AnimGroup) -> Unit {
+    var i = 0;
+    while i < group.tweens.len() {
+        anim_tween_restart(&mut group.tweens[i]);
+        i = i + 1;
+    }
+}
+fn anim_group_total_ms(group: &AnimGroup) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < group.tweens.len() {
+        let part = anim_tween_total_ms(&group.tweens[i]);
+        if part < 0 {
+            return 0 - 1;
+        }
+        if part > total {
+            total = part;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// ---- spring characterisation ----
+
+// Natural frequency in millihertz (sqrt(k/m) / 2pi) and damping
+// ratio per-mille (c / (2 sqrt(k m)); 1000 = critically damped,
+// below oscillates, above creeps). Zero stiffness gives 0.
+fn anim_spring_natural_millihz(spring: &AnimSpring) -> Int {
+    if !(spring.stiffness > 0.0) || !(spring.mass > 0.0) {
+        return 0;
+    }
+    let hz = anim_sqrt(spring.stiffness / spring.mass)
+        / (2.0 * ANIM_PI);
+    return toInt(hz * 1000.0 + 0.5);
+}
+fn anim_spring_damping_ratio_milli(spring: &AnimSpring) -> Int {
+    if !(spring.stiffness > 0.0) || !(spring.mass > 0.0) {
+        return 0;
+    }
+    let ratio = spring.damping
+        / (2.0 * anim_sqrt(spring.stiffness * spring.mass));
+    return toInt(ratio * 1000.0 + 0.5);
 }

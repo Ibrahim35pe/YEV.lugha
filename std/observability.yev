@@ -10,6 +10,16 @@
 // can print, store, or ship. Metric values are Int (counts,
 // milliseconds, bytes); averages come back per-mille to stay
 // exact.
+//
+// Wave 6 (declared criteria in docs/WAVE6_ENGINES.md): labelled
+// metric series with HELP text and name validation, Prometheus
+// histogram_quantile interpolation, exact summaries, counter
+// rate with reset correction, rolling-window stats and EWMA;
+// structured log fields with context, per-tag levels, redaction,
+// logfmt/JSON-lines export and ISO-8601 timestamps; W3C
+// traceparent propagation, span kinds/events/status, baggage and
+// OTLP/JSON export; health-check staleness with liveness vs
+// readiness; threshold alerts with hysteresis and for-duration.
 
 const OBS_TRACE: Int = 0;
 const OBS_DEBUG: Int = 1;
@@ -21,6 +31,20 @@ const OBS_FATAL: Int = 5;
 const OBS_METRIC_COUNTER: Int = 0;
 const OBS_METRIC_GAUGE: Int = 1;
 const OBS_METRIC_HISTOGRAM: Int = 2;
+const OBS_METRIC_SUMMARY: Int = 3;
+
+const OBS_SPAN_KIND_INTERNAL: Int = 0;
+const OBS_SPAN_KIND_SERVER: Int = 1;
+const OBS_SPAN_KIND_CLIENT: Int = 2;
+const OBS_SPAN_KIND_PRODUCER: Int = 3;
+const OBS_SPAN_KIND_CONSUMER: Int = 4;
+
+const OBS_HEALTH_LIVENESS: Int = 0;
+const OBS_HEALTH_READINESS: Int = 1;
+
+const OBS_ALERT_INACTIVE: Int = 0;
+const OBS_ALERT_PENDING: Int = 1;
+const OBS_ALERT_FIRING: Int = 2;
 
 const OBS_SPAN_OK: Int = 0;
 const OBS_SPAN_ERROR: Int = 1;
@@ -184,14 +208,21 @@ struct ObsLogEntry {
     ts_ms: Int,
     level: Int,
     tag: String,
-    message: String
+    message: String,
+    field_names: List<String>,
+    field_values: List<String>
 }
 struct ObsLogger {
     min_level: Int,
     capacity: Int,
     entries: List<ObsLogEntry>,
     dropped: Int,
-    filtered: Int
+    filtered: Int,
+    context_names: List<String>,
+    context_values: List<String>,
+    tag_level_names: List<String>,
+    tag_levels: List<Int>,
+    redact_keys: List<String>
 }
 
 // capacity <= 0 means unbounded. When bounded and full, the
@@ -202,25 +233,172 @@ fn obs_logger_new(min_level: Int, capacity: Int) -> ObsLogger {
         capacity: capacity,
         entries: [],
         dropped: 0,
-        filtered: 0
+        filtered: 0,
+        context_names: [],
+        context_values: [],
+        tag_level_names: [],
+        tag_levels: [],
+        redact_keys: []
     };
 }
 fn obs_logger_set_level(logger: &mut ObsLogger,
                         min_level: Int) -> Unit {
     logger.min_level = min_level;
 }
-// Log one entry. Returns false when filtered out by level.
-fn obs_log_at(logger: &mut ObsLogger, ts_ms: Int, level: Int,
-              tag: &String, message: &String) -> Bool {
-    if level < logger.min_level {
+// Effective minimum level for a tag: per-tag override wins.
+fn obs_logger_effective_level(logger: &ObsLogger,
+                              tag: &String) -> Int {
+    var i = 0;
+    while i < logger.tag_level_names.len() {
+        if logger.tag_level_names[i] == tag {
+            return logger.tag_levels[i];
+        }
+        i = i + 1;
+    }
+    return logger.min_level;
+}
+fn obs_logger_set_tag_level(logger: &mut ObsLogger,
+                            tag: &String, level: Int) -> Unit {
+    var i = 0;
+    while i < logger.tag_level_names.len() {
+        if logger.tag_level_names[i] == tag {
+            logger.tag_levels[i] = level;
+            return;
+        }
+        i = i + 1;
+    }
+    logger.tag_level_names.push(tag.slice(0, tag.len()));
+    logger.tag_levels.push(level);
+}
+fn obs_logger_clear_tag_level(logger: &mut ObsLogger,
+                              tag: &String) -> Bool {
+    var i = 0;
+    while i < logger.tag_level_names.len() {
+        if logger.tag_level_names[i] == tag {
+            logger.tag_level_names.remove(i);
+            logger.tag_levels.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Child-logger context: fields attached to every subsequent
+// entry (request id, service, ...). Entry fields override
+// context fields with the same key.
+fn obs_logger_set_context(logger: &mut ObsLogger,
+                          names: &List<String>,
+                          values: &List<String>) -> Unit {
+    logger.context_names.clear();
+    logger.context_values.clear();
+    var i = 0;
+    while i < names.len() && i < values.len() {
+        logger.context_names.push(names[i].slice(
+            0, names[i].len()));
+        logger.context_values.push(values[i].slice(
+            0, values[i].len()));
+        i = i + 1;
+    }
+}
+fn obs_logger_add_context(logger: &mut ObsLogger,
+                          key: &String,
+                          value: &String) -> Unit {
+    var i = 0;
+    while i < logger.context_names.len() {
+        if logger.context_names[i] == key {
+            logger.context_values[i] = value.slice(
+                0, value.len());
+            return;
+        }
+        i = i + 1;
+    }
+    logger.context_names.push(key.slice(0, key.len()));
+    logger.context_values.push(value.slice(0, value.len()));
+}
+// Keys whose values are replaced with "***" at log time, so the
+// secret never sits in the ring buffer or any export.
+fn obs_logger_redact(logger: &mut ObsLogger,
+                     key: &String) -> Unit {
+    var i = 0;
+    while i < logger.redact_keys.len() {
+        if logger.redact_keys[i] == key {
+            return;
+        }
+        i = i + 1;
+    }
+    logger.redact_keys.push(key.slice(0, key.len()));
+}
+fn obs_is_redacted(logger: &ObsLogger, key: &String) -> Bool {
+    var i = 0;
+    while i < logger.redact_keys.len() {
+        if logger.redact_keys[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn obs_merge_fields(logger: &ObsLogger,
+                    names: &List<String>,
+                    values: &List<String>,
+                    out_names: &mut List<String>,
+                    out_values: &mut List<String>) -> Unit {
+    var i = 0;
+    while i < logger.context_names.len() {
+        obs_field_put(logger, &logger.context_names[i],
+                      &logger.context_values[i],
+                      out_names, out_values);
+        i = i + 1;
+    }
+    var j = 0;
+    while j < names.len() && j < values.len() {
+        obs_field_put(logger, &names[j], &values[j],
+                      out_names, out_values);
+        j = j + 1;
+    }
+}
+fn obs_field_put(logger: &ObsLogger, key: &String,
+                 value: &String,
+                 out_names: &mut List<String>,
+                 out_values: &mut List<String>) -> Unit {
+    let stored = if obs_is_redacted(logger, key) {
+        "***"
+    } else {
+        value.slice(0, value.len())
+    };
+    var i = 0;
+    while i < out_names.len() {
+        if out_names[i] == key {
+            out_values[i] = stored.slice(0, stored.len());
+            return;
+        }
+        i = i + 1;
+    }
+    out_names.push(key.slice(0, key.len()));
+    out_values.push(stored);
+}
+// Log one entry with structured fields. Returns false when
+// filtered out by level (global or per-tag).
+fn obs_log_fields_at(logger: &mut ObsLogger, ts_ms: Int,
+                     level: Int, tag: &String,
+                     message: &String,
+                     field_names: &List<String>,
+                     field_values: &List<String>) -> Bool {
+    if level < obs_logger_effective_level(logger, tag) {
         logger.filtered = logger.filtered + 1;
         return false;
     }
+    var names: List<String> = [];
+    var values: List<String> = [];
+    obs_merge_fields(logger, field_names, field_values,
+                     &mut names, &mut values);
     logger.entries.push(ObsLogEntry {
         ts_ms: ts_ms,
         level: level,
         tag: tag.slice(0, tag.len()),
-        message: message.slice(0, message.len())
+        message: message.slice(0, message.len()),
+        field_names: names,
+        field_values: values
     });
     if logger.capacity > 0 {
         while logger.entries.len() > logger.capacity {
@@ -229,6 +407,14 @@ fn obs_log_at(logger: &mut ObsLogger, ts_ms: Int, level: Int,
         }
     }
     return true;
+}
+// Log one entry. Returns false when filtered out by level.
+fn obs_log_at(logger: &mut ObsLogger, ts_ms: Int, level: Int,
+              tag: &String, message: &String) -> Bool {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    return obs_log_fields_at(logger, ts_ms, level, tag, message,
+                             &no_names, &no_values);
 }
 fn obs_log(logger: &mut ObsLogger, level: Int, tag: &String,
            message: &String) -> Bool {
@@ -291,21 +477,36 @@ fn obs_log_line(logger: &ObsLogger, index: Int) -> String {
         0, logger.entries[index].message.len());
     return out;
 }
-// {"ts":...,"level":"info","tag":"...","msg":"..."}
+// {"ts":...,"level":"info","tag":"...","msg":"...", fields...}
+// Structured fields follow as string members, in stored order.
 fn obs_log_json(logger: &ObsLogger, index: Int) -> String {
     if index < 0 || index >= logger.entries.len() {
         return "";
     }
-    var out = "{\"ts\":";
-    out += obs_int_to_string(logger.entries[index].ts_ms);
-    out += ",\"level\":\"";
-    out += obs_level_name_lower(logger.entries[index].level);
-    out += "\",\"tag\":\"";
-    out += obs_json_escape(&logger.entries[index].tag);
-    out += "\",\"msg\":\"";
-    out += obs_json_escape(&logger.entries[index].message);
-    out += "\"}";
-    return out;
+    var pieces: List<String> = [];
+    pieces.push("{\"ts\":");
+    pieces.push(obs_int_to_string(logger.entries[index].ts_ms));
+    pieces.push(",\"level\":\"");
+    pieces.push(obs_level_name_lower(
+        logger.entries[index].level));
+    pieces.push("\",\"tag\":\"");
+    pieces.push(obs_json_escape(&logger.entries[index].tag));
+    pieces.push("\",\"msg\":\"");
+    pieces.push(obs_json_escape(&logger.entries[index].message));
+    pieces.push("\"");
+    var i = 0;
+    while i < logger.entries[index].field_names.len() {
+        pieces.push(",\"");
+        pieces.push(obs_json_escape(
+            &logger.entries[index].field_names[i]));
+        pieces.push("\":\"");
+        pieces.push(obs_json_escape(
+            &logger.entries[index].field_values[i]));
+        pieces.push("\"");
+        i = i + 1;
+    }
+    pieces.push("}");
+    return obs_join_pieces(pieces);
 }
 // All kept entries, one formatted line each, newline-terminated.
 fn obs_log_dump(logger: &ObsLogger) -> String {
@@ -333,7 +534,12 @@ struct ObsMetrics {
     mins: List<Int>,
     maxs: List<Int>,
     bucket_bounds: List<List<Int>>,
-    bucket_counts: List<List<Int>>
+    bucket_counts: List<List<Int>>,
+    label_names: List<List<String>>,
+    label_values: List<List<String>>,
+    helps: List<String>,
+    observations: List<List<Int>>,
+    summary_quantiles: List<List<Int>>
 }
 
 fn obs_metrics_new() -> ObsMetrics {
@@ -346,24 +552,190 @@ fn obs_metrics_new() -> ObsMetrics {
         mins: [],
         maxs: [],
         bucket_bounds: [],
-        bucket_counts: []
+        bucket_counts: [],
+        label_names: [],
+        label_values: [],
+        helps: [],
+        observations: [],
+        summary_quantiles: []
     };
 }
+// Prometheus naming: metric [a-zA-Z_:][a-zA-Z0-9_:]*, label
+// [a-zA-Z_][a-zA-Z0-9_]* and not starting with "__" (reserved).
+fn obs_metric_name_valid(name: &String) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 || b == 58
+            || (i > 0 && b >= 48 && b <= 57);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn obs_label_name_valid(name: &String) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    if name.len() >= 2 && name.slice(0, 2) == "__" {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 || (i > 0 && b >= 48 && b <= 57);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn obs_str_cmp(a: &String, b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            if a.byte_at(i) < b.byte_at(i) {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len() == b.len() {
+        return 0;
+    }
+    if a.len() < b.len() {
+        return 0 - 1;
+    }
+    return 1;
+}
+// Sort label pairs by name into out lists; false on an invalid or
+// duplicated label name. Series identity is name + sorted labels,
+// so callers may pass labels in any order.
+fn obs_sort_labels(names: &List<String>, values: &List<String>,
+                   out_names: &mut List<String>,
+                   out_values: &mut List<String>) -> Bool {
+    if names.len() != values.len() {
+        return false;
+    }
+    var i = 0;
+    while i < names.len() {
+        if !obs_label_name_valid(&names[i]) {
+            return false;
+        }
+        var pos = out_names.len();
+        var j = 0;
+        while j < out_names.len() {
+            let cmp = obs_str_cmp(&names[i], &out_names[j]);
+            if cmp == 0 {
+                return false;
+            }
+            if cmp < 0 && pos == out_names.len() {
+                pos = j;
+            }
+            j = j + 1;
+        }
+        if pos == out_names.len() {
+            out_names.push(names[i].slice(0, names[i].len()));
+            out_values.push(values[i].slice(0, values[i].len()));
+        } else {
+            out_names.insert(pos,
+                             names[i].slice(0, names[i].len()));
+            out_values.insert(pos,
+                              values[i].slice(0, values[i].len()));
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn obs_labels_equal(a_names: &List<String>,
+                    a_values: &List<String>,
+                    b_names: &List<String>,
+                    b_values: &List<String>) -> Bool {
+    if a_names.len() != b_names.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a_names.len() {
+        if a_names[i] != b_names[i]
+            || a_values[i] != b_values[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Index of the unlabelled series with this name, or -1.
 fn obs_metric_index(m: &ObsMetrics, name: &String) -> Int {
     var i = 0;
     while i < m.names.len() {
-        if m.names[i] == name {
+        if m.names[i] == name && m.label_names[i].len() == 0 {
             return i;
         }
         i = i + 1;
     }
     return 0 - 1;
 }
-fn obs_metric_ensure(m: &mut ObsMetrics, name: &String,
-                     kind: Int) -> Int {
-    let existing = obs_metric_index(m, name);
-    if existing >= 0 {
-        return existing;
+fn obs_metric_index_labels(m: &ObsMetrics, name: &String,
+                           label_names: &List<String>,
+                           label_values: &List<String>) -> Int {
+    var sorted_names: List<String> = [];
+    var sorted_values: List<String> = [];
+    if !obs_sort_labels(label_names, label_values,
+                        &mut sorted_names, &mut sorted_values) {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < m.names.len() {
+        if m.names[i] == name
+            && obs_labels_equal(&m.label_names[i],
+                                &m.label_values[i],
+                                &sorted_names, &sorted_values) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Ensure a series exists. Returns -1 when the name/labels are
+// invalid or a series with this identity already exists with a
+// different kind (previously a counter add on a gauge silently
+// mutated the gauge).
+fn obs_metric_ensure_labels(m: &mut ObsMetrics, name: &String,
+                            kind: Int,
+                            label_names: &List<String>,
+                            label_values: &List<String>) -> Int {
+    if !obs_metric_name_valid(name) {
+        return 0 - 1;
+    }
+    var sorted_names: List<String> = [];
+    var sorted_values: List<String> = [];
+    if !obs_sort_labels(label_names, label_values,
+                        &mut sorted_names, &mut sorted_values) {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < m.names.len() {
+        if m.names[i] == name {
+            // A family has one kind across all label sets.
+            if m.kinds[i] != kind {
+                return 0 - 1;
+            }
+            if obs_labels_equal(&m.label_names[i],
+                                &m.label_values[i],
+                                &sorted_names, &sorted_values) {
+                return i;
+            }
+        }
+        i = i + 1;
     }
     let at = m.names.len();
     m.names.push(name.slice(0, name.len()));
@@ -377,38 +749,101 @@ fn obs_metric_ensure(m: &mut ObsMetrics, name: &String,
     m.bucket_bounds.push(bounds);
     var bucket_counts: List<Int> = [];
     m.bucket_counts.push(bucket_counts);
+    m.label_names.push(sorted_names);
+    m.label_values.push(sorted_values);
+    m.helps.push("");
+    var observations: List<Int> = [];
+    m.observations.push(observations);
+    var quantiles: List<Int> = [];
+    m.summary_quantiles.push(quantiles);
     return at;
 }
-// Counters only go up: negative adds are ignored.
-fn obs_counter_add(m: &mut ObsMetrics, name: &String,
-                   delta: Int) -> Int {
-    let at = obs_metric_ensure(m, name, OBS_METRIC_COUNTER);
+fn obs_metric_ensure(m: &mut ObsMetrics, name: &String,
+                     kind: Int) -> Int {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    return obs_metric_ensure_labels(m, name, kind,
+                                    &no_names, &no_values);
+}
+// Counters only go up: negative adds are ignored. -1 on an
+// invalid name or kind clash.
+fn obs_counter_add_labels(m: &mut ObsMetrics, name: &String,
+                          delta: Int,
+                          label_names: &List<String>,
+                          label_values: &List<String>) -> Int {
+    let at = obs_metric_ensure_labels(m, name,
+                                      OBS_METRIC_COUNTER,
+                                      label_names, label_values);
+    if at < 0 {
+        return 0 - 1;
+    }
     if delta > 0 {
         m.values[at] = m.values[at] + delta;
     }
     return m.values[at];
 }
+fn obs_counter_add(m: &mut ObsMetrics, name: &String,
+                   delta: Int) -> Int {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    return obs_counter_add_labels(m, name, delta,
+                                  &no_names, &no_values);
+}
 fn obs_counter_inc(m: &mut ObsMetrics, name: &String) -> Int {
     return obs_counter_add(m, name, 1);
 }
-fn obs_gauge_set(m: &mut ObsMetrics, name: &String,
-                  value: Int) -> Int {
-    let at = obs_metric_ensure(m, name, OBS_METRIC_GAUGE);
+fn obs_gauge_set_labels(m: &mut ObsMetrics, name: &String,
+                        value: Int,
+                        label_names: &List<String>,
+                        label_values: &List<String>) -> Int {
+    let at = obs_metric_ensure_labels(m, name, OBS_METRIC_GAUGE,
+                                      label_names, label_values);
+    if at < 0 {
+        return 0 - 1;
+    }
     m.values[at] = value;
     return value;
 }
-fn obs_gauge_add(m: &mut ObsMetrics, name: &String,
-                  delta: Int) -> Int {
-    let at = obs_metric_ensure(m, name, OBS_METRIC_GAUGE);
+fn obs_gauge_set(m: &mut ObsMetrics, name: &String,
+                  value: Int) -> Int {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    return obs_gauge_set_labels(m, name, value,
+                                &no_names, &no_values);
+}
+fn obs_gauge_add_labels(m: &mut ObsMetrics, name: &String,
+                        delta: Int,
+                        label_names: &List<String>,
+                        label_values: &List<String>) -> Int {
+    let at = obs_metric_ensure_labels(m, name, OBS_METRIC_GAUGE,
+                                      label_names, label_values);
+    if at < 0 {
+        return 0 - 1;
+    }
     m.values[at] = m.values[at] + delta;
     return m.values[at];
 }
+fn obs_gauge_add(m: &mut ObsMetrics, name: &String,
+                  delta: Int) -> Int {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    return obs_gauge_add_labels(m, name, delta,
+                                &no_names, &no_values);
+}
 // Create a histogram with explicit bucket upper bounds (sorted
-// here; duplicates dropped). Observing without creating first
-// uses default bounds [10, 50, 100, 500, 1000, 5000].
-fn obs_histogram_new(m: &mut ObsMetrics, name: &String,
-                     bounds: &List<Int>) -> Unit {
-    let at = obs_metric_ensure(m, name, OBS_METRIC_HISTOGRAM);
+// here; duplicates dropped). Re-creating resets its counts.
+// Observing without creating first uses default bounds
+// [10, 50, 100, 500, 1000, 5000].
+fn obs_histogram_new_labels(m: &mut ObsMetrics, name: &String,
+                            bounds: &List<Int>,
+                            label_names: &List<String>,
+                            label_values: &List<String>) -> Bool {
+    let at = obs_metric_ensure_labels(m, name,
+                                      OBS_METRIC_HISTOGRAM,
+                                      label_names, label_values);
+    if at < 0 {
+        return false;
+    }
     var sorted: List<Int> = [];
     var i = 0;
     while i < bounds.len() {
@@ -446,14 +881,42 @@ fn obs_histogram_new(m: &mut ObsMetrics, name: &String,
     m.bucket_counts[at] = counts;
     m.counts[at] = 0;
     m.sums[at] = 0;
+    m.mins[at] = 0;
+    m.maxs[at] = 0;
+    return true;
 }
-fn obs_histogram_observe(m: &mut ObsMetrics, name: &String,
-                         value: Int) -> Unit {
-    var at = obs_metric_index(m, name);
+fn obs_histogram_new(m: &mut ObsMetrics, name: &String,
+                     bounds: &List<Int>) -> Unit {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    obs_histogram_new_labels(m, name, bounds,
+                             &no_names, &no_values);
+}
+fn obs_histogram_observe_labels(m: &mut ObsMetrics,
+                                name: &String, value: Int,
+                                label_names: &List<String>,
+                                label_values: &List<String>) -> Bool {
+    var at = obs_metric_index_labels(m, name, label_names,
+                                     label_values);
     if at < 0 {
         var defaults: List<Int> = [10, 50, 100, 500, 1000, 5000];
-        obs_histogram_new(m, name, &defaults);
-        at = obs_metric_index(m, name);
+        if !obs_histogram_new_labels(m, name, &defaults,
+                                     label_names,
+                                     label_values) {
+            return false;
+        }
+        at = obs_metric_index_labels(m, name, label_names,
+                                     label_values);
+    }
+    if m.kinds[at] != OBS_METRIC_HISTOGRAM {
+        return false;
+    }
+    if m.bucket_counts[at].len() == 0 {
+        var defaults: List<Int> = [10, 50, 100, 500, 1000, 5000];
+        obs_histogram_new_labels(m, name, &defaults,
+                                 label_names, label_values);
+        at = obs_metric_index_labels(m, name, label_names,
+                                     label_values);
     }
     if m.counts[at] == 0 || value < m.mins[at] {
         m.mins[at] = value;
@@ -474,6 +937,191 @@ fn obs_histogram_observe(m: &mut ObsMetrics, name: &String,
         }
     }
     m.bucket_counts[at][bucket] = m.bucket_counts[at][bucket] + 1;
+    return true;
+}
+fn obs_histogram_observe(m: &mut ObsMetrics, name: &String,
+                         value: Int) -> Unit {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    obs_histogram_observe_labels(m, name, value,
+                                 &no_names, &no_values);
+}
+// Summary: exact stored observations (bounded at 10000, further
+// observations still count toward sum/count/min/max) with the
+// quantiles to export, in per-mille (500 = p50).
+fn obs_summary_new_labels(m: &mut ObsMetrics, name: &String,
+                          quantiles_milli: &List<Int>,
+                          label_names: &List<String>,
+                          label_values: &List<String>) -> Bool {
+    let at = obs_metric_ensure_labels(m, name,
+                                      OBS_METRIC_SUMMARY,
+                                      label_names, label_values);
+    if at < 0 {
+        return false;
+    }
+    var qs: List<Int> = [];
+    var i = 0;
+    while i < quantiles_milli.len() {
+        let q = quantiles_milli[i];
+        if q > 0 && q < 1000 {
+            var seen = false;
+            var j = 0;
+            while j < qs.len() {
+                if qs[j] == q {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                qs.push(q);
+            }
+        }
+        i = i + 1;
+    }
+    m.summary_quantiles[at] = qs;
+    m.observations[at].clear();
+    m.counts[at] = 0;
+    m.sums[at] = 0;
+    m.mins[at] = 0;
+    m.maxs[at] = 0;
+    return true;
+}
+fn obs_summary_new(m: &mut ObsMetrics, name: &String,
+                   quantiles_milli: &List<Int>) -> Bool {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    return obs_summary_new_labels(m, name, quantiles_milli,
+                                  &no_names, &no_values);
+}
+fn obs_summary_observe_labels(m: &mut ObsMetrics,
+                              name: &String, value: Int,
+                              label_names: &List<String>,
+                              label_values: &List<String>) -> Bool {
+    var at = obs_metric_index_labels(m, name, label_names,
+                                     label_values);
+    if at < 0 {
+        var defaults: List<Int> = [500, 900, 990];
+        if !obs_summary_new_labels(m, name, &defaults,
+                                   label_names, label_values) {
+            return false;
+        }
+        at = obs_metric_index_labels(m, name, label_names,
+                                     label_values);
+    }
+    if m.kinds[at] != OBS_METRIC_SUMMARY {
+        return false;
+    }
+    if m.counts[at] == 0 || value < m.mins[at] {
+        m.mins[at] = value;
+    }
+    if m.counts[at] == 0 || value > m.maxs[at] {
+        m.maxs[at] = value;
+    }
+    m.counts[at] = m.counts[at] + 1;
+    m.sums[at] = m.sums[at] + value;
+    if m.observations[at].len() < 10000 {
+        m.observations[at].push(value);
+    }
+    return true;
+}
+fn obs_summary_observe(m: &mut ObsMetrics, name: &String,
+                       value: Int) -> Bool {
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    return obs_summary_observe_labels(m, name, value,
+                                      &no_names, &no_values);
+}
+fn obs_sorted_copy(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        var pos = out.len();
+        var j = 0;
+        while j < out.len() {
+            if xs[i] < out[j] && pos == out.len() {
+                pos = j;
+            }
+            j = j + 1;
+        }
+        if pos == out.len() {
+            out.push(xs[i]);
+        } else {
+            out.insert(pos, xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Exact quantile of stored summary observations, per-mille in
+// and out, linear interpolation between closest ranks (the
+// numpy.percentile default). -1 when nothing stored.
+fn obs_summary_quantile_milli(m: &ObsMetrics, name: &String,
+                              p_milli: Int) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 || m.observations[at].len() == 0 {
+        return 0 - 1;
+    }
+    let sorted = obs_sorted_copy(&m.observations[at]);
+    var p = p_milli;
+    if p < 0 {
+        p = 0;
+    }
+    if p > 1000 {
+        p = 1000;
+    }
+    // rank position in milli-index: p/1000 * (n-1)
+    let pos_milli = p * (sorted.len() - 1);
+    let lo = pos_milli / 1000;
+    let frac = pos_milli % 1000;
+    if lo + 1 >= sorted.len() {
+        return sorted[sorted.len() - 1] * 1000;
+    }
+    let diff = sorted[lo + 1] - sorted[lo];
+    return sorted[lo] * 1000 + diff * frac;
+}
+// Prometheus histogram_quantile: linear interpolation inside the
+// bucket containing the rank; the +Inf bucket reports the
+// highest finite bound. Per-mille in and out; -1 when empty.
+fn obs_histogram_quantile_milli(m: &ObsMetrics, name: &String,
+                                p_milli: Int) -> Int {
+    let at = obs_metric_index(m, name);
+    if at < 0 || m.counts[at] == 0
+        || m.bucket_bounds[at].len() == 0 {
+        return 0 - 1;
+    }
+    var p = p_milli;
+    if p < 0 {
+        p = 0;
+    }
+    if p > 1000 {
+        p = 1000;
+    }
+    // rank = p/1000 * count, kept in milli-observations.
+    let rank_milli = p * m.counts[at];
+    var cumulative = 0;
+    var b = 0;
+    while b < m.bucket_bounds[at].len() {
+        let prev_cumulative = cumulative;
+        cumulative = cumulative + m.bucket_counts[at][b];
+        if cumulative * 1000 >= rank_milli {
+            let bucket_end = m.bucket_bounds[at][b];
+            var bucket_start = 0;
+            if b > 0 {
+                bucket_start = m.bucket_bounds[at][b - 1];
+            }
+            let in_bucket = cumulative - prev_cumulative;
+            if in_bucket == 0 {
+                return bucket_end * 1000;
+            }
+            let rank_in = rank_milli - prev_cumulative * 1000;
+            return bucket_start * 1000
+                + (bucket_end - bucket_start) * rank_in
+                    / in_bucket;
+        }
+        b = b + 1;
+    }
+    return m.bucket_bounds[at][m.bucket_bounds[at].len() - 1]
+        * 1000;
 }
 fn obs_metric_value(m: &ObsMetrics, name: &String) -> Int {
     let at = obs_metric_index(m, name);
@@ -482,12 +1130,59 @@ fn obs_metric_value(m: &ObsMetrics, name: &String) -> Int {
     }
     return m.values[at];
 }
+fn obs_metric_value_labels(m: &ObsMetrics, name: &String,
+                           label_names: &List<String>,
+                           label_values: &List<String>) -> Int {
+    let at = obs_metric_index_labels(m, name, label_names,
+                                     label_values);
+    if at < 0 {
+        return 0;
+    }
+    return m.values[at];
+}
 fn obs_metric_kind(m: &ObsMetrics, name: &String) -> Int {
     let at = obs_metric_index(m, name);
     if at < 0 {
+        // A labelled-only family still has a kind.
+        var i = 0;
+        while i < m.names.len() {
+            if m.names[i] == name {
+                return m.kinds[i];
+            }
+            i = i + 1;
+        }
         return 0 - 1;
     }
     return m.kinds[at];
+}
+fn obs_metric_series_count(m: &ObsMetrics) -> Int {
+    return m.names.len();
+}
+// HELP text for a metric family (emitted once in exposition).
+fn obs_metric_help(m: &mut ObsMetrics, name: &String,
+                   help: &String) -> Bool {
+    if !obs_metric_name_valid(name) {
+        return false;
+    }
+    var found = false;
+    var i = 0;
+    while i < m.names.len() {
+        if m.names[i] == name {
+            m.helps[i] = help.slice(0, help.len());
+            found = true;
+        }
+        i = i + 1;
+    }
+    if !found {
+        // Create the family as a counter so HELP has a home;
+        // callers normally set help after creating the metric.
+        let at = obs_metric_ensure(m, name, OBS_METRIC_COUNTER);
+        if at < 0 {
+            return false;
+        }
+        m.helps[at] = help.slice(0, help.len());
+    }
+    return true;
 }
 fn obs_histogram_count(m: &ObsMetrics, name: &String) -> Int {
     let at = obs_metric_index(m, name);
@@ -528,6 +1223,8 @@ fn obs_histogram_avg_milli(m: &ObsMetrics, name: &String) -> Int {
 // Bucket-estimated percentile: the upper bound of the bucket
 // containing the p-th percentile observation (p clamped 0..100).
 // The overflow bucket reports the observed max. 0 when empty.
+// Prefer obs_histogram_quantile_milli for the interpolated
+// Prometheus value.
 fn obs_histogram_percentile(m: &ObsMetrics, name: &String,
                             p_in: Int) -> Int {
     let at = obs_metric_index(m, name);
@@ -563,70 +1260,253 @@ fn obs_metric_names(m: &ObsMetrics) -> List<String> {
     var out: List<String> = [];
     var i = 0;
     while i < m.names.len() {
-        out.push(m.names[i].slice(0, m.names[i].len()));
+        var seen = false;
+        var j = 0;
+        while j < out.len() {
+            if out[j] == m.names[i] {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            out.push(m.names[i].slice(0, m.names[i].len()));
+        }
         i = i + 1;
     }
     return out;
 }
-// Prometheus text exposition format. Histogram buckets are
-// cumulative with le labels, plus _sum/_count, as Prometheus
-// expects.
-fn obs_metrics_prometheus(m: &ObsMetrics) -> String {
+// Prometheus label-value escaping: backslash, quote, newline.
+fn obs_prom_escape(s: &String) -> String {
     var pieces: List<String> = [];
     var i = 0;
-    while i < m.names.len() {
-        let name = &m.names[i];
-        if m.kinds[i] == OBS_METRIC_COUNTER {
-            pieces.push("# TYPE ");
-            pieces.push(name.slice(0, name.len()));
-            pieces.push(" counter\n");
-            pieces.push(name.slice(0, name.len()));
-            pieces.push(" ");
-            pieces.push(obs_int_to_string(m.values[i]));
-            pieces.push("\n");
-        } else if m.kinds[i] == OBS_METRIC_GAUGE {
-            pieces.push("# TYPE ");
-            pieces.push(name.slice(0, name.len()));
-            pieces.push(" gauge\n");
-            pieces.push(name.slice(0, name.len()));
-            pieces.push(" ");
-            pieces.push(obs_int_to_string(m.values[i]));
-            pieces.push("\n");
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 92 {
+            pieces.push("\\\\");
+        } else if b == 34 {
+            pieces.push("\\\"");
+        } else if b == 10 {
+            pieces.push("\\n");
         } else {
-            pieces.push("# TYPE ");
-            pieces.push(name.slice(0, name.len()));
-            pieces.push(" histogram\n");
-            var cumulative = 0;
-            var b = 0;
-            while b < m.bucket_bounds[i].len() {
-                cumulative = cumulative + m.bucket_counts[i][b];
-                pieces.push(name.slice(0, name.len()));
-                pieces.push("_bucket{le=\"");
-                pieces.push(
-                    obs_int_to_string(m.bucket_bounds[i][b]));
-                pieces.push("\"} ");
-                pieces.push(obs_int_to_string(cumulative));
-                pieces.push("\n");
-                b = b + 1;
-            }
-            cumulative = cumulative
-                + m.bucket_counts[i][m.bucket_bounds[i].len()];
-            pieces.push(name.slice(0, name.len()));
-            pieces.push("_bucket{le=\"+Inf\"} ");
-            pieces.push(obs_int_to_string(cumulative));
-            pieces.push("\n");
-            pieces.push(name.slice(0, name.len()));
-            pieces.push("_sum ");
-            pieces.push(obs_int_to_string(m.sums[i]));
-            pieces.push("\n");
-            pieces.push(name.slice(0, name.len()));
-            pieces.push("_count ");
-            pieces.push(obs_int_to_string(m.counts[i]));
-            pieces.push("\n");
+            pieces.push(s.slice(i, i + 1));
         }
         i = i + 1;
     }
     return obs_join_pieces(pieces);
+}
+// "{k=\"v\",...}" or "" when unlabelled; extra_name/extra_value
+// append one synthetic label (le / quantile), "" for none.
+fn obs_labels_text(m: &ObsMetrics, at: Int,
+                   extra_name: &String,
+                   extra_value: &String) -> String {
+    if m.label_names[at].len() == 0 && extra_name.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = ["{"];
+    var i = 0;
+    var first = true;
+    while i < m.label_names[at].len() {
+        if !first {
+            pieces.push(",");
+        }
+        first = false;
+        pieces.push(m.label_names[at][i].slice(
+            0, m.label_names[at][i].len()));
+        pieces.push("=\"");
+        pieces.push(obs_prom_escape(&m.label_values[at][i]));
+        pieces.push("\"");
+        i = i + 1;
+    }
+    if extra_name.len() > 0 {
+        if !first {
+            pieces.push(",");
+        }
+        pieces.push(extra_name.slice(0, extra_name.len()));
+        pieces.push("=\"");
+        pieces.push(obs_prom_escape(extra_value));
+        pieces.push("\"");
+    }
+    pieces.push("}");
+    return obs_join_pieces(pieces);
+}
+// Per-mille as a decimal string: 500 -> "0.5", 990 -> "0.99".
+fn obs_format_milli_decimal(milli: Int) -> String {
+    var v = milli;
+    var sign = "";
+    if v < 0 {
+        sign = "-";
+        v = 0 - v;
+    }
+    let whole = v / 1000;
+    var frac = v % 1000;
+    if frac == 0 {
+        return sign + obs_int_to_string(whole);
+    }
+    var digits = "";
+    var place = 100;
+    while place > 0 {
+        digits += byte_string(48 + frac / place);
+        frac = frac % place;
+        place = place / 10;
+    }
+    while digits.len() > 0
+        && digits.byte_at(digits.len() - 1) == 48 {
+        digits = digits.slice(0, digits.len() - 1);
+    }
+    return sign + obs_int_to_string(whole) + "." + digits;
+}
+fn obs_metric_kind_name(kind: Int) -> String {
+    if kind == OBS_METRIC_COUNTER {
+        return "counter";
+    }
+    if kind == OBS_METRIC_GAUGE {
+        return "gauge";
+    }
+    if kind == OBS_METRIC_SUMMARY {
+        return "summary";
+    }
+    return "histogram";
+}
+// Prometheus text exposition format, grouped by family: HELP
+// (when set) and TYPE once per family, then every series.
+// Histogram buckets are cumulative with le labels, plus
+// _sum/_count; summaries export quantile lines plus _sum/_count.
+fn obs_metrics_prometheus(m: &ObsMetrics) -> String {
+    var pieces: List<String> = [];
+    var emitted: List<String> = [];
+    var i = 0;
+    while i < m.names.len() {
+        var family_done = false;
+        var e = 0;
+        while e < emitted.len() {
+            if emitted[e] == m.names[i] {
+                family_done = true;
+            }
+            e = e + 1;
+        }
+        if !family_done {
+            emitted.push(m.names[i].slice(0, m.names[i].len()));
+            if m.helps[i].len() > 0 {
+                pieces.push("# HELP ");
+                pieces.push(m.names[i].slice(0, m.names[i].len()));
+                pieces.push(" ");
+                pieces.push(obs_prom_escape(&m.helps[i]));
+                pieces.push("\n");
+            }
+            pieces.push("# TYPE ");
+            pieces.push(m.names[i].slice(0, m.names[i].len()));
+            pieces.push(" ");
+            pieces.push(obs_metric_kind_name(m.kinds[i]));
+            pieces.push("\n");
+            var s = 0;
+            while s < m.names.len() {
+                if m.names[s] == m.names[i] {
+                    obs_prom_series(m, s, &mut pieces);
+                }
+                s = s + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_prom_series(m: &ObsMetrics, at: Int,
+                   pieces: &mut List<String>) -> Unit {
+    let name = &m.names[at];
+    if m.kinds[at] == OBS_METRIC_COUNTER
+        || m.kinds[at] == OBS_METRIC_GAUGE {
+        pieces.push(name.slice(0, name.len()));
+        pieces.push(obs_labels_text(m, at, &"", &""));
+        pieces.push(" ");
+        pieces.push(obs_int_to_string(m.values[at]));
+        pieces.push("\n");
+    } else if m.kinds[at] == OBS_METRIC_SUMMARY {
+        var q = 0;
+        while q < m.summary_quantiles[at].len() {
+            let quantile = m.summary_quantiles[at][q];
+            pieces.push(name.slice(0, name.len()));
+            pieces.push(obs_labels_text(
+                m, at, &"quantile",
+                &obs_format_milli_decimal(quantile)));
+            pieces.push(" ");
+            pieces.push(obs_format_milli_decimal(
+                obs_summary_quantile_at(m, at, quantile)));
+            pieces.push("\n");
+            q = q + 1;
+        }
+        pieces.push(name.slice(0, name.len()));
+        pieces.push("_sum");
+        pieces.push(obs_labels_text(m, at, &"", &""));
+        pieces.push(" ");
+        pieces.push(obs_int_to_string(m.sums[at]));
+        pieces.push("\n");
+        pieces.push(name.slice(0, name.len()));
+        pieces.push("_count");
+        pieces.push(obs_labels_text(m, at, &"", &""));
+        pieces.push(" ");
+        pieces.push(obs_int_to_string(m.counts[at]));
+        pieces.push("\n");
+    } else {
+        var cumulative = 0;
+        var b = 0;
+        while b < m.bucket_bounds[at].len() {
+            cumulative = cumulative + m.bucket_counts[at][b];
+            pieces.push(name.slice(0, name.len()));
+            pieces.push("_bucket");
+            pieces.push(obs_labels_text(
+                m, at, &"le",
+                &obs_int_to_string(m.bucket_bounds[at][b])));
+            pieces.push(" ");
+            pieces.push(obs_int_to_string(cumulative));
+            pieces.push("\n");
+            b = b + 1;
+        }
+        if m.bucket_counts[at].len()
+            > m.bucket_bounds[at].len() {
+            cumulative = cumulative
+                + m.bucket_counts[at][m.bucket_bounds[at].len()];
+        }
+        pieces.push(name.slice(0, name.len()));
+        pieces.push("_bucket");
+        pieces.push(obs_labels_text(m, at, &"le", &"+Inf"));
+        pieces.push(" ");
+        pieces.push(obs_int_to_string(cumulative));
+        pieces.push("\n");
+        pieces.push(name.slice(0, name.len()));
+        pieces.push("_sum");
+        pieces.push(obs_labels_text(m, at, &"", &""));
+        pieces.push(" ");
+        pieces.push(obs_int_to_string(m.sums[at]));
+        pieces.push("\n");
+        pieces.push(name.slice(0, name.len()));
+        pieces.push("_count");
+        pieces.push(obs_labels_text(m, at, &"", &""));
+        pieces.push(" ");
+        pieces.push(obs_int_to_string(m.counts[at]));
+        pieces.push("\n");
+    }
+}
+fn obs_summary_quantile_at(m: &ObsMetrics, at: Int,
+                           p_milli: Int) -> Int {
+    if m.observations[at].len() == 0 {
+        return 0;
+    }
+    let sorted = obs_sorted_copy(&m.observations[at]);
+    var p = p_milli;
+    if p < 0 {
+        p = 0;
+    }
+    if p > 1000 {
+        p = 1000;
+    }
+    let pos_milli = p * (sorted.len() - 1);
+    let lo = pos_milli / 1000;
+    let frac = pos_milli % 1000;
+    if lo + 1 >= sorted.len() {
+        return sorted[sorted.len() - 1] * 1000;
+    }
+    return sorted[lo] * 1000
+        + (sorted[lo + 1] - sorted[lo]) * frac;
 }
 
 // ---- tracing ----
@@ -639,15 +1519,78 @@ struct ObsSpan {
     end_ms: Int,
     status: Int,
     attr_names: List<String>,
-    attr_values: List<String>
+    attr_values: List<String>,
+    trace_id: String,
+    span_id: String,
+    parent_span_id: String,
+    kind: Int,
+    status_desc: String,
+    event_names: List<String>,
+    event_ts: List<Int>,
+    event_attrs: List<String>
 }
 struct ObsTracer {
     spans: List<ObsSpan>,
-    stack: List<Int>
+    stack: List<Int>,
+    trace_id: String,
+    rng_state: Int,
+    sampled: Bool
 }
 
+// Deterministic ID generation (xorshift32): the same seed gives
+// the same trace/span IDs, so tests and replays are exact. A
+// production caller seeds from entropy/time; IDs are W3C-shaped
+// (32 lowercase hex trace, 16 hex span, never all zero).
+fn obs_rng_next(tracer: &mut ObsTracer) -> Int {
+    var x = tracer.rng_state % 4294967296;
+    if x <= 0 {
+        x = x + 2654435769;
+    }
+    x = (x ^ ((x * 8192) % 4294967296)) % 4294967296;
+    x = (x ^ (x / 131072)) % 4294967296;
+    x = (x ^ ((x * 32) % 4294967296)) % 4294967296;
+    tracer.rng_state = x;
+    return x;
+}
+fn obs_hex32(value: Int) -> String {
+    let hex = "0123456789abcdef";
+    var out = "";
+    var shift = 268435456;
+    while shift > 0 {
+        let digit = (value / shift) % 16;
+        out += hex.slice(digit, digit + 1);
+        shift = shift / 16;
+    }
+    return out;
+}
+fn obs_new_span_id(tracer: &mut ObsTracer) -> String {
+    var a = obs_rng_next(tracer);
+    var b = obs_rng_next(tracer);
+    if a == 0 && b == 0 {
+        b = 1;
+    }
+    return obs_hex32(a) + obs_hex32(b);
+}
+fn obs_new_trace_id(tracer: &mut ObsTracer) -> String {
+    var id = obs_new_span_id(tracer) + obs_new_span_id(tracer);
+    if id == "00000000000000000000000000000000" {
+        id = "00000000000000000000000000000001";
+    }
+    return id;
+}
+fn obs_tracer_new_seeded(seed: Int) -> ObsTracer {
+    var tracer = ObsTracer {
+        spans: [], stack: [], trace_id: "",
+        rng_state: seed, sampled: true
+    };
+    tracer.trace_id = obs_new_trace_id(&mut tracer);
+    return tracer;
+}
 fn obs_tracer_new() -> ObsTracer {
-    return ObsTracer { spans: [], stack: [] };
+    return obs_tracer_new_seeded(2246822519);
+}
+fn obs_tracer_trace_id(tracer: &ObsTracer) -> String {
+    return tracer.trace_id.slice(0, tracer.trace_id.len());
 }
 // Start a span as a child of the currently open span (if any).
 // Returns the span id (sequential from 0).
@@ -655,9 +1598,13 @@ fn obs_span_start_at(tracer: &mut ObsTracer, name: &String,
                      ts_ms: Int) -> Int {
     let id = tracer.spans.len();
     var parent = 0 - 1;
+    var parent_span_id = "";
     if tracer.stack.len() > 0 {
         parent = tracer.stack[tracer.stack.len() - 1];
+        parent_span_id = tracer.spans[parent].span_id.slice(
+            0, tracer.spans[parent].span_id.len());
     }
+    let span_id = obs_new_span_id(tracer);
     tracer.spans.push(ObsSpan {
         id: id,
         parent: parent,
@@ -666,7 +1613,54 @@ fn obs_span_start_at(tracer: &mut ObsTracer, name: &String,
         end_ms: 0 - 1,
         status: OBS_SPAN_UNSET,
         attr_names: [],
-        attr_values: []
+        attr_values: [],
+        trace_id: tracer.trace_id.slice(
+            0, tracer.trace_id.len()),
+        span_id: span_id,
+        parent_span_id: parent_span_id,
+        kind: OBS_SPAN_KIND_INTERNAL,
+        status_desc: "",
+        event_names: [],
+        event_ts: [],
+        event_attrs: []
+    });
+    tracer.stack.push(id);
+    return id;
+}
+// Start a root span continuing a remote trace: the W3C
+// traceparent header supplies trace id, parent span id and the
+// sampled flag. Returns -1 on a malformed header (no span made).
+fn obs_span_start_remote_at(tracer: &mut ObsTracer,
+                            name: &String, ts_ms: Int,
+                            traceparent: &String) -> Int {
+    let parent_ctx = obs_traceparent_parse(traceparent);
+    if !parent_ctx.valid {
+        return 0 - 1;
+    }
+    tracer.trace_id = parent_ctx.trace_id.slice(
+        0, parent_ctx.trace_id.len());
+    tracer.sampled = parent_ctx.sampled;
+    let id = tracer.spans.len();
+    let span_id = obs_new_span_id(tracer);
+    tracer.spans.push(ObsSpan {
+        id: id,
+        parent: 0 - 1,
+        name: name.slice(0, name.len()),
+        start_ms: ts_ms,
+        end_ms: 0 - 1,
+        status: OBS_SPAN_UNSET,
+        attr_names: [],
+        attr_values: [],
+        trace_id: tracer.trace_id.slice(
+            0, tracer.trace_id.len()),
+        span_id: span_id,
+        parent_span_id: parent_ctx.span_id.slice(
+            0, parent_ctx.span_id.len()),
+        kind: OBS_SPAN_KIND_SERVER,
+        status_desc: "",
+        event_names: [],
+        event_ts: [],
+        event_attrs: []
     });
     tracer.stack.push(id);
     return id;
@@ -816,20 +1810,29 @@ fn obs_render_span(tracer: &ObsTracer, id: Int, depth: Int,
 struct ObsHealth {
     names: List<String>,
     oks: List<Bool>,
-    details: List<String>
+    details: List<String>,
+    kinds: List<Int>,
+    checked_ms: List<Int>,
+    ttl_ms: List<Int>
 }
 
 fn obs_health_new() -> ObsHealth {
-    return ObsHealth { names: [], oks: [], details: [] };
+    return ObsHealth { names: [], oks: [], details: [], kinds: [], checked_ms: [], ttl_ms: [] };
 }
-// Record/replace one check result.
-fn obs_health_set(health: &mut ObsHealth, name: &String,
-                  ok: Bool, detail: &String) -> Unit {
+// Record/replace one check result with kind and timestamp.
+// ttl_ms > 0 means the result goes stale after that long
+// (a check that stopped reporting is not "ok").
+fn obs_health_set_at(health: &mut ObsHealth, name: &String,
+                     ok: Bool, detail: &String, kind: Int,
+                     ts_ms: Int, ttl_ms: Int) -> Unit {
     var i = 0;
     while i < health.names.len() {
         if health.names[i] == name {
             health.oks[i] = ok;
             health.details[i] = detail.slice(0, detail.len());
+            health.kinds[i] = kind;
+            health.checked_ms[i] = ts_ms;
+            health.ttl_ms[i] = ttl_ms;
             return;
         }
         i = i + 1;
@@ -837,6 +1840,15 @@ fn obs_health_set(health: &mut ObsHealth, name: &String,
     health.names.push(name.slice(0, name.len()));
     health.oks.push(ok);
     health.details.push(detail.slice(0, detail.len()));
+    health.kinds.push(kind);
+    health.checked_ms.push(ts_ms);
+    health.ttl_ms.push(ttl_ms);
+}
+// Record/replace one check result (readiness, no staleness).
+fn obs_health_set(health: &mut ObsHealth, name: &String,
+                  ok: Bool, detail: &String) -> Unit {
+    obs_health_set_at(health, name, ok, detail,
+                      OBS_HEALTH_READINESS, 0, 0);
 }
 // "ok" when every check passes (or none recorded), "degraded"
 // when some fail, "down" when all fail.
@@ -980,4 +1992,1008 @@ fn obs_span_percentile_ms(tracer: &ObsTracer, name: &String,
     if rank < 1 { rank = 1; }
     if rank > durations.len() { rank = durations.len(); }
     return durations[rank - 1];
+}
+
+// --- Wave 6: log exports, ISO time, traceparent/baggage/OTLP,
+// --- rate/window/EWMA, health staleness, alerts ---
+
+// OpenTelemetry severity numbers (base of each range).
+fn obs_severity_number(level: Int) -> Int {
+    if level == OBS_TRACE {
+        return 1;
+    }
+    if level == OBS_DEBUG {
+        return 5;
+    }
+    if level == OBS_INFO {
+        return 9;
+    }
+    if level == OBS_WARN {
+        return 13;
+    }
+    if level == OBS_ERROR {
+        return 17;
+    }
+    if level == OBS_FATAL {
+        return 21;
+    }
+    return 0;
+}
+fn obs_pad2(n: Int) -> String {
+    if n < 10 {
+        return "0" + obs_int_to_string(n);
+    }
+    return obs_int_to_string(n);
+}
+fn obs_pad3(n: Int) -> String {
+    if n < 10 {
+        return "00" + obs_int_to_string(n);
+    }
+    if n < 100 {
+        return "0" + obs_int_to_string(n);
+    }
+    return obs_int_to_string(n);
+}
+fn obs_floor_div(a: Int, b: Int) -> Int {
+    var q = a / b;
+    if a % b != 0 && ((a < 0) != (b < 0)) {
+        q = q - 1;
+    }
+    return q;
+}
+// ISO-8601 UTC timestamp from epoch milliseconds:
+// "2026-12-25T09:53:12.123Z". Civil-from-days conversion
+// (Howard Hinnant's algorithm), exact for negative inputs too.
+fn obs_format_ts_iso(ts_ms: Int) -> String {
+    let days = obs_floor_div(ts_ms, 86400000);
+    var rem = ts_ms - days * 86400000;
+    let hour = rem / 3600000;
+    rem = rem % 3600000;
+    let minute = rem / 60000;
+    rem = rem % 60000;
+    let second = rem / 1000;
+    let milli = rem % 1000;
+    let z = days + 719468;
+    let era = obs_floor_div(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096)
+        / 365;
+    var year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year = year + 1;
+    }
+    var year_text = obs_int_to_string(year);
+    while year_text.len() < 4 {
+        year_text = "0" + year_text;
+    }
+    var pieces: List<String> = [year_text, "-",
+        obs_pad2(month), "-", obs_pad2(day), "T",
+        obs_pad2(hour), ":", obs_pad2(minute), ":",
+        obs_pad2(second), ".", obs_pad3(milli), "Z"];
+    return obs_join_pieces(pieces);
+}
+// logfmt line: ts=... level=info tag=... msg="..." k=v
+// Values are quoted when empty or containing space, '=' or '"'.
+fn obs_logfmt_value(value: &String) -> String {
+    var needs_quote = value.len() == 0;
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b == 32 || b == 61 || b == 34 || b == 10 {
+            needs_quote = true;
+        }
+        i = i + 1;
+    }
+    if !needs_quote {
+        return value.slice(0, value.len());
+    }
+    var pieces: List<String> = ["\""];
+    var j = 0;
+    while j < value.len() {
+        let b = value.byte_at(j);
+        if b == 34 || b == 92 {
+            pieces.push("\\");
+            pieces.push(value.slice(j, j + 1));
+        } else if b == 10 {
+            pieces.push("\\n");
+        } else {
+            pieces.push(value.slice(j, j + 1));
+        }
+        j = j + 1;
+    }
+    pieces.push("\"");
+    return obs_join_pieces(pieces);
+}
+fn obs_log_logfmt(logger: &ObsLogger, index: Int) -> String {
+    if index < 0 || index >= logger.entries.len() {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push("ts=");
+    pieces.push(obs_format_ts_iso(logger.entries[index].ts_ms));
+    pieces.push(" level=");
+    pieces.push(obs_level_name_lower(
+        logger.entries[index].level));
+    pieces.push(" tag=");
+    pieces.push(obs_logfmt_value(&logger.entries[index].tag));
+    pieces.push(" msg=");
+    pieces.push(obs_logfmt_value(
+        &logger.entries[index].message));
+    var i = 0;
+    while i < logger.entries[index].field_names.len() {
+        pieces.push(" ");
+        pieces.push(logger.entries[index].field_names[i].slice(
+            0, logger.entries[index].field_names[i].len()));
+        pieces.push("=");
+        pieces.push(obs_logfmt_value(
+            &logger.entries[index].field_values[i]));
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+// All kept entries as JSON lines, newline-terminated.
+fn obs_log_dump_json(logger: &ObsLogger) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < logger.entries.len() {
+        pieces.push(obs_log_json(logger, i));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_log_count_tag(logger: &ObsLogger, tag: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < logger.entries.len() {
+        if logger.entries[i].tag == tag {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn obs_contains(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= haystack.len() {
+        if haystack.slice(i, i + needle.len()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Entries whose tag or message contains needle (case-sensitive).
+fn obs_log_search(logger: &ObsLogger, needle: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < logger.entries.len() {
+        if obs_contains(&logger.entries[i].tag, needle)
+            || obs_contains(&logger.entries[i].message, needle) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn obs_log_field(logger: &ObsLogger, index: Int,
+                  key: &String) -> Option<String> {
+    if index < 0 || index >= logger.entries.len() {
+        return Option::None;
+    }
+    var i = 0;
+    while i < logger.entries[index].field_names.len() {
+        if logger.entries[index].field_names[i] == key {
+            let at = i;
+            return Option::Some(logger.entries[index]
+                .field_values[at].slice(
+                    0, logger.entries[index]
+                        .field_values[at].len()));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+// ---- W3C trace context ----
+struct ObsTraceParent {
+    valid: Bool,
+    version: String,
+    trace_id: String,
+    span_id: String,
+    flags: Int,
+    sampled: Bool
+}
+fn obs_is_hex(s: &String) -> Bool {
+    if s.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            || (b >= 65 && b <= 70);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn obs_lower_hex(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 70 {
+            pieces.push(byte_string(b + 32));
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_hex_value2(s: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var digit = 0;
+        if b >= 48 && b <= 57 {
+            digit = b - 48;
+        } else if b >= 97 && b <= 102 {
+            digit = b - 87;
+        } else if b >= 65 && b <= 70 {
+            digit = b - 55;
+        }
+        value = value * 16 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+// Parse a W3C traceparent header:
+// "00-<32 hex trace>-<16 hex span>-<2 hex flags>".
+// Version "ff" and all-zero ids are invalid per the spec;
+// uppercase hex is accepted and normalised to lowercase.
+fn obs_traceparent_parse(header: &String) -> ObsTraceParent {
+    var out = ObsTraceParent {
+        valid: false, version: "", trace_id: "", span_id: "",
+        flags: 0, sampled: false
+    };
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= header.len() {
+        if i == header.len() || header.byte_at(i) == 45 {
+            parts.push(header.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var ok = parts.len() == 4;
+    if ok {
+        ok = parts[0].len() == 2 && obs_is_hex(&parts[0])
+            && obs_lower_hex(&parts[0]) != "ff"
+            && parts[1].len() == 32 && obs_is_hex(&parts[1])
+            && parts[2].len() == 16 && obs_is_hex(&parts[2])
+            && parts[3].len() == 2 && obs_is_hex(&parts[3]);
+    }
+    if ok {
+        let trace_id = obs_lower_hex(&parts[1]);
+        let span_id = obs_lower_hex(&parts[2]);
+        if trace_id != "00000000000000000000000000000000"
+            && span_id != "0000000000000000" {
+            out.valid = true;
+            out.version = obs_lower_hex(&parts[0]);
+            out.trace_id = trace_id;
+            out.span_id = span_id;
+            out.flags = obs_hex_value2(&parts[3]);
+            out.sampled = out.flags % 2 == 1;
+        }
+    }
+    return out;
+}
+fn obs_traceparent_format(trace_id: &String, span_id: &String,
+                          sampled: Bool) -> String {
+    var pieces: List<String> = ["00-",
+        trace_id.slice(0, trace_id.len()), "-",
+        span_id.slice(0, span_id.len()), "-",
+        if sampled { "01" } else { "00" }];
+    return obs_join_pieces(pieces);
+}
+fn obs_span_traceparent(tracer: &ObsTracer, id: Int) -> String {
+    if id < 0 || id >= tracer.spans.len() {
+        return "";
+    }
+    return obs_traceparent_format(&tracer.spans[id].trace_id,
+                                  &tracer.spans[id].span_id,
+                                  tracer.sampled);
+}
+fn obs_span_id_hex(tracer: &ObsTracer, id: Int) -> String {
+    if id < 0 || id >= tracer.spans.len() {
+        return "";
+    }
+    return tracer.spans[id].span_id.slice(
+        0, tracer.spans[id].span_id.len());
+}
+fn obs_span_set_kind(tracer: &mut ObsTracer, id: Int,
+                     kind: Int) -> Bool {
+    if id < 0 || id >= tracer.spans.len()
+        || kind < 0 || kind > 4 {
+        return false;
+    }
+    tracer.spans[id].kind = kind;
+    return true;
+}
+fn obs_span_set_status(tracer: &mut ObsTracer, id: Int,
+                       status: Int,
+                       description: &String) -> Bool {
+    if id < 0 || id >= tracer.spans.len() {
+        return false;
+    }
+    tracer.spans[id].status = status;
+    tracer.spans[id].status_desc = description.slice(
+        0, description.len());
+    return true;
+}
+// Span event (exception, cache miss, ...) with one attribute.
+fn obs_span_add_event_at(tracer: &mut ObsTracer, id: Int,
+                         name: &String, ts_ms: Int,
+                         attr_key: &String,
+                         attr_value: &String) -> Bool {
+    if id < 0 || id >= tracer.spans.len() {
+        return false;
+    }
+    tracer.spans[id].event_names.push(name.slice(0, name.len()));
+    tracer.spans[id].event_ts.push(ts_ms);
+    if attr_key.len() > 0 {
+        tracer.spans[id].event_attrs.push(
+            attr_key.slice(0, attr_key.len()) + "="
+            + attr_value.slice(0, attr_value.len()));
+    } else {
+        tracer.spans[id].event_attrs.push("");
+    }
+    return true;
+}
+fn obs_span_event_count(tracer: &ObsTracer, id: Int) -> Int {
+    if id < 0 || id >= tracer.spans.len() {
+        return 0;
+    }
+    return tracer.spans[id].event_names.len();
+}
+// Parent-based sampling: a sampled parent (-1 = no parent)
+// always samples, an unsampled parent never does, a root uses
+// the deterministic head-sampling rate.
+fn obs_sampler_decision(parent_sampled: Int,
+                        trace_id: &String,
+                        rate_milli: Int) -> Bool {
+    if parent_sampled == 1 {
+        return true;
+    }
+    if parent_sampled == 0 {
+        return false;
+    }
+    return obs_should_sample(trace_id, rate_milli);
+}
+// W3C baggage: "k1=v1,k2=v2" with percent-encoded values;
+// member properties after ';' are dropped on parse.
+struct ObsBaggage {
+    names: List<String>,
+    values: List<String>
+}
+fn obs_baggage_parse(header: &String) -> ObsBaggage {
+    var out = ObsBaggage { names: [], values: [] };
+    var start = 0;
+    var i = 0;
+    while i <= header.len() {
+        if i == header.len() || header.byte_at(i) == 44 {
+            var member = header.slice(start, i);
+            start = i + 1;
+            // Trim spaces.
+            while member.len() > 0
+                && member.byte_at(0) == 32 {
+                member = member.slice(1, member.len());
+            }
+            while member.len() > 0
+                && member.byte_at(member.len() - 1) == 32 {
+                member = member.slice(0, member.len() - 1);
+            }
+            var eq = 0 - 1;
+            var j = 0;
+            while j < member.len() {
+                if member.byte_at(j) == 61 && eq < 0 {
+                    eq = j;
+                }
+                if member.byte_at(j) == 59 {
+                    member = member.slice(0, j);
+                    j = member.len();
+                } else {
+                    j = j + 1;
+                }
+            }
+            if eq > 0 {
+                out.names.push(member.slice(0, eq));
+                out.values.push(obs_percent_decode(
+                    &member.slice(eq + 1, member.len())));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn obs_percent_decode(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 37 && i + 2 < s.len()
+            && obs_is_hex(&s.slice(i + 1, i + 3)) {
+            pieces.push(byte_string(
+                obs_hex_value2(&s.slice(i + 1, i + 3))));
+            i = i + 3;
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_percent_encode_baggage(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let keep = (b >= 33 && b <= 126) && b != 34 && b != 44
+            && b != 59 && b != 92 && b != 37;
+        if keep {
+            pieces.push(s.slice(i, i + 1));
+        } else {
+            var esc = "%";
+            esc += hex.slice(b / 16, b / 16 + 1);
+            esc += hex.slice(b % 16, b % 16 + 1);
+            pieces.push(esc);
+        }
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_baggage_format(names: &List<String>,
+                      values: &List<String>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < names.len() && i < values.len() {
+        if i > 0 {
+            pieces.push(",");
+        }
+        pieces.push(names[i].slice(0, names[i].len()));
+        pieces.push("=");
+        pieces.push(obs_percent_encode_baggage(&values[i]));
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+// OTLP/JSON export (the shape an OpenTelemetry collector
+// accepts on /v1/traces). Timestamps are Unix nanoseconds as
+// strings, attributes are stringValue, status code 0/1/2 =
+// unset/ok/error, kind is the OTLP enum (internal=1..consumer=5).
+fn obs_trace_otlp_json(tracer: &ObsTracer,
+                       service_name: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push("{\"resourceSpans\":[{\"resource\":"
+        + "{\"attributes\":[{\"key\":\"service.name\","
+        + "\"value\":{\"stringValue\":\"");
+    pieces.push(obs_json_escape(service_name));
+    pieces.push("\"}}]},\"scopeSpans\":[{\"scope\":"
+        + "{\"name\":\"yev.observability\"},\"spans\":[");
+    var i = 0;
+    while i < tracer.spans.len() {
+        if i > 0 {
+            pieces.push(",");
+        }
+        let span = &tracer.spans[i];
+        pieces.push("{\"traceId\":\"");
+        pieces.push(span.trace_id.slice(0, span.trace_id.len()));
+        pieces.push("\",\"spanId\":\"");
+        pieces.push(span.span_id.slice(0, span.span_id.len()));
+        pieces.push("\"");
+        if span.parent_span_id.len() > 0 {
+            pieces.push(",\"parentSpanId\":\"");
+            pieces.push(span.parent_span_id.slice(
+                0, span.parent_span_id.len()));
+            pieces.push("\"");
+        }
+        pieces.push(",\"name\":\"");
+        pieces.push(obs_json_escape(&span.name));
+        pieces.push("\",\"kind\":");
+        pieces.push(obs_int_to_string(span.kind + 1));
+        pieces.push(",\"startTimeUnixNano\":\"");
+        pieces.push(obs_int_to_string(span.start_ms * 1000000));
+        pieces.push("\"");
+        if span.end_ms >= 0 {
+            pieces.push(",\"endTimeUnixNano\":\"");
+            pieces.push(obs_int_to_string(
+                span.end_ms * 1000000));
+            pieces.push("\"");
+        }
+        pieces.push(",\"attributes\":[");
+        var a = 0;
+        while a < span.attr_names.len() {
+            if a > 0 {
+                pieces.push(",");
+            }
+            pieces.push("{\"key\":\"");
+            pieces.push(obs_json_escape(&span.attr_names[a]));
+            pieces.push("\",\"value\":{\"stringValue\":\"");
+            pieces.push(obs_json_escape(&span.attr_values[a]));
+            pieces.push("\"}}");
+            a = a + 1;
+        }
+        pieces.push("],\"events\":[");
+        var ev = 0;
+        while ev < span.event_names.len() {
+            if ev > 0 {
+                pieces.push(",");
+            }
+            pieces.push("{\"timeUnixNano\":\"");
+            pieces.push(obs_int_to_string(
+                span.event_ts[ev] * 1000000));
+            pieces.push("\",\"name\":\"");
+            pieces.push(obs_json_escape(&span.event_names[ev]));
+            pieces.push("\",\"attributes\":[");
+            if span.event_attrs[ev].len() > 0 {
+                var eq = 0 - 1;
+                var j = 0;
+                while j < span.event_attrs[ev].len() {
+                    if span.event_attrs[ev].byte_at(j) == 61
+                        && eq < 0 {
+                        eq = j;
+                    }
+                    j = j + 1;
+                }
+                if eq > 0 {
+                    pieces.push("{\"key\":\"");
+                    pieces.push(obs_json_escape(
+                        &span.event_attrs[ev].slice(0, eq)));
+                    pieces.push("\",\"value\":"
+                        + "{\"stringValue\":\"");
+                    pieces.push(obs_json_escape(
+                        &span.event_attrs[ev].slice(
+                            eq + 1,
+                            span.event_attrs[ev].len())));
+                    pieces.push("\"}}");
+                }
+            }
+            pieces.push("]}");
+            ev = ev + 1;
+        }
+        pieces.push("],\"status\":{\"code\":");
+        var code = 0;
+        if span.status == OBS_SPAN_OK {
+            code = 1;
+        } else if span.status == OBS_SPAN_ERROR {
+            code = 2;
+        }
+        pieces.push(obs_int_to_string(code));
+        if span.status_desc.len() > 0 {
+            pieces.push(",\"message\":\"");
+            pieces.push(obs_json_escape(&span.status_desc));
+            pieces.push("\"");
+        }
+        pieces.push("}}");
+        i = i + 1;
+    }
+    pieces.push("]}]}]}");
+    return obs_join_pieces(pieces);
+}
+
+// ---- counter rate, rolling window, EWMA ----
+// Timestamped counter samples; increase/rate correct for
+// counter resets (a drop counts the new value as increase, as
+// Prometheus rate() does, without extrapolation).
+struct ObsRate {
+    ts: List<Int>,
+    vals: List<Int>
+}
+fn obs_rate_new() -> ObsRate {
+    return ObsRate { ts: [], vals: [] };
+}
+fn obs_rate_push(rate: &mut ObsRate, ts_ms: Int,
+                 value: Int) -> Bool {
+    if rate.ts.len() > 0 && ts_ms <= rate.ts[rate.ts.len() - 1] {
+        return false;
+    }
+    rate.ts.push(ts_ms);
+    rate.vals.push(value);
+    return true;
+}
+// Reset-corrected increase over samples in (now-window, now].
+// -1 when fewer than two samples fall in the window.
+fn obs_rate_increase(rate: &ObsRate, now_ms: Int,
+                     window_ms: Int) -> Int {
+    var first = 0 - 1;
+    var last = 0 - 1;
+    var i = 0;
+    while i < rate.ts.len() {
+        if rate.ts[i] > now_ms - window_ms
+            && rate.ts[i] <= now_ms {
+            if first < 0 {
+                first = i;
+            }
+            last = i;
+        }
+        i = i + 1;
+    }
+    if first < 0 || last <= first {
+        return 0 - 1;
+    }
+    var increase = 0;
+    var j = first + 1;
+    while j <= last {
+        if rate.vals[j] >= rate.vals[j - 1] {
+            increase = increase + rate.vals[j] - rate.vals[j - 1];
+        } else {
+            increase = increase + rate.vals[j];
+        }
+        j = j + 1;
+    }
+    return increase;
+}
+// Per-second rate in milli-units (1500 = 1.5/s) over the actual
+// span between the first and last in-window samples.
+fn obs_rate_per_sec_milli(rate: &ObsRate, now_ms: Int,
+                          window_ms: Int) -> Int {
+    let increase = obs_rate_increase(rate, now_ms, window_ms);
+    if increase < 0 {
+        return 0 - 1;
+    }
+    var first = 0 - 1;
+    var last = 0 - 1;
+    var i = 0;
+    while i < rate.ts.len() {
+        if rate.ts[i] > now_ms - window_ms
+            && rate.ts[i] <= now_ms {
+            if first < 0 {
+                first = i;
+            }
+            last = i;
+        }
+        i = i + 1;
+    }
+    let span_ms = rate.ts[last] - rate.ts[first];
+    if span_ms <= 0 {
+        return 0 - 1;
+    }
+    return increase * 1000000 / span_ms;
+}
+// Rolling window of timestamped values with exact stats.
+struct ObsWindow {
+    ts: List<Int>,
+    vals: List<Int>
+}
+fn obs_window_new() -> ObsWindow {
+    return ObsWindow { ts: [], vals: [] };
+}
+fn obs_window_push(window: &mut ObsWindow, ts_ms: Int,
+                   value: Int) -> Unit {
+    window.ts.push(ts_ms);
+    window.vals.push(value);
+}
+// Drop samples at or before now-window. Returns dropped count.
+fn obs_window_prune(window: &mut ObsWindow, now_ms: Int,
+                    window_ms: Int) -> Int {
+    var dropped = 0;
+    while window.ts.len() > 0
+        && window.ts[0] <= now_ms - window_ms {
+        window.ts.remove(0);
+        window.vals.remove(0);
+        dropped = dropped + 1;
+    }
+    return dropped;
+}
+fn obs_window_count(window: &ObsWindow) -> Int {
+    return window.vals.len();
+}
+fn obs_window_mean_milli(window: &ObsWindow) -> Int {
+    if window.vals.len() == 0 {
+        return 0;
+    }
+    var sum = 0;
+    var i = 0;
+    while i < window.vals.len() {
+        sum = sum + window.vals[i];
+        i = i + 1;
+    }
+    return sum * 1000 / window.vals.len();
+}
+fn obs_window_min(window: &ObsWindow) -> Int {
+    if window.vals.len() == 0 {
+        return 0;
+    }
+    var best = window.vals[0];
+    var i = 1;
+    while i < window.vals.len() {
+        if window.vals[i] < best {
+            best = window.vals[i];
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn obs_window_max(window: &ObsWindow) -> Int {
+    if window.vals.len() == 0 {
+        return 0;
+    }
+    var best = window.vals[0];
+    var i = 1;
+    while i < window.vals.len() {
+        if window.vals[i] > best {
+            best = window.vals[i];
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn obs_isqrt(n: Int) -> Int {
+    if n <= 0 {
+        return 0;
+    }
+    var x = n;
+    var y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+// Population standard deviation, per-mille.
+fn obs_window_stddev_milli(window: &ObsWindow) -> Int {
+    let n = window.vals.len();
+    if n == 0 {
+        return 0;
+    }
+    let mean_milli = obs_window_mean_milli(window);
+    var acc = 0;
+    var i = 0;
+    while i < n {
+        let diff_milli = window.vals[i] * 1000 - mean_milli;
+        acc = acc + diff_milli * diff_milli / 1000;
+        i = i + 1;
+    }
+    // acc is sum of squared milli-diffs / 1000; variance in
+    // milli^2 is acc*1000/n, stddev = sqrt of that.
+    return obs_isqrt(acc * 1000 / n);
+}
+// Nearest-rank percentile (1..100); 0 when empty.
+fn obs_window_percentile(window: &ObsWindow,
+                         percent: Int) -> Int {
+    if window.vals.len() == 0 {
+        return 0;
+    }
+    let sorted = obs_sorted_copy(&window.vals);
+    var p = percent;
+    if p < 1 {
+        p = 1;
+    }
+    if p > 100 {
+        p = 100;
+    }
+    var rank = (p * sorted.len() + 99) / 100;
+    if rank < 1 {
+        rank = 1;
+    }
+    if rank > sorted.len() {
+        rank = sorted.len();
+    }
+    return sorted[rank - 1];
+}
+// Exponentially weighted moving average, per-mille alpha/value.
+struct ObsEwma {
+    alpha_milli: Int,
+    value_milli: Int,
+    initialized: Bool,
+    count: Int
+}
+fn obs_ewma_new(alpha_milli: Int) -> ObsEwma {
+    var alpha = alpha_milli;
+    if alpha < 0 {
+        alpha = 0;
+    }
+    if alpha > 1000 {
+        alpha = 1000;
+    }
+    return ObsEwma {
+        alpha_milli: alpha, value_milli: 0,
+        initialized: false, count: 0
+    };
+}
+fn obs_ewma_update(ewma: &mut ObsEwma, value: Int) -> Int {
+    if !ewma.initialized {
+        ewma.value_milli = value * 1000;
+        ewma.initialized = true;
+    } else {
+        ewma.value_milli = ewma.value_milli
+            + ewma.alpha_milli
+                * (value * 1000 - ewma.value_milli) / 1000;
+    }
+    ewma.count = ewma.count + 1;
+    return ewma.value_milli;
+}
+fn obs_ewma_value_milli(ewma: &ObsEwma) -> Int {
+    return ewma.value_milli;
+}
+
+// ---- health staleness, kinds, JSON ----
+fn obs_health_is_stale(health: &ObsHealth, index: Int,
+                       now_ms: Int) -> Bool {
+    if index < 0 || index >= health.names.len() {
+        return false;
+    }
+    return health.ttl_ms[index] > 0
+        && now_ms - health.checked_ms[index]
+            > health.ttl_ms[index];
+}
+// Status for one kind (liveness/readiness) at a time: stale
+// checks count as failing. No checks of the kind: "ok".
+fn obs_health_status_kind(health: &ObsHealth, kind: Int,
+                          now_ms: Int) -> String {
+    var total = 0;
+    var failing = 0;
+    var i = 0;
+    while i < health.names.len() {
+        if health.kinds[i] == kind {
+            total = total + 1;
+            if !health.oks[i]
+                || obs_health_is_stale(health, i, now_ms) {
+                failing = failing + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if total == 0 || failing == 0 {
+        return "ok";
+    }
+    if failing == total {
+        return "down";
+    }
+    return "degraded";
+}
+fn obs_health_status_at(health: &ObsHealth,
+                        now_ms: Int) -> String {
+    var total = 0;
+    var failing = 0;
+    var i = 0;
+    while i < health.names.len() {
+        total = total + 1;
+        if !health.oks[i]
+            || obs_health_is_stale(health, i, now_ms) {
+            failing = failing + 1;
+        }
+        i = i + 1;
+    }
+    if total == 0 || failing == 0 {
+        return "ok";
+    }
+    if failing == total {
+        return "down";
+    }
+    return "degraded";
+}
+// 200 when ok, 503 otherwise (load-balancer convention).
+fn obs_health_http_status(health: &ObsHealth,
+                          now_ms: Int) -> Int {
+    if obs_health_status_at(health, now_ms) == "ok" {
+        return 200;
+    }
+    return 503;
+}
+fn obs_health_json(health: &ObsHealth, now_ms: Int) -> String {
+    var pieces: List<String> = [];
+    pieces.push("{\"status\":\"");
+    pieces.push(obs_health_status_at(health, now_ms));
+    pieces.push("\",\"checks\":[");
+    var i = 0;
+    while i < health.names.len() {
+        if i > 0 {
+            pieces.push(",");
+        }
+        pieces.push("{\"name\":\"");
+        pieces.push(obs_json_escape(&health.names[i]));
+        pieces.push("\",\"ok\":");
+        pieces.push(if health.oks[i]
+            && !obs_health_is_stale(health, i, now_ms) {
+            "true"
+        } else {
+            "false"
+        });
+        pieces.push(",\"kind\":\"");
+        pieces.push(if health.kinds[i]
+            == OBS_HEALTH_LIVENESS {
+            "liveness"
+        } else {
+            "readiness"
+        });
+        pieces.push("\",\"stale\":");
+        pieces.push(if obs_health_is_stale(health, i, now_ms) {
+            "true"
+        } else {
+            "false"
+        });
+        pieces.push(",\"detail\":\"");
+        pieces.push(obs_json_escape(&health.details[i]));
+        pieces.push("\"}");
+        i = i + 1;
+    }
+    pieces.push("]}");
+    return obs_join_pieces(pieces);
+}
+
+// ---- threshold alert with hysteresis and for-duration ----
+struct ObsAlert {
+    threshold: Int,
+    hysteresis: Int,
+    for_ms: Int,
+    state: Int,
+    since_ms: Int,
+    fire_count: Int,
+    resolve_count: Int
+}
+fn obs_alert_new(threshold: Int, hysteresis: Int,
+                 for_ms: Int) -> ObsAlert {
+    var hyst = hysteresis;
+    if hyst < 0 {
+        hyst = 0;
+    }
+    var duration = for_ms;
+    if duration < 0 {
+        duration = 0;
+    }
+    return ObsAlert {
+        threshold: threshold, hysteresis: hyst,
+        for_ms: duration, state: OBS_ALERT_INACTIVE,
+        since_ms: 0, fire_count: 0, resolve_count: 0
+    };
+}
+// Evaluate one sample. Above threshold: pending, then firing
+// after for_ms continuously above. At or below
+// threshold-hysteresis: resolves. Between: state holds, so a
+// value flapping around the threshold does not flap the alert.
+fn obs_alert_evaluate(alert: &mut ObsAlert, ts_ms: Int,
+                      value: Int) -> Int {
+    if value > alert.threshold {
+        if alert.state == OBS_ALERT_INACTIVE {
+            alert.state = OBS_ALERT_PENDING;
+            alert.since_ms = ts_ms;
+        }
+        if alert.state == OBS_ALERT_PENDING
+            && ts_ms - alert.since_ms >= alert.for_ms {
+            alert.state = OBS_ALERT_FIRING;
+            alert.fire_count = alert.fire_count + 1;
+        }
+    } else if value <= alert.threshold - alert.hysteresis {
+        if alert.state == OBS_ALERT_FIRING {
+            alert.resolve_count = alert.resolve_count + 1;
+        }
+        alert.state = OBS_ALERT_INACTIVE;
+    }
+    return alert.state;
+}
+fn obs_alert_state_name(state: Int) -> String {
+    if state == OBS_ALERT_PENDING {
+        return "pending";
+    }
+    if state == OBS_ALERT_FIRING {
+        return "firing";
+    }
+    return "inactive";
 }

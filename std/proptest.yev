@@ -1,0 +1,805 @@
+// YEV property-based testing engine (written in YEV):
+// generators, shrinking, seed reproducibility and
+// counterexample reporting, in the QuickCheck/Hypothesis
+// tradition, integrated with std/testkit.yev.
+//
+// Honest scope: a property that passes `cases` generated
+// inputs is evidence, not proof; the report says how many
+// cases ran and with which seed, never "proven". Shrinking
+// is a heuristic search for a smaller failing input: for
+// integers it binary-searches toward the simplest value in
+// range, so the result is locally minimal (the next simpler
+// neighbour passes) but not a proven global minimum for
+// non-monotonic predicates. Lists/strings shrink by chunk
+// removal plus element/character simplification. Generation
+// is edge-biased: the first cases are the range edges
+// (lo, hi-1, 0, 1, -1, ...), then seeded random values, so
+// boundary bugs fail fast and deterministically. The same
+// seed always generates the same sequence; a failure report
+// carries seed + case index, and prop_replay_* regenerates
+// the exact original failing input. There is no stateful/
+// model-based testing, no coverage guidance and no test
+// discovery: a property is code that calls a runner and
+// records the result (prop_assert into a testkit suite).
+import "testkit.yev";
+
+struct PropConfig {
+    seed: Int,
+    cases: Int,
+    max_shrink_steps: Int,
+    max_discards: Int,
+}
+
+fn prop_config(seed: Int) -> PropConfig {
+    return PropConfig { seed: seed, cases: 100, max_shrink_steps: 1000, max_discards: 1000 };
+}
+
+fn prop_config_cases(seed: Int, cases: Int) -> PropConfig {
+    return PropConfig { seed: seed, cases: cases, max_shrink_steps: 1000, max_discards: 1000 };
+}
+
+struct PropResult {
+    name: String,
+    passed: Bool,
+    gave_up: Bool,
+    cases_run: Int,
+    discarded: Int,
+    seed: Int,
+    failure_case: Int,
+    original: String,
+    counterexample: String,
+    shrink_steps: Int,
+    replay: String,
+}
+
+fn prop_result_report(r: &PropResult) -> String {
+    if r.passed {
+        return "property " + r.name + ": PASS cases=" + to_string(r.cases_run) + " discarded=" + to_string(r.discarded) + " seed=" + to_string(r.seed);
+    }
+    if r.gave_up {
+        return "property " + r.name + ": GAVE UP cases=" + to_string(r.cases_run) + " discarded=" + to_string(r.discarded) + " seed=" + to_string(r.seed) + " (" + r.counterexample + ")";
+    }
+    return "property " + r.name + ": FAIL counterexample=" + r.counterexample + " original=" + r.original + " seed=" + to_string(r.seed) + " case=" + to_string(r.failure_case) + " cases_run=" + to_string(r.cases_run) + " discarded=" + to_string(r.discarded) + " shrink_steps=" + to_string(r.shrink_steps) + " replay: " + r.replay;
+}
+
+// Record a property result into a testkit suite (one
+// assertion; the full report is the failure detail).
+fn prop_assert(suite: &mut TestkitSuite, r: &PropResult) -> Bool {
+    return testkit_record(suite, &("property " + r.name), r.passed, &prop_result_report(r));
+}
+
+fn prop_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn prop_copy_list(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Predicates travel in structs so runners can borrow them
+// repeatedly (a bare fn value moves when passed in a loop).
+struct PropPredInt {
+    p: fn(Int) -> Bool,
+}
+
+struct PropPredListInt {
+    p: fn(&List<Int>) -> Bool,
+}
+
+struct PropPredString {
+    p: fn(&String) -> Bool,
+}
+
+struct PropPredPairInt {
+    p: fn(Int, Int) -> Bool,
+}
+
+fn prop_fail_result(name: &String, cfg: &PropConfig, cases_run: Int, discarded: Int, failure_case: Int, original: String, counterexample: String, shrink_steps: Int, replay: String) -> PropResult {
+    return PropResult { name: prop_copy(name), passed: false, gave_up: false, cases_run: cases_run, discarded: discarded, seed: cfg.seed, failure_case: failure_case, original: original, counterexample: counterexample, shrink_steps: shrink_steps, replay: replay };
+}
+
+fn prop_pass_result(name: &String, cfg: &PropConfig, cases_run: Int, discarded: Int) -> PropResult {
+    return PropResult { name: prop_copy(name), passed: true, gave_up: false, cases_run: cases_run, discarded: discarded, seed: cfg.seed, failure_case: 0 - 1, original: "", counterexample: "", shrink_steps: 0, replay: "" };
+}
+
+fn prop_gave_up_result(name: &String, cfg: &PropConfig, cases_run: Int, discarded: Int, reason: &String) -> PropResult {
+    return PropResult { name: prop_copy(name), passed: false, gave_up: true, cases_run: cases_run, discarded: discarded, seed: cfg.seed, failure_case: 0 - 1, original: "", counterexample: prop_copy(reason), shrink_steps: 0, replay: "" };
+}
+
+// ---------- generators ----------
+// Edge values of [lo, hi) in a fixed order, deduplicated.
+fn prop_int_edges(lo: Int, hi: Int) -> List<Int> {
+    var raw: List<Int> = [];
+    raw.push(lo);
+    raw.push(hi - 1);
+    raw.push(0);
+    raw.push(1);
+    raw.push(0 - 1);
+    raw.push(lo + 1);
+    raw.push(hi - 2);
+    raw.push(lo + (hi - lo) / 2);
+    var out: List<Int> = [];
+    var i = 0;
+    while i < raw.len() {
+        let v = raw[i];
+        if v >= lo && v < hi {
+            var seen = false;
+            var j = 0;
+            while j < out.len() {
+                if out[j] == v {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                out.push(v);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// The case_index-th generated int: edges first, then the
+// seeded sequence. `rng` must be the runner's generator,
+// drawn only for non-edge cases, so replay matches.
+fn prop_gen_int(rng: &mut TestkitRng, lo: Int, hi: Int, case_index: Int) -> Int {
+    let edges = prop_int_edges(lo, hi);
+    if case_index < edges.len() {
+        return edges[case_index];
+    }
+    return testkit_rng_range(rng, lo, hi);
+}
+
+fn prop_gen_bool(rng: &mut TestkitRng, case_index: Int) -> Bool {
+    if case_index == 0 {
+        return false;
+    }
+    if case_index == 1 {
+        return true;
+    }
+    return testkit_rng_bool(rng);
+}
+
+// Float in [lo, hi); edges lo, hi-epsilon-ish midpoint, 0.
+fn prop_gen_float(rng: &mut TestkitRng, lo: Float, hi: Float, case_index: Int) -> Float {
+    if case_index == 0 {
+        return lo;
+    }
+    if case_index == 1 {
+        return lo + (hi - lo) / 2.0;
+    }
+    if case_index == 2 && lo <= 0.0 && 0.0 < hi {
+        return 0.0;
+    }
+    return lo + testkit_rng_float01(rng) * (hi - lo);
+}
+
+// Random string over `alphabet`, length 0..=max_len with
+// edge lengths first (0, 1, max_len).
+fn prop_gen_string(rng: &mut TestkitRng, alphabet: &String, max_len: Int, case_index: Int) -> String {
+    var len = 0;
+    if case_index == 0 {
+        len = 0;
+    } else if case_index == 1 {
+        len = 1;
+    } else if case_index == 2 {
+        len = max_len;
+    } else {
+        len = testkit_rng_range(rng, 0, max_len + 1);
+    }
+    if len > max_len {
+        len = max_len;
+    }
+    var out = "";
+    var i = 0;
+    while i < len {
+        let at = testkit_rng_range(rng, 0, alphabet.len());
+        out += alphabet.slice(at, at + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+// List of ints in [lo, hi), length 0..=max_len with edge
+// lengths first; elements are edge-biased (1 draw in 4 is
+// a range edge).
+fn prop_gen_list_int(rng: &mut TestkitRng, lo: Int, hi: Int, max_len: Int, case_index: Int) -> List<Int> {
+    var len = 0;
+    if case_index == 0 {
+        len = 0;
+    } else if case_index == 1 {
+        len = 1;
+    } else if case_index == 2 {
+        len = max_len;
+    } else {
+        len = testkit_rng_range(rng, 0, max_len + 1);
+    }
+    if len > max_len {
+        len = max_len;
+    }
+    let edges = prop_int_edges(lo, hi);
+    var out: List<Int> = [];
+    var i = 0;
+    while i < len {
+        if testkit_rng_range(rng, 0, 4) == 0 && edges.len() > 0 {
+            out.push(edges[testkit_rng_range(rng, 0, edges.len())]);
+        } else {
+            out.push(testkit_rng_range(rng, lo, hi));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// One element of `xs` (edges: first, last), None when empty.
+fn prop_gen_choice_int(rng: &mut TestkitRng, xs: &List<Int>, case_index: Int) -> Option<Int> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    if case_index == 0 {
+        return Option::Some(xs[0]);
+    }
+    if case_index == 1 {
+        return Option::Some(xs[xs.len() - 1]);
+    }
+    return Option::Some(xs[testkit_rng_range(rng, 0, xs.len())]);
+}
+
+fn prop_show_list_int(xs: &List<Int>) -> String {
+    var out = "[";
+    var i = 0;
+    while i < xs.len() {
+        if i > 0 {
+            out += ", ";
+        }
+        out += to_string(xs[i]);
+        i = i + 1;
+    }
+    out += "]";
+    return out;
+}
+
+// ---------- shrinking ----------
+// Simplest value in [lo, hi): 0 when in range, else the
+// nearer edge.
+fn prop_int_target(lo: Int, hi: Int) -> Int {
+    if lo <= 0 && 0 < hi {
+        return 0;
+    }
+    if hi <= 0 {
+        return hi - 1;
+    }
+    return lo;
+}
+
+// Shrink a failing int toward the simplest value in range
+// by binary search between a passing bound and the failing
+// value. Returns (shrunk, steps). A value that does not
+// fail is returned unchanged with 0 steps.
+fn prop_shrink_int(value: Int, lo: Int, hi: Int, predicate: fn(Int) -> Bool, max_steps: Int) -> (Int, Int) {
+    let pred = PropPredInt { p: predicate };
+    return prop_shrink_int_with(value, lo, hi, &pred, max_steps);
+}
+
+fn prop_shrink_int_with(value: Int, lo: Int, hi: Int, pred: &PropPredInt, max_steps: Int) -> (Int, Int) {
+    if pred.p(value) {
+        return (value, 0);
+    }
+    let target = prop_int_target(lo, hi);
+    if value == target {
+        return (value, 0);
+    }
+    var steps = 1;
+    if !pred.p(target) {
+        return (target, steps);
+    }
+    var passing = target;
+    var failing = value;
+    while steps < max_steps {
+        var diff = failing - passing;
+        if diff < 0 {
+            diff = 0 - diff;
+        }
+        if diff <= 1 {
+            break;
+        }
+        let mid = passing + (failing - passing) / 2;
+        steps = steps + 1;
+        if pred.p(mid) {
+            passing = mid;
+        } else {
+            failing = mid;
+        }
+    }
+    return (failing, steps);
+}
+
+// Filtered variant: the shrunk value must still satisfy
+// `assume` and still fail `predicate`.
+fn prop_shrink_int_filtered(value: Int, lo: Int, hi: Int, assume: &PropPredInt, pred: &PropPredInt, max_steps: Int) -> (Int, Int) {
+    if !assume.p(value) || pred.p(value) {
+        return (value, 0);
+    }
+    let target = prop_int_target(lo, hi);
+    if value == target {
+        return (value, 0);
+    }
+    var steps = 1;
+    if assume.p(target) && !pred.p(target) {
+        return (target, steps);
+    }
+    var passing = target;
+    var failing = value;
+    while steps < max_steps {
+        var diff = failing - passing;
+        if diff < 0 {
+            diff = 0 - diff;
+        }
+        if diff <= 1 {
+            break;
+        }
+        let mid = passing + (failing - passing) / 2;
+        steps = steps + 1;
+        if assume.p(mid) && !pred.p(mid) {
+            failing = mid;
+        } else {
+            passing = mid;
+        }
+    }
+    return (failing, steps);
+}
+
+// Shrink a failing list: remove chunks (halves down to
+// single elements), then shrink each element toward the
+// simplest value, repeating while progress is made.
+fn prop_shrink_list_int(xs: &List<Int>, lo: Int, hi: Int, predicate: fn(&List<Int>) -> Bool, max_steps: Int) -> (List<Int>, Int) {
+    let pred = PropPredListInt { p: predicate };
+    return prop_shrink_list_int_with(xs, lo, hi, &pred, max_steps);
+}
+
+fn prop_shrink_list_int_with(xs: &List<Int>, lo: Int, hi: Int, pred: &PropPredListInt, max_steps: Int) -> (List<Int>, Int) {
+    var current: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        current.push(xs[i]);
+        i = i + 1;
+    }
+    if pred.p(&current) {
+        return (prop_copy_list(&current), 0);
+    }
+    var steps = 0;
+    var improved = true;
+    while improved && steps < max_steps {
+        improved = false;
+        // Chunk removal, largest chunks first.
+        var chunk = current.len() / 2;
+        if chunk < 1 {
+            chunk = 1;
+        }
+        while chunk >= 1 && steps < max_steps {
+            var start = 0;
+            while start < current.len() && steps < max_steps {
+                var candidate: List<Int> = [];
+                var j = 0;
+                while j < current.len() {
+                    if j < start || j >= start + chunk {
+                        candidate.push(current[j]);
+                    }
+                    j = j + 1;
+                }
+                steps = steps + 1;
+                if candidate.len() < current.len() && !pred.p(&candidate) {
+                    current = candidate;
+                    improved = true;
+                } else {
+                    start = start + chunk;
+                }
+            }
+            if chunk == 1 {
+                break;
+            }
+            chunk = chunk / 2;
+        }
+        // Element shrinking toward the simplest value.
+        var idx = 0;
+        while idx < current.len() && steps < max_steps {
+            let target = prop_int_target(lo, hi);
+            if current[idx] != target {
+                var candidate: List<Int> = [];
+                var j = 0;
+                while j < current.len() {
+                    if j == idx {
+                        candidate.push(target);
+                    } else {
+                        candidate.push(current[j]);
+                    }
+                    j = j + 1;
+                }
+                steps = steps + 1;
+                if !pred.p(&candidate) {
+                    current = candidate;
+                    improved = true;
+                } else {
+                    // Binary search this element between the
+                    // passing target and its failing value.
+                    var passing = target;
+                    var failing = current[idx];
+                    while steps < max_steps {
+                        var diff = failing - passing;
+                        if diff < 0 {
+                            diff = 0 - diff;
+                        }
+                        if diff <= 1 {
+                            break;
+                        }
+                        let mid = passing + (failing - passing) / 2;
+                        var trial: List<Int> = [];
+                        var k = 0;
+                        while k < current.len() {
+                            if k == idx {
+                                trial.push(mid);
+                            } else {
+                                trial.push(current[k]);
+                            }
+                            k = k + 1;
+                        }
+                        steps = steps + 1;
+                        if pred.p(&trial) {
+                            passing = mid;
+                        } else {
+                            failing = mid;
+                            current = trial;
+                            improved = true;
+                        }
+                    }
+                }
+            }
+            idx = idx + 1;
+        }
+    }
+    return (current, steps);
+}
+
+// Shrink a failing string: remove chunks, then simplify
+// each character toward the first alphabet character.
+fn prop_shrink_string(s: &String, alphabet: &String, predicate: fn(&String) -> Bool, max_steps: Int) -> (String, Int) {
+    let pred = PropPredString { p: predicate };
+    return prop_shrink_string_with(s, alphabet, &pred, max_steps);
+}
+
+fn prop_shrink_string_with(s: &String, alphabet: &String, pred: &PropPredString, max_steps: Int) -> (String, Int) {
+    var current = prop_copy(s);
+    if pred.p(&current) {
+        return (prop_copy(&current), 0);
+    }
+    var steps = 0;
+    var improved = true;
+    while improved && steps < max_steps {
+        improved = false;
+        var chunk = current.len() / 2;
+        if chunk < 1 {
+            chunk = 1;
+        }
+        while chunk >= 1 && steps < max_steps {
+            var start = 0;
+            while start < current.len() && steps < max_steps {
+                var end = start + chunk;
+                if end > current.len() {
+                    end = current.len();
+                }
+                let candidate = current.slice(0, start) + current.slice(end, current.len());
+                steps = steps + 1;
+                if candidate.len() < current.len() && !pred.p(&candidate) {
+                    current = candidate;
+                    improved = true;
+                } else {
+                    start = start + chunk;
+                }
+            }
+            if chunk == 1 {
+                break;
+            }
+            chunk = chunk / 2;
+        }
+        if alphabet.len() > 0 {
+            let simple = alphabet.slice(0, 1);
+            var idx = 0;
+            while idx < current.len() && steps < max_steps {
+                if current.slice(idx, idx + 1) != simple {
+                    let candidate = current.slice(0, idx) + simple + current.slice(idx + 1, current.len());
+                    steps = steps + 1;
+                    if !pred.p(&candidate) {
+                        current = candidate;
+                        improved = true;
+                    }
+                }
+                idx = idx + 1;
+            }
+        }
+    }
+    return (current, steps);
+}
+
+// Shrink both components of a failing pair toward the
+// simplest value, alternating twice. (sa, sb, steps)
+fn prop_shrink_pair_int(pred: &PropPredPairInt, a: Int, b: Int, lo: Int, hi: Int, max_steps: Int) -> (Int, Int, Int) {
+    var sa = a;
+    var sb = b;
+    var steps = 0;
+    var round = 0;
+    while round < 2 && steps < max_steps {
+        // Shrink sa holding sb.
+        let target = prop_int_target(lo, hi);
+        if sa != target {
+            steps = steps + 1;
+            if !pred.p(target, sb) {
+                sa = target;
+            } else {
+                var passing = target;
+                var failing = sa;
+                while steps < max_steps {
+                    var diff = failing - passing;
+                    if diff < 0 {
+                        diff = 0 - diff;
+                    }
+                    if diff <= 1 {
+                        break;
+                    }
+                    let mid = passing + (failing - passing) / 2;
+                    steps = steps + 1;
+                    if pred.p(mid, sb) {
+                        passing = mid;
+                    } else {
+                        failing = mid;
+                    }
+                }
+                sa = failing;
+            }
+        }
+        if sb != target {
+            steps = steps + 1;
+            if !pred.p(sa, target) {
+                sb = target;
+            } else {
+                var passing = target;
+                var failing = sb;
+                while steps < max_steps {
+                    var diff = failing - passing;
+                    if diff < 0 {
+                        diff = 0 - diff;
+                    }
+                    if diff <= 1 {
+                        break;
+                    }
+                    let mid = passing + (failing - passing) / 2;
+                    steps = steps + 1;
+                    if pred.p(sa, mid) {
+                        passing = mid;
+                    } else {
+                        failing = mid;
+                    }
+                }
+                sb = failing;
+            }
+        }
+        round = round + 1;
+    }
+    return (sa, sb, steps);
+}
+
+// ---------- runners ----------
+fn prop_for_all_int(cfg: &PropConfig, name: &String, lo: Int, hi: Int, predicate: fn(Int) -> Bool) -> PropResult {
+    if cfg.cases <= 0 || hi <= lo {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    let pred = PropPredInt { p: predicate };
+    var rng = testkit_rng_new(cfg.seed);
+    var i = 0;
+    while i < cfg.cases {
+        let value = prop_gen_int(&mut rng, lo, hi, i);
+        if !pred.p(value) {
+            let shrunk = prop_shrink_int_with(value, lo, hi, &pred, cfg.max_shrink_steps);
+            return prop_fail_result(name, cfg, i + 1, 0, i, to_string(value), to_string(shrunk.0), shrunk.1, "prop_replay_int(" + to_string(cfg.seed) + ", " + to_string(i) + ", " + to_string(lo) + ", " + to_string(hi) + ")");
+        }
+        i = i + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
+}
+
+// With an `assume` filter: inputs failing `assume` are
+// discarded (Hypothesis semantics). Discarding more than
+// max_discards gives up: a failure, never a pass.
+fn prop_for_all_int_filtered(cfg: &PropConfig, name: &String, lo: Int, hi: Int, assume: fn(Int) -> Bool, predicate: fn(Int) -> Bool) -> PropResult {
+    if cfg.cases <= 0 || hi <= lo {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    let assume_pred = PropPredInt { p: assume };
+    let pred = PropPredInt { p: predicate };
+    var rng = testkit_rng_new(cfg.seed);
+    var accepted = 0;
+    var discarded = 0;
+    var attempt = 0;
+    while accepted < cfg.cases {
+        if discarded > cfg.max_discards {
+            return prop_gave_up_result(name, cfg, accepted, discarded, &"too many discarded inputs; strengthen the generator or weaken assume");
+        }
+        let value = prop_gen_int(&mut rng, lo, hi, attempt);
+        attempt = attempt + 1;
+        if !assume_pred.p(value) {
+            discarded = discarded + 1;
+        } else {
+            accepted = accepted + 1;
+            if !pred.p(value) {
+                let shrunk = prop_shrink_int_filtered(value, lo, hi, &assume_pred, &pred, cfg.max_shrink_steps);
+                return prop_fail_result(name, cfg, accepted, discarded, attempt - 1, to_string(value), to_string(shrunk.0), shrunk.1, "prop_replay_int(" + to_string(cfg.seed) + ", " + to_string(attempt - 1) + ", " + to_string(lo) + ", " + to_string(hi) + ")");
+            }
+        }
+    }
+    return prop_pass_result(name, cfg, accepted, discarded);
+}
+
+fn prop_for_all_pair_int(cfg: &PropConfig, name: &String, lo: Int, hi: Int, predicate: fn(Int, Int) -> Bool) -> PropResult {
+    if cfg.cases <= 0 || hi <= lo {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    let pred = PropPredPairInt { p: predicate };
+    var rng = testkit_rng_new(cfg.seed);
+    var i = 0;
+    while i < cfg.cases {
+        let a = prop_gen_int(&mut rng, lo, hi, i);
+        let b = prop_gen_int(&mut rng, lo, hi, i + 1000003);
+        if !pred.p(a, b) {
+            let shrunk = prop_shrink_pair_int(&pred, a, b, lo, hi, cfg.max_shrink_steps);
+            let sa = shrunk.0;
+            let sb = shrunk.1;
+            let steps = shrunk.2;
+            return prop_fail_result(name, cfg, i + 1, 0, i, "(" + to_string(a) + ", " + to_string(b) + ")", "(" + to_string(sa) + ", " + to_string(sb) + ")", steps, "seed " + to_string(cfg.seed) + " case " + to_string(i));
+        }
+        i = i + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
+}
+
+fn prop_for_all_list_int(cfg: &PropConfig, name: &String, lo: Int, hi: Int, max_len: Int, predicate: fn(&List<Int>) -> Bool) -> PropResult {
+    if cfg.cases <= 0 || hi <= lo || max_len < 0 {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    let pred = PropPredListInt { p: predicate };
+    var rng = testkit_rng_new(cfg.seed);
+    var i = 0;
+    while i < cfg.cases {
+        let xs = prop_gen_list_int(&mut rng, lo, hi, max_len, i);
+        if !pred.p(&xs) {
+            let shrunk = prop_shrink_list_int_with(&xs, lo, hi, &pred, cfg.max_shrink_steps);
+            return prop_fail_result(name, cfg, i + 1, 0, i, prop_show_list_int(&xs), prop_show_list_int(&shrunk.0), shrunk.1, "prop_replay_list_int(" + to_string(cfg.seed) + ", " + to_string(i) + ", " + to_string(lo) + ", " + to_string(hi) + ", " + to_string(max_len) + ")");
+        }
+        i = i + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
+}
+
+fn prop_for_all_string(cfg: &PropConfig, name: &String, alphabet: &String, max_len: Int, predicate: fn(&String) -> Bool) -> PropResult {
+    if cfg.cases <= 0 || alphabet.len() == 0 || max_len < 0 {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    let pred = PropPredString { p: predicate };
+    var rng = testkit_rng_new(cfg.seed);
+    var i = 0;
+    while i < cfg.cases {
+        let s = prop_gen_string(&mut rng, alphabet, max_len, i);
+        if !pred.p(&s) {
+            let shrunk = prop_shrink_string_with(&s, alphabet, &pred, cfg.max_shrink_steps);
+            return prop_fail_result(name, cfg, i + 1, 0, i, "\"" + s + "\"", "\"" + shrunk.0 + "\"", shrunk.1, "prop_replay_string(" + to_string(cfg.seed) + ", " + to_string(i) + ", alphabet, " + to_string(max_len) + ")");
+        }
+        i = i + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
+}
+
+fn prop_for_all_float(cfg: &PropConfig, name: &String, lo: Float, hi: Float, predicate: fn(Float) -> Bool) -> PropResult {
+    if cfg.cases <= 0 || hi <= lo {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    var rng = testkit_rng_new(cfg.seed);
+    var i = 0;
+    while i < cfg.cases {
+        let value = prop_gen_float(&mut rng, lo, hi, i);
+        if !predicate(value) {
+            // Shrink toward the simplest value in range by
+            // bisection between a passing bound and the
+            // failing value (60 steps reach float precision
+            // for ordinary ranges).
+            var target = lo;
+            if lo <= 0.0 && 0.0 < hi {
+                target = 0.0;
+            }
+            var shrunk = value;
+            var steps = 0;
+            if value != target {
+                steps = 1;
+                if !predicate(target) {
+                    shrunk = target;
+                } else {
+                    var passing = target;
+                    var failing = value;
+                    while steps < 60 && steps < cfg.max_shrink_steps {
+                        let mid = passing + (failing - passing) / 2.0;
+                        if mid == passing || mid == failing {
+                            break;
+                        }
+                        steps = steps + 1;
+                        if predicate(mid) {
+                            passing = mid;
+                        } else {
+                            failing = mid;
+                        }
+                    }
+                    shrunk = failing;
+                }
+            }
+            return prop_fail_result(name, cfg, i + 1, 0, i, to_string(value), to_string(shrunk), steps, "seed " + to_string(cfg.seed) + " case " + to_string(i));
+        }
+        i = i + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
+}
+
+fn prop_for_all_bool(cfg: &PropConfig, name: &String, predicate: fn(Bool) -> Bool) -> PropResult {
+    if cfg.cases <= 0 {
+        return prop_gave_up_result(name, cfg, 0, 0, &"no cases generated");
+    }
+    var rng = testkit_rng_new(cfg.seed);
+    var i = 0;
+    while i < cfg.cases {
+        let value = prop_gen_bool(&mut rng, i);
+        if !predicate(value) {
+            return prop_fail_result(name, cfg, i + 1, 0, i, to_string(value), to_string(value), 0, "seed " + to_string(cfg.seed) + " case " + to_string(i));
+        }
+        i = i + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
+}
+
+// ---------- replay ----------
+// Regenerate the exact input of a reported failure from its
+// seed and case index (the same generation sequence the
+// runner used, edges included).
+fn prop_replay_int(seed: Int, case_index: Int, lo: Int, hi: Int) -> Int {
+    var rng = testkit_rng_new(seed);
+    var value = lo;
+    var i = 0;
+    while i <= case_index {
+        value = prop_gen_int(&mut rng, lo, hi, i);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn prop_replay_list_int(seed: Int, case_index: Int, lo: Int, hi: Int, max_len: Int) -> List<Int> {
+    var rng = testkit_rng_new(seed);
+    var value: List<Int> = [];
+    var i = 0;
+    while i <= case_index {
+        value = prop_gen_list_int(&mut rng, lo, hi, max_len, i);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn prop_replay_string(seed: Int, case_index: Int, alphabet: &String, max_len: Int) -> String {
+    var rng = testkit_rng_new(seed);
+    var value = "";
+    var i = 0;
+    while i <= case_index {
+        value = prop_gen_string(&mut rng, alphabet, max_len, i);
+        i = i + 1;
+    }
+    return value;
+}

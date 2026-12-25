@@ -21,6 +21,17 @@
 // There is no OS/browser integration here: deep links arrive as
 // strings the platform layer hands in, and the "current screen"
 // is whatever the app renders from nav_current_name/params.
+//
+// Wave 6 (declared criteria in docs/WAVE6_ENGINES.md): segments
+// are percent-decoded before normalisation, matching and guard
+// checks, so an encoded path (/%61dmin, /users/%2e%2e/admin)
+// cannot bypass a blocked prefix or miss its static route, while
+// %2F stays inside its segment. Optional (:id?) and constrained
+// (:id([0-9]+)) parameters, named wildcards (*rest), redirects,
+// navigation guards, a forward history stack, full-URL stack
+// entries (query/fragment preserved), RFC 3986 relative
+// resolution, strict UTF-8 percent-decoding and deep-link
+// authority (userinfo/host/port) parsing complete the engine.
 
 const NAV_EVENT_PUSH: Int = 1;
 const NAV_EVENT_POP: Int = 2;
@@ -28,6 +39,7 @@ const NAV_EVENT_REPLACE: Int = 3;
 const NAV_EVENT_RESET: Int = 4;
 const NAV_EVENT_BLOCKED: Int = 5;
 const NAV_EVENT_TAB: Int = 6;
+const NAV_EVENT_FORWARD: Int = 7;
 
 struct NavRoute {
     pattern: String,
@@ -39,6 +51,9 @@ struct NavMatch {
     name: String,
     pattern: String,
     path: String,
+    url: String,
+    redirect_count: Int,
+    original_path: String,
     param_names: List<String>,
     param_values: List<String>,
     query_names: List<String>,
@@ -53,9 +68,19 @@ struct Navigator {
     routes: List<NavRoute>,
     stack_paths: List<String>,
     stack_names: List<String>,
+    stack_urls: List<String>,
+    forward_paths: List<String>,
+    forward_names: List<String>,
+    forward_urls: List<String>,
     blocked_prefixes: List<String>,
     events: List<NavEvent>,
-    max_depth: Int
+    max_depth: Int,
+    redirect_from: List<String>,
+    redirect_to: List<String>,
+    guard_fn: fn(&String, &String) -> String,
+    has_guard: Bool,
+    route_guard_names: List<String>,
+    route_guards: List<fn(&String, &String) -> String>
 }
 struct NavDeepLink {
     valid: Bool,
@@ -63,7 +88,9 @@ struct NavDeepLink {
     host: String,
     path: String,
     query: String,
-    fragment: String
+    fragment: String,
+    port: Int,
+    userinfo: String
 }
 
 // ---- string helpers (self-contained) ----
@@ -240,23 +267,58 @@ fn nav_split_path(path: &String) -> List<String> {
     }
     return out;
 }
+// Canonical segment form: percent-decode first, then re-encode
+// only what must be encoded (RFC 3986 pchar minus pct-encoded:
+// unreserved + sub-delims + ":" + "@" stay literal). This makes
+// "/%61dmin" and "/admin" the same path, keeps an encoded slash
+// (%2F) inside its segment, and gives Arabic segments one stable
+// encoded spelling however the caller wrote them.
+fn nav_encode_segment(decoded: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < decoded.len() {
+        let b = decoded.byte_at(i);
+        let keep = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95
+            || b == 46 || b == 126 || b == 33 || b == 36
+            || b == 38 || b == 39 || b == 40 || b == 41
+            || b == 42 || b == 43 || b == 44 || b == 59
+            || b == 61 || b == 58 || b == 64;
+        if keep {
+            pieces.push(decoded.slice(i, i + 1));
+        } else {
+            var esc = "%";
+            esc += hex.slice(b / 16, b / 16 + 1);
+            esc += hex.slice(b % 16, b % 16 + 1);
+            pieces.push(esc);
+        }
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+fn nav_canonical_segment(raw: &String) -> String {
+    return nav_encode_segment(&nav_url_decode(raw, false));
+}
 // Canonical form: leading slash, no duplicate slashes, "." removed,
 // ".." resolved against previous segments (clamped at the root so
 // "/../etc" cannot escape), no trailing slash except root itself.
+// Dot segments are recognised after percent-decoding, so
+// "/users/%2e%2e/admin" canonicalises to "/admin".
 fn nav_normalize_path(path: &String) -> String {
     let raw = nav_split(path, &"/");
     var segs: List<String> = [];
     var i = 0;
     while i < raw.len() {
-        let seg = &raw[i];
-        if seg.len() == 0 || seg == "." {
+        let decoded = nav_url_decode(&raw[i], false);
+        if decoded.len() == 0 || decoded == "." {
             // skip
-        } else if seg == ".." {
+        } else if decoded == ".." {
             if segs.len() > 0 {
                 segs.pop();
             }
         } else {
-            segs.push(seg.slice(0, seg.len()));
+            segs.push(nav_encode_segment(&decoded));
         }
         i = i + 1;
     }
@@ -275,36 +337,503 @@ fn nav_normalize_path(path: &String) -> String {
 
 // ---- routes ----
 
+fn nav_dummy_guard(from_path: &String, to_path: &String) -> String {
+    return "";
+}
 fn nav_new() -> Navigator {
     return Navigator {
         routes: [],
         stack_paths: [],
         stack_names: [],
+        stack_urls: [],
+        forward_paths: [],
+        forward_names: [],
+        forward_urls: [],
         blocked_prefixes: [],
         events: [],
-        max_depth: 0
+        max_depth: 0,
+        redirect_from: [],
+        redirect_to: [],
+        guard_fn: nav_dummy_guard,
+        has_guard: false,
+        route_guard_names: [],
+        route_guards: []
     };
 }
-// Register a route. The pattern must start with '/' and a wildcard
-// '*' is only allowed as the final segment. Re-registering the
-// same pattern replaces its name. Returns false on a bad pattern.
+// ---- parameter constraints (:id([0-9]+)) ----
+// A deliberately small, anchored, backtracking matcher for route
+// constraints: literals, ".", character classes [a-z0-9] / [^..]
+// with ranges, escapes \d \w \s \D \W \S and \<char>, quantifiers
+// + * ? {n} {n,} {n,m}. No groups/alternation: a route constraint
+// is a segment shape, not a general regex (std/regex.yev is that).
+struct NavConstraint {
+    kinds: List<Int>,
+    specs: List<String>,
+    mins: List<Int>,
+    maxs: List<Int>
+}
+// kind: 0 literal byte (spec = the byte as a 1-char string),
+// 1 any byte except newline, 2 class (spec = raw [...] body),
+// 3 escape class (spec = "d"/"w"/"s"/"D"/"W"/"S").
+// Returns an empty-kinds constraint when the pattern is invalid;
+// nav_constraint_valid distinguishes that from a valid empty one
+// (an empty constraint is itself invalid for a parameter).
+fn nav_constraint_parse(pat: &String) -> NavConstraint {
+    var c = NavConstraint {
+        kinds: [], specs: [], mins: [], maxs: []
+    };
+    var i = 0;
+    var valid = pat.len() > 0;
+    while valid && i < pat.len() {
+        let b = pat.byte_at(i);
+        var kind = 0;
+        var spec = "";
+        if b == 42 || b == 43 || b == 63 || b == 123 {
+            valid = false;
+        } else if b == 92 {
+            if i + 1 >= pat.len() {
+                valid = false;
+            } else {
+                let e = pat.byte_at(i + 1);
+                if e == 100 || e == 119 || e == 115
+                    || e == 68 || e == 87 || e == 83 {
+                    kind = 3;
+                    spec = pat.slice(i + 1, i + 2);
+                } else {
+                    kind = 0;
+                    spec = pat.slice(i + 1, i + 2);
+                }
+                i = i + 2;
+            }
+        } else if b == 91 {
+            var j = i + 1;
+            if j < pat.len() && pat.byte_at(j) == 94 {
+                j = j + 1;
+            }
+            if j < pat.len() && pat.byte_at(j) == 93 {
+                j = j + 1;
+            }
+            var closed = false;
+            while j < pat.len() && !closed {
+                if pat.byte_at(j) == 92 {
+                    j = j + 2;
+                } else if pat.byte_at(j) == 93 {
+                    closed = true;
+                } else {
+                    j = j + 1;
+                }
+            }
+            if !closed || j >= pat.len() {
+                valid = false;
+            } else {
+                kind = 2;
+                spec = pat.slice(i + 1, j);
+                if !nav_class_valid(&spec) {
+                    valid = false;
+                }
+                i = j + 1;
+            }
+        } else if b == 46 {
+            kind = 1;
+            spec = ".";
+            i = i + 1;
+        } else {
+            kind = 0;
+            spec = pat.slice(i, i + 1);
+            i = i + 1;
+        }
+        if valid {
+            var min_rep = 1;
+            var max_rep = 1;
+            if i < pat.len() {
+                let q = pat.byte_at(i);
+                if q == 43 {
+                    min_rep = 1;
+                    max_rep = 0 - 1;
+                    i = i + 1;
+                } else if q == 42 {
+                    min_rep = 0;
+                    max_rep = 0 - 1;
+                    i = i + 1;
+                } else if q == 63 {
+                    min_rep = 0;
+                    max_rep = 1;
+                    i = i + 1;
+                } else if q == 123 {
+                    var j = i + 1;
+                    var lo = 0;
+                    var lo_digits = 0;
+                    while j < pat.len()
+                        && pat.byte_at(j) >= 48
+                        && pat.byte_at(j) <= 57 {
+                        lo = lo * 10 + (pat.byte_at(j) - 48);
+                        lo_digits = lo_digits + 1;
+                        j = j + 1;
+                    }
+                    var hi = lo;
+                    var ok = lo_digits > 0;
+                    if ok && j < pat.len()
+                        && pat.byte_at(j) == 44 {
+                        j = j + 1;
+                        if j < pat.len()
+                            && pat.byte_at(j) == 125 {
+                            hi = 0 - 1;
+                        } else {
+                            var hi_digits = 0;
+                            hi = 0;
+                            while j < pat.len()
+                                && pat.byte_at(j) >= 48
+                                && pat.byte_at(j) <= 57 {
+                                hi = hi * 10
+                                    + (pat.byte_at(j) - 48);
+                                hi_digits = hi_digits + 1;
+                                j = j + 1;
+                            }
+                            if hi_digits == 0 {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if !ok || j >= pat.len()
+                        || pat.byte_at(j) != 125
+                        || (hi >= 0 && hi < lo) || lo > 10000 {
+                        valid = false;
+                    } else {
+                        min_rep = lo;
+                        max_rep = hi;
+                        i = j + 1;
+                    }
+                }
+            }
+            if valid {
+                c.kinds.push(kind);
+                c.specs.push(spec);
+                c.mins.push(min_rep);
+                c.maxs.push(max_rep);
+            }
+        }
+    }
+    if !valid {
+        c.kinds.clear();
+        c.specs.clear();
+        c.mins.clear();
+        c.maxs.clear();
+    }
+    return c;
+}
+fn nav_class_valid(spec: &String) -> Bool {
+    var i = 0;
+    if i < spec.len() && spec.byte_at(i) == 94 {
+        i = i + 1;
+    }
+    var items = 0;
+    while i < spec.len() {
+        var lo = spec.byte_at(i);
+        if lo == 92 {
+            if i + 1 >= spec.len() {
+                return false;
+            }
+            lo = spec.byte_at(i + 1);
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+        items = items + 1;
+        if i + 1 < spec.len() && spec.byte_at(i) == 45 {
+            var hi = spec.byte_at(i + 1);
+            var advance = 2;
+            if hi == 92 {
+                if i + 2 >= spec.len() {
+                    return false;
+                }
+                hi = spec.byte_at(i + 2);
+                advance = 3;
+            }
+            if hi < lo {
+                return false;
+            }
+            i = i + advance;
+        }
+    }
+    return items > 0;
+}
+fn nav_constraint_valid(pat: &String) -> Bool {
+    if pat.len() == 0 {
+        return false;
+    }
+    let c = nav_constraint_parse(pat);
+    return c.kinds.len() > 0;
+}
+fn nav_escape_class_match(spec: &String, b: Int) -> Bool {
+    let e = spec.byte_at(0);
+    var inside = false;
+    if e == 100 || e == 68 {
+        inside = b >= 48 && b <= 57;
+    } else if e == 119 || e == 87 {
+        inside = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 95;
+    } else {
+        inside = b == 32 || b == 9 || b == 10 || b == 13;
+    }
+    if e == 68 || e == 87 || e == 83 {
+        return !inside;
+    }
+    return inside;
+}
+fn nav_class_match(spec: &String, b: Int) -> Bool {
+    var i = 0;
+    var negate = false;
+    if i < spec.len() && spec.byte_at(i) == 94 {
+        negate = true;
+        i = i + 1;
+    }
+    var inside = false;
+    while i < spec.len() {
+        var lo = spec.byte_at(i);
+        var lo_is_escape_class = false;
+        var lo_spec = "";
+        if lo == 92 && i + 1 < spec.len() {
+            let e = spec.byte_at(i + 1);
+            if e == 100 || e == 119 || e == 115
+                || e == 68 || e == 87 || e == 83 {
+                lo_is_escape_class = true;
+                lo_spec = spec.slice(i + 1, i + 2);
+            }
+            lo = e;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+        if lo_is_escape_class {
+            if nav_escape_class_match(&lo_spec, b) {
+                inside = true;
+            }
+        } else if i + 1 < spec.len() && spec.byte_at(i) == 45
+            && spec.byte_at(i + 1) != 93 {
+            var hi = spec.byte_at(i + 1);
+            var advance = 2;
+            if hi == 92 && i + 2 < spec.len() {
+                hi = spec.byte_at(i + 2);
+                advance = 3;
+            }
+            if b >= lo && b <= hi {
+                inside = true;
+            }
+            i = i + advance;
+        } else if b == lo {
+            inside = true;
+        }
+    }
+    if negate {
+        return !inside;
+    }
+    return inside;
+}
+fn nav_constraint_atom_match(c: &NavConstraint, at: Int,
+                             b: Int) -> Bool {
+    if c.kinds[at] == 0 {
+        return c.specs[at].byte_at(0) == b;
+    }
+    if c.kinds[at] == 1 {
+        return b != 10;
+    }
+    if c.kinds[at] == 2 {
+        return nav_class_match(&c.specs[at], b);
+    }
+    return nav_escape_class_match(&c.specs[at], b);
+}
+fn nav_constraint_match_from(c: &NavConstraint, ti: Int,
+                             text: &String, si: Int) -> Bool {
+    if ti >= c.kinds.len() {
+        return si == text.len();
+    }
+    var count = 0;
+    var pos = si;
+    // Consume greedily, then backtrack down to the minimum.
+    while pos < text.len()
+        && (c.maxs[ti] < 0 || count < c.maxs[ti])
+        && nav_constraint_atom_match(c, ti, text.byte_at(pos)) {
+        count = count + 1;
+        pos = pos + 1;
+    }
+    var take = count;
+    while take >= c.mins[ti] {
+        if nav_constraint_match_from(c, ti + 1, text, si + take) {
+            return true;
+        }
+        take = take - 1;
+    }
+    return false;
+}
+// Anchored full-segment constraint match. Invalid pattern: false.
+fn nav_constraint_match(pat: &String, text: &String) -> Bool {
+    let c = nav_constraint_parse(pat);
+    if c.kinds.len() == 0 {
+        return false;
+    }
+    return nav_constraint_match_from(&c, 0, text, 0);
+}
+
+// ---- route segment shapes ----
+// ":name", ":name?", ":name(constraint)", ":name(constraint)?",
+// "*" or "*name" (final segment only), otherwise static text.
+fn nav_is_name_start(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 95;
+}
+fn nav_is_name_char(b: Int) -> Bool {
+    return nav_is_name_start(b) || (b >= 48 && b <= 57);
+}
+fn nav_valid_param_name(name: &String) -> Bool {
+    if name.len() == 0 || !nav_is_name_start(name.byte_at(0)) {
+        return false;
+    }
+    var i = 1;
+    while i < name.len() {
+        if !nav_is_name_char(name.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Parameter/wildcard name of a segment, "" for static segments.
+// A bare "*" reports "*".
+fn nav_param_name(seg: &String) -> String {
+    if seg.len() == 0 {
+        return "";
+    }
+    if seg.byte_at(0) == 42 {
+        if seg.len() == 1 {
+            return "*";
+        }
+        return seg.slice(1, seg.len());
+    }
+    if seg.byte_at(0) != 58 {
+        return "";
+    }
+    var i = 1;
+    while i < seg.len() && nav_is_name_char(seg.byte_at(i)) {
+        i = i + 1;
+    }
+    return seg.slice(1, i);
+}
+fn nav_param_optional(seg: &String) -> Bool {
+    return seg.len() > 1 && seg.byte_at(0) == 58
+        && seg.byte_at(seg.len() - 1) == 63;
+}
+// Constraint text of ":name(...)" / ":name(...)?", "" when none.
+fn nav_param_constraint(seg: &String) -> String {
+    if seg.len() == 0 || seg.byte_at(0) != 58 {
+        return "";
+    }
+    let open = nav_index_of(seg, &"(");
+    if open < 0 {
+        return "";
+    }
+    var end = seg.len();
+    if seg.byte_at(end - 1) == 63 {
+        end = end - 1;
+    }
+    if end <= open + 1 || seg.byte_at(end - 1) != 41 {
+        return "";
+    }
+    return seg.slice(open + 1, end - 1);
+}
+fn nav_segment_valid(seg: &String, is_final: Bool) -> Bool {
+    if seg.len() == 0 {
+        return false;
+    }
+    if seg.byte_at(0) == 42 {
+        if !is_final {
+            return false;
+        }
+        if seg.len() == 1 {
+            return true;
+        }
+        return nav_valid_param_name(&seg.slice(1, seg.len()));
+    }
+    if seg.byte_at(0) == 58 {
+        let name = nav_param_name(seg);
+        if !nav_valid_param_name(&name) {
+            return false;
+        }
+        var rest = seg.slice(1 + name.len(), seg.len());
+        if rest.len() > 0
+            && rest.byte_at(rest.len() - 1) == 63 {
+            rest = rest.slice(0, rest.len() - 1);
+        }
+        if rest.len() == 0 {
+            return true;
+        }
+        if rest.byte_at(0) == 40
+            && rest.byte_at(rest.len() - 1) == 41 {
+            return nav_constraint_valid(
+                &rest.slice(1, rest.len() - 1));
+        }
+        return false;
+    }
+    return true;
+}
+// Canonical stored form of a pattern segment: static text is
+// canonicalised like a path segment; parameter shapes are kept.
+fn nav_canonical_pattern_segment(seg: &String) -> String {
+    if seg.len() > 0
+        && (seg.byte_at(0) == 58 || seg.byte_at(0) == 42) {
+        return seg.slice(0, seg.len());
+    }
+    return nav_canonical_segment(seg);
+}
+fn nav_canonical_pattern(pattern: &String) -> String {
+    let segments = nav_split_path(pattern);
+    if segments.len() == 0 {
+        return "/";
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < segments.len() {
+        pieces.push("/");
+        pieces.push(nav_canonical_pattern_segment(&segments[i]));
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+// Register a route. The pattern must start with '/'; a wildcard
+// ('*' or '*name') is only allowed as the final segment; parameter
+// names must be identifiers and unique within the pattern;
+// constraints must parse. Re-registering the same (canonical)
+// pattern replaces its name. Returns false on a bad pattern --
+// previously ":id?" and ":id([0-9]+)" were silently accepted as
+// literal parameter names and never matched as intended.
 fn nav_add_route(nav: &mut Navigator, pattern: &String,
                  name: &String) -> Bool {
     if pattern.len() == 0 || pattern.byte_at(0) != 47 {
         return false;
     }
-    let segments = nav_split_path(pattern);
+    let raw_segments = nav_split_path(pattern);
+    var segments: List<String> = [];
+    var seen_names: List<String> = [];
     var i = 0;
-    while i < segments.len() {
-        if segments[i] == "*" && i != segments.len() - 1 {
+    while i < raw_segments.len() {
+        let seg = &raw_segments[i];
+        if !nav_segment_valid(seg, i == raw_segments.len() - 1) {
             return false;
         }
-        if segments[i].len() == 1 && segments[i].byte_at(0) == 58 {
-            return false;
+        let pname = nav_param_name(seg);
+        if pname.len() > 0 {
+            var j = 0;
+            while j < seen_names.len() {
+                if seen_names[j] == pname {
+                    return false;
+                }
+                j = j + 1;
+            }
+            seen_names.push(pname);
         }
+        segments.push(nav_canonical_pattern_segment(seg));
         i = i + 1;
     }
-    let normalized = nav_normalize_path(pattern);
+    let normalized = nav_canonical_pattern(pattern);
     var j = 0;
     while j < nav.routes.len() {
         if nav.routes[j].pattern == normalized {
@@ -325,7 +854,7 @@ fn nav_route_count(nav: &Navigator) -> Int {
 }
 fn nav_segment_kind(seg: &String) -> Int {
     // 2 static, 1 param, 0 wildcard
-    if seg == "*" {
+    if seg.len() > 0 && seg.byte_at(0) == 42 {
         return 0;
     }
     if seg.len() > 0 && seg.byte_at(0) == 58 {
@@ -333,50 +862,25 @@ fn nav_segment_kind(seg: &String) -> Int {
     }
     return 2;
 }
-// Try one route against path segments. On match, fills names/values
-// (percent-decoded) and returns a specificity score list parallel
-// to the path segments; empty list means no match. A wildcard
-// contributes one 0 per captured segment, or a single -1 when it
-// captured nothing (so an exact route outranks it).
-fn nav_try_route(route: &NavRoute, path_segs: &List<String>,
-                 names: &mut List<String>,
-                 values: &mut List<String>) -> List<Int> {
-    var score: List<Int> = [];
-    let rsegs = &route.segments;
-    let has_wild = rsegs.len() > 0
-        && rsegs[rsegs.len() - 1] == "*";
-    var fixed = rsegs.len();
-    var possible = true;
-    if has_wild {
-        fixed = fixed - 1;
-        if path_segs.len() < fixed {
-            possible = false;
-        }
-    } else if path_segs.len() != rsegs.len() {
-        possible = false;
+// Recursive route matching with optional-segment backtracking.
+// Scores: static 30, constrained param 20, param 10, wildcard 0
+// per captured segment (-1 when it captured nothing), absent
+// optional -5. On failure the caller discards names/values/score.
+fn nav_try_route_rec(route: &NavRoute, ri: Int,
+                     path_segs: &List<String>, pi: Int,
+                     names: &mut List<String>,
+                     values: &mut List<String>,
+                     score: &mut List<Int>) -> Bool {
+    if ri >= route.segments.len() {
+        return pi >= path_segs.len();
     }
-    var i = 0;
-    while possible && i < fixed {
-        let rseg = &rsegs[i];
-        let kind = nav_segment_kind(rseg);
-        if kind == 2 {
-            if rseg != &path_segs[i] {
-                possible = false;
-            } else {
-                score.push(2);
-            }
-        } else {
-            names.push(rseg.slice(1, rseg.len()));
-            values.push(nav_url_decode(&path_segs[i], false));
-            score.push(1);
-        }
-        i = i + 1;
-    }
-    if possible && has_wild {
+    let rseg = &route.segments[ri];
+    let kind = nav_segment_kind(rseg);
+    if kind == 0 {
         var rest_pieces: List<String> = [];
-        var j = fixed;
+        var j = pi;
         while j < path_segs.len() {
-            if j > fixed {
+            if j > pi {
                 rest_pieces.push("/");
             }
             rest_pieces.push(
@@ -384,20 +888,70 @@ fn nav_try_route(route: &NavRoute, path_segs: &List<String>,
             score.push(0);
             j = j + 1;
         }
-        if path_segs.len() == fixed {
+        if pi >= path_segs.len() {
             score.push(0 - 1);
         }
-        names.push("*");
+        names.push(nav_param_name(rseg));
         values.push(nav_join_pieces(rest_pieces));
+        return true;
     }
-    if possible && fixed == 0 && !has_wild {
-        // The root route: a score so it outranks "/*" on "/".
-        score.push(3);
+    if kind == 2 {
+        if pi < path_segs.len() && rseg == &path_segs[pi] {
+            score.push(30);
+            if nav_try_route_rec(route, ri + 1, path_segs,
+                                 pi + 1, &mut names, &mut values, score) {
+                return true;
+            }
+            score.pop();
+        }
+        return false;
     }
-    if !possible {
-        score.clear();
-        names.clear();
-        values.clear();
+    // Parameter segment.
+    let constraint = nav_param_constraint(rseg);
+    if pi < path_segs.len() {
+        let decoded = nav_url_decode(&path_segs[pi], false);
+        if constraint.len() == 0
+            || nav_constraint_match(&constraint, &decoded) {
+            names.push(nav_param_name(rseg));
+            values.push(decoded);
+            score.push(if constraint.len() > 0 { 20 } else { 10 });
+            if nav_try_route_rec(route, ri + 1, path_segs,
+                                 pi + 1, &mut names, &mut values, score) {
+                return true;
+            }
+            names.pop();
+            values.pop();
+            score.pop();
+        }
+    }
+    if nav_param_optional(rseg) {
+        score.push(0 - 5);
+        if nav_try_route_rec(route, ri + 1, path_segs, pi,
+                             &mut names, &mut values, score) {
+            return true;
+        }
+        score.pop();
+    }
+    return false;
+}
+fn nav_try_route(route: &NavRoute, path_segs: &List<String>,
+                 names: &mut List<String>,
+                 values: &mut List<String>) -> List<Int> {
+    var score: List<Int> = [];
+    if route.segments.len() == 0 {
+        if path_segs.len() == 0 {
+            // The root route outranks "/*" on "/".
+            score.push(40);
+        }
+    } else {
+        let matched = nav_try_route_rec(
+            route, 0, path_segs, 0, &mut names, &mut values,
+            &mut score);
+        if !matched {
+            score.clear();
+            names.clear();
+            values.clear();
+        }
     }
     return score;
 }
@@ -409,7 +963,27 @@ fn nav_score_better(a: &List<Int>, b: &List<Int>) -> Bool {
         }
         i = i + 1;
     }
-    return a.len() > b.len();
+    if a.len() == b.len() {
+        return false;
+    }
+    // One score is a prefix of the other: extra positive segments
+    // mean a more specific match, extra negative ones (absent
+    // optional, empty wildcard) mean a less specific one, so an
+    // exact route beats "/files/*" on "/files".
+    var longer_is_a = a.len() > b.len();
+    var j = if longer_is_a { b.len() } else { a.len() };
+    let longer_len = if longer_is_a { a.len() } else { b.len() };
+    while j < longer_len {
+        let v = if longer_is_a { a[j] } else { b[j] };
+        if v > 0 {
+            return longer_is_a;
+        }
+        if v < 0 {
+            return !longer_is_a;
+        }
+        j = j + 1;
+    }
+    return false;
 }
 fn nav_empty_match(path: &String) -> NavMatch {
     return NavMatch {
@@ -417,6 +991,9 @@ fn nav_empty_match(path: &String) -> NavMatch {
         name: "",
         pattern: "",
         path: path.slice(0, path.len()),
+        url: path.slice(0, path.len()),
+        redirect_count: 0,
+        original_path: path.slice(0, path.len()),
         param_names: [],
         param_values: [],
         query_names: [],
@@ -425,8 +1002,8 @@ fn nav_empty_match(path: &String) -> NavMatch {
     };
 }
 // Parse "path?query#fragment" and match it against the route
-// table. Pure: does not touch the stack.
-fn nav_match(nav: &Navigator, url: &String) -> NavMatch {
+// table (no redirects). Pure: does not touch the stack.
+fn nav_match_routes(nav: &Navigator, url: &String) -> NavMatch {
     var rest = url.slice(0, url.len());
     var fragment = "";
     let hash_at = nav_index_of(&rest, &"#");
@@ -447,7 +1024,7 @@ fn nav_match(nav: &Navigator, url: &String) -> NavMatch {
     let path = nav_normalize_path(&rest);
     let path_segs = nav_split_path(&path);
     var result = nav_empty_match(&path);
-    result.fragment = fragment;
+    result.fragment = fragment.slice(0, fragment.len());
     if query.len() > 0 {
         let pairs = nav_split(&query, &"&");
         var i = 0;
@@ -468,6 +1045,12 @@ fn nav_match(nav: &Navigator, url: &String) -> NavMatch {
             }
             i = i + 1;
         }
+    }
+    result.url = nav_build_query(&path, &result.query_names,
+                                 &result.query_values);
+    if fragment.len() > 0 {
+        result.url += "#";
+        result.url += nav_encode_segment(&fragment);
     }
     var best_score: List<Int> = [];
     var r = 0;
@@ -492,6 +1075,266 @@ fn nav_match(nav: &Navigator, url: &String) -> NavMatch {
         r = r + 1;
     }
     return result;
+}
+
+fn nav_match_copy(m: &NavMatch) -> NavMatch {
+    var out = nav_empty_match(&m.path);
+    out.found = m.found;
+    out.name = m.name.slice(0, m.name.len());
+    out.pattern = m.pattern.slice(0, m.pattern.len());
+    out.url = m.url.slice(0, m.url.len());
+    out.redirect_count = m.redirect_count;
+    out.original_path = m.original_path.slice(
+        0, m.original_path.len());
+    var i = 0;
+    while i < m.param_names.len() {
+        out.param_names.push(m.param_names[i].slice(
+            0, m.param_names[i].len()));
+        out.param_values.push(m.param_values[i].slice(
+            0, m.param_values[i].len()));
+        i = i + 1;
+    }
+    var j = 0;
+    while j < m.query_names.len() {
+        out.query_names.push(m.query_names[j].slice(
+            0, m.query_names[j].len()));
+        out.query_values.push(m.query_values[j].slice(
+            0, m.query_values[j].len()));
+        j = j + 1;
+    }
+    out.fragment = m.fragment.slice(0, m.fragment.len());
+    return out;
+}
+// Match with redirects applied: a redirect source pattern that
+// matches the path rewrites it (parameters substituted) and the
+// target is matched again, up to 8 hops; a redirect loop reports
+// found=false. Query/fragment carry over when the target does not
+// specify its own. Pure: does not touch the stack, guards are not
+// consulted (they run on actual navigation).
+fn nav_match(nav: &Navigator, url: &String) -> NavMatch {
+    return nav_match_depth(nav, url, 0);
+}
+fn nav_match_depth(nav: &Navigator, url: &String,
+                   depth: Int) -> NavMatch {
+    let direct = nav_match_routes(nav, url);
+    var i = 0;
+    while i < nav.redirect_from.len() {
+        let from_route = NavRoute {
+            pattern: nav.redirect_from[i].slice(
+                0, nav.redirect_from[i].len()),
+            name: "",
+            segments: nav_split_path(&nav.redirect_from[i])
+        };
+        var names: List<String> = [];
+        var values: List<String> = [];
+        let path_segs = nav_split_path(&direct.path);
+        let score = nav_try_route(&from_route, &path_segs,
+                                  &mut names, &mut values);
+        if score.len() > 0 {
+            if depth >= 8 {
+                var looped = nav_empty_match(&direct.path);
+                looped.redirect_count = depth;
+                looped.original_path = direct.path.slice(
+                    0, direct.path.len());
+                return looped;
+            }
+            // A named wildcard feeds a bare "*" in the target.
+            var build_names: List<String> = [];
+            var build_values: List<String> = [];
+            var k = 0;
+            while k < names.len() {
+                build_names.push(names[k].slice(
+                    0, names[k].len()));
+                build_values.push(values[k].slice(
+                    0, values[k].len()));
+                if names[k] != "wildcard" {
+                    build_names.push("wildcard");
+                    build_values.push(values[k].slice(
+                        0, values[k].len()));
+                }
+                k = k + 1;
+            }
+            var target = nav_build_path(&nav.redirect_to[i],
+                                        &build_names,
+                                        &build_values);
+            if target.len() == 0 {
+                return nav_match_copy(&direct);
+            }
+            if nav_index_of(&target, &"?") < 0
+                && direct.query_names.len() > 0 {
+                target = nav_build_query(&target,
+                                         &direct.query_names,
+                                         &direct.query_values);
+            }
+            if nav_index_of(&target, &"#") < 0
+                && direct.fragment.len() > 0 {
+                target += "#";
+                target += nav_encode_segment(&direct.fragment);
+            }
+            var result = nav_match_depth(nav, &target, depth + 1);
+            result.redirect_count = result.redirect_count + 1;
+            result.original_path = direct.path.slice(
+                0, direct.path.len());
+            return result;
+        }
+        i = i + 1;
+    }
+    return nav_match_copy(&direct);
+}
+// Register a redirect: paths matching from_pattern (same segment
+// shapes as routes) rewrite to to_pattern with parameters
+// substituted, e.g. "/old/:id" -> "/users/:id". Both patterns are
+// validated like routes; re-registering a source replaces it.
+fn nav_add_redirect(nav: &mut Navigator, from_pattern: &String,
+                    to_pattern: &String) -> Bool {
+    if from_pattern.len() == 0 || from_pattern.byte_at(0) != 47
+        || to_pattern.len() == 0 || to_pattern.byte_at(0) != 47 {
+        return false;
+    }
+    let from_segs = nav_split_path(from_pattern);
+    var i = 0;
+    while i < from_segs.len() {
+        if !nav_segment_valid(&from_segs[i],
+                              i == from_segs.len() - 1) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let to_segs = nav_split_path(to_pattern);
+    var j = 0;
+    while j < to_segs.len() {
+        if !nav_segment_valid(&to_segs[j],
+                              j == to_segs.len() - 1) {
+            return false;
+        }
+        j = j + 1;
+    }
+    let from_canonical = nav_canonical_pattern(from_pattern);
+    var k = 0;
+    while k < nav.redirect_from.len() {
+        if nav.redirect_from[k] == from_canonical {
+            nav.redirect_to[k] = to_pattern.slice(
+                0, to_pattern.len());
+            return true;
+        }
+        k = k + 1;
+    }
+    nav.redirect_from.push(from_canonical);
+    nav.redirect_to.push(to_pattern.slice(0, to_pattern.len()));
+    return true;
+}
+fn nav_redirect_count(nav: &Navigator) -> Int {
+    return nav.redirect_from.len();
+}
+fn nav_remove_redirect(nav: &mut Navigator,
+                       from_pattern: &String) -> Bool {
+    let canonical = nav_canonical_pattern(from_pattern);
+    var i = 0;
+    while i < nav.redirect_from.len() {
+        if nav.redirect_from[i] == canonical {
+            nav.redirect_from.remove(i);
+            nav.redirect_to.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Navigation guard: called with (from_path, to_path) before a
+// push/replace/reset lands. Return "" to allow, "!" to block, or
+// another path/URL to redirect there instead (re-validated, at
+// most 8 guard redirects, then blocked). The global guard runs
+// first, then the destination route's guard.
+fn nav_set_guard(nav: &mut Navigator,
+                 guard_fn: fn(&String, &String) -> String) -> Unit {
+    nav.guard_fn = guard_fn;
+    nav.has_guard = true;
+}
+fn nav_clear_guard(nav: &mut Navigator) -> Unit {
+    nav.has_guard = false;
+}
+fn nav_set_route_guard(nav: &mut Navigator, route_name: &String,
+        guard_fn: fn(&String, &String) -> String) -> Unit {
+    var found_at = 0 - 1;
+    var i = 0;
+    while i < nav.route_guard_names.len() {
+        if nav.route_guard_names[i] == route_name {
+            found_at = i;
+        }
+        i = i + 1;
+    }
+    var holder: List<fn(&String, &String) -> String> = [guard_fn];
+    match holder.pop() {
+        Some(f) => {
+            if found_at >= 0 {
+                nav.route_guards[found_at] = f;
+            } else {
+                nav.route_guard_names.push(route_name.slice(
+                    0, route_name.len()));
+                nav.route_guards.push(f);
+            }
+        },
+        None => {
+        },
+    };
+}
+fn nav_clear_route_guard(nav: &mut Navigator,
+                         route_name: &String) -> Bool {
+    var i = 0;
+    while i < nav.route_guard_names.len() {
+        if nav.route_guard_names[i] == route_name {
+            nav.route_guard_names.remove(i);
+            nav.route_guards.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Resolve a navigation destination through route matching,
+// blocked prefixes and guards. found=false means blocked (the
+// caller queues the BLOCKED event); the returned match is the
+// final destination after any guard redirects.
+fn nav_resolve_destination(nav: &Navigator,
+                           url: &String) -> NavMatch {
+    var current_url = url.slice(0, url.len());
+    var hops = 0;
+    while hops <= 8 {
+        let m = nav_match(nav, &current_url);
+        if !m.found || nav_is_blocked(nav, &m.path) {
+            var blocked = nav_match_copy(&m);
+            blocked.found = false;
+            return blocked;
+        }
+        let from_path = nav_current_path(nav);
+        var verdict = "";
+        if nav.has_guard {
+            verdict = nav.guard_fn(&from_path, &m.path);
+        }
+        if verdict.len() == 0 {
+            var i = 0;
+            while i < nav.route_guard_names.len() {
+                if nav.route_guard_names[i] == m.name {
+                    verdict = nav.route_guards[i](
+                        &from_path, &m.path);
+                }
+                i = i + 1;
+            }
+        }
+        if verdict.len() == 0 {
+            return nav_match_copy(&m);
+        }
+        if verdict == "!" {
+            var blocked = nav_match_copy(&m);
+            blocked.found = false;
+            return blocked;
+        }
+        current_url = verdict;
+        hops = hops + 1;
+    }
+    var looped = nav_empty_match(&nav_normalize_path(url));
+    looped.redirect_count = hops;
+    return looped;
 }
 fn nav_match_param(m: &NavMatch, name: &String) -> Option<String> {
     var i = 0;
@@ -623,6 +1466,30 @@ fn nav_current_name(nav: &Navigator) -> String {
     let at = nav.stack_names.len() - 1;
     return nav.stack_names[at].slice(0, nav.stack_names[at].len());
 }
+// Full current URL (path + query + fragment), "" when empty.
+// The stack stores it alongside the path: previously a push of
+// "/users/7?tab=posts" silently dropped the query.
+fn nav_current_url(nav: &Navigator) -> String {
+    if nav.stack_urls.len() == 0 {
+        return "";
+    }
+    let at = nav.stack_urls.len() - 1;
+    return nav.stack_urls[at].slice(0, nav.stack_urls[at].len());
+}
+fn nav_can_go_forward(nav: &Navigator) -> Bool {
+    return nav.forward_paths.len() > 0;
+}
+fn nav_forward_depth(nav: &Navigator) -> Int {
+    return nav.forward_paths.len();
+}
+fn nav_forward_path(nav: &Navigator) -> String {
+    if nav.forward_paths.len() == 0 {
+        return "";
+    }
+    let at = nav.forward_paths.len() - 1;
+    return nav.forward_paths[at].slice(
+        0, nav.forward_paths[at].len());
+}
 // Route names from root to current, for breadcrumbs.
 fn nav_breadcrumb(nav: &Navigator) -> List<String> {
     var out: List<String> = [];
@@ -641,9 +1508,10 @@ fn nav_validate(nav: &Navigator, url: &String) -> NavMatch {
 // BLOCKED event) when no route matches, a guard blocks it, or the
 // depth cap is reached. Pushing the current path again is allowed
 // (it is a new stack entry, like opening the same screen twice).
+// A successful push clears the forward history, like a browser.
 fn nav_push(nav: &mut Navigator, url: &String) -> Bool {
-    let m = nav_match(nav, url);
-    if !m.found || nav_is_blocked(nav, &m.path)
+    let m = nav_resolve_destination(nav, url);
+    if !m.found
         || (nav.max_depth > 0
             && nav.stack_paths.len() >= nav.max_depth) {
         nav_emit(nav, NAV_EVENT_BLOCKED, &m.path);
@@ -651,37 +1519,117 @@ fn nav_push(nav: &mut Navigator, url: &String) -> Bool {
     }
     nav.stack_paths.push(m.path.slice(0, m.path.len()));
     nav.stack_names.push(m.name.slice(0, m.name.len()));
+    nav.stack_urls.push(m.url.slice(0, m.url.len()));
+    nav.forward_paths.clear();
+    nav.forward_names.clear();
+    nav.forward_urls.clear();
     nav_emit(nav, NAV_EVENT_PUSH, &m.path);
     return true;
 }
 // Replace the top entry (or push when the stack is empty).
+// Forward history is kept, like history.replaceState.
 fn nav_replace(nav: &mut Navigator, url: &String) -> Bool {
-    let m = nav_match(nav, url);
-    if !m.found || nav_is_blocked(nav, &m.path) {
+    let m = nav_resolve_destination(nav, url);
+    if !m.found {
         nav_emit(nav, NAV_EVENT_BLOCKED, &m.path);
         return false;
     }
     if nav.stack_paths.len() == 0 {
         nav.stack_paths.push(m.path.slice(0, m.path.len()));
         nav.stack_names.push(m.name.slice(0, m.name.len()));
+        nav.stack_urls.push(m.url.slice(0, m.url.len()));
     } else {
         let top = nav.stack_paths.len() - 1;
         nav.stack_paths[top] = m.path.slice(0, m.path.len());
         nav.stack_names[top] = m.name.slice(0, m.name.len());
+        nav.stack_urls[top] = m.url.slice(0, m.url.len());
     }
     nav_emit(nav, NAV_EVENT_REPLACE, &m.path);
     return true;
 }
 // Pop the top entry, returning its path. The root entry is kept:
-// popping a single-entry (or empty) stack returns None.
+// popping a single-entry (or empty) stack returns None. The
+// popped entry moves to the forward history (nav_forward).
 fn nav_pop(nav: &mut Navigator) -> Option<String> {
     if nav.stack_paths.len() <= 1 {
         return Option::None;
     }
     let popped = nav.stack_paths.pop();
-    nav.stack_names.pop();
-    nav_emit(nav, NAV_EVENT_POP, &nav_current_path(nav));
-    return popped;
+    match nav.stack_names.pop() {
+        Some(n) => {
+            nav.forward_names.push(n);
+        },
+        None => {
+        },
+    };
+    match nav.stack_urls.pop() {
+        Some(u) => {
+            nav.forward_urls.push(u);
+        },
+        None => {
+        },
+    };
+    match popped {
+        Some(path) => {
+            nav.forward_paths.push(path.slice(0, path.len()));
+            nav_emit(nav, NAV_EVENT_POP, &nav_current_path(nav));
+            return Option::Some(path);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+// Browser-style back/forward over the same stacks.
+fn nav_back(nav: &mut Navigator) -> Option<String> {
+    return nav_pop(nav);
+}
+fn nav_forward(nav: &mut Navigator) -> Option<String> {
+    if nav.forward_paths.len() == 0 {
+        return Option::None;
+    }
+    let path = nav.forward_paths.pop();
+    match nav.forward_names.pop() {
+        Some(n) => {
+            nav.stack_names.push(n);
+        },
+        None => {
+        },
+    };
+    match nav.forward_urls.pop() {
+        Some(u) => {
+            nav.stack_urls.push(u);
+        },
+        None => {
+        },
+    };
+    match path {
+        Some(p) => {
+            nav.stack_paths.push(p.slice(0, p.len()));
+            nav_emit(nav, NAV_EVENT_FORWARD, &p);
+            return Option::Some(p);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+// Move delta entries (negative = back, positive = forward),
+// clamped to what exists. Returns the signed number moved.
+fn nav_go(nav: &mut Navigator, delta: Int) -> Int {
+    var moved = 0;
+    if delta < 0 {
+        while moved > delta && nav_can_go_back(nav) {
+            nav_pop(nav);
+            moved = moved - 1;
+        }
+    } else {
+        while moved < delta && nav_can_go_forward(nav) {
+            nav_forward(nav);
+            moved = moved + 1;
+        }
+    }
+    return moved;
 }
 // Pop until the named route is current (or the root is reached).
 // Returns how many entries were popped; 0 when already there or
@@ -702,8 +1650,27 @@ fn nav_pop_to(nav: &mut Navigator, name: &String) -> Int {
     }
     var popped = 0;
     while nav.stack_paths.len() - 1 > target {
-        nav.stack_paths.pop();
-        nav.stack_names.pop();
+        match nav.stack_paths.pop() {
+            Some(p) => {
+                nav.forward_paths.push(p);
+            },
+            None => {
+            },
+        };
+        match nav.stack_names.pop() {
+            Some(n) => {
+                nav.forward_names.push(n);
+            },
+            None => {
+            },
+        };
+        match nav.stack_urls.pop() {
+            Some(u) => {
+                nav.forward_urls.push(u);
+            },
+            None => {
+            },
+        };
         popped = popped + 1;
     }
     if popped > 0 {
@@ -712,26 +1679,49 @@ fn nav_pop_to(nav: &mut Navigator, name: &String) -> Int {
     return popped;
 }
 // Clear the stack and start again at url (login/logout flows).
+// Forward history is cleared too.
 fn nav_reset(nav: &mut Navigator, url: &String) -> Bool {
-    let m = nav_match(nav, url);
-    if !m.found || nav_is_blocked(nav, &m.path) {
+    let m = nav_resolve_destination(nav, url);
+    if !m.found {
         nav_emit(nav, NAV_EVENT_BLOCKED, &m.path);
         return false;
     }
     nav.stack_paths.clear();
     nav.stack_names.clear();
+    nav.stack_urls.clear();
+    nav.forward_paths.clear();
+    nav.forward_names.clear();
+    nav.forward_urls.clear();
     nav.stack_paths.push(m.path.slice(0, m.path.len()));
     nav.stack_names.push(m.name.slice(0, m.name.len()));
+    nav.stack_urls.push(m.url.slice(0, m.url.len()));
     nav_emit(nav, NAV_EVENT_RESET, &m.path);
     return true;
 }
 
 // ---- deep links ----
 
-// Parse "scheme://host/path?query#fragment". Also accepts
-// "scheme:///path" (empty host) and plain "/path" (empty scheme
-// and host). valid is false when a "://" is present but the scheme
-// is empty/invalid, or the input is empty.
+fn nav_lowercase(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            pieces.push(byte_string(b + 32));
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+// Parse "scheme://[userinfo@]host[:port]/path?query#fragment".
+// Also accepts "scheme:///path" (empty host) and plain "/path"
+// (empty scheme and host). Scheme and host are lowercased; port
+// is -1 when absent and must be 0..65535 when present; an IPv6
+// host keeps its brackets. valid is false when a "://" is present
+// but the scheme is empty/invalid, the port is malformed, or the
+// input is empty.
 fn nav_parse_deep_link(url: &String) -> NavDeepLink {
     var link = NavDeepLink {
         valid: false,
@@ -739,7 +1729,9 @@ fn nav_parse_deep_link(url: &String) -> NavDeepLink {
         host: "",
         path: "/",
         query: "",
-        fragment: ""
+        fragment: "",
+        port: 0 - 1,
+        userinfo: ""
     };
     if url.len() > 0 {
         var rest = url.slice(0, url.len());
@@ -773,24 +1765,150 @@ fn nav_parse_deep_link(url: &String) -> NavDeepLink {
             }
         }
         if scheme_ok && scheme_at > 0 {
-            link.scheme = rest.slice(0, scheme_at);
+            link.scheme = nav_lowercase(
+                &rest.slice(0, scheme_at));
             let after = rest.slice(scheme_at + 3, rest.len());
             let slash_at = nav_index_of(&after, &"/");
+            var authority = "";
             if slash_at >= 0 {
-                link.host = after.slice(0, slash_at);
+                authority = after.slice(0, slash_at);
                 link.path = nav_normalize_path(
                     &after.slice(slash_at, after.len()));
             } else {
-                link.host = after.slice(0, after.len());
+                authority = after.slice(0, after.len());
                 link.path = "/";
             }
-            link.valid = true;
+            // userinfo@hostport (last '@' wins, per RFC 3986).
+            var hostport = authority.slice(0, authority.len());
+            var at = 0 - 1;
+            var ai = 0;
+            while ai < authority.len() {
+                if authority.byte_at(ai) == 64 {
+                    at = ai;
+                }
+                ai = ai + 1;
+            }
+            if at >= 0 {
+                link.userinfo = authority.slice(0, at);
+                hostport = authority.slice(at + 1,
+                                           authority.len());
+            }
+            var port_ok = true;
+            if hostport.len() > 0 && hostport.byte_at(0) == 91 {
+                // [IPv6] or [IPv6]:port
+                let close = nav_index_of(&hostport, &"]");
+                if close < 0 {
+                    port_ok = false;
+                } else {
+                    link.host = nav_lowercase(
+                        &hostport.slice(0, close + 1));
+                    if close + 1 < hostport.len() {
+                        if hostport.byte_at(close + 1) != 58 {
+                            port_ok = false;
+                        } else {
+                            let parsed = nav_parse_port(
+                                &hostport.slice(close + 2,
+                                                hostport.len()));
+                            if parsed < 0 {
+                                port_ok = false;
+                            } else {
+                                link.port = parsed;
+                            }
+                        }
+                    }
+                }
+            } else {
+                var colon = 0 - 1;
+                var ci = 0;
+                while ci < hostport.len() {
+                    if hostport.byte_at(ci) == 58 {
+                        colon = ci;
+                    }
+                    ci = ci + 1;
+                }
+                if colon >= 0 {
+                    link.host = nav_lowercase(
+                        &hostport.slice(0, colon));
+                    let parsed = nav_parse_port(
+                        &hostport.slice(colon + 1,
+                                        hostport.len()));
+                    if parsed < 0 {
+                        port_ok = false;
+                    } else {
+                        link.port = parsed;
+                    }
+                } else {
+                    link.host = nav_lowercase(&hostport);
+                }
+            }
+            link.valid = port_ok;
         } else if scheme_ok {
             link.path = nav_normalize_path(&rest);
             link.valid = true;
         }
     }
     return link;
+}
+fn nav_parse_port(text: &String) -> Int {
+    if text.len() == 0 || text.len() > 5 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    if value > 65535 {
+        return 0 - 1;
+    }
+    return value;
+}
+fn nav_default_port(scheme: &String) -> Int {
+    if scheme == "http" || scheme == "ws" {
+        return 80;
+    }
+    if scheme == "https" || scheme == "wss" {
+        return 443;
+    }
+    if scheme == "ftp" {
+        return 21;
+    }
+    return 0 - 1;
+}
+// Canonical rebuild of a parsed deep link: default ports omitted,
+// userinfo preserved, path already canonical.
+fn nav_deep_link_url(link: &NavDeepLink) -> String {
+    var pieces: List<String> = [];
+    if link.scheme.len() > 0 {
+        pieces.push(link.scheme.slice(0, link.scheme.len()));
+        pieces.push("://");
+        if link.userinfo.len() > 0 {
+            pieces.push(link.userinfo.slice(
+                0, link.userinfo.len()));
+            pieces.push("@");
+        }
+        pieces.push(link.host.slice(0, link.host.len()));
+        if link.port >= 0
+            && link.port != nav_default_port(&link.scheme) {
+            pieces.push(":");
+            pieces.push(nav_int_to_string(link.port));
+        }
+    }
+    pieces.push(link.path.slice(0, link.path.len()));
+    if link.query.len() > 0 {
+        pieces.push("?");
+        pieces.push(link.query.slice(0, link.query.len()));
+    }
+    if link.fragment.len() > 0 {
+        pieces.push("#");
+        pieces.push(link.fragment.slice(0, link.fragment.len()));
+    }
+    return nav_join_pieces(pieces);
 }
 // Match a deep link against the route table (path + query +
 // fragment). The scheme/host are the platform's business; routing
@@ -917,9 +2035,10 @@ fn nav_tabs_depth(tabs: &NavTabs, index: Int) -> Int {
 // one string with length-prefixed entries, so paths containing
 // any separator round-trip exactly.
 // Build a path from a route pattern: ":name" segments take the
-// matching value (URL-encoded), a trailing "*" takes the value
-// named "wildcard" (slashes kept). Returns "" when a required
-// param is missing.
+// matching value (URL-encoded), a trailing "*"/"*name" takes the
+// value named "wildcard" or the wildcard's name (slashes kept).
+// Returns "" when a required param is missing or a value violates
+// its constraint; a missing optional param omits its segment.
 fn nav_build_path(pattern: &String, names: &List<String>,
                   values: &List<String>) -> String {
     let segments = nav_split_path(pattern);
@@ -927,8 +2046,9 @@ fn nav_build_path(pattern: &String, names: &List<String>,
     var i = 0;
     while i < segments.len() {
         let seg = &segments[i];
-        if seg.len() > 1 && seg.byte_at(0) == 58 {
-            let want = seg.slice(1, seg.len());
+        let kind = nav_segment_kind(seg);
+        if kind == 1 {
+            let want = nav_param_name(seg);
             var found = "";
             var have = false;
             var j = 0;
@@ -940,15 +2060,25 @@ fn nav_build_path(pattern: &String, names: &List<String>,
                 j = j + 1;
             }
             if !have {
+                if nav_param_optional(seg) {
+                    i = i + 1;
+                    continue;
+                }
+                return "";
+            }
+            let constraint = nav_param_constraint(seg);
+            if constraint.len() > 0
+                && !nav_constraint_match(&constraint, &found) {
                 return "";
             }
             pieces.push("/");
             pieces.push(nav_url_encode(&found, false));
-        } else if seg == "*" {
+        } else if kind == 0 {
+            let want = nav_param_name(seg);
             var found = "";
             var j = 0;
             while j < names.len() && j < values.len() {
-                if names[j] == "wildcard" {
+                if names[j] == want || names[j] == "wildcard" {
                     found = values[j].slice(0, values[j].len());
                 }
                 j = j + 1;
@@ -959,7 +2089,7 @@ fn nav_build_path(pattern: &String, names: &List<String>,
             }
         } else {
             pieces.push("/");
-            pieces.push(seg.slice(0, seg.len()));
+            pieces.push(nav_canonical_segment(seg));
         }
         i = i + 1;
     }
@@ -1010,21 +2140,39 @@ fn nav_int_to_string(n: Int) -> String {
     }
     return nav_join_pieces(pieces);
 }
-// Serialise the back stack: "NAV1" then per entry
-// <path_len>:<path><name_len>:<name>. Lengths are byte counts.
+// Serialise the back stack plus forward history: "NAV2" then per
+// entry <path_len>:<path><name_len>:<name><url_len>:<url>, then
+// "|" and the forward entries in the same form. Lengths are byte
+// counts, so any separator inside a path round-trips exactly.
+// Restore also accepts the older NAV1 form (path+name only).
+fn nav_snapshot_entry(pieces: &mut List<String>, path: &String,
+                      name: &String, url: &String) -> Unit {
+    pieces.push(nav_int_to_string(path.len()));
+    pieces.push(":");
+    pieces.push(path.slice(0, path.len()));
+    pieces.push(nav_int_to_string(name.len()));
+    pieces.push(":");
+    pieces.push(name.slice(0, name.len()));
+    pieces.push(nav_int_to_string(url.len()));
+    pieces.push(":");
+    pieces.push(url.slice(0, url.len()));
+}
 fn nav_stack_snapshot(nav: &Navigator) -> String {
-    var pieces: List<String> = ["NAV1"];
+    var pieces: List<String> = ["NAV2"];
     var i = 0;
     while i < nav.stack_paths.len() {
-        pieces.push(nav_int_to_string(nav.stack_paths[i].len()));
-        pieces.push(":");
-        pieces.push(nav.stack_paths[i].slice(
-            0, nav.stack_paths[i].len()));
-        pieces.push(nav_int_to_string(nav.stack_names[i].len()));
-        pieces.push(":");
-        pieces.push(nav.stack_names[i].slice(
-            0, nav.stack_names[i].len()));
+        nav_snapshot_entry(&mut pieces, &nav.stack_paths[i],
+                           &nav.stack_names[i],
+                           &nav.stack_urls[i]);
         i = i + 1;
+    }
+    pieces.push("|");
+    var j = 0;
+    while j < nav.forward_paths.len() {
+        nav_snapshot_entry(&mut pieces, &nav.forward_paths[j],
+                           &nav.forward_names[j],
+                           &nav.forward_urls[j]);
+        j = j + 1;
     }
     return nav_join_pieces(pieces);
 }
@@ -1045,19 +2193,38 @@ fn nav_read_length(s: &String, at: Int) -> (Int, Int) {
     }
     return (value, i + 1);
 }
-// Restore a snapshot into nav (replacing its stack, emitting
-// NAV_EVENT_RESET). Malformed input returns false and leaves the
-// stack untouched; entries are trusted as stored (they were
-// validated when first pushed), so no route re-matching happens.
+// Restore a snapshot into nav (replacing its stack and forward
+// history, emitting NAV_EVENT_RESET). Malformed input returns
+// false and leaves the stack untouched; entries are trusted as
+// stored (they were validated when first pushed), so no route
+// re-matching happens. NAV1 snapshots restore with url = path and
+// empty forward history.
 fn nav_stack_restore(nav: &mut Navigator,
                      snapshot: &String) -> Bool {
-    if snapshot.len() < 4 || snapshot.slice(0, 4) != "NAV1" {
+    if snapshot.len() < 4 {
+        return false;
+    }
+    let version = snapshot.slice(0, 4);
+    if version != "NAV1" && version != "NAV2" {
         return false;
     }
     var paths: List<String> = [];
     var names: List<String> = [];
+    var urls: List<String> = [];
+    var fwd_paths: List<String> = [];
+    var fwd_names: List<String> = [];
+    var fwd_urls: List<String> = [];
     var at = 4;
+    var in_forward = false;
     while at < snapshot.len() {
+        if version == "NAV2" && snapshot.byte_at(at) == 124 {
+            if in_forward {
+                return false;
+            }
+            in_forward = true;
+            at = at + 1;
+            continue;
+        }
         let (path_len, after_path_len) =
             nav_read_length(snapshot, at);
         if path_len < 0
@@ -1074,9 +2241,29 @@ fn nav_stack_restore(nav: &mut Navigator,
         }
         let name = snapshot.slice(after_name_len,
                                   after_name_len + name_len);
-        paths.push(path);
-        names.push(name);
-        at = after_name_len + name_len;
+        var url = path.slice(0, path.len());
+        var next_at = after_name_len + name_len;
+        if version == "NAV2" {
+            let (url_len, after_url_len) =
+                nav_read_length(snapshot, next_at);
+            if url_len < 0
+                || after_url_len + url_len > snapshot.len() {
+                return false;
+            }
+            url = snapshot.slice(after_url_len,
+                                 after_url_len + url_len);
+            next_at = after_url_len + url_len;
+        }
+        if in_forward {
+            fwd_paths.push(path);
+            fwd_names.push(name);
+            fwd_urls.push(url);
+        } else {
+            paths.push(path);
+            names.push(name);
+            urls.push(url);
+        }
+        at = next_at;
     }
     let top = if paths.len() > 0 {
         paths[paths.len() - 1].slice(0, paths[paths.len() - 1].len())
@@ -1085,6 +2272,505 @@ fn nav_stack_restore(nav: &mut Navigator,
     };
     nav.stack_paths = paths;
     nav.stack_names = names;
+    nav.stack_urls = urls;
+    nav.forward_paths = fwd_paths;
+    nav.forward_names = fwd_names;
+    nav.forward_urls = fwd_urls;
     nav_emit(nav, NAV_EVENT_RESET, &top);
     return true;
+}
+
+// --- Wave 6: query multi-values, strict coding, RFC 3986
+// --- relative resolution, route table tools, tab reselect ---
+
+// All values for a repeated query key, in order (?a=1&a=2).
+fn nav_match_query_all(m: &NavMatch, name: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < m.query_names.len() {
+        if m.query_names[i] == name {
+            out.push(m.query_values[i].slice(
+                0, m.query_values[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn nav_match_query_has(m: &NavMatch, name: &String) -> Bool {
+    var i = 0;
+    while i < m.query_names.len() {
+        if m.query_names[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn nav_match_query_count(m: &NavMatch, name: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < m.query_names.len() {
+        if m.query_names[i] == name {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+struct NavQuery {
+    names: List<String>,
+    values: List<String>
+}
+// Parse a query string (without '?') into ordered pairs; '+'
+// decodes to space, a bare key gets "".
+fn nav_parse_query(query: &String) -> NavQuery {
+    var out = NavQuery { names: [], values: [] };
+    let pairs = if query.len() == 0 {
+        var none: List<String> = [];
+        none
+    } else {
+        nav_split(query, &"&")
+    };
+    var i = 0;
+    while i < pairs.len() {
+        if pairs[i].len() > 0 {
+            let eq = nav_index_of(&pairs[i], &"=");
+            if eq >= 0 {
+                out.names.push(nav_url_decode(
+                    &pairs[i].slice(0, eq), true));
+                out.values.push(nav_url_decode(
+                    &pairs[i].slice(eq + 1, pairs[i].len()), true));
+            } else {
+                out.names.push(nav_url_decode(&pairs[i], true));
+                out.values.push("");
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Serialise pairs; space becomes '+' when plus_for_space, else
+// %20. Inverse of nav_parse_query.
+fn nav_query_string(names: &List<String>, values: &List<String>,
+                    plus_for_space: Bool) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < names.len() && i < values.len() {
+        if i > 0 {
+            pieces.push("&");
+        }
+        pieces.push(nav_query_encode(&names[i], plus_for_space));
+        pieces.push("=");
+        pieces.push(nav_query_encode(&values[i], plus_for_space));
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+fn nav_query_encode(s: &String, plus_for_space: Bool) -> String {
+    let encoded = nav_url_encode(s, false);
+    if !plus_for_space {
+        return encoded.slice(0, encoded.len());
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < encoded.len() {
+        if i + 2 < encoded.len()
+            && encoded.slice(i, i + 3) == "%20" {
+            pieces.push("+");
+            i = i + 3;
+        } else {
+            pieces.push(encoded.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return nav_join_pieces(pieces);
+}
+// encodeURIComponent parity: everything except
+// A-Za-z0-9-_.!~*'() is percent-encoded.
+fn nav_encode_component(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let keep = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95
+            || b == 46 || b == 33 || b == 126 || b == 42
+            || b == 39 || b == 40 || b == 41;
+        if keep {
+            pieces.push(s.slice(i, i + 1));
+        } else {
+            var esc = "%";
+            esc += hex.slice(b / 16, b / 16 + 1);
+            esc += hex.slice(b % 16, b % 16 + 1);
+            pieces.push(esc);
+        }
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+// Strict percent-decoding: invalid escapes and invalid UTF-8
+// (truncated, overlong, surrogates, above U+10FFFF) return None
+// instead of the lenient decoder's literal passthrough.
+fn nav_url_decode_strict(s: &String,
+                         plus_as_space: Bool) -> Option<String> {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 {
+            if i + 2 >= s.len() {
+                return Option::None;
+            }
+            let hi = nav_hex_value(s.byte_at(i + 1));
+            let lo = nav_hex_value(s.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return Option::None;
+            }
+            bytes.push(hi * 16 + lo);
+            i = i + 3;
+        } else if b == 43 && plus_as_space {
+            bytes.push(32);
+            i = i + 1;
+        } else {
+            bytes.push(b);
+            i = i + 1;
+        }
+    }
+    if !nav_utf8_valid(&bytes) {
+        return Option::None;
+    }
+    var pieces: List<String> = [];
+    var j = 0;
+    while j < bytes.len() {
+        pieces.push(byte_string(bytes[j]));
+        j = j + 1;
+    }
+    return Option::Some(nav_join_pieces(pieces));
+}
+fn nav_utf8_valid(bytes: &List<Int>) -> Bool {
+    var i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 128 {
+            i = i + 1;
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= bytes.len()
+                || !nav_utf8_cont(bytes[i + 1]) {
+                return false;
+            }
+            i = i + 2;
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= bytes.len()
+                || !nav_utf8_cont(bytes[i + 1])
+                || !nav_utf8_cont(bytes[i + 2]) {
+                return false;
+            }
+            // Overlong and UTF-16 surrogates.
+            if b == 224 && bytes[i + 1] < 160 {
+                return false;
+            }
+            if b == 237 && bytes[i + 1] > 159 {
+                return false;
+            }
+            i = i + 3;
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= bytes.len()
+                || !nav_utf8_cont(bytes[i + 1])
+                || !nav_utf8_cont(bytes[i + 2])
+                || !nav_utf8_cont(bytes[i + 3]) {
+                return false;
+            }
+            if b == 240 && bytes[i + 1] < 144 {
+                return false;
+            }
+            if b == 244 && bytes[i + 1] > 143 {
+                return false;
+            }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+fn nav_utf8_cont(b: Int) -> Bool {
+    return b >= 128 && b <= 191;
+}
+// Route table tools.
+fn nav_route_names(nav: &Navigator) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < nav.routes.len() {
+        out.push(nav.routes[i].name.slice(
+            0, nav.routes[i].name.len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn nav_has_route(nav: &Navigator, name: &String) -> Bool {
+    var i = 0;
+    while i < nav.routes.len() {
+        if nav.routes[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn nav_remove_route(nav: &mut Navigator,
+                    pattern: &String) -> Bool {
+    let canonical = nav_canonical_pattern(pattern);
+    var i = 0;
+    while i < nav.routes.len() {
+        if nav.routes[i].pattern == canonical {
+            nav.routes.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Tab reselect (iOS/Android convention): tapping the selected tab
+// pops its stack to the root; tapping another tab selects it.
+// Returns true when a pop-to-root happened.
+fn nav_tabs_reselect(tabs: &mut NavTabs, index: Int) -> Bool {
+    if index < 0 || index >= tabs.names.len() {
+        return false;
+    }
+    if tabs.selected != index {
+        tabs.selected = index;
+        return false;
+    }
+    if tabs.stacks[index].len() <= 1 {
+        return false;
+    }
+    while tabs.stacks[index].len() > 1 {
+        tabs.stacks[index].pop();
+    }
+    return true;
+}
+fn nav_tabs_clear(tabs: &mut NavTabs, index: Int) -> Bool {
+    if index < 0 || index >= tabs.names.len() {
+        return false;
+    }
+    tabs.stacks[index].clear();
+    return true;
+}
+
+// ---- RFC 3986 relative resolution (section 5.2, strict) ----
+struct NavUri {
+    scheme: String,
+    authority: String,
+    has_authority: Bool,
+    path: String,
+    query: String,
+    has_query: Bool,
+    fragment: String,
+    has_fragment: Bool
+}
+fn nav_uri_parse(uri: &String) -> NavUri {
+    var out = NavUri {
+        scheme: "", authority: "", has_authority: false,
+        path: "", query: "", has_query: false,
+        fragment: "", has_fragment: false
+    };
+    var rest = uri.slice(0, uri.len());
+    let hash_at = nav_index_of(&rest, &"#");
+    if hash_at >= 0 {
+        out.fragment = rest.slice(hash_at + 1, rest.len());
+        out.has_fragment = true;
+        rest = rest.slice(0, hash_at);
+    }
+    // Scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+    var i = 0;
+    var scheme_end = 0 - 1;
+    if rest.len() > 0
+        && ((rest.byte_at(0) >= 65 && rest.byte_at(0) <= 90)
+            || (rest.byte_at(0) >= 97
+                && rest.byte_at(0) <= 122)) {
+        i = 1;
+        while i < rest.len() {
+            let b = rest.byte_at(i);
+            if b == 58 {
+                scheme_end = i;
+                i = rest.len();
+            } else if (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 43 || b == 45
+                || b == 46 {
+                i = i + 1;
+            } else {
+                i = rest.len();
+            }
+        }
+    }
+    if scheme_end > 0 {
+        out.scheme = rest.slice(0, scheme_end);
+        rest = rest.slice(scheme_end + 1, rest.len());
+    }
+    if rest.len() >= 2 && rest.slice(0, 2) == "//" {
+        out.has_authority = true;
+        var end = 2;
+        while end < rest.len() && rest.byte_at(end) != 47
+            && rest.byte_at(end) != 63 {
+            end = end + 1;
+        }
+        out.authority = rest.slice(2, end);
+        rest = rest.slice(end, rest.len());
+    }
+    let q_at = nav_index_of(&rest, &"?");
+    if q_at >= 0 {
+        out.path = rest.slice(0, q_at);
+        out.query = rest.slice(q_at + 1, rest.len());
+        out.has_query = true;
+    } else {
+        out.path = rest.slice(0, rest.len());
+    }
+    return out;
+}
+fn nav_remove_last_segment(path: &String) -> String {
+    var last_slash = 0 - 1;
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last_slash = i;
+        }
+        i = i + 1;
+    }
+    if last_slash <= 0 {
+        return "";
+    }
+    return path.slice(0, last_slash);
+}
+// RFC 3986 section 5.2.4, verbatim algorithm. Unlike
+// nav_normalize_path this preserves trailing slashes and empty
+// segments, because resolution must not rewrite the reference.
+fn nav_remove_dot_segments(path: &String) -> String {
+    var input = path.slice(0, path.len());
+    var output = "";
+    while input.len() > 0 {
+        if nav_starts_with(&input, &"../") {
+            input = input.slice(3, input.len());
+        } else if nav_starts_with(&input, &"./") {
+            input = input.slice(2, input.len());
+        } else if nav_starts_with(&input, &"/./") {
+            input = "/" + input.slice(3, input.len());
+        } else if input == "/." {
+            input = "/";
+        } else if nav_starts_with(&input, &"/../") {
+            input = "/" + input.slice(4, input.len());
+            output = nav_remove_last_segment(&output);
+        } else if input == "/.." {
+            input = "/";
+            output = nav_remove_last_segment(&output);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            // Move the first segment (with its leading slash).
+            var end = 0;
+            if input.byte_at(0) == 47 {
+                end = 1;
+            }
+            while end < input.len()
+                && input.byte_at(end) != 47 {
+                end = end + 1;
+            }
+            output += input.slice(0, end);
+            input = input.slice(end, input.len());
+        }
+    }
+    return output;
+}
+fn nav_merge_paths(base: &NavUri, ref_path: &String) -> String {
+    if base.has_authority && base.path.len() == 0 {
+        return "/" + ref_path.slice(0, ref_path.len());
+    }
+    var last_slash = 0 - 1;
+    var i = 0;
+    while i < base.path.len() {
+        if base.path.byte_at(i) == 47 {
+            last_slash = i;
+        }
+        i = i + 1;
+    }
+    if last_slash < 0 {
+        return ref_path.slice(0, ref_path.len());
+    }
+    return base.path.slice(0, last_slash + 1)
+        + ref_path.slice(0, ref_path.len());
+}
+// Resolve reference against base, RFC 3986 section 5.2.2 strict:
+// a reference with its own scheme is used as-is (so "http:g"
+// stays "http:g", unlike urllib's non-strict urljoin).
+fn nav_resolve_url(base: &String, ref: &String) -> String {
+    let b = nav_uri_parse(base);
+    let r = nav_uri_parse(ref);
+    var t = NavUri {
+        scheme: "", authority: "", has_authority: false,
+        path: "", query: "", has_query: false,
+        fragment: r.fragment.slice(0, r.fragment.len()),
+        has_fragment: r.has_fragment
+    };
+    if r.scheme.len() > 0 {
+        t.scheme = r.scheme.slice(0, r.scheme.len());
+        t.authority = r.authority.slice(0, r.authority.len());
+        t.has_authority = r.has_authority;
+        t.path = nav_remove_dot_segments(&r.path);
+        t.query = r.query.slice(0, r.query.len());
+        t.has_query = r.has_query;
+    } else {
+        t.scheme = b.scheme.slice(0, b.scheme.len());
+        if r.has_authority {
+            t.authority = r.authority.slice(0, r.authority.len());
+            t.has_authority = true;
+            t.path = nav_remove_dot_segments(&r.path);
+            t.query = r.query.slice(0, r.query.len());
+            t.has_query = r.has_query;
+        } else {
+            t.authority = b.authority.slice(0, b.authority.len());
+            t.has_authority = b.has_authority;
+            if r.path.len() == 0 {
+                t.path = b.path.slice(0, b.path.len());
+                if r.has_query {
+                    t.query = r.query.slice(0, r.query.len());
+                    t.has_query = true;
+                } else {
+                    t.query = b.query.slice(0, b.query.len());
+                    t.has_query = b.has_query;
+                }
+            } else {
+                if r.path.byte_at(0) == 47 {
+                    t.path = nav_remove_dot_segments(&r.path);
+                } else {
+                    t.path = nav_remove_dot_segments(
+                        &nav_merge_paths(&b, &r.path));
+                }
+                t.query = r.query.slice(0, r.query.len());
+                t.has_query = r.has_query;
+            }
+        }
+    }
+    var pieces: List<String> = [];
+    if t.scheme.len() > 0 {
+        pieces.push(t.scheme.slice(0, t.scheme.len()));
+        pieces.push(":");
+    }
+    if t.has_authority {
+        pieces.push("//");
+        pieces.push(t.authority.slice(0, t.authority.len()));
+        if t.path.len() == 0 {
+            pieces.push("/");
+        }
+    }
+    pieces.push(t.path.slice(0, t.path.len()));
+    if t.has_query {
+        pieces.push("?");
+        pieces.push(t.query.slice(0, t.query.len()));
+    }
+    if t.has_fragment {
+        pieces.push("#");
+        pieces.push(t.fragment.slice(0, t.fragment.len()));
+    }
+    return nav_join_pieces(pieces);
 }

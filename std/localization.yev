@@ -21,6 +21,9 @@
 // wrapping so embedded opposite-direction text does not scramble
 // surrounding punctuation, bracket mirroring, and a run-level
 // visual order good enough for labels like "السعر 50 دولار".
+// Wave 5 (docs/WAVE5_ENGINES.md): BCP-47, CLDR plurals for
+// 67 languages, locale number/currency/compact formats,
+// parsing, negotiation, ICU MessageFormat, dates.
 
 const LOC_DIR_LTR: Int = 0;
 const LOC_DIR_RTL: Int = 1;
@@ -364,16 +367,126 @@ fn loc_language_of(locale: &String) -> String {
     }
     return loc_lower(locale);
 }
-fn loc_region_of(locale: &String) -> String {
+// Subtags of a BCP-47-ish tag, split on '-' or '_':
+// "zh-Hans-CN" -> ["zh", "Hans", "CN"] (case preserved).
+fn loc_subtags(locale: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
     var i = 0;
-    while i < locale.len() {
-        let b = locale.byte_at(i);
-        if b == 45 || b == 95 {
-            return loc_upper(&locale.slice(i + 1, locale.len()));
+    while i <= locale.len() {
+        if i == locale.len() || locale.byte_at(i) == 45
+            || locale.byte_at(i) == 95 {
+            if i > start {
+                out.push(locale.slice(start, i));
+            }
+            start = i + 1;
         }
         i = i + 1;
     }
+    return out;
+}
+fn loc_is_alpha(s: &String) -> Bool {
+    if s.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn loc_is_digit_str(s: &String) -> Bool {
+    if s.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Script subtag (4 letters, titlecase in canonical form):
+// "zh-Hans-CN" -> "Hans", "ar-EG" -> "".
+fn loc_script_of(locale: &String) -> String {
+    let tags = loc_subtags(locale);
+    if tags.len() >= 2 && tags[1].len() == 4
+        && loc_is_alpha(&tags[1]) {
+        return loc_title(&tags[1]);
+    }
     return "";
+}
+fn loc_title(s: &String) -> String {
+    if s.len() == 0 {
+        return "";
+    }
+    var out = loc_upper(&s.slice(0, 1));
+    out += loc_lower(&s.slice(1, s.len()));
+    return out;
+}
+// Region subtag (2 letters or 3 digits, after any script):
+// "zh-Hans-CN" -> "CN", "es-419" -> "419", "ar" -> "".
+fn loc_region_of(locale: &String) -> String {
+    let tags = loc_subtags(locale);
+    var i = 1;
+    if tags.len() >= 2 && tags[1].len() == 4
+        && loc_is_alpha(&tags[1]) {
+        i = 2;
+    }
+    if i < tags.len()
+        && ((tags[i].len() == 2 && loc_is_alpha(&tags[i]))
+            || (tags[i].len() == 3
+                && loc_is_digit_str(&tags[i]))) {
+        return loc_upper(&tags[i]);
+    }
+    return "";
+}
+// Structural BCP-47 validation: language 2-8 letters, optional
+// script, optional region, then variants/extensions of 1-8
+// alphanumerics. Not a registry check (unknown languages pass).
+fn loc_is_valid_tag(locale: &String) -> Bool {
+    let tags = loc_subtags(locale);
+    if tags.len() == 0 {
+        return false;
+    }
+    if tags[0].len() < 2 || tags[0].len() > 8
+        || !loc_is_alpha(&tags[0]) {
+        return false;
+    }
+    var i = 1;
+    if i < tags.len() && tags[i].len() == 4
+        && loc_is_alpha(&tags[i]) {
+        i = i + 1;
+    }
+    if i < tags.len()
+        && ((tags[i].len() == 2 && loc_is_alpha(&tags[i]))
+            || (tags[i].len() == 3
+                && loc_is_digit_str(&tags[i]))) {
+        i = i + 1;
+    }
+    while i < tags.len() {
+        if tags[i].len() > 8 {
+            return false;
+        }
+        var j = 0;
+        while j < tags[i].len() {
+            let b = tags[i].byte_at(j);
+            if !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122)
+                && !(b >= 48 && b <= 57) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
 }
 fn loc_lower(s: &String) -> String {
     var pieces: List<String> = [];
@@ -415,24 +528,62 @@ fn loc_direction(locale: &String) -> Int {
     }
     return LOC_DIR_LTR;
 }
-// Fallback chain for a locale: [full, language, default, default
-// language], deduplicated, most specific first.
+// Fallback chain for a locale: the tag with subtags stripped
+// one at a time (zh-Hans-CN -> zh-Hans -> zh), then the default
+// locale the same way, deduplicated, most specific first.
 fn loc_fallback_chain(locale: &String,
                       default_locale: &String) -> List<String> {
     var chain: List<String> = [];
-    loc_chain_push(&mut chain, &loc_normalize_tag(locale));
-    loc_chain_push(&mut chain, &loc_language_of(locale));
-    loc_chain_push(&mut chain, &loc_normalize_tag(default_locale));
-    loc_chain_push(&mut chain, &loc_language_of(default_locale));
+    loc_chain_strip(&mut chain, locale);
+    loc_chain_strip(&mut chain, default_locale);
     return chain;
 }
+fn loc_chain_strip(chain: &mut List<String>,
+                   locale: &String) -> Unit {
+    let tags = loc_subtags(&loc_normalize_tag(locale));
+    var take = tags.len();
+    while take >= 1 {
+        var joined = "";
+        var i = 0;
+        while i < take {
+            if i > 0 {
+                joined += "-";
+            }
+            joined += tags[i].slice(0, tags[i].len());
+            i = i + 1;
+        }
+        loc_chain_push(chain, &joined);
+        take = take - 1;
+    }
+}
+// Canonical BCP-47 case: language lower, script title, region
+// upper, the rest lower ("ZH_hans_cn" -> "zh-Hans-CN",
+// "ar_EG" -> "ar-EG", "de-CH-1901" stays).
 fn loc_normalize_tag(locale: &String) -> String {
-    let lang = loc_language_of(locale);
-    let region = loc_region_of(locale);
-    var out = lang.slice(0, lang.len());
-    if region.len() > 0 {
+    let tags = loc_subtags(locale);
+    if tags.len() == 0 {
+        return "";
+    }
+    var out = loc_lower(&tags[0]);
+    var i = 1;
+    if i < tags.len() && tags[i].len() == 4
+        && loc_is_alpha(&tags[i]) {
         out += "-";
-        out += region.slice(0, region.len());
+        out += loc_title(&tags[i]);
+        i = i + 1;
+    }
+    if i < tags.len()
+        && ((tags[i].len() == 2 && loc_is_alpha(&tags[i]))
+            || (tags[i].len() == 3
+                && loc_is_digit_str(&tags[i]))) {
+        out += "-";
+        out += loc_upper(&tags[i]);
+        i = i + 1;
+    }
+    while i < tags.len() {
+        out += "-";
+        out += loc_lower(&tags[i]);
+        i = i + 1;
     }
     return out;
 }
@@ -619,12 +770,20 @@ fn loc_int_to_string(n: Int) -> String {
 
 // ---- plurals ----
 
+// CLDR cardinal plural category for an integer count. Rules
+// for the languages below follow Unicode CLDR (verified against
+// ICU via Node Intl.PluralRules in scripts/check_engines5.py
+// for n in 0..130 plus millions); unlisted languages use the
+// common one/other rule. Fractional counts are out of scope:
+// n is an Int, so CLDR operands v/w/f/t are all zero.
 fn loc_plural_category(locale: &String, n: Int) -> Int {
     let lang = loc_language_of(locale);
     var count = n;
     if count < 0 {
         count = 0 - count;
     }
+    let mod10 = count % 10;
+    let mod100 = count % 100;
     if lang == "ar" {
         if count == 0 {
             return LOC_PLURAL_ZERO;
@@ -635,7 +794,6 @@ fn loc_plural_category(locale: &String, n: Int) -> Int {
         if count == 2 {
             return LOC_PLURAL_TWO;
         }
-        let mod100 = count % 100;
         if mod100 >= 3 && mod100 <= 10 {
             return LOC_PLURAL_FEW;
         }
@@ -644,8 +802,203 @@ fn loc_plural_category(locale: &String, n: Int) -> Int {
         }
         return LOC_PLURAL_OTHER;
     }
+    // No plural distinction.
+    if lang == "ja" || lang == "zh" || lang == "ko"
+        || lang == "id" || lang == "ms" || lang == "th"
+        || lang == "vi" || lang == "yo" || lang == "ig" {
+        return LOC_PLURAL_OTHER;
+    }
+    // Millions take "many" in the Romance group below.
+    if (lang == "es" || lang == "fr" || lang == "it"
+        || lang == "pt" || lang == "ca")
+        && count != 0 && count % 1000000 == 0 {
+        return LOC_PLURAL_MANY;
+    }
+    // one = 0 or 1.
+    if lang == "fr" || lang == "pt" || lang == "hi"
+        || lang == "fa" || lang == "bn" || lang == "pa"
+        || lang == "gu" || lang == "kn" || lang == "am"
+        || lang == "hy" {
+        if count <= 1 {
+            return LOC_PLURAL_ONE;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "fil" {
+        if mod10 == 4 || mod10 == 6 || mod10 == 9 {
+            return LOC_PLURAL_OTHER;
+        }
+        return LOC_PLURAL_ONE;
+    }
+    if lang == "he" {
+        if count == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if count == 2 {
+            return LOC_PLURAL_TWO;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "ro" {
+        if count == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if count == 0 || (mod100 >= 1 && mod100 <= 19) {
+            return LOC_PLURAL_FEW;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "lt" {
+        if mod10 == 1 && !(mod100 >= 11 && mod100 <= 19) {
+            return LOC_PLURAL_ONE;
+        }
+        if mod10 >= 2 && mod10 <= 9
+            && !(mod100 >= 11 && mod100 <= 19) {
+            return LOC_PLURAL_FEW;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "lv" {
+        if mod10 == 0 || (mod100 >= 11 && mod100 <= 19) {
+            return LOC_PLURAL_ZERO;
+        }
+        if mod10 == 1 && mod100 != 11 {
+            return LOC_PLURAL_ONE;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "sl" {
+        if mod100 == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if mod100 == 2 {
+            return LOC_PLURAL_TWO;
+        }
+        if mod100 == 3 || mod100 == 4 {
+            return LOC_PLURAL_FEW;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "ga" {
+        if count == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if count == 2 {
+            return LOC_PLURAL_TWO;
+        }
+        if count >= 3 && count <= 6 {
+            return LOC_PLURAL_FEW;
+        }
+        if count >= 7 && count <= 10 {
+            return LOC_PLURAL_MANY;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "cy" {
+        if count == 0 {
+            return LOC_PLURAL_ZERO;
+        }
+        if count == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if count == 2 {
+            return LOC_PLURAL_TWO;
+        }
+        if count == 3 {
+            return LOC_PLURAL_FEW;
+        }
+        if count == 6 {
+            return LOC_PLURAL_MANY;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "mt" {
+        if count == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if count == 2 {
+            return LOC_PLURAL_TWO;
+        }
+        if count == 0 || (mod100 >= 3 && mod100 <= 10) {
+            return LOC_PLURAL_FEW;
+        }
+        if mod100 >= 11 && mod100 <= 19 {
+            return LOC_PLURAL_MANY;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    // East/South Slavic: one/few/many by last digits.
+    if lang == "ru" || lang == "uk" || lang == "be"
+        || lang == "sr" || lang == "hr" || lang == "bs" {
+        if mod10 == 1 && mod100 != 11 {
+            return LOC_PLURAL_ONE;
+        }
+        if mod10 >= 2 && mod10 <= 4
+            && !(mod100 >= 12 && mod100 <= 14) {
+            return LOC_PLURAL_FEW;
+        }
+        // sr/hr/bs call the remaining category "other".
+        if lang == "sr" || lang == "hr" || lang == "bs" {
+            return LOC_PLURAL_OTHER;
+        }
+        return LOC_PLURAL_MANY;
+    }
+    if lang == "pl" {
+        if count == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if mod10 >= 2 && mod10 <= 4
+            && !(mod100 >= 12 && mod100 <= 14) {
+            return LOC_PLURAL_FEW;
+        }
+        return LOC_PLURAL_MANY;
+    }
+    if lang == "cs" || lang == "sk" {
+        if count == 1 {
+            return LOC_PLURAL_ONE;
+        }
+        if count >= 2 && count <= 4 {
+            return LOC_PLURAL_FEW;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "mk" || lang == "is" {
+        if mod10 == 1 && mod100 != 11 {
+            return LOC_PLURAL_ONE;
+        }
+        return LOC_PLURAL_OTHER;
+    }
     // English and the common default: one / other.
     if count == 1 {
+        return LOC_PLURAL_ONE;
+    }
+    return LOC_PLURAL_OTHER;
+}
+// CLDR ordinal category (1st/2nd/3rd...): English and French
+// rules; other languages report "other" (Arabic ordinals have
+// no CLDR category distinction). Scope is documented in
+// docs/WAVE5_ENGINES.md.
+fn loc_ordinal_category(locale: &String, n: Int) -> Int {
+    let lang = loc_language_of(locale);
+    var count = n;
+    if count < 0 {
+        count = 0 - count;
+    }
+    if lang == "en" {
+        let mod10 = count % 10;
+        let mod100 = count % 100;
+        if mod10 == 1 && mod100 != 11 {
+            return LOC_PLURAL_ONE;
+        }
+        if mod10 == 2 && mod100 != 12 {
+            return LOC_PLURAL_TWO;
+        }
+        if mod10 == 3 && mod100 != 13 {
+            return LOC_PLURAL_FEW;
+        }
+        return LOC_PLURAL_OTHER;
+    }
+    if lang == "fr" && count == 1 {
         return LOC_PLURAL_ONE;
     }
     return LOC_PLURAL_OTHER;
@@ -699,14 +1052,23 @@ fn loc_plural(cat: &LocCatalog, locale: &String, key: &String,
 // ---- number formatting ----
 
 // Digit set: Arabic-Indic for ar (U+0660..), Extended Arabic-Indic
-// for fa/ur (U+06F0..), ASCII otherwise.
+// for fa/ur/ps (U+06F0..), Bengali for bn (U+09E6..), Devanagari
+// for mr/ne (U+0966..), ASCII otherwise. (CLDR defaults ar with
+// no region and ur to Latin digits; YEV keeps its Arabic-first
+// digit choice for those, documented in docs/WAVE5_ENGINES.md.)
 fn loc_digit_base(locale: &String) -> Int {
     let lang = loc_language_of(locale);
     if lang == "ar" {
         return 1632;
     }
-    if lang == "fa" || lang == "ur" {
+    if lang == "fa" || lang == "ur" || lang == "ps" {
         return 1776;
+    }
+    if lang == "bn" {
+        return 2534;
+    }
+    if lang == "mr" || lang == "ne" {
+        return 2406;
     }
     return 48;
 }
@@ -741,6 +1103,10 @@ fn loc_digits_to_ascii(s: &String) -> String {
             out_cps.push(48 + cps[i] - 1632);
         } else if cps[i] >= 1776 && cps[i] <= 1785 {
             out_cps.push(48 + cps[i] - 1776);
+        } else if cps[i] >= 2534 && cps[i] <= 2543 {
+            out_cps.push(48 + cps[i] - 2534);
+        } else if cps[i] >= 2406 && cps[i] <= 2415 {
+            out_cps.push(48 + cps[i] - 2406);
         } else {
             out_cps.push(cps[i]);
         }
@@ -748,19 +1114,79 @@ fn loc_digits_to_ascii(s: &String) -> String {
     }
     return loc_utf8_encode(&out_cps);
 }
+// CLDR number symbols for the languages YEV ships rules for
+// (verified against ICU in scripts/check_engines5.py):
+// - Arabic group/decimal marks for ar/fa/ur/ps;
+// - "." group, "," decimal for most of continental Europe and
+//   id/vi/tr/el/ro/hr/sl/sr/mk/ca/eu/gl/az/is;
+// - no-break-space group, "," decimal for ru/uk/be/pl/cs/sk/
+//   sv/nb/fi/hu/bg/lt/lv/et/sq/kk/uz/ka/hy and pt-PT;
+// - narrow no-break space group for fr;
+// - "," group, "." decimal otherwise (en/ja/zh/ko/he/Indic...).
 fn loc_group_separator(locale: &String) -> String {
     let lang = loc_language_of(locale);
-    if lang == "ar" || lang == "fa" || lang == "ur" {
+    if lang == "ar" || lang == "fa" || lang == "ur"
+        || lang == "ps" {
         return loc_utf8_encode_one(1644);
+    }
+    if lang == "fr" {
+        return loc_utf8_encode_one(8239);
+    }
+    if lang == "pt" && loc_region_of(locale) == "PT" {
+        return loc_utf8_encode_one(160);
+    }
+    if lang == "ru" || lang == "uk" || lang == "be"
+        || lang == "pl" || lang == "cs" || lang == "sk"
+        || lang == "sv" || lang == "nb" || lang == "fi"
+        || lang == "hu" || lang == "bg" || lang == "lt"
+        || lang == "lv" || lang == "et" || lang == "sq"
+        || lang == "kk" || lang == "uz" || lang == "ka"
+        || lang == "hy" {
+        return loc_utf8_encode_one(160);
+    }
+    if loc_uses_comma_decimal(&lang) {
+        return ".";
     }
     return ",";
 }
+fn loc_uses_comma_decimal(lang: &String) -> Bool {
+    return lang == "de" || lang == "es" || lang == "it"
+        || lang == "pt" || lang == "nl" || lang == "da"
+        || lang == "fr" || lang == "ru" || lang == "uk"
+        || lang == "be" || lang == "pl" || lang == "cs"
+        || lang == "sk" || lang == "sv" || lang == "nb"
+        || lang == "fi" || lang == "hu" || lang == "bg"
+        || lang == "lt" || lang == "lv" || lang == "et"
+        || lang == "sq" || lang == "kk" || lang == "uz"
+        || lang == "ka" || lang == "hy" || lang == "tr"
+        || lang == "el" || lang == "ro" || lang == "id"
+        || lang == "vi" || lang == "hr" || lang == "sl"
+        || lang == "sr" || lang == "mk" || lang == "ca"
+        || lang == "eu" || lang == "gl" || lang == "az"
+        || lang == "is";
+}
 fn loc_decimal_separator(locale: &String) -> String {
     let lang = loc_language_of(locale);
-    if lang == "ar" || lang == "fa" || lang == "ur" {
+    if lang == "ar" || lang == "fa" || lang == "ur"
+        || lang == "ps" {
         return loc_utf8_encode_one(1643);
     }
+    if loc_uses_comma_decimal(&lang) {
+        return ",";
+    }
     return ".";
+}
+// Indian digit grouping (12,34,567): last group of 3, then 2s.
+// Applies to the Indic languages and any *-IN locale except
+// Kannada, matching CLDR.
+fn loc_uses_indian_grouping(locale: &String) -> Bool {
+    let lang = loc_language_of(locale);
+    if lang == "hi" || lang == "bn" || lang == "ta"
+        || lang == "te" || lang == "pa" || lang == "gu"
+        || lang == "ml" || lang == "mr" {
+        return true;
+    }
+    return loc_region_of(locale) == "IN" && lang != "kn";
 }
 // Grouped integer: 1234567 -> "1,234,567" / "١٬٢٣٤٬٥٦٧".
 fn loc_format_int(locale: &String, n: Int) -> String {
@@ -774,7 +1200,17 @@ fn loc_format_int(locale: &String, n: Int) -> String {
     var grouped = "";
     var i = 0;
     while i < raw.len() {
-        if i > 0 && (raw.len() - i) % 3 == 0 {
+        let remaining = raw.len() - i;
+        var boundary = false;
+        if i > 0 {
+            if loc_uses_indian_grouping(locale) {
+                boundary = remaining == 3
+                    || (remaining > 3 && (remaining - 3) % 2 == 0);
+            } else {
+                boundary = remaining % 3 == 0;
+            }
+        }
+        if boundary {
             grouped += loc_group_separator(locale);
         }
         grouped += raw.slice(i, i + 1);
@@ -848,13 +1284,28 @@ fn loc_format_percent(locale: &String, per_mille: Int) -> String {
     let number = loc_format_decimal(
         locale, toFloat(per_mille) / 10.0, 1);
     let lang = loc_language_of(locale);
-    var out = number.slice(0, number.len());
-    if lang == "ar" || lang == "fa" || lang == "ur" {
-        out += loc_utf8_encode_one(1642);
-    } else {
-        out += "%";
+    if lang == "ar" || lang == "fa" || lang == "ur"
+        || lang == "ps" {
+        return number + loc_utf8_encode_one(1642);
     }
-    return out;
+    // CLDR percent patterns: "%75,5" (tr), "% 75,5" (eu),
+    // "75,5 %" with a no-break space (de/fr/es/ru/...), else
+    // "75.5%".
+    if lang == "tr" {
+        return "%" + &number;
+    }
+    if lang == "eu" {
+        return "%" + loc_utf8_encode_one(160) + &number;
+    }
+    if lang == "de" || lang == "fr" || lang == "es"
+        || lang == "ru" || lang == "sv" || lang == "da"
+        || lang == "fi" || lang == "nb" || lang == "cs"
+        || lang == "ro" || lang == "hr" || lang == "sk"
+        || lang == "sl" || lang == "lt" || lang == "ca"
+        || lang == "gl" || lang == "be" || lang == "mk" {
+        return number + loc_utf8_encode_one(160) + "%";
+    }
+    return number + "%";
 }
 // Money from minor units (cents/piasters): symbol before the
 // amount in LTR locales ("$1,234.56"), after it in RTL locales.
@@ -2093,4 +2544,1073 @@ fn loc_bidi_visual(s: &String, base_rtl: Bool) -> String {
 }
 fn loc_bidi_visual_auto(s: &String) -> String {
     return loc_bidi_visual(s, loc_bidi_base_level(s) == 1);
+}
+
+
+// --- Wave 5: currency codes, compact numbers, parsing,
+// --- negotiation, catalog tools, MessageFormat, dates ---
+// Criteria in docs/WAVE5_ENGINES.md. References: Unicode CLDR /
+// ICU (via Node Intl in scripts/check_engines5.py), ISO 4217
+// minor-unit exponents, RFC 4647 lookup + RFC 9110
+// Accept-Language, and ICU MessageFormat plural/select.
+
+// ---- currency by ISO 4217 code ----
+
+// Minor-unit exponent: 0 for JPY/KRW/..., 3 for KWD/BHD/...,
+// 2 for most. Unknown codes default to 2.
+fn loc_currency_exponent(code: &String) -> Int {
+    let c = loc_upper(code);
+    if c == "JPY" || c == "KRW" || c == "VND" || c == "CLP"
+        || c == "ISK" || c == "HUF" || c == "IQD" || c == "IDR"
+        || c == "PKR" || c == "COP" || c == "LBP" {
+        return 0;
+    }
+    if c == "KWD" || c == "BHD" || c == "OMR" || c == "JOD"
+        || c == "LYD" || c == "TND" {
+        return 3;
+    }
+    return 2;
+}
+// Common symbols; unknown codes display as the code itself
+// (which is also what ICU does when no symbol is known).
+fn loc_currency_symbol(code: &String) -> String {
+    let c = loc_upper(code);
+    if c == "USD" || c == "MXN" || c == "ARS" || c == "CLP"
+        || c == "COP" {
+        return "$";
+    }
+    if c == "EUR" {
+        return "€";
+    }
+    if c == "GBP" {
+        return "£";
+    }
+    if c == "JPY" || c == "CNY" {
+        return "¥";
+    }
+    if c == "INR" {
+        return "₹";
+    }
+    if c == "TRY" {
+        return "₺";
+    }
+    if c == "KRW" {
+        return "₩";
+    }
+    if c == "RUB" {
+        return "₽";
+    }
+    if c == "UAH" {
+        return "₴";
+    }
+    if c == "ILS" {
+        return "₪";
+    }
+    if c == "THB" {
+        return "฿";
+    }
+    if c == "VND" {
+        return "₫";
+    }
+    if c == "NGN" {
+        return "₦";
+    }
+    if c == "BDT" {
+        return "৳";
+    }
+    if c == "EGP" {
+        return "ج.م.";
+    }
+    if c == "SAR" {
+        return "ر.س.";
+    }
+    if c == "AED" {
+        return "د.إ.";
+    }
+    if c == "QAR" {
+        return "ر.ق.";
+    }
+    if c == "KWD" {
+        return "د.ك.";
+    }
+    if c == "BHD" {
+        return "د.ب.";
+    }
+    if c == "OMR" {
+        return "ر.ع.";
+    }
+    if c == "JOD" {
+        return "د.أ.";
+    }
+    if c == "MAD" {
+        return "د.م.";
+    }
+    if c == "DZD" {
+        return "د.ج.";
+    }
+    if c == "TND" {
+        return "د.ت.";
+    }
+    if c == "PLN" {
+        return "zł";
+    }
+    if c == "CZK" {
+        return "Kč";
+    }
+    if c == "HUF" {
+        return "Ft";
+    }
+    if c == "RON" {
+        return "lei";
+    }
+    if c == "BGN" {
+        return "лв";
+    }
+    if c == "SEK" || c == "NOK" || c == "DKK" || c == "ISK" {
+        return "kr";
+    }
+    if c == "CHF" {
+        return "CHF";
+    }
+    if c == "BRL" {
+        return "R$";
+    }
+    if c == "AUD" {
+        return "A$";
+    }
+    if c == "CAD" {
+        return "C$";
+    }
+    if c == "NZD" {
+        return "NZ$";
+    }
+    if c == "SGD" {
+        return "S$";
+    }
+    if c == "HKD" {
+        return "HK$";
+    }
+    if c == "ZAR" {
+        return "R";
+    }
+    if c == "KES" {
+        return "KSh";
+    }
+    if c == "PKR" || c == "LKR" || c == "NPR" {
+        return "Rs";
+    }
+    if c == "IDR" {
+        return "Rp";
+    }
+    if c == "MYR" {
+        return "RM";
+    }
+    if c == "PHP" {
+        return "₱";
+    }
+    if c == "PEN" {
+        return "S/";
+    }
+    return c.slice(0, c.len());
+}
+// Money by code: minor_units are in the currency's minor unit
+// (cents, piasters, fils; whole yen for JPY). Placement follows
+// the locale: symbol after the amount (no-break space) for RTL
+// and most European locales, before it otherwise; the sign
+// leads ("-$1,234.56", "-1.234,56 €").
+fn loc_format_currency_code(locale: &String, minor_units: Int,
+                            code: &String) -> String {
+    let exponent = loc_currency_exponent(code);
+    var divisor: Float = 1.0;
+    var i = 0;
+    while i < exponent {
+        divisor = divisor * 10.0;
+        i = i + 1;
+    }
+    var magnitude = minor_units;
+    var sign = "";
+    if magnitude < 0 {
+        sign = "-";
+        magnitude = 0 - magnitude;
+    }
+    let amount = loc_format_decimal(
+        locale, toFloat(magnitude) / divisor, exponent);
+    let symbol = loc_currency_symbol(code);
+    let lang = loc_language_of(locale);
+    let after = loc_is_rtl_locale(locale)
+        || lang == "de" || lang == "fr" || lang == "es"
+        || lang == "it" || lang == "pt" || lang == "nl"
+        || lang == "ru" || lang == "uk" || lang == "be"
+        || lang == "pl" || lang == "cs" || lang == "sk"
+        || lang == "sv" || lang == "da" || lang == "fi"
+        || lang == "nb" || lang == "hu" || lang == "bg"
+        || lang == "hr" || lang == "sl" || lang == "lt"
+        || lang == "lv" || lang == "et" || lang == "ro"
+        || lang == "el" || lang == "ca" || lang == "gl"
+        || lang == "eu" || lang == "sq" || lang == "az"
+        || lang == "kk" || lang == "uz" || lang == "ka"
+        || lang == "hy" || lang == "sr" || lang == "mk"
+        || lang == "is" || lang == "ga" || lang == "cy"
+        || lang == "mt" || lang == "vi";
+    if after {
+        return sign + &amount + loc_utf8_encode_one(160)
+            + &symbol;
+    }
+    return sign + &symbol + &amount;
+}
+
+// ---- compact numbers ----
+
+// 1200 -> "1.2K", 1234567 -> "1.2M", Arabic "١٫٢ ألف" /
+// "١٫٢ مليون". One decimal, trailing zero trimmed; a value that
+// rounds up to 1000 of a unit promotes to the next unit.
+// Locales other than ar use the K/M/B/T suffixes with their own
+// number formatting (documented scope).
+fn loc_format_compact(locale: &String, n: Int) -> String {
+    var magnitude = n;
+    var sign = "";
+    if magnitude < 0 {
+        sign = "-";
+        magnitude = 0 - magnitude;
+    }
+    if magnitude < 1000 {
+        return sign + loc_format_int(locale, magnitude);
+    }
+    var divisor = 1000;
+    var unit = 0;
+    while unit < 3 && magnitude / divisor >= 1000 {
+        divisor = divisor * 1000;
+        unit = unit + 1;
+    }
+    // Promote a value that would round to 1000.0 of a unit
+    // (999950 -> "1M", not "1000K").
+    while unit < 3
+        && toFloat(magnitude) / toFloat(divisor) >= 999.95 {
+        divisor = divisor * 1000;
+        unit = unit + 1;
+    }
+    // ICU compact keeps one decimal only below 10 of a unit
+    // (1.2K but 12K and 123K).
+    var places = 1;
+    if toFloat(magnitude) / toFloat(divisor) >= 9.95 {
+        places = 0;
+    }
+    var text = loc_format_decimal(
+        locale, toFloat(magnitude) / toFloat(divisor), places);
+    // Trim a trailing ".0" (locale separators).
+    let sep = loc_decimal_separator(locale);
+    var trimmed = text.slice(0, text.len());
+    let zero = loc_digits(locale, &"0");
+    var suffix = sep.slice(0, sep.len());
+    suffix += zero.slice(0, zero.len());
+    if trimmed.len() > suffix.len()
+        && trimmed.slice(trimmed.len() - suffix.len(),
+                         trimmed.len()) == suffix {
+        trimmed = trimmed.slice(0, trimmed.len() - suffix.len());
+    }
+    let lang = loc_language_of(locale);
+    var unit_text = "";
+    if lang == "ar" {
+        if unit == 0 {
+            unit_text = " ألف";
+        } else if unit == 1 {
+            unit_text = " مليون";
+        } else if unit == 2 {
+            unit_text = " مليار";
+        } else {
+            unit_text = " تريليون";
+        }
+    } else if unit == 0 {
+        unit_text = "K";
+    } else if unit == 1 {
+        unit_text = "M";
+    } else if unit == 2 {
+        unit_text = "B";
+    } else {
+        unit_text = "T";
+    }
+    return sign + &trimmed + &unit_text;
+}
+
+// ---- number parsing ----
+
+fn loc_is_space_cp(cp: Int) -> Bool {
+    return cp == 32 || cp == 9 || cp == 160 || cp == 8239
+        || cp == 8201;
+}
+// Parse a locale-formatted decimal: the inverse of
+// loc_format_decimal / loc_format_int. Accepts any supported
+// digit set, the locale group/decimal separators, and a leading
+// sign. Rejects empty input, letters, a second decimal
+// separator, group separators in the fraction, and more than
+// 18 digits. Grouping positions are not validated (lenient
+// like ICU's parser).
+fn loc_parse_decimal(locale: &String,
+                     text: &String) -> Option<Float> {
+    let ascii = loc_digits_to_ascii(text);
+    let cps = loc_utf8_decode(&ascii);
+    var lo = 0;
+    var hi = cps.len();
+    while lo < hi && loc_is_space_cp(cps[lo]) {
+        lo = lo + 1;
+    }
+    while hi > lo && loc_is_space_cp(cps[hi - 1]) {
+        hi = hi - 1;
+    }
+    if lo >= hi {
+        return Option::None;
+    }
+    var negative = false;
+    if cps[lo] == 45 || cps[lo] == 8722 {
+        negative = true;
+        lo = lo + 1;
+    } else if cps[lo] == 43 {
+        lo = lo + 1;
+    }
+    if lo >= hi {
+        return Option::None;
+    }
+    let lang = loc_language_of(locale);
+    var decimal_cp = 46;
+    var group_cp = 44;
+    if lang == "ar" || lang == "fa" || lang == "ur"
+        || lang == "ps" {
+        decimal_cp = 1643;
+        group_cp = 1644;
+    } else if loc_uses_comma_decimal(&lang) {
+        decimal_cp = 44;
+        group_cp = 46;
+        if lang == "fr" {
+            group_cp = 8239;
+        }
+    }
+    var value: Float = 0.0;
+    var frac_scale: Float = 1.0;
+    var in_frac = false;
+    var digits = 0;
+    var i = lo;
+    while i < hi {
+        let cp = cps[i];
+        if cp >= 48 && cp <= 57 {
+            digits = digits + 1;
+            if digits > 18 {
+                return Option::None;
+            }
+            if in_frac {
+                frac_scale = frac_scale * 10.0;
+                value = value
+                    + toFloat(cp - 48) / frac_scale;
+            } else {
+                value = value * 10.0 + toFloat(cp - 48);
+            }
+        } else if cp == decimal_cp {
+            if in_frac || digits == 0 {
+                return Option::None;
+            }
+            in_frac = true;
+        } else if (cp == group_cp || loc_is_space_cp(cp))
+            && !in_frac && digits > 0 {
+            // Group separator between digits; a trailing one is
+            // caught by requiring a digit after it.
+            if i + 1 >= hi
+                || !(cps[i + 1] >= 48 && cps[i + 1] <= 57) {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    if digits == 0 {
+        return Option::None;
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return Option::Some(value);
+}
+// Parse a locale-formatted integer; a fractional part (even
+// ".0") and overflow beyond the Int range are rejected.
+fn loc_parse_int(locale: &String, text: &String) -> Option<Int> {
+    match loc_parse_decimal(locale, text) {
+        Some(v) => {
+            if v != toFloat(toInt(v)) {
+                return Option::None;
+            }
+            // toInt saturates/wraps on overflow in some
+            // backends; bound the accepted magnitude instead.
+            if v > 9000000000000000000.0
+                || v < 0.0 - 9000000000000000000.0 {
+                return Option::None;
+            }
+            return Option::Some(toInt(v));
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+
+// ---- locale negotiation (Accept-Language) ----
+
+fn loc_trim_spaces(s: &String) -> String {
+    var lo = 0;
+    var hi = s.len();
+    while lo < hi && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9) {
+        lo = lo + 1;
+    }
+    while hi > lo
+        && (s.byte_at(hi - 1) == 32 || s.byte_at(hi - 1) == 9) {
+        hi = hi - 1;
+    }
+    return s.slice(lo, hi);
+}
+// q value per-mille from a parameter list like ";q=0.8" (1000
+// when absent or unparsable, 0 for q=0).
+fn loc_q_milli(params: &String) -> Int {
+    var i = 0;
+    while i + 1 < params.len() {
+        if params.byte_at(i) == 113
+            && params.byte_at(i + 1) == 61 {
+            var j = i + 2;
+            var whole = 0;
+            var frac = 0;
+            var frac_digits = 0;
+            var seen_dot = false;
+            while j < params.len() {
+                let b = params.byte_at(j);
+                if b >= 48 && b <= 57 {
+                    if seen_dot {
+                        if frac_digits < 3 {
+                            frac = frac * 10 + (b - 48);
+                            frac_digits = frac_digits + 1;
+                        }
+                    } else {
+                        whole = whole * 10 + (b - 48);
+                    }
+                } else if b == 46 {
+                    seen_dot = true;
+                } else {
+                    j = params.len();
+                }
+                j = j + 1;
+            }
+            while frac_digits < 3 {
+                frac = frac * 10;
+                frac_digits = frac_digits + 1;
+            }
+            var q = whole * 1000 + frac;
+            if q > 1000 {
+                q = 1000;
+            }
+            return q;
+        }
+        i = i + 1;
+    }
+    return 1000;
+}
+// Best available locale for an Accept-Language header value
+// ("ar-EG,ar;q=0.9,en;q=0.8"): entries are tried in q order
+// (stable for equal q, q=0 entries are not acceptable), each
+// with RFC 4647 lookup (strip subtags until a match), then a
+// same-language match (requesting "ar" can serve "ar-EG"),
+// then "*" and finally the default (or the first available).
+// The returned tag is the available entry, normalised.
+fn loc_negotiate(available: &List<String>,
+                 accept_language: &String,
+                 default_locale: &String) -> String {
+    if available.len() == 0 {
+        return loc_normalize_tag(default_locale);
+    }
+    // Parse entries into parallel tag/q lists.
+    var tags: List<String> = [];
+    var qs: List<Int> = [];
+    var start = 0;
+    var i = 0;
+    while i <= accept_language.len() {
+        if i == accept_language.len()
+            || accept_language.byte_at(i) == 44 {
+            let entry = loc_trim_spaces(
+                &accept_language.slice(start, i));
+            if entry.len() > 0 {
+                var semi = entry.len();
+                var j = 0;
+                while j < entry.len() {
+                    if entry.byte_at(j) == 59 && semi == entry.len() {
+                        semi = j;
+                    }
+                    j = j + 1;
+                }
+                let tag = loc_trim_spaces(&entry.slice(0, semi));
+                let q = loc_q_milli(
+                    &entry.slice(semi, entry.len()));
+                if tag.len() > 0 && q > 0 {
+                    tags.push(tag);
+                    qs.push(q);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    // Stable insertion sort by q descending (headers are short).
+    var a = 1;
+    while a < tags.len() {
+        let tag = tags[a].slice(0, tags[a].len());
+        let q = qs[a];
+        var b = a - 1;
+        while b >= 0 && qs[b] < q {
+            tags[b + 1] = tags[b].slice(0, tags[b].len());
+            qs[b + 1] = qs[b];
+            b = b - 1;
+        }
+        tags[b + 1] = tag;
+        qs[b + 1] = q;
+        a = a + 1;
+    }
+    var e = 0;
+    while e < tags.len() {
+        let wanted = tags[e].slice(0, tags[e].len());
+        if wanted == "*" {
+            return loc_negotiate_default(available, default_locale);
+        }
+        // RFC 4647 lookup: full tag, then strip subtags.
+        let chain = loc_fallback_chain(&wanted, &"");
+        var c = 0;
+        while c < chain.len() {
+            var k = 0;
+            while k < available.len() {
+                if loc_normalize_tag(&available[k]) == chain[c] {
+                    return loc_normalize_tag(&available[k]);
+                }
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        // Same-language match.
+        let lang = loc_language_of(&wanted);
+        var k2 = 0;
+        while k2 < available.len() {
+            if loc_language_of(&available[k2]) == lang {
+                return loc_normalize_tag(&available[k2]);
+            }
+            k2 = k2 + 1;
+        }
+        e = e + 1;
+    }
+    return loc_negotiate_default(available, default_locale);
+}
+fn loc_negotiate_default(available: &List<String>,
+                         default_locale: &String) -> String {
+    let wanted = loc_normalize_tag(default_locale);
+    var i = 0;
+    while i < available.len() {
+        if loc_normalize_tag(&available[i]) == wanted {
+            return wanted.slice(0, wanted.len());
+        }
+        i = i + 1;
+    }
+    let lang = loc_language_of(default_locale);
+    var j = 0;
+    while j < available.len() {
+        if loc_language_of(&available[j]) == lang {
+            return loc_normalize_tag(&available[j]);
+        }
+        j = j + 1;
+    }
+    return loc_normalize_tag(&available[0]);
+}
+
+// ---- catalog tools ----
+
+fn loc_remove(cat: &mut LocCatalog, locale: &String,
+              key: &String) -> Bool {
+    let tag = loc_normalize_tag(locale);
+    var i = 0;
+    while i < cat.keys.len() {
+        if cat.locales[i] == tag && cat.keys[i] == key {
+            cat.locales.remove(i);
+            cat.keys.remove(i);
+            cat.texts.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Locales present in the catalog, first-seen order.
+fn loc_catalog_locales(cat: &LocCatalog) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < cat.locales.len() {
+        var seen = false;
+        var j = 0;
+        while j < out.len() {
+            if out[j] == cat.locales[i] {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            out.push(cat.locales[i].slice(
+                0, cat.locales[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Keys defined for exactly this locale (no fallback).
+fn loc_catalog_keys(cat: &LocCatalog,
+                    locale: &String) -> List<String> {
+    let tag = loc_normalize_tag(locale);
+    var out: List<String> = [];
+    var i = 0;
+    while i < cat.keys.len() {
+        if cat.locales[i] == tag {
+            out.push(cat.keys[i].slice(0, cat.keys[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Keys the reference locale has that this locale lacks (exact
+// locales, no fallback): the translator's work list.
+fn loc_missing_keys(cat: &LocCatalog, locale: &String,
+                    reference_locale: &String) -> List<String> {
+    let reference = loc_catalog_keys(cat, reference_locale);
+    let mine = loc_catalog_keys(cat, locale);
+    var out: List<String> = [];
+    var i = 0;
+    while i < reference.len() {
+        var found = false;
+        var j = 0;
+        while j < mine.len() {
+            if mine[j] == reference[i] {
+                found = true;
+            }
+            j = j + 1;
+        }
+        if !found {
+            out.push(reference[i].slice(
+                0, reference[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Translation coverage per-mille against a reference locale
+// (1000 when the reference is empty).
+fn loc_coverage_milli(cat: &LocCatalog, locale: &String,
+                      reference_locale: &String) -> Int {
+    let reference = loc_catalog_keys(cat, reference_locale);
+    if reference.len() == 0 {
+        return 1000;
+    }
+    let missing = loc_missing_keys(cat, locale, reference_locale);
+    return (reference.len() - missing.len()) * 1000
+        / reference.len();
+}
+
+// ---- ICU MessageFormat (plural / select / selectordinal) ----
+// {count, plural, =0 {no files} one {# file} other {# files}}
+// {gender, select, female {She} male {He} other {They}}
+// {n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}
+// Simple {name} substitution and '' apostrophe quoting follow
+// ICU. The plural argument value is read as an integer from the
+// values list; # is replaced by the locale-formatted count.
+// Nesting works. Not supported: offset:, number/date argument
+// types, and choice format (documented gaps).
+
+struct LocMfParser {
+    text: String,
+    pos: Int,
+    locale: String,
+    names: List<String>,
+    values: List<String>
+}
+fn loc_mf_lookup(parser: &LocMfParser,
+                 name: &String) -> Option<String> {
+    var i = 0;
+    while i < parser.names.len() && i < parser.values.len() {
+        if parser.names[i] == name {
+            return Option::Some(parser.values[i].slice(
+                0, parser.values[i].len()));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+fn loc_mf_skip_spaces(parser: &mut LocMfParser) -> Unit {
+    while parser.pos < parser.text.len()
+        && (parser.text.byte_at(parser.pos) == 32
+            || parser.text.byte_at(parser.pos) == 9) {
+        parser.pos = parser.pos + 1;
+    }
+}
+// Read until one of , } { or space; returns the trimmed word.
+fn loc_mf_read_word(parser: &mut LocMfParser) -> String {
+    loc_mf_skip_spaces(parser);
+    let start = parser.pos;
+    while parser.pos < parser.text.len() {
+        let b = parser.text.byte_at(parser.pos);
+        if b == 44 || b == 125 || b == 123 || b == 32
+            || b == 9 {
+            break;
+        }
+        parser.pos = parser.pos + 1;
+    }
+    return parser.text.slice(start, parser.pos);
+}
+fn loc_mf_parse_message(parser: &mut LocMfParser,
+                        stop_at_brace: Bool,
+                        pound: Int, has_pound: Bool) -> String {
+    var pieces: List<String> = [];
+    while parser.pos < parser.text.len() {
+        let b = parser.text.byte_at(parser.pos);
+        if b == 125 && stop_at_brace {
+            break;
+        }
+        if b == 123 {
+            pieces.push(loc_mf_parse_argument(
+                parser, pound, has_pound));
+        } else if b == 35 && has_pound {
+            pieces.push(loc_format_int(&parser.locale, pound));
+            parser.pos = parser.pos + 1;
+        } else if b == 39 {
+            // ICU apostrophe: '' is a literal ', and '...' quotes
+            // syntax characters.
+            if parser.pos + 1 < parser.text.len()
+                && parser.text.byte_at(parser.pos + 1) == 39 {
+                pieces.push("'");
+                parser.pos = parser.pos + 2;
+            } else if parser.pos + 1 < parser.text.len()
+                && (parser.text.byte_at(parser.pos + 1) == 123
+                    || parser.text.byte_at(parser.pos + 1) == 125
+                    || parser.text.byte_at(parser.pos + 1) == 35) {
+                parser.pos = parser.pos + 1;
+                while parser.pos < parser.text.len()
+                    && parser.text.byte_at(parser.pos) != 39 {
+                    pieces.push(parser.text.slice(
+                        parser.pos, parser.pos + 1));
+                    parser.pos = parser.pos + 1;
+                }
+                if parser.pos < parser.text.len() {
+                    parser.pos = parser.pos + 1;
+                }
+            } else {
+                pieces.push("'");
+                parser.pos = parser.pos + 1;
+            }
+        } else {
+            pieces.push(parser.text.slice(
+                parser.pos, parser.pos + 1));
+            parser.pos = parser.pos + 1;
+        }
+    }
+    return loc_join_pieces(pieces);
+}
+fn loc_mf_parse_argument(parser: &mut LocMfParser,
+                         pound: Int, has_pound: Bool) -> String {
+    // parser.pos is at '{'.
+    parser.pos = parser.pos + 1;
+    let name = loc_mf_read_word(parser);
+    loc_mf_skip_spaces(parser);
+    if parser.pos >= parser.text.len() {
+        return "{" + &name;
+    }
+    if parser.text.byte_at(parser.pos) == 125 {
+        parser.pos = parser.pos + 1;
+        match loc_mf_lookup(parser, &name) {
+            Some(value) => {
+                return value;
+            },
+            None => {
+                return "{" + &name + "}";
+            },
+        };
+    }
+    if parser.text.byte_at(parser.pos) != 44 {
+        // Malformed: emit literally and resynchronise at '}'.
+        while parser.pos < parser.text.len()
+            && parser.text.byte_at(parser.pos) != 125 {
+            parser.pos = parser.pos + 1;
+        }
+        if parser.pos < parser.text.len() {
+            parser.pos = parser.pos + 1;
+        }
+        return "{" + &name + "}";
+    }
+    parser.pos = parser.pos + 1;
+    let kind = loc_mf_read_word(parser);
+    loc_mf_skip_spaces(parser);
+    if parser.pos < parser.text.len()
+        && parser.text.byte_at(parser.pos) == 44 {
+        parser.pos = parser.pos + 1;
+    }
+    // Collect branches: selector -> rendered text. Every branch
+    // is parsed (so the parser stays in sync); only the chosen
+    // one is returned.
+    var selectors: List<String> = [];
+    var branches: List<String> = [];
+    var count = 0;
+    var raw_value = "";
+    match loc_mf_lookup(parser, &name) {
+        Some(value) => {
+            raw_value = value;
+        },
+        None => {
+        },
+    };
+    match loc_parse_int(&"en", &raw_value) {
+        Some(v) => {
+            count = v;
+        },
+        None => {
+        },
+    };
+    while parser.pos < parser.text.len() {
+        loc_mf_skip_spaces(parser);
+        if parser.pos < parser.text.len()
+            && parser.text.byte_at(parser.pos) == 125 {
+            parser.pos = parser.pos + 1;
+            break;
+        }
+        let selector = loc_mf_read_word(parser);
+        loc_mf_skip_spaces(parser);
+        if parser.pos >= parser.text.len()
+            || parser.text.byte_at(parser.pos) != 123 {
+            break;
+        }
+        parser.pos = parser.pos + 1;
+        let branch = loc_mf_parse_message(
+            parser, true, count, kind == "plural"
+                || kind == "selectordinal");
+        if parser.pos < parser.text.len()
+            && parser.text.byte_at(parser.pos) == 125 {
+            parser.pos = parser.pos + 1;
+        }
+        selectors.push(selector);
+        branches.push(branch);
+    }
+    // Choose: exact =N, then category/value, then other.
+    var wanted = "";
+    if kind == "plural" {
+        wanted = loc_plural_category_name(
+            loc_plural_category(&parser.locale, count));
+    } else if kind == "selectordinal" {
+        wanted = loc_plural_category_name(
+            loc_ordinal_category(&parser.locale, count));
+    } else if kind == "select" {
+        wanted = raw_value.slice(0, raw_value.len());
+    } else {
+        // Unknown argument type: return the raw value.
+        return raw_value.slice(0, raw_value.len());
+    }
+    if kind == "plural" || kind == "selectordinal" {
+        let exact = "=" + loc_int_to_string(count);
+        var i = 0;
+        while i < selectors.len() {
+            if selectors[i] == exact {
+                return branches[i].slice(
+                    0, branches[i].len());
+            }
+            i = i + 1;
+        }
+    }
+    var j = 0;
+    while j < selectors.len() {
+        if selectors[j] == wanted {
+            return branches[j].slice(0, branches[j].len());
+        }
+        j = j + 1;
+    }
+    var k = 0;
+    while k < selectors.len() {
+        if selectors[k] == "other" {
+            return branches[k].slice(0, branches[k].len());
+        }
+        k = k + 1;
+    }
+    return "";
+}
+fn loc_message_format(locale: &String, template: &String,
+                      names: &List<String>,
+                      values: &List<String>) -> String {
+    var parser = LocMfParser {
+        text: template.slice(0, template.len()),
+        pos: 0,
+        locale: locale.slice(0, locale.len()),
+        names: [],
+        values: []
+    };
+    var i = 0;
+    while i < names.len() {
+        parser.names.push(names[i].slice(0, names[i].len()));
+        i = i + 1;
+    }
+    var j = 0;
+    while j < values.len() {
+        parser.values.push(values[j].slice(0, values[j].len()));
+        j = j + 1;
+    }
+    return loc_mf_parse_message(&mut parser, false, 0, false);
+}
+// Translate then MessageFormat, in one call.
+fn loc_tr_message(cat: &LocCatalog, locale: &String,
+                  key: &String, names: &List<String>,
+                  values: &List<String>) -> String {
+    return loc_message_format(
+        locale, &loc_tr(cat, locale, key), names, values);
+}
+
+// ---- dates ----
+
+fn loc_is_leap_year(year: Int) -> Bool {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+fn loc_days_in_month(year: Int, month: Int) -> Int {
+    if month == 2 {
+        if loc_is_leap_year(year) {
+            return 29;
+        }
+        return 28;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month >= 1 && month <= 12 {
+        return 31;
+    }
+    return 0;
+}
+fn loc_is_valid_date(year: Int, month: Int, day: Int) -> Bool {
+    return year >= 1 && year <= 9999 && month >= 1
+        && month <= 12 && day >= 1
+        && day <= loc_days_in_month(year, month);
+}
+// Weekday 0 = Sunday .. 6 = Saturday, or -1 for an invalid
+// date. Days-from-civil (Howard Hinnant's algorithm).
+fn loc_weekday_of_date(year: Int, month: Int, day: Int) -> Int {
+    if !loc_is_valid_date(year, month, day) {
+        return 0 - 1;
+    }
+    var y = year;
+    if month <= 2 {
+        y = y - 1;
+    }
+    let era = y / 400;
+    let yoe = y - era * 400;
+    var mp = month - 3;
+    if month <= 2 {
+        mp = month + 9;
+    }
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    // 1970-01-01 was a Thursday (4).
+    var weekday = (days + 4) % 7;
+    if weekday < 0 {
+        weekday = weekday + 7;
+    }
+    return weekday;
+}
+fn loc_month_short_name(locale: &String, month: Int) -> String {
+    let lang = loc_language_of(locale);
+    if month < 1 || month > 12 {
+        return "";
+    }
+    if lang == "ar" {
+        // Arabic month names have no standard short form.
+        return loc_month_name(locale, month);
+    }
+    if month == 1 {
+        return "Jan";
+    }
+    if month == 2 {
+        return "Feb";
+    }
+    if month == 3 {
+        return "Mar";
+    }
+    if month == 4 {
+        return "Apr";
+    }
+    if month == 5 {
+        return "May";
+    }
+    if month == 6 {
+        return "Jun";
+    }
+    if month == 7 {
+        return "Jul";
+    }
+    if month == 8 {
+        return "Aug";
+    }
+    if month == 9 {
+        return "Sep";
+    }
+    if month == 10 {
+        return "Oct";
+    }
+    if month == 11 {
+        return "Nov";
+    }
+    return "Dec";
+}
+fn loc_pad2(n: Int) -> String {
+    if n < 10 {
+        return "0" + loc_int_to_string(n);
+    }
+    return loc_int_to_string(n);
+}
+fn loc_pad4(n: Int) -> String {
+    var out = loc_int_to_string(n);
+    while out.len() < 4 {
+        out = "0" + &out;
+    }
+    return out;
+}
+const LOC_DATE_ISO: Int = 0;
+const LOC_DATE_LONG: Int = 1;
+const LOC_DATE_MEDIUM: Int = 2;
+const LOC_DATE_SHORT: Int = 3;
+// Date in one of four styles; invalid dates give "".
+// ISO keeps ASCII digits (it is a machine format); the other
+// styles use locale digits and month names (ar/en; other
+// languages get English month names with their own digits and
+// separators, documented scope). Short is M/d/yyyy for en-US
+// and dd/MM/yyyy elsewhere.
+fn loc_format_date(locale: &String, year: Int, month: Int,
+                   day: Int, style: Int) -> String {
+    if !loc_is_valid_date(year, month, day) {
+        return "";
+    }
+    if style == LOC_DATE_ISO {
+        return loc_pad4(year) + "-" + loc_pad2(month)
+            + "-" + loc_pad2(day);
+    }
+    let lang = loc_language_of(locale);
+    if style == LOC_DATE_SHORT {
+        var text = "";
+        if loc_normalize_tag(locale) == "en-US" {
+            text = loc_int_to_string(month) + "/"
+                + loc_int_to_string(day) + "/"
+                + loc_int_to_string(year);
+        } else {
+            text = loc_pad2(day) + "/" + loc_pad2(month)
+                + "/" + loc_pad4(year);
+        }
+        return loc_digits(locale, &text);
+    }
+    let day_text = loc_format_int(locale, day);
+    let year_text = loc_digits(locale, &loc_pad4(year));
+    if style == LOC_DATE_MEDIUM && lang != "ar" {
+        return loc_month_short_name(locale, month) + " "
+            + &day_text + ", " + &year_text;
+    }
+    // Long (and Arabic medium): "25 December 2026".
+    return day_text + " " + loc_month_name(locale, month)
+        + " " + &year_text;
 }

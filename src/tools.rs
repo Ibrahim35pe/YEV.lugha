@@ -879,8 +879,24 @@ pub fn resolve_in_registry(
         }
     }
     let pkg_dir = registry.join(name);
+    // Yanked versions (registry/.registry/yanked.json) are never
+    // chosen as "latest" and an exact yanked version is refused
+    // unless YEV_ALLOW_YANKED=1 (lockfile reproduction). A cache
+    // directory has no .registry state, so already-downloaded
+    // packages keep resolving offline after a yank.
+    let yanked = yanked_versions(registry, name)?;
     let version = match version {
-        Some(v) => v.to_string(),
+        Some(v) => {
+            if yanked.iter().any(|y| y == v) && !allow_yanked() {
+                return Err(format!(
+                    "package `{name}` {v} is yanked in registry {}; \
+                     refusing to resolve it (set YEV_ALLOW_YANKED=1 only to \
+                     reproduce an existing lockfile)",
+                    registry.display()
+                ));
+            }
+            v.to_string()
+        }
         None => {
             let mut versions: Vec<String> = std::fs::read_dir(&pkg_dir)
                 .map_err(|e| {
@@ -893,11 +909,12 @@ pub fn resolve_in_registry(
                 .filter(|e| e.path().is_dir())
                 .map(|e| e.file_name().to_string_lossy().to_string())
                 .filter(|v| valid_version(v))
+                .filter(|v| allow_yanked() || !yanked.iter().any(|y| y == v))
                 .collect();
             versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
             versions.pop().ok_or_else(|| {
                 format!(
-                    "package `{name}` has no published versions in registry {}",
+                    "package `{name}` has no published (non-yanked) versions in registry {}",
                     registry.display()
                 )
             })?
@@ -1031,13 +1048,24 @@ pub fn resolve_package(
 // TLS and HTTP layers written in YEV itself, std/https.yev). Protocol:
 //
 //   GET {base}/packages/{name}
-//       -> {"name": "...", "versions": ["1.0.0", ...]}
+//       -> {"name": "...", "versions": ["1.0.0", ...],
+//           "yanked": ["0.9.0", ...]}   (versions excludes yanked)
 //   GET {base}/packages/{name}/{version}/yev-package.json
 //       -> {"name": "...", "version": "...", "entry": "src/lib.yev",
 //           "entry-hash": "<fnv, as published>",
 //           "files": [{"path": "...", "sha256": "...", "size": N}, ...]}
+//          plus "yanked":true on a yanked version; clients refuse
+//          yanked versions unless YEV_ALLOW_YANKED=1
 //   GET {base}/packages/{name}/{version}/files/{path}
-//       -> raw file bytes
+//       -> raw file bytes (410 for a yanked version unless
+//          ?allow-yanked=1, which the client sends only under
+//          YEV_ALLOW_YANKED=1)
+//   PUT {base}/packages/{name}/{version}   (https only)
+//       Authorization: Bearer <token>; body is the package tar
+//       (publishable files + signed yev-package.json). See the
+//       public-registry section at the end of this file.
+//   POST {base}/packages/{name}/{version}/yank | /unyank
+//       Authorization: Bearer <token> (package owner only)
 //
 // Every downloaded file is verified against its SHA-256 from the
 // metadata, and the entry file additionally against the publish-time
@@ -1756,6 +1784,14 @@ fn parse_remote_meta(
             field("version")?
         ));
     }
+    if matches!(json.get("yanked"), Some(Json::Bool(true))) && !allow_yanked() {
+        return Err(format!(
+            "package `{name}` {version} is yanked in registry {}; \
+             refusing to download it (set YEV_ALLOW_YANKED=1 only to \
+             reproduce an existing lockfile)",
+            base.display
+        ));
+    }
     let entry = field("entry")?.to_string();
     if !safe_package_path(&entry) {
         return Err(format!(
@@ -1936,6 +1972,16 @@ fn resolve_package_http(
                     base.display
                 )
             })?;
+            let yanked: Vec<String> = json
+                .get("yanked")
+                .and_then(Json::as_arr)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut versions: Vec<String> = json
                 .get("versions")
                 .and_then(Json::as_arr)
@@ -1948,6 +1994,7 @@ fn resolve_package_http(
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .filter(|v| valid_version(v))
+                .filter(|v| allow_yanked() || !yanked.iter().any(|y| y == v))
                 .collect();
             versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
             versions.pop().ok_or_else(|| {
@@ -1995,10 +2042,15 @@ fn resolve_package_http(
             .map_err(|e| format!("cannot create cache staging {}: {e}", staging.display()))?;
         for file in &meta.files {
             let path = format!(
-                "/packages/{}/{}/files/{}",
+                "/packages/{}/{}/files/{}{}",
                 url_encode_segment(name),
                 url_encode_segment(&version),
-                url_encode_path(&file.path)
+                url_encode_path(&file.path),
+                if allow_yanked() {
+                    "?allow-yanked=1"
+                } else {
+                    ""
+                }
             );
             let bytes = http_get(&base, &path)?;
             if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
@@ -5548,6 +5600,122 @@ fn main() -> Int {
 }
 "#;
 
+const HTTPS_SERVE_DYNAMIC_MAIN: &str = r#"
+// yevc registry serve helper (generated; the TLS/HTTP
+// implementation is std/https.yev above). Dynamic mode:
+// TLS + request framing here, registry policy in yevc,
+// raw request/response exchanged through the IPC dir.
+// Args: <port> <ipc-dir> <cert-chain-pem-file>
+//       <key-pem-file> <max-requests>
+fn helper_parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn main() -> Int {
+    if arg_count() < 6 {
+        eprintln("usage: https-serve-dynamic <port> <ipc> <chain> <key> <max>");
+        return 2;
+    }
+    let port = helper_parse_port(&arg(1));
+    let max_requests = helper_parse_port(&arg(5));
+    let chain_pem = match read_file(&arg(3)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    let key_pem = match read_file(&arg(4)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    if port <= 0 || max_requests < 0 || chain_pem.len() == 0
+        || key_pem.len() == 0 {
+        eprintln("https-serve-dynamic: bad arguments or unreadable PEM files");
+        return 1;
+    }
+    println("yev registry serving https://127.0.0.1:"
+        + to_string(port) + "/ (TLS, std/https.yev)");
+    var result = https_serve_dynamic(port, &arg(2),
+        &chain_pem, &key_pem, max_requests);
+    match result {
+        Ok(served) => {
+            println("yev registry served " + to_string(served)
+                + " connection(s)");
+            return 0;
+        },
+        Err(reason) => {
+            eprintln("https-serve-dynamic: " + reason);
+            return 1;
+        }
+    };
+    return 1;
+}
+"#;
+
+const HTTPS_REQUEST_MAIN: &str = r#"
+// yevc https registry request helper (generated; the
+// TLS/HTTP implementation is std/https.yev above). Sends
+// one caller-built raw request (publish PUT / yank POST)
+// with mandatory certificate verification.
+// Args: <dial-host> <port> <server-name> <ca-pem-file>
+//       <request-file> <output-file>
+fn helper_parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn main() -> Int {
+    if arg_count() < 7 {
+        eprintln("usage: https-request <dial> <port> <name> <ca> <request> <out>");
+        return 2;
+    }
+    let port = helper_parse_port(&arg(2));
+    let ca_pem = match read_file(&arg(4)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    let request = match read_file(&arg(5)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    if port <= 0 || ca_pem.len() == 0 || request.len() == 0 {
+        eprintln("https-request: bad port, CA file or request file");
+        return 1;
+    }
+    var result = https_request_raw(&arg(1), port, &arg(3),
+        &ca_pem, &request);
+    match result {
+        Ok(raw) => {
+            if write_file(&arg(6), &raw) {
+                return 0;
+            }
+            eprintln("https-request: cannot write output file");
+            return 1;
+        },
+        Err(reason) => {
+            eprintln("https-request: " + reason);
+            return 1;
+        }
+    };
+    return 1;
+}
+"#;
+
 /// Compile (or reuse) a cached YEV helper program. The cache key
 /// covers the full generated source, so a std change rebuilds.
 fn build_yev_https_helper(name: &str, main_source: &str) -> Result<std::path::PathBuf, String> {
@@ -5663,6 +5831,25 @@ fn split_authority(authority: &str, default_port: u16) -> Result<(String, u16), 
     }
 }
 
+/// Resolve a registry host to the IPv4 literal the YEV TCP layer
+/// dials (SNI + hostname verification keep the original name).
+fn resolve_dial_host(host: &str, port: u16) -> Result<String, String> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve registry host `{host}`: {e}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .map(|a| a.ip().to_string())
+        .ok_or_else(|| {
+            format!(
+                "registry host `{host}` has no IPv4 address (the YEV TLS client dials IPv4; IPv6 registries are not supported yet)"
+            )
+        })
+}
+
 /// One https GET through the YEV helper; returns the raw HTTP
 /// response bytes. The hostname is resolved here (the YEV TCP
 /// layer dials IPv4 literals), while SNI and certificate hostname
@@ -5676,22 +5863,7 @@ fn https_fetch_raw(
     if host.is_empty() {
         return Err(format!("registry {} has no host", base.display));
     }
-    let dial = {
-        use std::net::ToSocketAddrs;
-        let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| format!("cannot resolve registry host `{host}`: {e}"))?
-            .collect();
-        addrs
-            .iter()
-            .find(|a| a.is_ipv4())
-            .map(|a| a.ip().to_string())
-            .ok_or_else(|| {
-                format!(
-                    "registry host `{host}` has no IPv4 address (the YEV TLS client dials IPv4; IPv6 registries are not supported yet)"
-                )
-            })?
-    };
+    let dial = resolve_dial_host(&host, port)?;
     let ca_file = registry_ca_file()?;
     let helper = build_yev_https_helper("https-fetch", HTTPS_FETCH_MAIN)?;
     let out_path = std::env::temp_dir().join(format!(
@@ -5809,7 +5981,27 @@ fn parse_raw_http_response(
 /// on-disk metadata verbatim when it already lists files (so
 /// signatures stay byte-identical), otherwise a constructed
 /// document with the verified file list and any signature fields.
+/// A yanked version gets `"yanked":true` injected; the signature
+/// payload is computed from named fields, so the extra field does
+/// not affect signature verification, and clients refuse yanked
+/// versions unless YEV_ALLOW_YANKED=1.
 fn served_metadata(
+    dir: &std::path::Path,
+    name: &str,
+    version: &str,
+    yanked: bool,
+) -> Result<(String, Vec<PackageFile>), String> {
+    let (text, files) = served_metadata_inner(dir, name, version)?;
+    if yanked {
+        let trimmed = text.trim_end();
+        if let Some(stripped) = trimmed.strip_suffix('}') {
+            return Ok((format!("{stripped},\"yanked\":true}}\n"), files));
+        }
+    }
+    Ok((text, files))
+}
+
+fn served_metadata_inner(
     dir: &std::path::Path,
     name: &str,
     version: &str,
@@ -5835,7 +6027,7 @@ fn served_metadata(
         );
         if let Some(sig) = &verified.meta.signature {
             json.push_str(&format!(
-                ",\"signature-alg\":\"{}\",\"signature-public-key\":\"{}\",\"signature\":\"{}\"",
+                ",\"signing-alg\":\"{}\",\"signing-public-key\":\"{}\",\"signature\":\"{}\"",
                 json_escape(&sig.alg),
                 json_escape(&sig.public_key),
                 json_escape(&sig.signature)
@@ -5943,15 +6135,8 @@ pub fn snapshot_registry(
         let pkg_docroot = docroot.join("packages").join(&name);
         std::fs::create_dir_all(&pkg_docroot)
             .map_err(|e| format!("cannot create {}: {e}", pkg_docroot.display()))?;
-        let index = format!(
-            "{{\"name\":\"{}\",\"versions\":[{}]}}\n",
-            json_escape(&name),
-            versions
-                .iter()
-                .map(|v| format!("\"{}\"", json_escape(v)))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let yanked = yanked_versions(registry, &name)?;
+        let index = registry_index_json(&name, &versions, &yanked);
         // The versions index lives at packages/{name}.json; the
         // YEV file server maps GET /packages/{name} onto it with
         // its "<path>.json" fallback (see std/https.yev), since
@@ -5963,7 +6148,8 @@ pub fn snapshot_registry(
         .map_err(|e| format!("cannot write package index for `{name}`: {e}"))?;
         for version in &versions {
             let dir = package.path().join(version);
-            let (metadata, files) = served_metadata(&dir, &name, version)?;
+            let (metadata, files) =
+                served_metadata(&dir, &name, version, yanked.iter().any(|y| y == version))?;
             let version_docroot = pkg_docroot.join(version);
             std::fs::create_dir_all(version_docroot.join("files"))
                 .map_err(|e| format!("cannot create {}: {e}", version_docroot.display()))?;
@@ -5993,11 +6179,18 @@ pub fn snapshot_registry(
     Ok(count)
 }
 
-/// `yevc registry serve`: snapshot the registry, then serve the
-/// snapshot over TLS with the YEV https helper in the foreground.
-/// The snapshot is taken once at startup (restart to pick up new
-/// publishes); publishing over TLS is not supported -- publish
-/// locally with `yevc publish` or over HTTP with `yev-studio`.
+/// `yevc registry serve`: verify every published package, then
+/// serve the live registry over TLS in the foreground. The YEV
+/// https helper (std/https.yev `https_serve_dynamic`) terminates
+/// TLS and frames one request per connection; this process
+/// decides each response (`registry_handle_request`: index,
+/// metadata, files, authenticated publish/yank), so publishes
+/// and yanks take effect without a restart. Startup still
+/// snapshots the registry once purely as verification: a
+/// tampered package refuses the serve instead of being served.
+/// Publishing/yanking require a configured token
+/// (`yevc registry token add`); without one the registry is
+/// read-only and mutating requests get 403.
 pub fn registry_serve_tls(
     registry: &std::path::Path,
     port: u16,
@@ -6017,6 +6210,17 @@ pub fn registry_serve_tls(
             private_key.display()
         ));
     }
+    if !registry.is_dir() {
+        return Err(format!(
+            "registry directory {} does not exist",
+            registry.display()
+        ));
+    }
+    // Validate registry state files up front (a corrupt tokens /
+    // owners / yanked file must fail the serve, not a request).
+    let tokens = load_registry_tokens(registry)?;
+    load_registry_owners(registry)?;
+    load_yanked(registry)?;
     let docroot = std::env::temp_dir().join(format!(
         "yev-registry-docroot-{}-{}",
         std::process::id(),
@@ -6028,27 +6232,2348 @@ pub fn registry_serve_tls(
     }
     std::fs::create_dir_all(&docroot)
         .map_err(|e| format!("cannot create snapshot {}: {e}", docroot.display()))?;
+    let verified = snapshot_registry(registry, &docroot);
+    let _ = std::fs::remove_dir_all(&docroot);
+    let count = verified?;
+    let active_tokens = tokens.iter().filter(|t| !t.revoked).count();
+    eprintln!(
+        "yev registry: verified {count} package version(s) in {}; \
+         publishing {}",
+        registry.display(),
+        if active_tokens > 0 {
+            format!("enabled ({active_tokens} active token(s))")
+        } else {
+            "disabled (no tokens configured; read-only)".to_string()
+        }
+    );
+    let ipc_dir = std::env::temp_dir().join(format!(
+        "yev-registry-ipc-{}-{}",
+        std::process::id(),
+        fnv_hash(
+            format!(
+                "{}{}",
+                registry.display(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            )
+            .as_bytes()
+        )
+    ));
+    if ipc_dir.exists() {
+        std::fs::remove_dir_all(&ipc_dir)
+            .map_err(|e| format!("cannot clear IPC dir {}: {e}", ipc_dir.display()))?;
+    }
+    std::fs::create_dir_all(&ipc_dir)
+        .map_err(|e| format!("cannot create IPC dir {}: {e}", ipc_dir.display()))?;
     let result = (|| -> Result<(), String> {
-        let count = snapshot_registry(registry, &docroot)?;
-        eprintln!(
-            "yev registry: snapshotted {count} package version(s) from {}",
-            registry.display()
-        );
-        let helper = build_yev_https_helper("https-serve", HTTPS_SERVE_MAIN)?;
-        let status = std::process::Command::new(&helper)
+        let helper = build_yev_https_helper("https-serve-dynamic", HTTPS_SERVE_DYNAMIC_MAIN)?;
+        let mut child = std::process::Command::new(&helper)
             .arg(port.to_string())
-            .arg(&docroot)
+            .arg(&ipc_dir)
             .arg(cert_chain)
             .arg(private_key)
             .arg(max_requests.to_string())
-            .status()
+            .spawn()
             .map_err(|e| format!("cannot run the https serve helper: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("https registry server exited with {status}"))
+        // Host loop: answer each framed request until the helper
+        // exits (max_requests reached or a fatal error).
+        loop {
+            let req_ready = ipc_dir.join("req.ready");
+            if req_ready.is_file() {
+                let ready_text = std::fs::read_to_string(&req_ready).unwrap_or_default();
+                let mut fields = ready_text.split_whitespace();
+                let seq: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let declared: usize = fields
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(usize::MAX);
+                let request = std::fs::read(ipc_dir.join("req.bin")).unwrap_or_default();
+                let _ = std::fs::remove_file(&req_ready);
+                let _ = std::fs::remove_file(ipc_dir.join("req.bin"));
+                let response = if request.len() == declared {
+                    registry_handle_request(registry, &request)
+                } else {
+                    registry_error_response(400, "malformed request framing")
+                };
+                // One log line per request (method, path,
+                // status; never headers or bodies, so no token
+                // material reaches the log).
+                let request_line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let status = String::from_utf8_lossy(&response)
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("?")
+                    .to_string();
+                eprintln!("yev registry: {request_line} -> {status}");
+                std::fs::write(ipc_dir.join("resp.bin"), &response)
+                    .map_err(|e| format!("cannot write registry response: {e}"))?;
+                std::fs::write(
+                    ipc_dir.join("resp.ready"),
+                    format!("{seq} {}", response.len()),
+                )
+                .map_err(|e| format!("cannot write registry response: {e}"))?;
+                continue;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(format!("https registry server exited with {status}"));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                Err(e) => return Err(format!("https registry server wait failed: {e}")),
+            }
         }
     })();
-    let _ = std::fs::remove_dir_all(&docroot);
+    let _ = std::fs::remove_dir_all(&ipc_dir);
     result
+}
+
+// ---------------------------------------------------------------------
+// Public package registry: authenticated publish over TLS, yank,
+// ownership and audit (wave 7; docs/REGISTRY.md declares the
+// criteria and the honest limits).
+//
+// A registry is a directory: {name}/{version}/ package dirs as
+// `yevc publish` writes them, plus state in .registry/:
+//   tokens.json  owner bearer tokens, SHA-256 hashes only
+//   owners.json  package -> owners + pinned signer public key
+//   yanked.json  package -> yanked versions
+//   audit.log    append-only hash-chained JSON lines
+// `yevc registry serve` serves it over TLS (YEV std/https.yev
+// terminates TLS; `registry_handle_request` below decides every
+// response). Publishing is https-only, requires a bearer token
+// AND a valid Ed25519 package signature, pins the first
+// publisher as owner + signer, and versions are immutable.
+// Yanked versions leave the index and are refused by clients
+// unless YEV_ALLOW_YANKED=1 (lockfile reproduction).
+// ---------------------------------------------------------------------
+
+/// YEV_ALLOW_YANKED=1 lets a client resolve/download a yanked
+/// version (reproducing an existing lockfile). Default: refuse.
+pub fn allow_yanked() -> bool {
+    std::env::var("YEV_ALLOW_YANKED").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+fn registry_state_dir(registry: &std::path::Path) -> std::path::PathBuf {
+    registry.join(".registry")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Write via a sibling temp file + rename, so a crash never
+/// leaves a torn state file. `private` restricts to 0600 (unix).
+fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let _ = private;
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+}
+
+fn read_state_json(path: &std::path::Path) -> Result<Option<Json>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_json(&text)
+            .map(Some)
+            .map_err(|e| format!("registry state {} is corrupt: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+// --- Tokens -----------------------------------------------------------
+
+pub struct RegistryToken {
+    pub owner: String,
+    /// SHA-256 hex of the bearer token (the token itself is
+    /// shown once at creation and never stored).
+    pub sha256: String,
+    pub created: u64,
+    pub revoked: bool,
+}
+
+impl RegistryToken {
+    /// Short public identifier for list/revoke (hash prefix).
+    pub fn id(&self) -> &str {
+        &self.sha256[..12.min(self.sha256.len())]
+    }
+}
+
+fn load_registry_tokens(registry: &std::path::Path) -> Result<Vec<RegistryToken>, String> {
+    let path = registry_state_dir(registry).join("tokens.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Vec::new());
+    };
+    let items = json
+        .get("tokens")
+        .and_then(Json::as_arr)
+        .ok_or_else(|| format!("registry state {} has no \"tokens\" list", path.display()))?;
+    let mut tokens = Vec::new();
+    for item in items {
+        let owner = item
+            .get("owner")
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "registry state {} has a token without owner",
+                    path.display()
+                )
+            })?
+            .to_string();
+        let sha256 = item
+            .get("sha256")
+            .and_then(Json::as_str)
+            .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                format!(
+                    "registry state {} has a token without a valid sha256",
+                    path.display()
+                )
+            })?
+            .to_ascii_lowercase();
+        tokens.push(RegistryToken {
+            owner,
+            sha256,
+            created: item.get("created").and_then(Json::as_u64).unwrap_or(0),
+            revoked: matches!(item.get("revoked"), Some(Json::Bool(true))),
+        });
+    }
+    Ok(tokens)
+}
+
+fn save_registry_tokens(
+    registry: &std::path::Path,
+    tokens: &[RegistryToken],
+) -> Result<(), String> {
+    let items: Vec<String> = tokens
+        .iter()
+        .map(|t| {
+            format!(
+                "{{\"owner\":\"{}\",\"sha256\":\"{}\",\"created\":{},\"revoked\":{}}}",
+                json_escape(&t.owner),
+                t.sha256,
+                t.created,
+                t.revoked
+            )
+        })
+        .collect();
+    let text = format!("{{\"tokens\":[{}]}}\n", items.join(","));
+    atomic_write(
+        &registry_state_dir(registry).join("tokens.json"),
+        text.as_bytes(),
+        true,
+    )
+}
+
+/// Create a bearer token for `owner`; returns the token text
+/// (shown once by the CLI, only its SHA-256 is stored).
+pub fn registry_token_add(registry: &std::path::Path, owner: &str) -> Result<String, String> {
+    if !valid_package_name(owner) {
+        return Err(format!(
+            "invalid owner name `{owner}` (letters, digits, `-`, `_`; max 64)"
+        ));
+    }
+    if !registry.is_dir() {
+        std::fs::create_dir_all(registry)
+            .map_err(|e| format!("cannot create registry {}: {e}", registry.display()))?;
+    }
+    let mut tokens = load_registry_tokens(registry)?;
+    let token = format!("yev_{}", hex_encode(&generate_seed()?));
+    tokens.push(RegistryToken {
+        owner: owner.to_string(),
+        sha256: sha256_hex(token.as_bytes()),
+        created: unix_now(),
+        revoked: false,
+    });
+    save_registry_tokens(registry, &tokens)?;
+    audit_append(registry, "token-add", "", "", owner, "", "ok", "")?;
+    Ok(token)
+}
+
+pub fn registry_token_list(registry: &std::path::Path) -> Result<Vec<RegistryToken>, String> {
+    load_registry_tokens(registry)
+}
+
+/// Revoke tokens of `owner` (all of them, or only the one whose
+/// id starts with `id_prefix`). Returns how many were revoked.
+pub fn registry_token_revoke(
+    registry: &std::path::Path,
+    owner: &str,
+    id_prefix: Option<&str>,
+) -> Result<usize, String> {
+    let mut tokens = load_registry_tokens(registry)?;
+    let mut revoked = 0;
+    for token in &mut tokens {
+        if token.owner == owner
+            && !token.revoked
+            && id_prefix.is_none_or(|prefix| token.sha256.starts_with(prefix))
+        {
+            token.revoked = true;
+            revoked += 1;
+        }
+    }
+    if revoked > 0 {
+        save_registry_tokens(registry, &tokens)?;
+        audit_append(
+            registry,
+            "token-revoke",
+            "",
+            "",
+            owner,
+            "",
+            "ok",
+            &format!("{revoked} token(s)"),
+        )?;
+    }
+    Ok(revoked)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// --- Owners -----------------------------------------------------------
+
+pub struct PackageOwner {
+    pub owners: Vec<String>,
+    /// Pinned Ed25519 signer public key hex (first publisher).
+    pub signer: String,
+    pub created: u64,
+}
+
+fn load_registry_owners(
+    registry: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, PackageOwner>, String> {
+    let path = registry_state_dir(registry).join("owners.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Default::default());
+    };
+    let packages = match json.get("packages") {
+        Some(Json::Obj(pairs)) => pairs.clone(),
+        _ => {
+            return Err(format!(
+                "registry state {} has no \"packages\" object",
+                path.display()
+            ))
+        }
+    };
+    let mut owners = std::collections::BTreeMap::new();
+    for (name, value) in &packages {
+        let list: Vec<String> = value
+            .get("owners")
+            .and_then(Json::as_arr)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|o| o.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let signer = value
+            .get("signer")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        owners.insert(
+            name.clone(),
+            PackageOwner {
+                owners: list,
+                signer,
+                created: value.get("created").and_then(Json::as_u64).unwrap_or(0),
+            },
+        );
+    }
+    Ok(owners)
+}
+
+fn save_registry_owners(
+    registry: &std::path::Path,
+    owners: &std::collections::BTreeMap<String, PackageOwner>,
+) -> Result<(), String> {
+    let items: Vec<String> = owners
+        .iter()
+        .map(|(name, record)| {
+            format!(
+                "\"{}\":{{\"owners\":[{}],\"signer\":\"{}\",\"created\":{}}}",
+                json_escape(name),
+                record
+                    .owners
+                    .iter()
+                    .map(|o| format!("\"{}\"", json_escape(o)))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                record.signer,
+                record.created
+            )
+        })
+        .collect();
+    let text = format!("{{\"packages\":{{{}}}}}\n", items.join(","));
+    atomic_write(
+        &registry_state_dir(registry).join("owners.json"),
+        text.as_bytes(),
+        false,
+    )
+}
+
+// --- Yanked versions ----------------------------------------------------
+
+fn load_yanked(
+    registry: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let path = registry_state_dir(registry).join("yanked.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Default::default());
+    };
+    let packages = match json.get("yanked") {
+        Some(Json::Obj(pairs)) => pairs.clone(),
+        _ => {
+            return Err(format!(
+                "registry state {} has no \"yanked\" object",
+                path.display()
+            ))
+        }
+    };
+    let mut yanked = std::collections::BTreeMap::new();
+    for (name, value) in &packages {
+        let versions: Vec<String> = value
+            .as_arr()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter(|v| valid_version(v))
+                    .collect()
+            })
+            .unwrap_or_default();
+        yanked.insert(name.clone(), versions);
+    }
+    Ok(yanked)
+}
+
+fn save_yanked(
+    registry: &std::path::Path,
+    yanked: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let items: Vec<String> = yanked
+        .iter()
+        .filter(|(_, versions)| !versions.is_empty())
+        .map(|(name, versions)| {
+            format!(
+                "\"{}\":[{}]",
+                json_escape(name),
+                versions
+                    .iter()
+                    .map(|v| format!("\"{}\"", json_escape(v)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect();
+    let text = format!("{{\"yanked\":{{{}}}}}\n", items.join(","));
+    atomic_write(
+        &registry_state_dir(registry).join("yanked.json"),
+        text.as_bytes(),
+        false,
+    )
+}
+
+/// Yanked versions of one package (empty when none / no state).
+pub fn yanked_versions(registry: &std::path::Path, name: &str) -> Result<Vec<String>, String> {
+    Ok(load_yanked(registry)?.remove(name).unwrap_or_default())
+}
+
+fn set_yanked(
+    registry: &std::path::Path,
+    name: &str,
+    version: &str,
+    yank: bool,
+) -> Result<bool, String> {
+    let mut yanked = load_yanked(registry)?;
+    let versions = yanked.entry(name.to_string()).or_default();
+    let present = versions.iter().any(|v| v == version);
+    if yank && !present {
+        versions.push(version.to_string());
+        versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+    } else if !yank && present {
+        versions.retain(|v| v != version);
+    } else {
+        return Ok(false); // already in the requested state
+    }
+    save_yanked(registry, &yanked)?;
+    Ok(true)
+}
+
+/// Yank/unyank in a local registry directory (filesystem access
+/// is the authority; the https path requires an owner token).
+pub fn registry_yank_local(
+    registry: &std::path::Path,
+    name: &str,
+    version: &str,
+    yank: bool,
+) -> Result<String, String> {
+    if !valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    if !valid_version(version) {
+        return Err(format!("invalid version `{version}`"));
+    }
+    if !registry.join(name).join(version).is_dir() {
+        return Err(format!(
+            "package `{name}` {version} not found in registry {}",
+            registry.display()
+        ));
+    }
+    let changed = set_yanked(registry, name, version, yank)?;
+    audit_append(
+        registry,
+        if yank { "yank" } else { "unyank" },
+        name,
+        version,
+        "local",
+        "",
+        "ok",
+        if changed { "" } else { "already in state" },
+    )?;
+    Ok(format!(
+        "{} {name} {version} in {}{}",
+        if yank { "yanked" } else { "unyanked" },
+        registry.display(),
+        if changed {
+            ""
+        } else {
+            " (already in that state)"
+        }
+    ))
+}
+
+// --- Audit log ----------------------------------------------------------
+
+pub struct AuditEntry {
+    pub seq: u64,
+    pub ts: u64,
+    pub action: String,
+    pub package: String,
+    pub version: String,
+    pub owner: String,
+    pub signer: String,
+    pub result: String,
+    pub detail: String,
+}
+
+#[allow(clippy::too_many_arguments)] // one argument per hashed field, by design
+fn audit_hash(
+    seq: u64,
+    ts: u64,
+    action: &str,
+    package: &str,
+    version: &str,
+    owner: &str,
+    signer: &str,
+    result: &str,
+    detail: &str,
+    prev: &str,
+) -> String {
+    sha256_hex(
+        format!(
+            "{seq}\n{ts}\n{action}\n{package}\n{version}\n{owner}\n{signer}\n{result}\n{detail}\n{prev}"
+        )
+        .as_bytes(),
+    )
+}
+
+fn audit_log_path(registry: &std::path::Path) -> std::path::PathBuf {
+    registry_state_dir(registry).join("audit.log")
+}
+
+/// Read and verify the whole hash chain. A missing log is an
+/// empty chain; any tampered, reordered or truncated line is an
+/// error naming the line.
+pub fn registry_audit_verify(registry: &std::path::Path) -> Result<Vec<AuditEntry>, String> {
+    let path = audit_log_path(registry);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut entries = Vec::new();
+    let mut prev = "0".repeat(64);
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let json = parse_json(line)
+            .map_err(|e| format!("audit log line {} is corrupt: {e}", index + 1))?;
+        let field = |key: &str| -> String {
+            json.get(key)
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let seq = json.get("seq").and_then(Json::as_u64).unwrap_or(0);
+        let ts = json.get("ts").and_then(Json::as_u64).unwrap_or(0);
+        let entry = AuditEntry {
+            seq,
+            ts,
+            action: field("action"),
+            package: field("package"),
+            version: field("version"),
+            owner: field("owner"),
+            signer: field("signer"),
+            result: field("result"),
+            detail: field("detail"),
+        };
+        if seq != entries.len() as u64 + 1 {
+            return Err(format!(
+                "audit log line {} has seq {seq}, expected {} (entries removed or reordered)",
+                index + 1,
+                entries.len() + 1
+            ));
+        }
+        if field("prev") != prev {
+            return Err(format!(
+                "audit log line {} does not chain to the previous entry (tampered)",
+                index + 1
+            ));
+        }
+        let expected = audit_hash(
+            entry.seq,
+            entry.ts,
+            &entry.action,
+            &entry.package,
+            &entry.version,
+            &entry.owner,
+            &entry.signer,
+            &entry.result,
+            &entry.detail,
+            &prev,
+        );
+        if field("hash") != expected {
+            return Err(format!(
+                "audit log line {} hash mismatch (tampered)",
+                index + 1
+            ));
+        }
+        prev = expected;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// Append one entry. The existing chain is verified first, so a
+/// tampered log fails mutations closed instead of extending a
+/// broken chain. Never log secrets: callers pass owner names and
+/// signer fingerprints only.
+#[allow(clippy::too_many_arguments)] // one argument per audit field, by design
+fn audit_append(
+    registry: &std::path::Path,
+    action: &str,
+    package: &str,
+    version: &str,
+    owner: &str,
+    signer: &str,
+    result: &str,
+    detail: &str,
+) -> Result<(), String> {
+    let entries = registry_audit_verify(registry)?;
+    let seq = entries.len() as u64 + 1;
+    let ts = unix_now();
+    let prev = if entries.is_empty() {
+        "0".repeat(64)
+    } else {
+        // Recompute the tail hash from the verified last entry.
+        let path = audit_log_path(registry);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        let json = parse_json(last).map_err(|e| format!("audit log tail is corrupt: {e}"))?;
+        json.get("hash")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let hash = audit_hash(
+        seq, ts, action, package, version, owner, signer, result, detail, &prev,
+    );
+    let line = format!(
+        "{{\"seq\":{seq},\"ts\":{ts},\"action\":\"{}\",\"package\":\"{}\",\
+         \"version\":\"{}\",\"owner\":\"{}\",\"signer\":\"{}\",\"result\":\"{}\",\
+         \"detail\":\"{}\",\"prev\":\"{prev}\",\"hash\":\"{hash}\"}}\n",
+        json_escape(action),
+        json_escape(package),
+        json_escape(version),
+        json_escape(owner),
+        json_escape(signer),
+        json_escape(result),
+        json_escape(detail),
+    );
+    let path = audit_log_path(registry);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("cannot append to {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("cannot sync {}: {e}", path.display()))
+}
+
+// --- Index --------------------------------------------------------------
+
+/// Versions index JSON: `versions` excludes yanked versions,
+/// which are listed separately under `yanked`.
+fn registry_index_json(name: &str, versions: &[String], yanked: &[String]) -> String {
+    let list = |items: &[String]| {
+        items
+            .iter()
+            .map(|v| format!("\"{}\"", json_escape(v)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let live: Vec<String> = versions
+        .iter()
+        .filter(|v| !yanked.iter().any(|y| y == *v))
+        .cloned()
+        .collect();
+    let yanked_live: Vec<String> = yanked
+        .iter()
+        .filter(|y| versions.iter().any(|v| v == *y))
+        .cloned()
+        .collect();
+    format!(
+        "{{\"name\":\"{}\",\"versions\":[{}],\"yanked\":[{}]}}\n",
+        json_escape(name),
+        list(&live),
+        list(&yanked_live)
+    )
+}
+
+fn registry_package_versions(
+    registry: &std::path::Path,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    let pkg_dir = registry.join(name);
+    let mut versions: Vec<String> = match std::fs::read_dir(&pkg_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|v| valid_version(v))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", pkg_dir.display())),
+    };
+    versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+    Ok(versions)
+}
+
+// --- Tar reader (publish upload) ----------------------------------------
+
+const REGISTRY_MAX_UPLOAD: usize = 16 * 1024 * 1024;
+
+/// Parse a ustar archive (the format `tar_bytes` writes).
+/// Regular files only: links, devices and other typeflags are
+/// refused, header checksums are verified, paths must be safe
+/// package-relative paths, duplicates are refused.
+fn parse_tar(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if data.len() > REGISTRY_MAX_UPLOAD {
+        return Err(format!(
+            "package archive is over the {} MiB upload limit",
+            REGISTRY_MAX_UPLOAD / (1024 * 1024)
+        ));
+    }
+    fn octal(field: &[u8]) -> Option<u64> {
+        let text = std::str::from_utf8(field).ok()?;
+        let text = text.trim_matches(|c| c == '\0' || c == ' ');
+        if text.is_empty() {
+            return Some(0);
+        }
+        u64::from_str_radix(text, 8).ok()
+    }
+    fn text_field(field: &[u8]) -> String {
+        let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+        String::from_utf8_lossy(&field[..end]).to_string()
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    let mut offset = 0usize;
+    while offset + 512 <= data.len() {
+        let header = &data[offset..offset + 512];
+        if header.iter().all(|b| *b == 0) {
+            break; // end-of-archive blocks
+        }
+        // Header checksum: sum with the checksum field as spaces
+        // (accept the historical signed-byte variant too).
+        let stored = octal(&header[148..156])
+            .ok_or("package archive has a malformed tar header checksum")?;
+        let unsigned: u64 = header
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if (148..156).contains(&i) {
+                    b' ' as u64
+                } else {
+                    *b as u64
+                }
+            })
+            .sum();
+        let signed: i64 = header
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if (148..156).contains(&i) {
+                    b' ' as i64
+                } else {
+                    *b as i8 as i64
+                }
+            })
+            .sum();
+        if stored != unsigned && stored as i64 != signed {
+            return Err("package archive tar header checksum mismatch (corrupt upload)".into());
+        }
+        if &header[257..262] != b"ustar" {
+            return Err("package archive is not a ustar tar".into());
+        }
+        let name = text_field(&header[0..100]);
+        let prefix = text_field(&header[345..500]);
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let size =
+            octal(&header[124..136]).ok_or("package archive has a malformed tar size field")?;
+        let typeflag = header[156];
+        offset += 512;
+        if size > REGISTRY_MAX_UPLOAD as u64 || offset + size as usize > data.len() {
+            return Err("package archive is truncated or over the upload limit".into());
+        }
+        let body = data[offset..offset + size as usize].to_vec();
+        offset += (size as usize).div_ceil(512) * 512;
+        match typeflag {
+            b'0' | 0 => {
+                if !safe_package_path(&path) {
+                    return Err(format!("package archive contains unsafe path `{path}`"));
+                }
+                if entries.iter().any(|(seen, _)| seen == &path) {
+                    return Err(format!("package archive lists `{path}` twice"));
+                }
+                total = total.saturating_add(size);
+                if total > REGISTRY_MAX_UPLOAD as u64 {
+                    return Err("package archive contents are over the upload limit".into());
+                }
+                entries.push((path, body));
+                if entries.len() > 4097 {
+                    return Err("package archive lists too many files (max 4096 + metadata)".into());
+                }
+            }
+            b'5' => {
+                // Directory entry: no content, nothing to store.
+                if size != 0 {
+                    return Err("package archive has a directory entry with content".into());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "package archive contains a non-file tar entry (typeflag `{}`); links and devices are refused",
+                    other as char
+                ));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err("package archive is empty".into());
+    }
+    Ok(entries)
+}
+
+// --- HTTP request handling ------------------------------------------------
+
+struct RegistryRequest {
+    method: String,
+    /// Percent-decoded path segments (no leading empty segment).
+    segments: Vec<String>,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RegistryRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let text = String::from_utf8(out).ok()?;
+    if text.is_empty()
+        || text.contains('/')
+        || text.contains('\\')
+        || text.contains('\0')
+        || text == "."
+        || text == ".."
+    {
+        return None;
+    }
+    Some(text)
+}
+
+/// Parse one raw HTTP request (as framed by std/https.yev).
+/// Errors are (status, message) for a JSON error response.
+fn parse_registry_request(raw: &[u8]) -> Result<RegistryRequest, (u16, String)> {
+    let header_end = find_subslice(raw, b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .or_else(|| find_subslice(raw, b"\n\n").map(|pos| pos + 2))
+        .ok_or((400, "malformed request: no header terminator".to_string()))?;
+    if header_end > HTTP_MAX_HEADER {
+        return Err((431, "request headers too large".to_string()));
+    }
+    let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let mut lines = header_text.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    if method.is_empty() || target.is_empty() || !target.starts_with('/') {
+        return Err((400, "malformed request line".to_string()));
+    }
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err((400, "malformed request header".to_string()));
+        };
+        headers.push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
+        if headers.len() > 128 {
+            return Err((431, "too many request headers".to_string()));
+        }
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let mut segments = Vec::new();
+    if path != "/" {
+        for segment in path.trim_start_matches('/').split('/') {
+            match percent_decode_segment(segment) {
+                Some(decoded) => segments.push(decoded),
+                // Unsafe segments (.., %2f, ...) are simply not
+                // found, as the static file server answered.
+                None => return Err((404, "not found".to_string())),
+            }
+        }
+    }
+    let content_length = headers
+        .iter()
+        .filter(|(key, _)| key == "content-length")
+        .map(|(_, value)| value.parse::<usize>().ok())
+        .collect::<Vec<_>>();
+    if content_length.iter().any(|value| value.is_none())
+        || content_length.windows(2).any(|pair| pair[0] != pair[1])
+    {
+        return Err((400, "malformed or conflicting Content-Length".to_string()));
+    }
+    let body = match content_length.first().copied().flatten() {
+        Some(length) => {
+            if length > REGISTRY_MAX_UPLOAD {
+                return Err((413, "request body over the 16 MiB limit".to_string()));
+            }
+            if raw.len() - header_end < length {
+                return Err((400, "request body closed early".to_string()));
+            }
+            raw[header_end..header_end + length].to_vec()
+        }
+        None => {
+            if matches!(method.as_str(), "PUT" | "POST") {
+                return Err((411, "Content-Length required".to_string()));
+            }
+            Vec::new()
+        }
+    };
+    Ok(RegistryRequest {
+        method,
+        segments,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn registry_status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        422 => "Unprocessable Content",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        _ => "Status",
+    }
+}
+
+fn registry_response(status: u16, content_type: &str, body: &[u8], head_only: bool) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        registry_status_text(status),
+        body.len()
+    )
+    .into_bytes();
+    if !head_only {
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+fn registry_json_response(status: u16, body: &str, head_only: bool) -> Vec<u8> {
+    registry_response(status, "application/json", body.as_bytes(), head_only)
+}
+
+fn registry_error_response(status: u16, message: &str) -> Vec<u8> {
+    registry_json_response(
+        status,
+        &format!("{{\"error\":\"{}\"}}\n", json_escape(message)),
+        false,
+    )
+}
+
+// --- Authentication -------------------------------------------------------
+
+enum RegistryAuth {
+    /// No active tokens: mutating routes are disabled.
+    Disabled,
+    Owner(String),
+}
+
+/// Authenticate a mutating request. The token itself is never
+/// logged or stored; only its SHA-256 is compared (constant
+/// time, against every active token).
+fn registry_authenticate(
+    registry: &std::path::Path,
+    request: &RegistryRequest,
+) -> Result<RegistryAuth, (u16, String)> {
+    let tokens = load_registry_tokens(registry).map_err(|e| (500, e))?;
+    if tokens.iter().all(|t| t.revoked) {
+        return Ok(RegistryAuth::Disabled);
+    }
+    let Some(header) = request.header("authorization") else {
+        return Err((
+            401,
+            "authentication required: send Authorization: Bearer <token> \
+             (token from `yevc registry token add`, client env YEV_REGISTRY_TOKEN)"
+                .to_string(),
+        ));
+    };
+    let Some(token) = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+    else {
+        return Err((401, "Authorization must be a Bearer token".to_string()));
+    };
+    let presented = sha256_hex(token.trim().as_bytes());
+    let mut owner: Option<String> = None;
+    for candidate in &tokens {
+        if !candidate.revoked && ct_eq(presented.as_bytes(), candidate.sha256.as_bytes()) {
+            owner = Some(candidate.owner.clone());
+        }
+    }
+    match owner {
+        Some(owner) => Ok(RegistryAuth::Owner(owner)),
+        None => Err((401, "invalid or revoked registry token".to_string())),
+    }
+}
+
+// --- Publish / yank ---------------------------------------------------------
+
+/// Validate and store one published package. Returns
+/// (status, JSON body). Every rejection is audited by the caller.
+fn registry_publish(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    version: &str,
+    archive: &[u8],
+) -> (u16, String) {
+    let reject = |status: u16, message: String| {
+        (
+            status,
+            format!("{{\"error\":\"{}\"}}\n", json_escape(&message)),
+        )
+    };
+    let entries = match parse_tar(archive) {
+        Ok(entries) => entries,
+        Err(e) => return reject(400, e),
+    };
+    let Some((_, meta_bytes)) = entries.iter().find(|(path, _)| path == "yev-package.json") else {
+        return reject(
+            400,
+            "package archive has no yev-package.json (publish with `yevc publish`)".into(),
+        );
+    };
+    let meta_text = match String::from_utf8(meta_bytes.clone()) {
+        Ok(text) => text,
+        Err(_) => return reject(400, "yev-package.json is not UTF-8".into()),
+    };
+    let meta = match parse_package_meta(&meta_text) {
+        Ok(meta) => meta,
+        Err(e) => return reject(400, e),
+    };
+    if meta.name != name || meta.version != version {
+        return reject(
+            400,
+            format!(
+                "package metadata is for `{} {}` but the publish URL is `{name} {version}`",
+                meta.name, meta.version
+            ),
+        );
+    }
+    // Remote publishing requires a signature: the registry must
+    // be able to pin who may publish this package.
+    let Some(signature) = &meta.signature else {
+        return reject(
+            400,
+            "unsigned packages cannot be published to a registry; \
+             sign with `yevc publish --sign-key <key>` (see `yevc keygen`)"
+                .into(),
+        );
+    };
+    let Some(listed) = &meta.files else {
+        return reject(400, "yev-package.json lists no files".into());
+    };
+    let Some(entry_hash) = &meta.entry_hash else {
+        return reject(400, "yev-package.json has no entry-hash".into());
+    };
+    if !safe_package_path(&meta.entry) || !listed.iter().any(|f| f.path == meta.entry) {
+        return reject(
+            400,
+            format!("package entry `{}` is not among its files", meta.entry),
+        );
+    }
+    // The archive must contain exactly the listed files (plus
+    // metadata), each matching its published SHA-256/size, and
+    // no secret paths.
+    let mut actual: Vec<PackageFile> = Vec::new();
+    for (path, bytes) in &entries {
+        if path == "yev-package.json" || path == "yev-files.json" {
+            continue;
+        }
+        if is_secret_rel_path(path) {
+            return reject(
+                400,
+                format!("package archive contains secret/metadata file `{path}`"),
+            );
+        }
+        actual.push(PackageFile {
+            path: path.clone(),
+            sha256: sha256_hex(bytes),
+            size: bytes.len() as u64,
+        });
+    }
+    actual.sort_by(|a, b| a.path.cmp(&b.path));
+    if actual != *listed {
+        let detail = listed
+            .iter()
+            .find(|f| !actual.iter().any(|a| a == *f))
+            .map(|f| {
+                format!(
+                    "file `{}` does not match its published SHA-256/size",
+                    f.path
+                )
+            })
+            .or_else(|| {
+                actual
+                    .iter()
+                    .find(|a| !listed.iter().any(|f| f.path == a.path))
+                    .map(|a| format!("unlisted file `{}` in archive", a.path))
+            })
+            .unwrap_or_else(|| "file list mismatch".to_string());
+        return reject(
+            422,
+            format!("package `{name}` {version} failed its file integrity check: {detail}"),
+        );
+    }
+    // Entry hash must match the entry bytes in the archive.
+    let entry_bytes = entries
+        .iter()
+        .find(|(path, _)| path == &meta.entry)
+        .map(|(_, bytes)| bytes.clone())
+        .unwrap_or_default();
+    if fnv_hash(&entry_bytes) != *entry_hash {
+        return reject(
+            422,
+            format!("package `{name}` {version} entry hash does not match its entry file"),
+        );
+    }
+    // Ed25519 signature over name/version/entry/files.
+    let signer =
+        match verify_package_signature(name, version, &meta.entry, entry_hash, listed, signature) {
+            Ok(signer) => signer,
+            Err(e) => return reject(422, e),
+        };
+    // Ownership + signer pinning.
+    let mut owners = match load_registry_owners(registry) {
+        Ok(owners) => owners,
+        Err(e) => return reject(500, e),
+    };
+    let claim = match owners.get(name) {
+        Some(record) => {
+            if !record.owners.iter().any(|o| o == owner) {
+                return reject(
+                    403,
+                    format!(
+                        "package `{name}` is owned by {}; `{owner}` cannot publish it",
+                        record.owners.join(", ")
+                    ),
+                );
+            }
+            if !record.signer.is_empty() && record.signer != signer {
+                return reject(
+                    403,
+                    format!(
+                        "package `{name}` is pinned to signer {}; this publish is signed by {} \
+                         (key rotation is an operator action on owners.json)",
+                        key_fingerprint(&record.signer),
+                        key_fingerprint(&signer)
+                    ),
+                );
+            }
+            false
+        }
+        None => {
+            // Claiming a name that already has locally-published
+            // versions: the signer must match the existing
+            // signed versions, so a name cannot be hijacked by
+            // publishing over a local registry.
+            if let Ok(existing) = registry_package_versions(registry, name) {
+                for existing_version in existing.iter().rev() {
+                    let meta_path = registry
+                        .join(name)
+                        .join(existing_version)
+                        .join("yev-package.json");
+                    if let Ok(text) = std::fs::read_to_string(&meta_path) {
+                        if let Ok(existing_meta) = parse_package_meta(&text) {
+                            if let Some(existing_sig) = &existing_meta.signature {
+                                if existing_sig.public_key != signer {
+                                    return reject(
+                                        403,
+                                        format!(
+                                            "package `{name}` {existing_version} is signed by {}; \
+                                             refusing to claim the name with a different signer {}",
+                                            key_fingerprint(&existing_sig.public_key),
+                                            key_fingerprint(&signer)
+                                        ),
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+    };
+    // Versions are immutable, yanked or not.
+    let dest = registry.join(name).join(version);
+    if dest.exists() {
+        return reject(
+            409,
+            format!("package `{name}` {version} is already published; versions are immutable"),
+        );
+    }
+    // Stage beside the destination, verify the staged tree as a
+    // consumer would, then rename into place.
+    let staging = registry
+        .join(name)
+        .join(format!(".staging-{version}-{}", std::process::id()));
+    let staged = (|| -> Result<(), String> {
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+        }
+        for (path, bytes) in &entries {
+            if path == "yev-files.json" {
+                continue; // rewritten below from the verified list
+            }
+            let target = staging.join(path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(
+            staging.join("yev-files.json"),
+            format!("{{\"files\":{}}}\n", package_files_json(listed)),
+        )
+        .map_err(|e| e.to_string())?;
+        verify_package_dir(&staging, Some(name), Some(version))
+            .map_err(|e| format!("staged package did not verify: {e}"))?;
+        std::fs::rename(&staging, &dest).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_dir_all(&staging);
+        return reject(500, format!("publish failed: {e}"));
+    }
+    if claim {
+        owners.insert(
+            name.to_string(),
+            PackageOwner {
+                owners: vec![owner.to_string()],
+                signer: signer.clone(),
+                created: unix_now(),
+            },
+        );
+        if let Err(e) = save_registry_owners(registry, &owners) {
+            return reject(
+                500,
+                format!("published {name} {version} but recording ownership failed: {e}"),
+            );
+        }
+    }
+    (
+        201,
+        format!(
+            "{{\"published\":\"{}\",\"version\":\"{}\",\"owner\":\"{}\",\"signer\":\"{}\"}}\n",
+            json_escape(name),
+            json_escape(version),
+            json_escape(owner),
+            key_fingerprint(&signer)
+        ),
+    )
+}
+
+fn registry_yank(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    version: &str,
+    yank: bool,
+) -> (u16, String) {
+    let reject = |status: u16, message: String| {
+        (
+            status,
+            format!("{{\"error\":\"{}\"}}\n", json_escape(&message)),
+        )
+    };
+    if !registry.join(name).join(version).is_dir() {
+        return reject(404, format!("package `{name}` {version} not found"));
+    }
+    let owners = match load_registry_owners(registry) {
+        Ok(owners) => owners,
+        Err(e) => return reject(500, e),
+    };
+    match owners.get(name) {
+        Some(record) if record.owners.iter().any(|o| o == owner) => {}
+        Some(record) => {
+            return reject(
+                403,
+                format!(
+                    "package `{name}` is owned by {}; `{owner}` cannot {} it",
+                    record.owners.join(", "),
+                    if yank { "yank" } else { "unyank" }
+                ),
+            )
+        }
+        None => {
+            return reject(
+                403,
+                format!(
+                    "package `{name}` has no recorded owner (published locally?); \
+                     yank it in the registry directory with `yevc yank` or claim \
+                     ownership by publishing a new version"
+                ),
+            )
+        }
+    }
+    match set_yanked(registry, name, version, yank) {
+        Ok(changed) => (
+            200,
+            format!(
+                "{{\"package\":\"{}\",\"version\":\"{}\",\"yanked\":{},\"changed\":{}}}\n",
+                json_escape(name),
+                json_escape(version),
+                yank,
+                changed
+            ),
+        ),
+        Err(e) => reject(500, e),
+    }
+}
+
+// --- Request router ---------------------------------------------------------
+
+/// Decide the response to one raw HTTP request against a
+/// registry directory. Pure with respect to the network: the
+/// TLS helper frames requests, this function owns policy.
+/// Mutating routes are audited (success and rejection); reads
+/// are not.
+pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8> {
+    let request = match parse_registry_request(raw) {
+        Ok(request) => request,
+        Err((status, message)) => return registry_error_response(status, &message),
+    };
+    let head_only = request.method == "HEAD";
+    let segments: Vec<&str> = request.segments.iter().map(String::as_str).collect();
+    match segments.as_slice() {
+        [] => {
+            if matches!(request.method.as_str(), "GET" | "HEAD") {
+                registry_json_response(
+                    200,
+                    "{\"name\":\"yev-registry\",\"protocol\":1,\
+                     \"index\":\"GET /packages/{name}\",\
+                     \"publish\":\"PUT /packages/{name}/{version} (Bearer token, signed tar)\",\
+                     \"yank\":\"POST /packages/{name}/{version}/yank\"}\n",
+                    head_only,
+                )
+            } else {
+                registry_error_response(405, "method not allowed")
+            }
+        }
+        ["packages", name] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            if !valid_package_name(name) {
+                return registry_error_response(404, &format!("package `{name}` not found"));
+            }
+            let versions = match registry_package_versions(registry, name) {
+                Ok(versions) => versions,
+                Err(e) => return registry_error_response(500, &e),
+            };
+            if versions.is_empty() {
+                return registry_error_response(404, &format!("package `{name}` not found"));
+            }
+            match yanked_versions(registry, name) {
+                Ok(yanked) => registry_json_response(
+                    200,
+                    &registry_index_json(name, &versions, &yanked),
+                    head_only,
+                ),
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        ["packages", name, "owners"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            match load_registry_owners(registry) {
+                Ok(owners) => match owners.get(*name) {
+                    Some(record) => registry_json_response(
+                        200,
+                        &format!(
+                            "{{\"name\":\"{}\",\"owners\":[{}],\"signer\":\"{}\",\
+                             \"signer-fingerprint\":\"{}\"}}\n",
+                            json_escape(name),
+                            record
+                                .owners
+                                .iter()
+                                .map(|o| format!("\"{}\"", json_escape(o)))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            record.signer,
+                            key_fingerprint(&record.signer)
+                        ),
+                        head_only,
+                    ),
+                    None => registry_error_response(
+                        404,
+                        &format!("package `{name}` has no recorded owner"),
+                    ),
+                },
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        ["packages", name, version, "yev-package.json"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            if !valid_package_name(name) || !valid_version(version) {
+                return registry_error_response(404, "package version not found");
+            }
+            let dir = registry.join(name).join(version);
+            if !dir.is_dir() {
+                return registry_error_response(
+                    404,
+                    &format!("package `{name}` {version} not found"),
+                );
+            }
+            let yanked = match yanked_versions(registry, name) {
+                Ok(yanked) => yanked.iter().any(|y| y == version),
+                Err(e) => return registry_error_response(500, &e),
+            };
+            match served_metadata(&dir, name, version, yanked) {
+                Ok((metadata, _)) => registry_json_response(200, &metadata, head_only),
+                Err(e) => registry_error_response(
+                    500,
+                    &format!("package `{name}` {version} failed verification: {e}"),
+                ),
+            }
+        }
+        ["packages", name, version, "files", rest @ ..] if !rest.is_empty() => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            if !valid_package_name(name) || !valid_version(version) {
+                return registry_error_response(404, "package version not found");
+            }
+            let dir = registry.join(name).join(version);
+            if !dir.is_dir() {
+                return registry_error_response(
+                    404,
+                    &format!("package `{name}` {version} not found"),
+                );
+            }
+            let yanked = match yanked_versions(registry, name) {
+                Ok(yanked) => yanked.iter().any(|y| y == version),
+                Err(e) => return registry_error_response(500, &e),
+            };
+            if yanked
+                && !request
+                    .query
+                    .split('&')
+                    .any(|pair| pair == "allow-yanked=1")
+            {
+                return registry_error_response(
+                    410,
+                    &format!(
+                        "package `{name}` {version} is yanked; files are served only \
+                         for lockfile reproduction (YEV_ALLOW_YANKED=1)"
+                    ),
+                );
+            }
+            let file_path = rest.join("/");
+            let (_, files) = match served_metadata(&dir, name, version, yanked) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return registry_error_response(
+                        500,
+                        &format!("package `{name}` {version} failed verification: {e}"),
+                    )
+                }
+            };
+            let Some(file) = files.iter().find(|f| f.path == file_path) else {
+                return registry_error_response(
+                    404,
+                    &format!("file `{file_path}` not in package `{name}` {version}"),
+                );
+            };
+            match std::fs::read(dir.join(&file.path)) {
+                Ok(bytes)
+                    if bytes.len() as u64 == file.size && sha256_hex(&bytes) == file.sha256 =>
+                {
+                    let content_type = if file.path.ends_with(".json") {
+                        "application/json"
+                    } else if file.path.ends_with(".yev")
+                        || file.path.ends_with(".toml")
+                        || file.path.ends_with(".md")
+                        || file.path.ends_with(".txt")
+                    {
+                        "text/plain; charset=utf-8"
+                    } else {
+                        "application/octet-stream"
+                    };
+                    registry_response(200, content_type, &bytes, head_only)
+                }
+                Ok(_) => registry_error_response(
+                    500,
+                    &format!(
+                        "package `{name}` {version} file `{file_path}` failed its \
+                         SHA-256 check on the registry; refusing to serve it"
+                    ),
+                ),
+                Err(e) => registry_error_response(500, &format!("cannot read file: {e}")),
+            }
+        }
+        ["packages", name, version] => {
+            if request.method != "PUT" {
+                return registry_error_response(
+                    405,
+                    "method not allowed (publish is PUT /packages/{name}/{version})",
+                );
+            }
+            if !valid_package_name(name) || !valid_version(version) {
+                return registry_error_response(
+                    400,
+                    &format!("invalid package name or version `{name}` {version}"),
+                );
+            }
+            let owner = match registry_authenticate(registry, &request) {
+                Ok(RegistryAuth::Owner(owner)) => owner,
+                Ok(RegistryAuth::Disabled) => {
+                    return registry_error_response(
+                        403,
+                        "publishing is disabled on this registry (no tokens configured; \
+                         the operator runs `yevc registry token add`)",
+                    )
+                }
+                Err((status, message)) => {
+                    let _ = audit_append(
+                        registry, "auth", name, version, "", "", "rejected", &message,
+                    );
+                    return registry_error_response(status, &message);
+                }
+            };
+            // Fail closed when the audit chain is broken: never
+            // mutate a registry whose history cannot be extended.
+            if let Err(e) = registry_audit_verify(registry) {
+                return registry_error_response(500, &format!("audit log: {e}"));
+            }
+            let (status, body) = registry_publish(registry, &owner, name, version, &request.body);
+            let signer = if status == 201 {
+                load_registry_owners(registry)
+                    .ok()
+                    .and_then(|owners| owners.get(*name).map(|r| key_fingerprint(&r.signer)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let detail = if status == 201 {
+                String::new()
+            } else {
+                body.trim().to_string()
+            };
+            if let Err(e) = audit_append(
+                registry,
+                "publish",
+                name,
+                version,
+                &owner,
+                &signer,
+                if status == 201 { "ok" } else { "rejected" },
+                &detail,
+            ) {
+                return registry_error_response(500, &format!("audit log: {e}"));
+            }
+            registry_json_response(status, &body, false)
+        }
+        ["packages", name, version, action] if *action == "yank" || *action == "unyank" => {
+            if request.method != "POST" {
+                return registry_error_response(405, "method not allowed (yank is POST)");
+            }
+            if !valid_package_name(name) || !valid_version(version) {
+                return registry_error_response(
+                    400,
+                    &format!("invalid package name or version `{name}` {version}"),
+                );
+            }
+            let yank = *action == "yank";
+            let owner = match registry_authenticate(registry, &request) {
+                Ok(RegistryAuth::Owner(owner)) => owner,
+                Ok(RegistryAuth::Disabled) => {
+                    return registry_error_response(
+                        403,
+                        "yanking is disabled on this registry (no tokens configured)",
+                    )
+                }
+                Err((status, message)) => {
+                    let _ = audit_append(
+                        registry, "auth", name, version, "", "", "rejected", &message,
+                    );
+                    return registry_error_response(status, &message);
+                }
+            };
+            if let Err(e) = registry_audit_verify(registry) {
+                return registry_error_response(500, &format!("audit log: {e}"));
+            }
+            let (status, body) = registry_yank(registry, &owner, name, version, yank);
+            let detail = if status == 200 {
+                String::new()
+            } else {
+                body.trim().to_string()
+            };
+            if let Err(e) = audit_append(
+                registry,
+                action,
+                name,
+                version,
+                &owner,
+                "",
+                if status == 200 { "ok" } else { "rejected" },
+                &detail,
+            ) {
+                return registry_error_response(500, &format!("audit log: {e}"));
+            }
+            registry_json_response(status, &body, false)
+        }
+        _ => registry_error_response(404, "not found"),
+    }
+}
+
+// --- Registry client (publish / yank over TLS) ------------------------------
+
+/// Send one raw request to an https registry through the YEV
+/// helper (mandatory certificate verification) and return
+/// (status, body). The request file can carry a bearer token,
+/// so it is created 0600 and deleted afterwards.
+fn https_send_raw(base: &HttpBase, request: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let (host, port) = split_authority(&base.authority, 443)?;
+    if host.is_empty() {
+        return Err(format!("registry {} has no host", base.display));
+    }
+    let dial = resolve_dial_host(&host, port)?;
+    let ca_file = registry_ca_file()?;
+    let helper = build_yev_https_helper("https-request", HTTPS_REQUEST_MAIN)?;
+    let unique = format!("{}-{}", std::process::id(), fnv_hash(request));
+    let request_path = std::env::temp_dir().join(format!("yev-https-request-{unique}.bin"));
+    let out_path = std::env::temp_dir().join(format!("yev-https-request-{unique}.out"));
+    atomic_write(&request_path, request, true)?;
+    let output = std::process::Command::new(&helper)
+        .arg(&dial)
+        .arg(port.to_string())
+        .arg(&host)
+        .arg(&ca_file)
+        .arg(&request_path)
+        .arg(&out_path)
+        .output();
+    let _ = std::fs::remove_file(&request_path);
+    let output = output.map_err(|e| format!("cannot run the https request helper: {e}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(format!(
+            "https request to registry {} failed: {}",
+            base.display,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let raw = std::fs::read(&out_path).map_err(|e| {
+        format!(
+            "cannot read https request result {}: {e}",
+            out_path.display()
+        )
+    })?;
+    let _ = std::fs::remove_file(&out_path);
+    let (status, _, body) = parse_raw_http_response(&raw, base, "")?;
+    Ok((status, body))
+}
+
+fn registry_client_request(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    let base = parse_http_base(base_url)?;
+    if !base.https {
+        return Err(format!(
+            "refusing to send a registry token over plain http ({}); \
+             publishing and yanking require an https:// registry",
+            base.display
+        ));
+    }
+    if token.trim().is_empty() {
+        return Err(
+            "no registry token: set YEV_REGISTRY_TOKEN (from `yevc registry token add`)"
+                .to_string(),
+        );
+    }
+    let mut request = format!(
+        "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yevc\r\n\
+         Authorization: Bearer {}\r\nContent-Type: {content_type}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        base.prefix,
+        base.authority,
+        token.trim(),
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    let (status, response_body) = https_send_raw(&base, &request)?;
+    Ok((status, String::from_utf8_lossy(&response_body).to_string()))
+}
+
+fn registry_client_result(
+    action: &str,
+    name: &str,
+    version: &str,
+    base_url: &str,
+    status: u16,
+    body: &str,
+    ok_status: u16,
+) -> Result<String, String> {
+    if status == ok_status {
+        Ok(format!(
+            "{action} {name} {version} at {}: {}",
+            base_url.trim_end_matches('/'),
+            body.trim()
+        ))
+    } else {
+        let message = parse_json(body)
+            .ok()
+            .and_then(|json| json.get("error").and_then(Json::as_str).map(str::to_string))
+            .unwrap_or_else(|| body.trim().to_string());
+        Err(format!(
+            "registry {} refused to {action} `{name}` {version} ({status}): {message}",
+            base_url.trim_end_matches('/')
+        ))
+    }
+}
+
+/// Publish a signed package tar to an https registry.
+pub fn registry_publish_https(
+    base_url: &str,
+    name: &str,
+    version: &str,
+    archive: &[u8],
+    token: &str,
+) -> Result<String, String> {
+    let path = format!(
+        "/packages/{}/{}",
+        url_encode_segment(name),
+        url_encode_segment(version)
+    );
+    let (status, body) =
+        registry_client_request(base_url, "PUT", &path, token, "application/x-tar", archive)?;
+    registry_client_result("published", name, version, base_url, status, &body, 201)
+}
+
+/// Yank/unyank a version on an https registry (owner token).
+pub fn registry_yank_https(
+    base_url: &str,
+    name: &str,
+    version: &str,
+    yank: bool,
+    token: &str,
+) -> Result<String, String> {
+    let path = format!(
+        "/packages/{}/{}/{}",
+        url_encode_segment(name),
+        url_encode_segment(version),
+        if yank { "yank" } else { "unyank" }
+    );
+    let (status, body) =
+        registry_client_request(base_url, "POST", &path, token, "application/json", b"{}")?;
+    registry_client_result(
+        if yank { "yanked" } else { "unyanked" },
+        name,
+        version,
+        base_url,
+        status,
+        &body,
+        200,
+    )
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn temp_registry(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yev-registry-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const LIB: &str = "fn quad(n: Int) -> Int { return n * 4; }\n";
+    const TOML: &str =
+        "[package]\nname = \"mathx\"\nversion = \"1.0.0\"\nentry = \"src/lib.yev\"\n";
+
+    fn signed_tar(seed: &[u8; 32], version: &str, lib: &str) -> Vec<u8> {
+        let toml = TOML.replace("1.0.0", version);
+        let files = vec![
+            PackageFile {
+                path: "src/lib.yev".into(),
+                sha256: sha256_hex(lib.as_bytes()),
+                size: lib.len() as u64,
+            },
+            PackageFile {
+                path: "yev.toml".into(),
+                sha256: sha256_hex(toml.as_bytes()),
+                size: toml.len() as u64,
+            },
+        ];
+        let entry_hash = fnv_hash(lib.as_bytes());
+        let signature = sign_package(seed, "mathx", version, "src/lib.yev", &entry_hash, &files);
+        let meta = package_meta_json(
+            "mathx",
+            version,
+            "src/lib.yev",
+            &entry_hash,
+            &files,
+            Some(&signature),
+        );
+        tar_bytes(&[
+            ("src/lib.yev".to_string(), lib.as_bytes().to_vec()),
+            ("yev.toml".to_string(), toml.into_bytes()),
+            ("yev-package.json".to_string(), meta.into_bytes()),
+        ])
+        .unwrap()
+    }
+
+    fn unsigned_tar(version: &str) -> Vec<u8> {
+        let files = vec![PackageFile {
+            path: "src/lib.yev".into(),
+            sha256: sha256_hex(LIB.as_bytes()),
+            size: LIB.len() as u64,
+        }];
+        let meta = package_meta_json(
+            "mathx",
+            version,
+            "src/lib.yev",
+            &fnv_hash(LIB.as_bytes()),
+            &files,
+            None,
+        );
+        tar_bytes(&[
+            ("src/lib.yev".to_string(), LIB.as_bytes().to_vec()),
+            ("yev-package.json".to_string(), meta.into_bytes()),
+        ])
+        .unwrap()
+    }
+
+    fn request(
+        registry: &std::path::Path,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &[u8],
+    ) -> (u16, String) {
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: registry.test\r\n{auth}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        let response = registry_handle_request(registry, &raw);
+        let text = String::from_utf8_lossy(&response).to_string();
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[test]
+    fn publish_auth_signature_and_ownership() {
+        let registry = temp_registry("publish");
+        let seed = [7u8; 32];
+        let tar = signed_tar(&seed, "1.0.0", LIB);
+
+        // No tokens configured: publishing disabled.
+        let (status, body) = request(&registry, "PUT", "/packages/mathx/1.0.0", None, &tar);
+        assert_eq!(status, 403, "{body}");
+
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let bob = registry_token_add(&registry, "bob").unwrap();
+        // Only hashes are stored.
+        let stored = std::fs::read_to_string(registry.join(".registry/tokens.json")).unwrap();
+        assert!(!stored.contains(&alice) && !stored.contains(&bob));
+        assert!(stored.contains(&sha256_hex(alice.as_bytes())));
+
+        // Missing / wrong token.
+        let (status, _) = request(&registry, "PUT", "/packages/mathx/1.0.0", None, &tar);
+        assert_eq!(status, 401);
+        let (status, _) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some("yev_wrong"),
+            &tar,
+        );
+        assert_eq!(status, 401);
+
+        // Unsigned package refused even with a valid token.
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &unsigned_tar("1.0.0"),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("unsigned"), "{body}");
+
+        // Tampered file bytes (metadata hashes no longer match).
+        let tampered = signed_tar(&seed, "1.0.0", "fn quad(n: Int) -> Int { return 999; }\n");
+        // Rebuild: metadata from the good tar, file from tampered.
+        let good_entries = parse_tar(&tar).unwrap();
+        let bad_entries = parse_tar(&tampered).unwrap();
+        let mixed: Vec<(String, Vec<u8>)> = good_entries
+            .iter()
+            .map(|(path, bytes)| {
+                if path == "src/lib.yev" {
+                    (
+                        path.clone(),
+                        bad_entries
+                            .iter()
+                            .find(|(p, _)| p == path)
+                            .unwrap()
+                            .1
+                            .clone(),
+                    )
+                } else {
+                    (path.clone(), bytes.clone())
+                }
+            })
+            .collect();
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &tar_bytes(&mixed).unwrap(),
+        );
+        assert_eq!(status, 422, "{body}");
+
+        // Bad signature (valid hashes, signature over other data):
+        // sign version 1.0.0 metadata but publish as 1.0.1 fields.
+        let wrong_sig = {
+            let entries = parse_tar(&signed_tar(&seed, "1.0.1", LIB)).unwrap();
+            let meta = entries
+                .iter()
+                .find(|(p, _)| p == "yev-package.json")
+                .unwrap()
+                .1
+                .clone();
+            let mut text = String::from_utf8(meta).unwrap();
+            // Flip one signature hex digit.
+            let pos = text.find("\"signature\":\"").unwrap() + 13;
+            let replacement = if text.as_bytes()[pos] == b'a' {
+                "b"
+            } else {
+                "a"
+            };
+            text.replace_range(pos..pos + 1, replacement);
+            let entries: Vec<(String, Vec<u8>)> = entries
+                .into_iter()
+                .map(|(path, bytes)| {
+                    if path == "yev-package.json" {
+                        (path, text.clone().into_bytes())
+                    } else {
+                        (path, bytes)
+                    }
+                })
+                .collect();
+            tar_bytes(&entries).unwrap()
+        };
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.1",
+            Some(&alice),
+            &wrong_sig,
+        );
+        assert_eq!(status, 422, "{body}");
+        assert!(body.contains("signature"), "{body}");
+
+        // Happy path: alice publishes and claims ownership.
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &tar,
+        );
+        assert_eq!(status, 201, "{body}");
+        let (status, body) = request(&registry, "GET", "/packages/mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"1.0.0\""), "{body}");
+        let (status, body) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/1.0.0/files/src/lib.yev",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, LIB);
+        let (status, body) = request(&registry, "GET", "/packages/mathx/owners", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("alice"), "{body}");
+
+        // Immutable: same version again.
+        let (status, _) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &tar,
+        );
+        assert_eq!(status, 409);
+        // Non-owner cannot publish a new version.
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.1.0",
+            Some(&bob),
+            &signed_tar(&seed, "1.1.0", LIB),
+        );
+        assert_eq!(status, 403, "{body}");
+        // Owner with a different signing key is refused (pinning).
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.1.0",
+            Some(&alice),
+            &signed_tar(&[9u8; 32], "1.1.0", LIB),
+        );
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("pinned"), "{body}");
+        // Owner + pinned key publishes the next version.
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.1.0",
+            Some(&alice),
+            &signed_tar(&seed, "1.1.0", LIB),
+        );
+        assert_eq!(status, 201, "{body}");
+
+        // Revoked token no longer authenticates.
+        assert_eq!(registry_token_revoke(&registry, "bob", None).unwrap(), 1);
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.1.0/yank",
+            Some(&bob),
+            b"{}",
+        );
+        assert_eq!(status, 401);
+
+        let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn yank_unyank_and_audit_chain() {
+        let registry = temp_registry("yank");
+        let seed = [3u8; 32];
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let bob = registry_token_add(&registry, "bob").unwrap();
+        for version in ["1.0.0", "1.1.0"] {
+            let (status, body) = request(
+                &registry,
+                "PUT",
+                &format!("/packages/mathx/{version}"),
+                Some(&alice),
+                &signed_tar(&seed, version, LIB),
+            );
+            assert_eq!(status, 201, "{body}");
+        }
+        // Non-owner cannot yank; owner can (idempotent).
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.1.0/yank",
+            Some(&bob),
+            b"{}",
+        );
+        assert_eq!(status, 403);
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.1.0/yank",
+            Some(&alice),
+            b"{}",
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.1.0/yank",
+            Some(&alice),
+            b"{}",
+        );
+        assert_eq!(status, 200);
+
+        // Index excludes the yanked version, lists it separately.
+        let (status, body) = request(&registry, "GET", "/packages/mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"versions\":[\"1.0.0\"]"), "{body}");
+        assert!(body.contains("\"yanked\":[\"1.1.0\"]"), "{body}");
+        // Metadata is still served, flagged yanked.
+        let (status, body) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/1.1.0/yev-package.json",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains("\"yanked\":true"), "{body}");
+        // Files are gone for normal downloads, available for
+        // lockfile reproduction.
+        let (status, _) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/1.1.0/files/src/lib.yev",
+            None,
+            b"",
+        );
+        assert_eq!(status, 410);
+        let (status, body) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/1.1.0/files/src/lib.yev?allow-yanked=1",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, LIB);
+        // Local resolution refuses the yanked exact version and
+        // picks the non-yanked latest.
+        let err = resolve_in_registry(&registry, "mathx", Some("1.1.0")).unwrap_err();
+        assert!(err.contains("yanked"), "{err}");
+        let pkg = resolve_in_registry(&registry, "mathx", None).unwrap();
+        assert_eq!(pkg.version, "1.0.0");
+
+        // Unyank restores everything.
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.1.0/unyank",
+            Some(&alice),
+            b"{}",
+        );
+        assert_eq!(status, 200);
+        let pkg = resolve_in_registry(&registry, "mathx", None).unwrap();
+        assert_eq!(pkg.version, "1.1.0");
+
+        // Audit chain verifies, records publish/yank/auth, and
+        // contains no token material.
+        let entries = registry_audit_verify(&registry).unwrap();
+        assert!(entries
+            .iter()
+            .any(|e| e.action == "publish" && e.result == "ok"));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == "yank" && e.result == "ok"));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == "yank" && e.result == "rejected"));
+        let log = std::fs::read_to_string(registry.join(".registry/audit.log")).unwrap();
+        assert!(!log.contains(&alice) && !log.contains(&bob));
+        // Tampering breaks verification.
+        let tampered = log.replacen("\"owner\":\"alice\"", "\"owner\":\"mallory\"", 1);
+        std::fs::write(registry.join(".registry/audit.log"), tampered).unwrap();
+        assert!(registry_audit_verify(&registry).is_err());
+
+        let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn tar_reader_refuses_unsafe_entries() {
+        let good = tar_bytes(&[("src/lib.yev".to_string(), LIB.as_bytes().to_vec())]).unwrap();
+        assert_eq!(parse_tar(&good).unwrap().len(), 1);
+        // Corrupt a content byte: header checksum still passes
+        // (it covers the header), so integrity is the file-hash
+        // layer's job; corrupt the header instead.
+        let mut bad_header = good.clone();
+        bad_header[10] ^= 0xff;
+        assert!(parse_tar(&bad_header).is_err());
+        // Link typeflag with a fixed-up checksum is refused.
+        let mut link = good.clone();
+        link[156] = b'2';
+        for byte in &mut link[148..156] {
+            *byte = b' ';
+        }
+        let sum: u32 = link[..512].iter().map(|b| *b as u32).sum();
+        link[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let err = parse_tar(&link).unwrap_err();
+        assert!(err.contains("non-file"), "{err}");
+        // Traversal path with a fixed-up checksum is refused.
+        let mut traversal = good.clone();
+        traversal[0..100].fill(0);
+        traversal[0..9].copy_from_slice(b"../evil.y");
+        for byte in &mut traversal[148..156] {
+            *byte = b' ';
+        }
+        let sum: u32 = traversal[..512].iter().map(|b| *b as u32).sum();
+        traversal[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let err = parse_tar(&traversal).unwrap_err();
+        assert!(err.contains("unsafe path"), "{err}");
+    }
 }

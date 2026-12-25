@@ -2171,3 +2171,145 @@ fn crypto_hkdf_expand384(prk: &List<Int>, info: &List<Int>,
     }
     return Option::Some(out);
 }
+
+// ---------- RSA PKCS#1 v1.5 signing + P-256 ECDH (wave 6) ----------
+//
+// TLS 1.2 ServerKeyExchange / CertificateVerify use
+// rsa_pkcs1_sha256 (RFC 5246 section 7.4.3, RFC 8017
+// RSASSA-PKCS1-v1_5) where TLS 1.3 uses RSA-PSS, and ECDHE
+// in TLS 1.2 commonly negotiates secp256r1 where TLS 1.3
+// here used X25519 only. Both are added below, additions
+// only: the PSS and ECDSA paths above are untouched.
+
+// EM = 0x00 || 0x01 || PS(0xFF..) || 0x00 || DigestInfo(SHA-256)
+fn crypto_rsa_pkcs1_sha256_encode(modulus: &List<Int>,
+        message: &List<Int>) -> Option<List<Int>> {
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if mod_bits < 2048 {
+        return Option::None;
+    }
+    let k = (mod_bits + 7) / 8;
+    let prefix_hex = "3031300d060960864801650304020105000420";
+    let tail = crypto_concat(&crypto_const_hex(&prefix_hex),
+        &crypto_sha256_bytes(message));
+    if k < tail.len() + 11 {
+        return Option::None;
+    }
+    var em: List<Int> = [0, 1];
+    var i = 0;
+    while i < k - tail.len() - 3 {
+        em.push(255);
+        i = i + 1;
+    }
+    em.push(0);
+    em = crypto_concat(&em, &tail);
+    return Option::Some(em);
+}
+fn rsa_pkcs1_sha256_sign_crt(modulus: &List<Int>,
+        public_exponent: &List<Int>, p: &List<Int>,
+        q: &List<Int>, dp: &List<Int>, dq: &List<Int>,
+        qinv: &List<Int>, message: &List<Int>) -> Option<List<Int>> {
+    let em = match crypto_rsa_pkcs1_sha256_encode(modulus,
+            message) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let m = crypto_bn_from_bytes_be(&em);
+    if crypto_bn_cmp(&m, modulus) >= 0 {
+        return Option::None;
+    }
+    let m1 = crypto_bn_modexp(&crypto_bn_mod(&m, p), dp, p);
+    let m2 = crypto_bn_modexp(&crypto_bn_mod(&m, q), dq, q);
+    let diff = crypto_bn_modsub(&m1, &crypto_bn_mod(&m2, p), p);
+    let h = crypto_bn_modmul(qinv, &diff, p);
+    let s = crypto_bn_add(&m2, &crypto_bn_mul(&h, q));
+    // Verify before releasing, as in the PSS CRT path.
+    let check = crypto_bn_modexp(&s, public_exponent, modulus);
+    if crypto_bn_cmp(&check, &m) != 0 {
+        return Option::None;
+    }
+    let k = (crypto_bn_bit_len(modulus) + 7) / 8;
+    return crypto_bn_to_bytes_be(&s, k);
+}
+// Affine form (z = 1), or the point at infinity unchanged.
+fn crypto_p256_affine(point: &P256Point) -> P256Point {
+    if crypto_p256_is_infinity(point) {
+        return crypto_p256_infinity();
+    }
+    let p = crypto_p256_p();
+    let z_inv = crypto_bn_modinv_prime(&point.z, &p);
+    let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
+    let z_inv_cu = crypto_bn_modmul(&z_inv_sq, &z_inv, &p);
+    return P256Point {
+        x: crypto_bn_modmul(&point.x, &z_inv_sq, &p),
+        y: crypto_bn_modmul(&point.y, &z_inv_cu, &p),
+        z: crypto_bn_one()
+    };
+}
+// Private scalar from 32 random bytes; None outside [1, n-1]
+// so the caller resamples instead of reducing (no modulo bias
+// discussion needed: rejection is exact).
+fn p256_private_from_bytes(bytes: &List<Int>) -> Option<List<Int>> {
+    if bytes.len() != 32 {
+        return Option::None;
+    }
+    let scalar = crypto_bn_from_bytes_be(bytes);
+    if crypto_bn_is_zero(&scalar)
+        || crypto_bn_cmp(&scalar, &crypto_p256_n()) >= 0 {
+        return Option::None;
+    }
+    return Option::Some(scalar);
+}
+// Uncompressed point 0x04 || X || Y (65 bytes), the form TLS
+// ECDHE secp256r1 key exchange carries.
+fn p256_public_key(private_key: &List<Int>) -> Option<List<Int>> {
+    if crypto_bn_is_zero(private_key)
+        || crypto_bn_cmp(private_key, &crypto_p256_n()) >= 0 {
+        return Option::None;
+    }
+    let generator = crypto_p256_generator();
+    let point = crypto_p256_affine(
+        &crypto_p256_scalar_mul(private_key, &generator));
+    if crypto_p256_is_infinity(&point) {
+        return Option::None;
+    }
+    let x = match crypto_bn_to_bytes_be(&point.x, 32) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let y = match crypto_bn_to_bytes_be(&point.y, 32) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    var out: List<Int> = [4];
+    out = crypto_concat(&out, &x);
+    out = crypto_concat(&out, &y);
+    return Option::Some(out);
+}
+// ECDH shared secret: the 32-byte big-endian x coordinate.
+// The peer point must be uncompressed, on the curve, and not
+// produce infinity (invalid-curve defence; cofactor is 1).
+fn p256_shared(private_key: &List<Int>,
+        peer_public: &List<Int>) -> Option<List<Int>> {
+    if peer_public.len() != 65 || peer_public[0] != 4 {
+        return Option::None;
+    }
+    if crypto_bn_is_zero(private_key)
+        || crypto_bn_cmp(private_key, &crypto_p256_n()) >= 0 {
+        return Option::None;
+    }
+    let qx = crypto_bn_from_bytes_be(
+        &crypto_slice(peer_public, 1, 32));
+    let qy = crypto_bn_from_bytes_be(
+        &crypto_slice(peer_public, 33, 32));
+    if !p256_point_on_curve(&qx, &qy) {
+        return Option::None;
+    }
+    let peer = P256Point { x: qx, y: qy, z: crypto_bn_one() };
+    let point = crypto_p256_affine(
+        &crypto_p256_scalar_mul(private_key, &peer));
+    if crypto_p256_is_infinity(&point) {
+        return Option::None;
+    }
+    return crypto_bn_to_bytes_be(&point.x, 32);
+}

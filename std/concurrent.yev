@@ -19,13 +19,19 @@
 //                 order.
 //   Stream<T>     a producer/consumer sequence over a channel:
 //                 next/collect/map/filter/range/from_list.
+//   TaskScope<T>  structured concurrency: scoped tasks that
+//                 cannot outlive the scope, one cancellation
+//                 token, fail-fast/collect-all, aggregated
+//                 results and errors (bottom of this file;
+//                 supervision trees are std/supervision.yev).
 //
 // Honest limits: AtomicInt/AtomicBool/Semaphore are mutex/channel
 // backed, not lock-free hardware atomics — they give the same
 // observable semantics (each operation is indivisible and
-// sequentially consistent) at blocking cost. There is no
-// cancellation: a spawned task always runs to completion, and
-// `task_group_join` waits for every task. Forgetting `mutex_unlock`
+// sequentially consistent) at blocking cost. Cancellation is
+// cooperative only (CancelToken): a task that ignores its token
+// runs to completion, and `task_group_join`/`scope_join` wait
+// for it. Forgetting `mutex_unlock`
 // (or unlocking twice) deadlocks/errors exactly like forgetting to
 // release any lock; prefer `mutex_with`, which cannot forget.
 // There is no parallel-map helper: YEV fn values are move-only, so a
@@ -747,4 +753,237 @@ fn stream_skip<T>(s: Stream<T>, n: Int) -> Int {
         };
     }
     return skipped;
+}
+
+// ---------- Structured concurrency: TaskScope<T> ----------
+// Scoped tasks that cannot outlive their scope (Kotlin
+// coroutines parity; criteria in docs/SUPERVISION.md):
+//
+//   let outcome = scope_run(ScopeMode::FailFast,
+//       |scope: TaskScope<Int>| -> TaskExit<Int> {
+//           scope_spawn(scope, |token: CancelToken| -> TaskExit<Int> {
+//               return TaskExit::Done(1);
+//           });
+//           return TaskExit::Done(0);
+//       });
+//   // outcome.results / outcome.errors, each in spawn order
+//
+// scope_join returns only after every task spawned into the
+// scope -- including tasks spawned by tasks -- has finished.
+// One scope token: cancelling the scope, or (FailFast) the
+// first task failure, cancels every sibling cooperatively; in
+// CollectAll mode (Kotlin supervisorScope) a failure does not
+// cancel siblings. A task that ignores its token delays the
+// join; it is never claimed cancelled, and a panic in a task
+// exits the process, as everywhere in YEV. Results are
+// buffered in a 4096-deep channel: more completions than that
+// before scope_join runs apply backpressure to the finishing
+// tasks (nothing is lost). Spawning into a scope from outside
+// while another thread joins it is misuse, like Kotlin.
+enum TaskExit<T> {
+    Done(T),
+    Failed(String),
+    Cancelled
+}
+
+enum ScopeMode {
+    FailFast,
+    CollectAll
+}
+
+struct TaskScope<T> {
+    token: CancelToken,
+    results: Channel<(Int, TaskExit<T>)>,
+    pending: Mutex<Int>,
+    next_id: Mutex<Int>,
+    fail_fast: Bool,
+}
+
+struct ScopeOutcome<T> {
+    // (spawn id, value), in spawn order.
+    results: List<(Int, T)>,
+    // (spawn id, reason), in spawn order. scope_run's body is
+    // id -1.
+    errors: List<(Int, String)>,
+    // Tasks (and, for scope_run, the body) that reported
+    // Cancelled.
+    cancelled: Int,
+    was_cancelled: Bool,
+}
+
+fn scope_new<T>(mode: ScopeMode) -> TaskScope<T> {
+    var fail_fast: Bool = false;
+    match mode {
+        FailFast => {
+            fail_fast = true;
+        },
+        CollectAll => {
+            fail_fast = false;
+        },
+    };
+    return TaskScope {
+        token: cancel_token(),
+        results: channel(4096),
+        pending: mutex_new(0),
+        next_id: mutex_new(0),
+        fail_fast: fail_fast
+    };
+}
+
+fn scope_token<T>(scope: TaskScope<T>) -> CancelToken {
+    return scope.token;
+}
+
+// Cancel every task in the scope (cooperatively). True when
+// this call was the one that cancelled.
+fn scope_cancel<T>(scope: TaskScope<T>) -> Bool {
+    return scope.token.cancel();
+}
+
+fn scope_is_cancelled<T>(scope: TaskScope<T>) -> Bool {
+    return scope.token.is_cancelled();
+}
+
+// Spawn a task into the scope; returns its spawn id. The task
+// receives the scope token and reports Done/Failed/Cancelled.
+fn scope_spawn<T>(scope: TaskScope<T>,
+                  f: fn(CancelToken) -> TaskExit<T>) -> Int {
+    let id = mutex_with(scope.next_id, |v: Int| -> (Int, Int) {
+        return (v + 1, v);
+    });
+    mutex_with(scope.pending, |v: Int| -> (Int, Int) {
+        return (v + 1, v);
+    });
+    let token = scope.token;
+    let results = scope.results;
+    let pending = scope.pending;
+    spawn(|| -> Int {
+        let exit = f(token);
+        results.send((id, exit));
+        mutex_with(pending, |v: Int| -> (Int, Int) {
+            return (v - 1, v);
+        });
+        return 0;
+    });
+    return id;
+}
+
+// Wait for every task in the scope and aggregate the outcome.
+// In FailFast mode the first failure observed cancels the
+// scope token (siblings that then report Cancelled are counted
+// as cancelled, not errors).
+fn scope_join<T>(scope: TaskScope<T>) -> ScopeOutcome<T> {
+    var results: List<(Int, T)> = [];
+    var errors: List<(Int, String)> = [];
+    var cancelled: Int = 0;
+    var done: Bool = false;
+    while !done {
+        match scope.results.try_recv() {
+            Some(pair) => {
+                let (id, exit) = pair;
+                match exit {
+                    Done(value) => {
+                        results.push((id, value));
+                    },
+                    Failed(reason) => {
+                        errors.push((id, reason));
+                        if scope.fail_fast {
+                            scope.token.cancel();
+                        }
+                    },
+                    Cancelled => {
+                        cancelled += 1;
+                    },
+                };
+            },
+            None => {
+                if mutex_peek_int(scope.pending) == 0
+                    && scope.results.len() == 0 {
+                    done = true;
+                } else {
+                    sleep_ms(1);
+                }
+            },
+        };
+    }
+    // Sort by spawn id (completion order differs): repeatedly
+    // extract the smallest remaining id. Elements cannot be
+    // moved out by indexing, hence remove/insert.
+    var sorted_results: List<(Int, T)> = [];
+    while results.len() > 0 {
+        var best: Int = 0;
+        var i: Int = 1;
+        while i < results.len() {
+            if results[i].0 < results[best].0 {
+                best = i;
+            }
+            i += 1;
+        }
+        match results.remove(best) {
+            Some(pair) => {
+                sorted_results.push(pair);
+            },
+            None => {},
+        };
+    }
+    results = sorted_results;
+    var sorted_errors: List<(Int, String)> = [];
+    while errors.len() > 0 {
+        var best: Int = 0;
+        var i: Int = 1;
+        while i < errors.len() {
+            if errors[i].0 < errors[best].0 {
+                best = i;
+            }
+            i += 1;
+        }
+        match errors.remove(best) {
+            Some(pair) => {
+                sorted_errors.push(pair);
+            },
+            None => {},
+        };
+    }
+    errors = sorted_errors;
+    return ScopeOutcome {
+        results: results,
+        errors: errors,
+        cancelled: cancelled,
+        was_cancelled: scope.token.is_cancelled()
+    };
+}
+
+// Run `body` with a fresh scope, then join: no task spawned
+// into the scope outlives this call. A body failure cancels
+// the scope in both modes (the body is the parent; Kotlin
+// coroutineScope semantics for the body itself) and is
+// aggregated as id -1. A body returning Cancelled cancels the
+// scope and counts as one cancellation.
+fn scope_run<T>(mode: ScopeMode,
+                body: fn(TaskScope<T>) -> TaskExit<Int>) -> ScopeOutcome<T> {
+    let scope: TaskScope<T> = scope_new(mode);
+    let body_exit = body(scope);
+    var body_error: Option<String> = Option::None;
+    var body_cancelled: Int = 0;
+    match body_exit {
+        Done(v) => {},
+        Failed(reason) => {
+            body_error = Option::Some(reason);
+            scope.token.cancel();
+        },
+        Cancelled => {
+            body_cancelled = 1;
+            scope.token.cancel();
+        },
+    };
+    var outcome = scope_join(scope);
+    match body_error {
+        Some(reason) => {
+            outcome.errors.insert(0, (0 - 1, reason));
+        },
+        None => {},
+    };
+    outcome.cancelled += body_cancelled;
+    outcome.was_cancelled = scope.token.is_cancelled();
+    return outcome;
 }

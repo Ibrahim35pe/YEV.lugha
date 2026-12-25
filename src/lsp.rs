@@ -544,6 +544,8 @@ const KEYWORDS: &[&str] = &[
     "actor",
     "yield",
     "requires",
+    "invariant",
+    "variant",
     "ensures",
     "get",
     "set",

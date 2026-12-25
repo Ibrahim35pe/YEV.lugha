@@ -3157,7 +3157,12 @@ fn media_jpeg_is_jpeg(data: &String) -> Bool {
 // single-component scans (several SOS segments) both decode.
 // SOF0 (baseline) and SOF1 (extended sequential, Huffman)
 // frames are accepted; the entropy decoding is identical.
-// SOF2 (progressive, Huffman) frames are also accepted:
+// SOF9 (sequential, arithmetic) frames are accepted too:
+// QM-coder entropy decoding (Annex D probability estimation,
+// Annex F DC/AC conditioning with DAC parameters or the
+// spec defaults L=0, U=1, Kx=5). SOF2 (progressive,
+// Huffman) and SOF10 (progressive, arithmetic) frames are
+// also accepted:
 // spectral selection (DC-only scans, single-component AC
 // bands) and successive approximation (DC/AC first and
 // refinement scans, EOB runs) accumulate quantized
@@ -3175,11 +3180,17 @@ fn media_jpeg_is_jpeg(data: &String) -> Bool {
 // wrappers); it never crashes or allocates without bound
 // (frame size is capped like gfx canvases).
 //
-// Honest limits: no arithmetic-coded frames (SOF9/SOF10,
-// including progressive arithmetic, or DAC), lossless
-// (SOF3), hierarchical (DHP), 12-bit precision, or
-// DNL-defined height frames -- each is refused with a named
-// error, not silently mis-decoded. Progressive coefficient
+// Sample precision is 8-bit or 12-bit (SOF1/SOF2/SOF9/
+// SOF10; baseline SOF0 stays 8-bit as the standard
+// requires). Component planes keep full precision and the
+// returned canvas is 8-bit RGB: 12-bit samples are scaled
+// down by 4 bits with rounding after colour conversion,
+// and MediaJpegImage.precision reports the frame precision.
+//
+// Honest limits: no lossless (SOF3/SOF11), hierarchical
+// (DHP) or differential frames, and no DNL-defined height
+// frames -- each is refused with a named error, not
+// silently mis-decoded. Progressive coefficient
 // storage is capped (see the SOF2 size check) below the
 // largest sequential frame. Partial interleaved scans (a
 // subset of components, more than one, in a single SOS) are
@@ -3198,7 +3209,8 @@ struct MediaJpegImage {
     canvas: GfxCanvas,
     width: Int,
     height: Int,
-    components: Int
+    components: Int,
+    precision: Int
 }
 struct MediaJpegHuff {
     present: Bool,
@@ -3220,11 +3232,25 @@ struct MediaJpegBitReader {
     error: Bool,
     message: String
 }
+struct MediaJpegArith {
+    pos: Int,
+    c: Int,
+    a: Int,
+    ct: Int,
+    marker: Int,
+    error: Bool,
+    message: String,
+    dc_stats: List<Int>,
+    ac_stats: List<Int>,
+    fixed_bin: Int
+}
 struct MediaJpegDecoder {
     width: Int,
     height: Int,
     components: Int,
     progressive: Bool,
+    arithmetic: Bool,
+    precision: Int,
     eobrun: Int,
     hmax: Int,
     vmax: Int,
@@ -3248,10 +3274,17 @@ struct MediaJpegDecoder {
     ac_stage: List<Int>,
     samples: List<Int>,
     dc_pred: List<Int>,
+    dc_context: List<Int>,
     scanned: List<Int>,
     quant_tables: List<MediaJpegQuant>,
     dc_tables: List<MediaJpegHuff>,
     ac_tables: List<MediaJpegHuff>,
+    arith_dc_l: List<Int>,
+    arith_dc_u: List<Int>,
+    arith_ac_k: List<Int>,
+    arith_qe: List<Int>,
+    arith_nl: List<Int>,
+    arith_nm: List<Int>,
     cos_table: List<Float>,
     zigzag: List<Int>
 }
@@ -3510,8 +3543,9 @@ fn media_jpeg_idct_block(dec: &mut MediaJpegDecoder,
                     * dec.cos_table[uu * 8 + x];
                 uu = uu + 1;
             }
-            let sample = media_jpeg_clamp_byte(
-                media_jpeg_round(0.5 * sum) + 128);
+            let sample = media_jpeg_clamp_sample(dec,
+                media_jpeg_round(0.5 * sum)
+                + (1 << (dec.precision - 1)));
             dec.samples[offset + (by * 8 + y) * plane_w
                 + bx * 8 + x] = sample;
             x = x + 1;
@@ -3545,7 +3579,7 @@ fn media_jpeg_decode_block(data: &String,
     }
     let category = media_jpeg_huff_decode(data, r,
         &dec.dc_tables[dec.comp_dc[comp]]);
-    if category < 0 || category > 11 {
+    if category < 0 || category > dec.precision + 3 {
         if !r.error {
             media_jpeg_br_fail(r, &"bad DC category");
         }
@@ -3579,7 +3613,7 @@ fn media_jpeg_decode_block(data: &String,
                 k = 64;
             }
         } else {
-            if size > 10 {
+            if size > dec.precision + 2 {
                 media_jpeg_br_fail(r, &"bad AC size");
                 return false;
             }
@@ -3775,7 +3809,7 @@ fn media_jpeg_prog_dc_first(data: &String,
     }
     let category = media_jpeg_huff_decode(data, r,
         &dec.dc_tables[dec.comp_dc[comp]]);
-    if category < 0 || category > 11 {
+    if category < 0 || category > dec.precision + 3 {
         if !r.error {
             media_jpeg_br_fail(r, &"bad DC category");
         }
@@ -3857,7 +3891,7 @@ fn media_jpeg_prog_ac_first(data: &String,
                 return false;
             }
         } else {
-            if size > 10 {
+            if size > dec.precision + 2 {
                 media_jpeg_br_fail(r,
                     &"bad AC size in progressive first scan");
                 return false;
@@ -4007,6 +4041,663 @@ fn media_jpeg_prog_ac_refine(data: &String,
         }
     }
     return true;
+}
+// ---- Arithmetic (SOF9/SOF10) entropy decoding ----
+//
+// QM-coder decoding per T.81 Annex D with the Annex F/G
+// DC/AC conditioning procedures. Statistics bins hold the
+// MPS meaning in bit 7 and the Table D.2 state index in the
+// low bits; all bins start at 0. DC tables have 64 bins, AC
+// tables 256 (16 tables each, indexed by the SOS selector).
+// A marker met while fetching entropy bytes is remembered
+// and zero bytes are supplied from then on, the convention
+// for the encoder's discarded final zero bytes; running
+// out of file with no marker at all is a truncation error.
+// T.81 Table D.2 probability estimation: Qe values, next
+// index after LPS (with the MPS-switch flag in bit 7) and
+// next index after MPS, for states 0..113. Entry 113 is the
+// fixed 0.5 estimate used for sign and DC-refinement bits.
+fn media_jpeg_arith_table()
+        -> (List<Int>, List<Int>, List<Int>) {
+    var qe: List<Int> = [
+        23069, 9606, 4372, 2059, 984, 474, 229, 111, 54, 26, 13, 6, 3,
+        1, 23167, 16165, 11506, 8316, 6073, 4482, 3311, 2465, 1839,
+        1372, 1030, 771, 576, 433, 324, 245, 183, 138, 104, 78, 59, 44,
+        23265, 18508, 14861, 12017, 9759, 7987, 6568, 5400, 4471, 3700,
+        3067, 2552, 2145, 1798, 1485, 1246, 1039, 867, 724, 604, 504,
+        420, 352, 293, 246, 203, 171, 143, 23314, 19716, 16684, 14296,
+        12264, 10556, 9081, 7903, 6825, 5966, 5156, 4508, 3947, 3409,
+        2998, 2624, 22578, 19740, 17294, 15325, 13550, 11950, 10650,
+        9494, 21872, 19625, 17625, 15906, 14372, 12980, 11799, 22184,
+        20294, 18405, 16847, 15421, 14174, 21041, 19471, 17977, 16734,
+        22055, 20711, 19333, 21911, 20559, 23056, 21794, 23019, 23069
+    ];
+    var nl: List<Int> = [
+        129, 14, 16, 18, 20, 23, 25, 28, 30, 33, 35, 9, 10, 12, 143,
+        36, 38, 39, 40, 42, 43, 45, 46, 48, 49, 51, 52, 54, 56, 57, 59,
+        60, 62, 63, 32, 33, 165, 64, 65, 67, 68, 69, 70, 72, 73, 74,
+        75, 77, 78, 79, 48, 50, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+        61, 61, 193, 80, 81, 82, 83, 84, 86, 87, 87, 72, 72, 74, 74,
+        75, 77, 77, 208, 88, 89, 90, 91, 92, 93, 86, 216, 95, 96, 97,
+        99, 99, 93, 223, 101, 102, 103, 104, 99, 105, 106, 107, 103,
+        233, 108, 109, 110, 111, 238, 112, 240, 113
+    ];
+    var nm: List<Int> = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13, 15, 16, 17, 18,
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+        35, 9, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+        51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 32, 65, 66,
+        67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 48, 81, 82,
+        83, 84, 85, 86, 87, 71, 89, 90, 91, 92, 93, 94, 86, 96, 97, 98,
+        99, 100, 93, 102, 103, 104, 99, 106, 107, 103, 109, 107, 111,
+        109, 111, 113
+    ];
+    return (qe, nl, nm);
+}
+
+fn media_jpeg_arith_new(pos: Int) -> MediaJpegArith {
+    var dc_stats: List<Int> = [];
+    var ac_stats: List<Int> = [];
+    var i = 0;
+    while i < 1024 {
+        dc_stats.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4096 {
+        ac_stats.push(0);
+        i = i + 1;
+    }
+    return MediaJpegArith {
+        pos: pos, c: 0, a: 0, ct: 0 - 16, marker: 0 - 1,
+        error: false, message: "",
+        dc_stats: dc_stats, ac_stats: ac_stats,
+        fixed_bin: 113
+    };
+}
+fn media_jpeg_arith_fail(st: &mut MediaJpegArith,
+                         message: &String) -> Unit {
+    if !st.error {
+        st.error = true;
+        st.message = message.slice(0, message.len());
+    }
+}
+// Next entropy byte, honouring FF 00 stuffing and FF FF
+// fill; any other FF xx is remembered as the next marker
+// and zero data is supplied from then on.
+fn media_jpeg_arith_byte(data: &String,
+                         st: &mut MediaJpegArith) -> Int {
+    if st.marker >= 0 {
+        return 0;
+    }
+    if st.pos >= data.len() {
+        media_jpeg_arith_fail(st,
+            &"entropy scan ended early");
+        return 0;
+    }
+    let byte = data.byte_at(st.pos);
+    st.pos = st.pos + 1;
+    if byte != 255 {
+        return byte;
+    }
+    var next = 255;
+    while next == 255 {
+        if st.pos >= data.len() {
+            media_jpeg_arith_fail(st,
+                &"entropy scan ended early");
+            return 0;
+        }
+        next = data.byte_at(st.pos);
+        st.pos = st.pos + 1;
+    }
+    if next == 0 {
+        return 255;
+    }
+    st.marker = next;
+    return 0;
+}
+// One binary decision from statistics bin `index` of the
+// DC bins (kind 0), AC bins (kind 1) or the fixed bin
+// (kind 2, index ignored). Renormalization and the
+// conditional LPS/MPS exchange follow Annex D.2; the C
+// register carries the interval base plus the next-bits
+// buffer with a floating cut point (ct).
+fn media_jpeg_arith_decode(data: &String,
+                           dec: &MediaJpegDecoder,
+                           st: &mut MediaJpegArith,
+                           kind: Int, index: Int) -> Int {
+    while st.a < 32768 {
+        st.ct = st.ct - 1;
+        if st.ct < 0 {
+            let byte = media_jpeg_arith_byte(data, st);
+            st.c = (st.c << 8) + byte;
+            st.ct = st.ct + 8;
+            if st.ct < 0 {
+                st.ct = st.ct + 1;
+                if st.ct == 0 {
+                    st.a = 32768;
+                }
+            }
+        }
+        st.a = st.a << 1;
+    }
+    var sv = 0;
+    if kind == 0 {
+        sv = st.dc_stats[index];
+    } else if kind == 1 {
+        sv = st.ac_stats[index];
+    } else {
+        sv = st.fixed_bin;
+    }
+    let qe = dec.arith_qe[sv & 127];
+    let nl = dec.arith_nl[sv & 127];
+    let nm = dec.arith_nm[sv & 127];
+    let temp = st.a - qe;
+    st.a = temp;
+    var stored = sv;
+    if st.c >= (temp << st.ct) {
+        st.c = st.c - (temp << st.ct);
+        st.a = qe;
+        if temp < qe {
+            // Conditional exchange: MPS in the LPS interval.
+            stored = (sv & 128) ^ nm;
+        } else {
+            stored = (sv & 128) ^ nl;
+            sv = sv ^ 128;
+        }
+    } else if st.a < 32768 {
+        if st.a < qe {
+            stored = (sv & 128) ^ nl;
+            sv = sv ^ 128;
+        } else {
+            stored = (sv & 128) ^ nm;
+        }
+    }
+    if kind == 0 {
+        st.dc_stats[index] = stored;
+    } else if kind == 1 {
+        st.ac_stats[index] = stored;
+    } else {
+        st.fixed_bin = stored;
+    }
+    return sv >> 7;
+}
+// DC difference (Figure F.19-F.24) with conditioning
+// context tracking for the next block of this component.
+fn media_jpeg_arith_dc_diff(data: &String,
+                            dec: &mut MediaJpegDecoder,
+                            st: &mut MediaJpegArith,
+                            comp: Int) -> Int {
+    let tbl = dec.comp_dc[comp];
+    let base = tbl * 64;
+    let context = dec.dc_context[comp];
+    if media_jpeg_arith_decode(data, dec, st, 0,
+            base + context) == 0 {
+        dec.dc_context[comp] = 0;
+        return 0;
+    }
+    let sign = media_jpeg_arith_decode(data, dec, st, 0,
+        base + context + 1);
+    var bin = base + context + 2 + sign;
+    var m = media_jpeg_arith_decode(data, dec, st, 0, bin);
+    if m != 0 {
+        bin = base + 20;
+        while media_jpeg_arith_decode(data, dec, st, 0,
+                bin) != 0 {
+            m = m << 1;
+            if m >= 32768 {
+                media_jpeg_arith_fail(st,
+                    &"arithmetic DC magnitude overflow");
+                return 0;
+            }
+            bin = bin + 1;
+        }
+    }
+    if m < ((1 << dec.arith_dc_l[tbl]) >> 1) {
+        dec.dc_context[comp] = 0;
+    } else if m > ((1 << dec.arith_dc_u[tbl]) >> 1) {
+        dec.dc_context[comp] = 12 + sign * 4;
+    } else {
+        dec.dc_context[comp] = 4 + sign * 4;
+    }
+    var v = m;
+    bin = bin + 14;
+    var shift = m;
+    while shift > 1 {
+        shift = shift >> 1;
+        if media_jpeg_arith_decode(data, dec, st, 0,
+                bin) != 0 {
+            v = v | shift;
+        }
+    }
+    v = v + 1;
+    if sign != 0 {
+        return 0 - v;
+    }
+    return v;
+}
+// AC magnitude category and bit pattern (Figures F.23/F.24);
+// `bin` is the category bin for coefficient k, the sign has
+// already been decoded from the fixed bin.
+fn media_jpeg_arith_ac_value(data: &String,
+                             dec: &MediaJpegDecoder,
+                             st: &mut MediaJpegArith,
+                             comp: Int, k: Int, bin_in: Int,
+                             sign: Int) -> Int {
+    let tbl = dec.comp_ac[comp];
+    var bin = bin_in;
+    var m = media_jpeg_arith_decode(data, dec, st, 1, bin);
+    if m != 0
+        && media_jpeg_arith_decode(data, dec, st, 1,
+            bin) != 0 {
+        m = 2;
+        if k <= dec.arith_ac_k[tbl] {
+            bin = tbl * 256 + 189;
+        } else {
+            bin = tbl * 256 + 217;
+        }
+        while media_jpeg_arith_decode(data, dec, st, 1,
+                bin) != 0 {
+            m = m << 1;
+            if m >= 32768 {
+                media_jpeg_arith_fail(st,
+                    &"arithmetic AC magnitude overflow");
+                return 0;
+            }
+            bin = bin + 1;
+        }
+    }
+    var v = m;
+    bin = bin + 14;
+    var shift = m;
+    while shift > 1 {
+        shift = shift >> 1;
+        if media_jpeg_arith_decode(data, dec, st, 1,
+                bin) != 0 {
+            v = v | shift;
+        }
+    }
+    v = v + 1;
+    if sign != 0 {
+        return 0 - v;
+    }
+    return v;
+}
+// Sequential arithmetic block: DC difference plus AC
+// coefficients 1..63, dequantized and IDCT-transformed.
+fn media_jpeg_arith_block(data: &String,
+                          dec: &mut MediaJpegDecoder,
+                          st: &mut MediaJpegArith,
+                          comp: Int, bx: Int,
+                          by: Int) -> Bool {
+    let tq = dec.comp_tq[comp];
+    if !dec.quant_tables[tq].present {
+        media_jpeg_arith_fail(st,
+            &"scan uses undefined quantization table");
+        return false;
+    }
+    var coeffs: List<Int> = [];
+    var i = 0;
+    while i < 64 {
+        coeffs.push(0);
+        i = i + 1;
+    }
+    let diff = media_jpeg_arith_dc_diff(data, dec, st, comp);
+    if st.error {
+        return false;
+    }
+    dec.dc_pred[comp] = dec.dc_pred[comp] + diff;
+    coeffs[0] = dec.dc_pred[comp]
+        * dec.quant_tables[tq].values[0];
+    let base = dec.comp_ac[comp] * 256;
+    var k = 1;
+    while k <= 63 {
+        var bin = base + 3 * (k - 1);
+        if media_jpeg_arith_decode(data, dec, st, 1,
+                bin) != 0 {
+            k = 64;
+        } else {
+            while media_jpeg_arith_decode(data, dec, st, 1,
+                    bin + 1) == 0 {
+                bin = bin + 3;
+                k = k + 1;
+                if k > 63 {
+                    media_jpeg_arith_fail(st,
+                        &"arithmetic AC run overruns block");
+                    return false;
+                }
+            }
+            let sign = media_jpeg_arith_decode(data, dec, st,
+                2, 0);
+            let value = media_jpeg_arith_ac_value(data, dec,
+                st, comp, k, bin + 2, sign);
+            if st.error {
+                return false;
+            }
+            let at = dec.zigzag[k];
+            coeffs[at] = value
+                * dec.quant_tables[tq].values[at];
+            k = k + 1;
+        }
+    }
+    media_jpeg_idct_block(dec, &coeffs, comp, bx, by);
+    return true;
+}
+// Progressive arithmetic DC first / refinement blocks.
+fn media_jpeg_arith_dc_first(data: &String,
+                             dec: &mut MediaJpegDecoder,
+                             st: &mut MediaJpegArith,
+                             comp: Int, bx: Int, by: Int,
+                             al: Int) -> Bool {
+    let diff = media_jpeg_arith_dc_diff(data, dec, st, comp);
+    if st.error {
+        return false;
+    }
+    dec.dc_pred[comp] = dec.dc_pred[comp] + diff;
+    let at = media_jpeg_coeff_at(dec, comp, bx, by, 0);
+    dec.coeffs[at] = dec.dc_pred[comp] << al;
+    return true;
+}
+fn media_jpeg_arith_dc_refine(data: &String,
+                              dec: &mut MediaJpegDecoder,
+                              st: &mut MediaJpegArith,
+                              comp: Int, bx: Int, by: Int,
+                              al: Int) -> Bool {
+    let bit = media_jpeg_arith_decode(data, dec, st, 2, 0);
+    if st.error {
+        return false;
+    }
+    if bit != 0 {
+        let at = media_jpeg_coeff_at(dec, comp, bx, by, 0);
+        dec.coeffs[at] = dec.coeffs[at] + (1 << al);
+    }
+    return true;
+}
+// Progressive arithmetic AC first block, band Ss..Se. No
+// EOB runs: each block carries its own EOB decision.
+fn media_jpeg_arith_ac_first(data: &String,
+                             dec: &mut MediaJpegDecoder,
+                             st: &mut MediaJpegArith,
+                             comp: Int, bx: Int, by: Int,
+                             ss: Int, se: Int,
+                             al: Int) -> Bool {
+    let base = dec.comp_ac[comp] * 256;
+    var k = ss;
+    while k <= se {
+        var bin = base + 3 * (k - 1);
+        if media_jpeg_arith_decode(data, dec, st, 1,
+                bin) != 0 {
+            return !st.error;
+        }
+        while media_jpeg_arith_decode(data, dec, st, 1,
+                bin + 1) == 0 {
+            bin = bin + 3;
+            k = k + 1;
+            if k > se {
+                media_jpeg_arith_fail(st,
+                    &"arithmetic AC run overruns block");
+                return false;
+            }
+        }
+        let sign = media_jpeg_arith_decode(data, dec, st,
+            2, 0);
+        let value = media_jpeg_arith_ac_value(data, dec, st,
+            comp, k, bin + 2, sign);
+        if st.error {
+            return false;
+        }
+        let at = media_jpeg_coeff_at(dec, comp, bx, by, k);
+        dec.coeffs[at] = value << al;
+        k = k + 1;
+    }
+    return !st.error;
+}
+// Progressive arithmetic AC refinement block (Annex G):
+// EOB decision only past the previous stage's last nonzero
+// coefficient (kex), correction bits for previously nonzero
+// coefficients, newly-nonzero decisions for the rest.
+fn media_jpeg_arith_ac_refine(data: &String,
+                              dec: &mut MediaJpegDecoder,
+                              st: &mut MediaJpegArith,
+                              comp: Int, bx: Int, by: Int,
+                              ss: Int, se: Int,
+                              al: Int) -> Bool {
+    let base = dec.comp_ac[comp] * 256;
+    var kex = se;
+    while kex > 0
+        && dec.coeffs[media_jpeg_coeff_at(dec, comp, bx, by,
+            kex)] == 0 {
+        kex = kex - 1;
+    }
+    var k = ss;
+    while k <= se {
+        var bin = base + 3 * (k - 1);
+        if k > kex
+            && media_jpeg_arith_decode(data, dec, st, 1,
+                bin) != 0 {
+            return !st.error;
+        }
+        var placed = false;
+        while !placed {
+            let at = media_jpeg_coeff_at(dec, comp, bx, by, k);
+            if dec.coeffs[at] != 0 {
+                if media_jpeg_arith_decode(data, dec, st, 1,
+                        bin + 2) != 0 {
+                    if dec.coeffs[at] < 0 {
+                        dec.coeffs[at] = dec.coeffs[at]
+                            - (1 << al);
+                    } else {
+                        dec.coeffs[at] = dec.coeffs[at]
+                            + (1 << al);
+                    }
+                }
+                placed = true;
+            } else if media_jpeg_arith_decode(data, dec, st,
+                    1, bin + 1) != 0 {
+                let sign = media_jpeg_arith_decode(data, dec,
+                    st, 2, 0);
+                if sign != 0 {
+                    dec.coeffs[at] = 0 - (1 << al);
+                } else {
+                    dec.coeffs[at] = 1 << al;
+                }
+                placed = true;
+            } else {
+                bin = bin + 3;
+                k = k + 1;
+                if k > se {
+                    media_jpeg_arith_fail(st,
+                        &("arithmetic AC refinement"
+                        + " overruns block"));
+                    return false;
+                }
+            }
+        }
+        if st.error {
+            return false;
+        }
+        k = k + 1;
+    }
+    return !st.error;
+}
+// Take the next marker after an arithmetic scan or at a
+// restart boundary: the remembered marker if entropy
+// fetching already met it, otherwise scan over the scan's
+// remaining flush bytes (FF in entropy data is always
+// stuffed, so FF xx with xx not 0/FF is a real marker).
+fn media_jpeg_arith_take_marker(data: &String,
+                                st: &mut MediaJpegArith)
+        -> Int {
+    if st.marker >= 0 {
+        let marker = st.marker;
+        st.marker = 0 - 1;
+        return marker;
+    }
+    while st.pos < data.len() {
+        if data.byte_at(st.pos) == 255 {
+            if st.pos + 1 >= data.len() {
+                media_jpeg_arith_fail(st,
+                    &"truncated before marker");
+                return 0 - 1;
+            }
+            let next = data.byte_at(st.pos + 1);
+            if next == 0 {
+                st.pos = st.pos + 2;
+            } else if next == 255 {
+                st.pos = st.pos + 1;
+            } else {
+                st.pos = st.pos + 2;
+                return next;
+            }
+        } else {
+            st.pos = st.pos + 1;
+        }
+    }
+    media_jpeg_arith_fail(st, &"truncated before marker");
+    return 0 - 1;
+}
+// Reset statistics, predictors and registers at scan start
+// and at restart markers. DC refinement scans use only the
+// fixed bin, so no table is reset for them.
+fn media_jpeg_arith_reset(dec: &mut MediaJpegDecoder,
+                          st: &mut MediaJpegArith,
+                          scan_comps: &List<Int>,
+                          ss: Int, ah: Int) -> Unit {
+    var i = 0;
+    while i < scan_comps.len() {
+        let comp = scan_comps[i];
+        if !dec.progressive || (ss == 0 && ah == 0) {
+            var bin = dec.comp_dc[comp] * 64;
+            let bin_end = bin + 64;
+            while bin < bin_end {
+                st.dc_stats[bin] = 0;
+                bin = bin + 1;
+            }
+            dec.dc_pred[comp] = 0;
+            dec.dc_context[comp] = 0;
+        }
+        if !dec.progressive || ss > 0 {
+            var bin = dec.comp_ac[comp] * 256;
+            let bin_end = bin + 256;
+            while bin < bin_end {
+                st.ac_stats[bin] = 0;
+                bin = bin + 1;
+            }
+        }
+        i = i + 1;
+    }
+    st.c = 0;
+    st.a = 0;
+    st.ct = 0 - 16;
+    st.marker = 0 - 1;
+}
+// Decode one arithmetic scan (sequential when ss/se/ah/al
+// are 0/63/0/0 in a sequential frame, otherwise one
+// progressive scan). MCU geometry and restart handling
+// mirror the Huffman scan drivers. "" on success; on
+// success st.pos/st.marker describe where the marker walk
+// resumes (st.marker holds the next marker).
+fn media_jpeg_decode_scan_arith(data: &String,
+                                dec: &mut MediaJpegDecoder,
+                                st: &mut MediaJpegArith,
+                                scan_comps: &List<Int>,
+                                ss: Int, se: Int,
+                                ah: Int, al: Int) -> String {
+    let interleaved = scan_comps.len() > 1;
+    var mcus_x = 0;
+    var mcus_y = 0;
+    if interleaved {
+        mcus_x = (dec.width + 8 * dec.hmax - 1)
+            / (8 * dec.hmax);
+        mcus_y = (dec.height + 8 * dec.vmax - 1)
+            / (8 * dec.vmax);
+    } else {
+        let comp = scan_comps[0];
+        mcus_x = (dec.comp_width[comp] + 7) / 8;
+        mcus_y = (dec.comp_height[comp] + 7) / 8;
+    }
+    media_jpeg_arith_reset(dec, st, scan_comps, ss, ah);
+    var expected_rst = 0;
+    var mcu = 0;
+    let total = mcus_x * mcus_y;
+    while mcu < total {
+        if dec.restart_interval > 0 && mcu > 0
+            && mcu % dec.restart_interval == 0 {
+            let marker = media_jpeg_arith_take_marker(data,
+                st);
+            if marker < 0 {
+                return st.message.slice(0, st.message.len());
+            }
+            if marker != 208 + expected_rst {
+                return "bad restart marker";
+            }
+            expected_rst = (expected_rst + 1) % 8;
+            media_jpeg_arith_reset(dec, st, scan_comps, ss,
+                ah);
+        }
+        let mcu_x = mcu % mcus_x;
+        let mcu_y = mcu / mcus_x;
+        var i = 0;
+        while i < scan_comps.len() {
+            let comp = scan_comps[i];
+            var blocks_h = 1;
+            var blocks_v = 1;
+            if interleaved {
+                blocks_h = dec.comp_h[comp];
+                blocks_v = dec.comp_v[comp];
+            }
+            var by = 0;
+            while by < blocks_v {
+                var bx = 0;
+                while bx < blocks_h {
+                    var block_x = mcu_x;
+                    var block_y = mcu_y;
+                    if interleaved {
+                        block_x = mcu_x * blocks_h + bx;
+                        block_y = mcu_y * blocks_v + by;
+                    }
+                    var ok = false;
+                    if !dec.progressive {
+                        ok = media_jpeg_arith_block(data, dec,
+                            st, comp, block_x, block_y);
+                    } else if ss == 0 && ah == 0 {
+                        ok = media_jpeg_arith_dc_first(data,
+                            dec, st, comp, block_x, block_y,
+                            al);
+                    } else if ss == 0 {
+                        ok = media_jpeg_arith_dc_refine(data,
+                            dec, st, comp, block_x, block_y,
+                            al);
+                    } else if ah == 0 {
+                        ok = media_jpeg_arith_ac_first(data,
+                            dec, st, comp, block_x, block_y,
+                            ss, se, al);
+                    } else {
+                        ok = media_jpeg_arith_ac_refine(data,
+                            dec, st, comp, block_x, block_y,
+                            ss, se, al);
+                    }
+                    if !ok {
+                        return st.message.slice(0,
+                            st.message.len());
+                    }
+                    bx = bx + 1;
+                }
+                by = by + 1;
+            }
+            i = i + 1;
+        }
+        mcu = mcu + 1;
+    }
+    if st.error {
+        return st.message.slice(0, st.message.len());
+    }
+    let marker = media_jpeg_arith_take_marker(data, st);
+    if marker < 0 {
+        return st.message.slice(0, st.message.len());
+    }
+    st.marker = marker;
+    return "";
 }
 // Decode one progressive scan. DC scans may interleave any
 // subset of components (MCU geometry as in sequential
@@ -4228,11 +4919,35 @@ fn media_jpeg_sample_at(dec: &MediaJpegDecoder, comp: Int,
     let s11 = toFloat(dec.samples[offset + yb * plane_w + xb]);
     let top = s00 + (s10 - s00) * tx;
     let bottom = s01 + (s11 - s01) * tx;
-    return media_jpeg_clamp_byte(
+    return media_jpeg_clamp_sample(dec,
         media_jpeg_round(top + (bottom - top) * ty));
 }
 fn media_jpeg_ceil_div(a: Int, b: Int) -> Int {
     return (a + b - 1) / b;
+}
+// Clamp to the frame's sample range (0..255 or 0..4095).
+fn media_jpeg_clamp_sample(dec: &MediaJpegDecoder,
+                           value: Int) -> Int {
+    let max_sample = (1 << dec.precision) - 1;
+    if value < 0 {
+        return 0;
+    }
+    if value > max_sample {
+        return max_sample;
+    }
+    return value;
+}
+// Full-precision sample to canvas byte: identity at 8-bit,
+// rounded >>4 at 12-bit.
+fn media_jpeg_sample_to_byte(dec: &MediaJpegDecoder,
+                             value: Int) -> Int {
+    let clamped = media_jpeg_clamp_sample(dec, value);
+    if dec.precision == 8 {
+        return clamped;
+    }
+    let shift = dec.precision - 8;
+    return media_jpeg_clamp_byte(
+        (clamped + (1 << (shift - 1))) >> shift);
 }
 // Decode a JPEG byte string to an RGB canvas, with a named
 // error for anything unsupported or corrupt.
@@ -4245,9 +4960,12 @@ fn media_jpeg_decode_result(data: &String)
     if data.len() < 4 {
         return Result::Err("truncated before EOI");
     }
+    let (arith_qe, arith_nl, arith_nm) =
+        media_jpeg_arith_table();
     var dec = MediaJpegDecoder {
         width: 0, height: 0, components: 0, hmax: 1, vmax: 1,
-        progressive: false, eobrun: 0,
+        progressive: false, arithmetic: false, precision: 8,
+        eobrun: 0,
         restart_interval: 0, adobe_transform: 0 - 1,
         comp_id: [], comp_h: [], comp_v: [], comp_tq: [],
         comp_dc: [], comp_ac: [], comp_width: [],
@@ -4255,8 +4973,12 @@ fn media_jpeg_decode_result(data: &String)
         comp_blocks_x: [], comp_blocks_y: [],
         comp_coeff_offset: [], coeffs: [],
         dc_stage: [], ac_stage: [],
-        samples: [], dc_pred: [], scanned: [],
+        samples: [], dc_pred: [], dc_context: [],
+        scanned: [],
         quant_tables: [], dc_tables: [], ac_tables: [],
+        arith_dc_l: [], arith_dc_u: [], arith_ac_k: [],
+        arith_qe: arith_qe, arith_nl: arith_nl,
+        arith_nm: arith_nm,
         cos_table: media_jpeg_cos_table(),
         zigzag: media_jpeg_zigzag()
     };
@@ -4265,6 +4987,11 @@ fn media_jpeg_decode_result(data: &String)
         dec.quant_tables.push(media_jpeg_quant_empty());
         dec.dc_tables.push(media_jpeg_huff_empty());
         dec.ac_tables.push(media_jpeg_huff_empty());
+        // Spec default arithmetic conditioning (DAC may
+        // redefine any of these between scans).
+        dec.arith_dc_l.push(0);
+        dec.arith_dc_u.push(1);
+        dec.arith_ac_k.push(5);
         t = t + 1;
     }
     var saw_frame = false;
@@ -4429,8 +5156,39 @@ fn media_jpeg_decode_result(data: &String)
                     (data.byte_at(seg) << 8)
                     + data.byte_at(seg + 1);
             } else if marker == 204 {
-                return Result::Err(
-                    "arithmetic coding unsupported");
+                // DAC: pairs of (class/id, conditioning).
+                // Class 0 = DC table, value L + (U << 4);
+                // class 1 = AC table, value Kx.
+                if length < 4 || (length - 2) % 2 != 0 {
+                    return Result::Err("bad DAC segment");
+                }
+                var p = seg;
+                while p < seg_end {
+                    let tc = data.byte_at(p) >> 4;
+                    let tb = data.byte_at(p) & 15;
+                    let value = data.byte_at(p + 1);
+                    if tc == 0 {
+                        let cond_l = value & 15;
+                        let cond_u = value >> 4;
+                        if cond_l > cond_u {
+                            return Result::Err(
+                                "bad DAC DC conditioning"
+                                + " (L > U)");
+                        }
+                        dec.arith_dc_l[tb] = cond_l;
+                        dec.arith_dc_u[tb] = cond_u;
+                    } else if tc == 1 {
+                        if value < 1 || value > 63 {
+                            return Result::Err(
+                                "bad DAC AC conditioning"
+                                + " (Kx out of range)");
+                        }
+                        dec.arith_ac_k[tb] = value;
+                    } else {
+                        return Result::Err("bad DAC class");
+                    }
+                    p = p + 2;
+                }
             } else if marker == 220 {
                 return Result::Err(
                     "DNL-defined height unsupported");
@@ -4439,30 +5197,36 @@ fn media_jpeg_decode_result(data: &String)
                     return Result::Err(
                         "second frame unsupported");
                 }
-                if marker == 195 {
+                if marker == 195 || marker == 203 {
                     return Result::Err(
                         "lossless JPEG unsupported");
                 }
-                if marker == 202 {
-                    return Result::Err(
-                        "progressive arithmetic JPEG"
-                        + " unsupported");
-                }
                 if marker != 192 && marker != 193
-                    && marker != 194 {
+                    && marker != 194 && marker != 201
+                    && marker != 202 {
                     return Result::Err(
-                        "unsupported frame type (arithmetic"
-                        + " or differential)");
+                        "unsupported frame type"
+                        + " (differential or hierarchical)");
                 }
-                dec.progressive = marker == 194;
+                dec.progressive = marker == 194
+                    || marker == 202;
+                dec.arithmetic = marker == 201
+                    || marker == 202;
                 if length < 8 {
                     return Result::Err("short SOF segment");
                 }
                 let precision = data.byte_at(seg);
-                if precision != 8 {
+                if precision != 8 && precision != 12 {
                     return Result::Err(
-                        "only 8-bit precision supported");
+                        "only 8-bit and 12-bit precision"
+                        + " supported");
                 }
+                if marker == 192 && precision != 8 {
+                    return Result::Err(
+                        "baseline JPEG must be 8-bit"
+                        + " precision");
+                }
+                dec.precision = precision;
                 dec.height = (data.byte_at(seg + 1) << 8)
                     + data.byte_at(seg + 2);
                 dec.width = (data.byte_at(seg + 3) << 8)
@@ -4520,6 +5284,7 @@ fn media_jpeg_decode_result(data: &String)
                     dec.comp_dc.push(0);
                     dec.comp_ac.push(0);
                     dec.dc_pred.push(0);
+                    dec.dc_context.push(0);
                     dec.scanned.push(0);
                     dec.dc_stage.push(0 - 1);
                     var stage_i = 0;
@@ -4579,7 +5344,8 @@ fn media_jpeg_decode_result(data: &String)
                 }
                 var s = 0;
                 while s < offset {
-                    dec.samples.push(128);
+                    dec.samples.push(
+                        1 << (dec.precision - 1));
                     s = s + 1;
                 }
                 if dec.progressive {
@@ -4750,14 +5516,28 @@ fn media_jpeg_decode_result(data: &String)
                     marker: 0 - 1, error: false, message: ""
                 };
                 var scan_error = "";
-                if dec.progressive {
+                var scan_pos = seg_end;
+                var scan_pending = 0 - 1;
+                if dec.arithmetic {
+                    var arith = media_jpeg_arith_new(seg_end);
+                    scan_error =
+                        media_jpeg_decode_scan_arith(data,
+                            &mut dec, &mut arith, &scan_comps,
+                            ss, se, ah, al);
+                    scan_pos = arith.pos;
+                    scan_pending = arith.marker;
+                } else if dec.progressive {
                     scan_error =
                         media_jpeg_decode_scan_progressive(
                             data, &mut dec, &mut reader,
                             &scan_comps, ss, se, ah, al);
+                    scan_pos = reader.pos;
+                    scan_pending = reader.marker;
                 } else {
                     scan_error = media_jpeg_decode_scan(data,
                         &mut dec, &mut reader, &scan_comps);
+                    scan_pos = reader.pos;
+                    scan_pending = reader.marker;
                 }
                 if scan_error.len() > 0 {
                     return Result::Err(scan_error);
@@ -4778,8 +5558,8 @@ fn media_jpeg_decode_result(data: &String)
                     }
                     i = i + 1;
                 }
-                pos = reader.pos;
-                pending = reader.marker;
+                pos = scan_pos;
+                pending = scan_pending;
             } else if marker == 238 {
                 // APP14 Adobe: colour transform byte.
                 if length >= 14
@@ -4815,6 +5595,10 @@ fn media_jpeg_decode_result(data: &String)
     let rgb_ids = dec.components == 3
         && dec.comp_id[0] == 82 && dec.comp_id[1] == 71
         && dec.comp_id[2] == 66;
+    // Conversion runs at frame precision; samples scale to
+    // canvas bytes only at the end (identity at 8-bit).
+    let max_sample = (1 << dec.precision) - 1;
+    let level = 1 << (dec.precision - 1);
     var y = 0;
     while y < dec.height {
         var x = 0;
@@ -4842,51 +5626,58 @@ fn media_jpeg_decode_result(data: &String)
                 var cr = media_jpeg_sample_at(&dec, 2, x, y);
                 if dec.components == 4
                     && dec.adobe_transform == 0 {
-                    let cc = 255 - yy;
-                    let mm = 255 - cb;
-                    let ym = 255 - cr;
-                    let kk = 255
+                    let cc = max_sample - yy;
+                    let mm = max_sample - cb;
+                    let ym = max_sample - cr;
+                    let kk = max_sample
                         - media_jpeg_sample_at(&dec, 3, x, y);
-                    r = (255 - cc) * (255 - kk) / 255;
-                    g = (255 - mm) * (255 - kk) / 255;
-                    b = (255 - ym) * (255 - kk) / 255;
+                    r = (max_sample - cc)
+                        * (max_sample - kk) / max_sample;
+                    g = (max_sample - mm)
+                        * (max_sample - kk) / max_sample;
+                    b = (max_sample - ym)
+                        * (max_sample - kk) / max_sample;
                 } else {
                     if dec.components == 4 {
-                        yy = 255 - yy;
-                        cb = 255 - cb;
-                        cr = 255 - cr;
+                        yy = max_sample - yy;
+                        cb = max_sample - cb;
+                        cr = max_sample - cr;
                     }
                     let yf = toFloat(yy);
-                    let cbf = toFloat(cb - 128);
-                    let crf = toFloat(cr - 128);
-                    r = media_jpeg_clamp_byte(
+                    let cbf = toFloat(cb - level);
+                    let crf = toFloat(cr - level);
+                    r = media_jpeg_clamp_sample(&dec,
                         media_jpeg_round(yf + 1.402 * crf));
-                    g = media_jpeg_clamp_byte(
+                    g = media_jpeg_clamp_sample(&dec,
                         media_jpeg_round(yf
                             - 0.344136 * cbf
                             - 0.714136 * crf));
-                    b = media_jpeg_clamp_byte(
+                    b = media_jpeg_clamp_sample(&dec,
                         media_jpeg_round(yf + 1.772 * cbf));
                     if dec.components == 4 {
                         let kk = media_jpeg_sample_at(&dec, 3,
                             x, y);
-                        r = r * kk / 255;
-                        g = g * kk / 255;
-                        b = b * kk / 255;
+                        r = r * kk / max_sample;
+                        g = g * kk / max_sample;
+                        b = b * kk / max_sample;
                     }
                 }
             } else {
                 return Result::Err(
                     "unsupported component count");
             }
-            canvas.pixels[y * dec.width + x] = gfx_rgb(r, g, b);
+            canvas.pixels[y * dec.width + x] = gfx_rgb(
+                media_jpeg_sample_to_byte(&dec, r),
+                media_jpeg_sample_to_byte(&dec, g),
+                media_jpeg_sample_to_byte(&dec, b));
             x = x + 1;
         }
         y = y + 1;
     }
     return Result::Ok(MediaJpegImage {
         canvas: canvas, width: dec.width, height: dec.height,
-        components: dec.components
+        components: dec.components,
+        precision: dec.precision
     });
 }
 fn media_jpeg_decode(data: &String) -> Option<MediaJpegImage> {

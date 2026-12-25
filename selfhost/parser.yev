@@ -1238,18 +1238,15 @@ fn parse_fn_ctx(src: &String, pos: Int, ctx: Int) -> Res {
     return Res { text: out, pos: p };
 }
 
-// `actor Name { fields..., handler methods... }`, source
-// order kept like class. Generic actors are rejected, as in
-// Stage 0.
+// `actor Name { fields..., handler methods... }` (or generic
+// `actor Name<T, ...> { ... }`), source order kept like class.
 fn parse_actor(src: &String, pos: Int) -> Res {
     var p: Int = eat_word(src, pos, &"actor");
     var name_r: Res = expect_ident(src, p);
     p = name_r.pos;
-    if at_text(src, p, &"<") {
-        return Res { text: "", pos: die_int(src, pos,
-            &"generic actors are not supported; declare a concrete `actor Name { ... }`") };
-    }
-    var pieces: List<String> = ["(actor ", name_r.text];
+    var tp_r: Res = parse_type_params(src, p, false, &"actor");
+    p = tp_r.pos;
+    var pieces: List<String> = ["(actor ", name_r.text, tp_r.text];
     p = expect(src, p, &"{");
     while !at_text(src, p, &"}") {
         if at_text(src, p, &"fn") || at_word(src, p, &"generator")
@@ -1408,10 +1405,53 @@ fn parse_impl(src: &String, pos: Int) -> Res {
         && text_starts_with(&pieces[0], &"(impl-for") { 2 }
         else { 0 };
     while !at_text(src, p, &"}") {
-        var method_r: Res = parse_fn_ctx(src, p, ctx);
-        p = method_r.pos;
+        var member_mods: String = "";
+        var is_abstract: Bool = false;
+        var scanning_mods: Bool = true;
+        while scanning_mods {
+            if at_word(src, p, &"pub") {
+                p = eat_word(src, p, &"pub");
+                member_mods = member_mods + " pub";
+            } else if at_word(src, p, &"protected") {
+                p = eat_word(src, p, &"protected");
+                member_mods = member_mods + " protected";
+            } else if at_word(src, p, &"private") {
+                p = eat_word(src, p, &"private");
+                member_mods = member_mods + " private";
+            } else if at_word(src, p, &"abstract") {
+                p = eat_word(src, p, &"abstract");
+                member_mods = member_mods + " abstract";
+                is_abstract = true;
+            } else if at_word(src, p, &"final") {
+                p = eat_word(src, p, &"final");
+                member_mods = member_mods + " final";
+            } else if at_word(src, p, &"override") {
+                p = eat_word(src, p, &"override");
+                member_mods = member_mods + " override";
+            } else {
+                scanning_mods = false;
+            }
+        }
+        var node: String = "";
+        if is_abstract && at_text(src, p, &"fn") {
+            var method_r: Res = parse_abstract_fn(src, p);
+            p = method_r.pos;
+            node = method_r.text;
+        } else {
+            var method_r: Res = parse_fn_ctx(src, p, ctx);
+            p = method_r.pos;
+            node = method_r.text;
+        }
         pieces.push(" ");
-        pieces.push(method_r.text);
+        if member_mods.len() > 0 {
+            pieces.push("(member");
+            pieces.push(member_mods);
+            pieces.push(" ");
+            pieces.push(node);
+            pieces.push(")");
+        } else {
+            pieces.push(node);
+        }
     }
     p = expect(src, p, &"}");
     pieces.push(")");
@@ -1484,8 +1524,8 @@ fn parse_trait(src: &String, pos: Int) -> Res {
 // `(implements Trait)`, `(member MODS NODE)`,
 // `(field NAME TYPE (default EXPR))`, `(abstract-fn ...)`,
 // `(get NAME TYPE BODY?)` and `(set NAME PARAM BODY?)` nodes.
-// The self-hosted checker/compiler reject the extended forms
-// with a clear subset diagnostic (Stage 0 implements them).
+// The self-hosted checker/compiler implement the extended
+// forms (wave 5), except properties, which they subset-reject.
 fn parse_abstract_fn(src: &String, pos: Int) -> Res {
     var p: Int = expect(src, pos, &"fn");
     var name_r: Res = expect_ident(src, p);
@@ -3004,6 +3044,10 @@ fn is_struct_lit_start(src: &String, pos: Int) -> Bool {
         return false;
     }
     let field_tok: Tok = peek_n(src, pos, 2);
+    if field_tok.kind == K_SYMBOL
+        && str_eq(&field_tok.text, &"}") {
+        return true;
+    }
     if field_tok.kind != K_IDENT {
         return false;
     }
@@ -3159,7 +3203,7 @@ fn parse_primary(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
             p = expect(src, p, &"{");
             var out: String = "(struct-lit ";
             out = out + name_r.text;
-            var more: Bool = true;
+            var more: Bool = !at_text(src, p, &"}");
             while more {
                 var field_r: Res = expect_ident(src, p);
                 p = field_r.pos;

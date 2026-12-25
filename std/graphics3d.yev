@@ -57,14 +57,21 @@ struct G3Projected {
 // ---- scalar helpers ----
 
 fn g3_sin(x: Float) -> Float {
+    // NaN/infinity/absurd magnitudes have no meaningful sine in a
+    // renderer; return 0 rather than looping forever reducing
+    // (the old subtract-2pi loop never terminated quickly for
+    // large arguments, e.g. accumulated rotation angles).
+    if x != x || x > 1000000000000.0 || x < 0.0 - 1000000000000.0 {
+        return 0.0;
+    }
     let two_pi = 2.0 * G3_PI;
-    var r = x;
-    while r > G3_PI {
-        r = r - two_pi;
+    // O(1) range reduction to [-pi, pi].
+    let q = (x + G3_PI) / two_pi;
+    var k = toInt(q);
+    if q < 0.0 && toFloat(k) != q {
+        k = k - 1;
     }
-    while r < 0.0 - G3_PI {
-        r = r + two_pi;
-    }
+    var r = x - toFloat(k) * two_pi;
     let r2 = r * r;
     var term = r;
     var sum = r;
@@ -358,6 +365,9 @@ fn g3_mat_rotation_z(deg: Float) -> Mat4 {
 fn g3_mat_perspective(fov_y_deg: Float, aspect: Float,
                       near: Float, far: Float) -> Mat4 {
     var fov = fov_y_deg;
+    if fov != fov {
+        fov = 60.0;
+    }
     if fov < 1.0 {
         fov = 1.0;
     }
@@ -365,15 +375,15 @@ fn g3_mat_perspective(fov_y_deg: Float, aspect: Float,
         fov = 179.0;
     }
     var asp = aspect;
-    if asp <= 0.0 {
+    if asp != asp || asp <= 0.0 {
         asp = 1.0;
     }
     var n = near;
-    if n <= 0.0 {
+    if n != n || n <= 0.0 {
         n = 0.1;
     }
     var f = far;
-    if f <= n {
+    if f != f || f <= n {
         f = n + 1.0;
     }
     let focal = 1.0 / g3_tan(g3_deg_to_rad(fov) / 2.0);
@@ -392,8 +402,21 @@ fn g3_mat_look_at(eye: &Vec3, target: &Vec3, up: &Vec3) -> Mat4 {
         forward = g3_vec(0.0, 0.0, 0.0 - 1.0);
     }
     var right = g3_vec_cross(&forward, up);
-    if g3_vec_length_squared(&right) == 0.0 {
-        right = g3_vec(1.0, 0.0, 0.0);
+    if g3_vec_length_squared(&right) < 0.000000000001 {
+        // Up is zero or (anti-)parallel to the view direction.
+        // Pick the world axis least aligned with forward; the old
+        // fixed (1,0,0) fallback was itself parallel when looking
+        // along +/-X and produced a zero up row (singular view).
+        var axis = g3_vec(0.0, 1.0, 0.0);
+        let ax = g3_abs_float(forward.x);
+        let ay = g3_abs_float(forward.y);
+        let az = g3_abs_float(forward.z);
+        if ax <= ay && ax <= az {
+            axis = g3_vec(1.0, 0.0, 0.0);
+        } else if az <= ay {
+            axis = g3_vec(0.0, 0.0, 1.0);
+        }
+        right = g3_vec_cross(&forward, &axis);
     }
     right = g3_vec_normalize(&right);
     let true_up = g3_vec_cross(&right, &forward);
@@ -548,7 +571,7 @@ fn g3_mesh_transform(mesh: &G3Mesh, mat: &Mat4) -> G3Mesh {
 }
 // Face normal (unit) of triangle t; zero for degenerate input.
 fn g3_mesh_face_normal(mesh: &G3Mesh, t: Int) -> Vec3 {
-    if t < 0 || t >= mesh.colors.len() {
+    if t < 0 || t >= mesh.colors.len() || !g3_mesh_valid(mesh) {
         return g3_vec_zero();
     }
     let a = &mesh.vertices[mesh.indices[t * 3]];
@@ -649,7 +672,8 @@ fn g3_shade_color(color: Int, normal: &Vec3,
 fn g3_render(canvas: &mut GfxCanvas, mesh: &G3Mesh,
              camera: &G3Camera, light_dir: &Vec3,
              wireframe: Bool) -> Int {
-    if canvas.is_empty() || mesh.colors.len() == 0 {
+    if canvas.is_empty() || mesh.colors.len() == 0
+        || !g3_mesh_valid(mesh) {
         return 0;
     }
     let w = canvas.width();
@@ -814,10 +838,13 @@ fn g3_cylinder(radius: Float, height: Float, segments_in: Int,
     seg = 0;
     while seg < segments {
         let next = (seg + 1) % segments;
-        g3_mesh_add_triangle(&mut mesh, seg * 2, next * 2,
-                             seg * 2 + 1, color);
-        g3_mesh_add_triangle(&mut mesh, next * 2, next * 2 + 1,
-                             seg * 2 + 1, color);
+        // Wound counter-clockwise from outside (the original
+        // order faced inward: signed volume was negative and
+        // flat shading lit the inside of the far wall).
+        g3_mesh_add_triangle(&mut mesh, seg * 2, seg * 2 + 1,
+                             next * 2, color);
+        g3_mesh_add_triangle(&mut mesh, next * 2, seg * 2 + 1,
+                             next * 2 + 1, color);
         seg = seg + 1;
     }
     if capped {
@@ -828,10 +855,10 @@ fn g3_cylinder(radius: Float, height: Float, segments_in: Int,
         seg = 0;
         while seg < segments {
             let next = (seg + 1) % segments;
-            g3_mesh_add_triangle(&mut mesh, bottom, next * 2,
-                                 seg * 2, color);
-            g3_mesh_add_triangle(&mut mesh, top, seg * 2 + 1,
-                                 next * 2 + 1, color);
+            g3_mesh_add_triangle(&mut mesh, bottom, seg * 2,
+                                 next * 2, color);
+            g3_mesh_add_triangle(&mut mesh, top, next * 2 + 1,
+                                 seg * 2 + 1, color);
             seg = seg + 1;
         }
     }
@@ -885,6 +912,9 @@ fn g3_ray_pick(mesh: &G3Mesh, origin: &Vec3,
         distance: 0.0,
         point: g3_vec_zero()
     };
+    if !g3_mesh_valid(mesh) {
+        return best;
+    }
     let tri_count = mesh.indices.len() / 3;
     var tri = 0;
     while tri < tri_count {
@@ -920,4 +950,1405 @@ fn g3_ray_pick(mesh: &G3Mesh, origin: &Vec3,
         tri = tri + 1;
     }
     return best;
+}
+
+// ============================================================
+// Wave-7 completion: quaternions, matrix inverse/ortho/frustum,
+// mesh geometry queries, frustum culling, ray queries beyond
+// triangle picking, and a z-buffer renderer with near/far
+// plane clipping (the painter renderer above cannot resolve
+// intersecting triangles and drops triangles crossing the near
+// plane whole). Criteria: docs/WAVE7_ENGINES.md.
+// ============================================================
+
+// ---- inverse trig (atan2-based; no libm in pure YEV) ----
+// atan for any real x via argument halving
+// atan(x) = 2*atan(x / (1 + sqrt(1+x^2))) then a Taylor series.
+fn g3_atan(x: Float) -> Float {
+    if x != x {
+        return 0.0;
+    }
+    var sign = 1.0;
+    var v = x;
+    if v < 0.0 {
+        sign = 0.0 - 1.0;
+        v = 0.0 - v;
+    }
+    var scale = 1.0;
+    var i = 0;
+    while i < 4 {
+        v = v / (1.0 + g3_sqrt(1.0 + v * v));
+        scale = scale * 2.0;
+        i = i + 1;
+    }
+    let v2 = v * v;
+    var term = v;
+    var sum = v;
+    var n = 1;
+    while n <= 6 {
+        term = 0.0 - term * v2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    return sign * scale * sum;
+}
+fn g3_atan2(y: Float, x: Float) -> Float {
+    if x > 0.0 {
+        return g3_atan(y / x);
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return g3_atan(y / x) + G3_PI;
+        }
+        return g3_atan(y / x) - G3_PI;
+    }
+    if y > 0.0 {
+        return G3_PI / 2.0;
+    }
+    if y < 0.0 {
+        return 0.0 - G3_PI / 2.0;
+    }
+    return 0.0;
+}
+fn g3_clamp_unit(x: Float) -> Float {
+    if x != x {
+        return 0.0;
+    }
+    if x > 1.0 {
+        return 1.0;
+    }
+    if x < 0.0 - 1.0 {
+        return 0.0 - 1.0;
+    }
+    return x;
+}
+fn g3_acos(x: Float) -> Float {
+    let c = g3_clamp_unit(x);
+    return g3_atan2(g3_sqrt(1.0 - c * c), c);
+}
+fn g3_asin(x: Float) -> Float {
+    let c = g3_clamp_unit(x);
+    return g3_atan2(c, g3_sqrt(1.0 - c * c));
+}
+
+// ---- more vector algebra ----
+// Angle between vectors in degrees, 0..180; 0 if either is zero.
+fn g3_vec_angle_deg(a: &Vec3, b: &Vec3) -> Float {
+    let la = g3_vec_length(a);
+    let lb = g3_vec_length(b);
+    if la == 0.0 || lb == 0.0 {
+        return 0.0;
+    }
+    return g3_rad_to_deg(
+        g3_acos(g3_vec_dot(a, b) / (la * lb)));
+}
+// Component of a along b (projection); zero when b is zero.
+fn g3_vec_project(a: &Vec3, b: &Vec3) -> Vec3 {
+    let bb = g3_vec_length_squared(b);
+    if bb == 0.0 {
+        return g3_vec_zero();
+    }
+    return g3_vec_scale(b, g3_vec_dot(a, b) / bb);
+}
+// Component of a perpendicular to b (rejection).
+fn g3_vec_reject(a: &Vec3, b: &Vec3) -> Vec3 {
+    return g3_vec_sub(a, &g3_vec_project(a, b));
+}
+fn g3_vec_clamp_length(a: &Vec3, max_len: Float) -> Vec3 {
+    let len = g3_vec_length(a);
+    if len == 0.0 || max_len < 0.0 || len <= max_len {
+        if max_len < 0.0 {
+            return g3_vec_zero();
+        }
+        return g3_vec(a.x, a.y, a.z);
+    }
+    return g3_vec_scale(a, max_len / len);
+}
+// Move from a toward b by at most max_delta (never overshoots).
+fn g3_vec_move_towards(a: &Vec3, b: &Vec3,
+                       max_delta: Float) -> Vec3 {
+    let delta = g3_vec_sub(b, a);
+    let dist = g3_vec_length(&delta);
+    if dist == 0.0 || max_delta <= 0.0 {
+        return g3_vec(a.x, a.y, a.z);
+    }
+    if dist <= max_delta {
+        return g3_vec(b.x, b.y, b.z);
+    }
+    return g3_vec_add(a, &g3_vec_scale(&delta, max_delta / dist));
+}
+// Spherical interpolation between directions (magnitudes are
+// interpolated too); falls back to lerp for (anti-)parallel input.
+fn g3_vec_slerp(a: &Vec3, b: &Vec3, t: Float) -> Vec3 {
+    let la = g3_vec_length(a);
+    let lb = g3_vec_length(b);
+    if la == 0.0 || lb == 0.0 {
+        return g3_vec_lerp(a, b, t);
+    }
+    let ua = g3_vec_scale(a, 1.0 / la);
+    let ub = g3_vec_scale(b, 1.0 / lb);
+    let dot = g3_clamp_unit(g3_vec_dot(&ua, &ub));
+    if dot > 0.999999 || dot < 0.0 - 0.999999 {
+        return g3_vec_lerp(a, b, t);
+    }
+    let theta = g3_acos(dot);
+    let sin_theta = g3_sin(theta);
+    let wa = g3_sin((1.0 - t) * theta) / sin_theta;
+    let wb = g3_sin(t * theta) / sin_theta;
+    let dir = g3_vec_add(&g3_vec_scale(&ua, wa),
+                          &g3_vec_scale(&ub, wb));
+    let mag = la + (lb - la) * t;
+    return g3_vec_scale(&dir, mag);
+}
+// Rodrigues rotation of v about axis (need not be unit) by degrees.
+fn g3_vec_rotate_axis(v: &Vec3, axis: &Vec3,
+                      deg: Float) -> Vec3 {
+    let k = g3_vec_normalize(axis);
+    if g3_vec_length_squared(&k) == 0.0 {
+        return g3_vec(v.x, v.y, v.z);
+    }
+    let rad = g3_deg_to_rad(deg);
+    let c = g3_cos(rad);
+    let s = g3_sin(rad);
+    let term1 = g3_vec_scale(v, c);
+    let term2 = g3_vec_scale(&g3_vec_cross(&k, v), s);
+    let term3 = g3_vec_scale(&k,
+        g3_vec_dot(&k, v) * (1.0 - c));
+    return g3_vec_add(&g3_vec_add(&term1, &term2), &term3);
+}
+// Refraction (Snell) of incident unit d through surface with unit
+// normal n, eta = n1/n2. Returns zero vector on total internal
+// reflection (documented; caller falls back to reflection).
+fn g3_vec_refract(d: &Vec3, n: &Vec3, eta: Float) -> Vec3 {
+    let cos_i = 0.0 - g3_vec_dot(d, n);
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+    if k < 0.0 {
+        return g3_vec_zero();
+    }
+    let f = eta * cos_i - g3_sqrt(k);
+    return g3_vec_add(&g3_vec_scale(d, eta),
+                      &g3_vec_scale(n, f));
+}
+
+// ---- quaternions (x, y, z, w; Hamilton convention) ----
+struct G3Quat {
+    x: Float,
+    y: Float,
+    z: Float,
+    w: Float
+}
+fn g3_quat_identity() -> G3Quat {
+    return G3Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+}
+fn g3_quat_axis_angle(axis: &Vec3, deg: Float) -> G3Quat {
+    let k = g3_vec_normalize(axis);
+    if g3_vec_length_squared(&k) == 0.0 {
+        return g3_quat_identity();
+    }
+    let half = g3_deg_to_rad(deg) / 2.0;
+    let s = g3_sin(half);
+    return G3Quat {
+        x: k.x * s, y: k.y * s, z: k.z * s, w: g3_cos(half)
+    };
+}
+fn g3_quat_length(q: &G3Quat) -> Float {
+    return g3_sqrt(q.x * q.x + q.y * q.y + q.z * q.z
+                   + q.w * q.w);
+}
+fn g3_quat_normalize(q: &G3Quat) -> G3Quat {
+    let len = g3_quat_length(q);
+    if len == 0.0 {
+        return g3_quat_identity();
+    }
+    return G3Quat {
+        x: q.x / len, y: q.y / len, z: q.z / len, w: q.w / len
+    };
+}
+fn g3_quat_conjugate(q: &G3Quat) -> G3Quat {
+    return G3Quat {
+        x: 0.0 - q.x, y: 0.0 - q.y, z: 0.0 - q.z, w: q.w
+    };
+}
+fn g3_quat_inverse(q: &G3Quat) -> G3Quat {
+    let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if n2 == 0.0 {
+        return g3_quat_identity();
+    }
+    let c = g3_quat_conjugate(q);
+    return G3Quat {
+        x: c.x / n2, y: c.y / n2, z: c.z / n2, w: c.w / n2
+    };
+}
+// a * b applies b first, then a (same convention as matrices).
+fn g3_quat_multiply(a: &G3Quat, b: &G3Quat) -> G3Quat {
+    return G3Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    };
+}
+fn g3_quat_rotate(q: &G3Quat, v: &Vec3) -> Vec3 {
+    let u = g3_quat_normalize(q);
+    let qv = g3_vec(u.x, u.y, u.z);
+    // v + 2 * qv x (qv x v + w * v)
+    let inner = g3_vec_add(&g3_vec_cross(&qv, v),
+                           &g3_vec_scale(v, u.w));
+    return g3_vec_add(v,
+        &g3_vec_scale(&g3_vec_cross(&qv, &inner), 2.0));
+}
+fn g3_quat_dot(a: &G3Quat, b: &G3Quat) -> Float {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+// Shortest-arc slerp; t is not clamped (extrapolation allowed).
+fn g3_quat_slerp(a: &G3Quat, b: &G3Quat, t: Float) -> G3Quat {
+    let ua = g3_quat_normalize(a);
+    var ub = g3_quat_normalize(b);
+    var dot = g3_quat_dot(&ua, &ub);
+    if dot < 0.0 {
+        ub = G3Quat {
+            x: 0.0 - ub.x, y: 0.0 - ub.y,
+            z: 0.0 - ub.z, w: 0.0 - ub.w
+        };
+        dot = 0.0 - dot;
+    }
+    if dot > 0.999999 {
+        return g3_quat_normalize(&G3Quat {
+            x: ua.x + (ub.x - ua.x) * t,
+            y: ua.y + (ub.y - ua.y) * t,
+            z: ua.z + (ub.z - ua.z) * t,
+            w: ua.w + (ub.w - ua.w) * t
+        });
+    }
+    let theta = g3_acos(dot);
+    let sin_theta = g3_sin(theta);
+    let wa = g3_sin((1.0 - t) * theta) / sin_theta;
+    let wb = g3_sin(t * theta) / sin_theta;
+    return G3Quat {
+        x: ua.x * wa + ub.x * wb,
+        y: ua.y * wa + ub.y * wb,
+        z: ua.z * wa + ub.z * wb,
+        w: ua.w * wa + ub.w * wb
+    };
+}
+fn g3_quat_to_mat4(q: &G3Quat) -> Mat4 {
+    let u = g3_quat_normalize(q);
+    let xx = u.x * u.x;
+    let yy = u.y * u.y;
+    let zz = u.z * u.z;
+    let xy = u.x * u.y;
+    let xz = u.x * u.z;
+    let yz = u.y * u.z;
+    let wx = u.w * u.x;
+    let wy = u.w * u.y;
+    let wz = u.w * u.z;
+    return g3_mat_new(
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),
+        2.0 * (xz + wy), 0.0,
+        2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz),
+        2.0 * (yz - wx), 0.0,
+        2.0 * (xz - wy), 2.0 * (yz + wx),
+        1.0 - 2.0 * (xx + yy), 0.0,
+        0.0, 0.0, 0.0, 1.0);
+}
+// Rotation matrix (upper 3x3) to quaternion, trace method.
+fn g3_quat_from_mat4(m: &Mat4) -> G3Quat {
+    let trace = m.m00 + m.m11 + m.m22;
+    var q = g3_quat_identity();
+    if trace > 0.0 {
+        let s = g3_sqrt(trace + 1.0) * 2.0;
+        q = G3Quat {
+            x: (m.m21 - m.m12) / s,
+            y: (m.m02 - m.m20) / s,
+            z: (m.m10 - m.m01) / s,
+            w: 0.25 * s
+        };
+    } else if m.m00 > m.m11 && m.m00 > m.m22 {
+        let s = g3_sqrt(1.0 + m.m00 - m.m11 - m.m22) * 2.0;
+        q = G3Quat {
+            x: 0.25 * s,
+            y: (m.m01 + m.m10) / s,
+            z: (m.m02 + m.m20) / s,
+            w: (m.m21 - m.m12) / s
+        };
+    } else if m.m11 > m.m22 {
+        let s = g3_sqrt(1.0 + m.m11 - m.m00 - m.m22) * 2.0;
+        q = G3Quat {
+            x: (m.m01 + m.m10) / s,
+            y: 0.25 * s,
+            z: (m.m12 + m.m21) / s,
+            w: (m.m02 - m.m20) / s
+        };
+    } else {
+        let s = g3_sqrt(1.0 + m.m22 - m.m00 - m.m11) * 2.0;
+        q = G3Quat {
+            x: (m.m02 + m.m20) / s,
+            y: (m.m12 + m.m21) / s,
+            z: 0.25 * s,
+            w: (m.m10 - m.m01) / s
+        };
+    }
+    return g3_quat_normalize(&q);
+}
+// Euler angles in degrees, applied Z then Y then X to the vector
+// (q = qx * qy * qz), matching g3_mat_compose's rotation order.
+fn g3_quat_from_euler_deg(x_deg: Float, y_deg: Float,
+                          z_deg: Float) -> G3Quat {
+    let qx = g3_quat_axis_angle(&g3_vec(1.0, 0.0, 0.0), x_deg);
+    let qy = g3_quat_axis_angle(&g3_vec(0.0, 1.0, 0.0), y_deg);
+    let qz = g3_quat_axis_angle(&g3_vec(0.0, 0.0, 1.0), z_deg);
+    return g3_quat_multiply(&qx, &g3_quat_multiply(&qy, &qz));
+}
+
+// ---- more matrix algebra ----
+fn g3_mat_transpose(m: &Mat4) -> Mat4 {
+    return g3_mat_new(
+        m.m00, m.m10, m.m20, m.m30,
+        m.m01, m.m11, m.m21, m.m31,
+        m.m02, m.m12, m.m22, m.m32,
+        m.m03, m.m13, m.m23, m.m33);
+}
+fn g3_det3(a: Float, b: Float, c: Float,
+           d: Float, e: Float, f: Float,
+           g: Float, h: Float, i: Float) -> Float {
+    return a * (e * i - f * h) - b * (d * i - f * g)
+        + c * (d * h - e * g);
+}
+fn g3_mat_determinant(m: &Mat4) -> Float {
+    return m.m00 * g3_det3(m.m11, m.m12, m.m13,
+                           m.m21, m.m22, m.m23,
+                           m.m31, m.m32, m.m33)
+        - m.m01 * g3_det3(m.m10, m.m12, m.m13,
+                          m.m20, m.m22, m.m23,
+                          m.m30, m.m32, m.m33)
+        + m.m02 * g3_det3(m.m10, m.m11, m.m13,
+                          m.m20, m.m21, m.m23,
+                          m.m30, m.m31, m.m33)
+        - m.m03 * g3_det3(m.m10, m.m11, m.m12,
+                          m.m20, m.m21, m.m22,
+                          m.m30, m.m31, m.m32);
+}
+struct G3MatInverse {
+    ok: Bool,
+    mat: Mat4
+}
+// General inverse by Gauss-Jordan with partial pivoting.
+// ok=false (mat=identity) for a singular matrix, never NaNs.
+fn g3_mat_inverse(m: &Mat4) -> G3MatInverse {
+    var a = g3_mat_new(m.m00, m.m01, m.m02, m.m03,
+                       m.m10, m.m11, m.m12, m.m13,
+                       m.m20, m.m21, m.m22, m.m23,
+                       m.m30, m.m31, m.m32, m.m33);
+    var inv = g3_mat_identity();
+    var col = 0;
+    while col < 4 {
+        // Pivot: largest magnitude in this column at/below col.
+        var pivot = col;
+        var best = g3_abs_float(g3_mat_get(&a, col, col));
+        var row = col + 1;
+        while row < 4 {
+            let v = g3_abs_float(g3_mat_get(&a, row, col));
+            if v > best {
+                best = v;
+                pivot = row;
+            }
+            row = row + 1;
+        }
+        if best < 0.000000000001 {
+            return G3MatInverse {
+                ok: false, mat: g3_mat_identity()
+            };
+        }
+        if pivot != col {
+            a = g3_mat_swap_rows(&a, col, pivot);
+            inv = g3_mat_swap_rows(&inv, col, pivot);
+        }
+        let d = g3_mat_get(&a, col, col);
+        var j = 0;
+        while j < 4 {
+            a = g3_mat_set(&a, col, j,
+                           g3_mat_get(&a, col, j) / d);
+            inv = g3_mat_set(&inv, col, j,
+                             g3_mat_get(&inv, col, j) / d);
+            j = j + 1;
+        }
+        row = 0;
+        while row < 4 {
+            if row != col {
+                let f = g3_mat_get(&a, row, col);
+                if f != 0.0 {
+                    j = 0;
+                    while j < 4 {
+                        a = g3_mat_set(&a, row, j,
+                            g3_mat_get(&a, row, j)
+                            - f * g3_mat_get(&a, col, j));
+                        inv = g3_mat_set(&inv, row, j,
+                            g3_mat_get(&inv, row, j)
+                            - f * g3_mat_get(&inv, col, j));
+                        j = j + 1;
+                    }
+                }
+            }
+            row = row + 1;
+        }
+        col = col + 1;
+    }
+    return G3MatInverse { ok: true, mat: inv };
+}
+fn g3_mat_set(m: &Mat4, row: Int, col: Int,
+              value: Float) -> Mat4 {
+    var out = g3_mat_new(m.m00, m.m01, m.m02, m.m03,
+                         m.m10, m.m11, m.m12, m.m13,
+                         m.m20, m.m21, m.m22, m.m23,
+                         m.m30, m.m31, m.m32, m.m33);
+    if row == 0 && col == 0 { out.m00 = value; }
+    if row == 0 && col == 1 { out.m01 = value; }
+    if row == 0 && col == 2 { out.m02 = value; }
+    if row == 0 && col == 3 { out.m03 = value; }
+    if row == 1 && col == 0 { out.m10 = value; }
+    if row == 1 && col == 1 { out.m11 = value; }
+    if row == 1 && col == 2 { out.m12 = value; }
+    if row == 1 && col == 3 { out.m13 = value; }
+    if row == 2 && col == 0 { out.m20 = value; }
+    if row == 2 && col == 1 { out.m21 = value; }
+    if row == 2 && col == 2 { out.m22 = value; }
+    if row == 2 && col == 3 { out.m23 = value; }
+    if row == 3 && col == 0 { out.m30 = value; }
+    if row == 3 && col == 1 { out.m31 = value; }
+    if row == 3 && col == 2 { out.m32 = value; }
+    if row == 3 && col == 3 { out.m33 = value; }
+    return out;
+}
+fn g3_mat_swap_rows(m: &Mat4, r1: Int, r2: Int) -> Mat4 {
+    var out = g3_mat_new(m.m00, m.m01, m.m02, m.m03,
+                         m.m10, m.m11, m.m12, m.m13,
+                         m.m20, m.m21, m.m22, m.m23,
+                         m.m30, m.m31, m.m32, m.m33);
+    var j = 0;
+    while j < 4 {
+        let tmp = g3_mat_get(m, r1, j);
+        out = g3_mat_set(&out, r1, j, g3_mat_get(m, r2, j));
+        out = g3_mat_set(&out, r2, j, tmp);
+        j = j + 1;
+    }
+    return out;
+}
+// OpenGL orthographic projection (glOrtho). Degenerate extents
+// are widened by 1 instead of dividing by zero.
+fn g3_mat_ortho(left: Float, right: Float, bottom: Float,
+                top: Float, near: Float, far: Float) -> Mat4 {
+    var r = right;
+    var t = top;
+    var f = far;
+    if r == left { r = left + 1.0; }
+    if t == bottom { t = bottom + 1.0; }
+    if f == near { f = near + 1.0; }
+    return g3_mat_new(
+        2.0 / (r - left), 0.0, 0.0,
+        0.0 - (r + left) / (r - left),
+        0.0, 2.0 / (t - bottom), 0.0,
+        0.0 - (t + bottom) / (t - bottom),
+        0.0, 0.0, 0.0 - 2.0 / (f - near),
+        0.0 - (f + near) / (f - near),
+        0.0, 0.0, 0.0, 1.0);
+}
+// OpenGL frustum projection (glFrustum), asymmetric allowed.
+fn g3_mat_frustum(left: Float, right: Float, bottom: Float,
+                  top: Float, near: Float, far: Float) -> Mat4 {
+    var n = near;
+    if n != n || n <= 0.0 {
+        n = 0.1;
+    }
+    var f = far;
+    if f != f || f <= n {
+        f = n + 1.0;
+    }
+    var r = right;
+    var t = top;
+    if r == left { r = left + 1.0; }
+    if t == bottom { t = bottom + 1.0; }
+    return g3_mat_new(
+        2.0 * n / (r - left), 0.0,
+        (r + left) / (r - left), 0.0,
+        0.0, 2.0 * n / (t - bottom),
+        (t + bottom) / (t - bottom), 0.0,
+        0.0, 0.0, 0.0 - (f + n) / (f - n),
+        0.0 - 2.0 * f * n / (f - n),
+        0.0, 0.0, 0.0 - 1.0, 0.0);
+}
+// Compose T * Rx * Ry * Rz * S: a vector is scaled first, then
+// rotated about Z, Y, X (in that application order), then moved.
+fn g3_mat_compose(translation: &Vec3, euler_deg: &Vec3,
+                  scale: &Vec3) -> Mat4 {
+    let t = g3_mat_translation(translation.x, translation.y,
+                               translation.z);
+    let rx = g3_mat_rotation_x(euler_deg.x);
+    let ry = g3_mat_rotation_y(euler_deg.y);
+    let rz = g3_mat_rotation_z(euler_deg.z);
+    let s = g3_mat_scaling(scale.x, scale.y, scale.z);
+    return g3_mat_multiply(&t,
+        &g3_mat_multiply(&rx,
+            &g3_mat_multiply(&ry,
+                &g3_mat_multiply(&rz, &s))));
+}
+struct G3Decomposed {
+    translation: Vec3,
+    scale: Vec3,
+    rotation: Mat4,
+    mirrored: Bool
+}
+// Split an affine matrix into translation, per-axis scale
+// (column lengths) and a pure rotation matrix. A negative
+// determinant (mirror) is reported and folded into scale.x.
+fn g3_mat_decompose(m: &Mat4) -> G3Decomposed {
+    var sx = g3_sqrt(m.m00 * m.m00 + m.m10 * m.m10
+                     + m.m20 * m.m20);
+    let sy = g3_sqrt(m.m01 * m.m01 + m.m11 * m.m11
+                     + m.m21 * m.m21);
+    let sz = g3_sqrt(m.m02 * m.m02 + m.m12 * m.m12
+                     + m.m22 * m.m22);
+    let mirrored = g3_mat_determinant(m) < 0.0;
+    if mirrored {
+        sx = 0.0 - sx;
+    }
+    var rot = g3_mat_identity();
+    if sx != 0.0 && sy != 0.0 && sz != 0.0 {
+        rot = g3_mat_new(
+            m.m00 / sx, m.m01 / sy, m.m02 / sz, 0.0,
+            m.m10 / sx, m.m11 / sy, m.m12 / sz, 0.0,
+            m.m20 / sx, m.m21 / sy, m.m22 / sz, 0.0,
+            0.0, 0.0, 0.0, 1.0);
+    }
+    return G3Decomposed {
+        translation: g3_vec(m.m03, m.m13, m.m23),
+        scale: g3_vec(sx, sy, sz),
+        rotation: rot,
+        mirrored: mirrored
+    };
+}
+// Normal matrix: inverse-transpose of the upper 3x3, for
+// transforming normals under non-uniform scale. Identity when
+// the matrix is singular.
+fn g3_mat_normal_matrix(m: &Mat4) -> Mat4 {
+    let inv = g3_mat_inverse(m);
+    if !inv.ok {
+        return g3_mat_identity();
+    }
+    let t = g3_mat_transpose(&inv.mat);
+    return g3_mat_new(t.m00, t.m01, t.m02, 0.0,
+                      t.m10, t.m11, t.m12, 0.0,
+                      t.m20, t.m21, t.m22, 0.0,
+                      0.0, 0.0, 0.0, 1.0);
+}
+
+// ---- mesh validity + geometry queries ----
+// A mesh is valid when indices come in triples, every index is
+// in range, and there is exactly one colour per triangle.
+// Hand-built struct literals can violate all three; the query
+// and render functions check this instead of panicking.
+fn g3_mesh_valid(mesh: &G3Mesh) -> Bool {
+    if mesh.indices.len() % 3 != 0 {
+        return false;
+    }
+    if mesh.colors.len() != mesh.indices.len() / 3 {
+        return false;
+    }
+    var i = 0;
+    while i < mesh.indices.len() {
+        if mesh.indices[i] < 0
+            || mesh.indices[i] >= mesh.vertices.len() {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Signed volume (divergence theorem). Positive for a closed
+// mesh wound counter-clockwise from outside, negative when
+// wound inward, ~0 for an open/flat mesh.
+fn g3_mesh_signed_volume(mesh: &G3Mesh) -> Float {
+    if !g3_mesh_valid(mesh) {
+        return 0.0;
+    }
+    var vol = 0.0;
+    var t = 0;
+    while t < mesh.colors.len() {
+        let a = &mesh.vertices[mesh.indices[t * 3]];
+        let b = &mesh.vertices[mesh.indices[t * 3 + 1]];
+        let c = &mesh.vertices[mesh.indices[t * 3 + 2]];
+        vol = vol + g3_vec_dot(a, &g3_vec_cross(b, c)) / 6.0;
+        t = t + 1;
+    }
+    return vol;
+}
+fn g3_triangle_area(a: &Vec3, b: &Vec3, c: &Vec3) -> Float {
+    let e1 = g3_vec_sub(b, a);
+    let e2 = g3_vec_sub(c, a);
+    return g3_vec_length(&g3_vec_cross(&e1, &e2)) / 2.0;
+}
+fn g3_mesh_surface_area(mesh: &G3Mesh) -> Float {
+    if !g3_mesh_valid(mesh) {
+        return 0.0;
+    }
+    var area = 0.0;
+    var t = 0;
+    while t < mesh.colors.len() {
+        area = area + g3_triangle_area(
+            &mesh.vertices[mesh.indices[t * 3]],
+            &mesh.vertices[mesh.indices[t * 3 + 1]],
+            &mesh.vertices[mesh.indices[t * 3 + 2]]);
+        t = t + 1;
+    }
+    return area;
+}
+// Volume centroid of a closed mesh; vertex average when the
+// signed volume is ~0 (open mesh), zero for an empty mesh.
+fn g3_mesh_centroid(mesh: &G3Mesh) -> Vec3 {
+    if mesh.vertices.len() == 0 || !g3_mesh_valid(mesh) {
+        return g3_vec_zero();
+    }
+    var cx = 0.0;
+    var cy = 0.0;
+    var cz = 0.0;
+    var vol6 = 0.0;
+    var t = 0;
+    while t < mesh.colors.len() {
+        let a = &mesh.vertices[mesh.indices[t * 3]];
+        let b = &mesh.vertices[mesh.indices[t * 3 + 1]];
+        let c = &mesh.vertices[mesh.indices[t * 3 + 2]];
+        let v6 = g3_vec_dot(a, &g3_vec_cross(b, c));
+        vol6 = vol6 + v6;
+        cx = cx + (a.x + b.x + c.x) * v6;
+        cy = cy + (a.y + b.y + c.y) * v6;
+        cz = cz + (a.z + b.z + c.z) * v6;
+        t = t + 1;
+    }
+    if g3_abs_float(vol6) < 0.000000000001 {
+        var sum = g3_vec_zero();
+        var i = 0;
+        while i < mesh.vertices.len() {
+            sum = g3_vec_add(&sum, &mesh.vertices[i]);
+            i = i + 1;
+        }
+        return g3_vec_scale(&sum,
+                            1.0 / toFloat(mesh.vertices.len()));
+    }
+    let denom = 4.0 * vol6;
+    return g3_vec(cx / denom, cy / denom, cz / denom);
+}
+// Smooth per-vertex normals: area-weighted average of incident
+// face normals, normalised (zero for isolated vertices).
+fn g3_mesh_vertex_normals(mesh: &G3Mesh) -> List<Vec3> {
+    var normals: List<Vec3> = [];
+    var i = 0;
+    while i < mesh.vertices.len() {
+        normals.push(g3_vec_zero());
+        i = i + 1;
+    }
+    var t = 0;
+    while g3_mesh_valid(mesh) && t < mesh.colors.len() {
+        let ia = mesh.indices[t * 3];
+        let ib = mesh.indices[t * 3 + 1];
+        let ic = mesh.indices[t * 3 + 2];
+        let a = &mesh.vertices[ia];
+        let b = &mesh.vertices[ib];
+        let c = &mesh.vertices[ic];
+        let e1 = g3_vec_sub(b, a);
+        let e2 = g3_vec_sub(c, a);
+        let n = g3_vec_cross(&e1, &e2);
+        normals[ia] = g3_vec_add(&normals[ia], &n);
+        normals[ib] = g3_vec_add(&normals[ib], &n);
+        normals[ic] = g3_vec_add(&normals[ic], &n);
+        t = t + 1;
+    }
+    i = 0;
+    while i < normals.len() {
+        normals[i] = g3_vec_normalize(&normals[i]);
+        i = i + 1;
+    }
+    return normals;
+}
+// Concatenate two meshes (b's indices offset). Invalid input
+// yields an empty mesh rather than a corrupt one.
+fn g3_mesh_merge(a: &G3Mesh, b: &G3Mesh) -> G3Mesh {
+    var out = g3_mesh_new();
+    if !g3_mesh_valid(a) || !g3_mesh_valid(b) {
+        return g3_mesh_new();
+    }
+    var i = 0;
+    while i < a.vertices.len() {
+        out.vertices.push(g3_vec(a.vertices[i].x,
+                                 a.vertices[i].y,
+                                 a.vertices[i].z));
+        i = i + 1;
+    }
+    let offset = a.vertices.len();
+    i = 0;
+    while i < b.vertices.len() {
+        out.vertices.push(g3_vec(b.vertices[i].x,
+                                 b.vertices[i].y,
+                                 b.vertices[i].z));
+        i = i + 1;
+    }
+    i = 0;
+    while i < a.indices.len() {
+        out.indices.push(a.indices[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.indices.len() {
+        out.indices.push(b.indices[i] + offset);
+        i = i + 1;
+    }
+    i = 0;
+    while i < a.colors.len() {
+        out.colors.push(a.colors[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.colors.len() {
+        out.colors.push(b.colors[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// Reverse every triangle's winding (inside-out <-> outside-in).
+fn g3_mesh_flip_winding(mesh: &G3Mesh) -> G3Mesh {
+    var out = g3_mesh_merge(mesh, &g3_mesh_new());
+    var t = 0;
+    while t < out.colors.len() {
+        let tmp = out.indices[t * 3 + 1];
+        out.indices[t * 3 + 1] = out.indices[t * 3 + 2];
+        out.indices[t * 3 + 2] = tmp;
+        t = t + 1;
+    }
+    return out;
+}
+// Flat XZ plane centred on the origin, normal +Y, size x size.
+fn g3_plane(size: Float, color: Int) -> G3Mesh {
+    var mesh = g3_mesh_new();
+    if size > 0.0 {
+        let h = size / 2.0;
+        let n = 0.0 - h;
+        g3_mesh_add_vertex(&mut mesh, g3_vec(n, 0.0, n));
+        g3_mesh_add_vertex(&mut mesh, g3_vec(h, 0.0, n));
+        g3_mesh_add_vertex(&mut mesh, g3_vec(h, 0.0, h));
+        g3_mesh_add_vertex(&mut mesh, g3_vec(n, 0.0, h));
+        g3_mesh_add_triangle(&mut mesh, 0, 2, 1, color);
+        g3_mesh_add_triangle(&mut mesh, 0, 3, 2, color);
+    }
+    return mesh;
+}
+// Cone along Y: base circle radius at y=-height/2, apex at
+// y=+height/2. Capped base included.
+fn g3_cone(radius: Float, height: Float, segments_in: Int,
+           color: Int) -> G3Mesh {
+    var mesh = g3_mesh_new();
+    if radius > 0.0 && height > 0.0 {
+        let segments = g3_clamp_segments(segments_in, 3, 128);
+        let half = height / 2.0;
+        var seg = 0;
+        while seg < segments {
+            let theta = 2.0 * G3_PI * toFloat(seg)
+                / toFloat(segments);
+            g3_mesh_add_vertex(&mut mesh, g3_vec(
+                radius * g3_cos(theta), 0.0 - half,
+                radius * g3_sin(theta)));
+            seg = seg + 1;
+        }
+        let apex = g3_mesh_add_vertex(&mut mesh,
+                                      g3_vec(0.0, half, 0.0));
+        let centre = g3_mesh_add_vertex(
+            &mut mesh, g3_vec(0.0, 0.0 - half, 0.0));
+        seg = 0;
+        while seg < segments {
+            let next = (seg + 1) % segments;
+            g3_mesh_add_triangle(&mut mesh, seg, apex, next,
+                                 color);
+            g3_mesh_add_triangle(&mut mesh, centre, seg, next,
+                                 color);
+            seg = seg + 1;
+        }
+    }
+    return mesh;
+}
+// Torus in the XZ plane (axis Y): ring radius R, tube radius r.
+fn g3_torus(ring_radius: Float, tube_radius: Float,
+            segments_in: Int, rings_in: Int,
+            color: Int) -> G3Mesh {
+    var mesh = g3_mesh_new();
+    if ring_radius > 0.0 && tube_radius > 0.0 {
+        let segments = g3_clamp_segments(segments_in, 3, 128);
+        let rings = g3_clamp_segments(rings_in, 3, 64);
+        var i = 0;
+        while i < segments {
+            let theta = 2.0 * G3_PI * toFloat(i)
+                / toFloat(segments);
+            let ct = g3_cos(theta);
+            let st = g3_sin(theta);
+            var j = 0;
+            while j < rings {
+                let phi = 2.0 * G3_PI * toFloat(j)
+                    / toFloat(rings);
+                let rr = ring_radius + tube_radius * g3_cos(phi);
+                g3_mesh_add_vertex(&mut mesh, g3_vec(
+                    rr * ct, tube_radius * g3_sin(phi), rr * st));
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < segments {
+            let ni = (i + 1) % segments;
+            var j = 0;
+            while j < rings {
+                let nj = (j + 1) % rings;
+                let a = i * rings + j;
+                let b = ni * rings + j;
+                let c = ni * rings + nj;
+                let d = i * rings + nj;
+                g3_mesh_add_triangle(&mut mesh, a, d, b, color);
+                g3_mesh_add_triangle(&mut mesh, b, d, c, color);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return mesh;
+}
+
+// ---- axis-aligned bounding boxes (G3Bounds) ----
+fn g3_bounds_from_point(p: &Vec3) -> G3Bounds {
+    return G3Bounds {
+        min: g3_vec(p.x, p.y, p.z),
+        max: g3_vec(p.x, p.y, p.z),
+        empty: false
+    };
+}
+fn g3_bounds_expand_point(b: &G3Bounds, p: &Vec3) -> G3Bounds {
+    if b.empty {
+        return g3_bounds_from_point(p);
+    }
+    var lo = g3_vec(b.min.x, b.min.y, b.min.z);
+    var hi = g3_vec(b.max.x, b.max.y, b.max.z);
+    if p.x < lo.x { lo.x = p.x; }
+    if p.y < lo.y { lo.y = p.y; }
+    if p.z < lo.z { lo.z = p.z; }
+    if p.x > hi.x { hi.x = p.x; }
+    if p.y > hi.y { hi.y = p.y; }
+    if p.z > hi.z { hi.z = p.z; }
+    return G3Bounds { min: lo, max: hi, empty: false };
+}
+fn g3_bounds_union(a: &G3Bounds, b: &G3Bounds) -> G3Bounds {
+    if a.empty {
+        return G3Bounds {
+            min: g3_vec(b.min.x, b.min.y, b.min.z),
+            max: g3_vec(b.max.x, b.max.y, b.max.z),
+            empty: b.empty
+        };
+    }
+    if b.empty {
+        return g3_bounds_union(b, a);
+    }
+    return g3_bounds_expand_point(
+        &g3_bounds_expand_point(a, &b.min), &b.max);
+}
+fn g3_bounds_center(b: &G3Bounds) -> Vec3 {
+    return g3_vec((b.min.x + b.max.x) / 2.0,
+                  (b.min.y + b.max.y) / 2.0,
+                  (b.min.z + b.max.z) / 2.0);
+}
+fn g3_bounds_size(b: &G3Bounds) -> Vec3 {
+    if b.empty {
+        return g3_vec_zero();
+    }
+    return g3_vec_sub(&b.max, &b.min);
+}
+fn g3_bounds_contains_point(b: &G3Bounds, p: &Vec3) -> Bool {
+    return !b.empty
+        && p.x >= b.min.x && p.x <= b.max.x
+        && p.y >= b.min.y && p.y <= b.max.y
+        && p.z >= b.min.z && p.z <= b.max.z;
+}
+fn g3_bounds_intersects(a: &G3Bounds, b: &G3Bounds) -> Bool {
+    return !a.empty && !b.empty
+        && a.min.x <= b.max.x && a.max.x >= b.min.x
+        && a.min.y <= b.max.y && a.max.y >= b.min.y
+        && a.min.z <= b.max.z && a.max.z >= b.min.z;
+}
+// Transform by an affine matrix: hull of the 8 transformed
+// corners (exact for rotation/scale/translation).
+fn g3_bounds_transform(b: &G3Bounds, m: &Mat4) -> G3Bounds {
+    if b.empty {
+        return G3Bounds {
+            min: g3_vec_zero(), max: g3_vec_zero(), empty: true
+        };
+    }
+    var out = G3Bounds {
+        min: g3_vec_zero(), max: g3_vec_zero(), empty: true
+    };
+    var i = 0;
+    while i < 8 {
+        var corner = g3_vec(b.min.x, b.min.y, b.min.z);
+        if i % 2 == 1 { corner.x = b.max.x; }
+        if (i / 2) % 2 == 1 { corner.y = b.max.y; }
+        if i / 4 == 1 { corner.z = b.max.z; }
+        out = g3_bounds_expand_point(
+            &out, &g3_mat_transform_point(m, &corner));
+        i = i + 1;
+    }
+    return out;
+}
+fn g3_bounds_closest_point(b: &G3Bounds, p: &Vec3) -> Vec3 {
+    var out = g3_vec(p.x, p.y, p.z);
+    if out.x < b.min.x { out.x = b.min.x; }
+    if out.x > b.max.x { out.x = b.max.x; }
+    if out.y < b.min.y { out.y = b.min.y; }
+    if out.y > b.max.y { out.y = b.max.y; }
+    if out.z < b.min.z { out.z = b.min.z; }
+    if out.z > b.max.z { out.z = b.max.z; }
+    return out;
+}
+fn g3_bounds_intersects_sphere(b: &G3Bounds, centre: &Vec3,
+                               radius: Float) -> Bool {
+    if b.empty || radius < 0.0 {
+        return false;
+    }
+    let closest = g3_bounds_closest_point(b, centre);
+    return g3_vec_distance(&closest, centre) <= radius;
+}
+
+// ---- frustum culling (Gribb-Hartmann plane extraction) ----
+struct G3Plane {
+    normal: Vec3,
+    d: Float
+}
+struct G3Frustum {
+    planes: List<G3Plane>
+}
+fn g3_plane_from_coeffs(a: Float, b: Float, c: Float,
+                        d: Float) -> G3Plane {
+    let len = g3_sqrt(a * a + b * b + c * c);
+    if len == 0.0 {
+        return G3Plane { normal: g3_vec_zero(), d: 0.0 };
+    }
+    return G3Plane {
+        normal: g3_vec(a / len, b / len, c / len),
+        d: d / len
+    };
+}
+// Six planes (left, right, bottom, top, near, far) from a
+// view-projection matrix; inside is normal.p + d >= 0 for all.
+fn g3_frustum_from_vp(vp: &Mat4) -> G3Frustum {
+    var planes: List<G3Plane> = [];
+    planes.push(g3_plane_from_coeffs(
+        vp.m30 + vp.m00, vp.m31 + vp.m01,
+        vp.m32 + vp.m02, vp.m33 + vp.m03));
+    planes.push(g3_plane_from_coeffs(
+        vp.m30 - vp.m00, vp.m31 - vp.m01,
+        vp.m32 - vp.m02, vp.m33 - vp.m03));
+    planes.push(g3_plane_from_coeffs(
+        vp.m30 + vp.m10, vp.m31 + vp.m11,
+        vp.m32 + vp.m12, vp.m33 + vp.m13));
+    planes.push(g3_plane_from_coeffs(
+        vp.m30 - vp.m10, vp.m31 - vp.m11,
+        vp.m32 - vp.m12, vp.m33 - vp.m13));
+    planes.push(g3_plane_from_coeffs(
+        vp.m30 + vp.m20, vp.m31 + vp.m21,
+        vp.m32 + vp.m22, vp.m33 + vp.m23));
+    planes.push(g3_plane_from_coeffs(
+        vp.m30 - vp.m20, vp.m31 - vp.m21,
+        vp.m32 - vp.m22, vp.m33 - vp.m23));
+    return G3Frustum { planes: planes };
+}
+fn g3_frustum_contains_point(f: &G3Frustum, p: &Vec3) -> Bool {
+    var i = 0;
+    while i < f.planes.len() {
+        let plane = &f.planes[i];
+        if g3_vec_dot(&plane.normal, p) + plane.d < 0.0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn g3_frustum_intersects_sphere(f: &G3Frustum, centre: &Vec3,
+                                radius: Float) -> Bool {
+    var i = 0;
+    while i < f.planes.len() {
+        let plane = &f.planes[i];
+        if g3_vec_dot(&plane.normal, centre) + plane.d
+            < 0.0 - radius {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Conservative AABB test via the p-vertex (the corner farthest
+// along each plane normal): false only when certainly outside.
+fn g3_frustum_intersects_bounds(f: &G3Frustum,
+                                b: &G3Bounds) -> Bool {
+    if b.empty {
+        return false;
+    }
+    var i = 0;
+    while i < f.planes.len() {
+        let plane = &f.planes[i];
+        var p = g3_vec(b.min.x, b.min.y, b.min.z);
+        if plane.normal.x >= 0.0 { p.x = b.max.x; }
+        if plane.normal.y >= 0.0 { p.y = b.max.y; }
+        if plane.normal.z >= 0.0 { p.z = b.max.z; }
+        if g3_vec_dot(&plane.normal, &p) + plane.d < 0.0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- ray queries beyond triangle picking ----
+// Nearest t >= 0 where origin + t*direction meets the sphere,
+// or -1. Direction need not be unit; t is in direction units.
+fn g3_ray_sphere(origin: &Vec3, direction: &Vec3,
+                 centre: &Vec3, radius: Float) -> Float {
+    if radius < 0.0 {
+        return 0.0 - 1.0;
+    }
+    let oc = g3_vec_sub(origin, centre);
+    let a = g3_vec_dot(direction, direction);
+    if a == 0.0 {
+        return 0.0 - 1.0;
+    }
+    let half_b = g3_vec_dot(&oc, direction);
+    let c = g3_vec_dot(&oc, &oc) - radius * radius;
+    let disc = half_b * half_b - a * c;
+    if disc < 0.0 {
+        return 0.0 - 1.0;
+    }
+    let root = g3_sqrt(disc);
+    var t = (0.0 - half_b - root) / a;
+    if t < 0.0 {
+        t = (0.0 - half_b + root) / a;
+    }
+    if t < 0.0 {
+        return 0.0 - 1.0;
+    }
+    return t;
+}
+// Slab method; nearest t >= 0 entering the box (0 when the
+// origin is inside), or -1.
+fn g3_ray_bounds(origin: &Vec3, direction: &Vec3,
+                 b: &G3Bounds) -> Float {
+    if b.empty {
+        return 0.0 - 1.0;
+    }
+    var t_min = 0.0;
+    var t_max = 1000000000000.0;
+    var axis = 0;
+    while axis < 3 {
+        var o = origin.x;
+        var d = direction.x;
+        var lo = b.min.x;
+        var hi = b.max.x;
+        if axis == 1 {
+            o = origin.y; d = direction.y;
+            lo = b.min.y; hi = b.max.y;
+        }
+        if axis == 2 {
+            o = origin.z; d = direction.z;
+            lo = b.min.z; hi = b.max.z;
+        }
+        if g3_abs_float(d) < 0.000000000001 {
+            if o < lo || o > hi {
+                return 0.0 - 1.0;
+            }
+        } else {
+            var t1 = (lo - o) / d;
+            var t2 = (hi - o) / d;
+            if t1 > t2 {
+                let tmp = t1;
+                t1 = t2;
+                t2 = tmp;
+            }
+            if t1 > t_min { t_min = t1; }
+            if t2 < t_max { t_max = t2; }
+            if t_min > t_max {
+                return 0.0 - 1.0;
+            }
+        }
+        axis = axis + 1;
+    }
+    return t_min;
+}
+// t where the ray meets plane normal.p + d = 0, or -1 when
+// parallel or behind.
+fn g3_ray_plane(origin: &Vec3, direction: &Vec3,
+                plane: &G3Plane) -> Float {
+    let denom = g3_vec_dot(&plane.normal, direction);
+    if g3_abs_float(denom) < 0.000000000001 {
+        return 0.0 - 1.0;
+    }
+    let t = 0.0 - (g3_vec_dot(&plane.normal, origin) + plane.d)
+        / denom;
+    if t < 0.0 {
+        return 0.0 - 1.0;
+    }
+    return t;
+}
+struct G3Barycentric {
+    u: Float,
+    v: Float,
+    w: Float,
+    inside: Bool
+}
+// Barycentric coordinates of p in triangle abc (p = u*a+v*b+w*c).
+// Degenerate triangle: all zero, inside=false.
+fn g3_barycentric(p: &Vec3, a: &Vec3, b: &Vec3,
+                  c: &Vec3) -> G3Barycentric {
+    let v0 = g3_vec_sub(b, a);
+    let v1 = g3_vec_sub(c, a);
+    let v2 = g3_vec_sub(p, a);
+    let d00 = g3_vec_dot(&v0, &v0);
+    let d01 = g3_vec_dot(&v0, &v1);
+    let d11 = g3_vec_dot(&v1, &v1);
+    let d20 = g3_vec_dot(&v2, &v0);
+    let d21 = g3_vec_dot(&v2, &v1);
+    let denom = d00 * d11 - d01 * d01;
+    if g3_abs_float(denom) < 0.000000000001 {
+        return G3Barycentric {
+            u: 0.0, v: 0.0, w: 0.0, inside: false
+        };
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    let u = 1.0 - v - w;
+    return G3Barycentric {
+        u: u, v: v, w: w,
+        inside: u >= 0.0 && v >= 0.0 && w >= 0.0
+    };
+}
+
+// ---- z-buffer renderer with near/far clipping ----
+// Unlike g3_render (painter's algorithm, whole-triangle drop
+// when a vertex is behind the camera), this rasterises per
+// pixel with a depth buffer, so intersecting triangles resolve
+// correctly, and clips polygons against the near and far
+// planes in view space, so geometry crossing the near plane
+// still draws its visible part. Flat shading, same light model.
+struct G3ScreenVert {
+    x: Float,
+    y: Float,
+    z: Float,
+    inv_w: Float
+}
+fn g3_floor_int(v: Float) -> Int {
+    var i = toInt(v);
+    if v < 0.0 && toFloat(i) != v {
+        i = i - 1;
+    }
+    return i;
+}
+// Sutherland-Hodgman clip of a view-space polygon against one
+// plane f(p) >= 0, where plane_id 0 = near (-z >= near),
+// 1 = far (-z <= far).
+fn g3_clip_plane_value(p: &Vec3, plane_id: Int,
+                       near: Float, far: Float) -> Float {
+    if plane_id == 0 {
+        return 0.0 - p.z - near;
+    }
+    return p.z + far;
+}
+fn g3_clip_polygon(poly: &List<Vec3>, plane_id: Int,
+                   near: Float, far: Float) -> List<Vec3> {
+    var out: List<Vec3> = [];
+    if poly.len() == 0 {
+        return [];
+    }
+    var i = 0;
+    while i < poly.len() {
+        let cur = &poly[i];
+        var prev_at = i - 1;
+        if prev_at < 0 {
+            prev_at = poly.len() - 1;
+        }
+        let prev = &poly[prev_at];
+        let f_cur = g3_clip_plane_value(cur, plane_id, near, far);
+        let f_prev = g3_clip_plane_value(prev, plane_id,
+                                         near, far);
+        let cur_in = f_cur >= 0.0;
+        let prev_in = f_prev >= 0.0;
+        if cur_in != prev_in {
+            let t = f_prev / (f_prev - f_cur);
+            out.push(g3_vec_lerp(prev, cur, t));
+        }
+        if cur_in {
+            out.push(g3_vec(cur.x, cur.y, cur.z));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn g3_render_depth(canvas: &mut GfxCanvas, mesh: &G3Mesh,
+                   camera: &G3Camera, light_dir: &Vec3,
+                   cull_backfaces: Bool) -> Int {
+    if canvas.is_empty() || mesh.colors.len() == 0
+        || !g3_mesh_valid(mesh) {
+        return 0;
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    var near = camera.near;
+    if near != near || near <= 0.0 {
+        near = 0.1;
+    }
+    var far = camera.far;
+    if far != far || far <= near {
+        far = near + 1.0;
+    }
+    let view = g3_mat_look_at(&camera.eye, &camera.target,
+                              &camera.up);
+    let aspect = toFloat(w) / toFloat(h);
+    let proj = g3_mat_perspective(camera.fov_y_deg, aspect,
+                                  near, far);
+    // Depth buffer: micro-units of (ndc_z + 1) / 2, smaller is
+    // nearer; 2000000 is beyond far.
+    var depth_buf: List<Int> = [];
+    var i = 0;
+    while i < w * h {
+        depth_buf.push(2000000);
+        i = i + 1;
+    }
+    var drawn = 0;
+    var t = 0;
+    while t < mesh.colors.len() {
+        var poly: List<Vec3> = [];
+        var k = 0;
+        while k < 3 {
+            let world = &mesh.vertices[mesh.indices[t * 3 + k]];
+            poly.push(g3_mat_transform_point(&view, world));
+            k = k + 1;
+        }
+        poly = g3_clip_polygon(&poly, 0, near, far);
+        poly = g3_clip_polygon(&poly, 1, near, far);
+        if poly.len() >= 3 {
+            // Project the clipped polygon.
+            var screen: List<G3ScreenVert> = [];
+            var ok = true;
+            k = 0;
+            while k < poly.len() {
+                let p = &poly[k];
+                let clip_x = proj.m00 * p.x + proj.m01 * p.y
+                    + proj.m02 * p.z + proj.m03;
+                let clip_y = proj.m10 * p.x + proj.m11 * p.y
+                    + proj.m12 * p.z + proj.m13;
+                let clip_z = proj.m20 * p.x + proj.m21 * p.y
+                    + proj.m22 * p.z + proj.m23;
+                let clip_w = proj.m30 * p.x + proj.m31 * p.y
+                    + proj.m32 * p.z + proj.m33;
+                if clip_w <= 0.0 {
+                    ok = false;
+                } else {
+                    let ndc_x = clip_x / clip_w;
+                    let ndc_y = clip_y / clip_w;
+                    screen.push(G3ScreenVert {
+                        x: (ndc_x + 1.0) / 2.0
+                            * toFloat(w - 1),
+                        y: (1.0 - ndc_y) / 2.0
+                            * toFloat(h - 1),
+                        z: clip_z / clip_w,
+                        inv_w: 1.0 / clip_w
+                    });
+                }
+                k = k + 1;
+            }
+            if ok {
+                let normal = g3_mesh_face_normal(mesh, t);
+                let shaded = g3_shade_color(mesh.colors[t],
+                                            &normal, light_dir);
+                var fan = 1;
+                while fan + 1 < screen.len() {
+                    drawn = drawn + g3_rasterize_triangle(
+                        canvas, &mut depth_buf, w, h,
+                        &screen[0], &screen[fan],
+                        &screen[fan + 1], shaded,
+                        cull_backfaces);
+                    fan = fan + 1;
+                }
+            }
+        }
+        t = t + 1;
+    }
+    return drawn;
+}
+// Rasterise one screen triangle; returns 1 when it was not
+// culled/degenerate, else 0.
+fn g3_rasterize_triangle(canvas: &mut GfxCanvas,
+                         depth_buf: &mut List<Int>,
+                         w: Int, h: Int,
+                         a: &G3ScreenVert, b: &G3ScreenVert,
+                         c: &G3ScreenVert, color: Int,
+                         cull_backfaces: Bool) -> Int {
+    let area2 = (b.x - a.x) * (c.y - a.y)
+        - (b.y - a.y) * (c.x - a.x);
+    if area2 == 0.0 {
+        return 0;
+    }
+    // Screen y grows down: a front face has negative signed area.
+    if cull_backfaces && area2 > 0.0 {
+        return 0;
+    }
+    var min_x = a.x;
+    if b.x < min_x { min_x = b.x; }
+    if c.x < min_x { min_x = c.x; }
+    var max_x = a.x;
+    if b.x > max_x { max_x = b.x; }
+    if c.x > max_x { max_x = c.x; }
+    var min_y = a.y;
+    if b.y < min_y { min_y = b.y; }
+    if c.y < min_y { min_y = c.y; }
+    var max_y = a.y;
+    if b.y > max_y { max_y = b.y; }
+    if c.y > max_y { max_y = c.y; }
+    var x0 = g3_floor_int(min_x);
+    var x1 = g3_floor_int(max_x);
+    var y0 = g3_floor_int(min_y);
+    var y1 = g3_floor_int(max_y);
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > w - 1 { x1 = w - 1; }
+    if y1 > h - 1 { y1 = h - 1; }
+    var py = y0;
+    while py <= y1 {
+        var px = x0;
+        while px <= x1 {
+            let fx = toFloat(px) + 0.5;
+            let fy = toFloat(py) + 0.5;
+            let l0 = ((b.x - fx) * (c.y - fy)
+                - (b.y - fy) * (c.x - fx)) / area2;
+            let l1 = ((c.x - fx) * (a.y - fy)
+                - (c.y - fy) * (a.x - fx)) / area2;
+            let l2 = 1.0 - l0 - l1;
+            if l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0 {
+                // Perspective-correct depth interpolation.
+                let denom = l0 * a.inv_w + l1 * b.inv_w
+                    + l2 * c.inv_w;
+                if denom != 0.0 {
+                    let z = (l0 * a.z * a.inv_w
+                        + l1 * b.z * b.inv_w
+                        + l2 * c.z * c.inv_w) / denom;
+                    let depth_micro = g3_round_to_int(
+                        (z + 1.0) * 500000.0);
+                    let at = py * w + px;
+                    if depth_micro < depth_buf[at] {
+                        depth_buf[at] = depth_micro;
+                        canvas.set_pixel(px, py, color);
+                    }
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    return 1;
 }

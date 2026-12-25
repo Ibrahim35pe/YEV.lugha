@@ -2671,7 +2671,7 @@ impl<'a> Lower<'a> {
                     (t, Type::Error)
                 }
             }
-            ExprKind::Qualified(parts) => self.qualified(parts, &[], expected),
+            ExprKind::Qualified(parts) => self.qualified(e.span, parts, &[], expected),
             ExprKind::Unary(op, inner) => match op {
                 UnOp::Neg => {
                     let (a, ty) = self.expr_borrowed(inner);
@@ -3249,7 +3249,7 @@ impl<'a> Lower<'a> {
                         Type::Tuple(_) => "Tuple".to_string(),
                         _ => return None,
                     };
-                    let base_owner = owner.split('$').next().unwrap_or(&owner).to_string();
+                    let base_owner = crate::checker::Checker::base_owner_name(&owner);
                     for candidate in [&owner, &base_owner] {
                         if let Some((key, _)) = self
                             .checker
@@ -3543,6 +3543,7 @@ impl<'a> Lower<'a> {
 
     fn qualified(
         &mut self,
+        span: Span,
         parts: &[String],
         args: &[Expr],
         expected: Option<&Type>,
@@ -3646,9 +3647,22 @@ impl<'a> Lower<'a> {
                         }
                         other => other,
                     };
-                    let concrete_owner = match expected {
-                        Some(Type::Named(n)) if n.starts_with(&format!("{owner}$")) => n.clone(),
-                        _ => owner.clone(),
+                    // The checker records the concrete owner it
+                    // inferred for this call (from the expected
+                    // type or the arguments); fall back to the
+                    // expected type, then the template owner.
+                    let concrete_owner = match self
+                        .checker
+                        .assoc_instantiations
+                        .get(&(span.line, span.col))
+                    {
+                        Some(concrete) => concrete.clone(),
+                        None => match expected {
+                            Some(Type::Named(n)) if n.starts_with(&format!("{owner}$")) => {
+                                n.clone()
+                            }
+                            _ => owner.clone(),
+                        },
                     };
                     if let Some((key, sig)) =
                         self.ensure_method_lowered(owner, variant, &concrete_owner)
@@ -5112,7 +5126,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let ExprKind::Qualified(parts) = &callee.kind {
-            return self.qualified(parts, args, expected);
+            return self.qualified(span, parts, args, expected);
         }
         if let ExprKind::Name(name) = &callee.kind {
             if let Some(v) = self.lookup(name) {

@@ -1328,9 +1328,10 @@ fn db_rename_table(db: &mut Db, old_name: &String,
 // interior-page walks, so the schema table on page 1 and any
 // table's rows can be read out of a file another tool wrote.
 //
-// Read-only and honest about scope: no WAL replay (a database
-// with uncheckpointed WAL content reads as its main file), no
-// index b-tree cell decoding, no SQLCipher/encrypted files
+// Read-only and honest about scope: WAL replay is available
+// through sqlite_wal_replay / sqlite_read_wal_image below
+// (the plain image functions read whatever image they are
+// given), no index b-tree cell decoding, no SQLCipher files
 // (their magic differs and is rejected), and text is returned
 // as the stored bytes (encoding is reported in the header).
 
@@ -2031,4 +2032,285 @@ fn sqlite_root_page(data: &String, name: &String) -> Int {
         i = i + 1;
     }
     return 0;
+}
+
+// ---- WAL (write-ahead log) replay ----
+// Real SQLite WAL format (sqlite.org/fileformat2.html §4):
+// a 32-byte header (magic 0x377f0682/0x377f0683 -- the low bit
+// selects little/big-endian checksum words -- format version
+// 3007000, page size, checkpoint sequence, two salts, header
+// checksum) followed by frames of a 24-byte header (page
+// number, commit size in pages or 0, salts, cumulative
+// checksum) plus one page image. Replay applies frames up to
+// the last valid commit frame; a torn, corrupt or uncommitted
+// tail is ignored, exactly as SQLite recovery does. A WAL
+// whose header magic/checksum does not validate is treated as
+// empty (header_valid=false), again as SQLite does.
+
+struct SqliteWalReplay {
+    ok: Bool,
+    error: String,
+    image: String,
+    header_valid: Bool,
+    page_size: Int,
+    checkpoint_seq: Int,
+    salt1: Int,
+    salt2: Int,
+    big_endian_checksums: Bool,
+    valid_frames: Int,
+    commit_frames: Int,
+    valid_bytes: Int,
+    db_pages: Int,
+    checksum1: Int,
+    checksum2: Int
+}
+fn sqlite_wal_replay_error(message: &String)
+        -> SqliteWalReplay {
+    return SqliteWalReplay {
+        ok: false, error: message.slice(0, message.len()),
+        image: "", header_valid: false, page_size: 0,
+        checkpoint_seq: 0, salt1: 0, salt2: 0,
+        big_endian_checksums: false, valid_frames: 0,
+        commit_frames: 0, valid_bytes: 0, db_pages: 0,
+        checksum1: 0, checksum2: 0
+    };
+}
+fn sqlite_wal_replay_copy(r: &SqliteWalReplay)
+        -> SqliteWalReplay {
+    return SqliteWalReplay {
+        ok: r.ok, error: r.error.slice(0, r.error.len()),
+        image: r.image.slice(0, r.image.len()),
+        header_valid: r.header_valid,
+        page_size: r.page_size,
+        checkpoint_seq: r.checkpoint_seq,
+        salt1: r.salt1, salt2: r.salt2,
+        big_endian_checksums: r.big_endian_checksums,
+        valid_frames: r.valid_frames,
+        commit_frames: r.commit_frames,
+        valid_bytes: r.valid_bytes, db_pages: r.db_pages,
+        checksum1: r.checksum1, checksum2: r.checksum2
+    };
+}
+fn sqlite_wal_word(data: &String, at: Int,
+                   big_endian: Bool) -> Int {
+    if big_endian {
+        return sqlite_u32be(data, at);
+    }
+    return data.byte_at(at)
+        + (data.byte_at(at + 1) << 8)
+        + (data.byte_at(at + 2) << 16)
+        + (data.byte_at(at + 3) << 24);
+}
+struct SqliteWalChecksum {
+    s1: Int,
+    s2: Int
+}
+// Cumulative WAL checksum over a byte range whose length is a
+// multiple of 8: s1 += x + s2; s2 += y + s1 (mod 2^32) for
+// each pair of 32-bit words x,y.
+fn sqlite_wal_checksum(data: &String, start: Int, length: Int,
+                       big_endian: Bool, s1_in: Int,
+                       s2_in: Int) -> SqliteWalChecksum {
+    var s1 = s1_in;
+    var s2 = s2_in;
+    var i = start;
+    let end = start + length;
+    while i + 8 <= end {
+        let x = sqlite_wal_word(data, i, big_endian);
+        let y = sqlite_wal_word(data, i + 4, big_endian);
+        s1 = (s1 + x + s2) & 4294967295;
+        s2 = (s2 + y + s1) & 4294967295;
+        i = i + 8;
+    }
+    return SqliteWalChecksum { s1: s1, s2: s2 };
+}
+fn sqlite_wal_zeros(n: Int) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < n {
+        pieces.push(byte_string(0));
+        i = i + 1;
+    }
+    // Join in chunks to keep piece count bounded.
+    var out = "";
+    i = 0;
+    while i < pieces.len() {
+        out += pieces[i].slice(0, pieces[i].len());
+        i = i + 1;
+    }
+    return out;
+}
+// Replay `wal` over the main database image `db_image`
+// (either may be empty). The returned image is the database
+// as of the last valid commit frame; valid_bytes is the WAL
+// prefix that forms complete committed transactions, so a
+// writer can safely truncate/overwrite anything past it.
+fn sqlite_wal_replay(db_image: &String, wal: &String)
+        -> SqliteWalReplay {
+    var out = sqlite_wal_replay_error(&"");
+    out.ok = true;
+    out.error = "";
+    out.image = db_image.slice(0, db_image.len());
+    if wal.len() < 32 {
+        return sqlite_wal_replay_copy(&out);
+    }
+    let magic = sqlite_u32be(wal, 0);
+    if magic != 931071618 && magic != 931071619 {
+        return sqlite_wal_replay_copy(&out);
+    }
+    let big_endian = magic == 931071619;
+    if sqlite_u32be(wal, 4) != 3007000 {
+        return sqlite_wal_replay_copy(&out);
+    }
+    let page_size = sqlite_u32be(wal, 8);
+    var power = 512;
+    var valid_size = false;
+    while power <= 65536 {
+        if power == page_size {
+            valid_size = true;
+        }
+        power = power * 2;
+    }
+    if !valid_size {
+        return sqlite_wal_replay_copy(&out);
+    }
+    let header_ck = sqlite_wal_checksum(wal, 0, 24,
+        big_endian, 0, 0);
+    if header_ck.s1 != sqlite_u32be(wal, 24)
+        || header_ck.s2 != sqlite_u32be(wal, 28) {
+        return sqlite_wal_replay_copy(&out);
+    }
+    out.header_valid = true;
+    out.page_size = page_size;
+    out.checkpoint_seq = sqlite_u32be(wal, 12);
+    out.salt1 = sqlite_u32be(wal, 16);
+    out.salt2 = sqlite_u32be(wal, 20);
+    out.big_endian_checksums = big_endian;
+    out.checksum1 = header_ck.s1;
+    out.checksum2 = header_ck.s2;
+    out.valid_bytes = 32;
+    // First pass: validate the frame chain and find the last
+    // commit frame.
+    let frame_size = 24 + page_size;
+    var offset = 32;
+    var s1 = header_ck.s1;
+    var s2 = header_ck.s2;
+    var frames = 0;
+    var commits = 0;
+    var last_commit_end = 32;
+    var last_commit_frames = 0;
+    var last_commit_pages = 0;
+    var ck_at_commit1 = header_ck.s1;
+    var ck_at_commit2 = header_ck.s2;
+    var scanning = true;
+    while scanning && offset + frame_size <= wal.len() {
+        let pgno = sqlite_u32be(wal, offset);
+        let commit_pages = sqlite_u32be(wal, offset + 4);
+        if pgno == 0 || pgno > 4294967294
+            || sqlite_u32be(wal, offset + 8) != out.salt1
+            || sqlite_u32be(wal, offset + 12) != out.salt2 {
+            scanning = false;
+        } else {
+            var ck = sqlite_wal_checksum(wal, offset, 8,
+                big_endian, s1, s2);
+            ck = sqlite_wal_checksum(wal, offset + 24,
+                page_size, big_endian, ck.s1, ck.s2);
+            if ck.s1 != sqlite_u32be(wal, offset + 16)
+                || ck.s2 != sqlite_u32be(wal, offset + 20) {
+                scanning = false;
+            } else {
+                s1 = ck.s1;
+                s2 = ck.s2;
+                frames = frames + 1;
+                offset = offset + frame_size;
+                if commit_pages > 0 {
+                    commits = commits + 1;
+                    last_commit_end = offset;
+                    last_commit_frames = frames;
+                    last_commit_pages = commit_pages;
+                    ck_at_commit1 = s1;
+                    ck_at_commit2 = s2;
+                }
+            }
+        }
+    }
+    out.valid_frames = last_commit_frames;
+    out.commit_frames = commits;
+    out.valid_bytes = last_commit_end;
+    out.checksum1 = ck_at_commit1;
+    out.checksum2 = ck_at_commit2;
+    if commits == 0 {
+        if db_image.len() % page_size == 0 {
+            out.db_pages = db_image.len() / page_size;
+        }
+        return sqlite_wal_replay_copy(&out);
+    }
+    out.db_pages = last_commit_pages;
+    // Second pass: apply committed frames over the image.
+    var pages: List<String> = [];
+    var p = 0;
+    while p * page_size < db_image.len() {
+        let start = p * page_size;
+        if start + page_size <= db_image.len() {
+            pages.push(db_image.slice(
+                start, start + page_size));
+        } else {
+            var page = db_image.slice(start, db_image.len());
+            page += sqlite_wal_zeros(
+                page_size - page.len());
+            pages.push(page);
+        }
+        p = p + 1;
+    }
+    offset = 32;
+    var applied = 0;
+    while applied < last_commit_frames {
+        let pgno = sqlite_u32be(wal, offset);
+        while pages.len() < pgno {
+            pages.push(sqlite_wal_zeros(page_size));
+        }
+        pages[pgno - 1] = wal.slice(
+            offset + 24, offset + 24 + page_size);
+        offset = offset + frame_size;
+        applied = applied + 1;
+    }
+    while pages.len() > last_commit_pages {
+        pages.remove(pages.len() - 1);
+    }
+    while pages.len() < last_commit_pages {
+        pages.push(sqlite_wal_zeros(page_size));
+    }
+    var image = "";
+    var i = 0;
+    while i < pages.len() {
+        image += pages[i].slice(0, pages[i].len());
+        i = i + 1;
+    }
+    out.image = image;
+    return sqlite_wal_replay_copy(&out);
+}
+// Read a database file plus its -wal sidecar (when present)
+// and return the replayed image: the reader's view of a
+// WAL-mode database with uncheckpointed commits.
+fn sqlite_read_wal_image(path: &String) -> SqliteWalReplay {
+    var db_image = "";
+    if file_exists(path) {
+        match read_file(path) {
+            Ok(content) => { db_image = content; },
+            Err(e) => {
+                return sqlite_wal_replay_error(&e);
+            }
+        };
+    }
+    let wal_path = path.slice(0, path.len()) + "-wal";
+    var wal = "";
+    if file_exists(&wal_path) {
+        match read_file(&wal_path) {
+            Ok(content) => { wal = content; },
+            Err(e) => {
+                return sqlite_wal_replay_error(&e);
+            }
+        };
+    }
+    return sqlite_wal_replay(&db_image, &wal);
 }

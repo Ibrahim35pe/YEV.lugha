@@ -16,6 +16,9 @@
 // WCAG 2.x relative luminance; ratios are returned per-mille
 // (21000 = 21.0:1, black on white) so callers and tests compare
 // exact integers.
+// Wave 5 (docs/WAVE5_ENGINES.md): full common ARIA role set,
+// focus integrity + modal trap, tree mutation, contrast
+// tooling, extended audit.
 
 const A11Y_ROLE_NONE: Int = 0;
 const A11Y_ROLE_TEXT: Int = 1;
@@ -36,6 +39,37 @@ const A11Y_ROLE_MAIN: Int = 15;
 const A11Y_ROLE_DIALOG: Int = 16;
 const A11Y_ROLE_ALERT: Int = 17;
 const A11Y_ROLE_PROGRESSBAR: Int = 18;
+// Wave 5: the rest of the common ARIA role set a UI toolkit
+// emits (landmarks, composite widgets, structure).
+const A11Y_ROLE_MENU: Int = 19;
+const A11Y_ROLE_MENUITEM: Int = 20;
+const A11Y_ROLE_COMBOBOX: Int = 21;
+const A11Y_ROLE_LISTBOX: Int = 22;
+const A11Y_ROLE_OPTION: Int = 23;
+const A11Y_ROLE_TABPANEL: Int = 24;
+const A11Y_ROLE_TOOLBAR: Int = 25;
+const A11Y_ROLE_SEPARATOR: Int = 26;
+const A11Y_ROLE_STATUS: Int = 27;
+const A11Y_ROLE_BANNER: Int = 28;
+const A11Y_ROLE_CONTENTINFO: Int = 29;
+const A11Y_ROLE_FORM: Int = 30;
+const A11Y_ROLE_SEARCH: Int = 31;
+const A11Y_ROLE_ARTICLE: Int = 32;
+const A11Y_ROLE_REGION: Int = 33;
+const A11Y_ROLE_METER: Int = 34;
+const A11Y_ROLE_SPINBUTTON: Int = 35;
+const A11Y_ROLE_SEARCHBOX: Int = 36;
+const A11Y_ROLE_GRID: Int = 37;
+const A11Y_ROLE_ROW: Int = 38;
+const A11Y_ROLE_CELL: Int = 39;
+const A11Y_ROLE_TREE: Int = 40;
+const A11Y_ROLE_TREEITEM: Int = 41;
+const A11Y_ROLE_RADIOGROUP: Int = 42;
+const A11Y_ROLE_GROUP: Int = 43;
+const A11Y_ROLE_ALERTDIALOG: Int = 44;
+const A11Y_ROLE_TABLE: Int = 45;
+const A11Y_ROLE_COLUMNHEADER: Int = 46;
+const A11Y_ROLE_ROWHEADER: Int = 47;
 
 const A11Y_LIVE_OFF: Int = 0;
 const A11Y_LIVE_POLITE: Int = 1;
@@ -46,6 +80,12 @@ const A11Y_ISSUE_SMALL_TARGET: Int = 2;
 const A11Y_ISSUE_LOW_CONTRAST: Int = 3;
 const A11Y_ISSUE_HEADING_SKIP: Int = 4;
 const A11Y_ISSUE_FOCUSABLE_HIDDEN: Int = 5;
+// Wave 5 audit codes.
+const A11Y_ISSUE_DUPLICATE_LABEL: Int = 6;
+const A11Y_ISSUE_MULTIPLE_MAIN: Int = 7;
+const A11Y_ISSUE_HEADING_NO_LEVEL: Int = 8;
+const A11Y_ISSUE_MISSING_VALUE: Int = 9;
+const A11Y_ISSUE_TAB_NO_SELECTED: Int = 10;
 
 // Minimum touch target side (points) per WCAG 2.5.8 / platform
 // guidance; audit flags interactive nodes smaller than this when
@@ -96,7 +136,11 @@ fn a11y_role_is_interactive(role: Int) -> Bool {
     return role == A11Y_ROLE_BUTTON || role == A11Y_ROLE_LINK
         || role == A11Y_ROLE_CHECKBOX || role == A11Y_ROLE_RADIO
         || role == A11Y_ROLE_SWITCH || role == A11Y_ROLE_SLIDER
-        || role == A11Y_ROLE_TEXTFIELD || role == A11Y_ROLE_TAB;
+        || role == A11Y_ROLE_TEXTFIELD || role == A11Y_ROLE_TAB
+        || role == A11Y_ROLE_MENUITEM || role == A11Y_ROLE_COMBOBOX
+        || role == A11Y_ROLE_OPTION || role == A11Y_ROLE_SPINBUTTON
+        || role == A11Y_ROLE_SEARCHBOX
+        || role == A11Y_ROLE_TREEITEM;
 }
 fn a11y_role_name(role: Int) -> String {
     if role == A11Y_ROLE_TEXT {
@@ -153,6 +197,93 @@ fn a11y_role_name(role: Int) -> String {
     if role == A11Y_ROLE_PROGRESSBAR {
         return "progress bar";
     }
+    if role == A11Y_ROLE_MENU {
+        return "menu";
+    }
+    if role == A11Y_ROLE_MENUITEM {
+        return "menu item";
+    }
+    if role == A11Y_ROLE_COMBOBOX {
+        return "combo box";
+    }
+    if role == A11Y_ROLE_LISTBOX {
+        return "list box";
+    }
+    if role == A11Y_ROLE_OPTION {
+        return "option";
+    }
+    if role == A11Y_ROLE_TABPANEL {
+        return "tab panel";
+    }
+    if role == A11Y_ROLE_TOOLBAR {
+        return "toolbar";
+    }
+    if role == A11Y_ROLE_SEPARATOR {
+        return "separator";
+    }
+    if role == A11Y_ROLE_STATUS {
+        return "status";
+    }
+    if role == A11Y_ROLE_BANNER {
+        return "banner";
+    }
+    if role == A11Y_ROLE_CONTENTINFO {
+        return "content information";
+    }
+    if role == A11Y_ROLE_FORM {
+        return "form";
+    }
+    if role == A11Y_ROLE_SEARCH {
+        return "search";
+    }
+    if role == A11Y_ROLE_ARTICLE {
+        return "article";
+    }
+    if role == A11Y_ROLE_REGION {
+        return "region";
+    }
+    if role == A11Y_ROLE_METER {
+        return "meter";
+    }
+    if role == A11Y_ROLE_SPINBUTTON {
+        return "spin button";
+    }
+    if role == A11Y_ROLE_SEARCHBOX {
+        return "search box";
+    }
+    if role == A11Y_ROLE_GRID {
+        return "grid";
+    }
+    if role == A11Y_ROLE_ROW {
+        return "row";
+    }
+    if role == A11Y_ROLE_CELL {
+        return "cell";
+    }
+    if role == A11Y_ROLE_TREE {
+        return "tree";
+    }
+    if role == A11Y_ROLE_TREEITEM {
+        return "tree item";
+    }
+    if role == A11Y_ROLE_RADIOGROUP {
+        return "radio group";
+    }
+    if role == A11Y_ROLE_GROUP {
+        return "group";
+    }
+    if role == A11Y_ROLE_ALERTDIALOG {
+        return "alert dialog";
+    }
+    if role == A11Y_ROLE_TABLE {
+        return "table";
+    }
+    if role == A11Y_ROLE_COLUMNHEADER {
+        return "column header";
+    }
+    if role == A11Y_ROLE_ROWHEADER {
+        return "row header";
+    }
     return "";
 }
 // Add a node under `parent` (-1 for a root). Returns the new id
@@ -161,9 +292,16 @@ fn a11y_role_name(role: Int) -> String {
 fn a11y_add(tree: &mut A11yTree, parent: Int, role: Int,
             label: &String) -> Int {
     let id = tree.nodes.len();
+    // A parent must already exist (ids are sequential), so a
+    // bogus/self/future parent becomes a root instead of
+    // creating a cycle or an unreachable node.
+    var real_parent = parent;
+    if real_parent < 0 || real_parent >= id {
+        real_parent = 0 - 1;
+    }
     tree.nodes.push(A11yNode {
         id: id,
-        parent: parent,
+        parent: real_parent,
         role: role,
         label: label.slice(0, label.len()),
         value: "",
@@ -220,6 +358,7 @@ fn a11y_set_enabled(tree: &mut A11yTree, id: Int,
         return false;
     }
     tree.nodes[id].enabled = enabled;
+    a11y_revalidate_focus(tree);
     return true;
 }
 fn a11y_set_visible(tree: &mut A11yTree, id: Int,
@@ -228,9 +367,8 @@ fn a11y_set_visible(tree: &mut A11yTree, id: Int,
         return false;
     }
     tree.nodes[id].visible = visible;
-    if !visible && tree.focused_id == id {
-        tree.focused_id = 0 - 1;
-    }
+    // Hiding an ancestor also unfocuses a focused descendant.
+    a11y_revalidate_focus(tree);
     return true;
 }
 fn a11y_set_focusable(tree: &mut A11yTree, id: Int,
@@ -239,15 +377,20 @@ fn a11y_set_focusable(tree: &mut A11yTree, id: Int,
         return false;
     }
     tree.nodes[id].focusable = focusable;
+    a11y_revalidate_focus(tree);
     return true;
 }
-// checked: 1 on/checked, 0 off/unchecked, -1 unset (not checkable).
+// checked: 1 on/checked, 0 off/unchecked, 2 mixed (tri-state
+// checkbox, ARIA aria-checked="mixed"), -1 unset (not checkable).
+// For tab/option/treeitem, 1 also reads as "selected".
 fn a11y_set_checked(tree: &mut A11yTree, id: Int,
                     checked: Int) -> Bool {
     if !a11y_valid(tree, id) {
         return false;
     }
-    if checked > 0 {
+    if checked == 2 {
+        tree.nodes[id].checked = 2;
+    } else if checked > 0 {
         tree.nodes[id].checked = 1;
     } else if checked == 0 {
         tree.nodes[id].checked = 0;
@@ -358,15 +501,26 @@ fn a11y_describe(tree: &A11yTree, id: Int) -> String {
             out += a11y_int_to_string(tree.nodes[id].level);
         }
     }
-    if tree.nodes[id].checked == 1 {
+    if tree.nodes[id].checked == 2 {
+        out += ", partially checked";
+    } else if tree.nodes[id].checked == 1 {
         if tree.nodes[id].role == A11Y_ROLE_SWITCH {
             out += ", on";
+        } else if tree.nodes[id].role == A11Y_ROLE_TAB
+            || tree.nodes[id].role == A11Y_ROLE_OPTION
+            || tree.nodes[id].role == A11Y_ROLE_TREEITEM {
+            out += ", selected";
         } else {
             out += ", checked";
         }
     } else if tree.nodes[id].checked == 0 {
         if tree.nodes[id].role == A11Y_ROLE_SWITCH {
             out += ", off";
+        } else if tree.nodes[id].role == A11Y_ROLE_TAB
+            || tree.nodes[id].role == A11Y_ROLE_OPTION
+            || tree.nodes[id].role == A11Y_ROLE_TREEITEM {
+            // Unselected is the unmarked state; screen readers
+            // do not announce it.
         } else {
             out += ", unchecked";
         }
@@ -640,6 +794,21 @@ fn a11y_issue_name(code: Int) -> String {
     if code == A11Y_ISSUE_FOCUSABLE_HIDDEN {
         return "focusable-hidden";
     }
+    if code == A11Y_ISSUE_DUPLICATE_LABEL {
+        return "duplicate-label";
+    }
+    if code == A11Y_ISSUE_MULTIPLE_MAIN {
+        return "multiple-main";
+    }
+    if code == A11Y_ISSUE_HEADING_NO_LEVEL {
+        return "heading-no-level";
+    }
+    if code == A11Y_ISSUE_MISSING_VALUE {
+        return "missing-value";
+    }
+    if code == A11Y_ISSUE_TAB_NO_SELECTED {
+        return "tab-no-selected";
+    }
     return "unknown";
 }
 // Audit visible nodes in traversal order:
@@ -670,8 +839,18 @@ fn a11y_audit(tree: &A11yTree) -> List<A11yIssue> {
         let role = tree.nodes[id].role;
         let needs_label = a11y_role_is_interactive(role)
             || role == A11Y_ROLE_IMAGE
-            || role == A11Y_ROLE_HEADING;
-        if needs_label && tree.nodes[id].label.len() == 0 {
+            || role == A11Y_ROLE_HEADING
+            || role == A11Y_ROLE_DIALOG
+            || role == A11Y_ROLE_ALERTDIALOG
+            || role == A11Y_ROLE_MENU
+            || role == A11Y_ROLE_LISTBOX
+            || role == A11Y_ROLE_TREE
+            || role == A11Y_ROLE_GRID
+            || role == A11Y_ROLE_TABLE
+            || role == A11Y_ROLE_TOOLBAR
+            || role == A11Y_ROLE_RADIOGROUP
+            || role == A11Y_ROLE_TABPANEL;
+        if needs_label && a11y_label_is_blank(&tree.nodes[id].label) {
             issues.push(A11yIssue {
                 node_id: id,
                 code: A11Y_ISSUE_MISSING_LABEL
@@ -704,7 +883,96 @@ fn a11y_audit(tree: &A11yTree) -> List<A11yIssue> {
             }
             last_heading_level = tree.nodes[id].level;
         }
+        if role == A11Y_ROLE_HEADING
+            && tree.nodes[id].level == 0 {
+            issues.push(A11yIssue {
+                node_id: id,
+                code: A11Y_ISSUE_HEADING_NO_LEVEL
+            });
+        }
+        if (role == A11Y_ROLE_SLIDER
+            || role == A11Y_ROLE_PROGRESSBAR
+            || role == A11Y_ROLE_METER
+            || role == A11Y_ROLE_SPINBUTTON)
+            && tree.nodes[id].value.len() == 0 {
+            issues.push(A11yIssue {
+                node_id: id,
+                code: A11Y_ISSUE_MISSING_VALUE
+            });
+        }
         j = j + 1;
+    }
+    // Whole-tree checks (wave 5): one main landmark, no two
+    // interactive siblings sharing a label (a screen-reader user
+    // cannot tell them apart), every tab group has a selected tab.
+    var main_seen = false;
+    var a = 0;
+    while a < order.len() {
+        let id = order[a];
+        if tree.nodes[id].role == A11Y_ROLE_MAIN {
+            if main_seen {
+                issues.push(A11yIssue {
+                    node_id: id,
+                    code: A11Y_ISSUE_MULTIPLE_MAIN
+                });
+            }
+            main_seen = true;
+        }
+        if a11y_role_is_interactive(tree.nodes[id].role)
+            && !a11y_label_is_blank(&tree.nodes[id].label) {
+            var b = 0;
+            var duplicate = false;
+            while b < a && !duplicate {
+                let other = order[b];
+                if tree.nodes[other].parent
+                        == tree.nodes[id].parent
+                    && a11y_role_is_interactive(
+                        tree.nodes[other].role)
+                    && tree.nodes[other].label
+                        == tree.nodes[id].label {
+                    duplicate = true;
+                }
+                b = b + 1;
+            }
+            if duplicate {
+                issues.push(A11yIssue {
+                    node_id: id,
+                    code: A11Y_ISSUE_DUPLICATE_LABEL
+                });
+            }
+        }
+        a = a + 1;
+    }
+    var t = 0;
+    while t < order.len() {
+        let id = order[t];
+        if tree.nodes[id].role == A11Y_ROLE_TAB {
+            // Only judge the group at its first tab.
+            var first = true;
+            var any_selected = false;
+            var u = 0;
+            while u < order.len() {
+                let sib = order[u];
+                if tree.nodes[sib].role == A11Y_ROLE_TAB
+                    && tree.nodes[sib].parent
+                        == tree.nodes[id].parent {
+                    if u < t {
+                        first = false;
+                    }
+                    if tree.nodes[sib].checked == 1 {
+                        any_selected = true;
+                    }
+                }
+                u = u + 1;
+            }
+            if first && !any_selected {
+                issues.push(A11yIssue {
+                    node_id: id,
+                    code: A11Y_ISSUE_TAB_NO_SELECTED
+                });
+            }
+        }
+        t = t + 1;
     }
     return issues;
 }
@@ -886,4 +1154,409 @@ fn a11y_find_by_label(tree: &A11yTree, needle: &String) -> Int {
         i = i + 1;
     }
     return 0 - 1;
+}
+
+
+// --- Wave 5: focus integrity, modal trap, tree mutation,
+// --- fuller descriptions, contrast tooling ---
+// Criteria in docs/WAVE5_ENGINES.md. References: WAI-ARIA roles/
+// states, WCAG 2.2 (1.4.3 contrast, 1.4.11 non-text contrast,
+// 2.5.8 target size), and the modal-dialog focus pattern of the
+// ARIA Authoring Practices Guide.
+
+// A label of only whitespace is no label (audit + describe).
+fn a11y_label_is_blank(label: &String) -> Bool {
+    var i = 0;
+    while i < label.len() {
+        let b = label.byte_at(i);
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Focus must never rest on a node that stopped being focusable,
+// enabled, or effectively visible (disabling/hiding the focused
+// node or an ancestor clears focus instead of stranding it).
+fn a11y_revalidate_focus(tree: &mut A11yTree) -> Unit {
+    let id = tree.focused_id;
+    if id < 0 {
+        return;
+    }
+    if !a11y_valid(tree, id) || !tree.nodes[id].focusable
+        || !tree.nodes[id].enabled
+        || !a11y_is_effectively_visible(tree, id) {
+        tree.focused_id = 0 - 1;
+    }
+}
+fn a11y_is_descendant(tree: &A11yTree, id: Int,
+                      ancestor: Int) -> Bool {
+    var cur = id;
+    var depth = 0;
+    while cur >= 0 && depth <= tree.nodes.len() {
+        if cur == ancestor {
+            return true;
+        }
+        if !a11y_valid(tree, cur) {
+            return false;
+        }
+        cur = tree.nodes[cur].parent;
+        depth = depth + 1;
+    }
+    return false;
+}
+// Focusable nodes inside a subtree (the root included), in
+// traversal order: the set a modal dialog traps focus within.
+fn a11y_focus_order_in(tree: &A11yTree, root: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if !a11y_valid(tree, root) {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    let order = a11y_focus_order(tree);
+    var i = 0;
+    while i < order.len() {
+        if a11y_is_descendant(tree, order[i], root) {
+            out.push(order[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Move focus within a subtree, wrapping at both ends (modal
+// trap). From outside/no focus, next enters at the first node
+// and prev at the last. Returns the new focus or -1 when the
+// subtree has nothing focusable (focus is then cleared).
+fn a11y_focus_trap_move(tree: &mut A11yTree, root: Int,
+                        step: Int) -> Int {
+    let order = a11y_focus_order_in(tree, root);
+    if order.len() == 0 {
+        tree.focused_id = 0 - 1;
+        return 0 - 1;
+    }
+    var at = 0 - 1;
+    var i = 0;
+    while i < order.len() {
+        if order[i] == tree.focused_id {
+            at = i;
+        }
+        i = i + 1;
+    }
+    var next = 0;
+    if at < 0 {
+        if step >= 0 {
+            next = 0;
+        } else {
+            next = order.len() - 1;
+        }
+    } else {
+        next = at + step;
+        while next < 0 {
+            next = next + order.len();
+        }
+        next = next % order.len();
+    }
+    tree.focused_id = order[next];
+    return tree.focused_id;
+}
+fn a11y_focus_trap_next(tree: &mut A11yTree, root: Int) -> Int {
+    return a11y_focus_trap_move(tree, root, 1);
+}
+fn a11y_focus_trap_prev(tree: &mut A11yTree, root: Int) -> Int {
+    return a11y_focus_trap_move(tree, root, 0 - 1);
+}
+fn a11y_focus_first(tree: &mut A11yTree) -> Int {
+    let order = a11y_focus_order(tree);
+    if order.len() == 0 {
+        tree.focused_id = 0 - 1;
+        return 0 - 1;
+    }
+    tree.focused_id = order[0];
+    return order[0];
+}
+fn a11y_focus_last(tree: &mut A11yTree) -> Int {
+    let order = a11y_focus_order(tree);
+    if order.len() == 0 {
+        tree.focused_id = 0 - 1;
+        return 0 - 1;
+    }
+    tree.focused_id = order[order.len() - 1];
+    return tree.focused_id;
+}
+
+// ---- tree mutation ----
+
+// Remove a node and its whole subtree. Ids are never reused:
+// removed nodes become inert tombstones (role none, hidden, not
+// focusable, label cleared) so other ids stay stable. Returns
+// how many nodes were removed (0 for an invalid/already-removed
+// id). Focus inside the subtree is cleared.
+fn a11y_remove(tree: &mut A11yTree, id: Int) -> Int {
+    if !a11y_valid(tree, id)
+        || tree.nodes[id].role == A11Y_ROLE_NONE
+            && !tree.nodes[id].visible
+            && tree.nodes[id].label.len() == 0
+            && tree.nodes[id].parent == 0 - 2 {
+        return 0;
+    }
+    var removed = 0;
+    var i = 0;
+    while i < tree.nodes.len() {
+        if a11y_is_descendant(tree, i, id)
+            && tree.nodes[i].parent != 0 - 2 {
+            tree.nodes[i].role = A11Y_ROLE_NONE;
+            tree.nodes[i].label = "";
+            tree.nodes[i].value = "";
+            tree.nodes[i].hint = "";
+            tree.nodes[i].visible = false;
+            tree.nodes[i].focusable = false;
+            tree.nodes[i].checked = 0 - 1;
+            tree.nodes[i].parent = 0 - 2;
+            removed = removed + 1;
+        }
+        i = i + 1;
+    }
+    a11y_revalidate_focus(tree);
+    return removed;
+}
+fn a11y_is_removed(tree: &A11yTree, id: Int) -> Bool {
+    return a11y_valid(tree, id) && tree.nodes[id].parent == 0 - 2;
+}
+// Move a node under a new parent (-1 = root). Rejected when it
+// would create a cycle (new parent is the node or its
+// descendant), either id is invalid/removed, or the parent does
+// not exist. Traversal order follows insertion order within the
+// new parent, as everywhere else.
+fn a11y_reparent(tree: &mut A11yTree, id: Int,
+                 new_parent: Int) -> Bool {
+    if !a11y_valid(tree, id) || a11y_is_removed(tree, id) {
+        return false;
+    }
+    if new_parent >= 0 {
+        if !a11y_valid(tree, new_parent)
+            || a11y_is_removed(tree, new_parent)
+            || a11y_is_descendant(tree, new_parent, id) {
+            return false;
+        }
+    } else if new_parent != 0 - 1 {
+        return false;
+    }
+    tree.nodes[id].parent = new_parent;
+    a11y_revalidate_focus(tree);
+    return true;
+}
+
+// ---- fuller description ----
+
+// Position among same-role siblings: "item 2 of 5" for list
+// items, options, tabs, tree items, radio buttons. Empty for
+// other roles or a lone sibling set of one... (a set of one
+// still reports "1 of 1" only when the role is positional and
+// the parent has other children; keep it simple: always report
+// for positional roles).
+fn a11y_position_text(tree: &A11yTree, id: Int) -> String {
+    if !a11y_valid(tree, id) {
+        return "";
+    }
+    let role = tree.nodes[id].role;
+    if role != A11Y_ROLE_LISTITEM && role != A11Y_ROLE_OPTION
+        && role != A11Y_ROLE_TAB && role != A11Y_ROLE_TREEITEM
+        && role != A11Y_ROLE_RADIO {
+        return "";
+    }
+    var position = 0;
+    var total = 0;
+    var i = 0;
+    while i < tree.nodes.len() {
+        if tree.nodes[i].parent == tree.nodes[id].parent
+            && tree.nodes[i].role == role
+            && tree.nodes[i].visible {
+            total = total + 1;
+            if i <= id {
+                position = position + 1;
+            }
+        }
+        i = i + 1;
+    }
+    var out = a11y_int_to_string(position);
+    out += " of ";
+    out += a11y_int_to_string(total);
+    return out;
+}
+// a11y_describe plus position and hint, as a screen reader
+// would speak them: "Apple, option, selected, 2 of 5" /
+// "Save, button. Saves the document".
+fn a11y_describe_full(tree: &A11yTree, id: Int) -> String {
+    var out = a11y_describe(tree, id);
+    if out.len() == 0 {
+        return "";
+    }
+    let position = a11y_position_text(tree, id);
+    if position.len() > 0 {
+        out = out + ", " + &position;
+    }
+    if tree.nodes[id].hint.len() > 0 {
+        out = out + ". " + &tree.nodes[id].hint;
+    }
+    return out;
+}
+// Landmarks in traversal order (banner/navigation/main/
+// contentinfo/form/search/region/article), for landmark
+// navigation like a screen reader's rotor.
+fn a11y_landmarks(tree: &A11yTree) -> List<Int> {
+    var out: List<Int> = [];
+    let order = a11y_traversal(tree);
+    var i = 0;
+    while i < order.len() {
+        let role = tree.nodes[order[i]].role;
+        if role == A11Y_ROLE_BANNER
+            || role == A11Y_ROLE_NAVIGATION
+            || role == A11Y_ROLE_MAIN
+            || role == A11Y_ROLE_CONTENTINFO
+            || role == A11Y_ROLE_FORM
+            || role == A11Y_ROLE_SEARCH
+            || role == A11Y_ROLE_REGION
+            || role == A11Y_ROLE_ARTICLE {
+            out.push(order[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Headings in traversal order, for heading navigation.
+fn a11y_headings(tree: &A11yTree) -> List<Int> {
+    var out: List<Int> = [];
+    let order = a11y_traversal(tree);
+    var i = 0;
+    while i < order.len() {
+        if tree.nodes[order[i]].role == A11Y_ROLE_HEADING {
+            out.push(order[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Drop all pending announcements (e.g. on screen change, so a
+// stale polite message is not spoken over the new screen).
+fn a11y_clear_announcements(tree: &mut A11yTree) -> Unit {
+    var empty: List<String> = [];
+    var empty_levels: List<Int> = [];
+    tree.announcements = empty;
+    tree.announcement_levels = empty_levels;
+}
+
+// ---- contrast tooling ----
+
+// WCAG large text: at least 18pt, or 14pt bold (1pt = 4/3px, so
+// 24px / 18.66px bold). Size is in points per-mille to stay
+// exact (18000 = 18pt).
+fn a11y_is_large_text(size_pt_milli: Int, bold: Bool) -> Bool {
+    if size_pt_milli >= 18000 {
+        return true;
+    }
+    return bold && size_pt_milli >= 14000;
+}
+// WCAG 1.4.11 non-text contrast: UI components and graphical
+// objects need 3:1 against adjacent colours.
+fn a11y_meets_non_text(fg: Int, bg: Int) -> Bool {
+    return a11y_contrast_milli(fg, bg) >= 3000;
+}
+// Composite a foreground with alpha (0..1000 per-mille) over an
+// opaque background, per channel in sRGB space as browsers do.
+fn a11y_composite_over(fg: Int, alpha_milli: Int,
+                       bg: Int) -> Int {
+    var a = alpha_milli;
+    if a < 0 {
+        a = 0;
+    }
+    if a > 1000 {
+        a = 1000;
+    }
+    let r = ((fg >> 16) & 255) * a
+        + ((bg >> 16) & 255) * (1000 - a);
+    let g = ((fg >> 8) & 255) * a
+        + ((bg >> 8) & 255) * (1000 - a);
+    let b = (fg & 255) * a + (bg & 255) * (1000 - a);
+    return (((r + 500) / 1000) << 16)
+        | (((g + 500) / 1000) << 8)
+        | ((b + 500) / 1000);
+}
+fn a11y_blend_channel(channel: Int, toward: Int,
+                      step: Int) -> Int {
+    // step 0..256: 0 = channel, 256 = toward.
+    return (channel * (256 - step) + toward * step + 128) / 256;
+}
+fn a11y_blend_toward(color: Int, toward: Int, step: Int) -> Int {
+    let r = a11y_blend_channel((color >> 16) & 255,
+                               (toward >> 16) & 255, step);
+    let g = a11y_blend_channel((color >> 8) & 255,
+                               (toward >> 8) & 255, step);
+    let b = a11y_blend_channel(color & 255, toward & 255, step);
+    return (r << 16) | (g << 8) | b;
+}
+// Nearest colour to fg (blending toward black or white,
+// whichever direction can reach it with the smaller change)
+// whose contrast against bg is at least target_milli. Returns
+// fg unchanged when it already meets the target. When neither
+// black nor white can reach the target (possible above ~4.58:1
+// against a mid-luminance bg), returns whichever of black/white
+// contrasts more -- the best achievable, documented.
+fn a11y_contrast_suggest_fg(fg: Int, bg: Int,
+                            target_milli: Int) -> Int {
+    let color = fg & 16777215;
+    if a11y_contrast_milli(color, bg) >= target_milli {
+        return color;
+    }
+    var best_step = 257;
+    var best_color = color;
+    var direction = 0;
+    while direction < 2 {
+        var toward = 0;
+        if direction == 1 {
+            toward = 16777215;
+        }
+        if a11y_contrast_milli(toward, bg) >= target_milli {
+            // Contrast is monotonic along the blend once past
+            // the background luminance; binary-search the first
+            // step that meets the target, verifying by scan of
+            // the final neighbourhood below.
+            var lo = 0;
+            var hi = 256;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if a11y_contrast_milli(
+                        a11y_blend_toward(color, toward, mid),
+                        bg) >= target_milli {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            // The blend path can dip through the background
+            // luminance (non-monotonic at the start); if the
+            // binary search landed on a step that does not
+            // actually meet the target, scan upward.
+            var step = lo;
+            while step <= 256
+                && a11y_contrast_milli(
+                    a11y_blend_toward(color, toward, step),
+                    bg) < target_milli {
+                step = step + 1;
+            }
+            if step < best_step {
+                best_step = step;
+                best_color = a11y_blend_toward(color, toward, step);
+            }
+        }
+        direction = direction + 1;
+    }
+    if best_step <= 256 {
+        return best_color;
+    }
+    if a11y_contrast_milli(0, bg)
+        >= a11y_contrast_milli(16777215, bg) {
+        return 0;
+    }
+    return 16777215;
 }
