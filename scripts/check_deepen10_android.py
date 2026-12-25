@@ -199,8 +199,11 @@ def main():
               in manifest)
         check("manifest deep-link scheme",
               'android:scheme="yevtasks"' in manifest)
-        check("manifest hasCode false (no Java app code)",
-              'android:hasCode="false"' in manifest)
+        # Wave 11 superseded hasCode=false: a minimal toolchain
+        # Java shim (YevActivity/YevA11yTree) now ships in dex;
+        # app logic remains YEV only.
+        check("manifest hasCode true (wave-11 Java shim)",
+              'android:hasCode="true"' in manifest)
 
         print(f"\nAPK: {apk1.stat().st_size} bytes "
               f"sha256={sha256(apk1)}")

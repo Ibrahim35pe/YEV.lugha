@@ -2071,16 +2071,20 @@ impl Checker {
                     }
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" | "os_random" | "class_name" => Some(Type::Str),
+                        | "tcp_recv" | "os_random" | "class_name" | "udp_recv"
+                        | "udp_recv_from" | "udp_peer_host" => Some(Type::Str),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
                         "panic" | "exit" => Some(Type::Never),
                         "read_file" => Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str))),
                         "write_file" | "append_file" | "file_exists" | "remove_file"
-                        | "tcp_send" | "tcp_close" => Some(Type::Bool),
+                        | "tcp_send" | "tcp_close" | "udp_connect" | "udp_send" | "udp_send_to"
+                        | "udp_close" | "tcp_set_timeout" | "udp_set_timeout" | "rename_file"
+                        | "fsync_file" | "fsync_dir" | "file_unlock" => Some(Type::Bool),
                         "tcp_connect" | "tcp_listen" | "tcp_accept" | "arg_count" | "time_ms"
-                        | "toInt" => Some(Type::Int),
+                        | "toInt" | "udp_bind" | "udp_peer_port" | "udp_local_port"
+                        | "file_try_lock" => Some(Type::Int),
                         "toFloat" => Some(Type::Float),
                         "toInt8" => Some(Type::Int8),
                         "toInt16" => Some(Type::Int16),
@@ -2366,6 +2370,23 @@ impl Checker {
             "tcp_close",
             "tcp_listen",
             "tcp_accept",
+            "udp_bind",
+            "udp_connect",
+            "udp_send",
+            "udp_send_to",
+            "udp_recv",
+            "udp_recv_from",
+            "udp_peer_host",
+            "udp_peer_port",
+            "udp_close",
+            "udp_local_port",
+            "tcp_set_timeout",
+            "udp_set_timeout",
+            "rename_file",
+            "fsync_file",
+            "fsync_dir",
+            "file_try_lock",
+            "file_unlock",
             "arg_count",
             "arg",
             "exit",
@@ -8609,6 +8630,96 @@ impl Checker {
                             return Type::Error;
                         }
                     }
+                }
+                "udp_bind" | "udp_recv" | "udp_recv_from" | "udp_peer_host" | "udp_peer_port"
+                | "udp_close" | "udp_local_port" | "file_unlock" => {
+                    if args.len() != 1 {
+                        self.err(span, "E102", format!("`{name}` takes exactly one argument"));
+                    }
+                    for arg in args {
+                        self.check_arg(arg, &Type::Int);
+                    }
+                    return match name.as_str() {
+                        "udp_recv" | "udp_recv_from" | "udp_peer_host" => Type::Str,
+                        "udp_close" | "file_unlock" => Type::Bool,
+                        _ => Type::Int,
+                    };
+                }
+                "udp_connect" => {
+                    if args.len() != 3 {
+                        self.err(span, "E102", "`udp_connect` takes fd, host and port");
+                    }
+                    if let Some(a) = args.first() {
+                        self.check_arg(a, &Type::Int);
+                    }
+                    if let Some(a) = args.get(1) {
+                        self.check_arg(a, &Type::Ref(false, Box::new(Type::Str)));
+                    }
+                    if let Some(a) = args.get(2) {
+                        self.check_arg(a, &Type::Int);
+                    }
+                    return Type::Bool;
+                }
+                "udp_send" => {
+                    if args.len() != 2 {
+                        self.err(span, "E102", "`udp_send` takes fd and data");
+                    }
+                    if let Some(a) = args.first() {
+                        self.check_arg(a, &Type::Int);
+                    }
+                    if let Some(a) = args.get(1) {
+                        self.check_arg(a, &Type::Ref(false, Box::new(Type::Str)));
+                    }
+                    return Type::Bool;
+                }
+                "udp_send_to" => {
+                    if args.len() != 4 {
+                        self.err(span, "E102", "`udp_send_to` takes fd, host, port and data");
+                    }
+                    if let Some(a) = args.first() {
+                        self.check_arg(a, &Type::Int);
+                    }
+                    if let Some(a) = args.get(1) {
+                        self.check_arg(a, &Type::Ref(false, Box::new(Type::Str)));
+                    }
+                    if let Some(a) = args.get(2) {
+                        self.check_arg(a, &Type::Int);
+                    }
+                    if let Some(a) = args.get(3) {
+                        self.check_arg(a, &Type::Ref(false, Box::new(Type::Str)));
+                    }
+                    return Type::Bool;
+                }
+                "tcp_set_timeout" | "udp_set_timeout" => {
+                    if args.len() != 2 {
+                        self.err(span, "E102", format!("`{name}` takes fd and timeout_ms"));
+                    }
+                    for arg in args {
+                        self.check_arg(arg, &Type::Int);
+                    }
+                    return Type::Bool;
+                }
+                "rename_file" => {
+                    if args.len() != 2 {
+                        self.err(span, "E102", "`rename_file` takes old_path and new_path");
+                    }
+                    for arg in args {
+                        self.check_arg(arg, &Type::Ref(false, Box::new(Type::Str)));
+                    }
+                    return Type::Bool;
+                }
+                "fsync_file" | "fsync_dir" | "file_try_lock" => {
+                    if args.len() != 1 {
+                        self.err(span, "E102", format!("`{name}` takes exactly one argument"));
+                    }
+                    for arg in args {
+                        self.check_arg(arg, &Type::Ref(false, Box::new(Type::Str)));
+                    }
+                    return if name == "file_try_lock" {
+                        Type::Int
+                    } else {
+                        Type::Bool
+                    };
                 }
                 "append_file" => {
                     if args.len() != 2 {

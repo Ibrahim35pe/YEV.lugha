@@ -1980,3 +1980,694 @@ yev_rt_join:
 .La64_str_inf: .asciz "inf"
 .La64_str_neg_inf: .asciz "-inf"
 .La64_mode_ab:    .asciz "ab"
+
+# ---- wave 11 runtime primitives: UDP, socket timeouts, rename,
+# ---- fsync (file + directory), advisory file locking.
+# ---- AArch64 via libc (bionic/glibc), same surface and
+# ---- semantics as the x86-64 runtimes. Hosts are "localhost"
+# ---- or a dotted IPv4 literal, exactly like tcp_connect here
+# ---- (inet_pton; no DNS, no IPv6 yet).
+    .text
+
+# sockaddr: x0 = dest (16 bytes), x1 = packed addr, x2 = port.
+# Clobbers x3. Leaf.
+yev_w11_sockaddr:
+    str xzr, [x0]
+    str xzr, [x0, 8]
+    mov w3, 2
+    strh w3, [x0]
+    rev16 w3, w2
+    strh w3, [x0, 2]
+    str w1, [x0, 4]
+    ret
+
+# parse_host: x0 = &String host, x1 = dest addr (4 bytes)
+# -> x0 = Bool. "localhost" or inet_pton dotted IPv4.
+yev_w11_parse_host:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    ldr x0, [x19, 8]
+    cmp x0, 9
+    b.ne .La64_w11_pton
+    ldr x0, [x19]
+    adrp x1, .La64_str_localhost
+    add x1, x1, :lo12:.La64_str_localhost
+    mov x2, 9
+    bl memcmp
+    cbnz w0, .La64_w11_pton
+    ldr w0, =0x0100007f
+    str w0, [x20]
+    mov x0, 1
+    b .La64_w11_ph_ret
+.La64_w11_pton:
+    ldr x0, [x19]
+    mov x1, x20
+    bl inet_pton_wrap
+    cmp w0, 1
+    cset x0, eq
+.La64_w11_ph_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+
+# peer table: 4096 direct-mapped slots of 16 bytes
+#   +0  fd + 1 (0 = empty)
+#   +8  packed addr (low 32) | port << 32
+# Same design as x86-64: records the sender of the last
+# datagram received on a socket; connected sockets are
+# answered from getpeername first.
+yev_w11_peer_record:
+    # x0 = fd, x1 = sockaddr_in*
+    ldrh w2, [x1]
+    cmp w2, 2
+    b.ne .La64_w11_pr_done
+    and x2, x0, 4095
+    adrp x3, yev_w11_udp_peers
+    add x3, x3, :lo12:yev_w11_udp_peers
+    add x2, x3, x2, lsl 4
+    add x3, x0, 1
+    str x3, [x2]
+    ldr w3, [x1, 4]
+    str x3, [x2, 8]
+    ldrh w3, [x1, 2]
+    rev16 w3, w3
+    lsl x3, x3, 32
+    ldr x4, [x2, 8]
+    orr x4, x4, x3
+    str x4, [x2, 8]
+.La64_w11_pr_done:
+    ret
+
+# peer_lookup: x0 = fd -> x0 = packed addr or -1,
+# x1 = port or -1.
+yev_w11_peer_lookup:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_w11_pl_none
+    mov x0, 16
+    str x0, [sp, 40]
+    mov x0, x19
+    add x1, sp, 24
+    add x2, sp, 40
+    bl getpeername
+    cbnz w0, .La64_w11_pl_table
+    ldrh w0, [sp, 24]
+    cmp w0, 2
+    b.ne .La64_w11_pl_table
+    ldr w0, [sp, 28]
+    ldrh w1, [sp, 26]
+    rev16 w1, w1
+    b .La64_w11_pl_ret
+.La64_w11_pl_table:
+    and x0, x19, 4095
+    adrp x1, yev_w11_udp_peers
+    add x1, x1, :lo12:yev_w11_udp_peers
+    add x0, x1, x0, lsl 4
+    ldr x1, [x0]
+    add x2, x19, 1
+    cmp x1, x2
+    b.ne .La64_w11_pl_none
+    ldr x1, [x0, 8]
+    lsr x1, x1, 32
+    ldr w0, [x0, 8]
+    b .La64_w11_pl_ret
+.La64_w11_pl_none:
+    mov x0, -1
+    mov x1, -1
+.La64_w11_pl_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 48
+    ret
+
+# format_ipv4: x0 = packed addr -> dotted String*
+yev_w11_format_ipv4:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    add x20, sp, 40
+    mov x21, 0
+.La64_w11_fmt_octet:
+    and x0, x19, 255
+    lsr x19, x19, 8
+    cmp x0, 100
+    b.lo .La64_w11_fmt_check10
+    mov x1, 100
+    udiv x2, x0, x1
+    msub x0, x2, x1, x0
+    add w2, w2, 48
+    strb w2, [x20], 1
+    b .La64_w11_fmt_tens
+.La64_w11_fmt_check10:
+    cmp x0, 10
+    b.lo .La64_w11_fmt_single
+.La64_w11_fmt_tens:
+    mov x1, 10
+    udiv x2, x0, x1
+    msub x0, x2, x1, x0
+    add w2, w2, 48
+    strb w2, [x20], 1
+.La64_w11_fmt_single:
+    add w0, w0, 48
+    strb w0, [x20], 1
+    add x21, x21, 1
+    cmp x21, 4
+    b.hs .La64_w11_fmt_done
+    mov w0, 46
+    strb w0, [x20], 1
+    b .La64_w11_fmt_octet
+.La64_w11_fmt_done:
+    add x0, sp, 40
+    sub x1, x20, x0
+    bl yev_rt_string_from
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 64
+    ret
+
+yev_w11_empty_string:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    adrp x0, .La64_w11_empty
+    add x0, x0, :lo12:.La64_w11_empty
+    mov x1, 0
+    bl yev_rt_string_from
+    ldp x29, x30, [sp], 16
+    ret
+
+# set_timeout: x0 = fd, x1 = timeout_ms -> Bool. Sets both
+# SO_RCVTIMEO and SO_SNDTIMEO; 0 clears (blocking), negative
+# is refused.
+yev_w11_set_timeout:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    cmp x0, 0
+    b.lt .La64_w11_st_fail
+    cmp x1, 0
+    b.lt .La64_w11_st_fail
+    mov x19, x0
+    mov x2, 1000
+    udiv x3, x1, x2
+    msub x4, x3, x2, x1
+    mul x4, x4, x2
+    str x3, [sp, 24]
+    str x4, [sp, 32]
+    mov x0, x19
+    mov x1, 1
+    mov x2, 20
+    add x3, sp, 24
+    mov x4, 16
+    bl setsockopt
+    cbnz w0, .La64_w11_st_fail
+    mov x0, x19
+    mov x1, 1
+    mov x2, 21
+    add x3, sp, 24
+    mov x4, 16
+    bl setsockopt
+    cbnz w0, .La64_w11_st_fail
+    mov x0, 1
+    b .La64_w11_st_ret
+.La64_w11_st_fail:
+    mov x0, 0
+.La64_w11_st_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_tcp_set_timeout
+yev_rt_tcp_set_timeout:
+    b yev_w11_set_timeout
+    .globl yev_rt_udp_set_timeout
+yev_rt_udp_set_timeout:
+    b yev_w11_set_timeout
+
+# udp_bind: x0 = port (0 = ephemeral) -> fd or -1.
+# INADDR_ANY, no SO_REUSEADDR (as Rust/Go).
+    .globl yev_rt_udp_bind
+yev_rt_udp_bind:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_w11_ub_fail
+    mov x0, 65535
+    cmp x19, x0
+    b.gt .La64_w11_ub_fail
+    mov x0, 2
+    mov x1, 2
+    mov x2, 0
+    bl socket
+    cmp x0, 0
+    b.lt .La64_w11_ub_fail
+    mov x20, x0
+    add x0, sp, 32
+    mov x1, 0
+    mov x2, x19
+    bl yev_w11_sockaddr
+    mov x0, x20
+    add x1, sp, 32
+    mov x2, 16
+    bl bind
+    cbnz w0, .La64_w11_ub_close_fail
+    mov x0, x20
+    b .La64_w11_ub_ret
+.La64_w11_ub_close_fail:
+    mov x0, x20
+    bl close
+.La64_w11_ub_fail:
+    mov x0, -1
+.La64_w11_ub_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+# udp_connect: x0 = fd, x1 = &String host, x2 = port -> Bool
+    .globl yev_rt_udp_connect
+yev_rt_udp_connect:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cmp x19, 0
+    b.lt .La64_w11_uc_fail
+    cmp x21, 0
+    b.lt .La64_w11_uc_fail
+    mov x0, 65535
+    cmp x21, x0
+    b.gt .La64_w11_uc_fail
+    mov x0, x20
+    add x1, sp, 44
+    bl yev_w11_parse_host
+    cbz x0, .La64_w11_uc_fail
+    add x0, sp, 40
+    ldr w1, [sp, 44]
+    mov x2, x21
+    bl yev_w11_sockaddr
+    mov x0, x19
+    add x1, sp, 40
+    mov x2, 16
+    bl connect
+    cmp w0, 0
+    cset x0, eq
+    b .La64_w11_uc_ret
+.La64_w11_uc_fail:
+    mov x0, 0
+.La64_w11_uc_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 64
+    ret
+
+# udp_send: x0 = fd, x1 = &String data -> Bool, one datagram
+# to the connected peer (empty data = zero-length datagram).
+    .globl yev_rt_udp_send
+yev_rt_udp_send:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    cmp x0, 0
+    b.lt .La64_w11_us_fail
+    ldr x20, [x1, 8]
+    ldr x1, [x1]
+    mov x2, x20
+    mov x3, 0
+    mov x4, 0
+    mov x5, 0
+    bl sendto
+    cmp x0, x20
+    cset x0, eq
+    b .La64_w11_us_ret
+.La64_w11_us_fail:
+    mov x0, 0
+.La64_w11_us_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+
+# udp_send_to: x0 = fd, x1 = &String host, x2 = port,
+# x3 = &String data -> Bool
+    .globl yev_rt_udp_send_to
+yev_rt_udp_send_to:
+    stp x29, x30, [sp, -80]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov x22, x3
+    cmp x19, 0
+    b.lt .La64_w11_ust_fail
+    cmp x21, 0
+    b.lt .La64_w11_ust_fail
+    mov x0, 65535
+    cmp x21, x0
+    b.gt .La64_w11_ust_fail
+    mov x0, x20
+    add x1, sp, 52
+    bl yev_w11_parse_host
+    cbz x0, .La64_w11_ust_fail
+    add x0, sp, 48
+    ldr w1, [sp, 52]
+    mov x2, x21
+    bl yev_w11_sockaddr
+    mov x0, x19
+    ldr x1, [x22]
+    ldr x2, [x22, 8]
+    mov x3, 0
+    add x4, sp, 48
+    mov x5, 16
+    bl sendto
+    ldr x1, [x22, 8]
+    cmp x0, x1
+    cset x0, eq
+    b .La64_w11_ust_ret
+.La64_w11_ust_fail:
+    mov x0, 0
+.La64_w11_ust_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 80
+    ret
+
+# udp_recv / udp_recv_from: x0 = fd -> String, one whole
+# datagram (binary-safe); "" on error/timeout. Both record
+# the sender for udp_peer_host/port.
+    .globl yev_rt_udp_recv
+yev_rt_udp_recv:
+    b yev_w11_udp_recv_common
+    .globl yev_rt_udp_recv_from
+yev_rt_udp_recv_from:
+    b yev_w11_udp_recv_common
+yev_w11_udp_recv_common:
+    stp x29, x30, [sp, -80]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_w11_ur_empty
+    mov x0, 65536
+    bl malloc
+    cbz x0, .La64_w11_ur_empty
+    mov x20, x0
+    mov x0, 16
+    str x0, [sp, 56]
+    mov x0, x19
+    mov x1, x20
+    mov x2, 65536
+    mov x3, 0
+    add x4, sp, 40
+    add x5, sp, 56
+    bl recvfrom
+    cmp x0, 0
+    b.lt .La64_w11_ur_err
+    mov x21, x0
+    mov x0, x19
+    add x1, sp, 40
+    bl yev_w11_peer_record
+    mov x0, x20
+    mov x1, x21
+    bl yev_rt_string_from
+    mov x21, x0
+    mov x0, x20
+    bl free
+    mov x0, x21
+    b .La64_w11_ur_ret
+.La64_w11_ur_err:
+    mov x0, x20
+    bl free
+.La64_w11_ur_empty:
+    bl yev_w11_empty_string
+.La64_w11_ur_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 80
+    ret
+
+    .globl yev_rt_udp_peer_host
+yev_rt_udp_peer_host:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    bl yev_w11_peer_lookup
+    cmp x0, -1
+    b.eq .La64_w11_uph_empty
+    bl yev_w11_format_ipv4
+    b .La64_w11_uph_ret
+.La64_w11_uph_empty:
+    bl yev_w11_empty_string
+.La64_w11_uph_ret:
+    ldp x29, x30, [sp], 16
+    ret
+
+    .globl yev_rt_udp_peer_port
+yev_rt_udp_peer_port:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    bl yev_w11_peer_lookup
+    mov x0, x1
+    ldp x29, x30, [sp], 16
+    ret
+
+    .globl yev_rt_udp_local_port
+yev_rt_udp_local_port:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    cmp x0, 0
+    b.lt .La64_w11_ulp_fail
+    mov x1, 16
+    str x1, [sp, 32]
+    add x1, sp, 16
+    add x2, sp, 32
+    bl getsockname
+    cbnz w0, .La64_w11_ulp_fail
+    ldrh w0, [sp, 16]
+    cmp w0, 2
+    b.ne .La64_w11_ulp_fail
+    ldrh w0, [sp, 18]
+    rev16 w0, w0
+    b .La64_w11_ulp_ret
+.La64_w11_ulp_fail:
+    mov x0, -1
+.La64_w11_ulp_ret:
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_udp_close
+yev_rt_udp_close:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_w11_ucl_fail
+    and x0, x19, 4095
+    adrp x1, yev_w11_udp_peers
+    add x1, x1, :lo12:yev_w11_udp_peers
+    add x0, x1, x0, lsl 4
+    ldr x1, [x0]
+    add x2, x19, 1
+    cmp x1, x2
+    b.ne .La64_w11_ucl_close
+    str xzr, [x0]
+.La64_w11_ucl_close:
+    mov x0, x19
+    bl close
+    cmp w0, 0
+    cset x0, eq
+    b .La64_w11_ucl_ret
+.La64_w11_ucl_fail:
+    mov x0, 0
+.La64_w11_ucl_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+# rename_file: x0 = &String old, x1 = &String new -> Bool.
+# rename(2): atomic replace within one filesystem.
+    .globl yev_rt_rename_file
+yev_rt_rename_file:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    ldr x0, [x0]
+    ldr x1, [x1]
+    bl rename
+    cmp w0, 0
+    cset x0, eq
+    ldp x29, x30, [sp], 16
+    ret
+
+# is_dir: x0 = &String path -> Bool (O_DIRECTORY probe; the
+# asm-generic O_DIRECTORY value is 16384, not x86-64's 65536).
+yev_w11_is_dir:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    ldr x0, [x0]
+    mov x1, 16384
+    bl open
+    cmp x0, 0
+    b.lt .La64_w11_id_no
+    bl close
+    mov x0, 1
+    b .La64_w11_id_ret
+.La64_w11_id_no:
+    mov x0, 0
+.La64_w11_id_ret:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+# fsync_path: x0 = &String path, x1 = open flags,
+# x2 = 1 to reject directories -> Bool.
+yev_w11_fsync_path:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    cbz x21, .La64_w11_fs_open
+    mov x0, x19
+    bl yev_w11_is_dir
+    cbnz x0, .La64_w11_fs_fail
+.La64_w11_fs_open:
+    ldr x0, [x19]
+    mov x1, x20
+    bl open
+    cmp x0, 0
+    b.lt .La64_w11_fs_fail
+    mov x19, x0
+    bl fsync
+    mov x20, x0
+    mov x0, x19
+    bl close
+    cbnz w20, .La64_w11_fs_fail
+    cbnz w0, .La64_w11_fs_fail
+    mov x0, 1
+    b .La64_w11_fs_ret
+.La64_w11_fs_fail:
+    mov x0, 0
+.La64_w11_fs_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_fsync_file
+yev_rt_fsync_file:
+    mov x1, 0
+    mov x2, 1
+    b yev_w11_fsync_path
+    .globl yev_rt_fsync_dir
+yev_rt_fsync_dir:
+    mov x1, 16384
+    mov x2, 0
+    b yev_w11_fsync_path
+
+# file_try_lock: x0 = &String path -> handle (fd) or -1.
+# Exclusive non-blocking flock on a file created if needed;
+# held until file_unlock or process exit. Directories are
+# refused.
+    .globl yev_rt_file_try_lock
+yev_rt_file_try_lock:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    bl yev_w11_is_dir
+    cbnz x0, .La64_w11_lk_fail
+    ldr x0, [x19]
+    mov x1, 66
+    mov x2, 420
+    bl open
+    cmp x0, 0
+    b.ge .La64_w11_lk_have
+    ldr x0, [x19]
+    mov x1, 0
+    bl open
+    cmp x0, 0
+    b.lt .La64_w11_lk_fail
+.La64_w11_lk_have:
+    mov x20, x0
+    mov x1, 6
+    bl flock
+    cbnz w0, .La64_w11_lk_close_fail
+    mov x0, x20
+    b .La64_w11_lk_ret
+.La64_w11_lk_close_fail:
+    mov x0, x20
+    bl close
+.La64_w11_lk_fail:
+    mov x0, -1
+.La64_w11_lk_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+# file_unlock: x0 = handle from file_try_lock -> Bool.
+    .globl yev_rt_file_unlock
+yev_rt_file_unlock:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    cmp x19, 0
+    b.lt .La64_w11_ul_fail
+    mov x1, 8
+    bl flock
+    mov x20, x0
+    mov x0, x19
+    bl close
+    cbnz w20, .La64_w11_ul_fail
+    cbnz w0, .La64_w11_ul_fail
+    mov x0, 1
+    b .La64_w11_ul_ret
+.La64_w11_ul_fail:
+    mov x0, 0
+.La64_w11_ul_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+
+    .section .rodata
+.La64_w11_empty: .asciz ""
+    .section .bss
+yev_w11_udp_peers: .zero 65536
+    .text

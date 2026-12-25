@@ -7,6 +7,10 @@ reproducible release path (mobile spec 13.1 / 13.4):
 
   yevc emit-asm-aarch64 / emit-asm   (YEV -> native, per ABI)
   NDK clang -shared                  (libyev.so per ABI)
+  javac + d8                         (toolchain Java shim dex:
+                                      accessibility provider,
+                                      warm intents, pickers —
+                                      the app stays pure YEV)
   aapt2 compile + link               (resources, manifest, icon)
   zipalign + apksigner               (signed APK, verified)
   bundletool build-bundle/validate   (AAB for store channels,
@@ -145,6 +149,45 @@ def build_native_libs(td):
     return libs
 
 
+def build_dex(td):
+    """Compile the toolchain Java shim to classes.dex.
+
+    The shim (android/java/com/yev/tasks/) is embedder code,
+    not app code: TalkBack's AccessibilityNodeProvider,
+    onNewIntent and onActivityResult cannot be reached from
+    native code. Deterministic inputs: sorted sources, no
+    debug info, fixed d8 min-api."""
+    java_dir = os.path.join(ROOT, "android", "java")
+    sources = []
+    for dirpath, _dirs, files in os.walk(java_dir):
+        for name in sorted(files):
+            if name.endswith(".java"):
+                sources.append(os.path.join(dirpath, name))
+    if not sources:
+        print("error: no Java shim sources found", file=sys.stderr)
+        sys.exit(2)
+    javac = os.path.join(JDK, "bin", "javac")
+    if not os.path.exists(javac):
+        javac = shutil.which("javac") or "javac"
+    classes = os.path.join(td, "shim-classes")
+    os.makedirs(classes, exist_ok=True)
+    run([javac, "-encoding", "UTF-8", "-source", "8",
+         "-target", "8", "-g:none", "-cp", ANDROID_JAR,
+         "-d", classes] + sources)
+    class_files = []
+    for dirpath, _dirs, files in os.walk(classes):
+        for name in sorted(files):
+            if name.endswith(".class"):
+                class_files.append(os.path.join(dirpath, name))
+    dex_dir = os.path.join(td, "dex")
+    os.makedirs(dex_dir, exist_ok=True)
+    run([os.path.join(BUILD_TOOLS, "d8"), "--lib", ANDROID_JAR,
+         "--min-api", "21", "--output", dex_dir] + class_files)
+    dex = os.path.join(dex_dir, "classes.dex")
+    print(f"shim dex: {os.path.getsize(dex)} bytes")
+    return dex
+
+
 def compile_resources(td, proto=False):
     res_dir = os.path.join(APP_DIR, "res")
     flat = []
@@ -163,7 +206,7 @@ def compile_resources(td, proto=False):
             for n in sorted(os.listdir(compiled))]
 
 
-def link_apk(td, libs, version_code, version_name, proto=False):
+def link_apk(td, libs, dex, version_code, version_name, proto=False):
     with open(os.path.join(APP_DIR, "AndroidManifest.xml")) as f:
         manifest = f.read()
     manifest = re.sub(r'android:versionCode="[^"]*"',
@@ -189,6 +232,12 @@ def link_apk(td, libs, version_code, version_name, proto=False):
     if not proto:
         with zipfile.ZipFile(unsigned, "a",
                              zipfile.ZIP_DEFLATED) as z:
+            info = zipfile.ZipInfo("classes.dex",
+                                   date_time=FIXED_DATE)
+            info.external_attr = 0o644 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with open(dex, "rb") as f:
+                z.writestr(info, f.read())
             for abi in sorted(libs):
                 info = zipfile.ZipInfo(
                     f"lib/{abi}/libyev.so", date_time=FIXED_DATE)
@@ -199,7 +248,7 @@ def link_apk(td, libs, version_code, version_name, proto=False):
     return unsigned
 
 
-def build_aab(td, libs, version_code, version_name, keystore,
+def build_aab(td, libs, dex, version_code, version_name, keystore,
               out_path):
     """Assemble an Android App Bundle with bundletool."""
     bundletool = bundletool_cmd()
@@ -207,8 +256,8 @@ def build_aab(td, libs, version_code, version_name, keystore,
         print("note: bundletool not found; AAB skipped "
               "(set BUNDLETOOL_JAR)")
         return None
-    proto_apk = link_apk(td, libs, version_code, version_name,
-                         proto=True)
+    proto_apk = link_apk(td, libs, dex, version_code,
+                         version_name, proto=True)
     base = os.path.join(td, "bundle", "base")
     os.makedirs(os.path.join(base, "manifest"), exist_ok=True)
     with zipfile.ZipFile(proto_apk) as z:
@@ -229,6 +278,9 @@ def build_aab(td, libs, version_code, version_name, keystore,
         dest = os.path.join(base, "lib", abi, "libyev.so")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copyfile(lib, dest)
+    dex_dest = os.path.join(base, "dex", "classes.dex")
+    os.makedirs(os.path.dirname(dex_dest), exist_ok=True)
+    shutil.copyfile(dex, dex_dest)
     module_zip = os.path.join(td, "base.zip")
     with zipfile.ZipFile(module_zip, "w",
                          zipfile.ZIP_DEFLATED) as z:
@@ -280,7 +332,8 @@ def main():
     ensure_keystore(args.keystore)
     with tempfile.TemporaryDirectory() as td:
         libs = build_native_libs(td)
-        unsigned = link_apk(td, libs, args.version_code,
+        dex = build_dex(td)
+        unsigned = link_apk(td, libs, dex, args.version_code,
                             args.version_name)
         aligned = os.path.join(td, "aligned.apk")
         run([os.path.join(BUILD_TOOLS, "zipalign"),
@@ -299,7 +352,7 @@ def main():
         print(f"built APK: {apk} ({os.path.getsize(apk)} bytes)")
         print(f"sha256: {sha256(apk)}")
         if not args.no_aab:
-            build_aab(td, libs, args.version_code,
+            build_aab(td, libs, dex, args.version_code,
                       args.version_name, args.keystore,
                       os.path.join(args.out_dir, "yev-tasks.aab"))
     return 0

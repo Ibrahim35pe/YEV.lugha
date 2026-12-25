@@ -743,9 +743,9 @@ def main():
                  "match ch.recv() { Some(v) => println(v), "
                  "None => println(0), }; t.join(); "
                  "return 0; }", "1\n")
-        h.subset("float",
+        h.valid("float-wave11",
                  "fn main() -> Int { let x = 1.5; "
-                 "return 0; }", "Float")
+                 "println(x); return 0; }", "1.5\n")
         h.valid("type-alias-wave10",
                  "type X = Int; fn main() -> Int { "
                  "let x: X = 1; println(x); return 0; }",

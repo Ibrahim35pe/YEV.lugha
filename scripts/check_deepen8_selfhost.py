@@ -785,10 +785,10 @@ def main():
                  "match ch.recv() { Some(v) => println(v), "
                  "None => println(0) }; t.join(); return 0; }",
                  "1\n")
-        h.subset("float-async",
+        h.valid("float-async-wave11",
                  "async fn f() -> Float { return 1.5; } "
                  "fn main() -> Int { println(f().join()); "
-                 "return 0; }", "Float")
+                 "return 0; }", "1.5\n")
         h.valid("task-alias-wave10",
                  "type T = Task<Int>; "
                  "async fn f() -> Int { return 1; } "

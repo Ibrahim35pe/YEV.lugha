@@ -781,28 +781,30 @@ def main():
             " println(P { x: 1 } == P { x: 1 });"
             " return 0; }", "E102")
 
-        # ---- remaining subset limits, by name ----
-        h.subset("float",
+        # ---- wave 11: former subset limits now valid ----
+        h.valid("float-wave11",
             "fn main() -> Int {"
             " let x: Float = 1.5; println(x); return 0; }",
-            "Float")
-        h.subset_all("derive",
+            "1.5\n")
+        h.valid("derive-wave11",
             "@derive(Debug) struct S { x: Int }"
             " fn main() -> Int {"
-            " println(S { x: 1 }.debug()); return 0; }")
-        h.subset_all("macro",
+            " println(S { x: 1 }.debug()); return 0; }",
+            "S { x: 1 }\n")
+        h.valid("macro-wave11",
             "macro twice(x) => x + x;"
             " fn main() -> Int { println(twice!(21));"
-            " return 0; }")
-        h.subset_all("reflection",
+            " return 0; }", "42\n")
+        h.valid("reflection-wave11",
             "struct P { x: Int }"
             " fn main() -> Int {"
-            " println(field_count!(P)); return 0; }")
+            " println(field_count!(P)); return 0; }", "1\n")
         (Path(tmp) / "lib_meta.yev").write_text(
             "fn lib_value() -> Int { 1 }\n")
-        h.subset("import",
+        h.valid("import-wave11",
             "import \"lib_meta.yev\";"
-            " fn main() -> Int { return 0; }", "import")
+            " fn main() -> Int { println(lib_value());"
+            " return 0; }", "1\n")
 
         # ---- Stage 0 defects, not copied ----
         h.stage0_defect(
