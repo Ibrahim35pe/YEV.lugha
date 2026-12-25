@@ -765,12 +765,7 @@ fn main() -> Int {
 """, "contains"),
 ]
 
-SUBSET_ALL = [
-    ("async-fn", """
-async fn f() -> Int { return 1; }
-fn main() -> Int { return 0; }
-""", "async"),
-]
+SUBSET_ALL = []  # async-fn left the subset in wave 8 (check_deepen8_selfhost)
 
 CHECKER_GAP = [
     ("uninferable-empty-variant", """

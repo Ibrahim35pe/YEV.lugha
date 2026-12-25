@@ -282,21 +282,32 @@ def main():
         http_registry = os.path.join(td, "http-registry")
         server = subprocess.Popen(
             [STUDIO, "serve", "--host", "127.0.0.1", "--port", str(port),
-             "--registry", http_registry, "--token", "tok",
+             "--registry", http_registry, "--token", "spec-test-token",
              "--yevc", YEVC],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             base = f"http://127.0.0.1:{port}"
-            for _ in range(100):
+            last_exc = None
+            time.sleep(2)
+            for _ in range(300):
                 try:
-                    with urllib.request.urlopen(base + "/api/health",
-                                                timeout=2) as resp:
+                    health_req = urllib.request.Request(
+                        base + "/api/health",
+                        headers={"Authorization": "Bearer " + "spec-test-token"})
+                    # No-proxy opener: ambient http_proxy would strip
+                    # the Authorization header on loopback calls.
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({}))
+                    with opener.open(health_req, timeout=2) as resp:
                         if resp.status == 200:
                             break
-                except Exception:
+                except Exception as exc:
+                    last_exc = exc
                     time.sleep(0.1)
             else:
-                raise AssertionError("studio server did not start")
+                raise AssertionError(
+                    f"studio server did not start (poll={server.poll()}, "
+                    f"last={last_exc!r})")
 
             # Forged signature POST is refused by the registry.
             import base64 as b64
@@ -314,9 +325,9 @@ def main():
                 base + "/packages/mathx/2.0.0",
                 data=json.dumps(forged).encode(),
                 headers={"Content-Type": "application/json",
-                         "Authorization": "Bearer tok"})
+                         "Authorization": "Bearer spec-test-token"})
             try:
-                urllib.request.urlopen(req, timeout=10)
+                opener.open(req, timeout=10)
                 raise AssertionError("forged signature publish succeeded")
             except urllib.error.HTTPError as e:
                 assert e.code == 400, e.code
@@ -325,7 +336,7 @@ def main():
             write(os.path.join(lib, "yev.toml"),
                   '[package]\nname = "mathx"\nversion = "2.0.0"\n'
                   'entry = "src/lib.yev"\nlicense = "MIT"\n\n[dependencies]\n')
-            out = run([STUDIO, "publish", lib, base, "--token", "tok",
+            out = run([STUDIO, "publish", lib, base, "--token", "spec-test-token",
                        "--yevc", YEVC, "--sign-key", key]).stdout
             assert "signed by SHA256:" in out, out
 

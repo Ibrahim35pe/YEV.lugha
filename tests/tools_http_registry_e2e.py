@@ -51,9 +51,12 @@ def run(cmd, env=None, expect=0):
 def http_json(url, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}
+        url, data=data,
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {TOKEN}"},
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=10) as resp:
         return resp.status, json.loads(resp.read().decode())
 
 

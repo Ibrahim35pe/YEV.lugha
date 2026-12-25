@@ -2,7 +2,7 @@
 //!
 //! One process serves both:
 //! - `/` — the Studio web IDE (edit / check / format / run via yevc)
-//! - `/api/health|check|format|run` — Studio JSON API
+//! - `/api/health|check|format|build|test|run` — Studio JSON API
 //! - `/packages/...` — package registry API (when a registry
 //!   directory is configured), consumed by `yevc` itself when
 //!   `YEV_REGISTRY=http://...` and by `yev-studio publish`.
@@ -41,7 +41,10 @@ pub struct App {
 impl App {
     pub fn new(config: Config) -> App {
         App {
-            studio: Studio { yevc: config.yevc },
+            studio: Studio {
+                yevc: config.yevc,
+                token: config.token.clone(),
+            },
             registry: config.registry_dir.map(|dir| Registry {
                 dir,
                 token: config.token,

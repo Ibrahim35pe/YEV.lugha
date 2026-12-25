@@ -12,8 +12,9 @@
 // verify method, path, freshness and body. An API key, when set,
 // is sent as X-Api-Key.
 //
-// Honest limits: plain HTTP only -- there is no TLS in the
-// runtime, so https:// URLs are rejected explicitly rather than
+// Honest limits: plain HTTP only -- this client does not
+// speak TLS (std/tls.yev does, separately), so https:// URLs
+// are rejected explicitly rather than
 // silently downgraded; do not send secrets over untrusted
 // networks. There is also no socket timeout builtin, so a peer
 // that accepts and then never answers can block a request; the
@@ -85,87 +86,185 @@ fn cloud_configure(client: &mut CloudClient, api_key: &String,
 }
 
 // ---------- URL parsing ----------
+fn cloud_lower_ascii(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 { b = b + 32; }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+fn cloud_url_error(tls: Bool, message: &String) -> CloudUrl {
+    return CloudUrl {
+        ok: false, host: "", port: 0, path: "", tls: tls,
+        error: cloud_copy(message)
+    };
+}
+// Parse an http/https URL. Scheme is case-insensitive (RFC 3986
+// 3.1); the fragment is client-side only and is stripped, never
+// sent; userinfo is refused (credentials belong in headers, not
+// URLs that get logged); the authority must be a hostname, IPv4
+// or [IPv6] literal -- spaces/control/non-ASCII are refused
+// instead of being sent raw in the Host header. IPv6 hosts are
+// returned WITHOUT brackets (the form tcp_connect wants);
+// cloud_build_request re-brackets them for the Host header.
 fn cloud_parse_url(url: &String) -> CloudUrl {
     var rest = "";
     var tls = false;
     var default_port = 80;
-    if url.starts_with(&"http://") {
+    let lower = cloud_lower_ascii(url);
+    if lower.starts_with(&"http://") {
         rest = url.slice(7, url.len());
-    } else if url.starts_with(&"https://") {
+    } else if lower.starts_with(&"https://") {
         rest = url.slice(8, url.len());
         tls = true;
         default_port = 443;
     } else {
-        return CloudUrl {
-            ok: false, host: "", port: 0, path: "", tls: false,
-            error: "url must start with http:// or https://"
-        };
+        return cloud_url_error(false,
+            &"url must start with http:// or https://");
     }
     var authority_end = 0;
-    while authority_end < rest.len() && rest.byte_at(authority_end) != 47 {
+    while authority_end < rest.len()
+        && rest.byte_at(authority_end) != 47
+        && rest.byte_at(authority_end) != 63
+        && rest.byte_at(authority_end) != 35 {
         authority_end = authority_end + 1;
     }
     let authority = rest.slice(0, authority_end);
     var path = "/";
-    if authority_end < rest.len() {
+    if authority_end < rest.len()
+        && rest.byte_at(authority_end) == 47 {
         path = rest.slice(authority_end, rest.len());
+    } else if authority_end < rest.len()
+        && rest.byte_at(authority_end) == 63 {
+        path = "/" + rest.slice(authority_end, rest.len());
+    }
+    var hash = 0;
+    while hash < path.len() && path.byte_at(hash) != 35 {
+        hash = hash + 1;
+    }
+    if hash < path.len() {
+        path = path.slice(0, hash);
+        if path.len() == 0 { path = "/"; }
     }
     if authority.len() == 0 {
-        return CloudUrl {
-            ok: false, host: "", port: 0, path: "", tls: tls,
-            error: "url has no host"
-        };
+        return cloud_url_error(tls, &"url has no host");
     }
-    var colon = 0 - 1;
-    var i = 0;
-    while i < authority.len() {
-        if authority.byte_at(i) == 58 {
-            colon = i;
+    var ai = 0;
+    while ai < authority.len() {
+        let b = authority.byte_at(ai);
+        if b == 64 {
+            return cloud_url_error(tls,
+                &"url userinfo is not allowed");
         }
-        i = i + 1;
+        if b <= 32 || b >= 127 {
+            return cloud_url_error(tls,
+                &"url authority has invalid characters");
+        }
+        ai = ai + 1;
     }
-    var host = cloud_copy(&authority);
+    var host = "";
     var port = default_port;
-    if colon >= 0 {
-        host = authority.slice(0, colon);
-        let port_text = authority.slice(colon + 1, authority.len());
+    var port_text = "";
+    if authority.byte_at(0) == 91 {
+        var close = 0 - 1;
+        var i = 1;
+        while i < authority.len() {
+            if authority.byte_at(i) == 93 { close = i; break; }
+            i = i + 1;
+        }
+        if close <= 1 {
+            return cloud_url_error(tls, &"url has a bad IPv6 host");
+        }
+        host = authority.slice(1, close);
+        var hi = 0;
+        var has_colon = false;
+        while hi < host.len() {
+            let b = host.byte_at(hi);
+            if b == 58 { has_colon = true; }
+            let ok = (b >= 48 && b <= 57)
+                || (b >= 97 && b <= 102)
+                || (b >= 65 && b <= 70) || b == 58 || b == 46;
+            if !ok {
+                return cloud_url_error(tls,
+                    &"url has a bad IPv6 host");
+            }
+            hi = hi + 1;
+        }
+        if !has_colon {
+            return cloud_url_error(tls, &"url has a bad IPv6 host");
+        }
+        if close + 1 < authority.len() {
+            if authority.byte_at(close + 1) != 58 {
+                return cloud_url_error(tls,
+                    &"url authority is malformed");
+            }
+            port_text = authority.slice(close + 2,
+                                        authority.len());
+        }
+    } else {
+        var colon = 0 - 1;
+        var i = 0;
+        while i < authority.len() {
+            if authority.byte_at(i) == 58 {
+                if colon >= 0 {
+                    return cloud_url_error(tls,
+                        &"url authority is malformed");
+                }
+                colon = i;
+            }
+            i = i + 1;
+        }
+        host = cloud_copy(&authority);
+        if colon >= 0 {
+            host = authority.slice(0, colon);
+            port_text = authority.slice(colon + 1,
+                                        authority.len());
+        }
+        var hi = 0;
+        while hi < host.len() {
+            let b = host.byte_at(hi);
+            let ok = (b >= 48 && b <= 57)
+                || (b >= 97 && b <= 122)
+                || (b >= 65 && b <= 90)
+                || b == 45 || b == 46 || b == 95;
+            if !ok {
+                return cloud_url_error(tls,
+                    &"url host has invalid characters");
+            }
+            hi = hi + 1;
+        }
+    }
+    if port_text.len() > 0 || (authority.len() > 0
+        && authority.byte_at(authority.len() - 1) == 58) {
         if port_text.len() == 0 {
-            return CloudUrl {
-                ok: false, host: "", port: 0, path: "", tls: tls,
-                error: "url has an empty port"
-            };
+            return cloud_url_error(tls, &"url has an empty port");
         }
         port = 0;
-        i = 0;
+        var i = 0;
         while i < port_text.len() {
             let b = port_text.byte_at(i);
             if b < 48 || b > 57 {
-                return CloudUrl {
-                    ok: false, host: "", port: 0, path: "", tls: tls,
-                    error: "url port is not a number"
-                };
+                return cloud_url_error(tls,
+                    &"url port is not a number");
             }
             port = port * 10 + (b - 48);
             if port > 65535 {
-                return CloudUrl {
-                    ok: false, host: "", port: 0, path: "", tls: tls,
-                    error: "url port out of range"
-                };
+                return cloud_url_error(tls,
+                    &"url port out of range");
             }
             i = i + 1;
         }
         if port == 0 {
-            return CloudUrl {
-                ok: false, host: "", port: 0, path: "", tls: tls,
-                error: "url port out of range"
-            };
+            return cloud_url_error(tls,
+                &"url port out of range");
         }
     }
     if host.len() == 0 {
-        return CloudUrl {
-            ok: false, host: "", port: 0, path: "", tls: tls,
-            error: "url has no host"
-        };
+        return cloud_url_error(tls, &"url has no host");
     }
     return CloudUrl {
         ok: true, host: host, port: port, path: path, tls: tls,
@@ -185,7 +284,7 @@ fn cloud_client_from_url(url: &String) -> CloudClientResult {
     if parsed.tls {
         return CloudClientResult {
             ok: false, client: cloud_client_new(&"", 0),
-            error: "https is not supported (no TLS in the runtime)"
+            error: "https is not supported by the cloud client"
         };
     }
     var client = cloud_client_new(&parsed.host, parsed.port);
@@ -302,7 +401,8 @@ fn cloud_method_valid(method: &String) -> Bool {
 // Retryable: no response at all (status 0), 429, or 5xx. Other
 // 4xx are the caller's fault and are returned immediately.
 fn cloud_should_retry(status: Int) -> Bool {
-    return status == 0 || status == 429 || status >= 500;
+    return status == 0 || status == 429
+        || (status >= 500 && status <= 599);
 }
 fn cloud_full_path(client: &CloudClient, path: &String) -> String {
     if client.base_path.len() == 0 {
@@ -321,7 +421,11 @@ fn cloud_build_request(client: &CloudClient, method: &String,
     out += " ";
     out += path;
     out += " HTTP/1.1\r\nHost: ";
-    out += &client.host;
+    if client.host.contains(&":") {
+        out += "[" + &client.host + "]";
+    } else {
+        out += &client.host;
+    }
     out += ":";
     out += to_string(client.port);
     out += "\r\nConnection: close\r\n";
@@ -350,6 +454,9 @@ fn cloud_build_request(client: &CloudClient, method: &String,
 }
 // Status code from a response's first line; 0 when malformed.
 fn cloud_response_status(raw: &String) -> Int {
+    if !raw.starts_with(&"HTTP/") {
+        return 0;
+    }
     var i = 0;
     while i < raw.len() && raw.byte_at(i) != 32
         && raw.byte_at(i) != 10 {
@@ -410,7 +517,9 @@ fn cloud_decode_chunked(raw: &String) -> CloudChunked {
             let v = cloud_hex_value(raw.byte_at(j));
             if v < 0 {
                 bad = true;
-            } else {
+            } else if !bad {
+                // Stop accumulating once over the cap: a long
+                // hex size must be rejected, not overflow.
                 size = size * 16 + v;
                 digits = digits + 1;
                 if size > 16777216 {
@@ -652,7 +761,10 @@ fn cloud_backoff_ms(base_ms: Int, cap_ms: Int, attempt: Int) -> Int {
     }
     if delay > cap_ms { delay = cap_ms; }
     let jitter_span = base_ms / 4 + 1;
-    let jitter = (attempt * 2654435761 + 97) % jitter_span;
+    // attempt is caller-controlled; reduce it before the
+    // multiply so a huge attempt cannot overflow-panic.
+    let jitter = ((attempt % 100000) * 2654435761 + 97)
+        % jitter_span;
     var total = delay + jitter;
     if total > cap_ms + base_ms / 4 {
         total = cap_ms + base_ms / 4;
@@ -664,7 +776,8 @@ fn cloud_backoff_ms(base_ms: Int, cap_ms: Int, attempt: Int) -> Int {
 fn cloud_part_count(total_bytes: Int, part_bytes: Int) -> Int {
     if part_bytes <= 0 || total_bytes < 0 { return 0 - 1; }
     if total_bytes == 0 { return 0; }
-    return (total_bytes + part_bytes - 1) / part_bytes;
+    return total_bytes / part_bytes
+        + if total_bytes % part_bytes > 0 { 1 } else { 0 };
 }
 // Byte length of part `index` (0-based); last part may be short.
 // -1 when index is outside the plan.
@@ -672,6 +785,8 @@ fn cloud_part_size(total_bytes: Int, part_bytes: Int,
                    index: Int) -> Int {
     let count = cloud_part_count(total_bytes, part_bytes);
     if count < 0 || index < 0 || index >= count { return 0 - 1; }
+    // index < count implies index*part_bytes <= total_bytes,
+    // except when part_bytes > total_bytes (count 1, index 0).
     let start = index * part_bytes;
     var size = total_bytes - start;
     if size > part_bytes { size = part_bytes; }
@@ -712,4 +827,716 @@ fn cloud_presign_valid(expires_at_s: Int, now_s: Int,
                        margin_s: Int) -> Bool {
     if margin_s < 0 { return false; }
     return expires_at_s - now_s > margin_s;
+}
+
+// ---- deepen8: custom headers, response headers, redirects,
+// ---- Retry-After, query building/parsing, JSON field access,
+// ---- Link pagination, signature freshness ----
+// The original cloud_request stays exactly as it was; this layer
+// is what a real cloud client needs around it. Redirects are
+// same-host only: silently following a redirect to another host
+// would leak the API key/signature headers to it.
+
+
+fn cloud_index_of_from(haystack: &String, needle: &String,
+                       from: Int) -> Int {
+    if needle.len() == 0 { return from; }
+    var i = from;
+    if i < 0 { i = 0; }
+    while i + needle.len() <= haystack.len() {
+        if haystack.slice(i, i + needle.len()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+struct CloudHeader {
+    name: String,
+    value: String
+}
+struct CloudFullResponse {
+    ok: Bool,
+    status: Int,
+    body: String,
+    error: String,
+    attempts: Int,
+    redirects: Int,
+    final_path: String,
+    header_names: List<String>,
+    header_values: List<String>
+}
+fn cloud_header(name: &String, value: &String) -> CloudHeader {
+    return CloudHeader {
+        name: cloud_copy(name), value: cloud_copy(value)
+    };
+}
+// Case-insensitive header lookup in a full response; "" absent.
+fn cloud_full_header(response: &CloudFullResponse,
+                     name: &String) -> String {
+    var i = 0;
+    while i < response.header_names.len() {
+        if http_ascii_ieq(&response.header_names[i], name) {
+            return cloud_copy(&response.header_values[i]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn cloud_header_name_valid(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 128 { return false; }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 45 || b == 95;
+        if !ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+// Headers the client owns; letting callers override them breaks
+// framing (Content-Length) or leaks/forges signing material.
+fn cloud_header_reserved(name: &String) -> Bool {
+    return http_ascii_ieq(name, &"host")
+        || http_ascii_ieq(name, &"content-length")
+        || http_ascii_ieq(name, &"connection")
+        || http_ascii_ieq(name, &"x-yev-signature")
+        || http_ascii_ieq(name, &"x-yev-timestamp");
+}
+fn cloud_headers_valid(headers: &List<CloudHeader>) -> Bool {
+    var i = 0;
+    while i < headers.len() {
+        if !cloud_header_name_valid(&headers[i].name)
+            || cloud_header_reserved(&headers[i].name)
+            || (headers[i].value.len() > 0
+                && !cloud_header_safe(&headers[i].value)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Parse the header block of a raw response into parallel lists.
+fn cloud_parse_headers(raw: &String,
+                       names: &mut List<String>,
+                       values: &mut List<String>) -> Unit {
+    var i = 0;
+    while i < raw.len() && raw.byte_at(i) != 10 { i = i + 1; }
+    i = i + 1;
+    while i < raw.len() {
+        var line_end = i;
+        while line_end < raw.len() && raw.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var end = line_end;
+        if end > i && raw.byte_at(end - 1) == 13 { end = end - 1; }
+        if end == i { return; }
+        let line = raw.slice(i, end);
+        var colon = 0 - 1;
+        var j = 0;
+        while j < line.len() {
+            if line.byte_at(j) == 58 { colon = j; break; }
+            j = j + 1;
+        }
+        if colon > 0 {
+            names.push(line.slice(0, colon));
+            var vstart = colon + 1;
+            while vstart < line.len()
+                && (line.byte_at(vstart) == 32
+                    || line.byte_at(vstart) == 9) {
+                vstart = vstart + 1;
+            }
+            values.push(line.slice(vstart, line.len()));
+        }
+        i = line_end + 1;
+    }
+}
+// Retry-After in its seconds form, as ms capped at 60000.
+// -1 when absent/invalid (the HTTP-date form is not parsed;
+// callers fall back to backoff, which is always safe).
+fn cloud_retry_after_ms(value: &String) -> Int {
+    if value.len() == 0 || value.len() > 10 { return 0 - 1; }
+    var seconds = 0;
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b < 48 || b > 57 { return 0 - 1; }
+        seconds = seconds * 10 + (b - 48);
+        i = i + 1;
+    }
+    if seconds > 60 { seconds = 60; }
+    return seconds * 1000;
+}
+fn cloud_status_is_success(status: Int) -> Bool {
+    return status >= 200 && status <= 299;
+}
+fn cloud_status_is_redirect(status: Int) -> Bool {
+    return status == 301 || status == 302 || status == 303
+        || status == 307 || status == 308;
+}
+fn cloud_status_is_client_error(status: Int) -> Bool {
+    return status >= 400 && status <= 499;
+}
+fn cloud_status_is_server_error(status: Int) -> Bool {
+    return status >= 500 && status <= 599;
+}
+
+struct CloudAttemptEx {
+    status: Int,
+    body: String,
+    error: String,
+    header_names: List<String>,
+    header_values: List<String>
+}
+fn cloud_copy_strings(list: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < list.len() {
+        out.push(cloud_copy(&list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn cloud_full_make(ok: Bool, status: Int, body: &String,
+                   error: &String, attempts: Int,
+                   redirects: Int, final_path: &String,
+                   names: &List<String>,
+                   values: &List<String>) -> CloudFullResponse {
+    return CloudFullResponse {
+        ok: ok, status: status, body: cloud_copy(body),
+        error: cloud_copy(error), attempts: attempts,
+        redirects: redirects, final_path: cloud_copy(final_path),
+        header_names: cloud_copy_strings(names),
+        header_values: cloud_copy_strings(values)
+    };
+}
+fn cloud_attempt_ex(client: &CloudClient, method: &String,
+                    path: &String, body: &String,
+                    headers: &List<CloudHeader>,
+                    content_type: &String) -> CloudAttemptEx {
+    let fd: Int = tcp_connect(&client.host, client.port);
+    if fd < 0 {
+        return CloudAttemptEx {
+            status: 0, body: "", error: "connect failed",
+            header_names: [], header_values: []
+        };
+    }
+    var request = cloud_build_request(client, method, path, body,
+                                      time_ms());
+    // Insert caller headers + content type before the blank
+    // line: rebuild by splitting at the header terminator.
+    if headers.len() > 0 || content_type.len() > 0 {
+        let header_end = http_header_end(&request);
+        var extra = "";
+        var i = 0;
+        while i < headers.len() {
+            extra += &headers[i].name;
+            extra += ": ";
+            extra += &headers[i].value;
+            extra += "\r\n";
+            i = i + 1;
+        }
+        if content_type.len() > 0 {
+            extra += "Content-Type: ";
+            extra += content_type;
+            extra += "\r\n";
+        }
+        // cloud_build_request already emitted an octet-stream
+        // Content-Type when a body exists; a caller content
+        // type replaces it (duplicate CT headers are ambiguous).
+        var head = request.slice(0, header_end - 2);
+        if content_type.len() > 0 {
+            let marker = "Content-Type: application/octet-stream\r\n";
+            let at = cloud_index_of_from(&head, &marker, 0);
+            if at >= 0 {
+                head = head.slice(0, at)
+                    + head.slice(at + marker.len(), head.len());
+            }
+        }
+        request = head + extra + "\r\n"
+            + request.slice(header_end, request.len());
+    }
+    if !tcp_send(fd, &request) {
+        tcp_close(fd);
+        return CloudAttemptEx {
+            status: 0, body: "", error: "send failed",
+            header_names: [], header_values: []
+        };
+    }
+    var chunks: List<String> = [];
+    var raw = "";
+    var done = false;
+    while !done {
+        let chunk: String = tcp_recv(fd);
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            chunks.push(chunk);
+            raw = http_join_chunks(&chunks);
+            if raw.len() > 33554432
+                || cloud_response_complete(&raw) {
+                done = true;
+            }
+        }
+    }
+    tcp_close(fd);
+    if raw.len() == 0 {
+        return CloudAttemptEx {
+            status: 0, body: "", error: "empty response",
+            header_names: [], header_values: []
+        };
+    }
+    let status = cloud_response_status(&raw);
+    if status == 0 {
+        return CloudAttemptEx {
+            status: 0, body: "", error: "malformed response",
+            header_names: [], header_values: []
+        };
+    }
+    var names: List<String> = [];
+    var values: List<String> = [];
+    cloud_parse_headers(&raw, &mut names, &mut values);
+    return CloudAttemptEx {
+        status: status, body: cloud_response_body(&raw),
+        error: "", header_names: names, header_values: values
+    };
+}
+// Resolve a redirect Location against this client. Returns the
+// path to request next, or "" to refuse: cross-host, https,
+// scheme-relative and non-path locations are all refused so
+// credentials never leave the configured host.
+fn cloud_redirect_path(client: &CloudClient,
+                       location: &String) -> String {
+    if location.starts_with(&"/")
+        && !location.starts_with(&"//") {
+        var hash = 0;
+        while hash < location.len()
+            && location.byte_at(hash) != 35 {
+            hash = hash + 1;
+        }
+        let path = location.slice(0, hash);
+        if path.len() > 0 && cloud_header_safe(&path) {
+            return path;
+        }
+        return "";
+    }
+    let parsed = cloud_parse_url(location);
+    if !parsed.ok || parsed.tls { return ""; }
+    if cloud_lower_ascii(&parsed.host)
+        != cloud_lower_ascii(&client.host)
+        || parsed.port != client.port {
+        return "";
+    }
+    if !cloud_header_safe(&parsed.path) { return ""; }
+    return cloud_copy(&parsed.path);
+}
+// Full request: custom headers, explicit content type, response
+// headers, Retry-After honoured (capped at 5s of actual sleep),
+// and same-host redirects followed up to max_redirects (0..10).
+// 301/302 turn POST into GET, 303 turns any method except HEAD
+// into GET (RFC 9110 15.4), 307/308 preserve method and body.
+fn cloud_request_full(client: &mut CloudClient, method: &String,
+                      path: &String, body: &String,
+                      headers: &List<CloudHeader>,
+                      content_type: &String,
+                      max_redirects: Int) -> CloudFullResponse {
+    let no_names: List<String> = [];
+    let no_values: List<String> = [];
+    if !cloud_method_valid(method) {
+        return cloud_full_make(false, 0, &"", &"invalid method",
+                               0, 0, path, &no_names, &no_values);
+    }
+    if path.len() == 0 || !path.starts_with(&"/")
+        || !cloud_header_safe(path) {
+        return cloud_full_make(false, 0, &"", &"invalid path",
+                               0, 0, path, &no_names, &no_values);
+    }
+    if client.host.len() == 0 || client.port < 1
+        || client.port > 65535 {
+        return cloud_full_make(false, 0, &"",
+                               &"invalid host or port",
+                               0, 0, path, &no_names, &no_values);
+    }
+    if !cloud_headers_valid(headers) {
+        return cloud_full_make(false, 0, &"",
+                               &"invalid or reserved header",
+                               0, 0, path, &no_names, &no_values);
+    }
+    if content_type.len() > 0
+        && !cloud_header_safe(content_type) {
+        return cloud_full_make(false, 0, &"",
+                               &"invalid content type",
+                               0, 0, path, &no_names, &no_values);
+    }
+    var redirect_cap = max_redirects;
+    if redirect_cap < 0 { redirect_cap = 0; }
+    if redirect_cap > 10 { redirect_cap = 10; }
+    client.requests = client.requests + 1;
+    var cur_method = cloud_copy(method);
+    var cur_path = cloud_full_path(client, path);
+    var cur_body = cloud_copy(body);
+    var attempts = 0;
+    var redirects = 0;
+    loop {
+        var attempt = 0;
+        var hop: CloudAttemptEx = cloud_attempt_ex(
+            client, &cur_method, &cur_path, &cur_body, headers,
+            content_type);
+        attempts = attempts + 1;
+        while cloud_should_retry(hop.status)
+            && attempt < client.max_retries {
+            client.retries = client.retries + 1;
+            var wait = cloud_backoff_ms(client.backoff_ms, 5000,
+                                        attempt);
+            var hi = 0;
+            while hi < hop.header_names.len() {
+                if http_ascii_ieq(&hop.header_names[hi],
+                                  &"Retry-After") {
+                    let ra = cloud_retry_after_ms(
+                        &hop.header_values[hi]);
+                    if ra > wait { wait = ra; }
+                }
+                hi = hi + 1;
+            }
+            if wait > 5000 { wait = 5000; }
+            if wait > 0 { sleep_ms(wait); }
+            attempt = attempt + 1;
+            hop = cloud_attempt_ex(client, &cur_method, &cur_path,
+                                   &cur_body, headers,
+                                   content_type);
+            attempts = attempts + 1;
+        }
+        let ok = cloud_status_is_success(hop.status);
+        if !cloud_status_is_redirect(hop.status)
+            || redirects >= redirect_cap {
+            return cloud_full_make(ok, hop.status, &hop.body,
+                                   &hop.error, attempts,
+                                   redirects, &cur_path,
+                                   &hop.header_names,
+                                   &hop.header_values);
+        }
+        var location = "";
+        var li = 0;
+        while li < hop.header_names.len() {
+            if http_ascii_ieq(&hop.header_names[li],
+                              &"Location") {
+                location = cloud_copy(&hop.header_values[li]);
+            }
+            li = li + 1;
+        }
+        if location.len() == 0 {
+            return cloud_full_make(ok, hop.status, &hop.body,
+                                   &hop.error, attempts,
+                                   redirects, &cur_path,
+                                   &hop.header_names,
+                                   &hop.header_values);
+        }
+        let next_path = cloud_redirect_path(client, &location);
+        if next_path.len() == 0 {
+            return cloud_full_make(
+                false, hop.status, &hop.body,
+                &"redirect refused (cross-host or invalid Location)",
+                attempts, redirects, &cur_path,
+                &hop.header_names, &hop.header_values);
+        }
+        if hop.status == 303 && cur_method != "HEAD" {
+            cur_method = "GET";
+            cur_body = "";
+        } else if (hop.status == 301 || hop.status == 302)
+            && cur_method == "POST" {
+            cur_method = "GET";
+            cur_body = "";
+        }
+        cur_path = next_path;
+        redirects = redirects + 1;
+    }
+    return cloud_full_make(false, 0, &"", &"unreachable",
+                           attempts, redirects, &cur_path,
+                           &no_names, &no_values);
+}
+// POST a JSON body with the right Content-Type.
+fn cloud_post_json(client: &mut CloudClient, path: &String,
+                   body: &String) -> CloudFullResponse {
+    let no_headers: List<CloudHeader> = [];
+    return cloud_request_full(client, &"POST", path, body,
+                              &no_headers, &"application/json", 5);
+}
+
+// ---------- query strings ----------
+fn cloud_url_encode(s: &String) -> String {
+    return http_url_encode(s);
+}
+// path + "?" + encoded pairs. Returns "" when the lists differ
+// in length or a name is empty -- a malformed query is a caller
+// bug, not something to send.
+fn cloud_with_query(path: &String, names: &List<String>,
+                    values: &List<String>) -> String {
+    if names.len() != values.len() { return ""; }
+    if names.len() == 0 { return cloud_copy(path); }
+    var out = cloud_copy(path);
+    out += if path.contains(&"?") { "&" } else { "?" };
+    var i = 0;
+    while i < names.len() {
+        if names[i].len() == 0 { return ""; }
+        if i > 0 { out += "&"; }
+        out += http_url_encode(&names[i]);
+        out += "=";
+        out += http_url_encode(&values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+struct CloudQuery {
+    names: List<String>,
+    values: List<String>
+}
+// Parse a query string (with or without leading '?'), decoding
+// percent-escapes and '+' as space (form convention).
+fn cloud_parse_query(query: &String) -> CloudQuery {
+    var text = cloud_copy(query);
+    if text.starts_with(&"?") {
+        text = text.slice(1, text.len());
+    }
+    var names: List<String> = [];
+    var values: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 38 {
+            if i > start {
+                let pair = text.slice(start, i);
+                var eq = 0 - 1;
+                var j = 0;
+                while j < pair.len() {
+                    if pair.byte_at(j) == 61 { eq = j; break; }
+                    j = j + 1;
+                }
+                if eq < 0 {
+                    names.push(http_url_decode(&pair, true));
+                    values.push("");
+                } else {
+                    names.push(http_url_decode(
+                        &pair.slice(0, eq), true));
+                    values.push(http_url_decode(
+                        &pair.slice(eq + 1, pair.len()), true));
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return CloudQuery { names: names, values: values };
+}
+fn cloud_query_get(query: &CloudQuery, name: &String) -> String {
+    var i = 0;
+    while i < query.names.len() {
+        if query.names[i] == name {
+            return cloud_copy(&query.values[i]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------- Link header pagination (RFC 8288) ----------
+// The rel="next" target of a Link header, or "" when there is
+// no next page. Handles multiple comma-separated links.
+fn cloud_link_next(link_header: &String) -> String {
+    var start = 0;
+    var i = 0;
+    while i <= link_header.len() {
+        if i == link_header.len()
+            || link_header.byte_at(i) == 44 {
+            let part = link_header.slice(start, i);
+            if part.contains(&"rel=\"next\"")
+                || part.contains(&"rel=next") {
+                var lt = 0 - 1;
+                var gt = 0 - 1;
+                var j = 0;
+                while j < part.len() {
+                    if part.byte_at(j) == 60 && lt < 0 { lt = j; }
+                    if part.byte_at(j) == 62 { gt = j; break; }
+                    j = j + 1;
+                }
+                if lt >= 0 && gt > lt + 1 {
+                    return part.slice(lt + 1, gt);
+                }
+                return "";
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------- JSON field access (flat objects) ----------
+// Escape a string for inclusion in a JSON string literal.
+fn cloud_json_escape(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 { out += "\\\""; }
+        else if b == 92 { out += "\\\\"; }
+        else if b == 10 { out += "\\n"; }
+        else if b == 13 { out += "\\r"; }
+        else if b == 9 { out += "\\t"; }
+        else if b < 32 {
+            let digits = "0123456789abcdef";
+            out += "\\u00";
+            out += digits.slice(b / 16, b / 16 + 1);
+            out += digits.slice(b % 16, b % 16 + 1);
+        } else {
+            out += byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Index just past `"key" :` in a flat JSON object, or -1. The
+// key match is exact (quoted), so "id" never matches "user_id".
+fn cloud_json_value_at(body: &String, key: &String) -> Int {
+    let needle = "\"" + key + "\"";
+    var from = 0;
+    loop {
+        let at = cloud_index_of_from(body, &needle, from);
+        if at < 0 { return 0 - 1; }
+        var i = at + needle.len();
+        while i < body.len()
+            && (body.byte_at(i) == 32 || body.byte_at(i) == 9
+                || body.byte_at(i) == 10
+                || body.byte_at(i) == 13) {
+            i = i + 1;
+        }
+        if i < body.len() && body.byte_at(i) == 58 {
+            i = i + 1;
+            while i < body.len()
+                && (body.byte_at(i) == 32
+                    || body.byte_at(i) == 9
+                    || body.byte_at(i) == 10
+                    || body.byte_at(i) == 13) {
+                i = i + 1;
+            }
+            return i;
+        }
+        from = at + 1;
+    }
+    return 0 - 1;
+}
+struct CloudJsonString {
+    found: Bool,
+    value: String
+}
+// String field of a flat JSON object, escapes decoded
+// (\" \\ \/ \b \f \n \r \t and \uXXXX for BMP code points,
+// encoded back to UTF-8; surrogate pairs are not combined).
+fn cloud_json_string_field(body: &String,
+                           key: &String) -> CloudJsonString {
+    let at = cloud_json_value_at(body, key);
+    if at < 0 || at >= body.len() || body.byte_at(at) != 34 {
+        return CloudJsonString { found: false, value: "" };
+    }
+    var out = "";
+    var i = at + 1;
+    while i < body.len() {
+        let b = body.byte_at(i);
+        if b == 34 {
+            return CloudJsonString { found: true, value: out };
+        }
+        if b == 92 && i + 1 < body.len() {
+            let e = body.byte_at(i + 1);
+            if e == 110 { out += "\n"; i = i + 2; }
+            else if e == 114 { out += "\r"; i = i + 2; }
+            else if e == 116 { out += "\t"; i = i + 2; }
+            else if e == 98 { out += byte_string(8); i = i + 2; }
+            else if e == 102 { out += byte_string(12); i = i + 2; }
+            else if e == 117 && i + 5 < body.len() {
+                var code = 0;
+                var ok = true;
+                var k = 0;
+                while k < 4 {
+                    let v = cloud_hex_value(
+                        body.byte_at(i + 2 + k));
+                    if v < 0 { ok = false; }
+                    else { code = code * 16 + v; }
+                    k = k + 1;
+                }
+                if !ok {
+                    return CloudJsonString {
+                        found: false, value: ""
+                    };
+                }
+                if code < 128 {
+                    out += byte_string(code);
+                } else if code < 2048 {
+                    out += byte_string(192 + code / 64);
+                    out += byte_string(128 + code % 64);
+                } else {
+                    out += byte_string(224 + code / 4096);
+                    out += byte_string(128 + (code / 64) % 64);
+                    out += byte_string(128 + code % 64);
+                }
+                i = i + 6;
+            } else {
+                out += byte_string(e);
+                i = i + 2;
+            }
+        } else {
+            out += byte_string(b);
+            i = i + 1;
+        }
+    }
+    return CloudJsonString { found: false, value: "" };
+}
+struct CloudJsonInt {
+    found: Bool,
+    value: Int
+}
+fn cloud_json_int_field(body: &String,
+                        key: &String) -> CloudJsonInt {
+    var at = cloud_json_value_at(body, key);
+    if at < 0 || at >= body.len() {
+        return CloudJsonInt { found: false, value: 0 };
+    }
+    var sign = 1;
+    if body.byte_at(at) == 45 {
+        sign = 0 - 1;
+        at = at + 1;
+    }
+    if at >= body.len() || body.byte_at(at) < 48
+        || body.byte_at(at) > 57 {
+        return CloudJsonInt { found: false, value: 0 };
+    }
+    var value = 0;
+    while at < body.len() && body.byte_at(at) >= 48
+        && body.byte_at(at) <= 57 {
+        if value > 922337203685477580 {
+            return CloudJsonInt { found: false, value: 0 };
+        }
+        value = value * 10 + (body.byte_at(at) - 48);
+        at = at + 1;
+    }
+    // A fraction/exponent makes it not an integer field.
+    if at < body.len() && (body.byte_at(at) == 46
+        || body.byte_at(at) == 101 || body.byte_at(at) == 69) {
+        return CloudJsonInt { found: false, value: 0 };
+    }
+    return CloudJsonInt { found: true, value: sign * value };
+}
+// Signature valid AND timestamp within window_ms of now_ms
+// (replay protection: a captured request expires).
+fn cloud_signature_fresh_valid(secret: &String,
+                               method: &String,
+                               path: &String, timestamp: Int,
+                               body: &String,
+                               signature: &String, now_ms: Int,
+                               window_ms: Int) -> Bool {
+    if window_ms < 0 { return false; }
+    var skew = now_ms - timestamp;
+    if skew < 0 { skew = 0 - skew; }
+    if skew > window_ms { return false; }
+    return cloud_signature_valid(secret, method, path, timestamp,
+                                 body, signature);
 }

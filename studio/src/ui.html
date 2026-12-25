@@ -10,34 +10,53 @@
   body { margin: 0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif;
          background: #0f1420; color: #e6ebf5; display: flex; flex-direction: column;
          height: 100vh; }
-  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
            padding: 10px 16px; background: #161e30; border-bottom: 1px solid #263354; }
   header h1 { font-size: 18px; margin: 0; }
   header .sub { color: #93a4c4; font-size: 13px; }
   .spacer { flex: 1; }
   button, select { background: #22315a; color: #e6ebf5; border: 1px solid #38508f;
-                   border-radius: 8px; padding: 7px 16px; font-size: 14px; cursor: pointer; }
+                   border-radius: 8px; padding: 7px 14px; font-size: 14px; cursor: pointer; }
   button:hover, select:hover { background: #2b3f73; }
   button.primary { background: #1d7a4f; border-color: #27a367; }
   button.primary:hover { background: #23965f; }
   button:disabled { opacity: .55; cursor: wait; }
+  button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {
+    outline: 2px solid #4ade80; outline-offset: 1px; }
   main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   #editor-wrap { flex: 3; display: flex; min-height: 0; direction: ltr; }
   #lines { padding: 12px 8px; text-align: right; color: #5a6c92; background: #111828;
            font: 14px/1.55 ui-monospace, Consolas, monospace; overflow: hidden;
-           user-select: none; min-width: 44px; }
-  #editor { flex: 1; background: #0b101c; color: #e6ebf5; border: 0; outline: none;
-            resize: none; padding: 12px; tab-size: 4;
-            font: 14px/1.55 ui-monospace, Consolas, monospace; }
-  #stdin-wrap { display: flex; align-items: center; gap: 8px; padding: 6px 16px;
-                background: #111828; border-top: 1px solid #263354; font-size: 13px; color: #93a4c4; }
-  #stdin { flex: 1; background: #0b101c; color: #e6ebf5; border: 1px solid #263354;
-           border-radius: 6px; padding: 5px 8px; direction: ltr;
+           user-select: none; min-width: 44px; white-space: pre; }
+  #code-wrap { flex: 1; position: relative; min-width: 0; background: #0b101c; }
+  #highlight, #editor { position: absolute; inset: 0; margin: 0; padding: 12px;
+            font: 14px/1.55 ui-monospace, Consolas, monospace; tab-size: 4;
+            white-space: pre; overflow: auto; }
+  #highlight { pointer-events: none; color: #e6ebf5; }
+  #highlight .kw { color: #c792ea; } #highlight .str { color: #a5d6a7; }
+  #highlight .num { color: #f78c6c; } #highlight .com { color: #5a6c92; font-style: italic; }
+  #highlight .ty { color: #82aaff; } #highlight .fn { color: #ffcb6b; }
+  #editor { background: transparent; color: transparent; caret-color: #e6ebf5;
+            border: 0; outline: none; resize: none; width: 100%; height: 100%; }
+  #editor::selection { background: rgba(56, 80, 143, .55); }
+  #io-wrap { display: flex; gap: 16px; flex-wrap: wrap; padding: 6px 16px;
+             background: #111828; border-top: 1px solid #263354; font-size: 13px; color: #93a4c4; }
+  #io-wrap label { display: flex; align-items: flex-start; gap: 8px; flex: 1; min-width: 220px; }
+  #io-wrap textarea { flex: 1; background: #0b101c; color: #e6ebf5; border: 1px solid #263354;
+           border-radius: 6px; padding: 5px 8px; direction: ltr; resize: vertical;
            font: 13px ui-monospace, Consolas, monospace; }
   #output-wrap { flex: 2; display: flex; flex-direction: column; min-height: 0;
                  border-top: 1px solid #263354; }
-  #status { padding: 6px 16px; font-size: 13px; background: #161e30; color: #93a4c4; }
+  #status { padding: 6px 16px; font-size: 13px; background: #161e30; color: #93a4c4;
+            display: flex; gap: 12px; }
   #status.ok { color: #4ade80; } #status.err { color: #f87171; }
+  #cursor { margin-inline-start: auto; direction: ltr; }
+  #diagnostics { display: none; flex-direction: column; gap: 2px; padding: 6px 16px;
+                 background: #1a1220; max-height: 30%; overflow: auto; }
+  #diagnostics button { text-align: left; direction: ltr; background: transparent;
+                 border: 0; color: #fca5a5; padding: 3px 6px; font: 13px ui-monospace, monospace; }
+  #diagnostics button:hover { background: #2b1a30; }
+  #diagnostics button.warning { color: #fcd34d; }
   #output { flex: 1; margin: 0; padding: 12px 16px; overflow: auto; direction: ltr;
             text-align: left; white-space: pre-wrap; word-break: break-word;
             font: 13.5px/1.55 ui-monospace, Consolas, monospace; }
@@ -48,9 +67,9 @@
 <body>
 <header>
   <h1>YEV Studio</h1>
-  <span class="sub">حرّر، افحص، وشغّل برامج YEV بالمترجم الحقيقي</span>
+  <span class="sub">حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي</span>
   <span class="spacer"></span>
-  <select id="examples" title="أمثلة">
+  <select id="examples" title="أمثلة" aria-label="أمثلة">
     <option value="">أمثلة…</option>
     <option value="hello">مرحبًا</option>
     <option value="fib">فيبوناتشي</option>
@@ -58,22 +77,33 @@
     <option value="lists">قوائم وسلاسل</option>
     <option value="spawn">مهام متوازية</option>
   </select>
-  <button id="btn-format" title="تنسيق الكود (yevc fmt)">تنسيق</button>
-  <button id="btn-check" title="فحص الأنواع والأخطاء (yevc check)">فحص</button>
+  <button id="btn-open" title="فتح ملف .yev من جهازك">فتح</button>
+  <button id="btn-download" title="تنزيل الكود كملف main.yev">تنزيل</button>
+  <input id="file-input" type="file" accept=".yev,text/plain" hidden>
+  <button id="btn-format" title="تنسيق الكود (yevc fmt) — Ctrl+Shift+F">تنسيق</button>
+  <button id="btn-check" title="فحص الأنواع والأخطاء (yevc check) — Ctrl+S">فحص</button>
+  <button id="btn-build" title="بناء البرنامج دون تشغيله (yevc build)">بناء</button>
+  <button id="btn-test" title="تشغيل كاختبار: مقارنة الخرج بالخرج المتوقع (yevc test)">اختبار</button>
   <button id="btn-run" class="primary" title="بناء وتشغيل (Ctrl+Enter)">▶ تشغيل</button>
 </header>
 <main>
   <div id="editor-wrap">
-    <div id="lines">1</div>
-    <textarea id="editor" spellcheck="false" dir="ltr"></textarea>
+    <div id="lines" aria-hidden="true">1</div>
+    <div id="code-wrap">
+      <pre id="highlight" aria-hidden="true"></pre>
+      <textarea id="editor" spellcheck="false" dir="ltr" aria-label="محرر كود YEV"></textarea>
+    </div>
   </div>
-  <div id="stdin-wrap">
-    <label for="stdin">إدخال البرنامج (stdin):</label>
-    <input id="stdin" type="text" placeholder="نص يقرأه input()">
-    <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> للتشغيل</span>
+  <div id="io-wrap">
+    <label for="stdin">إدخال البرنامج (stdin):
+      <textarea id="stdin" rows="2" placeholder="نص يقرأه input()"></textarea></label>
+    <label for="expected">الخرج المتوقع للاختبار:
+      <textarea id="expected" rows="2" placeholder="الخرج المتوقع عند الضغط على اختبار"></textarea></label>
+    <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> تشغيل · <kbd>Ctrl</kbd>+<kbd>S</kbd> فحص</span>
   </div>
   <div id="output-wrap">
-    <div id="status">جاهز</div>
+    <div id="status"><span id="status-text">جاهز</span><span id="cursor">Ln 1, Col 1</span></div>
+    <div id="diagnostics" role="list" aria-label="الأخطاء والتحذيرات"></div>
     <pre id="output" dir="ltr"></pre>
   </div>
 </main>
@@ -161,48 +191,146 @@ const EXAMPLES = {
 
 const editor = document.getElementById("editor");
 const lines = document.getElementById("lines");
+const highlight = document.getElementById("highlight");
 const output = document.getElementById("output");
-const status = document.getElementById("status");
+const statusText = document.getElementById("status-text");
+const statusBar = document.getElementById("status");
+const cursorPos = document.getElementById("cursor");
+const diagnosticsBox = document.getElementById("diagnostics");
 const stdinInput = document.getElementById("stdin");
-const buttons = ["btn-run", "btn-check", "btn-format"].map(id => document.getElementById(id));
+const expectedInput = document.getElementById("expected");
+const buttons = ["btn-run", "btn-check", "btn-format", "btn-build", "btn-test"]
+  .map(id => document.getElementById(id));
+
+const KEYWORDS = new Set(("fn let var const struct enum impl trait type if else while for in " +
+  "loop match return break continue import true false mut async await defer select guard " +
+  "class interface extends implements abstract final sealed override protected private pub " +
+  "super generator lazy actor yield requires ensures invariant variant get set self Self").split(" "));
+
+function escapeHtml(text) {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+// Syntax highlighting: comments, strings, numbers, keywords,
+// types (Capitalized) and calls. Unicode identifiers (Arabic)
+// are matched with \p{L} so they highlight like Latin ones.
+function highlightCode(source) {
+  const pattern = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|((?:f)?"(?:\\.|[^"\\\n])*")|(\b\d[\w.]*)|([\p{L}_][\p{L}\p{N}_]*)/gu;
+  let html = "";
+  let last = 0;
+  for (const match of source.matchAll(pattern)) {
+    html += escapeHtml(source.slice(last, match.index));
+    const [text, comment, string, number, ident] = match;
+    if (comment) html += '<span class="com">' + escapeHtml(text) + "</span>";
+    else if (string) html += '<span class="str">' + escapeHtml(text) + "</span>";
+    else if (number) html += '<span class="num">' + escapeHtml(text) + "</span>";
+    else if (KEYWORDS.has(ident)) html += '<span class="kw">' + escapeHtml(text) + "</span>";
+    else if (/^\p{Lu}/u.test(ident)) html += '<span class="ty">' + escapeHtml(text) + "</span>";
+    else if (source[match.index + text.length] === "(")
+      html += '<span class="fn">' + escapeHtml(text) + "</span>";
+    else html += escapeHtml(text);
+    last = match.index + text.length;
+  }
+  html += escapeHtml(source.slice(last));
+  return html + "\n";
+}
+
+function saveDraft() {
+  try {
+    localStorage.setItem("yev-studio-source", editor.value);
+    localStorage.setItem("yev-studio-stdin", stdinInput.value);
+    localStorage.setItem("yev-studio-expected", expectedInput.value);
+  } catch (err) { /* storage unavailable: editing still works */ }
+}
+function restoreDraft() {
+  try {
+    const source = localStorage.getItem("yev-studio-source");
+    if (source) editor.value = source;
+    stdinInput.value = localStorage.getItem("yev-studio-stdin") || "";
+    expectedInput.value = localStorage.getItem("yev-studio-expected") || "";
+  } catch (err) { /* ignore */ }
+}
 
 editor.value = EXAMPLES.hello;
+restoreDraft();
 
-function refreshLines() {
+function refreshEditor() {
   const count = editor.value.split("\n").length;
   let text = "";
   for (let i = 1; i <= count; i++) text += i + "\n";
   lines.textContent = text;
-  lines.scrollTop = editor.scrollTop;
+  highlight.innerHTML = highlightCode(editor.value);
+  syncScroll();
+  refreshCursor();
 }
-editor.addEventListener("input", refreshLines);
-editor.addEventListener("scroll", () => { lines.scrollTop = editor.scrollTop; });
+function syncScroll() {
+  lines.scrollTop = editor.scrollTop;
+  highlight.scrollTop = editor.scrollTop;
+  highlight.scrollLeft = editor.scrollLeft;
+}
+function refreshCursor() {
+  const before = editor.value.slice(0, editor.selectionStart);
+  const line = before.split("\n").length;
+  const col = before.length - before.lastIndexOf("\n");
+  cursorPos.textContent = "Ln " + line + ", Col " + col;
+}
+editor.addEventListener("input", () => { refreshEditor(); saveDraft(); });
+editor.addEventListener("scroll", syncScroll);
+editor.addEventListener("keyup", refreshCursor);
+editor.addEventListener("click", refreshCursor);
+stdinInput.addEventListener("input", saveDraft);
+expectedInput.addEventListener("input", saveDraft);
 editor.addEventListener("keydown", (e) => {
   if (e.key === "Tab") {
     e.preventDefault();
     const start = editor.selectionStart;
-    editor.setRangeText("    ", start, editor.selectionEnd, "end");
-    refreshLines();
+    if (e.shiftKey) {
+      const lineStart = editor.value.lastIndexOf("\n", start - 1) + 1;
+      const indent = editor.value.slice(lineStart).match(/^ {1,4}/);
+      if (indent) {
+        editor.setRangeText("", lineStart, lineStart + indent[0].length, "end");
+      }
+    } else {
+      editor.setRangeText("    ", start, editor.selectionEnd, "end");
+    }
+    refreshEditor(); saveDraft();
   }
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-    e.preventDefault();
-    run();
-  }
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
+  if ((e.key === "s" || e.key === "S") && (e.ctrlKey || e.metaKey)) { e.preventDefault(); check(); }
+  if ((e.key === "F") && (e.ctrlKey || e.metaKey) && e.shiftKey) { e.preventDefault(); format(); }
 });
-refreshLines();
+refreshEditor();
 
 document.getElementById("examples").addEventListener("change", (e) => {
   if (EXAMPLES[e.target.value]) {
     editor.value = EXAMPLES[e.target.value];
-    refreshLines();
+    refreshEditor(); saveDraft();
     setStatus("تم تحميل المثال — اضغط تشغيل", "");
   }
   e.target.value = "";
 });
 
+const fileInput = document.getElementById("file-input");
+document.getElementById("btn-open").addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files[0];
+  if (!file) return;
+  editor.value = await file.text();
+  refreshEditor(); saveDraft();
+  setStatus("تم فتح " + file.name, "ok");
+  fileInput.value = "";
+});
+document.getElementById("btn-download").addEventListener("click", () => {
+  const blob = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "main.yev";
+  link.click();
+  URL.revokeObjectURL(link.href);
+});
+
 function setStatus(text, kind) {
-  status.textContent = text;
-  status.className = kind || "";
+  statusText.textContent = text;
+  statusBar.className = kind || "";
 }
 function showOutput(stdout, stderr) {
   output.textContent = "";
@@ -215,15 +343,59 @@ function showOutput(stdout, stderr) {
   }
   if (!stdout && !stderr) output.textContent = "(لا خرج)";
 }
+function jumpTo(line, column) {
+  const textLines = editor.value.split("\n");
+  const target = Math.min(Math.max(line, 1), textLines.length);
+  let offset = 0;
+  for (let i = 0; i < target - 1; i++) offset += textLines[i].length + 1;
+  offset += Math.min(Math.max(column - 1, 0), textLines[target - 1].length);
+  editor.focus();
+  editor.setSelectionRange(offset, offset);
+  const lineHeight = 14 * 1.55;
+  editor.scrollTop = Math.max(0, (target - 3) * lineHeight);
+  syncScroll(); refreshCursor();
+}
+function showDiagnostics(diagnostics) {
+  diagnosticsBox.textContent = "";
+  if (!diagnostics || diagnostics.length === 0) {
+    diagnosticsBox.style.display = "none";
+    return;
+  }
+  diagnosticsBox.style.display = "flex";
+  for (const diag of diagnostics) {
+    const button = document.createElement("button");
+    button.className = diag.severity === "warning" ? "warning" : "";
+    button.textContent = diag.file + ":" + diag.line + ":" + diag.column + " " +
+      diag.severity + (diag.code ? "[" + diag.code + "]" : "") + ": " + diag.message;
+    button.title = "الانتقال إلى هذا الموضع";
+    button.addEventListener("click", () => jumpTo(diag.line, diag.column));
+    diagnosticsBox.appendChild(button);
+  }
+}
 
+function authHeaders() {
+  const headers = { "Content-Type": "application/json" };
+  try {
+    const token = localStorage.getItem("yev-studio-token");
+    if (token) headers["Authorization"] = "Bearer " + token;
+  } catch (err) { /* ignore */ }
+  return headers;
+}
 async function callApi(path, payload) {
   buttons.forEach(b => b.disabled = true);
   try {
-    const response = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+    let response = await fetch(path, {
+      method: "POST", headers: authHeaders(), body: JSON.stringify(payload)
     });
+    if (response.status === 401) {
+      const token = prompt("الخادم يطلب رمز الوصول (token):");
+      if (token) {
+        try { localStorage.setItem("yev-studio-token", token); } catch (err) { /* ignore */ }
+        response = await fetch(path, {
+          method: "POST", headers: authHeaders(), body: JSON.stringify(payload)
+        });
+      }
+    }
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
     return data;
@@ -237,40 +409,58 @@ function describe(data, verb) {
   if (data.ok) return verb + ": نجح (exit 0)" + (data.truncated ? " — الخرج مقصوص" : "");
   return verb + ": فشل في مرحلة " + data.phase + " (exit " + data.exit + ")";
 }
-
-async function run() {
-  setStatus("جارٍ البناء والتشغيل…", "");
+async function runAction(path, payload, verb, busy) {
+  setStatus(busy, "");
   try {
-    const data = await callApi("/api/run", { source: editor.value, stdin: stdinInput.value });
+    const data = await callApi(path, payload);
     showOutput(data.stdout, data.stderr);
-    setStatus(describe(data, "التشغيل"), data.ok ? "ok" : "err");
+    showDiagnostics(data.diagnostics);
+    setStatus(describe(data, verb), data.ok ? "ok" : "err");
+    return data;
   } catch (err) {
     showOutput("", String(err));
+    showDiagnostics([]);
     setStatus("خطأ في الاتصال بالخادم", "err");
+    return null;
   }
 }
+async function run() {
+  await runAction("/api/run",
+    { source: editor.value, stdin: stdinInput.value },
+    "التشغيل", "جارٍ البناء والتشغيل…");
+}
 async function check() {
-  setStatus("جارٍ الفحص…", "");
-  try {
-    const data = await callApi("/api/check", { source: editor.value });
-    showOutput(data.stdout, data.stderr);
-    setStatus(describe(data, "الفحص"), data.ok ? "ok" : "err");
-  } catch (err) {
-    showOutput("", String(err));
-    setStatus("خطأ في الاتصال بالخادم", "err");
+  await runAction("/api/check", { source: editor.value }, "الفحص", "جارٍ الفحص…");
+}
+async function build() {
+  const data = await runAction("/api/build", { source: editor.value }, "البناء", "جارٍ البناء…");
+  if (data && data.ok) {
+    setStatus("البناء: نجح — حجم البرنامج " + data.binary_size + " بايت", "ok");
   }
+}
+async function test() {
+  await runAction("/api/test",
+    { source: editor.value, expected: expectedInput.value },
+    "الاختبار", "جارٍ تشغيل الاختبار…");
 }
 async function format() {
   setStatus("جارٍ التنسيق…", "");
+  const selectionStart = editor.selectionStart;
+  const scrollTop = editor.scrollTop;
   try {
     const data = await callApi("/api/format", { source: editor.value });
     if (data.ok && typeof data.formatted === "string") {
       editor.value = data.formatted;
-      refreshLines();
-      showOutput("", "");
+      editor.setSelectionRange(
+        Math.min(selectionStart, editor.value.length),
+        Math.min(selectionStart, editor.value.length));
+      editor.scrollTop = scrollTop;
+      refreshEditor(); saveDraft();
+      showOutput("", ""); showDiagnostics([]);
       setStatus("تم التنسيق", "ok");
     } else {
       showOutput(data.stdout || "", data.stderr || "");
+      showDiagnostics(data.diagnostics);
       setStatus(describe(data, "التنسيق"), "err");
     }
   } catch (err) {
@@ -281,11 +471,13 @@ async function format() {
 
 document.getElementById("btn-run").addEventListener("click", run);
 document.getElementById("btn-check").addEventListener("click", check);
+document.getElementById("btn-build").addEventListener("click", build);
+document.getElementById("btn-test").addEventListener("click", test);
 document.getElementById("btn-format").addEventListener("click", format);
 
-fetch("/api/health").then(r => r.json()).then(data => {
+fetch("/api/health", { headers: authHeaders() }).then(r => r.json()).then(data => {
   if (data.ok) setStatus("جاهز — " + data.yevc_version, "ok");
-  else setStatus("تحذير: yevc غير متاح للخادم", "err");
+  else setStatus("تحذير: yevc غير متاح للخادم أو يلزم رمز وصول", "err");
 }).catch(() => setStatus("جاهز", ""));
 </script>
 </body>

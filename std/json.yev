@@ -258,109 +258,19 @@ fn json_is_nan(x: Float) -> Bool {
     // unordered-comparison behaviour (see std/math.yev).
     return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
 }
-// Same formatting contract as text.float_to_string (duplicated because
-// Stage 0 imports cannot be diamond-shaped), except NaN/Infinity
-// numbers serialise as null, like JSON.stringify in JavaScript.
-// A parsed document can never contain them: json_parse rejects
-// numbers that overflow to Infinity (e.g. 1e400) with an Err instead
-// of silently producing null on stringify.
+// Numbers serialise in shortest round-trip form (like Python
+// json and JSON.stringify): json_stringify(json_parse(x)) keeps
+// every digit that matters -- 0.123456789012345678 no longer
+// truncates to 0.123456789. NaN/Infinity numbers serialise as
+// null, like JSON.stringify in JavaScript. A parsed document can
+// never contain them: json_parse rejects numbers that overflow
+// to Infinity (e.g. 1e400) with an Err instead of silently
+// producing null on stringify.
 fn json_float_to_string(x: Float) -> String {
     if json_is_nan(x) || (x != 0.0 && x * 2.0 == x) {
         return "null";
     }
-    if x == 0.0 {
-        if 1.0 / x < 0.0 {
-            return "-0";
-        }
-        return "0";
-    }
-    var negative = false;
-    var ax = x;
-    if x < 0.0 {
-        negative = true;
-        ax = 0.0 - x;
-    }
-    if ax >= 10000000000000000.0 || ax < 0.0001 {
-        var exp = 0;
-        var mantissa = ax;
-        while mantissa >= 10.0 {
-            mantissa = mantissa / 10.0;
-            exp = exp + 1;
-        }
-        while mantissa < 1.0 {
-            mantissa = mantissa * 10.0;
-            exp = exp - 1;
-        }
-        var mantissa_text = json_float_to_string(mantissa);
-        if mantissa_text == "10" {
-            mantissa_text = "1";
-            exp = exp + 1;
-        }
-        var sci = "";
-        if negative {
-            sci = "-";
-        }
-        sci = sci + mantissa_text + "e" + json_int_to_string(exp);
-        return sci;
-    }
-    var int_part = toInt(ax);
-    var frac = ax - toFloat(int_part);
-    var frac_digits: List<Int> = [];
-    var i = 0;
-    while i < 11 {
-        frac = frac * 10.0;
-        var d = toInt(frac);
-        if d < 0 {
-            d = 0;
-        }
-        if d > 9 {
-            d = 9;
-        }
-        frac_digits.push(d);
-        frac = frac - toFloat(d);
-        i = i + 1;
-    }
-    if frac_digits[10] >= 5 {
-        var pos = 9;
-        var carry = 1;
-        while pos >= 0 && carry == 1 {
-            if frac_digits[pos] == 9 {
-                frac_digits[pos] = 0;
-                pos = pos - 1;
-            } else {
-                frac_digits[pos] = frac_digits[pos] + 1;
-                carry = 0;
-            }
-        }
-        if carry == 1 {
-            int_part = int_part + 1;
-        }
-    }
-    if int_part >= 10000000000000000 {
-        if negative {
-            return "-1e16";
-        }
-        return "1e16";
-    }
-    var last = 9;
-    while last >= 0 && frac_digits[last] == 0 {
-        last = last - 1;
-    }
-    var out = "";
-    if negative {
-        out = "-";
-    }
-    out = out + json_int_to_string(int_part);
-    if last >= 0 {
-        let digits = "0123456789";
-        out = out + ".";
-        var j = 0;
-        while j <= last {
-            out = out + digits.slice(frac_digits[j], frac_digits[j] + 1);
-            j = j + 1;
-        }
-    }
-    return out;
+    return json_float_exact_string(x);
 }
 fn json_join_pieces(parts: List<String>) -> String {
     var cur: List<String> = parts;
@@ -382,6 +292,558 @@ fn json_join_pieces(parts: List<String>) -> String {
     }
     return cur[0].slice(0, cur[0].len());
 }
+// ---------- Exact decimal <-> Float conversion ----------
+// Correctly rounded (round-to-nearest-even) in both directions,
+// like Python float()/repr() and Rust f64 parsing/Display: parsing
+// "0.3" gives exactly the double nearest 0.3 (the previous
+// place-value accumulation was off by an ulp on common inputs and
+// by ~1e-5 relative on tiny-mantissa/huge-exponent inputs), and
+// json_float_exact_string gives the shortest decimal that
+// parses back to the identical double. The method is exact
+// big-integer arithmetic (base 1e9 limbs): a Float is decomposed
+// as m * 2^k, decimal inputs are compared exactly against the
+// midpoints between adjacent doubles, and formatting starts from
+// the exact decimal expansion m * 5^-k * 10^k.
+fn json_big_trim(a: List<Int>) -> List<Int> {
+    var out = a;
+    while out.len() > 0 && out[out.len() - 1] == 0 {
+        var kept: List<Int> = [];
+        var i = 0;
+        while i < out.len() - 1 {
+            kept.push(out[i]);
+            i = i + 1;
+        }
+        out = kept;
+    }
+    return out;
+}
+fn json_big_from_int(n: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var v = n;
+    while v > 0 {
+        out.push(v % 1000000000);
+        v = v / 1000000000;
+    }
+    return out;
+}
+fn json_big_from_digits(digits: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var end = digits.len();
+    while end > 0 {
+        var start = end - 9;
+        if start < 0 {
+            start = 0;
+        }
+        var limb = 0;
+        var i = start;
+        while i < end {
+            limb = limb * 10 + (digits.byte_at(i) - 48);
+            i = i + 1;
+        }
+        out.push(limb);
+        end = start;
+    }
+    return json_big_trim(out);
+}
+fn json_big_mul_small(a: &List<Int>, m: Int) -> List<Int> {
+    if m == 0 || a.len() == 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    var out: List<Int> = [];
+    var carry = 0;
+    var i = 0;
+    while i < a.len() {
+        let cur = a[i] * m + carry;
+        out.push(cur % 1000000000);
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        out.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+    return out;
+}
+fn json_big_mul_pow(a: &List<Int>, base: Int, chunk: Int,
+                      chunk_exp: Int, exp: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.len() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    var left = exp;
+    while left >= chunk_exp {
+        out = json_big_mul_small(&out, chunk);
+        left = left - chunk_exp;
+    }
+    while left > 0 {
+        out = json_big_mul_small(&out, base);
+        left = left - 1;
+    }
+    return out;
+}
+fn json_big_cmp(a: &List<Int>, b: &List<Int>) -> Int {
+    if a.len() != b.len() {
+        if a.len() < b.len() {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    var i = a.len() - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+fn json_big_decimal(a: &List<Int>) -> String {
+    if a.len() == 0 {
+        return "0";
+    }
+    var pieces: List<String> = [];
+    var i = a.len() - 1;
+    while i >= 0 {
+        var limb = json_int_to_string(a[i]);
+        if i < a.len() - 1 {
+            while limb.len() < 9 {
+                limb = "0" + limb;
+            }
+        }
+        pieces.push(limb);
+        i = i - 1;
+    }
+    return json_join_pieces(pieces);
+}
+// Decompose ax > 0 finite as (m, k) with ax = m * 2^k; m has 53
+// bits for normals, fewer (k = -1074) for subnormals.
+fn json_float_decompose(ax: Float) -> (Int, Int) {
+    var v = ax;
+    var e = 0;
+    while v >= 2.0 {
+        v = v / 2.0;
+        e = e + 1;
+    }
+    while v < 1.0 {
+        v = v * 2.0;
+        e = e - 1;
+    }
+    if e >= 0 - 1022 {
+        let m = toInt(v * 4503599627370496.0);
+        return (m, e - 52);
+    }
+    // Subnormal: m = ax * 2^1074 = v * 2^(e + 1074), exact.
+    var scaled = v;
+    var shift = e + 1074;
+    while shift > 0 {
+        scaled = scaled * 2.0;
+        shift = shift - 1;
+    }
+    return (toInt(scaled), 0 - 1074);
+}
+fn json_float_from_parts(m: Int, k: Int) -> Float {
+    var v = toFloat(m);
+    var left = k;
+    while left > 0 {
+        v = v * 2.0;
+        left = left - 1;
+    }
+    while left < 0 {
+        v = v / 2.0;
+        left = left + 1;
+    }
+    return v;
+}
+// Compare digits * 10^e10 (plus a sticky epsilon when sticky) with
+// p * 2^q, exactly. Returns -1 / 0 / 1.
+fn json_decimal_cmp(digits: &String, e10: Int, sticky: Bool,
+                      p: Int, q: Int) -> Int {
+    var left = json_big_from_digits(digits);
+    var right = json_big_from_int(p);
+    if e10 > 0 {
+        left = json_big_mul_pow(&left, 10, 1000000000, 9, e10);
+    } else if e10 < 0 {
+        right = json_big_mul_pow(&right, 10, 1000000000, 9, 0 - e10);
+    }
+    if q > 0 {
+        right = json_big_mul_pow(&right, 2, 536870912, 29, q);
+    } else if q < 0 {
+        left = json_big_mul_pow(&left, 2, 536870912, 29, 0 - q);
+    }
+    let cmp = json_big_cmp(&left, &right);
+    if cmp == 0 && sticky {
+        return 1;
+    }
+    return cmp;
+}
+// The double nearest digits * 10^e10 (digits has no sign; sticky
+// means the true value is slightly larger than digits * 10^e10).
+// May return 0.0 or Infinity at the range edges.
+fn json_decimal_to_float(digits_in: &String, e10_in: Int,
+                           sticky: Bool) -> Float {
+    var start = 0;
+    while start < digits_in.len() && digits_in.byte_at(start) == 48 {
+        start = start + 1;
+    }
+    var end = digits_in.len();
+    var e10 = e10_in;
+    while end > start && digits_in.byte_at(end - 1) == 48 {
+        end = end - 1;
+        e10 = e10 + 1;
+    }
+    if start >= end {
+        return 0.0;
+    }
+    let digits = digits_in.slice(start, end);
+    let magnitude = digits.len() + e10;
+    if magnitude > 309 {
+        return 1.0 / 0.0;
+    }
+    if magnitude < 0 - 323 {
+        return 0.0;
+    }
+    // Approximate candidate from the first 15 digits (a few ulp
+    // off at most), then exact adjustment below.
+    var take = digits.len();
+    if take > 15 {
+        take = 15;
+    }
+    var approx = 0.0;
+    var i = 0;
+    while i < take {
+        approx = approx * 10.0 + toFloat(digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    var scale_exp = e10 + (digits.len() - take);
+    while scale_exp >= 22 {
+        approx = approx * 10000000000000000000000.0;
+        scale_exp = scale_exp - 22;
+    }
+    while scale_exp <= 0 - 22 {
+        approx = approx / 10000000000000000000000.0;
+        scale_exp = scale_exp + 22;
+    }
+    while scale_exp > 0 {
+        approx = approx * 10.0;
+        scale_exp = scale_exp - 1;
+    }
+    while scale_exp < 0 {
+        approx = approx / 10.0;
+        scale_exp = scale_exp + 1;
+    }
+    var candidate = approx;
+    if candidate != 0.0 && candidate * 2.0 == candidate {
+        // Overflowed approximation: start from the largest double.
+        candidate = json_float_from_parts(9007199254740991, 971);
+    }
+    var steps = 0;
+    var settled = false;
+    while !settled && steps < 100000 {
+        steps = steps + 1;
+        if candidate == 0.0 {
+            // Midpoint between 0 and the smallest subnormal.
+            let cmp = json_decimal_cmp(&digits, e10, sticky,
+                1, 0 - 1075);
+            if cmp > 0 {
+                candidate = json_float_from_parts(1, 0 - 1074);
+            } else {
+                settled = true;
+            }
+        } else {
+            let (m, k) = json_float_decompose(candidate);
+            var up_p = 2 * m + 1;
+            var up_q = k - 1;
+            if m == 9007199254740991 && k == 971 {
+                up_p = 18014398509481983;
+                up_q = 970;
+            }
+            let cmp_up = json_decimal_cmp(&digits, e10, sticky,
+                up_p, up_q);
+            if cmp_up > 0 || (cmp_up == 0 && m % 2 == 1) {
+                if m == 9007199254740991 && k == 971 {
+                    return 1.0 / 0.0;
+                }
+                var nm = m + 1;
+                var nk = k;
+                if nm == 9007199254740992 {
+                    nm = 4503599627370496;
+                    nk = k + 1;
+                }
+                candidate = json_float_from_parts(nm, nk);
+            } else {
+                var lo_p = 2 * m - 1;
+                var lo_q = k - 1;
+                if m == 4503599627370496 && k > 0 - 1074 {
+                    lo_p = 4 * m - 1;
+                    lo_q = k - 2;
+                }
+                let cmp_lo = json_decimal_cmp(&digits, e10, sticky,
+                    lo_p, lo_q);
+                if cmp_lo < 0 || (cmp_lo == 0 && m % 2 == 1) {
+                    var nm = m - 1;
+                    var nk = k;
+                    if nm < 4503599627370496 && k > 0 - 1074 {
+                        nm = 9007199254740991;
+                        nk = k - 1;
+                    }
+                    if nm == 0 {
+                        candidate = 0.0;
+                    } else {
+                        candidate = json_float_from_parts(nm, nk);
+                    }
+                } else {
+                    settled = true;
+                }
+            }
+        }
+    }
+    return candidate;
+}
+// Exact decimal digits of ax > 0 finite as (digits, dec_exp) with
+// ax = D.DDD * 10^dec_exp, trailing zeros stripped.
+fn json_float_exact_digits(ax: Float) -> (String, Int) {
+    let (m, k) = json_float_decompose(ax);
+    var big = json_big_from_int(m);
+    var dec_exp = 0;
+    if k >= 0 {
+        big = json_big_mul_pow(&big, 2, 536870912, 29, k);
+        let text = json_big_decimal(&big);
+        dec_exp = text.len() - 1;
+        var end = text.len();
+        while end > 1 && text.byte_at(end - 1) == 48 {
+            end = end - 1;
+        }
+        return (text.slice(0, end), dec_exp);
+    }
+    big = json_big_mul_pow(&big, 5, 244140625, 12, 0 - k);
+    let text = json_big_decimal(&big);
+    dec_exp = text.len() - 1 + k;
+    var end = text.len();
+    while end > 1 && text.byte_at(end - 1) == 48 {
+        end = end - 1;
+    }
+    return (text.slice(0, end), dec_exp);
+}
+fn json_digit_list(digits: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < digits.len() {
+        out.push(digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return out;
+}
+fn json_digit_string(ds: &List<Int>) -> String {
+    let glyphs = "0123456789";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < ds.len() {
+        pieces.push(glyphs.slice(ds[i], ds[i] + 1));
+        i = i + 1;
+    }
+    return json_join_pieces(pieces);
+}
+// Round an exact digit string to p significant digits (half-even
+// on the exact expansion). Returns (digits, dec_exp); digits may
+// carry to "1" with dec_exp bumped.
+fn json_round_digits(digits: &String, dec_exp: Int, p: Int)
+        -> (String, Int, Bool) {
+    if digits.len() <= p {
+        return (digits.slice(0, digits.len()), dec_exp, false);
+    }
+    var kept: List<Int> = [];
+    var i = 0;
+    while i < p {
+        kept.push(digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    let first_dropped = digits.byte_at(p) - 48;
+    var rest_nonzero = false;
+    i = p + 1;
+    while i < digits.len() {
+        if digits.byte_at(i) != 48 {
+            rest_nonzero = true;
+        }
+        i = i + 1;
+    }
+    var round_up = false;
+    if first_dropped > 5 || (first_dropped == 5 && rest_nonzero) {
+        round_up = true;
+    } else if first_dropped == 5 && kept[p - 1] % 2 == 1 {
+        round_up = true;
+    }
+    let tie = first_dropped == 5 && !rest_nonzero;
+    if !round_up {
+        return (json_digit_string(&kept), dec_exp, tie);
+    }
+    var pos = p - 1;
+    var carry = true;
+    while carry && pos >= 0 {
+        if kept[pos] == 9 {
+            kept[pos] = 0;
+            pos = pos - 1;
+        } else {
+            kept[pos] = kept[pos] + 1;
+            carry = false;
+        }
+    }
+    if carry {
+        return ("1", dec_exp + 1, tie);
+    }
+    return (json_digit_string(&kept), dec_exp, tie);
+}
+fn json_digits_add_one(digits: &String) -> String {
+    var ds = json_digit_list(digits);
+    var pos = ds.len() - 1;
+    var carry = true;
+    while carry && pos >= 0 {
+        if ds[pos] == 9 {
+            ds[pos] = 0;
+            pos = pos - 1;
+        } else {
+            ds[pos] = ds[pos] + 1;
+            carry = false;
+        }
+    }
+    if carry {
+        var out: List<Int> = [1];
+        var i = 0;
+        while i < ds.len() {
+            out.push(ds[i]);
+            i = i + 1;
+        }
+        return json_digit_string(&out);
+    }
+    return json_digit_string(&ds);
+}
+fn json_digits_sub_one(digits: &String) -> String {
+    var ds = json_digit_list(digits);
+    var pos = ds.len() - 1;
+    var borrow = true;
+    while borrow && pos >= 0 {
+        if ds[pos] == 0 {
+            ds[pos] = 9;
+            pos = pos - 1;
+        } else {
+            ds[pos] = ds[pos] - 1;
+            borrow = false;
+        }
+    }
+    var start = 0;
+    while start + 1 < ds.len() && ds[start] == 0 {
+        start = start + 1;
+    }
+    var out: List<Int> = [];
+    var i = start;
+    while i < ds.len() {
+        out.push(ds[i]);
+        i = i + 1;
+    }
+    return json_digit_string(&out);
+}
+fn json_render_digits(digits_in: &String, dec_exp: Int,
+                        negative: Bool) -> String {
+    var end = digits_in.len();
+    while end > 1 && digits_in.byte_at(end - 1) == 48 {
+        end = end - 1;
+    }
+    let digits = digits_in.slice(0, end);
+    var out = "";
+    if negative {
+        out = "-";
+    }
+    if dec_exp >= 16 || dec_exp <= 0 - 5 {
+        out += digits.slice(0, 1);
+        if digits.len() > 1 {
+            out += "." + digits.slice(1, digits.len());
+        }
+        out += "e" + json_int_to_string(dec_exp);
+        return out;
+    }
+    if dec_exp >= 0 {
+        if digits.len() > dec_exp + 1 {
+            out += digits.slice(0, dec_exp + 1);
+            out += "." + digits.slice(dec_exp + 1, digits.len());
+        } else {
+            out += digits.slice(0, digits.len());
+            var zeros = dec_exp + 1 - digits.len();
+            while zeros > 0 {
+                out += "0";
+                zeros = zeros - 1;
+            }
+        }
+        return out;
+    }
+    out += "0.";
+    var zeros = 0 - dec_exp - 1;
+    while zeros > 0 {
+        out += "0";
+        zeros = zeros - 1;
+    }
+    out += digits.slice(0, digits.len());
+    return out;
+}
+// Shortest decimal that parses back to exactly x (the Python
+// repr / Rust Display guarantee), in this unit's notation.
+// NaN / Infinity are the caller's concern.
+fn json_float_exact_string(x: Float) -> String {
+    if x == 0.0 {
+        if 1.0 / x < 0.0 {
+            return "-0";
+        }
+        return "0";
+    }
+    var negative = false;
+    var ax = x;
+    if x < 0.0 {
+        negative = true;
+        ax = 0.0 - x;
+    }
+    let (digits, dec_exp) = json_float_exact_digits(ax);
+    var p = 1;
+    while p <= 17 {
+        let (rounded, r_exp, tie) = json_round_digits(
+            &digits, dec_exp, p);
+        var tries: List<String> = [];
+        tries.push(rounded.slice(0, rounded.len()));
+        // Neighbour candidates can only round-trip when the
+        // rounded one does not on an exact rounding tie (the
+        // interval argument in the header comment's method);
+        // trying them unconditionally triples the cost.
+        if tie {
+            tries.push(json_digits_add_one(&rounded));
+            if rounded != "1" {
+                tries.push(json_digits_sub_one(&rounded));
+            }
+        }
+        var t = 0;
+        while t < tries.len() {
+            let cand = tries[t].slice(0, tries[t].len());
+            let cand_exp = r_exp - (rounded.len() - 1);
+            let back = json_decimal_to_float(&cand, cand_exp, false);
+            if back == ax {
+                // dec_exp for the candidate: its first digit sits
+                // at r_exp unless the +1 carried past a power of
+                // ten (cand longer than rounded).
+                let cand_dec = r_exp + cand.len() - rounded.len();
+                return json_render_digits(&cand, cand_dec, negative);
+            }
+            t = t + 1;
+        }
+        p = p + 1;
+    }
+    // 17 digits always round-trip; this is unreachable in theory.
+    let (rounded, r_exp, tie17) = json_round_digits(
+        &digits, dec_exp, 17);
+    return json_render_digits(&rounded, r_exp, negative);
+}
+
 // Escape a string for inclusion inside JSON quotes (no surrounding
 // quotes). Control bytes use the short escapes where JSON has them
 // (\b \f \n \r \t) and \u00XX otherwise, including DEL.
@@ -628,11 +1090,14 @@ fn json_parse_string(p: &mut JsonParser) -> String {
     }
     return json_join_pieces(pieces);
 }
-// Converts a grammar-valid number token to Float. The result may be
-// +-Infinity when the magnitude overflows; json_parse_number turns
-// that into an Err. Underflow gives 0.0 / a subnormal, and a zero
-// mantissa is 0.0 for any exponent. Huge exponents saturate
-// internally instead of overflowing Int or looping forever.
+// Converts a grammar-valid number token to Float, correctly
+// rounded to the nearest double like Python json / JSON.parse
+// (the previous place-value accumulation was off by an ulp on
+// inputs like 0.3 and 1.7976931348623157e308, and by ~1e-5
+// relative on tiny-mantissa/huge-exponent inputs). The result may
+// be +-Infinity when the magnitude overflows; json_parse_number
+// turns that into an Err. Underflow gives 0.0 / a subnormal, and
+// a zero mantissa is 0.0 for any exponent.
 fn json_number_value(token: &String) -> Float {
     var i = 0;
     var negative = false;
@@ -640,28 +1105,25 @@ fn json_number_value(token: &String) -> Float {
         negative = true;
         i = 1;
     }
-    var value: Float = 0.0;
-    var any_nonzero = false;
-    while i < token.len() && token.byte_at(i) >= 48 && token.byte_at(i) <= 57 {
-        if token.byte_at(i) != 48 {
-            any_nonzero = true;
-        }
-        value = value * 10.0 + toFloat(token.byte_at(i) - 48);
+    var pieces: List<String> = [];
+    var frac_len = 0;
+    while i < token.len() && token.byte_at(i) >= 48
+        && token.byte_at(i) <= 57 {
+        pieces.push(token.slice(i, i + 1));
         i = i + 1;
     }
     if i < token.len() && token.byte_at(i) == 46 {
         i = i + 1;
-        var place: Float = 0.1;
-        while i < token.len() && token.byte_at(i) >= 48 && token.byte_at(i) <= 57 {
-            if token.byte_at(i) != 48 {
-                any_nonzero = true;
-            }
-            value = value + toFloat(token.byte_at(i) - 48) * place;
-            place = place / 10.0;
+        while i < token.len() && token.byte_at(i) >= 48
+            && token.byte_at(i) <= 57 {
+            pieces.push(token.slice(i, i + 1));
+            frac_len = frac_len + 1;
             i = i + 1;
         }
     }
-    if i < token.len() && (token.byte_at(i) == 101 || token.byte_at(i) == 69) {
+    var exp = 0;
+    if i < token.len() && (token.byte_at(i) == 101
+        || token.byte_at(i) == 69) {
         i = i + 1;
         var exp_negative = false;
         if i < token.len() && token.byte_at(i) == 45 {
@@ -670,36 +1132,39 @@ fn json_number_value(token: &String) -> Float {
         } else if i < token.len() && token.byte_at(i) == 43 {
             i = i + 1;
         }
-        var exp = 0;
-        while i < token.len() && token.byte_at(i) >= 48 && token.byte_at(i) <= 57 {
+        while i < token.len() && token.byte_at(i) >= 48
+            && token.byte_at(i) <= 57 {
             if exp < 100000 {
                 exp = exp * 10 + (token.byte_at(i) - 48);
             }
             i = i + 1;
         }
-        if any_nonzero {
-            var k = 0;
-            while k < exp {
-                if exp_negative {
-                    value = value / 10.0;
-                    if value == 0.0 {
-                        k = exp;
-                    } else {
-                        k = k + 1;
-                    }
-                } else {
-                    value = value * 10.0;
-                    if value != 0.0 && value * 2.0 == value {
-                        k = exp;
-                    } else {
-                        k = k + 1;
-                    }
-                }
-            }
+        if exp_negative {
+            exp = 0 - exp;
         }
     }
+    let all_digits = json_join_pieces(pieces);
+    var first = 0;
+    while first < all_digits.len() && all_digits.byte_at(first) == 48 {
+        first = first + 1;
+    }
+    var kept = all_digits.slice(first, all_digits.len());
+    var e10 = exp - frac_len;
+    var sticky = false;
+    if kept.len() > 1100 {
+        var j = 1100;
+        while j < kept.len() {
+            if kept.byte_at(j) != 48 {
+                sticky = true;
+            }
+            j = j + 1;
+        }
+        e10 = e10 + (kept.len() - 1100);
+        kept = kept.slice(0, 1100);
+    }
+    let value = json_decimal_to_float(&kept, e10, sticky);
     if negative {
-        value = 0.0 - value;
+        return 0.0 - value;
     }
     return value;
 }
@@ -1624,8 +2089,9 @@ fn json_patch_apply(doc: &Json, patch: &Json) -> Option<Json> {
             Some(v) => { value = v; have_value = true; },
             None => { have_value = false; }
         };
+        var have_from = false;
         match json_object_get_string(&op, &"from") {
-            Some(v) => { from = v; },
+            Some(v) => { from = v; have_from = true; },
             None => { from = ""; }
         };
         var tokens: List<String> = [];
@@ -1688,6 +2154,12 @@ fn json_patch_apply(doc: &Json, patch: &Json) -> Option<Json> {
             }
             i = i + 1;
         } else if op_name == "copy" || op_name == "move" {
+            // RFC 6902: copy/move require a "from" member. Without
+            // this check a missing "from" silently meant the whole
+            // document (empty pointer) and copy succeeded.
+            if !have_from {
+                return Option::None;
+            }
             var from_tokens: List<String> = [];
             var from_ok = false;
             match json_pointer_tokens(&from) {
@@ -1729,4 +2201,107 @@ fn json_patch_apply(doc: &Json, patch: &Json) -> Option<Json> {
         }
     }
     return Option::Some(current);
+}
+
+// ---------- Accessors / pointer set / NDJSON (deepen8) ----------
+// Integer view of a number value: Some only when it is integral
+// and inside Int range (the serde_json as_i64 / Python int
+// check). None for non-numbers, fractions, NaN and overflow.
+fn json_as_int(j: &Json) -> Option<Int> {
+    if j.kind != JSON_NUMBER || json_is_nan(j.n)
+        || j.n < 0.0 - 9223372036854775808.0
+        || j.n >= 9223372036854775808.0 {
+        return Option::None;
+    }
+    let value = toInt(j.n);
+    if toFloat(value) != j.n {
+        return Option::None;
+    }
+    return Option::Some(value);
+}
+fn json_object_get_int(j: &Json, key: &String) -> Option<Int> {
+    let at = json_object_index(j, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return json_as_int(&j.items[at]);
+}
+// Set the value at a JSON Pointer with RFC 6902 "add" semantics
+// (object member created or replaced, array element inserted,
+// "-" appends, "" replaces the whole document). Returns the new
+// document; None when the path does not resolve. The input is
+// not modified.
+fn json_pointer_set(j: &Json, pointer: &String, value: Json)
+        -> Option<Json> {
+    var tokens: List<String> = [];
+    var tokens_ok = false;
+    match json_pointer_tokens(pointer) {
+        Some(v) => { tokens = v; tokens_ok = true; },
+        None => { tokens_ok = false; }
+    };
+    if !tokens_ok {
+        return Option::None;
+    }
+    let (next, ok) = json_patch_set(json_clone(j), &tokens, 0,
+        value, 0);
+    if !ok {
+        return Option::None;
+    }
+    return Option::Some(next);
+}
+// NDJSON (newline-delimited JSON, the log/streaming format):
+// one compact value per line. Blank lines are skipped on parse;
+// any invalid line makes the whole parse an Err naming the line.
+fn json_ndjson_parse(text: &String) -> Result<List<Json>, String> {
+    var out: List<Json> = [];
+    var start = 0;
+    var line_no = 1;
+    var done = false;
+    while !done {
+        var end = start;
+        while end < text.len() && text.byte_at(end) != 10 {
+            end = end + 1;
+        }
+        var line_end = end;
+        if line_end > start && text.byte_at(line_end - 1) == 13 {
+            line_end = line_end - 1;
+        }
+        let line = text.slice(start, line_end);
+        var blank = true;
+        var i = 0;
+        while i < line.len() {
+            let b = line.byte_at(i);
+            if b != 32 && b != 9 && b != 13 {
+                blank = false;
+            }
+            i = i + 1;
+        }
+        if !blank {
+            let parsed: Result<Json, String> = json_parse(&line);
+            match parsed {
+                Ok(v) => { out.push(v); },
+                Err(e) => {
+                    return Result::Err("ndjson line "
+                        + json_int_to_string(line_no) + ": " + e);
+                }
+            };
+        }
+        if end >= text.len() {
+            done = true;
+        } else {
+            start = end + 1;
+            line_no = line_no + 1;
+        }
+    }
+    return Result::Ok(out);
+}
+fn json_ndjson_stringify(values: &List<Json>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < values.len() {
+        pieces.push(json_stringify(&values[i]));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return json_join_pieces(pieces);
 }

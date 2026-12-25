@@ -1986,7 +1986,9 @@ fn mob_link_param_ok(value: &String, kind: Int) -> Bool {
                 return false;
             }
         } else {
-            if mob_is_space(b) || b < 32 {
+            // TEXT: a decoded space is legitimate (it arrived
+            // percent-encoded); control characters are not.
+            if b < 32 || b == 127 {
                 return false;
             }
         }
@@ -2018,8 +2020,8 @@ fn mob_link_parse(router: &MobLinkRouter,
     if scheme_at <= 0 {
         return mob_link_invalid(MOB_LINK_BAD_URL);
     }
-    let scheme = url.slice(0, scheme_at);
-    if !mob_list_contains(&router.allowed_schemes, &scheme) {
+    let scheme = mob_lower_str(&url.slice(0, scheme_at));
+    if !mob_list_contains_ci(&router.allowed_schemes, &scheme) {
         return mob_link_invalid(MOB_LINK_BAD_SCHEME);
     }
     let rest = url.slice(scheme_at + 3, url.len());
@@ -2027,8 +2029,8 @@ fn mob_link_parse(router: &MobLinkRouter,
     if slash_at <= 0 {
         return mob_link_invalid(MOB_LINK_BAD_URL);
     }
-    let host = rest.slice(0, slash_at);
-    if !mob_list_contains(&router.allowed_hosts, &host) {
+    let host = mob_lower_str(&rest.slice(0, slash_at));
+    if !mob_list_contains_ci(&router.allowed_hosts, &host) {
         return mob_link_invalid(MOB_LINK_BAD_HOST);
     }
     var tail = rest.slice(slash_at, rest.len());
@@ -2056,12 +2058,17 @@ fn mob_link_parse(router: &MobLinkRouter,
                     value = pairs[qi].slice(eq + 1,
                                              pairs[qi].len());
                 }
-                if mob_has_secret_word(&key) {
+                let dkey = mob_percent_decode(&key, true);
+                let dvalue = mob_percent_decode(&value, true);
+                if !dkey.ok || !dvalue.ok {
+                    return mob_link_invalid(MOB_LINK_BAD_URL);
+                }
+                if mob_has_secret_word(&dkey.value) {
                     return mob_link_invalid(
                         MOB_LINK_SENSITIVE_QUERY);
                 }
-                result.query_names.push(key);
-                result.query_values.push(value);
+                result.query_names.push(dkey.value);
+                result.query_values.push(dvalue.value);
             }
             qi = qi + 1;
         }
@@ -2070,11 +2077,18 @@ fn mob_link_parse(router: &MobLinkRouter,
     var segments: List<String> = [];
     var si = 0;
     while si < raw.len() {
-        if raw[si] == ".." || raw[si] == "." {
-            return mob_link_invalid(MOB_LINK_TRAVERSAL);
-        }
         if raw[si].len() > 0 {
-            segments.push(mob_copy(&raw[si]));
+            // Decode BEFORE the traversal and param checks, so
+            // "%2e%2e" cannot smuggle ".." past them. '+' is a
+            // literal plus in a path, not a space.
+            let decoded = mob_percent_decode(&raw[si], false);
+            if !decoded.ok {
+                return mob_link_invalid(MOB_LINK_BAD_URL);
+            }
+            if decoded.value == ".." || decoded.value == "." {
+                return mob_link_invalid(MOB_LINK_TRAVERSAL);
+            }
+            segments.push(decoded.value);
         }
         si = si + 1;
     }
@@ -2545,73 +2559,24 @@ struct MobVersion {
     patch: Int,
     valid: Bool
 }
-// Parse "1.2.3" (missing parts default to 0, a leading 'v' and a
-// "-suffix"/"+build" tail are ignored). Invalid input: valid=false.
+// Parse "1.2.3" (missing parts default to 0, a leading 'v' is
+// allowed). Strict where semver.org is strict: no leading zeros
+// in numeric parts, prerelease/build identifiers non-empty
+// [0-9A-Za-z-], no leading zeros in numeric prerelease ids.
+// Invalid input: valid=false.
 fn mob_version_parse(text: &String) -> MobVersion {
-    var parts: List<Int> = [0, 0, 0];
-    var part = 0;
-    var value = 0;
-    var digits = 0;
-    var i = 0;
-    if text.len() > 0 && (text.byte_at(0) == 118
-        || text.byte_at(0) == 86) {
-        i = 1;
-    }
-    var ok = true;
-    var done = false;
-    while i < text.len() && !done {
-        let b = text.byte_at(i);
-        if b >= 48 && b <= 57 {
-            value = value * 10 + (b - 48);
-            digits = digits + 1;
-            if value > 100000000 {
-                ok = false;
-                done = true;
-            }
-        } else if b == 46 {
-            if digits == 0 || part >= 2 {
-                ok = false;
-                done = true;
-            } else {
-                parts[part] = value;
-                part = part + 1;
-                value = 0;
-                digits = 0;
-            }
-        } else if b == 45 || b == 43 {
-            done = true;
-        } else {
-            ok = false;
-            done = true;
-        }
-        i = i + 1;
-    }
-    if digits == 0 {
-        ok = false;
-    }
-    if ok {
-        parts[part] = value;
-    }
+    let v = mob_semver_parse(text);
     return MobVersion {
-        major: parts[0], minor: parts[1], patch: parts[2],
-        valid: ok
+        major: v.major, minor: v.minor, patch: v.patch,
+        valid: v.valid
     };
 }
-// -1 / 0 / 1 as a < b / a == b / a > b. Invalid versions compare
-// as 0.0.0.
+// -1 / 0 / 1 by semver.org precedence, including prerelease:
+// 1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-alpha.beta < 1.0.0-beta
+// < 1.0.0-beta.2 < 1.0.0-beta.11 < 1.0.0-rc.1 < 1.0.0.
+// Build metadata is ignored. Invalid versions compare as 0.0.0.
 fn mob_version_compare(a: &String, b: &String) -> Int {
-    let va = mob_version_parse(a);
-    let vb = mob_version_parse(b);
-    if va.major != vb.major {
-        return if va.major < vb.major { 0 - 1 } else { 1 };
-    }
-    if va.minor != vb.minor {
-        return if va.minor < vb.minor { 0 - 1 } else { 1 };
-    }
-    if va.patch != vb.patch {
-        return if va.patch < vb.patch { 0 - 1 } else { 1 };
-    }
-    return 0;
+    return mob_semver_compare(a, b);
 }
 const MOB_UPDATE_NONE: Int = 0;
 const MOB_UPDATE_OPTIONAL: Int = 1;
@@ -2628,4 +2593,597 @@ fn mob_update_decision(current: &String, latest: &String,
         return MOB_UPDATE_OPTIONAL;
     }
     return MOB_UPDATE_NONE;
+}
+
+// ---- deepen8: strict semver, percent codec + link builder,
+// ---- quiet hours, unique background work, sync snapshot /
+// ---- restore, permission ask decision ----
+
+struct MobSemver {
+    major: Int,
+    minor: Int,
+    patch: Int,
+    prerelease: String,
+    valid: Bool
+}
+fn mob_semver_invalid() -> MobSemver {
+    return MobSemver {
+        major: 0, minor: 0, patch: 0, prerelease: "",
+        valid: false
+    };
+}
+fn mob_semver_ident_ok(ident: &String, numeric_no_leading_zero: Bool) -> Bool {
+    if ident.len() == 0 { return false; }
+    var all_digits = true;
+    var i = 0;
+    while i < ident.len() {
+        let b = ident.byte_at(i);
+        if !mob_is_alnum(b) && b != 45 { return false; }
+        if !mob_is_digit(b) { all_digits = false; }
+        i = i + 1;
+    }
+    if numeric_no_leading_zero && all_digits && ident.len() > 1
+        && ident.byte_at(0) == 48 {
+        return false;
+    }
+    return true;
+}
+fn mob_semver_parse(text: &String) -> MobSemver {
+    var rest = mob_trim(text);
+    if rest.len() > 0 && (rest.byte_at(0) == 118
+        || rest.byte_at(0) == 86) {
+        rest = rest.slice(1, rest.len());
+    }
+    if rest.len() == 0 { return mob_semver_invalid(); }
+    // Split build metadata first: '+' starts it, and a second
+    // '+' or an empty/invalid identifier is an error.
+    var build = "";
+    var core_pre = mob_copy(&rest);
+    let plus = mob_index_of(&rest, &"+");
+    if plus >= 0 {
+        build = rest.slice(plus + 1, rest.len());
+        core_pre = rest.slice(0, plus);
+        if build.len() == 0
+            || mob_index_of(&build, &"+") >= 0 {
+            return mob_semver_invalid();
+        }
+        let idents = mob_split(&build, &".");
+        var i = 0;
+        while i < idents.len() {
+            if !mob_semver_ident_ok(&idents[i], false) {
+                return mob_semver_invalid();
+            }
+            i = i + 1;
+        }
+    }
+    var prerelease = "";
+    var core = mob_copy(&core_pre);
+    let dash = mob_index_of(&core_pre, &"-");
+    if dash >= 0 {
+        prerelease = core_pre.slice(dash + 1, core_pre.len());
+        core = core_pre.slice(0, dash);
+        if prerelease.len() == 0 {
+            return mob_semver_invalid();
+        }
+        let idents = mob_split(&prerelease, &".");
+        var i = 0;
+        while i < idents.len() {
+            if !mob_semver_ident_ok(&idents[i], true) {
+                return mob_semver_invalid();
+            }
+            i = i + 1;
+        }
+    }
+    let parts = mob_split(&core, &".");
+    if parts.len() == 0 || parts.len() > 3 {
+        return mob_semver_invalid();
+    }
+    var nums: List<Int> = [0, 0, 0];
+    var i = 0;
+    while i < parts.len() {
+        let part = &parts[i];
+        if part.len() == 0 || part.len() > 9 {
+            return mob_semver_invalid();
+        }
+        if part.len() > 1 && part.byte_at(0) == 48 {
+            return mob_semver_invalid();
+        }
+        var value = 0;
+        var j = 0;
+        while j < part.len() {
+            if !mob_is_digit(part.byte_at(j)) {
+                return mob_semver_invalid();
+            }
+            value = value * 10 + (part.byte_at(j) - 48);
+            j = j + 1;
+        }
+        nums[i] = value;
+        i = i + 1;
+    }
+    return MobSemver {
+        major: nums[0], minor: nums[1], patch: nums[2],
+        prerelease: prerelease, valid: true
+    };
+}
+fn mob_semver_is_numeric(ident: &String) -> Bool {
+    if ident.len() == 0 { return false; }
+    var i = 0;
+    while i < ident.len() {
+        if !mob_is_digit(ident.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+fn mob_semver_compare(a: &String, b: &String) -> Int {
+    let va = mob_semver_parse(a);
+    let vb = mob_semver_parse(b);
+    if va.major != vb.major {
+        return if va.major < vb.major { 0 - 1 } else { 1 };
+    }
+    if va.minor != vb.minor {
+        return if va.minor < vb.minor { 0 - 1 } else { 1 };
+    }
+    if va.patch != vb.patch {
+        return if va.patch < vb.patch { 0 - 1 } else { 1 };
+    }
+    if va.prerelease.len() == 0 && vb.prerelease.len() == 0 {
+        return 0;
+    }
+    // A release outranks every prerelease of the same core.
+    if va.prerelease.len() == 0 { return 1; }
+    if vb.prerelease.len() == 0 { return 0 - 1; }
+    let ia = mob_split(&va.prerelease, &".");
+    let ib = mob_split(&vb.prerelease, &".");
+    var i = 0;
+    while i < ia.len() && i < ib.len() {
+        if ia[i] != ib[i] {
+            let na = mob_semver_is_numeric(&ia[i]);
+            let nb = mob_semver_is_numeric(&ib[i]);
+            if na && nb {
+                // No leading zeros, so longer means larger.
+                if ia[i].len() != ib[i].len() {
+                    return if ia[i].len() < ib[i].len() {
+                        0 - 1
+                    } else { 1 };
+                }
+                return if ia[i] < ib[i] { 0 - 1 } else { 1 };
+            }
+            // Numeric identifiers rank below alphanumeric.
+            if na { return 0 - 1; }
+            if nb { return 1; }
+            return if ia[i] < ib[i] { 0 - 1 } else { 1 };
+        }
+        i = i + 1;
+    }
+    if ia.len() == ib.len() { return 0; }
+    return if ia.len() < ib.len() { 0 - 1 } else { 1 };
+}
+
+// ---------- percent codec + deep-link builder ----------
+fn mob_lower_str(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        out += byte_string(mob_lower_byte(s.byte_at(i)));
+        i = i + 1;
+    }
+    return out;
+}
+fn mob_list_contains_ci(list: &List<String>,
+                        value: &String) -> Bool {
+    var i = 0;
+    while i < list.len() {
+        if mob_lower_str(&list[i]) == value { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+struct MobDecoded {
+    ok: Bool,
+    value: String
+}
+fn mob_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    return 0 - 1;
+}
+// Percent-decode; a malformed % escape is an error, never a
+// literal '%' passed through (that is how smuggling starts).
+fn mob_percent_decode(s: &String,
+                      plus_as_space: Bool) -> MobDecoded {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 {
+            if i + 2 >= s.len() {
+                return MobDecoded { ok: false, value: "" };
+            }
+            let hi = mob_hex_value(s.byte_at(i + 1));
+            let lo = mob_hex_value(s.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return MobDecoded { ok: false, value: "" };
+            }
+            let byte = hi * 16 + lo;
+            if byte == 0 {
+                return MobDecoded { ok: false, value: "" };
+            }
+            out += byte_string(byte);
+            i = i + 3;
+        } else if b == 43 && plus_as_space {
+            out += " ";
+            i = i + 1;
+        } else {
+            out += byte_string(b);
+            i = i + 1;
+        }
+    }
+    return MobDecoded { ok: true, value: out };
+}
+// Percent-encode everything except unreserved [A-Za-z0-9-._~].
+fn mob_percent_encode(s: &String) -> String {
+    let digits = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = mob_is_alnum(b) || b == 45 || b == 46
+            || b == 95 || b == 126;
+        if unreserved {
+            out += byte_string(b);
+        } else {
+            out += "%";
+            out += digits.slice(b / 16, b / 16 + 1);
+            out += digits.slice(b % 16, b % 16 + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Build a deep link the router will accept back: scheme/host
+// lowercased, each path segment and query pair encoded. ""
+// when inputs are unusable (blank scheme/host, no segments,
+// mismatched query lists, secret-looking query key).
+fn mob_link_build(scheme: &String, host: &String,
+                  segments: &List<String>,
+                  query_names: &List<String>,
+                  query_values: &List<String>) -> String {
+    if mob_is_blank(scheme) || mob_is_blank(host)
+        || segments.len() == 0
+        || query_names.len() != query_values.len() {
+        return "";
+    }
+    var out = mob_lower_str(&mob_trim(scheme));
+    out += "://";
+    out += mob_lower_str(&mob_trim(host));
+    var i = 0;
+    while i < segments.len() {
+        if segments[i].len() == 0
+            || segments[i] == ".." || segments[i] == "." {
+            return "";
+        }
+        out += "/";
+        out += mob_percent_encode(&segments[i]);
+        i = i + 1;
+    }
+    var q = 0;
+    while q < query_names.len() {
+        if query_names[q].len() == 0
+            || mob_has_secret_word(&query_names[q]) {
+            return "";
+        }
+        out += if q == 0 { "?" } else { "&" };
+        out += mob_percent_encode(&query_names[q]);
+        out += "=";
+        out += mob_percent_encode(&query_values[q]);
+        q = q + 1;
+    }
+    return out;
+}
+
+// ---------- notification quiet hours ----------
+const MOB_NOTIF_DELIVER: Int = 1;
+const MOB_NOTIF_DEFER_QUIET: Int = 2;
+const MOB_NOTIF_REJECT: Int = 3;
+// Is minute_of_day (0..1439) inside [start, end)? The window
+// may wrap midnight (22:00-07:00). start == end means no quiet
+// hours. Invalid minutes are not quiet (fail open for urgent
+// app logic, the decision fn validates separately).
+fn mob_notif_quiet_active(minute_of_day: Int, start: Int,
+                          end: Int) -> Bool {
+    if minute_of_day < 0 || minute_of_day > 1439
+        || start < 0 || start > 1439 || end < 0 || end > 1439
+        || start == end {
+        return false;
+    }
+    if start < end {
+        return minute_of_day >= start && minute_of_day < end;
+    }
+    return minute_of_day >= start || minute_of_day < end;
+}
+// Minutes until quiet hours end (0 when not quiet): when the
+// adapter should re-offer a deferred notification.
+fn mob_notif_quiet_remaining(minute_of_day: Int, start: Int,
+                             end: Int) -> Int {
+    if !mob_notif_quiet_active(minute_of_day, start, end) {
+        return 0;
+    }
+    if minute_of_day < end { return end - minute_of_day; }
+    return 1440 - minute_of_day + end;
+}
+// Full decision: validation first (a sensitive notification is
+// rejected even at noon), then quiet hours defer non-urgent
+// ones. Urgent bypasses quiet hours, never validation.
+fn mob_notif_decision(center: &MobNotificationCenter,
+                      channel_id: &String, title: &String,
+                      body: &String, category: &String,
+                      minute_of_day: Int, quiet_start: Int,
+                      quiet_end: Int, urgent: Bool) -> Int {
+    if mob_notif_validate(center, channel_id, title, body,
+                          category) != MOB_NOTIF_OK {
+        return MOB_NOTIF_REJECT;
+    }
+    if minute_of_day < 0 || minute_of_day > 1439 {
+        return MOB_NOTIF_REJECT;
+    }
+    if !urgent && mob_notif_quiet_active(minute_of_day,
+                                         quiet_start,
+                                         quiet_end) {
+        return MOB_NOTIF_DEFER_QUIET;
+    }
+    return MOB_NOTIF_DELIVER;
+}
+
+// ---------- unique background work (WorkManager-style) ----------
+// Schedule under a unique name: if a pending/running task with
+// that name exists, KEEP returns its id unchanged, REPLACE
+// cancels it and schedules fresh. Returns the (new or kept) id,
+// or -1 for an invalid spec.
+const MOB_BG_KEEP: Int = 1;
+const MOB_BG_REPLACE: Int = 2;
+fn mob_bg_schedule_unique(sched: &mut MobBackgroundScheduler,
+                          name: &String, policy: Int,
+                          kind: Int, requires_network: Int,
+                          requires_charging: Bool,
+                          min_battery: Int, earliest: Int,
+                          deadline: Int,
+                          max_attempts: Int) -> Int {
+    if policy != MOB_BG_KEEP && policy != MOB_BG_REPLACE {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < sched.tasks.len() {
+        let task = &sched.tasks[i];
+        if task.name == mob_trim(name)
+            && (task.state == MOB_BG_PENDING
+                || task.state == MOB_BG_RUNNING) {
+            if policy == MOB_BG_KEEP {
+                return task.id;
+            }
+            let old_id = task.id;
+            mob_bg_cancel(sched, old_id);
+            break;
+        }
+        i = i + 1;
+    }
+    return mob_bg_schedule(sched, name, kind, requires_network,
+                           requires_charging, min_battery,
+                           earliest, deadline, max_attempts);
+}
+
+// ---------- permission ask decision ----------
+const MOB_PERM_ASK: Int = 1;
+const MOB_PERM_ALREADY_GRANTED: Int = 2;
+const MOB_PERM_GO_SETTINGS: Int = 3;
+const MOB_PERM_FEATURE_OFF: Int = 4;
+const MOB_PERM_NOT_DECLARED: Int = 5;
+// What the UI should do before any prompt: ask now, proceed
+// (granted/limited), send the user to Settings (denied-forever
+// / needs-settings -- prompting again is impossible), or turn
+// the feature off quietly (unavailable).
+fn mob_perm_ask_decision(broker: &MobPermissionBroker,
+                         name: &String) -> Int {
+    let at = mob_perm_index(broker, name);
+    if at < 0 { return MOB_PERM_NOT_DECLARED; }
+    let state = broker.permissions[at].state;
+    if state == MOB_PERM_GRANTED || state == MOB_PERM_LIMITED {
+        return MOB_PERM_ALREADY_GRANTED;
+    }
+    if state == MOB_PERM_DENIED_FOREVER
+        || state == MOB_PERM_NEEDS_SETTINGS {
+        return MOB_PERM_GO_SETTINGS;
+    }
+    if state == MOB_PERM_UNAVAILABLE {
+        return MOB_PERM_FEATURE_OFF;
+    }
+    return MOB_PERM_ASK;
+}
+
+// ---------- offline-sync snapshot / restore ----------
+// The queue must survive process death -- that is the whole
+// point of offline sync. Line format with percent-escaped
+// fields and a trailing checksum (mob_checksum over the body);
+// restore refuses anything malformed, checksummed-wrong, or
+// carrying an unregistered model / latest-wins policy, and a
+// RUNNING op comes back PENDING (the process died mid-flight;
+// its idempotency key makes the retry safe).
+// Empty fields need a placeholder or the space-split collapses:
+// "~" alone means empty, and a literal '~' is escaped as %7E.
+fn mob_sync_escape(s: &String) -> String {
+    if s.len() == 0 { return "~"; }
+    let encoded = mob_percent_encode(s);
+    var out = "";
+    var i = 0;
+    while i < encoded.len() {
+        if encoded.byte_at(i) == 126 {
+            out += "%7E";
+        } else {
+            out += byte_string(encoded.byte_at(i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn mob_sync_unescape(s: &String) -> MobDecoded {
+    if s == "~" {
+        return MobDecoded { ok: true, value: "" };
+    }
+    return mob_percent_decode(s, false);
+}
+struct MobSyncUint {
+    ok: Bool,
+    value: Int
+}
+fn mob_sync_parse_uint(s: &String) -> MobSyncUint {
+    if s.len() == 0 || s.len() > 9 {
+        return MobSyncUint { ok: false, value: 0 };
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        if !mob_is_digit(s.byte_at(i)) {
+            return MobSyncUint { ok: false, value: 0 };
+        }
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return MobSyncUint { ok: true, value: value };
+}
+fn mob_sync_snapshot(queue: &MobSyncQueue) -> String {
+    var body = "YEVSYNC1\n";
+    body += "next " + to_string(queue.next_id) + "\n";
+    var i = 0;
+    while i < queue.models.len() {
+        body += "model " + mob_sync_escape(&queue.models[i].name)
+            + " " + to_string(queue.models[i].policy) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < queue.ops.len() {
+        let op = &queue.ops[i];
+        body += "op " + to_string(op.id)
+            + " " + mob_sync_escape(&op.model)
+            + " " + mob_sync_escape(&op.entity_id)
+            + " " + to_string(op.kind)
+            + " " + to_string(op.base_version)
+            + " " + mob_sync_escape(&op.idempotency_key)
+            + " " + to_string(op.state)
+            + " " + to_string(op.attempts)
+            + " " + mob_sync_escape(&op.payload)
+            + " " + mob_sync_escape(&op.last_error)
+            + " " + mob_sync_escape(&op.resolution) + "\n";
+        i = i + 1;
+    }
+    return body + "sum " + to_string(mob_checksum(&body)) + "\n";
+}
+struct MobSyncRestore {
+    ok: Bool,
+    queue: MobSyncQueue,
+    error: String
+}
+fn mob_sync_restore_fail(message: &String) -> MobSyncRestore {
+    return MobSyncRestore {
+        ok: false, queue: mob_sync_new(),
+        error: mob_copy(message)
+    };
+}
+fn mob_sync_restore(text: &String) -> MobSyncRestore {
+    let lines = mob_split(text, &"\n");
+    if lines.len() < 3 || lines[0] != "YEVSYNC1" {
+        return mob_sync_restore_fail(&"bad sync snapshot header");
+    }
+    // Verify checksum over everything before the sum line.
+    var sum_at = 0 - 1;
+    var i = 0;
+    while i < lines.len() {
+        if lines[i].starts_with(&"sum ") { sum_at = i; }
+        i = i + 1;
+    }
+    if sum_at < 2 {
+        return mob_sync_restore_fail(&"sync snapshot has no checksum");
+    }
+    var body = "";
+    i = 0;
+    while i < sum_at {
+        body += &lines[i];
+        body += "\n";
+        i = i + 1;
+    }
+    let declared = mob_sync_parse_uint(
+        &lines[sum_at].slice(4, lines[sum_at].len()));
+    if !declared.ok
+        || declared.value != mob_checksum(&body) {
+        return mob_sync_restore_fail(&"sync snapshot checksum mismatch");
+    }
+    var queue = mob_sync_new();
+    i = 1;
+    while i < sum_at {
+        let fields = mob_split(&lines[i], &" ");
+        if fields.len() == 2 && fields[0] == "next" {
+            let parsed = mob_sync_parse_uint(&fields[1]);
+            if !parsed.ok || parsed.value < 1 {
+                return mob_sync_restore_fail(&"bad next id");
+            }
+            queue.next_id = parsed.value;
+        } else if fields.len() == 3 && fields[0] == "model" {
+            let name = mob_sync_unescape(&fields[1]);
+            let policy = mob_sync_parse_uint(&fields[2]);
+            if !name.ok || !policy.ok
+                || !mob_sync_register_model(
+                    &mut queue, &name.value, policy.value) {
+                return mob_sync_restore_fail(&"bad model line");
+            }
+        } else if fields.len() == 12 && fields[0] == "op" {
+            let model = mob_sync_unescape(&fields[2]);
+            let entity = mob_sync_unescape(&fields[3]);
+            let key = mob_sync_unescape(&fields[6]);
+            let payload = mob_sync_unescape(&fields[9]);
+            let last_error = mob_sync_unescape(&fields[10]);
+            let resolution = mob_sync_unescape(&fields[11]);
+            let id = mob_sync_parse_uint(&fields[1]);
+            let kind = mob_sync_parse_uint(&fields[4]);
+            let base_version = mob_sync_parse_uint(&fields[5]);
+            let state = mob_sync_parse_uint(&fields[7]);
+            let attempts = mob_sync_parse_uint(&fields[8]);
+            if !model.ok || !entity.ok || !key.ok || !payload.ok
+                || !last_error.ok || !resolution.ok
+                || !id.ok || !kind.ok || !base_version.ok
+                || !state.ok || !attempts.ok
+                || id.value < 1
+                || kind.value < MOB_SYNC_CREATE
+                || kind.value > MOB_SYNC_DELETE
+                || state.value < MOB_SYNC_PENDING
+                || state.value > MOB_SYNC_DONE
+                || payload.value.len() > MOB_SYNC_MAX_PAYLOAD
+                || mob_sync_model_index(&queue, &model.value) < 0
+                || mob_sync_op_index(&queue, id.value) >= 0 {
+                return mob_sync_restore_fail(&"bad op line");
+            }
+            var restored_state = state.value;
+            if restored_state == MOB_SYNC_RUNNING {
+                restored_state = MOB_SYNC_PENDING;
+            }
+            queue.ops.push(MobSyncOp {
+                id: id.value,
+                model: model.value,
+                entity_id: entity.value,
+                kind: kind.value,
+                payload: payload.value,
+                base_version: base_version.value,
+                idempotency_key: key.value,
+                state: restored_state,
+                attempts: attempts.value,
+                last_error: last_error.value,
+                resolution: resolution.value
+            });
+            if queue.next_id <= id.value {
+                queue.next_id = id.value + 1;
+            }
+        } else if lines[i].len() > 0 {
+            return mob_sync_restore_fail(&"unknown snapshot line");
+        }
+        i = i + 1;
+    }
+    return MobSyncRestore { ok: true, queue: queue, error: "" };
 }

@@ -624,14 +624,8 @@ fn main() -> Int { return 0; }
 fn f(result: Int) -> Int ensures result > 0 { return result; }
 fn main() -> Int { return f(1); }
 """, "E002", "conflicts with the `result` binding"),
-    ("contract_trait_impl", """
-trait T { fn f(self: &Self) -> Int; }
-struct S { x: Int }
-impl T for S {
-    fn f(self: &Self) -> Int requires self.x > 0 { return self.x; }
-}
-fn main() -> Int { return 0; }
-""", "E002", "trait implementation"),
+    # contract_trait_impl: valid since wave 7 contract inheritance
+    # (docs/CONTRACTS.md); covered by check_contracts7.
     ("yield_plain_fn", MAIN % "yield 1;", "E102", "only allowed directly in a `generator fn`"),
     ("yield_in_closure", """
 generator fn g() -> Int {
@@ -759,11 +753,11 @@ PANICS = [
     ("contract_precondition", """
 fn f(x: Int) -> Int requires x > 0 { return x; }
 fn main() -> Int { println(f(0 - 1)); return 0; }
-""", "contract violation: precondition of `f` failed"),
+""", "contract violation: precondition #1 of `f` failed"),
     ("contract_postcondition", """
 fn f(x: Int) -> Int ensures result > 10 { return x; }
 fn main() -> Int { println(f(3)); return 0; }
-""", "contract violation: postcondition of `f` failed"),
+""", "contract violation: postcondition #1 of `f` failed"),
     ("contract_method", """
 struct C { n: Int }
 impl C {
@@ -773,7 +767,7 @@ impl C {
     }
 }
 fn main() -> Int { var c = C { n: 1 }; println(c.bump()); return 0; }
-""", "postcondition of `C::bump` failed"),
+""", "postcondition #1 of `C::bump` failed"),
 ]
 
 
@@ -827,7 +821,7 @@ impl Rect {
     get area -> Int { return self.w; }
     set area(v: Int) { self.w = v; }
 }
-fn clamp(x: Int) -> Int requires x >= 0 { return x; }
+fn clamp(x: Int) -> Int { return x; }  // contracts: formatter refuses them since wave 7
 fn main() -> Int {
     var total = 0;
     outer: for i in 0..3 {

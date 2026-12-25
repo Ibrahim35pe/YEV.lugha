@@ -19,20 +19,37 @@
 // monotonically increasing sequence numbers, so a long run keeps
 // the most recent events instead of growing without bound.
 //
-// Honest boundary: this is not a process debugger. There is no
-// ptrace, no attaching to another process, no single-stepping of
-// machine code and no automatic capture of locals -- the program
+// Honest boundary: this unit is not a process debugger. There
+// is no ptrace and no attaching to another process; the program
 // cooperates by calling dbg_hit / dbg_watch_* where it wants
-// observability. What it gives in return is breakpoints, watches
-// and traces that work in any YEV program today, including in
-// tests, with deterministic output.
+// observability. For interactive debugging of a whole program
+// (line/function breakpoints, stepping, locals, watchpoints,
+// set variable) use `yevc debug` -- see docs/deepen8-debugger.md.
+// What this unit gives in return is breakpoints, watches, frames
+// and traces that work inside any YEV program today, including
+// in tests, with deterministic output.
 
 struct DbgBreakpoint {
     id: Int,
     label: String,
     hits: Int,
     hit_limit: Int,
-    enabled: Bool
+    enabled: Bool,
+    ignore_remaining: Int,
+    has_condition: Bool,
+    cond_var: String,
+    cond_op: String,
+    cond_value: String
+}
+struct DbgFrame {
+    name: String,
+    detail: String
+}
+struct DbgWatchpoint {
+    name: String,
+    value: String,
+    triggers: Int,
+    seen: Bool
 }
 struct DbgWatch {
     name: String,
@@ -48,6 +65,8 @@ struct DbgEvent {
 struct Debugger {
     breakpoints: List<DbgBreakpoint>,
     watches: List<DbgWatch>,
+    frames: List<DbgFrame>,
+    watchpoints: List<DbgWatchpoint>,
     events: List<DbgEvent>,
     next_id: Int,
     next_seq: Int,
@@ -68,7 +87,8 @@ fn debugger_new(max_events: Int) -> Debugger {
         bound = 1000;
     }
     return Debugger {
-        breakpoints: [], watches: [], events: [],
+        breakpoints: [], watches: [], frames: [],
+        watchpoints: [], events: [],
         next_id: 1, next_seq: 1, max_events: bound,
         enabled: true, assertions_passed: 0, assertions_failed: 0
     };
@@ -116,7 +136,9 @@ fn dbg_breakpoint_limited(dbg: &mut Debugger, label: &String,
     }
     dbg.breakpoints.push(DbgBreakpoint {
         id: id, label: dbg_copy(label), hits: 0,
-        hit_limit: limit, enabled: true
+        hit_limit: limit, enabled: true, ignore_remaining: 0,
+        has_condition: false, cond_var: "", cond_op: "",
+        cond_value: ""
     });
     return id;
 }
@@ -146,8 +168,13 @@ fn dbg_hit(dbg: &mut Debugger, label: &String) -> Bool {
     dbg.breakpoints[at].hits = dbg.breakpoints[at].hits + 1;
     let hits = dbg.breakpoints[at].hits;
     let limit = dbg.breakpoints[at].hit_limit;
-    let fires = dbg.enabled && dbg.breakpoints[at].enabled
+    var fires = dbg.enabled && dbg.breakpoints[at].enabled
         && (limit == 0 || hits <= limit);
+    if fires && dbg.breakpoints[at].ignore_remaining > 0 {
+        dbg.breakpoints[at].ignore_remaining =
+            dbg.breakpoints[at].ignore_remaining - 1;
+        fires = false;
+    }
     var detail = "hit ";
     detail += to_string(hits);
     if fires {
@@ -404,4 +431,224 @@ fn dbg_assert_pass_milli(dbg: &Debugger) -> Int {
     let total = dbg.assertions_passed + dbg.assertions_failed;
     if total == 0 { return 0 - 1; }
     return dbg.assertions_passed * 1000 / total;
+}
+
+// ---- deepen8: frames/backtrace, conditional breakpoints,
+// ---- ignore counts, delete, watchpoints ----
+//
+// Frame tracking mirrors a call stack cooperatively:
+// dbg_enter at function entry, dbg_exit before return.
+// dbg_backtrace renders "#0 outermost ... #N innermost" with
+// the detail string each frame was entered with (typically
+// rendered arguments). Exiting a frame that is not innermost
+// (or exiting with an empty stack) is reported, not hidden:
+// dbg_exit returns false and traces a "frame-mismatch" event.
+fn dbg_enter(dbg: &mut Debugger, name: &String,
+             detail: &String) -> Int {
+    dbg.frames.push(DbgFrame {
+        name: dbg_copy(name), detail: dbg_copy(detail)
+    });
+    dbg_record(dbg, &"enter", name, detail);
+    return dbg.frames.len();
+}
+fn dbg_exit(dbg: &mut Debugger, name: &String,
+            detail: &String) -> Bool {
+    let depth = dbg.frames.len();
+    if depth == 0 || &dbg.frames[depth - 1].name != name {
+        dbg_record(dbg, &"frame-mismatch", name, detail);
+        return false;
+    }
+    dbg.frames.remove(depth - 1);
+    dbg_record(dbg, &"exit", name, detail);
+    return true;
+}
+fn dbg_depth(dbg: &Debugger) -> Int {
+    return dbg.frames.len();
+}
+fn dbg_backtrace(dbg: &Debugger) -> String {
+    var out = "";
+    var i = 0;
+    while i < dbg.frames.len() {
+        out += "#";
+        out += to_string(i);
+        out += " ";
+        out += &dbg.frames[i].name;
+        if dbg.frames[i].detail.len() > 0 {
+            out += "(";
+            out += &dbg.frames[i].detail;
+            out += ")";
+        }
+        out += "\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+// Conditional breakpoints: dbg_breakpoint_if registers (or
+// updates) a breakpoint whose condition is `var op value`;
+// dbg_hit_if reaches it supplying the variable's current
+// rendered value and fires only when the condition holds (and
+// the usual enabled/limit/ignore rules pass). Comparison is
+// numeric when both sides parse as integers, string equality
+// otherwise; ordering ops on non-integers never fire.
+struct DbgParsedInt {
+    ok: Bool,
+    value: Int
+}
+fn dbg_parse_int(s: &String) -> DbgParsedInt {
+    var v = 0;
+    var neg = false;
+    var i = 0;
+    if s.len() > 0 && s.slice(0, 1) == "-" {
+        neg = true;
+        i = 1;
+    }
+    if i >= s.len() {
+        return DbgParsedInt { ok: false, value: 0 };
+    }
+    while i < s.len() {
+        let d = s.slice(i, i + 1);
+        var digit = 0 - 1;
+        if d == "0" { digit = 0; } else if d == "1" { digit = 1; }
+        else if d == "2" { digit = 2; }
+        else if d == "3" { digit = 3; }
+        else if d == "4" { digit = 4; }
+        else if d == "5" { digit = 5; }
+        else if d == "6" { digit = 6; }
+        else if d == "7" { digit = 7; }
+        else if d == "8" { digit = 8; }
+        else if d == "9" { digit = 9; }
+        if digit < 0 {
+            return DbgParsedInt { ok: false, value: 0 };
+        }
+        v = v * 10 + digit;
+        i = i + 1;
+    }
+    if neg {
+        v = 0 - v;
+    }
+    return DbgParsedInt { ok: true, value: v };
+}
+fn dbg_condition_holds(op: &String, current: &String,
+                       want: &String) -> Bool {
+    let a = dbg_parse_int(current);
+    let b = dbg_parse_int(want);
+    if a.ok && b.ok {
+        if op == &"==" { return a.value == b.value; }
+        if op == &"!=" { return a.value != b.value; }
+        if op == &"<" { return a.value < b.value; }
+        if op == &"<=" { return a.value <= b.value; }
+        if op == &">" { return a.value > b.value; }
+        if op == &">=" { return a.value >= b.value; }
+        return false;
+    }
+    if op == &"==" { return current == want; }
+    if op == &"!=" { return current != want; }
+    return false;
+}
+fn dbg_breakpoint_if(dbg: &mut Debugger, label: &String,
+                     var_name: &String, op: &String,
+                     value: &String) -> Int {
+    let id = dbg_breakpoint(dbg, label);
+    let at = dbg_breakpoint_index(dbg, label);
+    dbg.breakpoints[at].has_condition = true;
+    dbg.breakpoints[at].cond_var = dbg_copy(var_name);
+    dbg.breakpoints[at].cond_op = dbg_copy(op);
+    dbg.breakpoints[at].cond_value = dbg_copy(value);
+    return id;
+}
+fn dbg_hit_if(dbg: &mut Debugger, label: &String,
+              current_value: &String) -> Bool {
+    let at = dbg_breakpoint_index(dbg, label);
+    if at < 0 {
+        return false;
+    }
+    if dbg.breakpoints[at].has_condition
+        && !dbg_condition_holds(&dbg.breakpoints[at].cond_op,
+                                current_value,
+                                &dbg.breakpoints[at].cond_value) {
+        // Reached but condition false: still a hit, traced as
+        // suppressed by dbg_hit's accounting path below. We
+        // count it here without firing.
+        dbg.breakpoints[at].hits = dbg.breakpoints[at].hits + 1;
+        var detail = "hit ";
+        detail += to_string(dbg.breakpoints[at].hits);
+        detail += " (condition false)";
+        dbg_record(dbg, &"breakpoint", label, &detail);
+        return false;
+    }
+    return dbg_hit(dbg, label);
+}
+// Skip the next `count` firings of a breakpoint (gdb `ignore`);
+// hits are still counted and traced as suppressed.
+fn dbg_ignore(dbg: &mut Debugger, label: &String,
+              count: Int) -> Bool {
+    let at = dbg_breakpoint_index(dbg, label);
+    if at < 0 {
+        return false;
+    }
+    var n = count;
+    if n < 0 {
+        n = 0;
+    }
+    dbg.breakpoints[at].ignore_remaining = n;
+    return true;
+}
+fn dbg_delete_breakpoint(dbg: &mut Debugger,
+                         label: &String) -> Bool {
+    let at = dbg_breakpoint_index(dbg, label);
+    if at < 0 {
+        return false;
+    }
+    dbg.breakpoints.remove(at);
+    return true;
+}
+
+// Watchpoints: like watches, but the return value means
+// "triggered" -- the value changed since the last observation
+// (the first observation only arms the watchpoint). Triggers
+// are counted and traced as "watchpoint" events.
+fn dbg_watchpoint_index(dbg: &Debugger, name: &String) -> Int {
+    var i = 0;
+    while i < dbg.watchpoints.len() {
+        if &dbg.watchpoints[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn dbg_watchpoint(dbg: &mut Debugger, name: &String,
+                  rendered: &String) -> Bool {
+    let at = dbg_watchpoint_index(dbg, name);
+    if at < 0 {
+        dbg.watchpoints.push(DbgWatchpoint {
+            name: dbg_copy(name), value: dbg_copy(rendered),
+            triggers: 0, seen: true
+        });
+        return false;
+    }
+    if &dbg.watchpoints[at].value == rendered {
+        return false;
+    }
+    var detail = dbg_copy(&dbg.watchpoints[at].value);
+    detail += " -> ";
+    detail += rendered;
+    dbg.watchpoints[at].value = dbg_copy(rendered);
+    dbg.watchpoints[at].triggers =
+        dbg.watchpoints[at].triggers + 1;
+    dbg_record(dbg, &"watchpoint", name, &detail);
+    return true;
+}
+fn dbg_watchpoint_int(dbg: &mut Debugger, name: &String,
+                      value: Int) -> Bool {
+    return dbg_watchpoint(dbg, name, &to_string(value));
+}
+fn dbg_watchpoint_triggers(dbg: &Debugger,
+                           name: &String) -> Int {
+    let at = dbg_watchpoint_index(dbg, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return dbg.watchpoints[at].triggers;
 }

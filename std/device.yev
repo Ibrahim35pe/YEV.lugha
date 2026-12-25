@@ -449,14 +449,14 @@ fn device_total_processes() -> Int {
     return device_parse_uint_from(&content, i + 1);
 }
 // Bytes -> human size with one decimal, binary units:
-// "512 B", "1.5 KiB", "2.0 MiB", "3.0 GiB" (caps at GiB).
+// "512 B", "1.5 KiB", "2.0 MiB", "3.0 GiB" (caps at TiB).
 fn device_format_bytes(bytes: Int) -> String {
     if bytes < 0 { return "unknown"; }
     if bytes < 1024 { return to_string(bytes) + " B"; }
-    let units = ["KiB", "MiB", "GiB"];
+    let units = ["KiB", "MiB", "GiB", "TiB"];
     var value = toFloat(bytes);
     var u = 0 - 1;
-    while value >= 1024.0 && u < 2 {
+    while value >= 1024.0 && u < 3 {
         value = value / 1024.0;
         u = u + 1;
     }
@@ -465,5 +465,365 @@ fn device_format_bytes(bytes: Int) -> String {
     var w = whole;
     var t = tenth;
     if t >= 10 { w = w + 1; t = 0; }
+    // Rounding must not print "1024.0 KiB": promote a unit.
+    if w >= 1024 && u < 3 { return "1.0 " + units[u + 1]; }
     return to_string(w) + "." + to_string(t) + " " + units[u];
+}
+
+// ---- deepen8: cpu times/usage, swap, battery, thermal, net,
+// ---- self process, boot/arch/freq, pure parsers ----
+// Every parser below takes file CONTENT, so it is testable
+// against fixtures; the live wrappers read the real /proc or
+// /sys file. Unknown stays -1 / "" / present=false, never a
+// fabricated zero.
+
+fn device_parse_meminfo_kb(content: &String, label: &String) -> Int {
+    if content.len() == 0 { return 0 - 1; }
+    let value = device_label_value(content, label);
+    if value.len() == 0 { return 0 - 1; }
+    return device_parse_uint_from(&value, 0);
+}
+fn device_swap_total_kb() -> Int {
+    return device_meminfo_kb(&"SwapTotal");
+}
+fn device_swap_free_kb() -> Int {
+    return device_meminfo_kb(&"SwapFree");
+}
+// Swap used per-mille; -1 unknown, 0 when there is no swap.
+fn device_swap_used_per_mille_from(content: &String) -> Int {
+    let total = device_parse_meminfo_kb(content, &"SwapTotal");
+    let free = device_parse_meminfo_kb(content, &"SwapFree");
+    if total < 0 || free < 0 { return 0 - 1; }
+    if total == 0 { return 0; }
+    var used = total - free;
+    if used < 0 { used = 0; }
+    if used > total { used = total; }
+    return used * 1000 / total;
+}
+fn device_swap_used_per_mille() -> Int {
+    return device_swap_used_per_mille_from(
+        &device_read(&"/proc/meminfo"));
+}
+fn device_mem_used_kb() -> Int {
+    let total = device_mem_total_kb();
+    let avail = device_mem_available_kb();
+    if total < 0 || avail < 0 { return 0 - 1; }
+    var used = total - avail;
+    if used < 0 { used = 0; }
+    return used;
+}
+
+struct DeviceCpuTimes {
+    valid: Bool,
+    user: Int, nice: Int, system: Int, idle: Int,
+    iowait: Int, irq: Int, softirq: Int, steal: Int,
+    guest: Int, guest_nice: Int,
+    total: Int, busy: Int
+}
+fn device_cpu_times_invalid() -> DeviceCpuTimes {
+    return DeviceCpuTimes {
+        valid: false, user: 0, nice: 0, system: 0, idle: 0,
+        iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0,
+        guest_nice: 0, total: 0, busy: 0
+    };
+}
+// Parse one "cpu"/"cpuN" line of /proc/stat content. index -1 is
+// the aggregate, >=0 that logical CPU. guest time is already
+// counted inside user (and guest_nice inside nice) by the
+// kernel, so total excludes both -- counting them twice is the
+// classic /proc/stat bug. busy = total - idle - iowait.
+fn device_parse_cpu_times(content: &String,
+                          index: Int) -> DeviceCpuTimes {
+    var want = "cpu";
+    if index >= 0 { want = "cpu" + to_string(index); }
+    var line_start = 0;
+    while line_start < content.len() {
+        var line_end = line_start;
+        while line_end < content.len()
+            && content.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        let line = content.slice(line_start, line_end);
+        if line.len() > want.len()
+            && line.slice(0, want.len()) == want
+            && device_is_space(line.byte_at(want.len())) {
+            var fields: List<Int> = [];
+            var i = want.len();
+            while fields.len() < 10 {
+                while i < line.len()
+                    && device_is_space(line.byte_at(i)) {
+                    i = i + 1;
+                }
+                if i >= line.len() { break; }
+                let v = device_parse_uint_from(&line, i);
+                if v < 0 {
+                    return device_cpu_times_invalid();
+                }
+                fields.push(v);
+                while i < line.len() && line.byte_at(i) >= 48
+                    && line.byte_at(i) <= 57 {
+                    i = i + 1;
+                }
+            }
+            if fields.len() < 4 {
+                return device_cpu_times_invalid();
+            }
+            while fields.len() < 10 { fields.push(0); }
+            let total = fields[0] + fields[1] + fields[2]
+                + fields[3] + fields[4] + fields[5] + fields[6]
+                + fields[7];
+            return DeviceCpuTimes {
+                valid: true,
+                user: fields[0], nice: fields[1],
+                system: fields[2], idle: fields[3],
+                iowait: fields[4], irq: fields[5],
+                softirq: fields[6], steal: fields[7],
+                guest: fields[8], guest_nice: fields[9],
+                total: total,
+                busy: total - fields[3] - fields[4]
+            };
+        }
+        line_start = line_end + 1;
+    }
+    return device_cpu_times_invalid();
+}
+fn device_cpu_times(index: Int) -> DeviceCpuTimes {
+    return device_parse_cpu_times(
+        &device_read(&"/proc/stat"), index);
+}
+// CPU usage per-mille between two snapshots (0..1000). -1 when
+// either is invalid, counters went backwards (reboot/wrap), or
+// no time elapsed. This is the only honest way to report usage:
+// a single /proc/stat read is a since-boot average, not "now".
+fn device_cpu_usage_per_mille(before: &DeviceCpuTimes,
+                              after: &DeviceCpuTimes) -> Int {
+    if !before.valid || !after.valid { return 0 - 1; }
+    var d_total = after.total - before.total;
+    var d_busy = after.busy - before.busy;
+    if d_total <= 0 || d_busy < 0 { return 0 - 1; }
+    if d_busy > d_total { d_busy = d_total; }
+    while d_total > 9000000000000000 {
+        d_total = d_total / 1000;
+        d_busy = d_busy / 1000;
+    }
+    return d_busy * 1000 / d_total;
+}
+// Boot time, epoch seconds, from the btime line of /proc/stat.
+fn device_parse_boot_time_s(content: &String) -> Int {
+    var line_start = 0;
+    while line_start < content.len() {
+        var line_end = line_start;
+        while line_end < content.len()
+            && content.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        if line_end - line_start > 6
+            && content.slice(line_start, line_start + 5)
+                == "btime" {
+            let line = content.slice(line_start, line_end);
+            return device_parse_uint_from(&line, 5);
+        }
+        line_start = line_end + 1;
+    }
+    return 0 - 1;
+}
+fn device_boot_time_s() -> Int {
+    return device_parse_boot_time_s(&device_read(&"/proc/stat"));
+}
+// Machine architecture as the kernel names it ("x86_64",
+// "aarch64", ...); "" when unknown.
+fn device_arch() -> String {
+    return device_first_line(&"/proc/sys/kernel/arch");
+}
+// Current CPU frequency MHz (floor) from cpuinfo content; -1
+// when the platform does not report "cpu MHz" (most ARM).
+fn device_parse_cpu_freq_mhz(content: &String) -> Int {
+    let value = device_label_value(content, &"cpu MHz");
+    if value.len() == 0 { return 0 - 1; }
+    let milli = device_parse_milli_from(&value, 0);
+    if milli < 0 { return 0 - 1; }
+    return milli / 1000;
+}
+fn device_cpu_freq_mhz() -> Int {
+    return device_parse_cpu_freq_mhz(
+        &device_read(&"/proc/cpuinfo"));
+}
+
+struct DeviceBattery {
+    present: Bool,
+    capacity_pct: Int,
+    status: String,
+    charging: Bool
+}
+// Build a battery reading from the three /sys files' contents
+// (type/capacity/status). present=false unless type is Battery
+// and capacity parses in 0..100: a VM with no battery must say
+// so, not report 0%.
+fn device_parse_battery(type_text: &String,
+                        capacity_text: &String,
+                        status_text: &String) -> DeviceBattery {
+    let kind = device_trim(type_text);
+    let cap = device_parse_uint_from(
+        &device_trim(capacity_text), 0);
+    let status = device_trim(status_text);
+    if kind != "Battery" || cap < 0 || cap > 100 {
+        return DeviceBattery {
+            present: false, capacity_pct: 0 - 1,
+            status: "", charging: false
+        };
+    }
+    let charging = status == "Charging" || status == "Full";
+    return DeviceBattery {
+        present: true, capacity_pct: cap,
+        status: device_copy(&status), charging: charging
+    };
+}
+fn device_battery() -> DeviceBattery {
+    var names: List<String> = ["BAT0", "BAT1", "BAT2"];
+    var i = 0;
+    while i < names.len() {
+        let base = "/sys/class/power_supply/" + &names[i];
+        let kind = device_read(&(base + "/type"));
+        if kind.len() > 0 {
+            let parsed = device_parse_battery(
+                &kind,
+                &device_read(&(base + "/capacity")),
+                &device_read(&(base + "/status")));
+            if parsed.present { return parsed; }
+        }
+        i = i + 1;
+    }
+    return device_parse_battery(&"", &"", &"");
+}
+// Thermal zone temperature in milli-degrees C from the sysfs
+// text (already millidegrees there); -1 when unparseable. A
+// leading minus is honoured (sub-zero sensors exist).
+fn device_parse_thermal_milli_c(text: &String) -> Int {
+    let t = device_trim(text);
+    if t.len() == 0 { return 0 - 1; }
+    if t.byte_at(0) == 45 {
+        let v = device_parse_uint_from(&t, 1);
+        if v < 0 { return 0 - 1; }
+        return 0 - v;
+    }
+    return device_parse_uint_from(&t, 0);
+}
+fn device_thermal_milli_c() -> Int {
+    return device_parse_thermal_milli_c(&device_read(
+        &"/sys/class/thermal/thermal_zone0/temp"));
+}
+
+struct DeviceNetCounters {
+    valid: Bool,
+    name: String,
+    rx_bytes: Int, rx_packets: Int, rx_errors: Int,
+    tx_bytes: Int, tx_packets: Int, tx_errors: Int
+}
+// Interface names from /proc/net/dev content, in file order.
+fn device_parse_net_interfaces(content: &String) -> List<String> {
+    var names: List<String> = [];
+    var line_start = 0;
+    while line_start < content.len() {
+        var line_end = line_start;
+        while line_end < content.len()
+            && content.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        let line = content.slice(line_start, line_end);
+        var colon = 0 - 1;
+        var i = 0;
+        while i < line.len() {
+            if line.byte_at(i) == 58 { colon = i; break; }
+            i = i + 1;
+        }
+        if colon > 0 {
+            let name = device_trim(&line.slice(0, colon));
+            if name.len() > 0 && !name.contains(&"|") {
+                names.push(name);
+            }
+        }
+        line_start = line_end + 1;
+    }
+    return names;
+}
+// Counters for one interface. Columns (kernel order): rx bytes,
+// packets, errs, drop, fifo, frame, compressed, multicast, then
+// the same eight for tx. valid=false when absent/malformed.
+fn device_net_invalid(name: &String) -> DeviceNetCounters {
+    return DeviceNetCounters {
+        valid: false, name: device_copy(name),
+        rx_bytes: 0, rx_packets: 0, rx_errors: 0,
+        tx_bytes: 0, tx_packets: 0, tx_errors: 0
+    };
+}
+fn device_parse_net_counters(content: &String,
+                             name: &String) -> DeviceNetCounters {
+    // (fresh invalid value per return: see device_net_invalid)
+    var line_start = 0;
+    while line_start < content.len() {
+        var line_end = line_start;
+        while line_end < content.len()
+            && content.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        let line = content.slice(line_start, line_end);
+        var colon = 0 - 1;
+        var i = 0;
+        while i < line.len() {
+            if line.byte_at(i) == 58 { colon = i; break; }
+            i = i + 1;
+        }
+        if colon > 0
+            && device_trim(&line.slice(0, colon)) == name {
+            var fields: List<Int> = [];
+            var j = colon + 1;
+            while fields.len() < 16 {
+                while j < line.len()
+                    && device_is_space(line.byte_at(j)) {
+                    j = j + 1;
+                }
+                if j >= line.len() { break; }
+                let v = device_parse_uint_from(&line, j);
+                if v < 0 { return device_net_invalid(name); }
+                fields.push(v);
+                while j < line.len() && line.byte_at(j) >= 48
+                    && line.byte_at(j) <= 57 {
+                    j = j + 1;
+                }
+            }
+            if fields.len() < 16 { return device_net_invalid(name); }
+            return DeviceNetCounters {
+                valid: true, name: device_copy(name),
+                rx_bytes: fields[0], rx_packets: fields[1],
+                rx_errors: fields[2], tx_bytes: fields[8],
+                tx_packets: fields[9], tx_errors: fields[10]
+            };
+        }
+        line_start = line_end + 1;
+    }
+    return device_net_invalid(name);
+}
+fn device_net_interfaces() -> List<String> {
+    return device_parse_net_interfaces(
+        &device_read(&"/proc/net/dev"));
+}
+fn device_net_counters(name: &String) -> DeviceNetCounters {
+    return device_parse_net_counters(
+        &device_read(&"/proc/net/dev"), name);
+}
+// This process, from /proc/self/status content: resident set
+// KiB and thread count; -1 when absent.
+fn device_parse_self_rss_kb(content: &String) -> Int {
+    return device_parse_meminfo_kb(content, &"VmRSS");
+}
+fn device_parse_self_threads(content: &String) -> Int {
+    return device_parse_meminfo_kb(content, &"Threads");
+}
+fn device_self_rss_kb() -> Int {
+    return device_parse_self_rss_kb(
+        &device_read(&"/proc/self/status"));
+}
+fn device_self_threads() -> Int {
+    return device_parse_self_threads(
+        &device_read(&"/proc/self/status"));
 }

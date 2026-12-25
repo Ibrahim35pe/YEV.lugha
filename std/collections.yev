@@ -1100,3 +1100,628 @@ fn list_running_max_ints(xs: &List<Int>) -> List<Int> {
     }
     return out;
 }
+
+// ---------- Set algebra completion + entry API (deepen8) ----------
+// Symmetric difference / superset / disjoint / equality for both
+// set types (Python set API; str_set_equals was missing while
+// int_set_equals existed). Insertion order: symmetric difference
+// lists a-only elements first, then b-only, like Python's
+// order-insensitive result made deterministic.
+fn str_set_equals(a: &StrSet, b: &StrSet) -> Bool {
+    return a.items.len() == b.items.len()
+        && str_set_is_subset(a, b);
+}
+fn int_set_is_superset(a: &IntSet, b: &IntSet) -> Bool {
+    return int_set_is_subset(b, a);
+}
+fn str_set_is_superset(a: &StrSet, b: &StrSet) -> Bool {
+    return str_set_is_subset(b, a);
+}
+fn int_set_is_disjoint(a: &IntSet, b: &IntSet) -> Bool {
+    var i = 0;
+    while i < a.items.len() {
+        if int_set_has(b, a.items[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn str_set_is_disjoint(a: &StrSet, b: &StrSet) -> Bool {
+    var i = 0;
+    while i < a.items.len() {
+        if str_set_has(b, &a.items[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn int_set_symmetric_difference(a: &IntSet, b: &IntSet) -> IntSet {
+    var out = int_set_difference(a, b);
+    var i = 0;
+    while i < b.items.len() {
+        if !int_set_has(a, b.items[i]) {
+            int_set_add(&mut out, b.items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn str_set_symmetric_difference(a: &StrSet, b: &StrSet) -> StrSet {
+    var out = str_set_difference(a, b);
+    var i = 0;
+    while i < b.items.len() {
+        if !str_set_has(a, &b.items[i]) {
+            str_set_add(&mut out, &b.items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Entry API (Rust HashMap::entry / Python dict.setdefault):
+// returns the existing value, or inserts and returns `fallback`.
+fn map_get_or_insert(m: &mut StrIntMap, key: &String,
+                     fallback: Int) -> Int {
+    let at = map_index_keys(&m.keys, key);
+    if at >= 0 {
+        return m.values[at];
+    }
+    map_put(m, key, fallback);
+    return fallback;
+}
+fn strmap_get_or_insert(m: &mut StrStrMap, key: &String,
+                        fallback: &String) -> String {
+    let at = strmap_index_keys(&m.keys, key);
+    if at >= 0 {
+        return m.values[at].slice(0, m.values[at].len());
+    }
+    strmap_put(m, key, fallback);
+    return fallback.slice(0, fallback.len());
+}
+// Remove and return the value (Python dict.pop with default None).
+fn map_pop(m: &mut StrIntMap, key: &String) -> Option<Int> {
+    let at = map_index_keys(&m.keys, key);
+    if at < 0 {
+        return Option::None;
+    }
+    let value = m.values[at];
+    map_remove(m, key);
+    return Option::Some(value);
+}
+fn strmap_pop(m: &mut StrStrMap, key: &String) -> Option<String> {
+    let at = strmap_index_keys(&m.keys, key);
+    if at < 0 {
+        return Option::None;
+    }
+    let value = m.values[at].slice(0, m.values[at].len());
+    strmap_remove(m, key);
+    return Option::Some(value);
+}
+
+// ---------- List search / order helpers (deepen8) ----------
+fn list_contains_int(xs: &List<Int>, value: Int) -> Bool {
+    return list_index_of_int(xs, value) >= 0;
+}
+fn list_index_of_int(xs: &List<Int>, value: Int) -> Int {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == value {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn list_contains_string(xs: &List<String>, value: &String) -> Bool {
+    return list_index_of_string(xs, value) >= 0;
+}
+fn list_index_of_string(xs: &List<String>, value: &String) -> Int {
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == value {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn list_reverse_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = xs.len() - 1;
+    while i >= 0 {
+        out.push(xs[i]);
+        i = i - 1;
+    }
+    return out;
+}
+fn list_reverse_strings(xs: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = xs.len() - 1;
+    while i >= 0 {
+        out.push(xs[i].slice(0, xs[i].len()));
+        i = i - 1;
+    }
+    return out;
+}
+fn list_is_sorted_ints(xs: &List<Int>) -> Bool {
+    var i = 1;
+    while i < xs.len() {
+        if xs[i] < xs[i - 1] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Binary search over an ascending list (Rust slice::binary_search
+// / Java Arrays.binarySearch contract): the index when found,
+// else -(insertion point) - 1. With duplicates, some matching
+// index is returned.
+fn list_binary_search_ints(xs: &List<Int>, value: Int) -> Int {
+    var lo = 0;
+    var hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] < value {
+            lo = mid + 1;
+        } else if xs[mid] > value {
+            hi = mid;
+        } else {
+            return mid;
+        }
+    }
+    return 0 - lo - 1;
+}
+// Pairwise zip, truncated to the shorter list (Python zip).
+fn list_zip_ints(a: &List<Int>, b: &List<Int>)
+        -> List<(Int, Int)> {
+    var out: List<(Int, Int)> = [];
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        out.push((a[i], b[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// Count occurrences of each string (Python collections.Counter).
+fn list_count_strings(xs: &List<String>) -> StrIntMap {
+    var counts = map_new();
+    var i = 0;
+    while i < xs.len() {
+        map_increment(&mut counts, &xs[i], 1);
+        i = i + 1;
+    }
+    return counts;
+}
+// Counter.most_common: (key, count) pairs by count descending,
+// ties in first-insertion order; `limit` <= 0 means all.
+fn map_most_common(m: &StrIntMap, limit: Int)
+        -> List<(String, Int)> {
+    var order: List<Int> = [];
+    var i = 0;
+    while i < m.keys.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    // Stable insertion sort by count descending.
+    i = 1;
+    while i < order.len() {
+        let value = order[i];
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= 0 {
+            if m.values[order[j]] < m.values[value] {
+                order[j + 1] = order[j];
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        order[j + 1] = value;
+        i = i + 1;
+    }
+    var out: List<(String, Int)> = [];
+    i = 0;
+    while i < order.len() && (limit <= 0 || i < limit) {
+        let at = order[i];
+        out.push((m.keys[at].slice(0, m.keys[at].len()),
+            m.values[at]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Deques (deepen8) ----------
+// Double-ended queues (Python collections.deque / Rust VecDeque):
+// push/pop/peek at both ends. Ring-buffer storage, O(1)
+// amortised per operation; capacity doubles when full.
+struct IntDeque {
+    items: List<Int>,
+    head: Int,
+    size: Int
+}
+fn int_deque_new() -> IntDeque {
+    return IntDeque { items: [0, 0, 0, 0], head: 0, size: 0 };
+}
+fn int_deque_size(d: &IntDeque) -> Int {
+    return d.size;
+}
+fn int_deque_is_empty(d: &IntDeque) -> Bool {
+    return d.size == 0;
+}
+fn int_deque_grow(d: &mut IntDeque) -> Unit {
+    var grown: List<Int> = [];
+    var i = 0;
+    while i < d.size {
+        grown.push(d.items[(d.head + i) % d.items.len()]);
+        i = i + 1;
+    }
+    while grown.len() < d.items.len() * 2 {
+        grown.push(0);
+    }
+    d.items = grown;
+    d.head = 0;
+}
+fn int_deque_push_back(d: &mut IntDeque, value: Int) -> Unit {
+    if d.size == d.items.len() {
+        int_deque_grow(d);
+    }
+    d.items[(d.head + d.size) % d.items.len()] = value;
+    d.size = d.size + 1;
+}
+fn int_deque_push_front(d: &mut IntDeque, value: Int) -> Unit {
+    if d.size == d.items.len() {
+        int_deque_grow(d);
+    }
+    d.head = (d.head + d.items.len() - 1) % d.items.len();
+    d.items[d.head] = value;
+    d.size = d.size + 1;
+}
+fn int_deque_pop_front(d: &mut IntDeque) -> Option<Int> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    let value = d.items[d.head];
+    d.head = (d.head + 1) % d.items.len();
+    d.size = d.size - 1;
+    return Option::Some(value);
+}
+fn int_deque_pop_back(d: &mut IntDeque) -> Option<Int> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    d.size = d.size - 1;
+    return Option::Some(
+        d.items[(d.head + d.size) % d.items.len()]);
+}
+fn int_deque_peek_front(d: &IntDeque) -> Option<Int> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    return Option::Some(d.items[d.head]);
+}
+fn int_deque_peek_back(d: &IntDeque) -> Option<Int> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    return Option::Some(
+        d.items[(d.head + d.size - 1) % d.items.len()]);
+}
+fn int_deque_to_list(d: &IntDeque) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < d.size {
+        out.push(d.items[(d.head + i) % d.items.len()]);
+        i = i + 1;
+    }
+    return out;
+}
+fn int_deque_clear(d: &mut IntDeque) -> Unit {
+    d.head = 0;
+    d.size = 0;
+}
+struct StrDeque {
+    items: List<String>,
+    head: Int,
+    size: Int
+}
+fn str_deque_new() -> StrDeque {
+    return StrDeque { items: ["", "", "", ""], head: 0, size: 0 };
+}
+fn str_deque_size(d: &StrDeque) -> Int {
+    return d.size;
+}
+fn str_deque_is_empty(d: &StrDeque) -> Bool {
+    return d.size == 0;
+}
+fn str_deque_grow(d: &mut StrDeque) -> Unit {
+    var grown: List<String> = [];
+    var i = 0;
+    while i < d.size {
+        let at = (d.head + i) % d.items.len();
+        grown.push(d.items[at].slice(0, d.items[at].len()));
+        i = i + 1;
+    }
+    while grown.len() < d.items.len() * 2 {
+        grown.push("");
+    }
+    d.items = grown;
+    d.head = 0;
+}
+fn str_deque_push_back(d: &mut StrDeque, value: &String) -> Unit {
+    if d.size == d.items.len() {
+        str_deque_grow(d);
+    }
+    d.items[(d.head + d.size) % d.items.len()]
+        = value.slice(0, value.len());
+    d.size = d.size + 1;
+}
+fn str_deque_push_front(d: &mut StrDeque, value: &String) -> Unit {
+    if d.size == d.items.len() {
+        str_deque_grow(d);
+    }
+    d.head = (d.head + d.items.len() - 1) % d.items.len();
+    d.items[d.head] = value.slice(0, value.len());
+    d.size = d.size + 1;
+}
+fn str_deque_pop_front(d: &mut StrDeque) -> Option<String> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    let value = d.items[d.head].slice(0, d.items[d.head].len());
+    d.head = (d.head + 1) % d.items.len();
+    d.size = d.size - 1;
+    return Option::Some(value);
+}
+fn str_deque_pop_back(d: &mut StrDeque) -> Option<String> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    d.size = d.size - 1;
+    let at = (d.head + d.size) % d.items.len();
+    return Option::Some(d.items[at].slice(0, d.items[at].len()));
+}
+fn str_deque_peek_front(d: &StrDeque) -> Option<String> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    return Option::Some(d.items[d.head].slice(0, d.items[d.head].len()));
+}
+fn str_deque_peek_back(d: &StrDeque) -> Option<String> {
+    if d.size == 0 {
+        return Option::None;
+    }
+    let at = (d.head + d.size - 1) % d.items.len();
+    return Option::Some(d.items[at].slice(0, d.items[at].len()));
+}
+fn str_deque_to_list(d: &StrDeque) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < d.size {
+        let at = (d.head + i) % d.items.len();
+        out.push(d.items[at].slice(0, d.items[at].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn str_deque_clear(d: &mut StrDeque) -> Unit {
+    d.head = 0;
+    d.size = 0;
+}
+
+// ---------- LRU cache (deepen8) ----------
+// Fixed-capacity least-recently-used String -> String cache
+// (Python functools.lru_cache / Java LinkedHashMap access-order):
+// get and put both mark the key most-recently-used; putting past
+// capacity evicts the least-recently-used key and returns it.
+// Capacity <= 0 is clamped to 1. Linear scan, like the maps.
+struct StrLruCache {
+    keys: List<String>,
+    values: List<String>,
+    capacity: Int
+}
+fn str_lru_new(capacity: Int) -> StrLruCache {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    return StrLruCache { keys: [], values: [], capacity: cap };
+}
+fn str_lru_size(c: &StrLruCache) -> Int {
+    return c.keys.len();
+}
+fn str_lru_touch(c: &mut StrLruCache, at: Int) -> Unit {
+    if at == c.keys.len() - 1 {
+        return;
+    }
+    let key = c.keys[at].slice(0, c.keys[at].len());
+    let value = c.values[at].slice(0, c.values[at].len());
+    var keys: List<String> = [];
+    var values: List<String> = [];
+    var i = 0;
+    while i < c.keys.len() {
+        if i != at {
+            keys.push(c.keys[i].slice(0, c.keys[i].len()));
+            values.push(c.values[i].slice(0, c.values[i].len()));
+        }
+        i = i + 1;
+    }
+    keys.push(key);
+    values.push(value);
+    c.keys = keys;
+    c.values = values;
+}
+fn str_lru_get(c: &mut StrLruCache, key: &String)
+        -> Option<String> {
+    let at = strmap_index_keys(&c.keys, key);
+    if at < 0 {
+        return Option::None;
+    }
+    let value = c.values[at].slice(0, c.values[at].len());
+    str_lru_touch(c, at);
+    return Option::Some(value);
+}
+// Peek without affecting recency.
+fn str_lru_peek(c: &StrLruCache, key: &String) -> Option<String> {
+    let at = strmap_index_keys(&c.keys, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(c.values[at].slice(0, c.values[at].len()));
+}
+// Insert/update; returns the evicted key when capacity forced an
+// eviction, else None.
+fn str_lru_put(c: &mut StrLruCache, key: &String,
+               value: &String) -> Option<String> {
+    let at = strmap_index_keys(&c.keys, key);
+    if at >= 0 {
+        c.values[at] = value.slice(0, value.len());
+        str_lru_touch(c, at);
+        return Option::None;
+    }
+    c.keys.push(key.slice(0, key.len()));
+    c.values.push(value.slice(0, value.len()));
+    if c.keys.len() > c.capacity {
+        let evicted = c.keys[0].slice(0, c.keys[0].len());
+        var keys: List<String> = [];
+        var values: List<String> = [];
+        var i = 1;
+        while i < c.keys.len() {
+            keys.push(c.keys[i].slice(0, c.keys[i].len()));
+            values.push(c.values[i].slice(0, c.values[i].len()));
+            i = i + 1;
+        }
+        c.keys = keys;
+        c.values = values;
+        return Option::Some(evicted);
+    }
+    return Option::None;
+}
+fn str_lru_remove(c: &mut StrLruCache, key: &String) -> Bool {
+    let at = strmap_index_keys(&c.keys, key);
+    if at < 0 {
+        return false;
+    }
+    var keys: List<String> = [];
+    var values: List<String> = [];
+    var i = 0;
+    while i < c.keys.len() {
+        if i != at {
+            keys.push(c.keys[i].slice(0, c.keys[i].len()));
+            values.push(c.values[i].slice(0, c.values[i].len()));
+        }
+        i = i + 1;
+    }
+    c.keys = keys;
+    c.values = values;
+    return true;
+}
+// Keys least- to most-recently-used.
+fn str_lru_keys(c: &StrLruCache) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < c.keys.len() {
+        out.push(c.keys[i].slice(0, c.keys[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Priority queue with payloads (deepen8) ----------
+// Min-heap by priority carrying a String payload (Python heapq
+// tuples / Rust BinaryHeap): smallest priority pops first, ties
+// pop in insertion order (a sequence number makes it stable,
+// which heapq alone is not).
+struct StrPriorityQueue {
+    priorities: List<Int>,
+    seqs: List<Int>,
+    values: List<String>,
+    next_seq: Int
+}
+fn str_pq_new() -> StrPriorityQueue {
+    return StrPriorityQueue {
+        priorities: [], seqs: [], values: [], next_seq: 0
+    };
+}
+fn str_pq_size(q: &StrPriorityQueue) -> Int {
+    return q.values.len();
+}
+fn str_pq_is_empty(q: &StrPriorityQueue) -> Bool {
+    return q.values.len() == 0;
+}
+fn str_pq_before(q: &StrPriorityQueue, a: Int, b: Int) -> Bool {
+    if q.priorities[a] != q.priorities[b] {
+        return q.priorities[a] < q.priorities[b];
+    }
+    return q.seqs[a] < q.seqs[b];
+}
+fn str_pq_swap(q: &mut StrPriorityQueue, a: Int, b: Int) -> Unit {
+    let p = q.priorities[a];
+    q.priorities[a] = q.priorities[b];
+    q.priorities[b] = p;
+    let s = q.seqs[a];
+    q.seqs[a] = q.seqs[b];
+    q.seqs[b] = s;
+    let v = q.values[a].slice(0, q.values[a].len());
+    q.values[a] = q.values[b].slice(0, q.values[b].len());
+    q.values[b] = v;
+}
+fn str_pq_push(q: &mut StrPriorityQueue, priority: Int,
+               value: &String) -> Unit {
+    q.priorities.push(priority);
+    q.seqs.push(q.next_seq);
+    q.next_seq = q.next_seq + 1;
+    q.values.push(value.slice(0, value.len()));
+    var at = q.values.len() - 1;
+    var rising = true;
+    while rising && at > 0 {
+        let parent = (at - 1) / 2;
+        if str_pq_before(q, at, parent) {
+            str_pq_swap(q, at, parent);
+            at = parent;
+        } else {
+            rising = false;
+        }
+    }
+}
+fn str_pq_peek(q: &StrPriorityQueue) -> Option<String> {
+    if q.values.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(q.values[0].slice(0, q.values[0].len()));
+}
+fn str_pq_pop(q: &mut StrPriorityQueue) -> Option<String> {
+    if q.values.len() == 0 {
+        return Option::None;
+    }
+    let top = q.values[0].slice(0, q.values[0].len());
+    let last = q.values.len() - 1;
+    if last > 0 {
+        str_pq_swap(q, 0, last);
+    }
+    match q.priorities.pop() { Some(v) => {}, None => {} };
+    match q.seqs.pop() { Some(v) => {}, None => {} };
+    match q.values.pop() { Some(v) => {}, None => {} };
+    var at = 0;
+    var sinking = true;
+    while sinking {
+        var smallest = at;
+        let left = at * 2 + 1;
+        let right = left + 1;
+        if left < q.values.len() && str_pq_before(q, left, smallest) {
+            smallest = left;
+        }
+        if right < q.values.len()
+            && str_pq_before(q, right, smallest) {
+            smallest = right;
+        }
+        if smallest == at {
+            sinking = false;
+        } else {
+            str_pq_swap(q, at, smallest);
+            at = smallest;
+        }
+    }
+    return Option::Some(top);
+}

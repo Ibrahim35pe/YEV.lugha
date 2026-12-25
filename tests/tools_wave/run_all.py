@@ -182,7 +182,7 @@ def lsp_tests(yevc, tmp):
     legend = caps.get("semanticTokensProvider", {}).get("legend", {})
     check(legend.get("tokenTypes") == ["keyword", "function", "type",
                                        "variable", "property", "enumMember",
-                                       "string", "number"],
+                                       "string", "number", "comment", "parameter"],
           "semantic token legend", str(legend))
     lsp.notify("initialized", {})
 
@@ -234,17 +234,15 @@ def lsp_tests(yevc, tmp):
         "context": {"includeDeclaration": False}})
     check(len(r["result"]) == 1, "references exclude declaration (1)")
 
-    # prepareRename: ok on a use, null on local/keyword/builtin.
+    # prepareRename: ok on a use and on a local (wave 8), null on keyword/builtin.
     r = lsp.request("textDocument/prepareRename",
                     {"textDocument": {"uri": uri}, "position": at_call})
     check(r["result"]["placeholder"] == "norm"
           and r["result"]["range"]["start"] == at_call,
           "prepareRename on use", str(r))
-    for label, needle in (("local", "let s"), ("keyword", "return 0"),
+    for label, needle in (("keyword", "return 0"),
                           ("builtin", "println(h")):
         p = pos_of(DOC, needle)
-        if label == "local":
-            p["character"] += 4
         r = lsp.request("textDocument/prepareRename",
                         {"textDocument": {"uri": uri}, "position": p})
         check(r["result"] is None, f"prepareRename null on {label}", str(r))
@@ -278,8 +276,8 @@ def lsp_tests(yevc, tmp):
     r = lsp.request("textDocument/rename", {
         "textDocument": {"uri": uri}, "position": local_pos,
         "newName": "text"})
-    check(r.get("error", {}).get("code") == -32602,
-          "rename of a local refused (honest scope)", str(r))
+    check("result" in r and len(r["result"]["changes"][uri]) == 1,
+          "rename of a local works (wave 8)", str(r))
 
     # Semantic tokens: delta-decode and classify.
     r = lsp.request("textDocument/semanticTokens/full",

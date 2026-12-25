@@ -14,23 +14,71 @@
 const HTTP_MAX_HEADER: Int = 65536;
 const HTTP_MAX_BODY: Int = 16777216;
 
+// Full IANA status-code registry phrases (RFC 9110 names;
+// previously only 15 codes had text and the rest said "Status").
 fn http_status_text(status: Int) -> String {
     if status == 100 { return "Continue"; }
+    if status == 101 { return "Switching Protocols"; }
+    if status == 102 { return "Processing"; }
+    if status == 103 { return "Early Hints"; }
     if status == 200 { return "OK"; }
     if status == 201 { return "Created"; }
+    if status == 202 { return "Accepted"; }
+    if status == 203 { return "Non-Authoritative Information"; }
     if status == 204 { return "No Content"; }
+    if status == 205 { return "Reset Content"; }
+    if status == 206 { return "Partial Content"; }
+    if status == 207 { return "Multi-Status"; }
+    if status == 208 { return "Already Reported"; }
+    if status == 226 { return "IM Used"; }
+    if status == 300 { return "Multiple Choices"; }
     if status == 301 { return "Moved Permanently"; }
     if status == 302 { return "Found"; }
+    if status == 303 { return "See Other"; }
     if status == 304 { return "Not Modified"; }
+    if status == 305 { return "Use Proxy"; }
+    if status == 307 { return "Temporary Redirect"; }
+    if status == 308 { return "Permanent Redirect"; }
     if status == 400 { return "Bad Request"; }
     if status == 401 { return "Unauthorized"; }
+    if status == 402 { return "Payment Required"; }
     if status == 403 { return "Forbidden"; }
     if status == 404 { return "Not Found"; }
     if status == 405 { return "Method Not Allowed"; }
+    if status == 406 { return "Not Acceptable"; }
+    if status == 407 { return "Proxy Authentication Required"; }
+    if status == 408 { return "Request Timeout"; }
+    if status == 409 { return "Conflict"; }
+    if status == 410 { return "Gone"; }
+    if status == 411 { return "Length Required"; }
+    if status == 412 { return "Precondition Failed"; }
     if status == 413 { return "Content Too Large"; }
+    if status == 414 { return "URI Too Long"; }
+    if status == 415 { return "Unsupported Media Type"; }
+    if status == 416 { return "Range Not Satisfiable"; }
+    if status == 417 { return "Expectation Failed"; }
+    if status == 418 { return "I'm a teapot"; }
+    if status == 421 { return "Misdirected Request"; }
+    if status == 422 { return "Unprocessable Content"; }
+    if status == 423 { return "Locked"; }
+    if status == 424 { return "Failed Dependency"; }
+    if status == 425 { return "Too Early"; }
+    if status == 426 { return "Upgrade Required"; }
+    if status == 428 { return "Precondition Required"; }
+    if status == 429 { return "Too Many Requests"; }
     if status == 431 { return "Request Header Fields Too Large"; }
+    if status == 451 { return "Unavailable For Legal Reasons"; }
     if status == 500 { return "Internal Server Error"; }
     if status == 501 { return "Not Implemented"; }
+    if status == 502 { return "Bad Gateway"; }
+    if status == 503 { return "Service Unavailable"; }
+    if status == 504 { return "Gateway Timeout"; }
+    if status == 505 { return "HTTP Version Not Supported"; }
+    if status == 506 { return "Variant Also Negotiates"; }
+    if status == 507 { return "Insufficient Storage"; }
+    if status == 508 { return "Loop Detected"; }
+    if status == 510 { return "Not Extended"; }
+    if status == 511 { return "Network Authentication Required"; }
     return "Status";
 }
 // A Content-Type is only emitted verbatim when it cannot break out
@@ -96,23 +144,43 @@ fn http_request_target(request: &String) -> String {
 // The path component of the target: query string and fragment are
 // stripped, and an absolute-form target (http://host/path, sent by
 // proxies) is reduced to its path. Percent-encoding is left as-is.
-// "/" for an empty target or a target with no path; "" only when the
-// request line itself is malformed.
+// "/" for an empty target or a target with no path; "*" for the
+// asterisk-form (OPTIONS *); "" only when the request line itself
+// is malformed. A "://" later in the path ("/a://b/c") is path
+// data, not a scheme -- only a valid scheme at the very start of
+// the target counts as absolute-form.
 fn http_request_path(request: &String) -> String {
     let target = http_request_target(request);
     if target.len() == 0 {
         return "";
     }
+    if target == "*" {
+        return "*";
+    }
     var start = 0;
-    // Absolute form: scheme "://" authority [path].
+    // Absolute form: scheme "://" authority [path], where scheme
+    // is ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) at offset 0.
     var i = 0;
     var scheme_end = 0 - 1;
-    while i + 2 < target.len() && scheme_end < 0 {
-        if target.byte_at(i) == 58 && target.byte_at(i + 1) == 47
-            && target.byte_at(i + 2) == 47 {
-            scheme_end = i;
+    while i < target.len() {
+        let b = target.byte_at(i);
+        let scheme_char = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 43 || b == 45 || b == 46;
+        if b == 58 {
+            if i > 0 && i + 2 < target.len()
+                && target.byte_at(i + 1) == 47
+                && target.byte_at(i + 2) == 47 {
+                scheme_end = i;
+            }
+            i = target.len();
+        } else if scheme_char && i > 0 {
+            i = i + 1;
+        } else if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+            i = i + 1;
+        } else {
+            i = target.len();
         }
-        i = i + 1;
     }
     if scheme_end > 0 {
         var j = scheme_end + 3;
@@ -218,19 +286,24 @@ fn http_ascii_ieq(a: &String, b: &String) -> Bool {
     }
     return true;
 }
-// Case-insensitive header lookup over the header block. The value is
-// trimmed of surrounding spaces/tabs. "" when absent (a header that
-// is present with an empty value also gives ""; use
-// http_has_header to distinguish).
-fn http_header_value(request: &String, name: &String) -> String {
+// All values of a header, in wire order, case-insensitive name.
+// Obsolete line folding (a continuation line starting with SP or
+// HTAB, RFC 9112 section 5.2) is unfolded by replacing the fold
+// with a single space, so "X-A: one" + " two" reads "one two"
+// instead of silently truncating at "one". Values are trimmed of
+// surrounding spaces/tabs. Empty list when absent.
+fn http_header_values(request: &String, name: &String)
+        -> List<String> {
+    var out: List<String> = [];
     let header_end = http_header_end(request);
     let limit = if header_end < 0 { request.len() } else { header_end };
-    // Skip the request line.
     var line_start = 0;
     while line_start < limit && request.byte_at(line_start) != 10 {
         line_start = line_start + 1;
     }
     line_start = line_start + 1;
+    var current = "";
+    var have_current = false;
     while line_start < limit {
         var line_end = line_start;
         while line_end < limit && request.byte_at(line_end) != 10 {
@@ -241,40 +314,99 @@ fn http_header_value(request: &String, name: &String) -> String {
             && request.byte_at(content_end - 1) == 13 {
             content_end = content_end - 1;
         }
-        // Find the colon.
-        var colon = line_start;
-        while colon < content_end && request.byte_at(colon) != 58 {
-            colon = colon + 1;
-        }
-        if colon < content_end && colon - line_start == name.len() {
-            var same = true;
-            var k = 0;
-            while k < name.len() {
-                if http_lower_byte(request.byte_at(line_start + k))
-                    != http_lower_byte(name.byte_at(k)) {
-                    same = false;
+        if content_end > line_start
+            && (request.byte_at(line_start) == 32
+                || request.byte_at(line_start) == 9) {
+            // Continuation of the previous header line.
+            if have_current {
+                var a = line_start;
+                var b = content_end;
+                while a < b && (request.byte_at(a) == 32
+                    || request.byte_at(a) == 9) {
+                    a = a + 1;
                 }
-                k = k + 1;
+                while b > a && (request.byte_at(b - 1) == 32
+                    || request.byte_at(b - 1) == 9) {
+                    b = b - 1;
+                }
+                if a < b {
+                    if current.len() > 0 {
+                        current += " ";
+                    }
+                    current += request.slice(a, b);
+                }
             }
-            if same {
-                var value_start = colon + 1;
-                while value_start < content_end
-                    && (request.byte_at(value_start) == 32
-                        || request.byte_at(value_start) == 9) {
-                    value_start = value_start + 1;
+        } else {
+            if have_current {
+                out.push(current);
+                current = "";
+                have_current = false;
+            }
+            var colon = line_start;
+            while colon < content_end && request.byte_at(colon) != 58 {
+                colon = colon + 1;
+            }
+            if colon < content_end && colon - line_start == name.len() {
+                var same = true;
+                var k = 0;
+                while k < name.len() {
+                    if http_lower_byte(request.byte_at(line_start + k))
+                        != http_lower_byte(name.byte_at(k)) {
+                        same = false;
+                    }
+                    k = k + 1;
                 }
-                var value_end = content_end;
-                while value_end > value_start
-                    && (request.byte_at(value_end - 1) == 32
-                        || request.byte_at(value_end - 1) == 9) {
-                    value_end = value_end - 1;
+                if same {
+                    var value_start = colon + 1;
+                    while value_start < content_end
+                        && (request.byte_at(value_start) == 32
+                            || request.byte_at(value_start) == 9) {
+                        value_start = value_start + 1;
+                    }
+                    var value_end = content_end;
+                    while value_end > value_start
+                        && (request.byte_at(value_end - 1) == 32
+                            || request.byte_at(value_end - 1) == 9) {
+                        value_end = value_end - 1;
+                    }
+                    current = request.slice(value_start, value_end);
+                    have_current = true;
                 }
-                return request.slice(value_start, value_end);
             }
         }
         line_start = line_end + 1;
     }
-    return "";
+    if have_current {
+        out.push(current);
+    }
+    return out;
+}
+// Case-insensitive header lookup over the header block: the first
+// value, trimmed and unfolded. "" when absent (a header present
+// with an empty value also gives ""; use http_has_header to
+// distinguish, http_header_values for duplicates).
+fn http_header_value(request: &String, name: &String) -> String {
+    let values = http_header_values(request, name);
+    if values.len() == 0 {
+        return "";
+    }
+    return values[0].slice(0, values[0].len());
+}
+// All values joined with ", " -- the RFC 9110 list combination
+// for repeated field lines. (Do not use for Set-Cookie, whose
+// values must stay separate; use http_header_values there.)
+fn http_header_combined(request: &String, name: &String) -> String {
+    let values = http_header_values(request, name);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < values.len() {
+        if i > 0 {
+            pieces.push(", ");
+        }
+        pieces.push(values[i].slice(0, values[i].len()));
+        i = i + 1;
+    }
+    return http_join_chunks(&pieces);
 }
 fn http_has_header(request: &String, name: &String) -> Bool {
     // Presence check that also sees empty-valued headers: scan for
@@ -307,7 +439,8 @@ fn http_has_header(request: &String, name: &String) -> Bool {
     return false;
 }
 // Content-Length value: -1 when absent, -2 when present but invalid
-// (non-digits, negative, overflowing, or conflicting duplicates).
+// (non-digits, negative, overflowing, or conflicting duplicates;
+// identical duplicates and the "5, 5" list form are accepted).
 fn http_content_length(request: &String) -> Int {
     if !http_has_header(request, &"Content-Length") {
         return 0 - 1;
@@ -349,37 +482,60 @@ fn http_content_length(request: &String) -> Int {
                     || request.byte_at(i) == 9) {
                     i = i + 1;
                 }
-                var value = 0;
-                var digits = 0;
+                // One value, or the RFC 9112 list form of
+                // identical values ("Content-Length: 5, 5") that
+                // proxies produce when merging duplicate fields.
+                // Any disagreement is invalid.
+                var value = 0 - 1;
                 var valid = true;
-                while i < content_end {
-                    let b = request.byte_at(i);
-                    if b >= 48 && b <= 57 {
-                        if value > (9223372036854775807 - (b - 48)) / 10 {
-                            valid = false;
-                        } else {
-                            value = value * 10 + (b - 48);
-                        }
-                        digits = digits + 1;
-                    } else if b == 32 || b == 9 {
-                        // Trailing whitespace only: anything after
-                        // it that is not whitespace invalidates.
-                        var j = i;
-                        while j < content_end
-                            && (request.byte_at(j) == 32
-                                || request.byte_at(j) == 9) {
-                            j = j + 1;
-                        }
-                        if j < content_end {
-                            valid = false;
-                        }
-                        i = content_end - 1;
-                    } else {
+                var part_start = i;
+                var scanning = true;
+                while scanning {
+                    var part_end = part_start;
+                    while part_end < content_end
+                        && request.byte_at(part_end) != 44 {
+                        part_end = part_end + 1;
+                    }
+                    var a = part_start;
+                    var b = part_end;
+                    while a < b && (request.byte_at(a) == 32
+                        || request.byte_at(a) == 9) {
+                        a = a + 1;
+                    }
+                    while b > a && (request.byte_at(b - 1) == 32
+                        || request.byte_at(b - 1) == 9) {
+                        b = b - 1;
+                    }
+                    if a >= b {
                         valid = false;
                     }
-                    i = i + 1;
+                    var part_value = 0;
+                    var k = a;
+                    while k < b {
+                        let digit = request.byte_at(k);
+                        if digit < 48 || digit > 57 {
+                            valid = false;
+                        } else if part_value
+                            > (9223372036854775807 - (digit - 48)) / 10 {
+                            valid = false;
+                        } else {
+                            part_value = part_value * 10 + (digit - 48);
+                        }
+                        k = k + 1;
+                    }
+                    if valid {
+                        if value >= 0 && value != part_value {
+                            valid = false;
+                        }
+                        value = part_value;
+                    }
+                    if part_end >= content_end {
+                        scanning = false;
+                    } else {
+                        part_start = part_end + 1;
+                    }
                 }
-                if !valid || digits == 0 {
+                if !valid || value < 0 {
                     return 0 - 2;
                 }
                 if result >= 0 && result != value {
@@ -515,6 +671,20 @@ fn http_read_request(client: Int) -> HttpRead {
                             return HttpRead {
                                 text: http_response(400, &"text/plain",
                                     &"malformed request line"),
+                                is_error: true
+                            };
+                        }
+                        if http_request_version(&joined).len() == 0 {
+                            return HttpRead {
+                                text: http_response(400, &"text/plain",
+                                    &"unsupported http version"),
+                                is_error: true
+                            };
+                        }
+                        if !http_headers_valid(&joined) {
+                            return HttpRead {
+                                text: http_response(400, &"text/plain",
+                                    &"malformed header line"),
                                 is_error: true
                             };
                         }
@@ -667,7 +837,7 @@ fn http_query_param(query: &String, name: &String) -> String {
         var eq = start;
         while eq < end && query.byte_at(eq) != 61 { eq = eq + 1; }
         let key = http_url_decode(&query.slice(start, eq), true);
-        if &key == name {
+        if end > start && &key == name {
             if eq < end {
                 return http_url_decode(
                     &query.slice(eq + 1, end), true);
@@ -689,13 +859,16 @@ fn http_query_has(query: &String, name: &String) -> Bool {
         var eq = start;
         while eq < end && query.byte_at(eq) != 61 { eq = eq + 1; }
         let key = http_url_decode(&query.slice(start, eq), true);
-        if &key == name { return true; }
+        if end > start && &key == name { return true; }
         if end >= query.len() { return false; }
         start = end + 1;
     }
     return false;
 }
-// Cookie value from a Cookie header value ("a=1; b=2").
+// Cookie value from a Cookie header value ("a=1; b=2"). Spaces
+// around the name and value are trimmed and a DQUOTE-wrapped
+// value is unquoted (RFC 6265 cookie-pair parsing); names are
+// case-sensitive. "" when absent.
 fn http_cookie_value(header: &String, name: &String) -> String {
     var start = 0;
     while start <= header.len() {
@@ -704,11 +877,38 @@ fn http_cookie_value(header: &String, name: &String) -> String {
             end = end + 1;
         }
         var ks = start;
-        while ks < end && header.byte_at(ks) == 32 { ks = ks + 1; }
+        var ke = end;
+        while ks < ke && (header.byte_at(ks) == 32
+            || header.byte_at(ks) == 9) {
+            ks = ks + 1;
+        }
         var eq = ks;
-        while eq < end && header.byte_at(eq) != 61 { eq = eq + 1; }
-        if eq < end && &header.slice(ks, eq) == name {
-            return header.slice(eq + 1, end);
+        while eq < ke && header.byte_at(eq) != 61 { eq = eq + 1; }
+        if eq < ke {
+            var name_end = eq;
+            while name_end > ks
+                && (header.byte_at(name_end - 1) == 32
+                    || header.byte_at(name_end - 1) == 9) {
+                name_end = name_end - 1;
+            }
+            if &header.slice(ks, name_end) == name {
+                var vs = eq + 1;
+                var ve = ke;
+                while vs < ve && (header.byte_at(vs) == 32
+                    || header.byte_at(vs) == 9) {
+                    vs = vs + 1;
+                }
+                while ve > vs && (header.byte_at(ve - 1) == 32
+                    || header.byte_at(ve - 1) == 9) {
+                    ve = ve - 1;
+                }
+                if ve - vs >= 2 && header.byte_at(vs) == 34
+                    && header.byte_at(ve - 1) == 34 {
+                    vs = vs + 1;
+                    ve = ve - 1;
+                }
+                return header.slice(vs, ve);
+            }
         }
         if end >= header.len() { return ""; }
         start = end + 1;
@@ -720,13 +920,59 @@ fn http_status_class(status: Int) -> Int {
     if status < 100 || status > 599 { return 0; }
     return status / 100;
 }
-// Build a client request (HTTP/1.1, Connection: close).
+// Build a client request (HTTP/1.1, Connection: close). The
+// method, host and target are sanitised so a caller-supplied
+// value can never inject extra headers or a second request:
+// the method keeps token characters only (empty becomes GET),
+// CR/LF and spaces are stripped from the host, and CR/LF/space
+// in the target are percent-encoded.
 fn http_build_client_request(method: &String, host: &String,
                              target: &String,
                              body: &String) -> String {
-    var req = method.slice(0, method.len()) + " "
-        + target.slice(0, target.len()) + " HTTP/1.1\r\nHost: "
-        + host.slice(0, host.len())
+    var clean_method = "";
+    var i = 0;
+    while i < method.len() {
+        let b = method.byte_at(i);
+        let token_char = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95;
+        if token_char {
+            clean_method += method.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    if clean_method.len() == 0 {
+        clean_method = "GET";
+    }
+    var clean_host = "";
+    i = 0;
+    while i < host.len() {
+        let b = host.byte_at(i);
+        if b > 32 && b != 127 {
+            clean_host += host.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    var clean_target = "";
+    i = 0;
+    while i < target.len() {
+        let b = target.byte_at(i);
+        if b == 13 {
+            clean_target += "%0D";
+        } else if b == 10 {
+            clean_target += "%0A";
+        } else if b == 32 {
+            clean_target += "%20";
+        } else {
+            clean_target += target.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    if clean_target.len() == 0 {
+        clean_target = "/";
+    }
+    var req = clean_method + " " + clean_target
+        + " HTTP/1.1\r\nHost: " + clean_host
         + "\r\nConnection: close\r\n";
     if body.len() > 0 {
         req += "Content-Length: " + to_string(body.len()) + "\r\n";
@@ -911,6 +1157,33 @@ fn http_decode_chunked(raw: &String) -> HttpChunked {
                     && raw.byte_at(t_content - 1) == 13 {
                     t_content = t_content - 1;
                 }
+                if t_content > pos {
+                    // Trailer lines are header fields: a line
+                    // without a colon (or with space before it)
+                    // is a protocol error, not a trailer.
+                    var colon = pos;
+                    while colon < t_content
+                        && raw.byte_at(colon) != 58 {
+                        colon = colon + 1;
+                    }
+                    var name_ok = colon > pos && colon < t_content;
+                    var nk = pos;
+                    while nk < colon {
+                        let nb = raw.byte_at(nk);
+                        let token_char = (nb >= 65 && nb <= 90)
+                            || (nb >= 97 && nb <= 122)
+                            || (nb >= 48 && nb <= 57) || nb == 45
+                            || nb == 95;
+                        if !token_char {
+                            name_ok = false;
+                        }
+                        nk = nk + 1;
+                    }
+                    if !name_ok {
+                        return http_chunked_invalid(
+                            &"bad chunk trailer line");
+                    }
+                }
                 if t_content == pos {
                     return HttpChunked {
                         complete: true, valid: true,
@@ -958,38 +1231,51 @@ fn http_decode_chunked(raw: &String) -> HttpChunked {
     }
     return http_chunked_incomplete();
 }
-// True when the header block's Transfer-Encoding ends in the
-// chunked coding (the only form this unit decodes).
+// True when the message's Transfer-Encoding ends in the chunked
+// coding (the only form this unit decodes). Every
+// Transfer-Encoding field line counts (a second line carrying
+// "chunked" after a first carrying "gzip" is chunked), and
+// transfer-extension parameters ("chunked; foo=bar") are ignored.
 fn http_is_chunked(message: &String) -> Bool {
-    let value = http_header_value(message,
+    let values = http_header_values(message,
         &"Transfer-Encoding");
-    if value.len() == 0 {
-        return false;
-    }
-    let lower = value.lower();
-    var start = 0;
     var last = "";
-    while start <= lower.len() {
-        var end = start;
-        while end < lower.len() && lower.byte_at(end) != 44 {
-            end = end + 1;
-        }
-        var a = start;
-        var b = end;
-        while a < b && (lower.byte_at(a) == 32
-            || lower.byte_at(a) == 9) {
-            a = a + 1;
-        }
-        while b > a && (lower.byte_at(b - 1) == 32
-            || lower.byte_at(b - 1) == 9) {
-            b = b - 1;
-        }
-        last = lower.slice(a, b);
-        if end >= lower.len() {
+    var v = 0;
+    while v < values.len() {
+        let lower = values[v].lower();
+        var start = 0;
+        while start <= lower.len() {
+            var end = start;
+            while end < lower.len() && lower.byte_at(end) != 44 {
+                end = end + 1;
+            }
+            var a = start;
+            var b = end;
+            while a < b && (lower.byte_at(a) == 32
+                || lower.byte_at(a) == 9) {
+                a = a + 1;
+            }
+            while b > a && (lower.byte_at(b - 1) == 32
+                || lower.byte_at(b - 1) == 9) {
+                b = b - 1;
+            }
+            // Drop any ";parameter" suffix from the coding token.
+            var semi = a;
+            while semi < b && lower.byte_at(semi) != 59 {
+                semi = semi + 1;
+            }
+            var token_end = semi;
+            while token_end > a
+                && (lower.byte_at(token_end - 1) == 32
+                    || lower.byte_at(token_end - 1) == 9) {
+                token_end = token_end - 1;
+            }
+            if token_end > a {
+                last = lower.slice(a, token_end);
+            }
             start = end + 1;
-        } else {
-            start = end + 1;
         }
+        v = v + 1;
     }
     return &last == &"chunked";
 }
@@ -1120,6 +1406,20 @@ fn http_read_request_full(client: Int) -> HttpRead {
                     return HttpRead {
                         text: http_response(400, &"text/plain",
                             &"malformed request line"),
+                        is_error: true
+                    };
+                }
+                if http_request_version(&header_block).len() == 0 {
+                    return HttpRead {
+                        text: http_response(400, &"text/plain",
+                            &"unsupported http version"),
+                        is_error: true
+                    };
+                }
+                if !http_headers_valid(&header_block) {
+                    return HttpRead {
+                        text: http_response(400, &"text/plain",
+                            &"malformed header line"),
                         is_error: true
                     };
                 }
@@ -1264,7 +1564,8 @@ fn http_parse_response(raw: &String) -> HttpResponseParts {
             headers: "", body: "", trailers: "", error: ""
         };
     }
-    // Status line: HTTP/x.y SP code ...
+    // Status line: HTTP/D.D SP code [SP reason] -- strictly, so
+    // "HTTP/ 200OK" is malformed, not a 200.
     var status = 0;
     var digits = 0;
     var i = 0;
@@ -1272,8 +1573,11 @@ fn http_parse_response(raw: &String) -> HttpResponseParts {
         && raw.byte_at(i) != 10 {
         i = i + 1;
     }
-    if i == 0 || i >= raw.len() || raw.byte_at(i) != 32
-        || &raw.slice(0, 5) != &"HTTP/" {
+    var version_ok = i == 8 && &raw.slice(0, 5) == &"HTTP/"
+        && raw.byte_at(5) >= 48 && raw.byte_at(5) <= 57
+        && raw.byte_at(6) == 46
+        && raw.byte_at(7) >= 48 && raw.byte_at(7) <= 57;
+    if !version_ok || i >= raw.len() || raw.byte_at(i) != 32 {
         return HttpResponseParts {
             ok: false, complete: true, status: 0,
             headers: "", body: "", trailers: "",
@@ -1286,6 +1590,10 @@ fn http_parse_response(raw: &String) -> HttpResponseParts {
         status = status * 10 + (raw.byte_at(i) - 48);
         digits = digits + 1;
         i = i + 1;
+    }
+    if i < raw.len() && raw.byte_at(i) != 32
+        && raw.byte_at(i) != 13 && raw.byte_at(i) != 10 {
+        digits = 0;
     }
     if digits != 3 || status < 100 || status > 599 {
         return HttpResponseParts {
@@ -1444,4 +1752,565 @@ fn http_client_roundtrip_full(host: &String, port: Int,
         ok: false, complete: true, status: 0, headers: "",
         body: "", trailers: "", error: "incomplete response"
     };
+}
+
+// ---------- Request validation + helpers (deepen8) ----------
+// The HTTP version of a request line as "1.0" / "1.1", or ""
+// when the request line does not end in a supported version
+// (previously "GET / XYZ/9" was accepted as a request).
+fn http_request_version(request: &String) -> String {
+    var line_end = 0;
+    while line_end < request.len() && request.byte_at(line_end) != 10 {
+        line_end = line_end + 1;
+    }
+    var content_end = line_end;
+    if content_end > 0 && request.byte_at(content_end - 1) == 13 {
+        content_end = content_end - 1;
+    }
+    // Version is the third space-separated token.
+    var spaces = 0;
+    var i = 0;
+    var version_start = 0 - 1;
+    while i < content_end {
+        if request.byte_at(i) == 32 {
+            spaces = spaces + 1;
+            if spaces == 2 {
+                version_start = i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if spaces != 2 || version_start < 0 {
+        return "";
+    }
+    let version = request.slice(version_start, content_end);
+    if version == "HTTP/1.1" {
+        return "1.1";
+    }
+    if version == "HTTP/1.0" {
+        return "1.0";
+    }
+    return "";
+}
+// Every header line is "token: value" (obs-fold continuations
+// allowed). A line with no colon, whitespace before the colon, or
+// a non-token name makes the block invalid -- the shape request
+// smuggling hides in, which the readers now reject with 400
+// instead of silently ignoring the line.
+fn http_headers_valid(request: &String) -> Bool {
+    let header_end = http_header_end(request);
+    let limit = if header_end < 0 { request.len() } else { header_end };
+    var line_start = 0;
+    while line_start < limit && request.byte_at(line_start) != 10 {
+        line_start = line_start + 1;
+    }
+    line_start = line_start + 1;
+    var seen_header = false;
+    while line_start < limit {
+        var line_end = line_start;
+        while line_end < limit && request.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && request.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        if content_end == line_start {
+            return true;
+        }
+        if request.byte_at(line_start) == 32
+            || request.byte_at(line_start) == 9 {
+            if !seen_header {
+                return false;
+            }
+        } else {
+            var colon = line_start;
+            while colon < content_end && request.byte_at(colon) != 58 {
+                colon = colon + 1;
+            }
+            if colon == line_start || colon >= content_end {
+                return false;
+            }
+            var k = line_start;
+            while k < colon {
+                let b = request.byte_at(k);
+                let token_char = (b >= 33 && b <= 126)
+                    && b != 40 && b != 41 && b != 60 && b != 62
+                    && b != 64 && b != 44 && b != 59 && b != 58
+                    && b != 92 && b != 34 && b != 47 && b != 91
+                    && b != 93 && b != 63 && b != 61 && b != 123
+                    && b != 125;
+                if !token_char {
+                    return false;
+                }
+                k = k + 1;
+            }
+            seen_header = true;
+        }
+        line_start = line_end + 1;
+    }
+    return true;
+}
+// A response with caller-supplied extra headers. Names must be
+// tokens and values printable ASCII without CR/LF; anything else
+// is dropped, never emitted (header-injection safe, like
+// http_safe_content_type). Content-Length / Transfer-Encoding /
+// Connection in `extra` are ignored: framing stays owned here.
+fn http_response_with_headers(status: Int, content_type: &String,
+                              extra: &List<(String, String)>,
+                              body: &String) -> String {
+    var code = status;
+    if code < 100 || code > 599 {
+        code = 500;
+    }
+    var out: String = "HTTP/1.1 ";
+    out += to_string(code);
+    out += " ";
+    out += http_status_text(code);
+    out += "\r\nContent-Type: ";
+    out += http_safe_content_type(content_type);
+    var i = 0;
+    while i < extra.len() {
+        let name = extra[i].0.slice(0, extra[i].0.len());
+        let value = extra[i].1.slice(0, extra[i].1.len());
+        var name_ok = name.len() > 0;
+        var k = 0;
+        while k < name.len() {
+            let b = name.byte_at(k);
+            let token_char = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                || b == 45 || b == 95;
+            if !token_char {
+                name_ok = false;
+            }
+            k = k + 1;
+        }
+        var value_ok = true;
+        k = 0;
+        while k < value.len() {
+            let b = value.byte_at(k);
+            if b < 32 || b > 126 {
+                value_ok = false;
+            }
+            k = k + 1;
+        }
+        if name_ok && value_ok
+            && !http_ascii_ieq(&name, &"Content-Length")
+            && !http_ascii_ieq(&name, &"Transfer-Encoding")
+            && !http_ascii_ieq(&name, &"Connection")
+            && !http_ascii_ieq(&name, &"Content-Type") {
+            out += "\r\n" + name + ": " + value;
+        }
+        i = i + 1;
+    }
+    out += "\r\nContent-Length: ";
+    out += to_string(body.len());
+    out += "\r\nConnection: close\r\n\r\n";
+    out += body;
+    return out;
+}
+// Build an application/x-www-form-urlencoded body (or query
+// string) from pairs: RFC 3986 unreserved bytes pass, space is
+// "+", everything else is percent-encoded (Python urlencode /
+// URLSearchParams form).
+fn http_form_encode(pairs: &List<(String, String)>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < pairs.len() {
+        if i > 0 {
+            pieces.push("&");
+        }
+        pieces.push(http_form_component(&pairs[i].0));
+        pieces.push("=");
+        pieces.push(http_form_component(&pairs[i].1));
+        i = i + 1;
+    }
+    return http_join_chunks(&pieces);
+}
+fn http_form_component(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126;
+        if unreserved {
+            pieces.push(s.slice(i, i + 1));
+        } else if b == 32 {
+            pieces.push("+");
+        } else {
+            pieces.push("%" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1));
+        }
+        i = i + 1;
+    }
+    return http_join_chunks(&pieces);
+}
+// A Set-Cookie header value. Name/value are stripped of bytes
+// that could break the header (controls, ';', space in the name);
+// max_age < 0 omits Max-Age, path "" omits Path, same_site ""
+// omits SameSite (pass "Lax" / "Strict" / "None").
+fn http_set_cookie(name: &String, value: &String, max_age: Int,
+                   path: &String, http_only: Bool, secure: Bool,
+                   same_site: &String) -> String {
+    var clean_name = "";
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b > 32 && b < 127 && b != 59 && b != 61 && b != 44 {
+            clean_name += name.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    var clean_value = "";
+    i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b > 32 && b < 127 && b != 59 && b != 44 && b != 34
+            && b != 92 {
+            clean_value += value.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    var out = clean_name + "=" + clean_value;
+    if max_age >= 0 {
+        out += "; Max-Age=" + to_string(max_age);
+    }
+    if path.len() > 0 {
+        var clean_path = "";
+        i = 0;
+        while i < path.len() {
+            let b = path.byte_at(i);
+            if b > 32 && b < 127 && b != 59 {
+                clean_path += path.slice(i, i + 1);
+            }
+            i = i + 1;
+        }
+        out += "; Path=" + clean_path;
+    }
+    if http_only {
+        out += "; HttpOnly";
+    }
+    if secure {
+        out += "; Secure";
+    }
+    if same_site == "Lax" || same_site == "Strict"
+        || same_site == "None" {
+        out += "; SameSite=" + same_site.slice(0, same_site.len());
+    }
+    return out;
+}
+// Single-range Range header parsing (RFC 9110 section 14.2):
+// "bytes=start-end", "bytes=start-", "bytes=-suffix" against a
+// representation of `size` bytes. ok=false for malformed or
+// multi-range headers; satisfiable=false when ok but outside the
+// representation (answer 416). start/end are inclusive.
+struct HttpRange {
+    ok: Bool,
+    satisfiable: Bool,
+    start: Int,
+    end: Int
+}
+fn http_parse_range(header: &String, size: Int) -> HttpRange {
+    let bad = HttpRange {
+        ok: false, satisfiable: false, start: 0, end: 0
+    };
+    var text = header.slice(0, header.len());
+    // Trim surrounding whitespace.
+    var a = 0;
+    var b = text.len();
+    while a < b && (text.byte_at(a) == 32 || text.byte_at(a) == 9) {
+        a = a + 1;
+    }
+    while b > a && (text.byte_at(b - 1) == 32
+        || text.byte_at(b - 1) == 9) {
+        b = b - 1;
+    }
+    text = text.slice(a, b);
+    if text.len() < 6 || &text.slice(0, 6) != &"bytes=" {
+        return bad;
+    }
+    let spec = text.slice(6, text.len());
+    var dash = 0 - 1;
+    var i = 0;
+    while i < spec.len() {
+        if spec.byte_at(i) == 44 {
+            return bad;
+        }
+        if spec.byte_at(i) == 45 {
+            if dash >= 0 {
+                return bad;
+            }
+            dash = i;
+        }
+        i = i + 1;
+    }
+    if dash < 0 {
+        return bad;
+    }
+    let first = spec.slice(0, dash);
+    let last = spec.slice(dash + 1, spec.len());
+    if first.len() == 0 && last.len() == 0 {
+        return bad;
+    }
+    var first_value = 0 - 1;
+    var last_value = 0 - 1;
+    if first.len() > 0 {
+        var value = 0;
+        i = 0;
+        while i < first.len() {
+            let digit = first.byte_at(i);
+            if digit < 48 || digit > 57 {
+                return bad;
+            }
+            if value > (9223372036854775807 - (digit - 48)) / 10 {
+                value = 9223372036854775807;
+            } else {
+                value = value * 10 + (digit - 48);
+            }
+            i = i + 1;
+        }
+        first_value = value;
+    }
+    if last.len() > 0 {
+        var value = 0;
+        i = 0;
+        while i < last.len() {
+            let digit = last.byte_at(i);
+            if digit < 48 || digit > 57 {
+                return bad;
+            }
+            if value > (9223372036854775807 - (digit - 48)) / 10 {
+                value = 9223372036854775807;
+            } else {
+                value = value * 10 + (digit - 48);
+            }
+            i = i + 1;
+        }
+        last_value = value;
+    }
+    if size <= 0 {
+        return HttpRange {
+            ok: true, satisfiable: false, start: 0, end: 0
+        };
+    }
+    if first_value < 0 {
+        // Suffix range: the last N bytes.
+        if last_value == 0 {
+            return HttpRange {
+                ok: true, satisfiable: false, start: 0, end: 0
+            };
+        }
+        var start = size - last_value;
+        if start < 0 {
+            start = 0;
+        }
+        return HttpRange {
+            ok: true, satisfiable: true, start: start, end: size - 1
+        };
+    }
+    if first_value >= size {
+        return HttpRange {
+            ok: true, satisfiable: false, start: 0, end: 0
+        };
+    }
+    var end = size - 1;
+    if last_value >= 0 {
+        if last_value < first_value {
+            return bad;
+        }
+        end = last_value;
+        if end >= size {
+            end = size - 1;
+        }
+    }
+    return HttpRange {
+        ok: true, satisfiable: true, start: first_value, end: end
+    };
+}
+// Content negotiation: the q-value (0..1000 milli) an Accept
+// header assigns a media type, honouring exact, type/* and */*
+// ranges with the most specific match winning (RFC 9110 section
+// 12.5.1). No Accept header (empty) means 1000 for everything.
+fn http_accept_quality(accept: &String, media_type: &String) -> Int {
+    if accept.len() == 0 {
+        return 1000;
+    }
+    let wanted = media_type.lower();
+    var wanted_type = wanted.slice(0, wanted.len());
+    var slash = 0;
+    while slash < wanted.len() && wanted.byte_at(slash) != 47 {
+        slash = slash + 1;
+    }
+    if slash < wanted.len() {
+        wanted_type = wanted.slice(0, slash);
+    }
+    var best_specificity = 0 - 1;
+    var best_quality = 0;
+    var start = 0;
+    while start <= accept.len() {
+        var end = start;
+        while end < accept.len() && accept.byte_at(end) != 44 {
+            end = end + 1;
+        }
+        // One media range: type/subtype *( ";" parameter ).
+        var semi = start;
+        while semi < end && accept.byte_at(semi) != 59 {
+            semi = semi + 1;
+        }
+        var a = start;
+        var b = semi;
+        while a < b && (accept.byte_at(a) == 32
+            || accept.byte_at(a) == 9) {
+            a = a + 1;
+        }
+        while b > a && (accept.byte_at(b - 1) == 32
+            || accept.byte_at(b - 1) == 9) {
+            b = b - 1;
+        }
+        let range = accept.slice(a, b).lower();
+        var specificity = 0 - 1;
+        if &range == &wanted {
+            specificity = 2;
+        } else if &range == &"*/*" {
+            specificity = 0;
+        } else if range.len() > 2
+            && &range.slice(range.len() - 2, range.len()) == &"/*"
+            && &range.slice(0, range.len() - 2) == &wanted_type {
+            specificity = 1;
+        }
+        if specificity >= 0 {
+            // Find q= among the parameters (default 1).
+            var quality = 1000;
+            var p = semi;
+            while p < end {
+                var p_end = p + 1;
+                while p_end < end && accept.byte_at(p_end) != 59 {
+                    p_end = p_end + 1;
+                }
+                var pa = p + 1;
+                var pb = p_end;
+                while pa < pb && (accept.byte_at(pa) == 32
+                    || accept.byte_at(pa) == 9) {
+                    pa = pa + 1;
+                }
+                while pb > pa && (accept.byte_at(pb - 1) == 32
+                    || accept.byte_at(pb - 1) == 9) {
+                    pb = pb - 1;
+                }
+                if pb - pa >= 2
+                    && (accept.byte_at(pa) == 113
+                        || accept.byte_at(pa) == 81)
+                    && accept.byte_at(pa + 1) == 61 {
+                    quality = http_parse_qvalue(
+                        &accept.slice(pa + 2, pb));
+                }
+                p = p_end;
+            }
+            if specificity > best_specificity {
+                best_specificity = specificity;
+                best_quality = quality;
+            }
+        }
+        if end >= accept.len() {
+            start = end + 1;
+        } else {
+            start = end + 1;
+        }
+    }
+    if best_specificity < 0 {
+        return 0;
+    }
+    return best_quality;
+}
+// "0", "0.5", "0.85", "1", "1.000" -> milli quality, clamped.
+fn http_parse_qvalue(text: &String) -> Int {
+    if text.len() == 0 {
+        return 0;
+    }
+    let first = text.byte_at(0);
+    if first == 49 {
+        return 1000;
+    }
+    if first != 48 {
+        return 0;
+    }
+    if text.len() == 1 {
+        return 0;
+    }
+    if text.byte_at(1) != 46 {
+        return 0;
+    }
+    var value = 0;
+    var digits = 0;
+    var i = 2;
+    while i < text.len() && digits < 3 {
+        let digit = text.byte_at(i);
+        if digit < 48 || digit > 57 {
+            return 0;
+        }
+        value = value * 10 + (digit - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    while digits < 3 {
+        value = value * 10;
+        digits = digits + 1;
+    }
+    return value;
+}
+// Weak ETag comparison for If-None-Match (RFC 9110 section
+// 13.1.2): "*" matches any current representation, W/ prefixes
+// are ignored, and the header may list several tags.
+fn http_etag_matches(if_none_match: &String, etag: &String) -> Bool {
+    var start = 0;
+    while start <= if_none_match.len() {
+        var end = start;
+        var in_quotes = false;
+        while end < if_none_match.len() {
+            let b = if_none_match.byte_at(end);
+            if b == 34 {
+                in_quotes = !in_quotes;
+            }
+            if b == 44 && !in_quotes {
+                break;
+            }
+            end = end + 1;
+        }
+        var a = start;
+        var b = end;
+        while a < b && (if_none_match.byte_at(a) == 32
+            || if_none_match.byte_at(a) == 9) {
+            a = a + 1;
+        }
+        while b > a && (if_none_match.byte_at(b - 1) == 32
+            || if_none_match.byte_at(b - 1) == 9) {
+            b = b - 1;
+        }
+        var candidate = if_none_match.slice(a, b);
+        if candidate == "*" {
+            return true;
+        }
+        if candidate.len() > 2 && candidate.byte_at(0) == 87
+            && candidate.byte_at(1) == 47 {
+            candidate = candidate.slice(2, candidate.len());
+        }
+        var own = etag.slice(0, etag.len());
+        if own.len() > 2 && own.byte_at(0) == 87
+            && own.byte_at(1) == 47 {
+            own = own.slice(2, own.len());
+        }
+        if &candidate == &own && candidate.len() > 0 {
+            return true;
+        }
+        if end >= if_none_match.len() {
+            start = end + 1;
+        } else {
+            start = end + 1;
+        }
+    }
+    return false;
 }

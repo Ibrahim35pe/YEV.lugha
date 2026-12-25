@@ -151,32 +151,123 @@ fn count_byte(s: &String, b: Int) -> Int {
 // --- Extended text helpers (byte-based; ASCII case/space handling) ---
 
 fn text_is_space(b: Int) -> Bool {
-    return b == 32 || b == 9 || b == 10 || b == 13;
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11
+        || b == 12;
 }
+// Decode the codepoint at byte offset `at` as (codepoint, byte
+// length). Invalid UTF-8 bytes decode as their own byte value with
+// length 1, consistent with the codepoint helpers below; overlong
+// forms and surrogates are not special-cased.
+fn text_decode_codepoint(s: &String, at: Int) -> (Int, Int) {
+    let b = s.byte_at(at);
+    if b < 128 {
+        return (b, 1);
+    }
+    var want = 1;
+    var cp = b;
+    if b >= 194 && b <= 223 {
+        want = 2;
+        cp = b - 192;
+    } else if b >= 224 && b <= 239 {
+        want = 3;
+        cp = b - 224;
+    } else if b >= 240 && b <= 244 {
+        want = 4;
+        cp = b - 240;
+    } else {
+        return (b, 1);
+    }
+    if at + want > s.len() {
+        return (b, 1);
+    }
+    var i = 1;
+    while i < want {
+        let c = s.byte_at(at + i);
+        if c < 128 || c > 191 {
+            return (b, 1);
+        }
+        cp = cp * 64 + (c - 128);
+        i = i + 1;
+    }
+    return (cp, want);
+}
+// Encode one codepoint as UTF-8 (invalid values become their low
+// byte, matching byte_string behaviour for 0..255).
+fn text_encode_codepoint(cp: Int) -> String {
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    if cp < 2048 {
+        return byte_string(192 + cp / 64) + byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return byte_string(224 + cp / 4096)
+            + byte_string(128 + (cp / 64) % 64)
+            + byte_string(128 + cp % 64);
+    }
+    return byte_string(240 + cp / 262144)
+        + byte_string(128 + (cp / 4096) % 64)
+        + byte_string(128 + (cp / 64) % 64)
+        + byte_string(128 + cp % 64);
+}
+// The Unicode White_Space property (what Python str.strip and
+// Rust str::trim remove): ASCII whitespace including VT/FF, NEL,
+// NBSP, Ogham space, U+2000..U+200A, line/paragraph separators,
+// narrow NBSP, medium mathematical space and ideographic space.
+fn text_is_unicode_space(cp: Int) -> Bool {
+    if cp >= 9 && cp <= 13 {
+        return true;
+    }
+    if cp == 32 || cp == 133 || cp == 160 || cp == 5760 {
+        return true;
+    }
+    if cp >= 8192 && cp <= 8202 {
+        return true;
+    }
+    return cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287
+        || cp == 12288;
+}
+// Trim Unicode whitespace (see text_is_unicode_space) from the
+// start / end / both ends. Previously only space/tab/LF/CR were
+// trimmed, so VT, FF and NBSP survived -- unlike every competitor
+// (Python strip, Rust trim, Go strings.TrimSpace).
 fn trim_start(s: &String) -> String {
     var i = 0;
-    while i < s.len() && text_is_space(s.byte_at(i)) {
-        i = i + 1;
+    var done = false;
+    while !done && i < s.len() {
+        let (cp, step) = text_decode_codepoint(s, i);
+        if text_is_unicode_space(cp) {
+            i = i + step;
+        } else {
+            done = true;
+        }
     }
     return s.slice(i, s.len());
 }
 fn trim_end(s: &String) -> String {
     var end = s.len();
-    while end > 0 && text_is_space(s.byte_at(end - 1)) {
-        end = end - 1;
+    var done = false;
+    while !done && end > 0 {
+        // Find the start of the last codepoint: walk back over
+        // continuation bytes (at most 3).
+        var start = end - 1;
+        var back = 0;
+        while start > 0 && back < 3
+            && s.byte_at(start) >= 128 && s.byte_at(start) <= 191 {
+            start = start - 1;
+            back = back + 1;
+        }
+        let (cp, step) = text_decode_codepoint(s, start);
+        if text_is_unicode_space(cp) && start + step == end {
+            end = start;
+        } else {
+            done = true;
+        }
     }
     return s.slice(0, end);
 }
 fn trim(s: &String) -> String {
-    var start = 0;
-    while start < s.len() && text_is_space(s.byte_at(start)) {
-        start = start + 1;
-    }
-    var end = s.len();
-    while end > start && text_is_space(s.byte_at(end - 1)) {
-        end = end - 1;
-    }
-    return s.slice(start, end);
+    return trim_end(&trim_start(s));
 }
 // Split on every occurrence of sep. Empty sep returns [s].
 // "a,,b," split "," -> ["a", "", "b", ""]; "" split "," -> [""].
@@ -318,10 +409,16 @@ fn int_to_string(n: Int) -> String {
     return out;
 }
 // Decimal float parse: [+-]digits[.digits][(e|E)[+-]digits]; ".5" also
-// accepted. None on invalid input or on overflow to Infinity, so
-// "1e400" and "1e401" are both None (previously the first silently
-// became Infinity and the second was rejected). Underflow toward
-// zero is Some(0.0) / a subnormal, per IEEE-754; a zero mantissa is
+// accepted, as are the literals "inf" / "infinity" / "nan" (any
+// case, like Python float() and Rust f64::from_str). The result is
+// correctly rounded to the nearest Float (round-to-nearest-even),
+// exactly like Python float(): parse_float("0.3") is the double
+// nearest 0.3, subnormals and the largest double parse exactly,
+// and a tiny mantissa with a huge exponent (1e-320 written out,
+// then e400) gives exactly 1e80. None on invalid input or on
+// overflow to Infinity from a numeric literal, so "1e400" is None
+// while "inf" is Some(Infinity). Underflow toward zero is
+// Some(0.0) / a subnormal, per IEEE-754; a zero mantissa is
 // Some(0.0) for any exponent. Absurdly long exponents saturate
 // internally instead of overflowing Int.
 fn parse_float(s: &String) -> Option<Float> {
@@ -336,33 +433,37 @@ fn parse_float(s: &String) -> Option<Float> {
     } else if s.byte_at(0) == 43 {
         i = 1;
     }
-    var value: Float = 0.0;
-    var digits = 0;
-    var any_nonzero = false;
-    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
-        if s.byte_at(i) != 48 {
-            any_nonzero = true;
+    let rest = lower(&s.slice(i, s.len()));
+    if rest == "inf" || rest == "infinity" {
+        if negative {
+            return Option::Some(0.0 - 1.0 / 0.0);
         }
-        value = value * 10.0 + toFloat(s.byte_at(i) - 48);
+        return Option::Some(1.0 / 0.0);
+    }
+    if rest == "nan" {
+        return Option::Some(0.0 / 0.0);
+    }
+    var pieces: List<String> = [];
+    var digits = 0;
+    var frac_len = 0;
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        pieces.push(s.slice(i, i + 1));
         digits = digits + 1;
         i = i + 1;
     }
     if i < s.len() && s.byte_at(i) == 46 {
         i = i + 1;
-        var place: Float = 0.1;
         while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
-            if s.byte_at(i) != 48 {
-                any_nonzero = true;
-            }
-            value = value + toFloat(s.byte_at(i) - 48) * place;
-            place = place / 10.0;
+            pieces.push(s.slice(i, i + 1));
             digits = digits + 1;
+            frac_len = frac_len + 1;
             i = i + 1;
         }
     }
     if digits == 0 {
         return Option::None;
     }
+    var exp = 0;
     if i < s.len() && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
         i = i + 1;
         var exp_negative = false;
@@ -375,7 +476,6 @@ fn parse_float(s: &String) -> Option<Float> {
         if i >= s.len() {
             return Option::None;
         }
-        var exp = 0;
         var exp_digits = 0;
         while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
             if exp < 100000 {
@@ -387,37 +487,40 @@ fn parse_float(s: &String) -> Option<Float> {
         if exp_digits == 0 {
             return Option::None;
         }
-        if any_nonzero {
-            var k = 0;
-            while k < exp {
-                if exp_negative {
-                    value = value / 10.0;
-                    if value == 0.0 {
-                        k = exp;
-                    } else {
-                        k = k + 1;
-                    }
-                } else {
-                    value = value * 10.0;
-                    if value * 2.0 == value {
-                        // Overflowed to Infinity: reject below without
-                        // looping over a huge exponent.
-                        k = exp;
-                    } else {
-                        k = k + 1;
-                    }
-                }
-            }
+        if exp_negative {
+            exp = 0 - exp;
         }
     }
     if i != s.len() {
         return Option::None;
     }
+    let all_digits = text_join_pieces(pieces);
+    // Keep at most 1100 significant digits (more than the ~767 an
+    // exact midpoint can need); dropped nonzero digits set sticky.
+    var first = 0;
+    while first < all_digits.len() && all_digits.byte_at(first) == 48 {
+        first = first + 1;
+    }
+    var kept = all_digits.slice(first, all_digits.len());
+    var e10 = exp - frac_len;
+    var sticky = false;
+    if kept.len() > 1100 {
+        var j = 1100;
+        while j < kept.len() {
+            if kept.byte_at(j) != 48 {
+                sticky = true;
+            }
+            j = j + 1;
+        }
+        e10 = e10 + (kept.len() - 1100);
+        kept = kept.slice(0, 1100);
+    }
+    let value = text_decimal_to_float(&kept, e10, sticky);
     if value != 0.0 && value * 2.0 == value {
         return Option::None;
     }
     if negative {
-        value = 0.0 - value;
+        return Option::Some(0.0 - value);
     }
     return Option::Some(value);
 }
@@ -538,6 +641,575 @@ fn float_to_string(x: Float) -> String {
     }
     return out;
 }
+// ---------- Exact decimal <-> Float conversion ----------
+// Correctly rounded (round-to-nearest-even) in both directions,
+// like Python float()/repr() and Rust f64 parsing/Display: parsing
+// "0.3" gives exactly the double nearest 0.3 (the previous
+// place-value accumulation was off by an ulp on common inputs and
+// by ~1e-5 relative on tiny-mantissa/huge-exponent inputs), and
+// text_float_exact_string gives the shortest decimal that
+// parses back to the identical double. The method is exact
+// big-integer arithmetic (base 1e9 limbs): a Float is decomposed
+// as m * 2^k, decimal inputs are compared exactly against the
+// midpoints between adjacent doubles, and formatting starts from
+// the exact decimal expansion m * 5^-k * 10^k.
+fn text_big_trim(a: List<Int>) -> List<Int> {
+    var out = a;
+    while out.len() > 0 && out[out.len() - 1] == 0 {
+        var kept: List<Int> = [];
+        var i = 0;
+        while i < out.len() - 1 {
+            kept.push(out[i]);
+            i = i + 1;
+        }
+        out = kept;
+    }
+    return out;
+}
+fn text_big_from_int(n: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var v = n;
+    while v > 0 {
+        out.push(v % 1000000000);
+        v = v / 1000000000;
+    }
+    return out;
+}
+fn text_big_from_digits(digits: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var end = digits.len();
+    while end > 0 {
+        var start = end - 9;
+        if start < 0 {
+            start = 0;
+        }
+        var limb = 0;
+        var i = start;
+        while i < end {
+            limb = limb * 10 + (digits.byte_at(i) - 48);
+            i = i + 1;
+        }
+        out.push(limb);
+        end = start;
+    }
+    return text_big_trim(out);
+}
+fn text_big_mul_small(a: &List<Int>, m: Int) -> List<Int> {
+    if m == 0 || a.len() == 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    var out: List<Int> = [];
+    var carry = 0;
+    var i = 0;
+    while i < a.len() {
+        let cur = a[i] * m + carry;
+        out.push(cur % 1000000000);
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        out.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+    return out;
+}
+fn text_big_mul_pow(a: &List<Int>, base: Int, chunk: Int,
+                      chunk_exp: Int, exp: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.len() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    var left = exp;
+    while left >= chunk_exp {
+        out = text_big_mul_small(&out, chunk);
+        left = left - chunk_exp;
+    }
+    while left > 0 {
+        out = text_big_mul_small(&out, base);
+        left = left - 1;
+    }
+    return out;
+}
+fn text_big_cmp(a: &List<Int>, b: &List<Int>) -> Int {
+    if a.len() != b.len() {
+        if a.len() < b.len() {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    var i = a.len() - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+fn text_big_decimal(a: &List<Int>) -> String {
+    if a.len() == 0 {
+        return "0";
+    }
+    var pieces: List<String> = [];
+    var i = a.len() - 1;
+    while i >= 0 {
+        var limb = int_to_string(a[i]);
+        if i < a.len() - 1 {
+            while limb.len() < 9 {
+                limb = "0" + limb;
+            }
+        }
+        pieces.push(limb);
+        i = i - 1;
+    }
+    return text_join_pieces(pieces);
+}
+// Decompose ax > 0 finite as (m, k) with ax = m * 2^k; m has 53
+// bits for normals, fewer (k = -1074) for subnormals.
+fn text_float_decompose(ax: Float) -> (Int, Int) {
+    var v = ax;
+    var e = 0;
+    while v >= 2.0 {
+        v = v / 2.0;
+        e = e + 1;
+    }
+    while v < 1.0 {
+        v = v * 2.0;
+        e = e - 1;
+    }
+    if e >= 0 - 1022 {
+        let m = toInt(v * 4503599627370496.0);
+        return (m, e - 52);
+    }
+    // Subnormal: m = ax * 2^1074 = v * 2^(e + 1074), exact.
+    var scaled = v;
+    var shift = e + 1074;
+    while shift > 0 {
+        scaled = scaled * 2.0;
+        shift = shift - 1;
+    }
+    return (toInt(scaled), 0 - 1074);
+}
+fn text_float_from_parts(m: Int, k: Int) -> Float {
+    var v = toFloat(m);
+    var left = k;
+    while left > 0 {
+        v = v * 2.0;
+        left = left - 1;
+    }
+    while left < 0 {
+        v = v / 2.0;
+        left = left + 1;
+    }
+    return v;
+}
+// Compare digits * 10^e10 (plus a sticky epsilon when sticky) with
+// p * 2^q, exactly. Returns -1 / 0 / 1.
+fn text_decimal_cmp(digits: &String, e10: Int, sticky: Bool,
+                      p: Int, q: Int) -> Int {
+    var left = text_big_from_digits(digits);
+    var right = text_big_from_int(p);
+    if e10 > 0 {
+        left = text_big_mul_pow(&left, 10, 1000000000, 9, e10);
+    } else if e10 < 0 {
+        right = text_big_mul_pow(&right, 10, 1000000000, 9, 0 - e10);
+    }
+    if q > 0 {
+        right = text_big_mul_pow(&right, 2, 536870912, 29, q);
+    } else if q < 0 {
+        left = text_big_mul_pow(&left, 2, 536870912, 29, 0 - q);
+    }
+    let cmp = text_big_cmp(&left, &right);
+    if cmp == 0 && sticky {
+        return 1;
+    }
+    return cmp;
+}
+// The double nearest digits * 10^e10 (digits has no sign; sticky
+// means the true value is slightly larger than digits * 10^e10).
+// May return 0.0 or Infinity at the range edges.
+fn text_decimal_to_float(digits_in: &String, e10_in: Int,
+                           sticky: Bool) -> Float {
+    var start = 0;
+    while start < digits_in.len() && digits_in.byte_at(start) == 48 {
+        start = start + 1;
+    }
+    var end = digits_in.len();
+    var e10 = e10_in;
+    while end > start && digits_in.byte_at(end - 1) == 48 {
+        end = end - 1;
+        e10 = e10 + 1;
+    }
+    if start >= end {
+        return 0.0;
+    }
+    let digits = digits_in.slice(start, end);
+    let magnitude = digits.len() + e10;
+    if magnitude > 309 {
+        return 1.0 / 0.0;
+    }
+    if magnitude < 0 - 323 {
+        return 0.0;
+    }
+    // Approximate candidate from the first 15 digits (a few ulp
+    // off at most), then exact adjustment below.
+    var take = digits.len();
+    if take > 15 {
+        take = 15;
+    }
+    var approx = 0.0;
+    var i = 0;
+    while i < take {
+        approx = approx * 10.0 + toFloat(digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    var scale_exp = e10 + (digits.len() - take);
+    while scale_exp >= 22 {
+        approx = approx * 10000000000000000000000.0;
+        scale_exp = scale_exp - 22;
+    }
+    while scale_exp <= 0 - 22 {
+        approx = approx / 10000000000000000000000.0;
+        scale_exp = scale_exp + 22;
+    }
+    while scale_exp > 0 {
+        approx = approx * 10.0;
+        scale_exp = scale_exp - 1;
+    }
+    while scale_exp < 0 {
+        approx = approx / 10.0;
+        scale_exp = scale_exp + 1;
+    }
+    var candidate = approx;
+    if candidate != 0.0 && candidate * 2.0 == candidate {
+        // Overflowed approximation: start from the largest double.
+        candidate = text_float_from_parts(9007199254740991, 971);
+    }
+    var steps = 0;
+    var settled = false;
+    while !settled && steps < 100000 {
+        steps = steps + 1;
+        if candidate == 0.0 {
+            // Midpoint between 0 and the smallest subnormal.
+            let cmp = text_decimal_cmp(&digits, e10, sticky,
+                1, 0 - 1075);
+            if cmp > 0 {
+                candidate = text_float_from_parts(1, 0 - 1074);
+            } else {
+                settled = true;
+            }
+        } else {
+            let (m, k) = text_float_decompose(candidate);
+            var up_p = 2 * m + 1;
+            var up_q = k - 1;
+            if m == 9007199254740991 && k == 971 {
+                up_p = 18014398509481983;
+                up_q = 970;
+            }
+            let cmp_up = text_decimal_cmp(&digits, e10, sticky,
+                up_p, up_q);
+            if cmp_up > 0 || (cmp_up == 0 && m % 2 == 1) {
+                if m == 9007199254740991 && k == 971 {
+                    return 1.0 / 0.0;
+                }
+                var nm = m + 1;
+                var nk = k;
+                if nm == 9007199254740992 {
+                    nm = 4503599627370496;
+                    nk = k + 1;
+                }
+                candidate = text_float_from_parts(nm, nk);
+            } else {
+                var lo_p = 2 * m - 1;
+                var lo_q = k - 1;
+                if m == 4503599627370496 && k > 0 - 1074 {
+                    lo_p = 4 * m - 1;
+                    lo_q = k - 2;
+                }
+                let cmp_lo = text_decimal_cmp(&digits, e10, sticky,
+                    lo_p, lo_q);
+                if cmp_lo < 0 || (cmp_lo == 0 && m % 2 == 1) {
+                    var nm = m - 1;
+                    var nk = k;
+                    if nm < 4503599627370496 && k > 0 - 1074 {
+                        nm = 9007199254740991;
+                        nk = k - 1;
+                    }
+                    if nm == 0 {
+                        candidate = 0.0;
+                    } else {
+                        candidate = text_float_from_parts(nm, nk);
+                    }
+                } else {
+                    settled = true;
+                }
+            }
+        }
+    }
+    return candidate;
+}
+// Exact decimal digits of ax > 0 finite as (digits, dec_exp) with
+// ax = D.DDD * 10^dec_exp, trailing zeros stripped.
+fn text_float_exact_digits(ax: Float) -> (String, Int) {
+    let (m, k) = text_float_decompose(ax);
+    var big = text_big_from_int(m);
+    var dec_exp = 0;
+    if k >= 0 {
+        big = text_big_mul_pow(&big, 2, 536870912, 29, k);
+        let text = text_big_decimal(&big);
+        dec_exp = text.len() - 1;
+        var end = text.len();
+        while end > 1 && text.byte_at(end - 1) == 48 {
+            end = end - 1;
+        }
+        return (text.slice(0, end), dec_exp);
+    }
+    big = text_big_mul_pow(&big, 5, 244140625, 12, 0 - k);
+    let text = text_big_decimal(&big);
+    dec_exp = text.len() - 1 + k;
+    var end = text.len();
+    while end > 1 && text.byte_at(end - 1) == 48 {
+        end = end - 1;
+    }
+    return (text.slice(0, end), dec_exp);
+}
+fn text_digit_list(digits: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < digits.len() {
+        out.push(digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return out;
+}
+fn text_digit_string(ds: &List<Int>) -> String {
+    let glyphs = "0123456789";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < ds.len() {
+        pieces.push(glyphs.slice(ds[i], ds[i] + 1));
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+// Round an exact digit string to p significant digits (half-even
+// on the exact expansion). Returns (digits, dec_exp); digits may
+// carry to "1" with dec_exp bumped.
+fn text_round_digits(digits: &String, dec_exp: Int, p: Int)
+        -> (String, Int, Bool) {
+    if digits.len() <= p {
+        return (digits.slice(0, digits.len()), dec_exp, false);
+    }
+    var kept: List<Int> = [];
+    var i = 0;
+    while i < p {
+        kept.push(digits.byte_at(i) - 48);
+        i = i + 1;
+    }
+    let first_dropped = digits.byte_at(p) - 48;
+    var rest_nonzero = false;
+    i = p + 1;
+    while i < digits.len() {
+        if digits.byte_at(i) != 48 {
+            rest_nonzero = true;
+        }
+        i = i + 1;
+    }
+    var round_up = false;
+    if first_dropped > 5 || (first_dropped == 5 && rest_nonzero) {
+        round_up = true;
+    } else if first_dropped == 5 && kept[p - 1] % 2 == 1 {
+        round_up = true;
+    }
+    let tie = first_dropped == 5 && !rest_nonzero;
+    if !round_up {
+        return (text_digit_string(&kept), dec_exp, tie);
+    }
+    var pos = p - 1;
+    var carry = true;
+    while carry && pos >= 0 {
+        if kept[pos] == 9 {
+            kept[pos] = 0;
+            pos = pos - 1;
+        } else {
+            kept[pos] = kept[pos] + 1;
+            carry = false;
+        }
+    }
+    if carry {
+        return ("1", dec_exp + 1, tie);
+    }
+    return (text_digit_string(&kept), dec_exp, tie);
+}
+fn text_digits_add_one(digits: &String) -> String {
+    var ds = text_digit_list(digits);
+    var pos = ds.len() - 1;
+    var carry = true;
+    while carry && pos >= 0 {
+        if ds[pos] == 9 {
+            ds[pos] = 0;
+            pos = pos - 1;
+        } else {
+            ds[pos] = ds[pos] + 1;
+            carry = false;
+        }
+    }
+    if carry {
+        var out: List<Int> = [1];
+        var i = 0;
+        while i < ds.len() {
+            out.push(ds[i]);
+            i = i + 1;
+        }
+        return text_digit_string(&out);
+    }
+    return text_digit_string(&ds);
+}
+fn text_digits_sub_one(digits: &String) -> String {
+    var ds = text_digit_list(digits);
+    var pos = ds.len() - 1;
+    var borrow = true;
+    while borrow && pos >= 0 {
+        if ds[pos] == 0 {
+            ds[pos] = 9;
+            pos = pos - 1;
+        } else {
+            ds[pos] = ds[pos] - 1;
+            borrow = false;
+        }
+    }
+    var start = 0;
+    while start + 1 < ds.len() && ds[start] == 0 {
+        start = start + 1;
+    }
+    var out: List<Int> = [];
+    var i = start;
+    while i < ds.len() {
+        out.push(ds[i]);
+        i = i + 1;
+    }
+    return text_digit_string(&out);
+}
+fn text_render_digits(digits_in: &String, dec_exp: Int,
+                        negative: Bool) -> String {
+    var end = digits_in.len();
+    while end > 1 && digits_in.byte_at(end - 1) == 48 {
+        end = end - 1;
+    }
+    let digits = digits_in.slice(0, end);
+    var out = "";
+    if negative {
+        out = "-";
+    }
+    if dec_exp >= 16 || dec_exp <= 0 - 5 {
+        out += digits.slice(0, 1);
+        if digits.len() > 1 {
+            out += "." + digits.slice(1, digits.len());
+        }
+        out += "e" + int_to_string(dec_exp);
+        return out;
+    }
+    if dec_exp >= 0 {
+        if digits.len() > dec_exp + 1 {
+            out += digits.slice(0, dec_exp + 1);
+            out += "." + digits.slice(dec_exp + 1, digits.len());
+        } else {
+            out += digits.slice(0, digits.len());
+            var zeros = dec_exp + 1 - digits.len();
+            while zeros > 0 {
+                out += "0";
+                zeros = zeros - 1;
+            }
+        }
+        return out;
+    }
+    out += "0.";
+    var zeros = 0 - dec_exp - 1;
+    while zeros > 0 {
+        out += "0";
+        zeros = zeros - 1;
+    }
+    out += digits.slice(0, digits.len());
+    return out;
+}
+// Shortest decimal that parses back to exactly x (the Python
+// repr / Rust Display guarantee), in this unit's notation.
+// NaN / Infinity are the caller's concern.
+fn text_float_exact_string(x: Float) -> String {
+    if x == 0.0 {
+        if 1.0 / x < 0.0 {
+            return "-0";
+        }
+        return "0";
+    }
+    var negative = false;
+    var ax = x;
+    if x < 0.0 {
+        negative = true;
+        ax = 0.0 - x;
+    }
+    let (digits, dec_exp) = text_float_exact_digits(ax);
+    var p = 1;
+    while p <= 17 {
+        let (rounded, r_exp, tie) = text_round_digits(
+            &digits, dec_exp, p);
+        var tries: List<String> = [];
+        tries.push(rounded.slice(0, rounded.len()));
+        // Neighbour candidates can only round-trip when the
+        // rounded one does not on an exact rounding tie (the
+        // interval argument in the header comment's method);
+        // trying them unconditionally triples the cost.
+        if tie {
+            tries.push(text_digits_add_one(&rounded));
+            if rounded != "1" {
+                tries.push(text_digits_sub_one(&rounded));
+            }
+        }
+        var t = 0;
+        while t < tries.len() {
+            let cand = tries[t].slice(0, tries[t].len());
+            let cand_exp = r_exp - (rounded.len() - 1);
+            let back = text_decimal_to_float(&cand, cand_exp, false);
+            if back == ax {
+                // dec_exp for the candidate: its first digit sits
+                // at r_exp unless the +1 carried past a power of
+                // ten (cand longer than rounded).
+                let cand_dec = r_exp + cand.len() - rounded.len();
+                return text_render_digits(&cand, cand_dec, negative);
+            }
+            t = t + 1;
+        }
+        p = p + 1;
+    }
+    // 17 digits always round-trip; this is unreachable in theory.
+    let (rounded, r_exp, tie17) = text_round_digits(
+        &digits, dec_exp, 17);
+    return text_render_digits(&rounded, r_exp, negative);
+}
+
+// Shortest round-trip form: parse_float(float_to_string_exact(x))
+// is exactly x for every finite x, like Python repr(). Use this
+// (not the 10-digit display form above) when serialising numbers.
+// NaN and the infinities print "NaN" / "Infinity" / "-Infinity";
+// -0.0 prints "-0".
+fn float_to_string_exact(x: Float) -> String {
+    if text_is_nan(x) {
+        return "NaN";
+    }
+    if x > 0.0 && x * 2.0 == x {
+        return "Infinity";
+    }
+    if x < 0.0 && x * 2.0 == x {
+        return "-Infinity";
+    }
+    return text_float_exact_string(x);
+}
 // --- Unicode-aware padding ---
 // Width counts Unicode code points, not bytes, and padding is built
 // from whole code points of `pad` (cycled), so a multi-byte pad
@@ -657,25 +1329,28 @@ fn text_count_occurrences(s: &String, needle: &String) -> Int {
     }
     return count;
 }
-// Split into lines on LF, CRLF or CR. A trailing line break does
-// not produce a final empty line; "" gives no lines. (Python
-// str.splitlines also splits on more Unicode boundaries; this is
-// the ASCII subset, stated plainly.)
+// Split into lines on LF, CRLF or CR, plus the Unicode line
+// boundaries Python str.splitlines also uses: VT, FF, NEL
+// (U+0085), line separator (U+2028) and paragraph separator
+// (U+2029). A trailing line break does not produce a final empty
+// line; "" gives no lines.
 fn text_split_lines(s: &String) -> List<String> {
     var out: List<String> = [];
     var start = 0;
     var i = 0;
     while i < s.len() {
-        let b = s.byte_at(i);
-        if b == 10 || b == 13 {
+        let (cp, step) = text_decode_codepoint(s, i);
+        let is_break = cp == 10 || cp == 13 || cp == 11 || cp == 12
+            || cp == 133 || cp == 8232 || cp == 8233;
+        if is_break {
             out.push(s.slice(start, i));
-            if b == 13 && i + 1 < s.len() && s.byte_at(i + 1) == 10 {
+            i = i + step;
+            if cp == 13 && i < s.len() && s.byte_at(i) == 10 {
                 i = i + 1;
             }
-            i = i + 1;
             start = i;
         } else {
-            i = i + 1;
+            i = i + step;
         }
     }
     if start < s.len() {
@@ -869,6 +1544,12 @@ fn text_common_prefix(a: &String, b: &String) -> String {
     while i < a.len() && i < b.len() && a.byte_at(i) == b.byte_at(i) {
         i = i + 1;
     }
+    // Never split a UTF-8 sequence: "é" and "ê" share a first byte,
+    // and returning it alone would be invalid UTF-8.
+    while i > 0 && i < a.len()
+        && a.byte_at(i) >= 128 && a.byte_at(i) <= 191 {
+        i = i - 1;
+    }
     return a.slice(0, i);
 }
 // Centre in a field of `width` codepoints, with Python
@@ -969,23 +1650,38 @@ fn text_truncate_codepoints(s: &String, max_codepoints: Int,
     return text_slice_codepoints(s, 0, max_codepoints - ell)
         + ellipsis;
 }
-// Levenshtein edit distance over bytes, O(a.len() * b.len()) time
-// and O(b.len()) memory. For very long strings this is quadratic;
-// it is meant for names, typos and short fields.
+// Levenshtein edit distance over Unicode codepoints (not bytes:
+// "سلام" vs "سلا" is 1, "é" vs "e" is 1, like Python-level edit
+// distance libraries), O(a * b) time and O(b) memory in
+// codepoints. Invalid UTF-8 bytes count as one unit each. For
+// very long strings this is quadratic; it is meant for names,
+// typos and short fields.
+fn text_codepoints(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let (cp, step) = text_decode_codepoint(s, i);
+        out.push(cp);
+        i = i + step;
+    }
+    return out;
+}
 fn text_levenshtein(a: &String, b: &String) -> Int {
+    let ac = text_codepoints(a);
+    let bc = text_codepoints(b);
     var prev: List<Int> = [];
     var j = 0;
-    while j <= b.len() {
+    while j <= bc.len() {
         prev.push(j);
         j = j + 1;
     }
     var i = 1;
-    while i <= a.len() {
+    while i <= ac.len() {
         var cur: List<Int> = [i];
         j = 1;
-        while j <= b.len() {
+        while j <= bc.len() {
             var cost = 1;
-            if a.byte_at(i - 1) == b.byte_at(j - 1) {
+            if ac[i - 1] == bc[j - 1] {
                 cost = 0;
             }
             var best = prev[j] + 1;
@@ -1001,7 +1697,7 @@ fn text_levenshtein(a: &String, b: &String) -> Int {
         prev = cur;
         i = i + 1;
     }
-    return prev[b.len()];
+    return prev[bc.len()];
 }
 // Integer to string in radix 2..36 (digits 0-9a-z, lowercase, no
 // prefix). None for a radix outside 2..36. INT_MIN works.
@@ -1047,7 +1743,7 @@ fn parse_int_radix(s: &String, radix: Int) -> Option<Int> {
         return Option::None;
     }
     // Accumulate negatively; before acc = acc*radix - digit the
-    // guard is acc >= ceil((INT_MIN + digit) / radix), computed
+    // steps is acc >= ceil((INT_MIN + digit) / radix), computed
     // without overflow via truncating division on negatives.
     var acc = 0;
     while i < s.len() {
@@ -1091,8 +1787,8 @@ fn text_expand_tabs(s: &String, tabsize: Int) -> String {
     var column = 0;
     var i = 0;
     while i < s.len() {
-        let b = s.byte_at(i);
-        if b == 9 {
+        let (cp, step) = text_decode_codepoint(s, i);
+        if cp == 9 {
             if tabsize > 0 {
                 var spaces = tabsize - column % tabsize;
                 column = column + spaces;
@@ -1101,15 +1797,19 @@ fn text_expand_tabs(s: &String, tabsize: Int) -> String {
                     spaces = spaces - 1;
                 }
             }
+            i = i + 1;
         } else {
-            pieces.push(s.slice(i, i + 1));
-            if b == 10 || b == 13 {
+            pieces.push(s.slice(i, i + step));
+            if cp == 10 || cp == 13 {
                 column = 0;
             } else {
+                // Columns count codepoints, not bytes (Python
+                // expandtabs on str), so Arabic/CJK text before a
+                // tab aligns the same as ASCII.
                 column = column + 1;
             }
+            i = i + step;
         }
-        i = i + 1;
     }
     return text_join_pieces(pieces);
 }
@@ -1175,12 +1875,19 @@ fn text_dedent(s: &String) -> String {
         out = out + &out_lines[m];
         m = m + 1;
     }
-    if s.len() > 0 && s.byte_at(s.len() - 1) == 10 {
+    // Preserve a final line break exactly as written (LF, CR or
+    // CRLF); internal breaks are normalised to LF by split_lines.
+    if s.len() >= 2 && s.byte_at(s.len() - 2) == 13
+        && s.byte_at(s.len() - 1) == 10 {
+        out = out + "\r\n";
+    } else if s.len() > 0 && s.byte_at(s.len() - 1) == 10 {
         out = out + "\n";
+    } else if s.len() > 0 && s.byte_at(s.len() - 1) == 13 {
+        out = out + "\r";
     }
     return out;
 }
-// Greedy word wrap to `width` columns (bytes; words longer than
+// Greedy word wrap to `width` columns (codepoints; words longer than
 // width stay whole on their own line, i.e. textwrap with
 // break_long_words=False, break_on_hyphens=False). Runs of
 // whitespace collapse to single spaces; empty input gives [].
@@ -1198,7 +1905,8 @@ fn text_wrap_words(s: &String, width: Int) -> List<String> {
         let word = words[i].slice(0, words[i].len());
         if current.len() == 0 {
             current = word;
-        } else if current.len() + 1 + word.len() <= limit {
+        } else if text_codepoint_count(&current) + 1
+            + text_codepoint_count(&word) <= limit {
             current = current + " " + &word;
         } else {
             lines.push(current);
@@ -1210,4 +1918,234 @@ fn text_wrap_words(s: &String, width: Int) -> List<String> {
         lines.push(current);
     }
     return lines;
+}
+
+// ---------- Unicode case mapping + partition (deepen8) ----------
+// Simple (1:1 codepoint) case mapping beyond ASCII: Latin-1
+// Supplement, Latin Extended-A, Greek and Cyrillic. This is what
+// developers expect from Python str.upper/lower and Rust
+// to_uppercase for European text ("straße" -> "STRASSE" is a
+// full mapping and out of scope: ß stays ß here, as in Unicode
+// simple case mapping; ÿ <-> Ÿ and ς -> Σ are handled). Arabic
+// and other uncased scripts pass through unchanged. The ASCII
+// upper/lower above keep their byte semantics for hot paths.
+fn text_upper_codepoint(cp: Int) -> Int {
+    if cp >= 97 && cp <= 122 {
+        return cp - 32;
+    }
+    if cp >= 224 && cp <= 246 {
+        return cp - 32;
+    }
+    if cp >= 248 && cp <= 254 {
+        return cp - 32;
+    }
+    if cp == 255 {
+        return 376;
+    }
+    if cp == 305 {
+        return 73;
+    }
+    if cp >= 257 && cp <= 311 && cp % 2 == 1 {
+        return cp - 1;
+    }
+    if cp >= 314 && cp <= 328 && cp % 2 == 0 {
+        return cp - 1;
+    }
+    if cp >= 331 && cp <= 375 && cp % 2 == 1 {
+        return cp - 1;
+    }
+    if cp >= 378 && cp <= 382 && cp % 2 == 0 {
+        return cp - 1;
+    }
+    if cp == 940 {
+        return 902;
+    }
+    if cp == 941 {
+        return 904;
+    }
+    if cp == 942 {
+        return 905;
+    }
+    if cp == 943 {
+        return 906;
+    }
+    if cp == 972 {
+        return 908;
+    }
+    if cp == 973 {
+        return 910;
+    }
+    if cp == 974 {
+        return 911;
+    }
+    if cp == 962 {
+        return 931;
+    }
+    if cp >= 945 && cp <= 969 {
+        return cp - 32;
+    }
+    if cp >= 1072 && cp <= 1103 {
+        return cp - 32;
+    }
+    if cp == 1105 {
+        return 1025;
+    }
+    if cp >= 1108 && cp <= 1111 {
+        return cp - 80;
+    }
+    if cp == 1169 {
+        return 1168;
+    }
+    return cp;
+}
+fn text_lower_codepoint(cp: Int) -> Int {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32;
+    }
+    if cp >= 192 && cp <= 214 {
+        return cp + 32;
+    }
+    if cp >= 216 && cp <= 222 {
+        return cp + 32;
+    }
+    if cp == 376 {
+        return 255;
+    }
+    if cp >= 256 && cp <= 310 && cp % 2 == 0 && cp != 304 {
+        return cp + 1;
+    }
+    if cp >= 313 && cp <= 327 && cp % 2 == 1 {
+        return cp + 1;
+    }
+    if cp >= 330 && cp <= 374 && cp % 2 == 0 {
+        return cp + 1;
+    }
+    if cp >= 377 && cp <= 381 && cp % 2 == 1 {
+        return cp + 1;
+    }
+    if cp == 902 {
+        return 940;
+    }
+    if cp == 904 {
+        return 941;
+    }
+    if cp == 905 {
+        return 942;
+    }
+    if cp == 906 {
+        return 943;
+    }
+    if cp == 908 {
+        return 972;
+    }
+    if cp == 910 {
+        return 973;
+    }
+    if cp == 911 {
+        return 974;
+    }
+    if cp >= 913 && cp <= 937 && cp != 930 {
+        return cp + 32;
+    }
+    if cp >= 1040 && cp <= 1071 {
+        return cp + 32;
+    }
+    if cp == 1025 {
+        return 1105;
+    }
+    if cp >= 1028 && cp <= 1031 {
+        return cp + 80;
+    }
+    if cp == 1168 {
+        return 1169;
+    }
+    return cp;
+}
+fn text_upper_unicode(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let (cp, step) = text_decode_codepoint(s, i);
+        let mapped = text_upper_codepoint(cp);
+        if mapped == cp {
+            pieces.push(s.slice(i, i + step));
+        } else {
+            pieces.push(text_encode_codepoint(mapped));
+        }
+        i = i + step;
+    }
+    return text_join_pieces(pieces);
+}
+fn text_lower_unicode(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let (cp, step) = text_decode_codepoint(s, i);
+        let mapped = text_lower_codepoint(cp);
+        if mapped == cp {
+            pieces.push(s.slice(i, i + step));
+        } else {
+            pieces.push(text_encode_codepoint(mapped));
+        }
+        i = i + step;
+    }
+    return text_join_pieces(pieces);
+}
+// Python str.partition: (before, sep, after) at the first
+// occurrence; (s, "", "") when sep is absent or empty (Python
+// raises on empty; here it is a documented no-match).
+fn text_partition(s: &String, sep: &String)
+        -> (String, String, String) {
+    if sep.len() == 0 {
+        return (s.slice(0, s.len()), "", "");
+    }
+    let at = text_index_of_from(s, sep, 0);
+    if at < 0 {
+        return (s.slice(0, s.len()), "", "");
+    }
+    return (s.slice(0, at), sep.slice(0, sep.len()),
+        s.slice(at + sep.len(), s.len()));
+}
+// Python str.rpartition: split at the last occurrence;
+// ("", "", s) when sep is absent or empty.
+fn text_rpartition(s: &String, sep: &String)
+        -> (String, String, String) {
+    if sep.len() == 0 {
+        return ("", "", s.slice(0, s.len()));
+    }
+    let at = text_last_index_of(s, sep);
+    if at < 0 {
+        return ("", "", s.slice(0, s.len()));
+    }
+    return (s.slice(0, at), sep.slice(0, sep.len()),
+        s.slice(at + sep.len(), s.len()));
+}
+// Python str.zfill: pad with zeros on the left to `width`
+// codepoints, keeping a leading + or - sign in front.
+fn text_zfill(s: &String, width: Int) -> String {
+    let have = text_codepoint_count(s);
+    if have >= width {
+        return s.slice(0, s.len());
+    }
+    var sign = "";
+    var rest = s.slice(0, s.len());
+    if s.len() > 0 && (s.byte_at(0) == 43 || s.byte_at(0) == 45) {
+        sign = s.slice(0, 1);
+        rest = s.slice(1, s.len());
+    }
+    var pieces: List<String> = [sign];
+    pieces.push(text_padding(width - have, &"0"));
+    pieces.push(rest);
+    return text_join_pieces(pieces);
+}
+// True when every byte is ASCII (Python str.isascii; "" is true).
+fn text_is_ascii(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) >= 128 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
 }

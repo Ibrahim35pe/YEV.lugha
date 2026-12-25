@@ -949,15 +949,6 @@ SUBSET = [
 trait T { fn a(self: &Self) -> Int requires true; }
 fn main() -> Int { return 0; }
 """, "expected `;`"),
-    ("async method", """
-struct S { x: Int }
-impl S { async fn get(self: Self) -> Int { return self.x; } }
-fn main() -> Int {
-    let s: S = S { x: 1 };
-    println(s.get().join());
-    return 0;
-}
-""", "compiler subset: `async fn`"),
     ("impl Float", """
 impl Float {
     fn is_pos(self: Self) -> Bool { return self > 0.0; }

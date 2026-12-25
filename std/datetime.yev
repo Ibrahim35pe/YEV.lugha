@@ -261,12 +261,16 @@ fn dt_read_fixed(s: &String, pos: Int, count: Int) -> (Int, Bool) {
     return (value, true);
 }
 // Parse ISO 8601: "YYYY-MM-DD" optionally followed by
-// ("T" or space) "HH:MM" [":SS" ["." fraction]] and an optional
-// zone: "Z" or "+HH:MM" / "-HH:MM" / "+HHMM" / "+HH". A missing
-// zone means UTC. The result is always UTC. Fraction digits past
-// milliseconds are truncated (not rounded). Anything else --
-// invalid dates like 2026-02-30, hour 24, trailing garbage --
-// gives None.
+// ("T"/"t" or space) "HH:MM" [":SS" ["." fraction]] and an
+// optional zone: "Z"/"z" or "+HH:MM" / "-HH:MM" / "+HHMM" /
+// "+HH", each offset form optionally with ":SS" seconds
+// (Python fromisoformat accepts those; RFC 3339 notes lowercase
+// t/z may be used). A zone without a time is rejected, like
+// Python. A missing zone means UTC. The result is always UTC.
+// Fraction digits past milliseconds are truncated (not rounded).
+// Anything else -- invalid dates like 2026-02-30, hour 24,
+// trailing garbage -- gives None. Year 0000 is accepted (ISO
+// 8601 year zero = 1 BC; Python rejects it, chrono accepts it).
 fn dt_parse_iso(s: &String) -> Option<DateTime> {
     let (year, ok_y) = dt_read_fixed(s, 0, 4);
     if !ok_y || s.len() < 10 || s.byte_at(4) != 45 {
@@ -285,7 +289,10 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
     var second = 0;
     var millisecond = 0;
     var pos = 10;
-    if pos < s.len() && (s.byte_at(pos) == 84 || s.byte_at(pos) == 32) {
+    var has_time = false;
+    if pos < s.len() && (s.byte_at(pos) == 84 || s.byte_at(pos) == 116
+        || s.byte_at(pos) == 32) {
+        has_time = true;
         pos = pos + 1;
         let (hh, ok_h) = dt_read_fixed(s, pos, 2);
         if !ok_h {
@@ -334,10 +341,13 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
             }
         }
     }
-    var offset_minutes = 0;
+    var offset_seconds = 0;
     if pos < s.len() {
+        if !has_time {
+            return Option::None;
+        }
         let b = s.byte_at(pos);
-        if b == 90 {
+        if b == 90 || b == 122 {
             pos = pos + 1;
         } else if b == 43 || b == 45 {
             let sign = if b == 43 { 1 } else { 0 - 1 };
@@ -348,6 +358,7 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
             }
             pos = pos + 2;
             var om = 0;
+            var osec = 0;
             if pos < s.len() && s.byte_at(pos) == 58 {
                 pos = pos + 1;
                 let (omv, ok_om) = dt_read_fixed(s, pos, 2);
@@ -356,6 +367,15 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
                 }
                 om = omv;
                 pos = pos + 2;
+                if pos < s.len() && s.byte_at(pos) == 58 {
+                    pos = pos + 1;
+                    let (osv, ok_os) = dt_read_fixed(s, pos, 2);
+                    if !ok_os {
+                        return Option::None;
+                    }
+                    osec = osv;
+                    pos = pos + 2;
+                }
             } else if pos + 2 <= s.len() {
                 let (omv, ok_om) = dt_read_fixed(s, pos, 2);
                 if ok_om {
@@ -363,10 +383,10 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
                     pos = pos + 2;
                 }
             }
-            if oh > 23 || om > 59 {
+            if oh > 23 || om > 59 || osec > 59 {
                 return Option::None;
             }
-            offset_minutes = sign * (oh * 60 + om);
+            offset_seconds = sign * (oh * 3600 + om * 60 + osec);
         } else {
             return Option::None;
         }
@@ -386,11 +406,11 @@ fn dt_parse_iso(s: &String) -> Option<DateTime> {
     if !dt_is_valid(&local) {
         return Option::None;
     }
-    if offset_minutes == 0 {
+    if offset_seconds == 0 {
         return Option::Some(local);
     }
     return Option::Some(
-        dt_add_ms(&local, 0 - offset_minutes * 60000));
+        dt_add_ms(&local, 0 - offset_seconds * 1000));
 }
 
 // ---------- Deepened datetime (added wave) ----------
@@ -562,6 +582,11 @@ fn dt_iso_week_date(dt: &DateTime) -> (Int, Int, Int) {
 // reached on Feb 28 in common years (the dt_add_years clamp).
 // Negative when `on` is before birth.
 fn dt_age_years(birth: &DateTime, on: &DateTime) -> Int {
+    if dt_days_between(birth, on) < 0 {
+        // Symmetric negative: a year before the first birthday
+        // is -1, not -2.
+        return 0 - dt_age_years(on, birth);
+    }
     var years = on.year - birth.year;
     let anniversary = dt_add_years(birth, years);
     if dt_days_between(&anniversary, on) < 0 {
@@ -653,4 +678,518 @@ fn dt_iso_weeks_in_year(year: Int) -> Int {
         return 53;
     }
     return 52;
+}
+
+// ---------- Convenience arithmetic + ranges (deepen8) ----------
+fn dt_add_seconds(dt: &DateTime, seconds: Int) -> DateTime {
+    return dt_add_ms(dt, seconds * 1000);
+}
+fn dt_add_minutes(dt: &DateTime, minutes: Int) -> DateTime {
+    return dt_add_ms(dt, minutes * 60000);
+}
+fn dt_add_hours(dt: &DateTime, hours: Int) -> DateTime {
+    return dt_add_ms(dt, hours * 3600000);
+}
+fn dt_days_in_year(year: Int) -> Int {
+    if dt_is_leap(year) {
+        return 366;
+    }
+    return 365;
+}
+fn dt_start_of_month(dt: &DateTime) -> DateTime {
+    return DateTime {
+        year: dt.year, month: dt.month, day: 1,
+        hour: 0, minute: 0, second: 0, millisecond: 0
+    };
+}
+fn dt_end_of_month(dt: &DateTime) -> DateTime {
+    return DateTime {
+        year: dt.year, month: dt.month,
+        day: dt_days_in_month(dt.year, dt.month),
+        hour: 23, minute: 59, second: 59, millisecond: 999
+    };
+}
+fn dt_start_of_year(dt: &DateTime) -> DateTime {
+    return DateTime {
+        year: dt.year, month: 1, day: 1,
+        hour: 0, minute: 0, second: 0, millisecond: 0
+    };
+}
+fn dt_min(a: &DateTime, b: &DateTime) -> DateTime {
+    if dt_compare(a, b) <= 0 {
+        return dt_add_ms(a, 0);
+    }
+    return dt_add_ms(b, 0);
+}
+fn dt_max(a: &DateTime, b: &DateTime) -> DateTime {
+    if dt_compare(a, b) >= 0 {
+        return dt_add_ms(a, 0);
+    }
+    return dt_add_ms(b, 0);
+}
+
+// ---------- RFC 2822 / IMF-fixdate parsing (deepen8) ----------
+// The inverse of dt_format_rfc2822, and the HTTP-date / email
+// date parser developers expect next to it: optional weekday,
+// 1-2 digit day, month name, 4-digit year (2-digit obsolete years
+// follow RFC 2822: 00-49 -> 2000s, 50-99 -> 1900s), HH:MM with
+// optional :SS, and a zone: +-HHMM, GMT/UT/UTC/Z, the US named
+// zones, or a military letter (treated as UTC, as RFC 2822
+// directs for unknown offsets). Parenthesised comments and extra
+// whitespace are skipped. The weekday name, when present, must be
+// a real weekday name but is not checked against the date (like
+// Python email.utils.parsedate_to_datetime). Result is UTC.
+fn dt_month_from_name(name: &String) -> Int {
+    let months = "janfebmaraprmayjunjulaugsepoctnovdec";
+    if name.len() != 3 {
+        return 0;
+    }
+    var lowered = "";
+    var i = 0;
+    while i < 3 {
+        var b = name.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        lowered += byte_string(b);
+        i = i + 1;
+    }
+    var m = 0;
+    while m < 12 {
+        if months.slice(m * 3, m * 3 + 3) == lowered {
+            return m + 1;
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+fn dt_is_weekday_name(name: &String) -> Bool {
+    let days = "sunmontuewedthufrisat";
+    if name.len() != 3 {
+        return false;
+    }
+    var lowered = "";
+    var i = 0;
+    while i < 3 {
+        var b = name.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        lowered += byte_string(b);
+        i = i + 1;
+    }
+    var d = 0;
+    while d < 7 {
+        if days.slice(d * 3, d * 3 + 3) == lowered {
+            return true;
+        }
+        d = d + 1;
+    }
+    return false;
+}
+fn dt_parse_uint_token(token: &String) -> (Int, Bool) {
+    if token.len() == 0 || token.len() > 9 {
+        return (0, false);
+    }
+    var value = 0;
+    var i = 0;
+    while i < token.len() {
+        let b = token.byte_at(i);
+        if b < 48 || b > 57 {
+            return (0, false);
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return (value, true);
+}
+fn dt_zone_offset_minutes(zone: &String) -> (Int, Bool) {
+    if zone.len() == 5
+        && (zone.byte_at(0) == 43 || zone.byte_at(0) == 45) {
+        let (hh, ok_h) = dt_read_fixed(zone, 1, 2);
+        let (mm, ok_m) = dt_read_fixed(zone, 3, 2);
+        if !ok_h || !ok_m || hh > 23 || mm > 59 {
+            return (0, false);
+        }
+        let total = hh * 60 + mm;
+        if zone.byte_at(0) == 45 {
+            return (0 - total, true);
+        }
+        return (total, true);
+    }
+    var upper = "";
+    var i = 0;
+    while i < zone.len() {
+        var b = zone.byte_at(i);
+        if b >= 97 && b <= 122 {
+            b = b - 32;
+        }
+        upper += byte_string(b);
+        i = i + 1;
+    }
+    if upper == "GMT" || upper == "UT" || upper == "UTC"
+        || upper == "Z" {
+        return (0, true);
+    }
+    if upper == "EST" { return (0 - 300, true); }
+    if upper == "EDT" { return (0 - 240, true); }
+    if upper == "CST" { return (0 - 360, true); }
+    if upper == "CDT" { return (0 - 300, true); }
+    if upper == "MST" { return (0 - 420, true); }
+    if upper == "MDT" { return (0 - 360, true); }
+    if upper == "PST" { return (0 - 480, true); }
+    if upper == "PDT" { return (0 - 420, true); }
+    if upper.len() == 1 && upper.byte_at(0) >= 65
+        && upper.byte_at(0) <= 90 {
+        // Military zone letter: RFC 2822 says treat as -0000.
+        return (0, true);
+    }
+    return (0, false);
+}
+fn dt_parse_rfc2822(s: &String) -> Option<DateTime> {
+    // Strip parenthesised comments (nesting-aware) to spaces.
+    var cleaned = "";
+    var depth = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 92 && depth > 0 && i + 1 < s.len() {
+            i = i + 2;
+        } else if b == 40 {
+            depth = depth + 1;
+            cleaned += " ";
+            i = i + 1;
+        } else if b == 41 && depth > 0 {
+            depth = depth - 1;
+            cleaned += " ";
+            i = i + 1;
+        } else if depth > 0 {
+            i = i + 1;
+        } else {
+            cleaned += s.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    if depth != 0 {
+        return Option::None;
+    }
+    // Tokenise on whitespace and commas.
+    var tokens: List<String> = [];
+    var start = 0 - 1;
+    i = 0;
+    while i <= cleaned.len() {
+        let at_end = i == cleaned.len();
+        var is_sep = at_end;
+        if !at_end {
+            let b = cleaned.byte_at(i);
+            is_sep = b == 32 || b == 9 || b == 13 || b == 10
+                || b == 44;
+        }
+        if is_sep {
+            if start >= 0 {
+                tokens.push(cleaned.slice(start, i));
+                start = 0 - 1;
+            }
+        } else if start < 0 {
+            start = i;
+        }
+        i = i + 1;
+    }
+    var at = 0;
+    if tokens.len() >= 1 && dt_is_weekday_name(&tokens[0]) {
+        at = 1;
+    }
+    if tokens.len() - at != 5 {
+        return Option::None;
+    }
+    let (day, ok_day) = dt_parse_uint_token(&tokens[at]);
+    let month = dt_month_from_name(&tokens[at + 1]);
+    let (year_raw, ok_year) = dt_parse_uint_token(&tokens[at + 2]);
+    if !ok_day || month == 0 || !ok_year {
+        return Option::None;
+    }
+    var year = year_raw;
+    if tokens[at + 2].len() == 2 {
+        if year < 50 {
+            year = year + 2000;
+        } else {
+            year = year + 1900;
+        }
+    } else if tokens[at + 2].len() != 4 {
+        return Option::None;
+    }
+    // Time token HH:MM or HH:MM:SS (1-2 digit fields).
+    let time_token = tokens[at + 3].slice(0, tokens[at + 3].len());
+    var fields: List<Int> = [];
+    var fstart = 0;
+    i = 0;
+    while i <= time_token.len() {
+        if i == time_token.len() || time_token.byte_at(i) == 58 {
+            let (value, ok) = dt_parse_uint_token(
+                &time_token.slice(fstart, i));
+            if !ok || i - fstart > 2 {
+                return Option::None;
+            }
+            fields.push(value);
+            fstart = i + 1;
+        }
+        i = i + 1;
+    }
+    if fields.len() != 2 && fields.len() != 3 {
+        return Option::None;
+    }
+    var second = 0;
+    if fields.len() == 3 {
+        second = fields[2];
+    }
+    let (offset, ok_zone) = dt_zone_offset_minutes(&tokens[at + 4]);
+    if !ok_zone {
+        return Option::None;
+    }
+    let local = DateTime {
+        year: year, month: month, day: day,
+        hour: fields[0], minute: fields[1], second: second,
+        millisecond: 0
+    };
+    if !dt_is_valid(&local) {
+        return Option::None;
+    }
+    return Option::Some(dt_add_minutes(&local, 0 - offset));
+}
+
+// ---------- strftime subset (deepen8) ----------
+// The format directives developers reach for first, with Python
+// strftime meanings: %Y %y %m %d %e %H %I %M %S %f (microseconds,
+// milliseconds * 1000) %p %j (day of year) %A %a %B %b %z
+// (+0000) %Z (UTC) %%. Unknown directives pass through literally.
+fn dt_strftime(dt: &DateTime, format: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < format.len() {
+        if format.byte_at(i) != 37 || i + 1 >= format.len() {
+            out += format.slice(i, i + 1);
+            i = i + 1;
+        } else {
+            let code = format.byte_at(i + 1);
+            i = i + 2;
+            if code == 37 {
+                out += "%";
+            } else if code == 89 {
+                out += dt_pad(dt.year, 4);
+            } else if code == 121 {
+                out += dt_pad(dt_floor_mod(dt.year, 100), 2);
+            } else if code == 109 {
+                out += dt_pad(dt.month, 2);
+            } else if code == 100 {
+                out += dt_pad(dt.day, 2);
+            } else if code == 101 {
+                if dt.day < 10 {
+                    out += " " + dt_pad(dt.day, 1);
+                } else {
+                    out += dt_pad(dt.day, 2);
+                }
+            } else if code == 72 {
+                out += dt_pad(dt.hour, 2);
+            } else if code == 73 {
+                var hour12 = dt.hour % 12;
+                if hour12 == 0 {
+                    hour12 = 12;
+                }
+                out += dt_pad(hour12, 2);
+            } else if code == 77 {
+                out += dt_pad(dt.minute, 2);
+            } else if code == 83 {
+                out += dt_pad(dt.second, 2);
+            } else if code == 102 {
+                out += dt_pad(dt.millisecond * 1000, 6);
+            } else if code == 112 {
+                if dt.hour < 12 {
+                    out += "AM";
+                } else {
+                    out += "PM";
+                }
+            } else if code == 106 {
+                out += dt_pad(dt_day_of_year(dt), 3);
+            } else if code == 65 {
+                out += dt_weekday_name(dt);
+            } else if code == 97 {
+                out += dt_weekday_name(dt).slice(0, 3);
+            } else if code == 66 {
+                out += dt_month_name(dt);
+            } else if code == 98 {
+                out += dt_month_name(dt).slice(0, 3);
+            } else if code == 122 {
+                out += "+0000";
+            } else if code == 90 {
+                out += "UTC";
+            } else {
+                out += "%" + byte_string(code);
+            }
+        }
+    }
+    return out;
+}
+
+// ---------- ISO 8601 durations (deepen8) ----------
+// Format a millisecond span as an ISO 8601 duration:
+// "P1DT2H3M4.500S", "PT0S" for zero, leading "-" when negative.
+// Weeks are folded into days (the form Python isodate and
+// java.time.Duration produce).
+fn dt_format_duration_ms(ms: Int) -> String {
+    if ms == 0 {
+        return "PT0S";
+    }
+    var rest = ms;
+    var out = "";
+    if rest < 0 {
+        out = "-";
+        rest = 0 - rest;
+    }
+    out += "P";
+    let days = rest / 86400000;
+    rest = rest - days * 86400000;
+    if days > 0 {
+        out += dt_pad(days, 1) + "D";
+    }
+    let hours = rest / 3600000;
+    rest = rest - hours * 3600000;
+    let minutes = rest / 60000;
+    rest = rest - minutes * 60000;
+    let seconds = rest / 1000;
+    let millis = rest - seconds * 1000;
+    if hours > 0 || minutes > 0 || seconds > 0 || millis > 0 {
+        out += "T";
+        if hours > 0 {
+            out += dt_pad(hours, 1) + "H";
+        }
+        if minutes > 0 {
+            out += dt_pad(minutes, 1) + "M";
+        }
+        if seconds > 0 || millis > 0 {
+            out += dt_pad(seconds, 1);
+            if millis > 0 {
+                out += "." + dt_pad(millis, 3);
+            }
+            out += "S";
+        }
+    }
+    return out;
+}
+// Parse an ISO 8601 duration to milliseconds:
+// [+-]P[nW][nD][T[nH][nM][n[.fraction]S]]. Year/month
+// components are rejected (their length is calendar-dependent);
+// a fraction is accepted on seconds only, truncated past
+// milliseconds. None on malformed input or overflow.
+fn dt_parse_duration_ms(s: &String) -> Option<Int> {
+    var pos = 0;
+    var sign = 1;
+    if pos < s.len() && (s.byte_at(pos) == 43 || s.byte_at(pos) == 45) {
+        if s.byte_at(pos) == 45 {
+            sign = 0 - 1;
+        }
+        pos = pos + 1;
+    }
+    if pos >= s.len() || s.byte_at(pos) != 80 {
+        return Option::None;
+    }
+    pos = pos + 1;
+    var total: Int = 0;
+    var any = false;
+    var in_time = false;
+    var last_rank = 0;
+    while pos < s.len() {
+        if s.byte_at(pos) == 84 {
+            if in_time {
+                return Option::None;
+            }
+            in_time = true;
+            pos = pos + 1;
+            if pos >= s.len() {
+                return Option::None;
+            }
+            continue;
+        }
+        // Number (integer part).
+        var value: Int = 0;
+        var digits = 0;
+        while pos < s.len() && s.byte_at(pos) >= 48
+            && s.byte_at(pos) <= 57 {
+            if value > 100000000000 {
+                return Option::None;
+            }
+            value = value * 10 + (s.byte_at(pos) - 48);
+            digits = digits + 1;
+            pos = pos + 1;
+        }
+        if digits == 0 {
+            return Option::None;
+        }
+        var frac_ms = 0;
+        var has_frac = false;
+        if pos < s.len() && (s.byte_at(pos) == 46
+            || s.byte_at(pos) == 44) {
+            has_frac = true;
+            pos = pos + 1;
+            var frac_digits = 0;
+            var frac_value = 0;
+            while pos < s.len() && s.byte_at(pos) >= 48
+                && s.byte_at(pos) <= 57 {
+                if frac_digits < 3 {
+                    frac_value = frac_value * 10
+                        + (s.byte_at(pos) - 48);
+                }
+                frac_digits = frac_digits + 1;
+                pos = pos + 1;
+            }
+            if frac_digits == 0 {
+                return Option::None;
+            }
+            while frac_digits < 3 {
+                frac_value = frac_value * 10;
+                frac_digits = frac_digits + 1;
+            }
+            frac_ms = frac_value;
+        }
+        if pos >= s.len() {
+            return Option::None;
+        }
+        let unit = s.byte_at(pos);
+        pos = pos + 1;
+        var rank = 0;
+        var unit_ms: Int = 0;
+        if !in_time && unit == 87 {
+            rank = 1;
+            unit_ms = 604800000;
+        } else if !in_time && unit == 68 {
+            rank = 2;
+            unit_ms = 86400000;
+        } else if in_time && unit == 72 {
+            rank = 3;
+            unit_ms = 3600000;
+        } else if in_time && unit == 77 {
+            rank = 4;
+            unit_ms = 60000;
+        } else if in_time && unit == 83 {
+            rank = 5;
+            unit_ms = 1000;
+        } else {
+            return Option::None;
+        }
+        if rank <= last_rank {
+            return Option::None;
+        }
+        last_rank = rank;
+        if has_frac && unit != 83 {
+            return Option::None;
+        }
+        if value > 9000000000000 / unit_ms {
+            return Option::None;
+        }
+        total = total + value * unit_ms + frac_ms;
+        any = true;
+    }
+    if !any {
+        return Option::None;
+    }
+    return Option::Some(sign * total);
 }
