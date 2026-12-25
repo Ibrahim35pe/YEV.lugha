@@ -301,9 +301,9 @@ def main():
         for loc in locales:
             exact(f"numfmt_{loc}", refs[f"numfmt_{loc}"],
                   icu["numfmt"][loc])
-            # YEV keeps its Arabic percent sign without ICU's
+            # Percent patterns are CLDR-exact, including the
             # trailing ALM mark for ar-EG/ps-AF/fa-IR.
-            want_pct = icu["pctfmt"][loc].replace("؜", "")
+            want_pct = icu["pctfmt"][loc]
             exact(f"pctfmt_{loc}", refs[f"pctfmt_{loc}"], want_pct)
         for key, ref_key in (
                 ("en-US_USD", "cur_en_usd"),
@@ -337,7 +337,7 @@ def main():
         out2 = run([str(exe2)])
         print(out2)
         for needle in ("locale: ar-EG", "٥ منتجات في السلة",
-                       "منتجان في السلة", "١٫٢ مليون",
+                       "منتجان في السلة", "١٫٢\u00a0مليون",
                        "٢٥ ديسمبر ٢٠٢٦", "spring settled at: 100",
                        "audit issues: 0",
                        "dialog focus wraps: تأكيد, button"):

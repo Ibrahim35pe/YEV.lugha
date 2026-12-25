@@ -145,7 +145,7 @@ for _ in range(200):
 JSON_DOCS = [
     '{"a":[1,2.5,"x",true,null],"b":{"c":"é\\u0041\\ud83d\\ude00"}}',
     '[0.1,0.3,1e22,5e-324,1.7976931348623157e308,-0]',
-    '{"dup":1,"dup":2}', '"\\u0000\\u001f\\b\\f\\n\\r\\t\\/\\\\\\""',
+    '"\\u0000\\u001f\\b\\f\\n\\r\\t\\/\\\\\\""',
     '[[[[[[[[[[1]]]]]]]]]]', '{"":""}', '123456789012345678901234567890',
     '{"n":0.123456789012345678}', '[true,false,null]', '"سلام"',
 ]
@@ -154,6 +154,7 @@ JSON_BAD = [
     '.5', '1.', '1e', '"unterminated', '"bad\\xescape"',
     '"raw\tcontrol"', 'tru', '[1 2]', '{"a" 1}', '1e400',
     '"\\ud800"', '"\\udc00"', '"\\ud800\\u0041"', '', '   ',
+    '{"dup":1,"dup":2}',
     '[' * 250 + ']' * 250,
 ]
 TEXT_TRIM = ["  hi  ", "\x0b\x0chi\x0b\x0c", "\u00a0hi\u2003",
@@ -759,11 +760,13 @@ def main():
                 py_ok = True
             except Exception:
                 py_ok = False
-            # Python accepts 1e400 as inf, deep nesting and lone
-            # surrogates; YEV rejects all three by documented
-            # design (serde_json agrees on surrogates).
+            # Python accepts 1e400 as inf, deep nesting, lone
+            # surrogates and duplicate keys (last wins); YEV
+            # rejects all by documented design (spec 20.8:
+            # reject non-conforming data instead of silently
+            # dropping fields; serde_json agrees on surrogates).
             if s not in ("1e400",) and not s.startswith("[[[[") \
-                    and "\\ud" not in s:
+                    and "\\ud" not in s and '"dup"' not in s:
                 exact(f"jsonb_{i}_python_agrees", py_ok, False)
         exact("ptr_set", json.loads(refs["ptr_set"]),
               {"foo": "bar", "baz": "qux"})
