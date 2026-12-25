@@ -885,3 +885,67 @@ fn fsh_error_name(code: Int) -> String {
     }
     return "invalid";
 }
+
+// ---- deepen_pkg: chunk plan, duplicates, quota ----
+// Upload chunk plan: count and per-chunk size (last may be
+// short). Mirrors the cloud multipart math for local files.
+fn fsh_chunk_count(size: Int, chunk_bytes: Int) -> Int {
+    if chunk_bytes <= 0 || size < 0 { return 0 - 1; }
+    if size == 0 { return 0; }
+    return (size + chunk_bytes - 1) / chunk_bytes;
+}
+fn fsh_chunk_size(size: Int, chunk_bytes: Int,
+                  index: Int) -> Int {
+    let count = fsh_chunk_count(size, chunk_bytes);
+    if count < 0 || index < 0 || index >= count { return 0 - 1; }
+    var n = size - index * chunk_bytes;
+    if n > chunk_bytes { n = chunk_bytes; }
+    return n;
+}
+// Paths of files that duplicate an earlier file's (size, mime)
+// pair in the same area -- candidates for dedupe review. This
+// is a heuristic shortlist, not content equality.
+fn fsh_duplicate_candidates(store: &FshStore) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < store.files.len() {
+        var dup = false;
+        var j = 0;
+        while j < i {
+            if store.files[j].area == store.files[i].area
+                && store.files[j].size == store.files[i].size
+                && store.files[j].size > 0
+                && &store.files[j].mime == &store.files[i].mime {
+                dup = true;
+            }
+            j = j + 1;
+        }
+        if dup { out.push(fsh_copy(&store.files[i].path)); }
+        i = i + 1;
+    }
+    return out;
+}
+// Quota usage per-mille for an area; -1 bad area, 0 when the
+// quota is unlimited/zero (usage then cannot be a fraction).
+fn fsh_quota_milli(store: &FshStore, area: Int) -> Int {
+    if !fsh_area_valid(area) { return 0 - 1; }
+    if area >= store.quotas.len() { return 0 - 1; }
+    let quota = store.quotas[area];
+    if quota <= 0 { return 0; }
+    return fsh_area_usage(store, area) * 1000 / quota;
+}
+// Largest file path in an area ("" when the area is empty).
+fn fsh_largest_file(store: &FshStore, area: Int) -> String {
+    var best = "";
+    var best_size = 0 - 1;
+    var i = 0;
+    while i < store.files.len() {
+        if store.files[i].area == area
+            && store.files[i].size > best_size {
+            best_size = store.files[i].size;
+            best = fsh_copy(&store.files[i].path);
+        }
+        i = i + 1;
+    }
+    return best;
+}

@@ -42,6 +42,11 @@ def main():
 
     for src in sorted(glob.glob(os.path.join(ROOT, "examples/*.yev"))):
         m = re.search(r"Expected stdout:\s*(.+)", open(src).read())
+        if m is None:
+            # Post-M2 examples (e.g. mobile_reference) are covered by
+            # their own wave checks, not this M2 acceptance script.
+            print(f"[skip] {os.path.relpath(src, ROOT)}: no Expected stdout")
+            continue
         want = m.group(1).strip().replace(" / ", "\n") + "\n"
         r, err = build_and_run(src)
         ok = r is not None and r.returncode == 0 and r.stdout == want

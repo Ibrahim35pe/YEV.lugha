@@ -219,3 +219,327 @@ fn csv_format(rows: &List<List<String> >) -> Result<String, String> {
     }
     return Result::Ok(csv_join_pieces(pieces));
 }
+
+// ---------- Deepened CSV (added wave) ----------
+// Delimiter variants (TSV and friends) share csv_parse's strict
+// quoting rules. The delimiter is a byte value; quote, CR and LF
+// are refused as delimiters with Err instead of mis-parsing.
+fn csv_delimiter_ok(delim: Int) -> Bool {
+    return delim >= 0 && delim <= 255 && delim != 34 && delim != 10
+        && delim != 13;
+}
+fn csv_parse_delimited(s: &String, delim: Int)
+                       -> Result<List<List<String> >, String> {
+    if !csv_delimiter_ok(delim) {
+        return Result::Err("invalid delimiter");
+    }
+    var rows: List<List<String> > = [];
+    var row: List<String> = [];
+    var pieces: List<String> = [];
+    var field_started = false;
+    var i = 0;
+    if s.len() >= 3 && s.byte_at(0) == 239 && s.byte_at(1) == 187
+        && s.byte_at(2) == 191 {
+        i = 3;
+    }
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 && !field_started && pieces.len() == 0 {
+            field_started = true;
+            i = i + 1;
+            var closed = false;
+            while i < s.len() && !closed {
+                if s.byte_at(i) == 34 {
+                    if i + 1 < s.len() && s.byte_at(i + 1) == 34 {
+                        pieces.push("\"");
+                        i = i + 2;
+                    } else {
+                        closed = true;
+                        i = i + 1;
+                    }
+                } else {
+                    let start = i;
+                    while i < s.len() && s.byte_at(i) != 34 {
+                        i = i + 1;
+                    }
+                    pieces.push(s.slice(start, i));
+                }
+            }
+            if !closed {
+                return Result::Err("unterminated quoted field");
+            }
+            if i < s.len() {
+                let after = s.byte_at(i);
+                if after != delim && after != 10 && after != 13 {
+                    return Result::Err(
+                        "unexpected character after closing quote");
+                }
+            }
+        } else if b == 34 {
+            return Result::Err("quote in unquoted field");
+        } else if b == delim {
+            row.push(csv_join_pieces(pieces));
+            pieces = [];
+            field_started = false;
+            i = i + 1;
+        } else if b == 10 || b == 13 {
+            if b == 13 && i + 1 < s.len() && s.byte_at(i + 1) == 10 {
+                i = i + 1;
+            }
+            row.push(csv_join_pieces(pieces));
+            pieces = [];
+            field_started = false;
+            rows.push(row);
+            row = [];
+            i = i + 1;
+        } else {
+            let start = i;
+            var scanning = true;
+            while scanning && i < s.len() {
+                let c = s.byte_at(i);
+                if c == delim || c == 10 || c == 13 || c == 34 {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            pieces.push(s.slice(start, i));
+            field_started = true;
+        }
+    }
+    if field_started || pieces.len() > 0 || row.len() > 0 {
+        row.push(csv_join_pieces(pieces));
+        rows.push(row);
+    }
+    return Result::Ok(rows);
+}
+fn csv_escape_field_delimited(s: &String, delim: Int) -> String {
+    var needs = false;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == delim || b == 34 || b == 10 || b == 13 {
+            needs = true;
+        }
+        i = i + 1;
+    }
+    if !needs {
+        return s.slice(0, s.len());
+    }
+    var pieces: List<String> = ["\""];
+    i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 34 {
+            pieces.push("\"\"");
+            i = i + 1;
+        } else {
+            let start = i;
+            while i < s.len() && s.byte_at(i) != 34 {
+                i = i + 1;
+            }
+            pieces.push(s.slice(start, i));
+        }
+    }
+    pieces.push("\"");
+    return csv_join_pieces(pieces);
+}
+// Format with a custom delimiter byte. Err on an invalid
+// delimiter or a zero-field row, like csv_format.
+fn csv_format_delimited(rows: &List<List<String> >, delim: Int)
+                        -> Result<String, String> {
+    if !csv_delimiter_ok(delim) {
+        return Result::Err("invalid delimiter");
+    }
+    let sep = byte_string(delim);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < rows.len() {
+        if rows[i].len() == 0 {
+            return Result::Err("cannot format a row with no fields");
+        }
+        var j = 0;
+        while j < rows[i].len() {
+            if j > 0 {
+                pieces.push(sep.slice(0, 1));
+            }
+            pieces.push(csv_escape_field_delimited(&rows[i][j], delim));
+            j = j + 1;
+        }
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return Result::Ok(csv_join_pieces(pieces));
+}
+// Quote every field (Python csv QUOTE_ALL style).
+fn csv_format_quoted(rows: &List<List<String> >)
+                     -> Result<String, String> {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < rows.len() {
+        if rows[i].len() == 0 {
+            return Result::Err("cannot format a row with no fields");
+        }
+        var j = 0;
+        while j < rows[i].len() {
+            if j > 0 {
+                pieces.push(",");
+            }
+            // Force quoting by escaping through a sentinel: reuse
+            // the delimited escaper on a field that always needs
+            // quotes only when it contains one, so build directly.
+            var field_pieces: List<String> = ["\""];
+            var k = 0;
+            while k < rows[i][j].len() {
+                if rows[i][j].byte_at(k) == 34 {
+                    field_pieces.push("\"\"");
+                    k = k + 1;
+                } else {
+                    let start = k;
+                    while k < rows[i][j].len()
+                        && rows[i][j].byte_at(k) != 34 {
+                        k = k + 1;
+                    }
+                    field_pieces.push(rows[i][j].slice(start, k));
+                }
+            }
+            field_pieces.push("\"");
+            pieces.push(csv_join_pieces(field_pieces));
+            j = j + 1;
+        }
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return Result::Ok(csv_join_pieces(pieces));
+}
+// True when every row has the same field count (empty input is
+// trivially rectangular).
+fn csv_is_rectangular(rows: &List<List<String> >) -> Bool {
+    var i = 1;
+    while i < rows.len() {
+        if rows[i].len() != rows[0].len() {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// --- Header table ---
+// A parsed document whose first row names the columns. Parsing
+// validates what csv_parse cannot: headers must be non-empty and
+// unique, and every data row must match the header width (a
+// ragged row is Err, never padded or truncated silently).
+struct CsvTable {
+    headers: List<String>,
+    rows: List<List<String> >
+}
+fn csv_table_from_rows(rows: &List<List<String> >)
+                       -> Result<CsvTable, String> {
+    if rows.len() == 0 {
+        return Result::Err("missing header row");
+    }
+    var headers: List<String> = [];
+    var i = 0;
+    while i < rows[0].len() {
+        let name = &rows[0][i];
+        if name.len() == 0 {
+            return Result::Err("empty header name");
+        }
+        var j = 0;
+        while j < headers.len() {
+            if headers[j] == name {
+                return Result::Err("duplicate header name");
+            }
+            j = j + 1;
+        }
+        headers.push(name.slice(0, name.len()));
+        i = i + 1;
+    }
+    var data: List<List<String> > = [];
+    i = 1;
+    while i < rows.len() {
+        if rows[i].len() != headers.len() {
+            return Result::Err("row width does not match header");
+        }
+        var row: List<String> = [];
+        var j = 0;
+        while j < rows[i].len() {
+            row.push(rows[i][j].slice(0, rows[i][j].len()));
+            j = j + 1;
+        }
+        data.push(row);
+        i = i + 1;
+    }
+    return Result::Ok(CsvTable { headers: headers, rows: data });
+}
+fn csv_parse_table(s: &String) -> Result<CsvTable, String> {
+    let parsed: Result<List<List<String> >, String> = csv_parse(s);
+    var result: Result<CsvTable, String> =
+        Result::Err("unreachable");
+    match parsed {
+        Ok(rows) => {
+            result = csv_table_from_rows(&rows);
+        },
+        Err(message) => {
+            result = Result::Err(message);
+        }
+    };
+    return result;
+}
+fn csv_table_column_index(table: &CsvTable, name: &String) -> Int {
+    var i = 0;
+    while i < table.headers.len() {
+        if table.headers[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn csv_table_get(table: &CsvTable, row: Int,
+                 column: &String) -> Option<String> {
+    let at = csv_table_column_index(table, column);
+    if at < 0 || row < 0 || row >= table.rows.len() {
+        return Option::None;
+    }
+    let value = &table.rows[row][at];
+    return Option::Some(value.slice(0, value.len()));
+}
+fn csv_table_column(table: &CsvTable,
+                    name: &String) -> Option<List<String> > {
+    let at = csv_table_column_index(table, name);
+    if at < 0 {
+        return Option::None;
+    }
+    var out: List<String> = [];
+    var i = 0;
+    while i < table.rows.len() {
+        let value = &table.rows[i][at];
+        out.push(value.slice(0, value.len()));
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+// Serialise back with the header row first; round-trips through
+// csv_parse_table for any table that parser produced.
+fn csv_format_table(table: &CsvTable) -> Result<String, String> {
+    var rows: List<List<String> > = [];
+    var header: List<String> = [];
+    var i = 0;
+    while i < table.headers.len() {
+        header.push(table.headers[i].slice(0, table.headers[i].len()));
+        i = i + 1;
+    }
+    rows.push(header);
+    i = 0;
+    while i < table.rows.len() {
+        var row: List<String> = [];
+        var j = 0;
+        while j < table.rows[i].len() {
+            row.push(table.rows[i][j].slice(0, table.rows[i][j].len()));
+            j = j + 1;
+        }
+        rows.push(row);
+        i = i + 1;
+    }
+    return csv_format(&rows);
+}

@@ -430,3 +430,99 @@ fn state_dispose(g: &mut StateGraph, id: Int) -> Bool {
     }
     return true;
 }
+
+
+// --- Undo/redo history over one signal ---
+// Records previous values of a signal so edits can be undone and
+// redone through the normal state_set path (computed values and
+// effects therefore stay consistent). History is bounded: once
+// `limit` entries are kept, the oldest is dropped. Setting the
+// same value records nothing; a fresh edit clears the redo stack.
+struct StateHistory {
+    signal_id: Int,
+    undo_stack: List<Int>,
+    redo_stack: List<Int>,
+    limit: Int
+}
+
+fn state_history_new(signal_id: Int, limit: Int) -> StateHistory {
+    var lim = limit;
+    if lim <= 0 {
+        lim = 100;
+    }
+    return StateHistory {
+        signal_id: signal_id,
+        undo_stack: [],
+        redo_stack: [],
+        limit: lim
+    };
+}
+fn state_history_push(stack: &mut List<Int>, value: Int,
+                      limit: Int) -> Unit {
+    stack.push(value);
+    while stack.len() > limit {
+        stack.remove(0);
+    }
+}
+// Set the signal, recording the previous value for undo. Returns
+// false when the signal is invalid/not a signal.
+fn state_history_set(g: &mut StateGraph, h: &mut StateHistory,
+                     value: Int) -> Bool {
+    if !state_valid(g, h.signal_id)
+        || state_kind(g, h.signal_id) != STATE_SIGNAL {
+        return false;
+    }
+    let old = state_peek(g, h.signal_id);
+    if old == value {
+        return true;
+    }
+    state_history_push(&mut h.undo_stack, old, h.limit);
+    h.redo_stack.clear();
+    return state_set(g, h.signal_id, value);
+}
+fn state_history_can_undo(h: &StateHistory) -> Bool {
+    return h.undo_stack.len() > 0;
+}
+fn state_history_can_redo(h: &StateHistory) -> Bool {
+    return h.redo_stack.len() > 0;
+}
+fn state_history_undo_depth(h: &StateHistory) -> Int {
+    return h.undo_stack.len();
+}
+fn state_history_redo_depth(h: &StateHistory) -> Int {
+    return h.redo_stack.len();
+}
+// Undo one edit; returns the restored value, or None when there is
+// nothing to undo (signal untouched).
+fn state_history_undo(g: &mut StateGraph,
+                      h: &mut StateHistory) -> Option<Int> {
+    if h.undo_stack.len() == 0 {
+        return Option::None;
+    }
+    let current = state_peek(g, h.signal_id);
+    let target = match h.undo_stack.pop() {
+        Some(v) => v,
+        None => current,
+    };
+    state_history_push(&mut h.redo_stack, current, h.limit);
+    state_set(g, h.signal_id, target);
+    return Option::Some(target);
+}
+fn state_history_redo(g: &mut StateGraph,
+                      h: &mut StateHistory) -> Option<Int> {
+    if h.redo_stack.len() == 0 {
+        return Option::None;
+    }
+    let current = state_peek(g, h.signal_id);
+    let target = match h.redo_stack.pop() {
+        Some(v) => v,
+        None => current,
+    };
+    state_history_push(&mut h.undo_stack, current, h.limit);
+    state_set(g, h.signal_id, target);
+    return Option::Some(target);
+}
+fn state_history_clear(h: &mut StateHistory) -> Unit {
+    h.undo_stack.clear();
+    h.redo_stack.clear();
+}

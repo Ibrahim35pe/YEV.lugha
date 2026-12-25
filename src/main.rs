@@ -210,7 +210,7 @@ fn offset_stmt(s: &mut ast::Stmt, delta: i64) {
                 offset_expr(e, delta);
             }
         }
-        ast::Stmt::Break(span) | ast::Stmt::Continue(span) => offset_span(span, delta),
+        ast::Stmt::Break(_, span) | ast::Stmt::Continue(_, span) => offset_span(span, delta),
         ast::Stmt::If {
             cond,
             then,
@@ -227,7 +227,9 @@ fn offset_stmt(s: &mut ast::Stmt, delta: i64) {
                 }
             }
         }
-        ast::Stmt::While { cond, body, span } => {
+        ast::Stmt::While {
+            cond, body, span, ..
+        } => {
             offset_span(span, delta);
             offset_expr(cond, delta);
             offset_block(body, delta);
@@ -325,7 +327,7 @@ fn offset_expr(e: &mut ast::Expr, delta: i64) {
             }
         }
         ast::ExprKind::Block(b) => offset_block(b, delta),
-        ast::ExprKind::Await(inner) => offset_expr(inner, delta),
+        ast::ExprKind::Await(inner) | ast::ExprKind::Yield(inner) => offset_expr(inner, delta),
         ast::ExprKind::Defer(b) => offset_block(b, delta),
         ast::ExprKind::Guard { cond, els } => {
             offset_expr(cond, delta);

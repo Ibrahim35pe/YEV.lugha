@@ -665,3 +665,118 @@ fn audio_wav_load(path: &String) -> Option<AudioBuffer> {
     };
     return result;
 }
+
+
+// --- Biquad filters and feedback echo ---
+// Tone/envelope/mix existed; frequency-domain shaping did not.
+// RBJ biquad low-pass / high-pass (Q = 1/sqrt(2), Butterworth),
+// applied per channel with independent state, plus a feedback
+// delay (echo) that extends the buffer by repeats * delay.
+const AUDIO_FILTER_LOWPASS: Int = 0;
+const AUDIO_FILTER_HIGHPASS: Int = 1;
+
+fn audio_cos(x: Float) -> Float {
+    return audio_sin(x + 1.5707963267948966);
+}
+fn audio_biquad(buf: &AudioBuffer, kind: Int,
+                cutoff_hz: Float) -> AudioBuffer {
+    var out = audio_buffer_new(buf.sample_rate, buf.channels);
+    if !audio_is_valid(buf) || cutoff_hz <= 0.0 {
+        return audio_clone(buf);
+    }
+    var cutoff = cutoff_hz;
+    let nyquist = toFloat(buf.sample_rate) / 2.0;
+    if cutoff >= nyquist {
+        cutoff = nyquist * 0.99;
+    }
+    let w0 = 6.283185307179586 * cutoff / toFloat(buf.sample_rate);
+    let alpha = audio_sin(w0) / (2.0 * 0.7071067811865476);
+    let cos_w0 = audio_cos(w0);
+    var b0 = 0.0;
+    var b1 = 0.0;
+    var b2 = 0.0;
+    if kind == AUDIO_FILTER_HIGHPASS {
+        b0 = (1.0 + cos_w0) / 2.0;
+        b1 = 0.0 - (1.0 + cos_w0);
+        b2 = (1.0 + cos_w0) / 2.0;
+    } else {
+        b0 = (1.0 - cos_w0) / 2.0;
+        b1 = 1.0 - cos_w0;
+        b2 = (1.0 - cos_w0) / 2.0;
+    }
+    let a0 = 1.0 + alpha;
+    let a1 = 0.0 - 2.0 * cos_w0;
+    let a2 = 1.0 - alpha;
+    let channels = buf.channels;
+    var x1: List<Float> = [];
+    var x2: List<Float> = [];
+    var y1: List<Float> = [];
+    var y2: List<Float> = [];
+    var ch = 0;
+    while ch < channels {
+        x1.push(0.0);
+        x2.push(0.0);
+        y1.push(0.0);
+        y2.push(0.0);
+        ch = ch + 1;
+    }
+    var i = 0;
+    while i < buf.samples.len() {
+        let c = i % channels;
+        let x = toFloat(buf.samples[i]);
+        let y = (b0 * x + b1 * x1[c] + b2 * x2[c]
+            - a1 * y1[c] - a2 * y2[c]) / a0;
+        x2[c] = x1[c];
+        x1[c] = x;
+        y2[c] = y1[c];
+        y1[c] = y;
+        out.samples.push(audio_clamp_sample(toInt(y)));
+        i = i + 1;
+    }
+    return out;
+}
+fn audio_lowpass(buf: &AudioBuffer, cutoff_hz: Float) -> AudioBuffer {
+    return audio_biquad(buf, AUDIO_FILTER_LOWPASS, cutoff_hz);
+}
+fn audio_highpass(buf: &AudioBuffer,
+                  cutoff_hz: Float) -> AudioBuffer {
+    return audio_biquad(buf, AUDIO_FILTER_HIGHPASS, cutoff_hz);
+}
+// Feedback echo: out[i] = in[i] + decay * out[i - delay], with
+// the buffer extended by repeats * delay_ms so the tail is heard.
+// decay is per-mille (0..999; >= 1000 would never die out and is
+// clamped). Invalid parameters return a clone.
+fn audio_echo(buf: &AudioBuffer, delay_ms: Int,
+              decay_per_mille: Int, repeats: Int) -> AudioBuffer {
+    if !audio_is_valid(buf) || delay_ms <= 0 || repeats <= 0 {
+        return audio_clone(buf);
+    }
+    var decay = decay_per_mille;
+    if decay < 0 {
+        decay = 0;
+    }
+    if decay > 999 {
+        decay = 999;
+    }
+    let delay_frames = buf.sample_rate * delay_ms / 1000;
+    if delay_frames <= 0 {
+        return audio_clone(buf);
+    }
+    let delay_samples = delay_frames * buf.channels;
+    let total = buf.samples.len() + delay_samples * repeats;
+    var out = audio_buffer_new(buf.sample_rate, buf.channels);
+    var i = 0;
+    while i < total {
+        var value = 0;
+        if i < buf.samples.len() {
+            value = buf.samples[i];
+        }
+        if i >= delay_samples {
+            value = value + out.samples[i - delay_samples]
+                * decay / 1000;
+        }
+        out.samples.push(audio_clamp_sample(value));
+        i = i + 1;
+    }
+    return out;
+}

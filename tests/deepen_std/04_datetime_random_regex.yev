@@ -1,0 +1,322 @@
+// Deepened std tests: datetime + random + regex.
+// Reference: Python datetime.isocalendar, re.split/findall.
+import "../../std/datetime.yev";
+import "../../std/random.yev";
+import "../../std/regex.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn d(y: Int, m: Int, day: Int) -> DateTime {
+    return DateTime {
+        year: y, month: m, day: day,
+        hour: 0, minute: 0, second: 0, millisecond: 0
+    };
+}
+fn join_pieces(parts: &List<String>) -> String {
+    var out = "";
+    var i = 0;
+    while i < parts.len() {
+        out += "[" + parts[i] + "]";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    // ---- datetime ----
+    check_str(&mut c, &"add months clamp leap",
+        dt_format_date(&dt_add_months(&d(2024, 1, 31), 1)), &"2024-02-29");
+    check_str(&mut c, &"add months clamp common",
+        dt_format_date(&dt_add_months(&d(2023, 1, 31), 1)), &"2023-02-28");
+    check_str(&mut c, &"add months negative",
+        dt_format_date(&dt_add_months(&d(2024, 3, 31), 0 - 1)), &"2024-02-29");
+    check_str(&mut c, &"add months year cross",
+        dt_format_date(&dt_add_months(&d(2024, 12, 15), 2)), &"2025-02-15");
+    check_str(&mut c, &"add years leap clamp",
+        dt_format_date(&dt_add_years(&d(2024, 2, 29), 1)), &"2025-02-28");
+    check_str(&mut c, &"add years 4",
+        dt_format_date(&dt_add_years(&d(2024, 2, 29), 4)), &"2028-02-29");
+    check_int(&mut c, &"compare before", dt_compare(&d(2024, 1, 1), &d(2024, 1, 2)), 0 - 1);
+    check_int(&mut c, &"compare equal", dt_compare(&d(2024, 1, 1), &d(2024, 1, 1)), 0);
+    check(&mut c, &"equal", dt_equal(&d(2024, 1, 1), &d(2024, 1, 1)));
+    var with_time = d(2024, 5, 6);
+    with_time.hour = 13;
+    with_time.minute = 30;
+    check_str(&mut c, &"start of day", dt_format_iso(&dt_start_of_day(&with_time)),
+        &"2024-05-06T00:00:00.000Z");
+    check_str(&mut c, &"end of day", dt_format_iso(&dt_end_of_day(&with_time)),
+        &"2024-05-06T23:59:59.999Z");
+    check_int(&mut c, &"days between", dt_days_between(&d(2024, 1, 1), &d(2025, 1, 1)), 366);
+    check_int(&mut c, &"days between neg", dt_days_between(&d(2025, 1, 1), &d(2024, 1, 1)), 0 - 366);
+    check_int(&mut c, &"quarter", dt_quarter(&d(2024, 11, 1)), 4);
+    check_str(&mut c, &"month name", dt_month_name(&d(2024, 12, 1)), &"December");
+    // 2026-12-25 is a Friday, 2026-12-26 Saturday
+    check(&mut c, &"weekend sat", dt_is_weekend(&d(2026, 12, 26)));
+    check(&mut c, &"business fri", dt_is_business_day(&d(2026, 12, 25)));
+    check_str(&mut c, &"add business days over weekend",
+        dt_format_date(&dt_add_business_days(&d(2026, 12, 25), 1)), &"2026-12-28");
+    check_str(&mut c, &"add business days back",
+        dt_format_date(&dt_add_business_days(&d(2026, 12, 28), 0 - 1)), &"2026-12-25");
+    check_str(&mut c, &"add business zero on weekend",
+        dt_format_date(&dt_add_business_days(&d(2026, 12, 26), 0)), &"2026-12-26");
+    check_int(&mut c, &"business days between",
+        dt_business_days_between(&d(2026, 12, 21), &d(2026, 12, 28)), 5);
+    check_int(&mut c, &"business days between neg",
+        dt_business_days_between(&d(2026, 12, 28), &d(2026, 12, 21)), 0 - 5);
+    check_int(&mut c, &"business days same", dt_business_days_between(&d(2026, 12, 21), &d(2026, 12, 21)), 0);
+    // ISO week dates vs Python isocalendar
+    let (y1, w1, wd1) = dt_iso_week_date(&d(2021, 1, 1));
+    check(&mut c, &"iso 2021-01-01", y1 == 2020 && w1 == 53 && wd1 == 5);
+    let (y2, w2, wd2) = dt_iso_week_date(&d(2019, 12, 30));
+    check(&mut c, &"iso 2019-12-30", y2 == 2020 && w2 == 1 && wd2 == 1);
+    let (y3, w3, wd3) = dt_iso_week_date(&d(2026, 12, 25));
+    check(&mut c, &"iso 2026-12-25", y3 == 2026 && w3 == 52 && wd3 == 5);
+    let (y4, w4, wd4) = dt_iso_week_date(&d(2023, 1, 1));
+    check(&mut c, &"iso 2023-01-01", y4 == 2022 && w4 == 52 && wd4 == 7);
+    check_int(&mut c, &"age birthday", dt_age_years(&d(2000, 6, 15), &d(2024, 6, 15)), 24);
+    check_int(&mut c, &"age day before", dt_age_years(&d(2000, 6, 15), &d(2024, 6, 14)), 23);
+    check_int(&mut c, &"age feb29 on feb28", dt_age_years(&d(2000, 2, 29), &d(2023, 2, 28)), 23);
+    check_int(&mut c, &"age feb29 before", dt_age_years(&d(2000, 2, 29), &d(2023, 2, 27)), 22);
+    check_str(&mut c, &"next weekday same day strict",
+        dt_format_date(&dt_next_weekday(&d(2026, 12, 25), 5)), &"2027-01-01");
+    check_str(&mut c, &"next monday",
+        dt_format_date(&dt_next_weekday(&d(2026, 12, 25), 1)), &"2026-12-28");
+    var rfc = d(2026, 12, 25);
+    rfc.hour = 2;
+    rfc.minute = 21;
+    rfc.second = 22;
+    check_str(&mut c, &"rfc2822", dt_format_rfc2822(&rfc),
+        &"Fri, 25 Dec 2026 02:21:22 GMT");
+    check(&mut c, &"parse date ok", match dt_parse_date(&"2024-02-29") {
+        Some(v) => v.day == 29, None => false
+    });
+    check(&mut c, &"parse date rejects time", match dt_parse_date(&"2024-02-29T00:00") {
+        Some(v) => false, None => true
+    });
+    check(&mut c, &"parse date rejects invalid", match dt_parse_date(&"2023-02-29") {
+        Some(v) => false, None => true
+    });
+    check_int(&mut c, &"unix seconds epoch", dt_to_unix_seconds(&d(1970, 1, 1)), 0);
+    check_str(&mut c, &"from unix seconds",
+        dt_format_iso(&dt_from_unix_seconds(0 - 1)), &"1969-12-31T23:59:59.000Z");
+
+    // ---- random: statistical checks with fixed seeds ----
+    // Tolerances are >6 standard errors for n=20000, so these are
+    // deterministic passes for a correct generator, not coin flips.
+    var rng = rng_new(42);
+    var sum: Float = 0.0;
+    var sumsq: Float = 0.0;
+    var i = 0;
+    while i < 20000 {
+        let v = rng_normal(&mut rng, 10.0, 2.0);
+        sum += v;
+        sumsq += (v - 10.0) * (v - 10.0);
+        i = i + 1;
+    }
+    let mean = sum / 20000.0;
+    let variance = sumsq / 20000.0;
+    check(&mut c, &"normal mean", mean > 9.9 && mean < 10.1);
+    check(&mut c, &"normal variance", variance > 3.7 && variance < 4.3);
+    var rng_det = rng_new(42);
+    var rng_det2 = rng_new(42);
+    check(&mut c, &"normal deterministic",
+        rng_normal(&mut rng_det, 0.0, 1.0) == rng_normal(&mut rng_det2, 0.0, 1.0));
+    check(&mut c, &"normal zero stddev", rng_normal(&mut rng_det, 5.0, 0.0) == 5.0);
+    var rng_e = rng_new(7);
+    var esum: Float = 0.0;
+    var emin: Float = 1000000.0;
+    i = 0;
+    while i < 20000 {
+        let v = rng_exponential(&mut rng_e, 0.5);
+        esum += v;
+        if v < emin { emin = v; }
+        i = i + 1;
+    }
+    check(&mut c, &"exponential mean", esum / 20000.0 > 1.9 && esum / 20000.0 < 2.1);
+    check(&mut c, &"exponential nonnegative", emin >= 0.0);
+    check(&mut c, &"exponential bad rate", rng_exponential(&mut rng_e, 0.0) == 0.0);
+    var rng_t = rng_new(9);
+    var tsum: Float = 0.0;
+    var t_ok = true;
+    i = 0;
+    while i < 20000 {
+        let v = rng_triangular(&mut rng_t, 0.0, 10.0, 2.0);
+        if v < 0.0 || v > 10.0 { t_ok = false; }
+        tsum += v;
+        i = i + 1;
+    }
+    check(&mut c, &"triangular bounds", t_ok);
+    // mean of triangular(0,10,2) is (0+10+2)/3 = 4
+    check(&mut c, &"triangular mean", tsum / 20000.0 > 3.85 && tsum / 20000.0 < 4.15);
+    check(&mut c, &"triangular degenerate", rng_triangular(&mut rng_t, 3.0, 3.0, 3.0) == 3.0);
+    var rng_g = rng_new(11);
+    var gsum = 0;
+    i = 0;
+    while i < 20000 {
+        gsum = gsum + rng_geometric(&mut rng_g, 250);
+        i = i + 1;
+    }
+    // mean 1/0.25 = 4
+    check(&mut c, &"geometric mean", toFloat(gsum) / 20000.0 > 3.8 && toFloat(gsum) / 20000.0 < 4.2);
+    check_int(&mut c, &"geometric p=1", rng_geometric(&mut rng_g, 1000), 1);
+    var rng_s = rng_new(3);
+    let sample: List<Int> = match rng_sample_ints(&mut rng_s, &[1, 2, 3, 4, 5, 6, 7, 8], 5) {
+        Some(v) => v, None => []
+    };
+    check_int(&mut c, &"sample len", sample.len(), 5);
+    var distinct = true;
+    i = 0;
+    while i < sample.len() {
+        var j = i + 1;
+        while j < sample.len() {
+            if sample[i] == sample[j] { distinct = false; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    check(&mut c, &"sample distinct", distinct);
+    check_int(&mut c, &"sample too many", match rng_sample_ints(&mut rng_s, &[1], 2) {
+        Some(v) => v.len(), None => 0 - 1
+    }, 0 - 1);
+    check_int(&mut c, &"sample zero", match rng_sample_ints(&mut rng_s, &[1], 0) {
+        Some(v) => v.len(), None => 0 - 1
+    }, 0);
+    var rng_w = rng_new(5);
+    var ones = 0;
+    i = 0;
+    while i < 10000 {
+        match rng_weighted_choice_int(&mut rng_w, &[1, 2], &[3, 1]) {
+            Some(v) => { if v == 1 { ones = ones + 1; } },
+            None => {}
+        };
+        i = i + 1;
+    }
+    check(&mut c, &"weighted ratio 3:1", ones > 7200 && ones < 7800);
+    check_int(&mut c, &"weighted all zero", match rng_weighted_choice_int(&mut rng_w, &[1], &[0]) {
+        Some(v) => v, None => 0 - 1
+    }, 0 - 1);
+    check_int(&mut c, &"weighted negative", match rng_weighted_choice_int(&mut rng_w, &[1], &[0 - 1]) {
+        Some(v) => v, None => 0 - 1
+    }, 0 - 1);
+    check_int(&mut c, &"weighted length mismatch", match rng_weighted_choice_int(&mut rng_w, &[1, 2], &[1]) {
+        Some(v) => v, None => 0 - 1
+    }, 0 - 1);
+    var rng_str = rng_new(13);
+    let generated = rng_string(&mut rng_str, 12, &"abc");
+    check_int(&mut c, &"rng_string len", generated.len(), 12);
+    var alphabet_ok = true;
+    i = 0;
+    while i < generated.len() {
+        let b = generated.byte_at(i);
+        if b != 97 && b != 98 && b != 99 { alphabet_ok = false; }
+        i = i + 1;
+    }
+    check(&mut c, &"rng_string alphabet", alphabet_ok);
+    check_str(&mut c, &"rng_string empty alphabet", rng_string(&mut rng_str, 5, &""), &"");
+    var rng_sh = rng_new(17);
+    let shuffled = rng_shuffled_ints(&mut rng_sh, &[1, 2, 3, 4, 5]);
+    var sh_sum = 0;
+    i = 0;
+    while i < shuffled.len() {
+        sh_sum = sh_sum + shuffled[i];
+        i = i + 1;
+    }
+    check_int(&mut c, &"shuffled is permutation sum", sh_sum, 15);
+    var rng_u = rng_new(1);
+    let uuid = rng_uuid_v4(&mut rng_u);
+    check_int(&mut c, &"uuid len", uuid.len(), 36);
+    check(&mut c, &"uuid version nibble", uuid.byte_at(14) == 52);
+    let variant = uuid.byte_at(19);
+    check(&mut c, &"uuid variant", variant == 56 || variant == 57
+        || variant == 97 || variant == 98);
+    check(&mut c, &"uuid dashes", uuid.byte_at(8) == 45 && uuid.byte_at(13) == 45
+        && uuid.byte_at(18) == 45 && uuid.byte_at(23) == 45);
+
+    // ---- regex ----
+    match regex_compile(&",") {
+        Some(re) => {
+            check_str(&mut c, &"regex split", join_pieces(&regex_split(&re, &",a,,b,")),
+                &"[][a][][b][]");
+        },
+        None => { check(&mut c, &"regex compile comma", false); }
+    };
+    match regex_compile(&"x*") {
+        Some(re) => {
+            check_str(&mut c, &"regex split empty match",
+                join_pieces(&regex_split(&re, &"axbxc")),
+                &"[][a][][b][][c][]");
+        },
+        None => { check(&mut c, &"regex compile x*", false); }
+    };
+    match regex_compile(&"[0-9]+") {
+        Some(re) => {
+            check_int(&mut c, &"regex count", regex_count_matches(&re, &"a1 b22 c333"), 3);
+            check_int(&mut c, &"regex count none", regex_count_matches(&re, &"abc"), 0);
+            check_str(&mut c, &"regex find all strings",
+                join_pieces(&regex_find_all_strings(&re, &"a1 b22")), &"[1][22]");
+            check_str(&mut c, &"regex replace first",
+                regex_replace_first(&re, &"a1 b22", &"<$0>"), &"a<1> b22");
+            check_str(&mut c, &"regex replace first no match",
+                regex_replace_first(&re, &"abc", &"<$0>"), &"abc");
+            let span = match regex_search_from(&re, &"a1 b22", 3) {
+                Some(s) => s, None => (0 - 1, 0 - 1)
+            };
+            let (span_start, span_end) = span;
+            check(&mut c, &"regex search from", span_start == 4 && span_end == 6);
+            check_int(&mut c, &"regex match at", match regex_match_at(&re, &"a12", 1) {
+                Some(v) => v, None => 0 - 1
+            }, 3);
+            check_int(&mut c, &"regex match at fail", match regex_match_at(&re, &"a12", 0) {
+                Some(v) => v, None => 0 - 1
+            }, 0 - 1);
+            check_int(&mut c, &"regex match at oob", match regex_match_at(&re, &"a12", 99) {
+                Some(v) => v, None => 0 - 1
+            }, 0 - 1);
+        },
+        None => { check(&mut c, &"regex compile digits", false); }
+    };
+    match regex_compile(&"^a") {
+        Some(re) => {
+            check_int(&mut c, &"regex anchor from offset", match regex_search_from(&re, &"ba", 1) {
+                Some(s) => 1, None => 0
+            }, 0);
+        },
+        None => { check(&mut c, &"regex compile anchor", false); }
+    };
+    check_str(&mut c, &"regex escape", regex_escape(&"a.b*c"), &"a\\.b\\*c");
+    check(&mut c, &"regex escape matches literal",
+        regex_match_str(&regex_escape(&"a.b"), &"a.b")
+        && !regex_match_str(&regex_escape(&"a.b"), &"axb"));
+
+    print("datetime_random_regex: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

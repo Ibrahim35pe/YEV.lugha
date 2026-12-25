@@ -1034,3 +1034,145 @@ fn maps_offline_estimate(min_lat: Float, max_lat: Float,
     estimate.bytes = tiles * MAPS_AVG_TILE_BYTES;
     return estimate;
 }
+
+// ---- deepen_pkg: quadkey, tile neighbours, simplification ----
+// Bing-style quadkey for a tile: interleaved x/y bits, one digit
+// per zoom level. "" for invalid tile/zoom (zoom 0 -> "").
+fn maps_quadkey(tile_x: Int, tile_y: Int, zoom: Int) -> String {
+    if zoom < 0 || zoom > 23 { return ""; }
+    let n = maps_tiles_per_side(zoom);
+    if tile_x < 0 || tile_y < 0 || tile_x >= n || tile_y >= n {
+        return "";
+    }
+    var out = "";
+    var level = zoom;
+    while level >= 1 {
+        let mask = 1 << (level - 1);
+        var digit = 0;
+        if (tile_x & mask) != 0 { digit = digit + 1; }
+        if (tile_y & mask) != 0 { digit = digit + 2; }
+        out += to_string(digit);
+        level = level - 1;
+    }
+    return out;
+}
+// The 8 neighbouring tiles as flattened [x0,y0,x1,y1,...],
+// skipping out-of-world tiles (x wraps around the antimeridian,
+// y does not wrap past the poles).
+fn maps_tile_neighbors(tile_x: Int, tile_y: Int,
+                        zoom: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if zoom < 0 || zoom > 23 { return []; }
+    let n = maps_tiles_per_side(zoom);
+    if tile_x < 0 || tile_y < 0 || tile_x >= n || tile_y >= n {
+        return [];
+    }
+    var dy = 0 - 1;
+    while dy <= 1 {
+        var dx = 0 - 1;
+        while dx <= 1 {
+            if dx != 0 || dy != 0 {
+                let ny = tile_y + dy;
+                if ny >= 0 && ny < n {
+                    var nx = tile_x + dx;
+                    if nx < 0 { nx = nx + n; }
+                    if nx >= n { nx = nx - n; }
+                    out.push(nx);
+                    out.push(ny);
+                }
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    return out;
+}
+// Douglas-Peucker simplification (iterative, explicit stack via
+// keep-flags + segment list). Tolerance in metres, distances
+// measured on the local tangent plane. Endpoints always kept.
+fn maps_simplify_path(points: &List<MapsPoint>,
+                      tolerance_m: Float) -> List<MapsPoint> {
+    var out: List<MapsPoint> = [];
+    var keep: List<Bool> = [];
+    var k = 0;
+    while k < points.len() { keep.push(false); k = k + 1; }
+    if points.len() <= 2 || tolerance_m <= 0.0 {
+        var i = 0;
+        while i < points.len() { keep[i] = true; i = i + 1; }
+    } else {
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    var stack_a: List<Int> = [0];
+    var stack_b: List<Int> = [points.len() - 1];
+    while stack_a.len() > 0 {
+        let last = stack_a.len() - 1;
+        let a = stack_a[last];
+        let b = stack_b[last];
+        // pop by rebuilding (lists here are small)
+        var na: List<Int> = [];
+        var nb: List<Int> = [];
+        var t = 0;
+        while t < last {
+            na.push(stack_a[t]);
+            nb.push(stack_b[t]);
+            t = t + 1;
+        }
+        stack_a = na;
+        stack_b = nb;
+        if b > a + 1 {
+            var farthest = 0 - 1;
+            var far_dist: Float = 0.0;
+            var i = a + 1;
+            while i < b {
+                let d = maps_point_segment_m(
+                    &points[i], &points[a], &points[b]);
+                if d > far_dist {
+                    far_dist = d;
+                    farthest = i;
+                }
+                i = i + 1;
+            }
+            if farthest >= 0 && far_dist > tolerance_m {
+                keep[farthest] = true;
+                stack_a.push(a);
+                stack_b.push(farthest);
+                stack_a.push(farthest);
+                stack_b.push(b);
+            }
+        }
+    }
+    }
+    var j = 0;
+    while j < points.len() {
+        if keep[j] {
+            out.push(maps_point(points[j].lat, points[j].lon));
+        }
+        j = j + 1;
+    }
+    return out;
+}
+// Distance from p to segment a-b in metres (equirectangular
+// local projection around a).
+fn maps_point_segment_m(p: &MapsPoint, a: &MapsPoint,
+                        b: &MapsPoint) -> Float {
+    let lat0 = maps_deg_to_rad(a.lat);
+    let kx = 6371008.8 * maps_cos(lat0);
+    let ax: Float = 0.0;
+    let ay: Float = 0.0;
+    let bx = kx * maps_deg_to_rad(maps_normalize_lon(b.lon - a.lon));
+    let by = 6371008.8 * maps_deg_to_rad(b.lat - a.lat);
+    let px = kx * maps_deg_to_rad(maps_normalize_lon(p.lon - a.lon));
+    let py = 6371008.8 * maps_deg_to_rad(p.lat - a.lat);
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    var t: Float = 0.0;
+    if len2 > 0.0 {
+        t = ((px - ax) * dx + (py - ay) * dy) / len2;
+    }
+    if t < 0.0 { t = 0.0; }
+    if t > 1.0 { t = 1.0; }
+    let cx = ax + t * dx - px;
+    let cy = ay + t * dy - py;
+    return maps_sqrt(cx * cx + cy * cy);
+}

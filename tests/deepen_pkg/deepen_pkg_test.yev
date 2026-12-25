@@ -1,0 +1,749 @@
+// deepen_pkg test: new capabilities added to 26 std packages.
+// Imports every deepened package into ONE program (also proves
+// no name collisions), exercises each new function with known
+// values, real file I/O for kv, and real /proc reads for device.
+// Socket round-trips live in socket_client.yev / socket_server.yev
+// driven by run_all.py.
+// Run: python3 tests/deepen_pkg/run_all.py
+import "../../std/db.yev";
+import "../../std/kv.yev";
+import "../../std/http.yev";
+import "../../std/server.yev";
+import "../../std/cloud.yev";
+import "../../std/secure_storage.yev";
+import "../../std/plugin.yev";
+import "../../std/resource.yev";
+import "../../std/observability.yev";
+import "../../std/ai.yev";
+import "../../std/ml.yev";
+import "../../std/geo.yev";
+import "../../std/debugger.yev";
+import "../../std/device.yev";
+import "../../std/camera.yev";
+import "../../std/photo.yev";
+import "../../std/video.yev";
+import "../../std/location.yev";
+import "../../std/maps.yev";
+import "../../std/sensors.yev";
+import "../../std/bluetooth_nfc.yev";
+import "../../std/biometric.yev";
+import "../../std/contacts_calendar.yev";
+import "../../std/files_share.yev";
+import "../../std/haptics.yev";
+import "../../std/media_session.yev";
+
+struct DpChecks {
+    passed: Int,
+    failed: Int
+}
+fn dp_check(c: &mut DpChecks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn dp_int(c: &mut DpChecks, name: &String, got: Int,
+          want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn dp_str(c: &mut DpChecks, name: &String, got: String,
+          want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+                + want + "]");
+    }
+}
+fn dp_near(c: &mut DpChecks, name: &String, got: Float,
+           want: Float, tol: Float) -> Unit {
+    var diff = got - want;
+    if diff < 0.0 { diff = 0.0 - diff; }
+    dp_check(c, name, diff <= tol);
+}
+fn dp_contains(haystack: &String, needle: &String) -> Bool {
+    return db_contains(haystack, needle);
+}
+
+fn main() -> Int {
+    var c = DpChecks { passed: 0, failed: 0 };
+
+    // ---- db: aggregates / distinct / add_column / clone ----
+    var db = db_new();
+    dp_check(&mut c, &"db create",
+             db_create_table(&mut db, &"items",
+                             ["name", "price", "tag"]));
+    db_insert(&mut db, &"items",
+              [db_text(&"a"), db_int(10), db_text(&"x")]);
+    db_insert(&mut db, &"items",
+              [db_text(&"b"), db_int(20), db_text(&"y")]);
+    db_insert(&mut db, &"items",
+              [db_text(&"c"), db_float(30.0), db_text(&"x")]);
+    db_insert(&mut db, &"items",
+              [db_text(&"d"), db_null(), db_text(&"x")]);
+    match db_aggregate(&db, &"items", &"price", 0) {
+        Some(v) => dp_near(&mut c, &"db sum", v, 60.0, 0.001),
+        None => dp_check(&mut c, &"db sum some", false)
+    };
+    match db_aggregate(&db, &"items", &"price", 1) {
+        Some(v) => dp_near(&mut c, &"db avg", v, 20.0, 0.001),
+        None => dp_check(&mut c, &"db avg some", false)
+    };
+    match db_aggregate(&db, &"items", &"price", 2) {
+        Some(v) => dp_near(&mut c, &"db min", v, 10.0, 0.001),
+        None => dp_check(&mut c, &"db min some", false)
+    };
+    match db_aggregate(&db, &"items", &"price", 3) {
+        Some(v) => dp_near(&mut c, &"db max", v, 30.0, 0.001),
+        None => dp_check(&mut c, &"db max some", false)
+    };
+    match db_aggregate(&db, &"items", &"nope", 0) {
+        Some(v) => dp_check(&mut c, &"db agg bad col none", false),
+        None => dp_check(&mut c, &"db agg bad col none", true)
+    };
+    dp_int(&mut c, &"db distinct tag",
+           db_distinct_values(&db, &"items", &"tag").len(), 2);
+    var snapshot = db_clone(&db);
+    dp_check(&mut c, &"db add column",
+             db_add_column(&mut db, &"items", &"stock",
+                           db_int(7)));
+    dp_check(&mut c, &"db add dup column refused",
+             !db_add_column(&mut db, &"items", &"stock",
+                            db_int(1)));
+    dp_int(&mut c, &"db clone unaffected cols",
+           db_columns(&snapshot, &"items").len(), 3);
+    match db_get_cell(&db, &"items", 0, &"stock") {
+        Some(v) => dp_int(&mut c, &"db fill value", v.i, 7),
+        None => dp_check(&mut c, &"db fill some", false)
+    };
+    dp_check(&mut c, &"db rename",
+             db_rename_table(&mut snapshot, &"items", &"goods"));
+    dp_check(&mut c, &"db rename collision refused",
+             !db_rename_table(&mut db, &"items", &"items"));
+
+    // ---- kv: real file count/prefix/increment/compact ----
+    let kv_path = "/tmp/yev-deepen-kv.txt";
+    write_file(&kv_path, &"");
+    kv_put(&kv_path, &"user:1", &"alice");
+    kv_put(&kv_path, &"user:2", &"bob");
+    kv_put(&kv_path, &"cfg:theme", &"dark");
+    kv_put(&kv_path, &"user:1", &"alice2");
+    dp_int(&mut c, &"kv count", kv_count(&kv_path), 3);
+    dp_int(&mut c, &"kv prefix",
+           kv_keys_with_prefix(&kv_path, &"user:").len(), 2);
+    dp_check(&mut c, &"kv increment new",
+             kv_increment(&kv_path, &"hits", 5));
+    dp_check(&mut c, &"kv increment again",
+             kv_increment(&kv_path, &"hits", 3));
+    dp_str(&mut c, &"kv counter value",
+           kv_get(&kv_path, &"hits"), &"8");
+    dp_check(&mut c, &"kv increment non-int refused",
+             !kv_increment(&kv_path, &"user:1", 1));
+    let bytes_before = kv_file_bytes(&kv_path);
+    dp_int(&mut c, &"kv compact keys", kv_compact(&kv_path), 4);
+    dp_check(&mut c, &"kv compact shrinks",
+             kv_file_bytes(&kv_path) < bytes_before);
+    dp_str(&mut c, &"kv value survives compact",
+           kv_get(&kv_path, &"user:1"), &"alice2");
+
+    // ---- http: codec / query / cookie / client request ----
+    dp_str(&mut c, &"http url encode",
+           http_url_encode(&"a b&c=?/"), &"a%20b%26c%3D%3F%2F");
+    dp_str(&mut c, &"http url decode",
+           http_url_decode(&"a%20b+c%21", true), &"a b c!");
+    dp_str(&mut c, &"http decode plus kept in path",
+           http_url_decode(&"a+b", false), &"a+b");
+    dp_str(&mut c, &"http query param",
+           http_query_param(&"a=1&name=hello+world&empty=",
+                            &"name"),
+           &"hello world");
+    dp_check(&mut c, &"http query has empty",
+             http_query_has(&"a=1&empty=", &"empty"));
+    dp_check(&mut c, &"http query missing",
+             !http_query_has(&"a=1", &"zzz"));
+    dp_str(&mut c, &"http cookie",
+           http_cookie_value(&"sid=abc; theme=dark", &"theme"),
+           &"dark");
+    dp_int(&mut c, &"http status class", http_status_class(404), 4);
+    dp_int(&mut c, &"http status class bad",
+           http_status_class(99), 0);
+    let client_req = http_build_client_request(
+        &"POST", &"example.test", &"/submit?x=1", &"hi");
+    dp_check(&mut c, &"http client req line",
+             dp_contains(&client_req,
+                         &"POST /submit?x=1 HTTP/1.1"));
+    dp_check(&mut c, &"http client req length",
+             dp_contains(&client_req, &"Content-Length: 2"));
+
+    // ---- server: redirect / cookie / etag / cors ----
+    let redir = server_redirect(301, &"/new-place");
+    dp_int(&mut c, &"server redirect status", redir.status, 301);
+    dp_check(&mut c, &"server redirect location",
+             dp_contains(&server_format_response(&redir),
+                         &"Location: /new-place"));
+    dp_int(&mut c, &"server redirect coerced",
+           server_redirect(200, &"/x").status, 302);
+    let with_cookie = server_set_cookie(
+        server_ok(&"ok"), &"sid", &"abc123", 3600, true, true,
+        &"Lax");
+    let cookie_wire = server_format_response(&with_cookie);
+    dp_check(&mut c, &"server set-cookie",
+             dp_contains(&cookie_wire,
+                         &"Set-Cookie: sid=abc123; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax"));
+    let tag = server_etag(&"hello body");
+    dp_str(&mut c, &"server etag stable",
+           server_etag(&"hello body"), &tag);
+    dp_check(&mut c, &"server etag changes",
+             server_etag(&"hello body!") != tag);
+    var req = ServerRequest {
+        method: "GET", path: "/", query: "", body: "",
+        headers_raw: "If-None-Match: " + tag + "\r\n",
+        param_names: [], param_values: []
+    };
+    dp_int(&mut c, &"server conditional 304",
+           server_conditional(&req, &"hello body").status, 304);
+    req.headers_raw = "";
+    let cond200 = server_conditional(&req, &"hello body");
+    dp_int(&mut c, &"server conditional 200", cond200.status, 200);
+    dp_check(&mut c, &"server conditional etag header",
+             dp_contains(&server_format_response(&cond200),
+                         &"ETag: "));
+    let cors = server_cors(server_ok(&"x"),
+                           &"https://app.example", &"GET, POST");
+    dp_check(&mut c, &"server cors origin",
+             dp_contains(&server_format_response(&cors),
+                         &"Access-Control-Allow-Origin: https://app.example"));
+
+    // ---- cloud: backoff / parts / content type / presign ----
+    dp_int(&mut c, &"cloud backoff attempt0",
+           cloud_backoff_ms(100, 1000, 0), 119);
+    let backoff_big = cloud_backoff_ms(100, 1000, 20);
+    dp_check(&mut c, &"cloud backoff capped",
+             backoff_big >= 1000 && backoff_big <= 1025);
+    dp_check(&mut c, &"cloud backoff grows",
+             cloud_backoff_ms(100, 100000, 5)
+                 > cloud_backoff_ms(100, 100000, 1));
+    dp_int(&mut c, &"cloud parts", cloud_part_count(1000, 256), 4);
+    dp_int(&mut c, &"cloud last part",
+           cloud_part_size(1000, 256, 3), 232);
+    dp_int(&mut c, &"cloud part oob",
+           cloud_part_size(1000, 256, 4), 0 - 1);
+    dp_str(&mut c, &"cloud content type",
+           cloud_content_type_for(&"Photo.JPG"), &"image/jpeg");
+    dp_str(&mut c, &"cloud content type unknown",
+           cloud_content_type_for(&"data.bin"),
+           &"application/octet-stream");
+    dp_check(&mut c, &"cloud presign valid",
+             cloud_presign_valid(2000, 1000, 60));
+    dp_check(&mut c, &"cloud presign margin",
+             !cloud_presign_valid(1030, 1000, 60));
+
+    // ---- secure_storage ----
+    dp_check(&mut c, &"sec weak password",
+             sec_password_strength(&"password") < 30);
+    dp_check(&mut c, &"sec strong password",
+             sec_password_strength(&"Xk9#mQ2$vL8pR!") >= 70);
+    dp_check(&mut c, &"sec ct equal",
+             sec_constant_time_equal(&"abc123", &"abc123"));
+    dp_check(&mut c, &"sec ct differ",
+             !sec_constant_time_equal(&"abc123", &"abc124"));
+    dp_check(&mut c, &"sec ct length",
+             !sec_constant_time_equal(&"abc", &"abcd"));
+    var vault = sec_vault_new(&"salt-1");
+    sec_unlock(&mut vault, true, 1000);
+    sec_secret_put(&mut vault, &"api_key", &"v1", 1000, 2000);
+    dp_int(&mut c, &"sec rotate missing",
+           sec_secret_rotate(&mut vault, &"nope", &"x", 1001, 0),
+           SEC_ERR_NOT_FOUND);
+    dp_int(&mut c, &"sec rotate ok",
+           sec_secret_rotate(&mut vault, &"api_key", &"v2",
+                             1001, 5000),
+           SEC_OK);
+    dp_int(&mut c, &"sec rotated version",
+           sec_secret_version(&vault, &"api_key"), 2);
+    dp_int(&mut c, &"sec expiring within",
+           sec_expiring_within(&vault, 1000, 100), 0);
+    dp_int(&mut c, &"sec expiring wide",
+           sec_expiring_within(&vault, 1000, 10000), 1);
+
+    // ---- plugin: semver ranges ----
+    dp_int(&mut c, &"plugin version compare",
+           plugin_version_compare(&"1.10.0", &"1.9.9"), 1);
+    dp_int(&mut c, &"plugin version compare bad",
+           plugin_version_compare(&"1.0", &"1.0.0"), 2);
+    dp_check(&mut c, &"plugin caret ok",
+             plugin_version_satisfies(&"1.9.0", &"^1.2.3"));
+    dp_check(&mut c, &"plugin caret major",
+             !plugin_version_satisfies(&"2.0.0", &"^1.2.3"));
+    dp_check(&mut c, &"plugin caret zero",
+             !plugin_version_satisfies(&"0.3.0", &"^0.2.3"));
+    dp_check(&mut c, &"plugin tilde ok",
+             plugin_version_satisfies(&"1.2.9", &"~1.2.3"));
+    dp_check(&mut c, &"plugin tilde minor",
+             !plugin_version_satisfies(&"1.3.0", &"~1.2.3"));
+    dp_check(&mut c, &"plugin gte",
+             plugin_version_satisfies(&"3.0.0", &">=1.2.3"));
+    dp_check(&mut c, &"plugin exact",
+             plugin_version_satisfies(&"1.2.3", &"1.2.3")
+                 && !plugin_version_satisfies(&"1.2.4",
+                                              &"=1.2.3"));
+    var reg = plugin_registry_new(&["log"], 100);
+    var one_src = "// @plugin name=one version=0.1.0\n";
+    one_src += "// @capability greet\n";
+    one_src += "// @entry one_main\n";
+    one_src += "fn one_main(x: String) -> String { return x; }\n";
+    var two_src = "// @plugin name=two version=0.2.0\n";
+    two_src += "// @capability wave\n";
+    two_src += "// @entry two_main\n";
+    two_src += "fn two_main(x: String) -> String { return x; }\n";
+    dp_check(&mut c, &"plugin one loads",
+             plugin_load(&mut reg, &one_src).ok);
+    dp_check(&mut c, &"plugin two loads",
+             plugin_load(&mut reg, &two_src).ok);
+    dp_str(&mut c, &"plugin deps met",
+           plugin_first_unmet(&reg,
+                              &["greet@^0.1.0", "wave@~0.2.0"]),
+           &"");
+    dp_str(&mut c, &"plugin deps unmet version",
+           plugin_first_unmet(&reg, &["greet@^1.0.0"]),
+           &"greet@^1.0.0");
+    dp_str(&mut c, &"plugin deps unmet missing",
+           plugin_first_unmet(&reg, &["fly@^1.0.0"]),
+           &"fly@^1.0.0");
+
+    // ---- resource: diff / merge / kind bytes ----
+    var bundle_a = resource_new();
+    resource_add(&mut bundle_a, &"a.txt", &"text", &"hello");
+    resource_add(&mut bundle_a, &"b.bin", &"binary", &"1234");
+    resource_add(&mut bundle_a, &"gone.txt", &"text", &"bye");
+    var bundle_b = resource_new();
+    resource_add(&mut bundle_b, &"a.txt", &"text", &"hello!");
+    resource_add(&mut bundle_b, &"b.bin", &"binary", &"1234");
+    resource_add(&mut bundle_b, &"new.txt", &"text", &"hi");
+    dp_int(&mut c, &"resource diff added",
+           resource_diff_added(&bundle_a, &bundle_b).len(), 1);
+    dp_int(&mut c, &"resource diff removed",
+           resource_diff_removed(&bundle_a, &bundle_b).len(), 1);
+    dp_int(&mut c, &"resource diff changed",
+           resource_diff_changed(&bundle_a, &bundle_b).len(), 1);
+    dp_int(&mut c, &"resource bytes of kind",
+           resource_bytes_of_kind(&bundle_a, &"text"), 8);
+    dp_int(&mut c, &"resource merge count",
+           resource_merge(&mut bundle_a, &bundle_b), 3);
+    dp_int(&mut c, &"resource merged count",
+           resource_count(&bundle_a), 4);
+    match resource_get(&bundle_a, &"a.txt") {
+        Some(v) => dp_str(&mut c, &"resource merged content",
+                          v, &"hello!"),
+        None => dp_check(&mut c, &"resource merged some", false)
+    };
+
+    // ---- observability ----
+    dp_int(&mut c, &"obs error rate",
+           obs_error_rate_milli(5, 200), 25);
+    dp_int(&mut c, &"obs burn at budget",
+           obs_burn_rate_milli(1, 1000, 999), 1000);
+    dp_int(&mut c, &"obs burn double",
+           obs_burn_rate_milli(2, 1000, 999), 2000);
+    dp_check(&mut c, &"obs sample none",
+             !obs_should_sample(&"trace-1", 0));
+    dp_check(&mut c, &"obs sample all",
+             obs_should_sample(&"trace-1", 1000));
+    dp_check(&mut c, &"obs sample deterministic",
+             obs_should_sample(&"trace-42", 500)
+                 == obs_should_sample(&"trace-42", 500));
+    var tracer = obs_tracer_new();
+    var span_i = 0;
+    while span_i < 4 {
+        let sid = obs_span_start_at(&mut tracer, &"db.query",
+                                    span_i * 100);
+        obs_span_end_at(&mut tracer, sid,
+                        span_i * 100 + (span_i + 1) * 10, 0);
+        span_i = span_i + 1;
+    }
+    dp_int(&mut c, &"obs span p50",
+           obs_span_percentile_ms(&tracer, &"db.query", 50), 20);
+    dp_int(&mut c, &"obs span p95",
+           obs_span_percentile_ms(&tracer, &"db.query", 95), 40);
+    dp_int(&mut c, &"obs span percentile none",
+           obs_span_percentile_ms(&tracer, &"nope", 95), 0 - 1);
+
+    // ---- ai: cosine / topk / chunk / softmax ----
+    dp_int(&mut c, &"ai cosine 45deg",
+           ai_cosine_milli(&[1.0, 0.0], &[1.0, 1.0]), 707);
+    dp_int(&mut c, &"ai cosine same",
+           ai_cosine_milli(&[3.0, 4.0], &[3.0, 4.0]), 1000);
+    dp_int(&mut c, &"ai cosine zero vec",
+           ai_cosine_milli(&[0.0, 0.0], &[1.0, 1.0]), 0 - 1001);
+    let topk = ai_topk_indices(&[0.1, 0.9, 0.5, 0.9], 2);
+    dp_check(&mut c, &"ai topk",
+             topk.len() == 2 && topk[0] == 1 && topk[1] == 3);
+    let chunks = ai_chunk_text(
+        &"the quick brown fox jumps over", 12);
+    dp_check(&mut c, &"ai chunks bounded", chunks.len() >= 3);
+    var chunks_ok = true;
+    var ci = 0;
+    while ci < chunks.len() {
+        if chunks[ci].len() > 12 { chunks_ok = false; }
+        ci = ci + 1;
+    }
+    dp_check(&mut c, &"ai chunk sizes", chunks_ok);
+    dp_str(&mut c, &"ai first chunk", chunks[0].slice(
+               0, chunks[0].len()), &"the quick");
+    let soft = ai_softmax_milli(&[0.0, 0.0]);
+    dp_check(&mut c, &"ai softmax equal",
+             soft[0] == 500 && soft[1] == 500);
+    let soft2 = ai_softmax_milli(&[2.0, 0.0]);
+    dp_check(&mut c, &"ai softmax skewed",
+             soft2[0] > 870 && soft2[0] < 890
+                 && soft2[0] + soft2[1] >= 999
+                 && soft2[0] + soft2[1] <= 1001);
+
+    // ---- ml: confusion / split / poly ----
+    let conf = ml_confusion(&[1, 1, 0, 0], &[1, 0, 1, 0]);
+    dp_check(&mut c, &"ml confusion",
+             conf[0] == 1 && conf[1] == 1 && conf[2] == 1
+                 && conf[3] == 1);
+    dp_int(&mut c, &"ml precision",
+           ml_precision_milli(&[1, 1, 0, 0], &[1, 0, 1, 0]), 500);
+    dp_int(&mut c, &"ml recall",
+           ml_recall_milli(&[1, 1, 0, 0], &[1, 0, 1, 0]), 500);
+    dp_int(&mut c, &"ml f1 perfect",
+           ml_f1_milli(&[1, 0, 1], &[1, 0, 1]), 1000);
+    let split_a = ml_test_indices(10, 5, 42);
+    let split_b = ml_test_indices(10, 5, 42);
+    dp_int(&mut c, &"ml split size", split_a.len(), 2);
+    dp_check(&mut c, &"ml split reproducible",
+             split_a[0] == split_b[0] && split_a[1] == split_b[1]
+                 && split_a[0] < split_a[1]
+                 && split_a[0] != split_a[1]);
+    let poly = ml_poly_features(2.0, 3);
+    dp_check(&mut c, &"ml poly",
+             poly.len() == 4 && poly[0] == 1.0 && poly[3] == 8.0);
+
+    // ---- geo ----
+    let centroid = geo_centroid(
+        &[geo_point(30.0, 31.0), geo_point(32.0, 33.0)]);
+    dp_near(&mut c, &"geo centroid lat", centroid.lat, 31.0,
+            0.0001);
+    dp_near(&mut c, &"geo centroid lon", centroid.lon, 32.0,
+            0.0001);
+    let square = [geo_point(0.0, 0.0), geo_point(0.0, 10.0),
+                  geo_point(10.0, 10.0), geo_point(10.0, 0.0)];
+    dp_check(&mut c, &"geo in polygon",
+             geo_point_in_polygon(&geo_point(5.0, 5.0), &square));
+    dp_check(&mut c, &"geo out of polygon",
+             !geo_point_in_polygon(&geo_point(15.0, 5.0),
+                                   &square));
+    let bbox = geo_bbox_of(&square);
+    dp_check(&mut c, &"geo bbox of",
+             bbox.min_lat == 0.0 && bbox.max_lon == 10.0);
+    let union_box = geo_bbox_union(
+        &bbox, &GeoBBox { min_lat: 5.0, max_lat: 20.0,
+                          min_lon: 5.0, max_lon: 8.0 });
+    dp_check(&mut c, &"geo bbox union",
+             union_box.max_lat == 20.0
+                 && union_box.min_lon == 0.0);
+
+    // ---- debugger ----
+    var dbg = debugger_new(100);
+    dbg_breakpoint(&mut dbg, &"loop-top");
+    dbg_hit(&mut dbg, &"loop-top");
+    dbg_hit(&mut dbg, &"loop-top");
+    dbg_hit(&mut dbg, &"loop-top");
+    dp_check(&mut c, &"dbg hit at least",
+             dbg_hit_at_least(&dbg, &"loop-top", 3)
+                 && !dbg_hit_at_least(&dbg, &"loop-top", 4));
+    dbg_watch(&mut dbg, &"counter", &"1");
+    dbg_watch(&mut dbg, &"counter", &"2");
+    dbg_watch(&mut dbg, &"stable", &"x");
+    dp_int(&mut c, &"dbg changed watches",
+           dbg_changed_watches(&dbg).len(), 1);
+    dbg_assert(&mut dbg, &"a", true);
+    dbg_assert(&mut dbg, &"b", true);
+    dbg_assert(&mut dbg, &"c", true);
+    dbg_assert(&mut dbg, &"d", false);
+    dp_int(&mut c, &"dbg assert pass milli",
+           dbg_assert_pass_milli(&dbg), 750);
+    dp_check(&mut c, &"dbg trace filtered",
+             dp_contains(&dbg_trace_filtered(&dbg,
+                                             &"assert-fail"),
+                         &"assert-fail d"));
+
+    // ---- device: real /proc + formatting ----
+    dp_str(&mut c, &"device uptime fmt",
+           device_format_uptime(90061), &"1d 1h 1m");
+    dp_str(&mut c, &"device uptime fmt s",
+           device_format_uptime(5), &"5s");
+    dp_str(&mut c, &"device bytes fmt",
+           device_format_bytes(1536), &"1.5 KiB");
+    dp_str(&mut c, &"device bytes fmt b",
+           device_format_bytes(512), &"512 B");
+    let pressure = device_mem_pressure_milli();
+    dp_check(&mut c, &"device pressure real",
+             pressure >= 0 && pressure <= 1000);
+    let running = device_running_processes();
+    let total_procs = device_total_processes();
+    dp_check(&mut c, &"device processes real",
+             running >= 1 && total_procs >= running);
+
+    // ---- camera: EV / FOV / hyperfocal ----
+    let ev = cam_ev100_milli(280, 250);
+    dp_check(&mut c, &"cam ev f2.8 1/250",
+             ev > 10800 && ev < 11100);
+    dp_int(&mut c, &"cam ev bad", cam_ev100_milli(0, 250),
+           0 - 1000000);
+    let fov = cam_fov_milli_deg(240, 360);
+    dp_check(&mut c, &"cam fov 24mm fullframe",
+             fov > 73000 && fov < 74500);
+    let hyper = cam_hyperfocal_mm(500, 800, 29);
+    dp_check(&mut c, &"cam hyperfocal 50mm f8",
+             hyper > 10700 && hyper < 10950);
+
+    // ---- photo: histogram / mean / clipping / orient ----
+    var gray = byte_string(0) + byte_string(16)
+        + byte_string(255) + byte_string(128);
+    let hist = photo_luma_histogram(&gray);
+    dp_check(&mut c, &"photo histogram",
+             hist.len() == 16 && hist[0] == 1 && hist[1] == 1
+                 && hist[8] == 1 && hist[15] == 1);
+    dp_int(&mut c, &"photo mean luma", photo_mean_luma(&gray),
+           99);
+    let clip = photo_clipping_milli(&gray);
+    dp_check(&mut c, &"photo clipping",
+             clip[0] == 250 && clip[1] == 250);
+    let oriented = photo_orient_point(6, 4000, 3000, 0, 0);
+    dp_check(&mut c, &"photo orient 6",
+             oriented[0] == 2999 && oriented[1] == 0
+                 && oriented[2] == 3000 && oriented[3] == 4000);
+    dp_int(&mut c, &"photo orient bad",
+           photo_orient_point(9, 10, 10, 0, 0).len(), 0);
+
+    // ---- video: timecode / frames ----
+    dp_str(&mut c, &"vid timecode", vid_timecode(3723004),
+           &"01:02:03.004");
+    dp_int(&mut c, &"vid parse timecode",
+           vid_parse_timecode(&"01:02:03.004"), 3723004);
+    dp_int(&mut c, &"vid parse mm:ss",
+           vid_parse_timecode(&"01:30"), 90000);
+    dp_int(&mut c, &"vid parse bad",
+           vid_parse_timecode(&"01:99"), 0 - 1);
+    dp_int(&mut c, &"vid frame at", vid_frame_at(1000, 30), 30);
+    dp_int(&mut c, &"vid frame start",
+           vid_frame_start_ms(30, 30), 1000);
+
+    // ---- location: smooth / dead reckon / track ----
+    let fix_a = loc_fix_new(30.0, 31.0, 10.0, 0.0, false,
+                            10.0, 0.0, 1000, LOC_PROVIDER_GPS,
+                            false);
+    let fix_b = loc_fix_new(30.001, 31.0, 10.0, 0.0, false,
+                            10.0, 0.0, 2000, LOC_PROVIDER_GPS,
+                            false);
+    let smoothed = loc_smooth_fix(&fix_a, &fix_b);
+    dp_near(&mut c, &"loc smooth midpoint", smoothed.lat,
+            30.0005, 0.00001);
+    dp_check(&mut c, &"loc smooth accuracy improves",
+             smoothed.accuracy_m < 10.0
+                 && smoothed.accuracy_m > 7.0);
+    let reckoned = loc_dead_reckon(&fix_a, 10000);
+    dp_near(&mut c, &"loc dead reckon 100m north",
+            loc_distance_m(&fix_a, &reckoned), 100.0, 1.0);
+    dp_check(&mut c, &"loc dead reckon time",
+             reckoned.time_ms == 11000
+                 && reckoned.lat > fix_a.lat);
+    let track = [fix_a, fix_b];
+    dp_near(&mut c, &"loc track length",
+            loc_track_length_m(&track), 111.19, 1.0);
+    let mean_speed = loc_track_mean_speed_milli(&track);
+    dp_check(&mut c, &"loc track mean speed",
+             mean_speed > 110000 && mean_speed < 112500);
+
+    // ---- maps: quadkey / neighbors / simplify ----
+    dp_str(&mut c, &"maps quadkey 0", maps_quadkey(0, 0, 1),
+           &"0");
+    dp_str(&mut c, &"maps quadkey 3", maps_quadkey(1, 1, 1),
+           &"3");
+    dp_str(&mut c, &"maps quadkey deep", maps_quadkey(3, 5, 3),
+           &"213");
+    dp_str(&mut c, &"maps quadkey bad", maps_quadkey(9, 0, 2),
+           &"");
+    dp_int(&mut c, &"maps neighbors center",
+           maps_tile_neighbors(1, 1, 2).len(), 16);
+    dp_int(&mut c, &"maps neighbors corner",
+           maps_tile_neighbors(0, 0, 2).len(), 10);
+    let path = [maps_point(30.0, 31.0), maps_point(30.0, 31.001),
+                maps_point(30.01, 31.002),
+                maps_point(30.0, 31.003),
+                maps_point(30.0, 31.004)];
+    let simplified = maps_simplify_path(&path, 600.0);
+    dp_int(&mut c, &"maps simplify keeps spike",
+           simplified.len(), 3);
+    dp_int(&mut c, &"maps simplify huge tol",
+           maps_simplify_path(&path, 100000.0).len(), 2);
+
+    // ---- sensors ----
+    dp_near(&mut c, &"sens median3",
+            sens_median3(1.0, 100.0, 2.0), 2.0, 0.0001);
+    dp_near(&mut c, &"sens complementary",
+            sens_complementary_pitch(10.0, 5.0, 12.0, 1000, 500),
+            13.5, 0.0001);
+    dp_check(&mut c, &"sens outlier",
+             sens_is_outlier(&[10.0, 11.0, 10.0, 12.0, 11.0],
+                             100.0, 3000));
+    dp_check(&mut c, &"sens not outlier",
+             !sens_is_outlier(&[10.0, 11.0, 10.0, 12.0, 11.0],
+                              11.0, 3000));
+    dp_int(&mut c, &"sens alpha tau",
+           sens_alpha_for_tau(100, 900), 100);
+
+    // ---- bluetooth_nfc ----
+    dp_int(&mut c, &"btn crc16 check",
+           btn_crc16_ccitt(&btn_bytes_of(&"123456789")), 10673);
+    let ad = [2, 1, 6, 5, 9, 89, 69, 86, 33];
+    dp_str(&mut c, &"btn ad name", btn_ad_local_name(&ad),
+           &"YEV!");
+    let ad_mfr = [5, 255, 76, 0, 1, 2];
+    dp_int(&mut c, &"btn ad company", btn_ad_company_id(&ad_mfr),
+           76);
+    dp_int(&mut c, &"btn ad company absent",
+           btn_ad_company_id(&ad), 0 - 1);
+    dp_int(&mut c, &"btn range at tx",
+           btn_range_milli_m(0 - 59, 0 - 59, 20), 1000);
+    let range10 = btn_range_milli_m(0 - 79, 0 - 59, 20);
+    dp_check(&mut c, &"btn range 10m",
+             range10 > 9900 && range10 < 10100);
+
+    // ---- biometric ----
+    dp_int(&mut c, &"bio backoff early", bio_backoff_ms(2), 0);
+    dp_int(&mut c, &"bio backoff 3", bio_backoff_ms(3), 5000);
+    dp_int(&mut c, &"bio backoff cap", bio_backoff_ms(30),
+           300000);
+    var bio = bio_engine_new();
+    bio_report_device(&mut bio, BIO_KIND_FINGERPRINT,
+                      BIO_STRENGTH_STRONG, true, true, 1, 1);
+    bio_begin_prompt(&mut bio, &"pay", BIO_STRENGTH_STRONG, 1000);
+    let bio_token = bio_prompt_result(&mut bio,
+                                      BIO_OUTCOME_SUCCESS, 1000);
+    dp_check(&mut c, &"bio token issued", bio_token > 0);
+    dp_int(&mut c, &"bio token remaining",
+           bio_token_remaining(&bio, bio_token, 1060), 60);
+    dp_int(&mut c, &"bio live tokens",
+           bio_live_token_count(&bio, 1060), 1);
+    dp_int(&mut c, &"bio live tokens expired",
+           bio_live_token_count(&bio, 2000), 0);
+
+    // ---- contacts_calendar ----
+    var book = cc_book_new();
+    let contact_id = cc_contact_add(
+        &mut book, &"Sara, A.", &["+201012345678"],
+        &["sara@example.com"]);
+    dp_check(&mut c, &"cc contact added", contact_id > 0);
+    cc_contact_add_tag(&mut book, contact_id, &"work");
+    let card = cc_vcard(&book.contacts[0]);
+    dp_check(&mut c, &"cc vcard fn escaped",
+             dp_contains(&card, &"FN:Sara\\, A."));
+    dp_check(&mut c, &"cc vcard tel",
+             dp_contains(&card, &"TEL:+201012345678"));
+    dp_check(&mut c, &"cc vcard categories",
+             dp_contains(&card, &"CATEGORIES:work"));
+    dp_str(&mut c, &"cc ical stamp epoch", cc_ical_stamp(0),
+           &"19700101T000000Z");
+    var cal = cc_calendar_new();
+    let event_id = cc_event_add(&mut cal, &"Meet; plan", 60, 120,
+                                0, 0, 1, 0, 0);
+    dp_check(&mut c, &"cc event added", event_id > 0);
+    let ical = cc_ical_event(&cal.events[0]);
+    dp_check(&mut c, &"cc ical dtstart",
+             dp_contains(&ical, &"DTSTART:19700101T010000Z"));
+    dp_check(&mut c, &"cc ical summary escaped",
+             dp_contains(&ical, &"SUMMARY:Meet\\; plan"));
+    dp_int(&mut c, &"cc age before birthday",
+           cc_age_years(&CcDate { year: 2000, month: 6, day: 15 },
+                        &CcDate { year: 2026, month: 6, day: 14 }),
+           25);
+    dp_int(&mut c, &"cc age pre-1970 birth",
+           cc_age_years(&CcDate { year: 1960, month: 1, day: 1 },
+                        &CcDate { year: 2026, month: 1, day: 2 }),
+           66);
+
+    // ---- files_share ----
+    dp_int(&mut c, &"fsh chunks", fsh_chunk_count(1000, 256), 4);
+    dp_int(&mut c, &"fsh last chunk",
+           fsh_chunk_size(1000, 256, 3), 232);
+    var store = fsh_store_new(10000, 1000, 1000, 1000);
+    fsh_put(&mut store, FSH_AREA_DOCUMENTS, &"a.pdf", 500,
+            &"application/pdf", 100);
+    fsh_put(&mut store, FSH_AREA_DOCUMENTS, &"b.pdf", 500,
+            &"application/pdf", 101);
+    fsh_put(&mut store, FSH_AREA_DOCUMENTS, &"c.txt", 250,
+            &"text/plain", 102);
+    dp_int(&mut c, &"fsh duplicate candidates",
+           fsh_duplicate_candidates(&store).len(), 1);
+    dp_int(&mut c, &"fsh quota milli",
+           fsh_quota_milli(&store, FSH_AREA_DOCUMENTS), 125);
+    dp_str(&mut c, &"fsh largest",
+           fsh_largest_file(&store, FSH_AREA_DOCUMENTS),
+           &"a.pdf");
+
+    // ---- haptics ----
+    var pattern = hap_pattern_new(&"tap");
+    hap_pattern_add(&mut pattern, 50, 80, 50);
+    hap_pattern_add_pause(&mut pattern, 30);
+    hap_pattern_add(&mut pattern, 50, 40, 50);
+    let scaled = hap_pattern_scale(&pattern, 50);
+    dp_int(&mut c, &"hap scaled intensity",
+           scaled.segments[0].intensity, 40);
+    dp_int(&mut c, &"hap amplitude at start",
+           hap_amplitude_at(&pattern, 10), 80);
+    dp_int(&mut c, &"hap amplitude in pause",
+           hap_amplitude_at(&pattern, 60), 0);
+    dp_int(&mut c, &"hap amplitude second",
+           hap_amplitude_at(&pattern, 100), 40);
+    let joined = hap_pattern_concat(&pattern, &pattern, 20);
+    dp_int(&mut c, &"hap concat total",
+           hap_pattern_total_ms(&joined), 280);
+
+    // ---- media_session ----
+    var session = msess_new();
+    msess_add_item(&mut session, 1, &"One", &"A", 60000);
+    msess_add_item(&mut session, 2, &"Two", &"B", 30000);
+    msess_add_item(&mut session, 3, &"Three", &"C", 10000);
+    msess_select(&mut session, 1);
+    msess_prepare(&mut session);
+    msess_play(&mut session);
+    msess_seek(&mut session, 15000);
+    dp_int(&mut c, &"msess queue remaining",
+           msess_queue_remaining_ms(&session), 85000);
+    let gains0 = msess_crossfade_gains_milli(0);
+    dp_check(&mut c, &"msess crossfade start",
+             gains0[0] == 1000 && gains0[1] == 0);
+    let gains_mid = msess_crossfade_gains_milli(500);
+    dp_check(&mut c, &"msess crossfade mid equal power",
+             gains_mid[0] > 700 && gains_mid[0] < 715
+                 && gains_mid[1] > 700 && gains_mid[1] < 715);
+    dp_int(&mut c, &"msess sleep minutes",
+           msess_sleep_timer_ms(&session, 15), 900000);
+    dp_int(&mut c, &"msess sleep end of item",
+           msess_sleep_timer_ms(&session, 0), 45000);
+
+    print("deepen_pkg checks passed: ");
+    println(c.passed);
+    print("deepen_pkg checks failed: ");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

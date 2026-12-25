@@ -1,0 +1,627 @@
+// Deepening tests: Arabic shaping/rendering (gfx), switch/radio/
+// dropdown/wrap/RTL (ui), breakpoints/pager/gestures (mobile_ui),
+// cubic-bezier/stagger (animation), undo/redo (state), URL building
+// + stack snapshot (navigation), spatial focus/reading order
+// (accessibility), relative time/list (localization), sphere/
+// cylinder/ray-pick (graphics3d), PNG export (media), biquad/echo
+// (audio), components/morphology (vision), A*/LOS (game),
+// backoff/semver/update (mobile).
+// Run via tests/deepen_eng/run_all.py (also verifies PNG bytes and
+// the rendered Arabic image with Python). Writes
+// /tmp/yev-deepen-arabic.png.
+import "../../std/gfx.yev";
+import "../../std/ui.yev";
+import "../../std/mobile_ui.yev";
+import "../../std/animation.yev";
+import "../../std/state.yev";
+import "../../std/navigation.yev";
+import "../../std/accessibility.yev";
+import "../../std/localization.yev";
+import "../../std/graphics3d.yev";
+import "../../std/media.yev";
+import "../../std/audio.yev";
+import "../../std/vision.yev";
+import "../../std/game.yev";
+import "../../std/mobile.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: &String,
+             want: &String) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want ["
+            + want + "]");
+    }
+}
+fn milli(v: Float) -> Int {
+    if v >= 0.0 {
+        return toInt(v * 1000.0 + 0.5);
+    }
+    return 0 - toInt((0.0 - v) * 1000.0 + 0.5);
+}
+fn count_not(canvas: &GfxCanvas, color: Int) -> Int {
+    var n = 0;
+    var y = 0;
+    while y < canvas.height() {
+        var x = 0;
+        while x < canvas.width() {
+            if canvas.get_pixel(x, y) != color {
+                n = n + 1;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return n;
+}
+fn cps_eq(got: &List<Int>, want: &List<Int>) -> Bool {
+    if got.len() != want.len() {
+        return false;
+    }
+    var i = 0;
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    println("== gfx arabic shaping ==");
+    // بسم: beh initial, seen medial, meem final.
+    check(&mut c, &"shape basm", cps_eq(
+        &gfx_arabic_shape_cps(&gfx_utf8_decode(&"بسم")),
+        &[65169, 65204, 65250]));
+    // سلام: seen initial, lam-alef final ligature, meem isolated.
+    check(&mut c, &"shape salam", cps_eq(
+        &gfx_arabic_shape_cps(&gfx_utf8_decode(&"سلام")),
+        &[65203, 65276, 65249]));
+    // لا alone: isolated ligature.
+    check(&mut c, &"shape la", cps_eq(
+        &gfx_arabic_shape_cps(&gfx_utf8_decode(&"لا")),
+        &[65275]));
+    // كتاب: kaf initial, teh medial, alef final, beh isolated.
+    check(&mut c, &"shape kitab", cps_eq(
+        &gfx_arabic_shape_cps(&gfx_utf8_decode(&"كتاب")),
+        &[65243, 65176, 65166, 65167]));
+    // Vowel mark is transparent: بَسم keeps beh initial / seen medial.
+    check(&mut c, &"shape with fatha", cps_eq(
+        &gfx_arabic_shape_cps(&gfx_utf8_decode(&"بَسم")),
+        &[65169, 1614, 65204, 65250]));
+    // Tatweel joins on both sides.
+    let tat = gfx_arabic_shape_pairs(&gfx_utf8_decode(&"بـم"));
+    check_int(&mut c, &"tatweel form", tat[3], GFX_AR_MEDIAL);
+    check_int(&mut c, &"joining alef right",
+              gfx_arabic_joining(1575), GFX_AR_JOIN_RIGHT);
+    check_int(&mut c, &"joining beh dual",
+              gfx_arabic_joining(1576), GFX_AR_JOIN_DUAL);
+    check_int(&mut c, &"joining hamza none",
+              gfx_arabic_joining(1569), GFX_AR_JOIN_NONE);
+    // Visual order reverses the shaped run.
+    let visual = gfx_utf8_decode(&gfx_arabic_visual(&"سلام"));
+    check(&mut c, &"visual order", cps_eq(&visual,
+        &[65249, 65276, 65203]));
+    check_int(&mut c, &"arabic width salam x2",
+              gfx_arabic_text_width(&"سلام", 2), 48);
+    check_int(&mut c, &"arabic width space",
+              gfx_arabic_text_width(&"ب سم", 1), 28);
+    check_int(&mut c, &"arabic width bad scale",
+              gfx_arabic_text_width(&"سلام", 0), 0);
+
+    println("== gfx arabic rendering ==");
+    var canvas = gfx_canvas_new(280, 64, GFX_WHITE);
+    let drawn_w = gfx_draw_arabic(&mut canvas, 8, 8,
+                                  &"سلام بالعالم", GFX_BLACK, 3);
+    check_int(&mut c, &"drawn width", drawn_w,
+              gfx_arabic_text_width(&"سلام بالعالم", 3));
+    let ink = count_not(&canvas, GFX_WHITE);
+    check(&mut c, &"arabic ink present", ink > 150);
+    var canvas2 = gfx_canvas_new(280, 64, GFX_WHITE);
+    gfx_draw_arabic(&mut canvas2, 8, 8, &"كتاب جديد", GFX_BLACK, 3);
+    check(&mut c, &"different words differ",
+          count_not(&canvas2, GFX_WHITE) != ink);
+    check(&mut c, &"save arabic png",
+          media_png_save(&canvas, &"/tmp/yev-deepen-arabic.png"));
+    check(&mut c, &"save arabic ppm",
+          gfx_save_ppm(&canvas, &"/tmp/yev-deepen-arabic.ppm"));
+
+    println("== ui switch/radio/dropdown/wrap/rtl ==");
+    var app = ui_app_new(200, 160);
+    let sw = ui_add_switch(&mut app, 10, 10, 80, 24, &"wifi", false);
+    check(&mut c, &"switch toggles on",
+          ui_switch_toggle(&mut app, sw));
+    check(&mut c, &"switch checked", ui_get_checked(&app, sw));
+    check(&mut c, &"switch toggles off",
+          !ui_switch_toggle(&mut app, sw));
+    let group = ui_add_panel(&mut app, 10, 40, 100, 60);
+    let r1 = ui_add_radio(&mut app, 10, 40, 90, 20, &"a", group);
+    let r2 = ui_add_radio(&mut app, 10, 62, 90, 20, &"b", group);
+    check(&mut c, &"radio select r1", ui_radio_select(&mut app, r1));
+    check_int(&mut c, &"radio selected r1",
+              ui_radio_selected(&app, group), r1);
+    check(&mut c, &"radio select r2", ui_radio_select(&mut app, r2));
+    check(&mut c, &"radio r1 unchecked", !ui_get_checked(&app, r1));
+    check_int(&mut c, &"radio selected r2",
+              ui_radio_selected(&app, group), r2);
+    var options: List<String> = ["red", "green", "blue"];
+    let dd = ui_add_dropdown(&mut app, 10, 110, 100, 24, &options);
+    check_int(&mut c, &"dropdown option count",
+              ui_dropdown_options(&app, dd).len(), 3);
+    check_str(&mut c, &"dropdown default",
+              &ui_dropdown_selected_text(&app, dd), &"red");
+    check(&mut c, &"dropdown opens", ui_dropdown_toggle(&mut app, dd));
+    check_int(&mut c, &"dropdown select clamp",
+              ui_dropdown_select(&mut app, dd, 99), 2);
+    check(&mut c, &"dropdown closed after select",
+          !ui_dropdown_is_open(&app, dd));
+    check_str(&mut c, &"dropdown selected blue",
+              &ui_dropdown_selected_text(&app, dd), &"blue");
+    let wrapped = ui_wrap_text(&"the quick brown fox jumps", 10);
+    check_int(&mut c, &"wrap lines", wrapped.len(), 3);
+    check_str(&mut c, &"wrap line 1", &wrapped[0], &"the quick");
+    check_str(&mut c, &"wrap line 2", &wrapped[1], &"brown fox");
+    let hard = ui_wrap_text(&"abcdefghijklm nop", 5);
+    check_str(&mut c, &"wrap hard split", &hard[0], &"abcde");
+    check_int(&mut c, &"wrap hard lines", hard.len(), 4);
+    let before_x = ui_get_x(&app, sw);
+    ui_mirror_rtl(&mut app);
+    check_int(&mut c, &"mirror x", ui_get_x(&app, sw),
+              200 - before_x - 80);
+    ui_mirror_rtl(&mut app);
+    check_int(&mut c, &"mirror twice restores",
+              ui_get_x(&app, sw), before_x);
+    ui_switch_toggle(&mut app, sw);
+    var ui_canvas = gfx_canvas_new(200, 160, GFX_WHITE);
+    ui_render(&app, &mut ui_canvas);
+    ui_render_extra(&app, &mut ui_canvas);
+    check(&mut c, &"ui extra ink",
+          count_not(&ui_canvas, GFX_WHITE) > 200);
+
+    println("== mobile_ui adaptive/gesture/pager ==");
+    check_int(&mut c, &"size compact", mui_size_class(390),
+              MUI_SIZE_COMPACT);
+    check_int(&mut c, &"size medium", mui_size_class(700),
+              MUI_SIZE_MEDIUM);
+    check_int(&mut c, &"size expanded", mui_size_class(1024),
+              MUI_SIZE_EXPANDED);
+    check_int(&mut c, &"adaptive columns",
+              mui_adaptive_columns(390, 100, 10), 3);
+    check_int(&mut c, &"adaptive cell width",
+              mui_adaptive_cell_width(390, 3, 10), 123);
+    check_int(&mut c, &"adaptive columns min 1",
+              mui_adaptive_columns(50, 100, 10), 1);
+    check_int(&mut c, &"pager nearest",
+              mui_pager_snap(250, 200, 0, 5), 1);
+    check_int(&mut c, &"pager fling forward",
+              mui_pager_snap(250, 200, 500, 5), 2);
+    check_int(&mut c, &"pager clamp low",
+              mui_pager_snap(0, 200, 0 - 500, 5), 0);
+    check_int(&mut c, &"pager clamp high",
+              mui_pager_snap(10000, 200, 500, 5), 4);
+    check_int(&mut c, &"gesture tap",
+              mui_classify_gesture(3, 2, 120, 0, 0),
+              MUI_GESTURE_TAP);
+    check_int(&mut c, &"gesture long press",
+              mui_classify_gesture(3, 2, 700, 0, 0),
+              MUI_GESTURE_LONG_PRESS);
+    check_int(&mut c, &"gesture swipe left",
+              mui_classify_gesture(0 - 80, 10, 200, 0 - 300, 0),
+              MUI_GESTURE_SWIPE_LEFT);
+    check_int(&mut c, &"gesture fling up",
+              mui_classify_gesture(5, 0 - 90, 150, 0, 0 - 1200),
+              MUI_GESTURE_FLING_UP);
+    var mui_app = mui_app_new(700, 1000);
+    check_int(&mut c, &"app size class", mui_app_size_class(&mui_app),
+              MUI_SIZE_MEDIUM);
+
+    println("== animation bezier/stagger ==");
+    check_int(&mut c, &"bezier linear",
+              milli(anim_bezier(0.0, 0.0, 1.0, 1.0, 0.37)), 370);
+    check_int(&mut c, &"bezier ease-in-out mid",
+              milli(anim_bezier_preset(ANIM_BEZIER_EASE_IN_OUT, 0.5)),
+              500);
+    check(&mut c, &"bezier ease-in slow start",
+          anim_bezier_preset(ANIM_BEZIER_EASE_IN, 0.5) < 0.4);
+    check(&mut c, &"bezier ease-out fast start",
+          anim_bezier_preset(ANIM_BEZIER_EASE_OUT, 0.5) > 0.6);
+    check_int(&mut c, &"bezier endpoints",
+              milli(anim_bezier_preset(ANIM_BEZIER_EASE, 0.0))
+                  + milli(anim_bezier_preset(ANIM_BEZIER_EASE, 1.0)),
+              1000);
+    var mono = true;
+    var prev = 0.0;
+    var step_i = 0;
+    while step_i <= 10 {
+        let v = anim_bezier_preset(ANIM_BEZIER_SNAPPY,
+                                   toFloat(step_i) / 10.0);
+        if v < prev {
+            mono = false;
+        }
+        prev = v;
+        step_i = step_i + 1;
+    }
+    check(&mut c, &"bezier monotonic", mono);
+    check_int(&mut c, &"stagger centre edge",
+              anim_stagger_delay(0, 5, 100, 50, 2), 200);
+    check_int(&mut c, &"stagger centre middle",
+              anim_stagger_delay(2, 5, 100, 50, 2), 100);
+    check_int(&mut c, &"stagger from last",
+              anim_stagger_delay(0, 5, 100, 50, 1), 300);
+    check_int(&mut c, &"stagger clamp index",
+              anim_stagger_delay(99, 5, 100, 50, 0), 300);
+
+    println("== state history ==");
+    var g = state_new();
+    let sig = state_signal(&mut g, 1);
+    let doubled = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, sig) * 2;
+        });
+    var hist = state_history_new(sig, 2);
+    check(&mut c, &"history set", state_history_set(&mut g, &mut hist, 5));
+    check_int(&mut c, &"computed after set",
+              state_peek(&mut g, doubled), 10);
+    check(&mut c, &"history same value no record",
+          state_history_set(&mut g, &mut hist, 5)
+              && state_history_undo_depth(&hist) == 1);
+    match state_history_undo(&mut g, &mut hist) {
+        Some(v) => check_int(&mut c, &"undo value", v, 1),
+        None => check(&mut c, &"undo value", false),
+    };
+    check_int(&mut c, &"computed after undo",
+              state_peek(&mut g, doubled), 2);
+    match state_history_redo(&mut g, &mut hist) {
+        Some(v) => check_int(&mut c, &"redo value", v, 5),
+        None => check(&mut c, &"redo value", false),
+    };
+    state_history_undo(&mut g, &mut hist);
+    state_history_set(&mut g, &mut hist, 7);
+    check(&mut c, &"new edit clears redo",
+          !state_history_can_redo(&hist));
+    state_history_set(&mut g, &mut hist, 8);
+    state_history_set(&mut g, &mut hist, 9);
+    state_history_set(&mut g, &mut hist, 10);
+    check_int(&mut c, &"history limit", state_history_undo_depth(&hist), 2);
+    state_history_undo(&mut g, &mut hist);
+    state_history_undo(&mut g, &mut hist);
+    check_int(&mut c, &"undo to oldest kept",
+              state_peek(&mut g, sig), 8);
+    check(&mut c, &"undo exhausted", !state_history_can_undo(&hist));
+
+    println("== navigation build/snapshot ==");
+    var names: List<String> = ["id", "slug"];
+    var values: List<String> = ["a b", "x/y"];
+    check_str(&mut c, &"build path encoded",
+        &nav_build_path(&"/users/:id/posts/:slug", &names, &values),
+        &"/users/a%20b/posts/x%2Fy");
+    var missing_names: List<String> = ["id"];
+    check_str(&mut c, &"build path missing param",
+        &nav_build_path(&"/users/:id/posts/:slug",
+                        &missing_names, &values), &"");
+    var wild_names: List<String> = ["wildcard"];
+    var wild_values: List<String> = ["a/b c"];
+    check_str(&mut c, &"build wildcard",
+        &nav_build_path(&"/files/*", &wild_names, &wild_values),
+        &"/files/a/b%20c");
+    var q_names: List<String> = ["q", "page"];
+    var q_values: List<String> = ["سلام", "2"];
+    let built = nav_build_query(&"/search", &q_names, &q_values);
+    check(&mut c, &"build query prefix",
+          built.slice(0, 10) == "/search?q=");
+    var no_names: List<String> = [];
+    var no_values: List<String> = [];
+    check_str(&mut c, &"build query empty",
+              &nav_build_query(&"/x", &no_names, &no_values), &"/x");
+    var nav = nav_new();
+    nav_add_route(&mut nav, &"/", &"home");
+    nav_add_route(&mut nav, &"/users/:id", &"user");
+    nav_add_route(&mut nav, &"/files/*", &"files");
+    check(&mut c, &"push home", nav_push(&mut nav, &"/"));
+    check(&mut c, &"push user", nav_push(&mut nav, &"/users/42"));
+    check(&mut c, &"push files",
+          nav_push(&mut nav, &"/files/a/b"));
+    let snapshot = nav_stack_snapshot(&nav);
+    var nav2 = nav_new();
+    check(&mut c, &"restore snapshot",
+          nav_stack_restore(&mut nav2, &snapshot));
+    check_int(&mut c, &"restored depth", nav_depth(&nav2), 3);
+    check_str(&mut c, &"restored current",
+              &nav_current_path(&nav2), &"/files/a/b");
+    check_str(&mut c, &"restored name",
+              &nav_current_name(&nav2), &"files");
+    check(&mut c, &"restore malformed rejected",
+          !nav_stack_restore(&mut nav2, &"NAV1x:/bad"));
+    check_int(&mut c, &"stack untouched after bad restore",
+              nav_depth(&nav2), 3);
+    check(&mut c, &"restore empty stack",
+          nav_stack_restore(&mut nav2, &"NAV1")
+              && nav_depth(&nav2) == 0);
+
+    println("== accessibility spatial ==");
+    var tree = a11y_new();
+    let ba = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_BUTTON, &"Alpha");
+    let bb = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_BUTTON, &"Beta");
+    let bc = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_BUTTON, &"Gamma");
+    let bd = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_BUTTON, &"Delta");
+    a11y_set_bounds(&mut tree, ba, 0, 0, 40, 40);
+    a11y_set_bounds(&mut tree, bb, 100, 0, 40, 40);
+    a11y_set_bounds(&mut tree, bc, 0, 100, 40, 40);
+    a11y_set_bounds(&mut tree, bd, 100, 100, 40, 40);
+    check_int(&mut c, &"focus right",
+              a11y_focus_direction(&tree, ba, A11Y_DIR_RIGHT), bb);
+    check_int(&mut c, &"focus down",
+              a11y_focus_direction(&tree, ba, A11Y_DIR_DOWN), bc);
+    check_int(&mut c, &"focus left none",
+              a11y_focus_direction(&tree, ba, A11Y_DIR_LEFT), 0 - 1);
+    check_int(&mut c, &"focus up from delta",
+              a11y_focus_direction(&tree, bd, A11Y_DIR_UP), bb);
+    let order_ltr = a11y_reading_order(&tree, false, 10);
+    check(&mut c, &"reading order ltr",
+          cps_eq(&order_ltr, &[ba, bb, bc, bd]));
+    let order_rtl = a11y_reading_order(&tree, true, 10);
+    check(&mut c, &"reading order rtl",
+          cps_eq(&order_rtl, &[bb, ba, bd, bc]));
+    check_int(&mut c, &"find by label",
+              a11y_find_by_label(&tree, &"amm"), bc);
+    check_int(&mut c, &"find missing label",
+              a11y_find_by_label(&tree, &"zzz"), 0 - 1);
+
+    println("== localization relative/list ==");
+    check_str(&mut c, &"relative ar now",
+              &loc_relative_time(&"ar-EG", 2), &"الآن");
+    check_str(&mut c, &"relative ar minute",
+              &loc_relative_time(&"ar-EG", 0 - 60), &"قبل دقيقة");
+    check_str(&mut c, &"relative ar two minutes",
+              &loc_relative_time(&"ar-EG", 0 - 120),
+              &"قبل دقيقتين");
+    check_str(&mut c, &"relative ar five minutes",
+              &loc_relative_time(&"ar-EG", 0 - 300),
+              &"قبل ٥ دقائق");
+    check_str(&mut c, &"relative ar three hours",
+              &loc_relative_time(&"ar-EG", 0 - 10800),
+              &"قبل ٣ ساعات");
+    check_str(&mut c, &"relative ar in two days",
+              &loc_relative_time(&"ar-EG", 172800), &"بعد يومين");
+    check_str(&mut c, &"relative ar six days",
+              &loc_relative_time(&"ar-EG", 0 - 518400),
+              &"قبل ٦ أيام");
+    check_str(&mut c, &"relative ar eleven days is a week",
+              &loc_relative_time(&"ar-EG", 0 - 950400),
+              &"قبل أسبوع");
+    check_str(&mut c, &"relative en minute ago",
+              &loc_relative_time(&"en-US", 0 - 90),
+              &"1 minute ago");
+    check_str(&mut c, &"relative en in hours",
+              &loc_relative_time(&"en-US", 7200), &"in 2 hours");
+    var items_ar: List<String> = ["تفاح", "موز", "عنب"];
+    check_str(&mut c, &"list ar",
+              &loc_format_list(&"ar-EG", &items_ar),
+              &"تفاح، موز و عنب");
+    var items_en: List<String> = ["a", "b", "c"];
+    check_str(&mut c, &"list en oxford",
+              &loc_format_list(&"en-US", &items_en), &"a, b, and c");
+    var items_two: List<String> = ["a", "b"];
+    check_str(&mut c, &"list en two",
+              &loc_format_list(&"en-US", &items_two), &"a and b");
+
+    println("== graphics3d sphere/cylinder/pick ==");
+    let sphere = g3_sphere(1.0, 8, 4, GFX_RED);
+    check_int(&mut c, &"sphere vertices",
+              g3_mesh_vertex_count(&sphere), 40);
+    check_int(&mut c, &"sphere triangles",
+              g3_mesh_triangle_count(&sphere), 48);
+    let bounds = g3_mesh_bounds(&sphere);
+    check(&mut c, &"sphere bounds", !bounds.empty
+          && milli(bounds.max.x) == 1000
+          && milli(bounds.min.y) == 0 - 1000);
+    let cyl = g3_cylinder(0.5, 2.0, 6, true, GFX_BLUE);
+    check_int(&mut c, &"cylinder triangles",
+              g3_mesh_triangle_count(&cyl), 24);
+    let cube = g3_cube(2.0);
+    let hit = g3_ray_pick(&cube, &g3_vec(0.0, 0.0, 5.0),
+                          &g3_vec(0.0, 0.0, 0.0 - 1.0));
+    check(&mut c, &"ray hits cube", hit.hit);
+    check_int(&mut c, &"ray distance", milli(hit.distance), 4000);
+    check_int(&mut c, &"ray point z", milli(hit.point.z), 1000);
+    let miss = g3_ray_pick(&cube, &g3_vec(5.0, 5.0, 5.0),
+                           &g3_vec(0.0, 0.0, 0.0 - 1.0));
+    check(&mut c, &"ray misses cube", !miss.hit);
+    let sphere_hit = g3_ray_pick(&sphere, &g3_vec(0.0, 0.0, 5.0),
+                                 &g3_vec(0.0, 0.0, 0.0 - 1.0));
+    check(&mut c, &"ray hits sphere near surface", sphere_hit.hit
+          && sphere_hit.distance > 3.5 && sphere_hit.distance < 4.5);
+
+    println("== media png ==");
+    check_int(&mut c, &"crc32 check value",
+              media_crc32(&"123456789"), 3421780262);
+    check_int(&mut c, &"adler32 wikipedia",
+              media_adler32(&"Wikipedia"), 300286872);
+    var tiny = gfx_canvas_new(2, 2, GFX_BLACK);
+    tiny.set_pixel(0, 0, GFX_RED);
+    tiny.set_pixel(1, 0, GFX_GREEN);
+    tiny.set_pixel(0, 1, GFX_BLUE);
+    tiny.set_pixel(1, 1, GFX_WHITE);
+    let png = media_png_encode(&tiny);
+    check_int(&mut c, &"png length", png.len(), 82);
+    check_int(&mut c, &"png signature byte", png.byte_at(0), 137);
+    check_str(&mut c, &"png signature text",
+              &png.slice(1, 4), &"PNG");
+    check_str(&mut c, &"png ihdr tag", &png.slice(12, 16), &"IHDR");
+    check_int(&mut c, &"png width byte", png.byte_at(19), 2);
+    check_str(&mut c, &"png iend tag",
+              &png.slice(png.len() - 8, png.len() - 4), &"IEND");
+    check(&mut c, &"png empty canvas",
+          media_png_encode(&gfx_canvas_new(0, 0, 0)).len() == 0);
+    check(&mut c, &"save tiny png",
+          media_png_save(&tiny, &"/tmp/yev-deepen-tiny.png"));
+
+    println("== audio biquad/echo ==");
+    let high_tone = audio_tone(6000.0, 200, 44100, 900,
+                               AUDIO_WAVE_SINE);
+    let lowpassed = audio_lowpass(&high_tone, 200.0);
+    check(&mut c, &"lowpass cuts high tone",
+          audio_rms(&lowpassed) * 4 < audio_rms(&high_tone));
+    let low_tone = audio_tone(200.0, 200, 44100, 900,
+                              AUDIO_WAVE_SINE);
+    let highpassed = audio_highpass(&low_tone, 3000.0);
+    check(&mut c, &"highpass cuts low tone",
+          audio_rms(&highpassed) * 4 < audio_rms(&low_tone));
+    let kept = audio_lowpass(&low_tone, 8000.0);
+    check(&mut c, &"lowpass keeps low tone",
+          audio_rms(&kept) * 2 > audio_rms(&low_tone));
+    var impulse_samples: List<Int> = [];
+    var ii = 0;
+    while ii < 20 {
+        impulse_samples.push(if ii == 0 { 10000 } else { 0 });
+        ii = ii + 1;
+    }
+    let impulse = AudioBuffer {
+        sample_rate: 1000, channels: 1, samples: impulse_samples
+    };
+    let echoed = audio_echo(&impulse, 10, 500, 2);
+    check_int(&mut c, &"echo length", echoed.samples.len(), 40);
+    check_int(&mut c, &"echo first repeat", echoed.samples[10], 5000);
+    check_int(&mut c, &"echo second repeat", echoed.samples[20], 2500);
+    check_int(&mut c, &"echo invalid clone",
+              audio_echo(&impulse, 0, 500, 2).samples.len(), 20);
+
+    println("== vision components/morphology ==");
+    var img = vision_new(6, 4, 0);
+    vision_set(&mut img, 0, 0, 255);
+    vision_set(&mut img, 1, 0, 255);
+    vision_set(&mut img, 0, 1, 255);
+    vision_set(&mut img, 1, 1, 255);
+    vision_set(&mut img, 3, 3, 255);
+    vision_set(&mut img, 4, 3, 255);
+    vision_set(&mut img, 5, 3, 255);
+    vision_set(&mut img, 3, 0, 255);
+    check_int(&mut c, &"component count",
+              vision_component_count(&img, 128), 3);
+    match vision_largest_component(&img, 128) {
+        Some(comp) => {
+            check_int(&mut c, &"largest area", comp.area, 4);
+            check_int(&mut c, &"largest bbox", comp.max_x, 1);
+            let (cx, cy) = vision_component_centroid_milli(&comp);
+            check_int(&mut c, &"centroid x milli", cx, 500);
+            check_int(&mut c, &"centroid y milli", cy, 500);
+        },
+        None => check(&mut c, &"largest exists", false),
+    };
+    let eroded = vision_erode(&img);
+    check_int(&mut c, &"erode removes speck",
+              vision_get(&eroded, 3, 0), 0);
+    let dilated = vision_dilate(&img);
+    check_int(&mut c, &"dilate grows speck",
+              vision_get(&dilated, 3, 1), 255);
+    let opened = vision_open(&img);
+    check_int(&mut c, &"open removes speck",
+              vision_get(&opened, 3, 0), 0);
+    check(&mut c, &"open keeps block",
+          vision_component_count(&opened, 128) >= 1);
+
+    println("== game astar/los ==");
+    let grid: List<Int> = [
+        0, 0, 0, 0, 0,
+        0, 1, 1, 1, 0,
+        0, 1, 0, 0, 0,
+        0, 1, 0, 1, 1,
+        0, 0, 0, 1, 0
+    ];
+    let path = game_astar(&grid, 5, 5, 0, 14);
+    check_int(&mut c, &"astar path cells", path.len(), 7);
+    check_int(&mut c, &"astar start", path[0], 0);
+    check_int(&mut c, &"astar goal", path[path.len() - 1], 14);
+    var adjacent = true;
+    var pi = 1;
+    while pi < path.len() {
+        var step = path[pi] - path[pi - 1];
+        if step < 0 {
+            step = 0 - step;
+        }
+        if step != 1 && step != 5 {
+            adjacent = false;
+        }
+        if grid[path[pi]] != 0 {
+            adjacent = false;
+        }
+        pi = pi + 1;
+    }
+    check(&mut c, &"astar steps valid", adjacent);
+    check_int(&mut c, &"astar unreachable",
+              game_astar(&grid, 5, 5, 0, 24).len(), 0);
+    check_int(&mut c, &"astar same cell",
+              game_astar(&grid, 5, 5, 0, 0).len(), 1);
+    check(&mut c, &"los clear row",
+          game_line_of_sight(&grid, 5, 5, 0, 0, 4, 0));
+    check(&mut c, &"los blocked row",
+          !game_line_of_sight(&grid, 5, 5, 0, 1, 4, 1));
+
+    println("== mobile backoff/semver/update ==");
+    let d0 = mob_backoff_ms(0, 1000, 60000, 42);
+    check(&mut c, &"backoff first range", d0 >= 1000 && d0 < 2000);
+    let d3 = mob_backoff_ms(3, 1000, 60000, 42);
+    check(&mut c, &"backoff grows", d3 >= 8000 && d3 < 9000);
+    let d_cap = mob_backoff_ms(20, 1000, 60000, 42);
+    check(&mut c, &"backoff capped",
+          d_cap >= 60000 && d_cap < 61000);
+    check_int(&mut c, &"backoff deterministic",
+              mob_backoff_ms(3, 1000, 60000, 42), d3);
+    check_int(&mut c, &"semver minor numeric",
+              mob_version_compare(&"1.10.0", &"1.9.9"), 1);
+    check_int(&mut c, &"semver v prefix equal",
+              mob_version_compare(&"v2.0", &"2.0.0"), 0);
+    check_int(&mut c, &"semver patch less",
+              mob_version_compare(&"1.0.1", &"1.0.2"), 0 - 1);
+    check(&mut c, &"semver invalid",
+          !mob_version_parse(&"1.x.0").valid);
+    check(&mut c, &"semver suffix ok",
+          mob_version_parse(&"1.2.3-beta+5").valid);
+    check_int(&mut c, &"update forced",
+              mob_update_decision(&"1.0.0", &"2.0.0", &"1.5.0"),
+              MOB_UPDATE_FORCED);
+    check_int(&mut c, &"update optional",
+              mob_update_decision(&"1.6.0", &"2.0.0", &"1.5.0"),
+              MOB_UPDATE_OPTIONAL);
+    check_int(&mut c, &"update none",
+              mob_update_decision(&"2.0.0", &"2.0.0", &"1.5.0"),
+              MOB_UPDATE_NONE);
+
+    print("checks passed: ");
+    println(c.passed);
+    print("checks failed: ");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

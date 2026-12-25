@@ -1036,3 +1036,583 @@ fn gfx_load_ppm(path: &String) -> Option<GfxCanvas> {
         },
     };
 }
+
+
+// --- Arabic shaping and rendering ---
+// The 5x7 font above is ASCII-only. This section adds real Arabic
+// support: contextual shaping (isolated/final/initial/medial forms
+// from the Unicode presentation-forms block, lam-alef ligatures,
+// tatweel, transparent vowel marks) plus a stylised stroke renderer
+// that draws the shaped glyphs connected, right to left. It is a
+// legible geometric rendering, not a typographic font: no kerning,
+// no OpenType features, marks are drawn as ticks. Shaping covers
+// U+0621..U+064A and U+0640; other codepoints pass through.
+
+const GFX_AR_ISO: Int = 0;
+const GFX_AR_FINAL: Int = 1;
+const GFX_AR_INITIAL: Int = 2;
+const GFX_AR_MEDIAL: Int = 3;
+// Joining classes.
+const GFX_AR_JOIN_NONE: Int = 0;
+const GFX_AR_JOIN_RIGHT: Int = 1;
+const GFX_AR_JOIN_DUAL: Int = 2;
+const GFX_AR_JOIN_TRANSPARENT: Int = 3;
+
+fn gfx_utf8_decode(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        if b0 < 128 {
+            out.push(b0);
+            i = i + 1;
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191 {
+            out.push((b0 & 31) * 64 + (s.byte_at(i + 1) & 63));
+            i = i + 2;
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191 {
+            out.push((b0 & 15) * 4096
+                + (s.byte_at(i + 1) & 63) * 64
+                + (s.byte_at(i + 2) & 63));
+            i = i + 3;
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < s.len()
+            && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191
+            && s.byte_at(i + 3) >= 128 && s.byte_at(i + 3) <= 191 {
+            out.push((b0 & 7) * 262144
+                + (s.byte_at(i + 1) & 63) * 4096
+                + (s.byte_at(i + 2) & 63) * 64
+                + (s.byte_at(i + 3) & 63));
+            i = i + 4;
+        } else {
+            out.push(65533);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+fn gfx_utf8_encode_one(cp: Int) -> String {
+    var c = cp;
+    if c < 0 || c > 1114111 || (c >= 55296 && c <= 57343) {
+        c = 65533;
+    }
+    if c < 128 {
+        return byte_string(c);
+    }
+    if c < 2048 {
+        var out = byte_string(192 + c / 64);
+        out += byte_string(128 + c % 64);
+        return out;
+    }
+    if c < 65536 {
+        var out = byte_string(224 + c / 4096);
+        out += byte_string(128 + (c / 64) % 64);
+        out += byte_string(128 + c % 64);
+        return out;
+    }
+    var out = byte_string(240 + c / 262144);
+    out += byte_string(128 + (c / 4096) % 64);
+    out += byte_string(128 + (c / 64) % 64);
+    out += byte_string(128 + c % 64);
+    return out;
+}
+// Joining class of an Arabic codepoint (GFX_AR_JOIN_*); codepoints
+// outside the Arabic block are JOIN_NONE (they break joining).
+fn gfx_arabic_joining(cp: Int) -> Int {
+    if cp >= 1611 && cp <= 1618 {
+        return GFX_AR_JOIN_TRANSPARENT;
+    }
+    if cp == 1648 {
+        return GFX_AR_JOIN_TRANSPARENT;
+    }
+    if cp == 1600 {
+        return GFX_AR_JOIN_DUAL;
+    }
+    if cp < 1569 || cp > 1610 {
+        return GFX_AR_JOIN_NONE;
+    }
+    if cp == 1569 {
+        return GFX_AR_JOIN_NONE;
+    }
+    if cp == 1570 || cp == 1571 || cp == 1572 || cp == 1573
+        || cp == 1575 || cp == 1577 || cp == 1583 || cp == 1584
+        || cp == 1585 || cp == 1586 || cp == 1608 || cp == 1609 {
+        return GFX_AR_JOIN_RIGHT;
+    }
+    return GFX_AR_JOIN_DUAL;
+}
+// Presentation-form base (isolated form) for U+0621..U+064A, or -1.
+// Dual-joining letters occupy base..base+3 (iso/final/initial/
+// medial); right-joining letters base..base+1 (iso/final).
+fn gfx_arabic_form_base(cp: Int) -> Int {
+    if cp < 1569 || cp > 1610 {
+        return 0 - 1;
+    }
+    // U+063B..U+0640 have no forms in this block (-1: pass through;
+    // tatweel U+0640 is handled separately everywhere).
+    let bases: List<Int> = [
+        65152, 65153, 65155, 65157, 65159, 65161, 65165, 65167,
+        65171, 65173, 65177, 65181, 65185, 65189, 65193, 65195,
+        65197, 65199, 65201, 65205, 65209, 65213, 65217, 65221,
+        65225, 65229, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1,
+        65233, 65237, 65241, 65245, 65249, 65253, 65257, 65261,
+        65263, 65265
+    ];
+    return bases[cp - 1569];
+}
+fn gfx_arabic_is_alef(cp: Int) -> Bool {
+    return cp == 1570 || cp == 1571 || cp == 1573 || cp == 1575;
+}
+// Lam-alef ligature codepoint; final_form picks the final variant.
+fn gfx_arabic_lam_alef(alef_cp: Int, final_form: Bool) -> Int {
+    var base = 65275;
+    if alef_cp == 1570 {
+        base = 65269;
+    } else if alef_cp == 1571 {
+        base = 65271;
+    } else if alef_cp == 1573 {
+        base = 65273;
+    }
+    if final_form {
+        return base + 1;
+    }
+    return base;
+}
+// Shape codepoints into flat [base_cp, form, base_cp, form, ...]
+// pairs in logical order. base_cp is the original letter, a
+// lam-alef ligature codepoint (form iso/final), or any other
+// codepoint passed through with form GFX_AR_ISO. Vowel marks keep
+// their codepoint and do not affect neighbours' joining.
+fn gfx_arabic_shape_pairs(cps: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        let join = gfx_arabic_joining(cp);
+        if join == GFX_AR_JOIN_TRANSPARENT {
+            out.push(cp);
+            out.push(GFX_AR_ISO);
+            i = i + 1;
+        } else {
+            var prev_join = GFX_AR_JOIN_NONE;
+            var j = i - 1;
+            var scanning = true;
+            while j >= 0 && scanning {
+                let pj = gfx_arabic_joining(cps[j]);
+                if pj == GFX_AR_JOIN_TRANSPARENT {
+                    j = j - 1;
+                } else {
+                    prev_join = pj;
+                    scanning = false;
+                }
+            }
+            var next_cp = 0 - 1;
+            var next_join = GFX_AR_JOIN_NONE;
+            j = i + 1;
+            scanning = true;
+            while j < cps.len() && scanning {
+                let nj = gfx_arabic_joining(cps[j]);
+                if nj == GFX_AR_JOIN_TRANSPARENT {
+                    j = j + 1;
+                } else {
+                    next_cp = cps[j];
+                    next_join = nj;
+                    scanning = false;
+                }
+            }
+            let joins_prev = prev_join == GFX_AR_JOIN_DUAL
+                && (join == GFX_AR_JOIN_DUAL
+                    || join == GFX_AR_JOIN_RIGHT);
+            let joins_next = join == GFX_AR_JOIN_DUAL
+                && (next_join == GFX_AR_JOIN_DUAL
+                    || next_join == GFX_AR_JOIN_RIGHT);
+            if cp == 1604 && i + 1 < cps.len()
+                && gfx_arabic_is_alef(cps[i + 1]) {
+                out.push(gfx_arabic_lam_alef(cps[i + 1], joins_prev));
+                if joins_prev {
+                    out.push(GFX_AR_FINAL);
+                } else {
+                    out.push(GFX_AR_ISO);
+                }
+                i = i + 2;
+            } else {
+                var form = GFX_AR_ISO;
+                if joins_prev && joins_next {
+                    form = GFX_AR_MEDIAL;
+                } else if joins_prev {
+                    form = GFX_AR_FINAL;
+                } else if joins_next {
+                    form = GFX_AR_INITIAL;
+                }
+                out.push(cp);
+                out.push(form);
+                i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+// Presentation-form codepoints in logical order.
+fn gfx_arabic_shape_cps(cps: &List<Int>) -> List<Int> {
+    let pairs = gfx_arabic_shape_pairs(cps);
+    var out: List<Int> = [];
+    var i = 0;
+    while i < pairs.len() {
+        let cp = pairs[i];
+        let form = pairs[i + 1];
+        let base = gfx_arabic_form_base(cp);
+        if base >= 0 {
+            out.push(base + form);
+        } else {
+            out.push(cp);
+        }
+        i = i + 2;
+    }
+    return out;
+}
+// Shape Arabic text into presentation forms (logical order kept;
+// renderers that draw left-to-right should use the visual order).
+fn gfx_arabic_shape(text: &String) -> String {
+    let shaped = gfx_arabic_shape_cps(&gfx_utf8_decode(text));
+    var parts: List<String> = [];
+    var i = 0;
+    while i < shaped.len() {
+        parts.push(gfx_utf8_encode_one(shaped[i]));
+        i = i + 1;
+    }
+    return gfx_join_pieces(parts);
+}
+// Shaped text in visual (left-to-right drawing) order for a single
+// RTL run. Mixed-direction text needs a full bidi algorithm; digits
+// and Latin inside the run are reversed too -- documented limit.
+fn gfx_arabic_visual(text: &String) -> String {
+    let shaped = gfx_arabic_shape_cps(&gfx_utf8_decode(text));
+    var parts: List<String> = [];
+    var i = shaped.len() - 1;
+    while i >= 0 {
+        parts.push(gfx_utf8_encode_one(shaped[i]));
+        i = i - 1;
+    }
+    return gfx_join_pieces(parts);
+}
+// Pixel width of the Arabic rendering at the given scale (>= 1,
+// else 0). Arabic cells advance 8 units, spaces 4, other
+// codepoints 6 (the ASCII font advance); vowel marks advance 0.
+fn gfx_arabic_text_width(text: &String, scale: Int) -> Int {
+    if scale < 1 {
+        return 0;
+    }
+    let pairs = gfx_arabic_shape_pairs(&gfx_utf8_decode(text));
+    var units = 0;
+    var i = 0;
+    while i < pairs.len() {
+        let cp = pairs[i];
+        if gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT {
+            units = units + 0;
+        } else if cp == 32 {
+            units = units + 4;
+        } else if gfx_arabic_form_base(cp) >= 0 || cp == 1600
+            || (cp >= 65269 && cp <= 65276) {
+            units = units + 8;
+        } else {
+            units = units + 6;
+        }
+        i = i + 2;
+    }
+    return units * scale;
+}
+fn gfx_ar_line(canvas: &mut GfxCanvas, x0: Int, y0: Int, x1: Int,
+               y1: Int, color: Int, scale: Int) -> Unit {
+    canvas.draw_line(x0, y0, x1, y1, color, scale);
+}
+fn gfx_ar_dot(canvas: &mut GfxCanvas, x: Int, y: Int, color: Int,
+              scale: Int) -> Unit {
+    canvas.fill_rect(x, y, scale, scale, color);
+}
+fn gfx_ar_dots(canvas: &mut GfxCanvas, cx: Int, y: Int, count: Int,
+               color: Int, scale: Int) -> Unit {
+    if count == 1 {
+        gfx_ar_dot(canvas, cx, y, color, scale);
+    } else if count == 2 {
+        gfx_ar_dot(canvas, cx - scale, y, color, scale);
+        gfx_ar_dot(canvas, cx + scale, y, color, scale);
+    } else if count >= 3 {
+        gfx_ar_dot(canvas, cx, y - scale, color, scale);
+        gfx_ar_dot(canvas, cx - scale, y + scale, color, scale);
+        gfx_ar_dot(canvas, cx + scale, y + scale, color, scale);
+    }
+}
+// Draw one shaped glyph in the cell whose left edge is x, top is y.
+// Units: cell 8 wide, 16 tall, baseline at y+11*scale.
+fn gfx_ar_draw_glyph(canvas: &mut GfxCanvas, x: Int, y: Int,
+                     cp: Int, form: Int, color: Int,
+                     scale: Int) -> Unit {
+    let s = scale;
+    let b = y + 11 * s;
+    let t = y + 2 * s;
+    let m = y + 7 * s;
+    let d = y + 15 * s;
+    let l = x;
+    let r = x + 8 * s;
+    let c = x + 4 * s;
+    let conn_l = form == GFX_AR_INITIAL || form == GFX_AR_MEDIAL;
+    let conn_r = form == GFX_AR_FINAL || form == GFX_AR_MEDIAL;
+    if conn_l {
+        gfx_ar_line(canvas, l, b, c, b, color, s);
+    }
+    if conn_r {
+        gfx_ar_line(canvas, c, b, r, b, color, s);
+    }
+    if cp >= 65269 && cp <= 65276 {
+        // Lam-alef: two stems joined by crossing diagonals.
+        gfx_ar_line(canvas, x + 2 * s, t, x + 2 * s, b, color, s);
+        gfx_ar_line(canvas, x + 6 * s, t, x + 6 * s, b, color, s);
+        gfx_ar_line(canvas, x + 2 * s, b, x + 6 * s, m, color, s);
+        gfx_ar_line(canvas, x + 6 * s, b, x + 2 * s, m, color, s);
+        return;
+    }
+    if cp == 1600 {
+        gfx_ar_line(canvas, l, b, r, b, color, s);
+        return;
+    }
+    if gfx_arabic_is_alef(cp) {
+        gfx_ar_line(canvas, x + 5 * s, t, x + 5 * s, b, color, s);
+        if form == GFX_AR_FINAL {
+            gfx_ar_line(canvas, x + 5 * s, b, r, b, color, s);
+        }
+        if cp == 1570 {
+            gfx_ar_line(canvas, x + 3 * s, t - s, x + 7 * s, t - s,
+                        color, s);
+        } else if cp == 1571 {
+            gfx_ar_dot(canvas, x + 5 * s, t - s, color, s);
+        } else if cp == 1573 {
+            gfx_ar_dot(canvas, x + 5 * s, b + 2 * s, color, s);
+        }
+        return;
+    }
+    if cp == 1569 {
+        gfx_ar_line(canvas, x + 3 * s, m, x + 6 * s, m - 2 * s,
+                    color, s);
+        gfx_ar_line(canvas, x + 6 * s, m - 2 * s, x + 3 * s, b,
+                    color, s);
+        gfx_ar_line(canvas, x + 3 * s, b, x + 6 * s, b, color, s);
+        return;
+    }
+    if cp == 1576 || cp == 1578 || cp == 1579 || cp == 1606
+        || cp == 1610 || cp == 1577 || cp == 1609 || cp == 1574 {
+        if conn_l {
+            gfx_ar_line(canvas, c, m, c, b, color, s);
+        } else {
+            let bottom = if cp == 1606 || cp == 1610 || cp == 1609 {
+                d
+            } else {
+                b
+            };
+            gfx_ar_line(canvas, x + s, b - 2 * s, x + s, bottom,
+                        color, s);
+            gfx_ar_line(canvas, x + s, bottom, x + 7 * s, bottom,
+                        color, s);
+            gfx_ar_line(canvas, x + 7 * s, bottom, x + 7 * s,
+                        b - 2 * s, color, s);
+            if cp == 1610 || cp == 1609 {
+                gfx_ar_line(canvas, x + s, bottom, x + 3 * s, d,
+                            color, s);
+            }
+        }
+        if cp == 1576 {
+            gfx_ar_dots(canvas, c, b + 2 * s, 1, color, s);
+        } else if cp == 1578 || cp == 1577 {
+            gfx_ar_dots(canvas, c, m - 3 * s, 2, color, s);
+        } else if cp == 1579 {
+            gfx_ar_dots(canvas, c, m - 3 * s, 3, color, s);
+        } else if cp == 1606 {
+            gfx_ar_dots(canvas, c, m - 3 * s, 1, color, s);
+        } else if cp == 1610 {
+            gfx_ar_dots(canvas, c, d + s, 2, color, s);
+        } else if cp == 1574 {
+            gfx_ar_dot(canvas, c, m - 3 * s, color, s);
+        }
+        return;
+    }
+    if cp == 1580 || cp == 1581 || cp == 1582 || cp == 1593
+        || cp == 1594 {
+        gfx_ar_line(canvas, x + 7 * s, m - s, x + 3 * s, m - 2 * s,
+                    color, s);
+        gfx_ar_line(canvas, x + 3 * s, m - 2 * s, x + 2 * s, b,
+                    color, s);
+        if !conn_l {
+            gfx_ar_line(canvas, x + 2 * s, b, x + 2 * s, d - s,
+                        color, s);
+            gfx_ar_line(canvas, x + 2 * s, d - s, x + 6 * s, d,
+                        color, s);
+            gfx_ar_line(canvas, x + 6 * s, d, x + 7 * s, b - s,
+                        color, s);
+        }
+        if cp == 1580 {
+            gfx_ar_dots(canvas, c, b + 2 * s, 1, color, s);
+        } else if cp == 1582 || cp == 1594 {
+            gfx_ar_dots(canvas, c, m - 4 * s, 1, color, s);
+        }
+        return;
+    }
+    if cp == 1583 || cp == 1584 {
+        gfx_ar_line(canvas, x + 6 * s, t + 2 * s, x + 2 * s, b,
+                    color, s);
+        gfx_ar_line(canvas, x + 2 * s, b, x + 6 * s, b, color, s);
+        if cp == 1584 {
+            gfx_ar_dots(canvas, c, t, 1, color, s);
+        }
+        return;
+    }
+    if cp == 1585 || cp == 1586 {
+        gfx_ar_line(canvas, x + 6 * s, b - 3 * s, x + 5 * s, b,
+                    color, s);
+        gfx_ar_line(canvas, x + 5 * s, b, x + 3 * s, d, color, s);
+        if cp == 1586 {
+            gfx_ar_dots(canvas, x + 5 * s, b - 5 * s, 1, color, s);
+        }
+        return;
+    }
+    if cp == 1587 || cp == 1588 {
+        gfx_ar_line(canvas, x + 2 * s, m, x + 2 * s, b, color, s);
+        gfx_ar_line(canvas, c, m, c, b, color, s);
+        gfx_ar_line(canvas, x + 6 * s, m, x + 6 * s, b, color, s);
+        gfx_ar_line(canvas, x + 2 * s, b, x + 6 * s, b, color, s);
+        if !conn_l {
+            gfx_ar_line(canvas, x + 2 * s, b, x + 2 * s, d - s,
+                        color, s);
+            gfx_ar_line(canvas, x + 2 * s, d - s, x + 6 * s, d,
+                        color, s);
+            gfx_ar_line(canvas, x + 6 * s, d, x + 6 * s, b,
+                        color, s);
+        }
+        if cp == 1588 {
+            gfx_ar_dots(canvas, c, m - 4 * s, 3, color, s);
+        }
+        return;
+    }
+    if cp == 1589 || cp == 1590 || cp == 1591 || cp == 1592 {
+        canvas.draw_circle(x + 5 * s, m, 2 * s, color);
+        gfx_ar_line(canvas, x + 3 * s, b, x + 7 * s, b, color, s);
+        if cp == 1591 || cp == 1592 {
+            gfx_ar_line(canvas, x + 5 * s, t, x + 5 * s, b,
+                        color, s);
+        } else if !conn_l {
+            gfx_ar_line(canvas, x + 3 * s, b, x + 3 * s, d - s,
+                        color, s);
+            gfx_ar_line(canvas, x + 3 * s, d - s, x + 7 * s, d,
+                        color, s);
+            gfx_ar_line(canvas, x + 7 * s, d, x + 7 * s, b,
+                        color, s);
+        }
+        if cp == 1590 || cp == 1592 {
+            gfx_ar_dots(canvas, x + 5 * s, m - 4 * s, 1, color, s);
+        }
+        return;
+    }
+    if cp == 1601 || cp == 1602 {
+        canvas.draw_circle(c, m - s, 2 * s, color);
+        gfx_ar_line(canvas, c, m + s, c, b, color, s);
+        if cp == 1602 && !conn_l {
+            gfx_ar_line(canvas, x + 2 * s, b, x + 2 * s, d - s,
+                        color, s);
+            gfx_ar_line(canvas, x + 2 * s, d - s, x + 6 * s, d,
+                        color, s);
+            gfx_ar_line(canvas, x + 6 * s, d, x + 6 * s, b,
+                        color, s);
+        }
+        if cp == 1601 {
+            gfx_ar_dots(canvas, c, m - 5 * s, 1, color, s);
+        } else {
+            gfx_ar_dots(canvas, c, m - 5 * s, 2, color, s);
+        }
+        return;
+    }
+    if cp == 1603 {
+        gfx_ar_line(canvas, x + 6 * s, t, x + 6 * s, b, color, s);
+        gfx_ar_line(canvas, x + 6 * s, b, x + 2 * s, b, color, s);
+        gfx_ar_line(canvas, x + 3 * s, m, x + 5 * s, m - 2 * s,
+                    color, s);
+        gfx_ar_line(canvas, x + 5 * s, m - 2 * s, x + 3 * s, b - s,
+                    color, s);
+        return;
+    }
+    if cp == 1604 {
+        gfx_ar_line(canvas, x + 5 * s, t, x + 5 * s, b, color, s);
+        if !conn_l {
+            gfx_ar_line(canvas, x + 5 * s, b, x + 2 * s, d - s,
+                        color, s);
+            gfx_ar_line(canvas, x + 2 * s, d - s, x + 2 * s, b,
+                        color, s);
+        }
+        return;
+    }
+    if cp == 1605 {
+        canvas.draw_circle(c, m, 2 * s, color);
+        if conn_l {
+            gfx_ar_line(canvas, c, m + 2 * s, c, b, color, s);
+        } else {
+            gfx_ar_line(canvas, c, m + 2 * s, x + 3 * s, d,
+                        color, s);
+        }
+        return;
+    }
+    if cp == 1607 {
+        canvas.draw_circle(c, m + s, 3 * s, color);
+        return;
+    }
+    if cp == 1608 || cp == 1572 {
+        canvas.draw_circle(x + 5 * s, m, 2 * s, color);
+        gfx_ar_line(canvas, x + 5 * s, m + 2 * s, x + 3 * s, d,
+                    color, s);
+        gfx_ar_line(canvas, x + 3 * s, d, x + s, d - 2 * s,
+                    color, s);
+        if cp == 1572 {
+            gfx_ar_dot(canvas, x + 5 * s, m - 4 * s, color, s);
+        }
+        return;
+    }
+    // Fallback: a baseline tick so unknown letters stay visible.
+    gfx_ar_line(canvas, x + 2 * s, b, x + 6 * s, b, color, s);
+}
+// Draw Arabic text right-to-left with (x, y) as the top-left of the
+// whole run; returns the pixel width drawn (0 for scale < 1).
+// Non-Arabic codepoints use the ASCII bitmap font in place.
+fn gfx_draw_arabic(canvas: &mut GfxCanvas, x: Int, y: Int,
+                   text: &String, color: Int, scale: Int) -> Int {
+    if scale < 1 {
+        return 0;
+    }
+    let pairs = gfx_arabic_shape_pairs(&gfx_utf8_decode(text));
+    let total = gfx_arabic_text_width(text, scale);
+    var cursor = x + total;
+    var last_cell = x;
+    var i = 0;
+    while i < pairs.len() {
+        let cp = pairs[i];
+        let form = pairs[i + 1];
+        if gfx_arabic_joining(cp) == GFX_AR_JOIN_TRANSPARENT {
+            gfx_ar_line(canvas, last_cell + 3 * scale,
+                        y + 4 * scale, last_cell + 5 * scale,
+                        y + 3 * scale, color, scale);
+        } else if cp == 32 {
+            cursor = cursor - 4 * scale;
+            last_cell = cursor;
+        } else if gfx_arabic_form_base(cp) >= 0 || cp == 1600
+            || (cp >= 65269 && cp <= 65276) {
+            cursor = cursor - 8 * scale;
+            last_cell = cursor;
+            gfx_ar_draw_glyph(canvas, cursor, y, cp, form, color,
+                              scale);
+        } else {
+            cursor = cursor - 6 * scale;
+            last_cell = cursor;
+            canvas.draw_char(cursor, y + 4 * scale, cp, color,
+                             scale);
+        }
+        i = i + 2;
+    }
+    return total;
+}

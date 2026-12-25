@@ -809,3 +809,70 @@ fn msess_set_hide_metadata(s: &mut MsessSession,
     s.hide_metadata_on_lock = hide;
     return true;
 }
+
+// ---- deepen_pkg: queue remaining, crossfade, sleep timer ----
+// Milliseconds left in the whole queue from the current
+// position, following the active play order (shuffle-aware),
+// repeat-off semantics: items after the current one only.
+// -1 when nothing is selected.
+fn msess_queue_remaining_ms(s: &MsessSession) -> Int {
+    if !msess_has_current(s) { return 0 - 1; }
+    var total = msess_remaining_ms(s);
+    if s.shuffle && s.shuffle_order.len() == s.queue.len() {
+        let pos = msess_order_position(s);
+        var i = pos + 1;
+        while i < s.shuffle_order.len() {
+            let idx = s.shuffle_order[i];
+            if idx >= 0 && idx < s.queue.len() {
+                total = total + s.queue[idx].duration_ms;
+            }
+            i = i + 1;
+        }
+        return total;
+    }
+    var j = s.current + 1;
+    while j < s.queue.len() {
+        total = total + s.queue[j].duration_ms;
+        j = j + 1;
+    }
+    return total;
+}
+// Equal-power crossfade gains in milli-units as [out, in] at
+// progress_milli 0..1000: out = cos(p*pi/2), in = sin(p*pi/2),
+// so out^2 + in^2 stays ~1000^2 (constant perceived power).
+fn msess_crossfade_gains_milli(progress_milli: Int) -> List<Int> {
+    var p = progress_milli;
+    if p < 0 { p = 0; }
+    if p > 1000 { p = 1000; }
+    let angle = toFloat(p) / 1000.0 * 1.5707963267948966;
+    var out: List<Int> = [];
+    out.push(toInt(msess_cos(angle) * 1000.0 + 0.5));
+    out.push(toInt(msess_sin(angle) * 1000.0 + 0.5));
+    return out;
+}
+fn msess_sin(x: Float) -> Float {
+    var term = x;
+    var sum: Float = 0.0;
+    var n = 1;
+    while n <= 13 {
+        if (n / 2) % 2 == 0 {
+            sum = sum + term;
+        } else {
+            sum = sum - term;
+        }
+        term = term * x * x / toFloat((n + 1) * (n + 2));
+        n = n + 2;
+    }
+    return sum;
+}
+fn msess_cos(x: Float) -> Float {
+    return msess_sin(1.5707963267948966 - x);
+}
+// Sleep-timer deadline helper: ms until playback should stop,
+// honouring "stop at end of current item" when minutes <= 0.
+// -1 when nothing is selected and minutes <= 0.
+fn msess_sleep_timer_ms(s: &MsessSession, minutes: Int) -> Int {
+    if minutes > 0 { return minutes * 60000; }
+    if !msess_has_current(s) { return 0 - 1; }
+    return msess_remaining_ms(s);
+}

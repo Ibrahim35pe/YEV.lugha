@@ -376,3 +376,297 @@ fn testkit_report(suite: &TestkitSuite) -> String {
     }
     return out;
 }
+
+// ---------- Deepened testkit (added wave) ----------
+// Same honesty as the header: assertions record, never abort;
+// an empty suite is not green; the generator is reproducible,
+// not statistical-grade.
+fn testkit_assert_ne_string(suite: &mut TestkitSuite, name: &String,
+                            got: &String, unwanted: &String) -> Bool {
+    return testkit_record(suite, name, got != unwanted,
+                          &("got \"" + got + "\""));
+}
+fn testkit_starts_with(s: &String, prefix: &String) -> Bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if s.byte_at(i) != prefix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn testkit_assert_starts_with(suite: &mut TestkitSuite,
+                              name: &String, s: &String,
+                              prefix: &String) -> Bool {
+    return testkit_record(suite, name,
+                          testkit_starts_with(s, prefix),
+                          &("got \"" + s + "\""));
+}
+fn testkit_assert_ends_with(suite: &mut TestkitSuite, name: &String,
+                            s: &String, suffix: &String) -> Bool {
+    var ok = suffix.len() <= s.len();
+    if ok {
+        let offset = s.len() - suffix.len();
+        var i = 0;
+        while ok && i < suffix.len() {
+            if s.byte_at(offset + i) != suffix.byte_at(i) {
+                ok = false;
+            }
+            i = i + 1;
+        }
+    }
+    return testkit_record(suite, name, ok, &("got \"" + s + "\""));
+}
+fn testkit_assert_list_string_eq(suite: &mut TestkitSuite,
+                                 name: &String,
+                                 got: &List<String>,
+                                 want: &List<String>) -> Bool {
+    var ok = got.len() == want.len();
+    var first_diff = 0 - 1;
+    var i = 0;
+    while i < got.len() && i < want.len() {
+        if got[i] != want[i] {
+            ok = false;
+            if first_diff < 0 {
+                first_diff = i;
+            }
+        }
+        i = i + 1;
+    }
+    return testkit_record(suite, name, ok,
+        &("len got " + to_string(got.len()) + " want "
+          + to_string(want.len()) + " first_diff "
+          + to_string(first_diff)));
+}
+fn testkit_assert_option_int_eq(suite: &mut TestkitSuite,
+                                name: &String, got: Option<Int>,
+                                want: Option<Int>) -> Bool {
+    var ok = false;
+    var detail = "";
+    match got {
+        Some(g) => {
+            match want {
+                Some(w) => {
+                    ok = g == w;
+                    detail = "got Some(" + to_string(g)
+                        + ") want Some(" + to_string(w) + ")";
+                },
+                None => {
+                    detail = "got Some(" + to_string(g)
+                        + ") want None";
+                }
+            };
+        },
+        None => {
+            match want {
+                Some(w) => {
+                    detail = "got None want Some("
+                        + to_string(w) + ")";
+                },
+                None => {
+                    ok = true;
+                    detail = "both None";
+                }
+            };
+        }
+    };
+    return testkit_record(suite, name, ok, &detail);
+}
+fn testkit_assert_in_range_float(suite: &mut TestkitSuite,
+                                 name: &String, value: Float,
+                                 lo: Float, hi: Float) -> Bool {
+    let ok = lo <= hi && value == value && value >= lo
+        && value <= hi;
+    return testkit_record(suite, name, ok, &"float out of range");
+}
+fn testkit_assert_sorted_ints(suite: &mut TestkitSuite,
+                              name: &String,
+                              xs: &List<Int>) -> Bool {
+    var ok = true;
+    var i = 1;
+    while i < xs.len() {
+        if xs[i] < xs[i - 1] {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return testkit_record(suite, name, ok,
+                          &("len " + to_string(xs.len())));
+}
+fn testkit_assert_unique_ints(suite: &mut TestkitSuite,
+                              name: &String,
+                              xs: &List<Int>) -> Bool {
+    var ok = true;
+    var i = 0;
+    while i < xs.len() {
+        var j = i + 1;
+        while j < xs.len() {
+            if xs[i] == xs[j] {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return testkit_record(suite, name, ok,
+                          &("len " + to_string(xs.len())));
+}
+// Snapshot equality with the first differing byte in the detail,
+// so a long expected string does not have to be eyeballed whole.
+fn testkit_assert_snapshot(suite: &mut TestkitSuite, name: &String,
+                           got: &String, want: &String) -> Bool {
+    var first_diff = 0 - 1;
+    var i = 0;
+    while first_diff < 0 && i < got.len() && i < want.len() {
+        if got.byte_at(i) != want.byte_at(i) {
+            first_diff = i;
+        }
+        i = i + 1;
+    }
+    if first_diff < 0 && got.len() != want.len() {
+        if got.len() < want.len() {
+            first_diff = got.len();
+        } else {
+            first_diff = want.len();
+        }
+    }
+    return testkit_record(suite, name, got == want,
+        &("len got " + to_string(got.len()) + " want "
+          + to_string(want.len()) + " first_diff_byte "
+          + to_string(first_diff)));
+}
+// Deterministic property check over generated strings, the
+// string analogue of testkit_for_all_int. count <= 0, len < 0 or
+// an empty alphabet is a failure, not a pass.
+fn testkit_for_all_string(suite: &mut TestkitSuite, name: &String,
+                          count: Int, len: Int,
+                          alphabet: &String,
+                          predicate: fn(&String) -> Bool) -> Bool {
+    if count <= 0 || len < 0 || alphabet.len() == 0 {
+        return testkit_record(suite, name, false,
+                              &"no cases generated");
+    }
+    var i = 0;
+    while i < count {
+        let value = testkit_rng_string(&mut suite.rng, len, alphabet);
+        if !predicate(&value) {
+            return testkit_record(
+                suite, name, false,
+                &("counterexample \"" + value + "\" at case "
+                  + to_string(i) + " seed "
+                  + to_string(suite.rng.seed)));
+        }
+        i = i + 1;
+    }
+    return testkit_record(suite, name, true, &"");
+}
+// Shrink a failing integer toward 0: repeatedly try halving
+// (and stepping by one near zero) while the predicate still
+// fails. Returns a smaller failing value, not a proven minimum
+// -- shrinking is a heuristic, stated plainly. When the input
+// does not fail, it is returned unchanged.
+fn testkit_shrink_failing_int(value: Int,
+                              predicate: fn(Int) -> Bool) -> Int {
+    if predicate(value) {
+        return value;
+    }
+    var current = value;
+    var improved = true;
+    while improved {
+        improved = false;
+        let half = current / 2;
+        if half != current && !predicate(half) {
+            current = half;
+            improved = true;
+        } else if current > 0 && !predicate(current - 1) {
+            current = current - 1;
+            improved = true;
+        } else if current < 0 && !predicate(current + 1) {
+            current = current + 1;
+            improved = true;
+        }
+    }
+    return current;
+}
+// Poll a condition until it holds or the timeout passes (for
+// eventually-consistent observations). Returns whether it held;
+// the final check happens even with timeout_ms <= 0.
+fn testkit_eventually(suite: &mut TestkitSuite, name: &String,
+                      timeout_ms: Int,
+                      condition: fn() -> Bool) -> Bool {
+    let deadline = time_ms() + timeout_ms;
+    var ok = condition();
+    while !ok && time_ms() < deadline {
+        sleep_ms(1);
+        ok = condition();
+    }
+    return testkit_record(suite, name, ok,
+        &("timeout_ms " + to_string(timeout_ms)));
+}
+// Time one run of body: (body result, elapsed milliseconds by
+// the wall clock -- coarse, for smoke budgets not benchmarks).
+fn testkit_time_ms(body: fn() -> Int) -> (Int, Int) {
+    let start = time_ms();
+    let value = body();
+    return (value, time_ms() - start);
+}
+// Generate a list of n ints in [lo, hi); n <= 0 gives [].
+fn testkit_rng_int_list(rng: &mut TestkitRng, n: Int, lo: Int,
+                        hi: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < n {
+        out.push(testkit_rng_range(rng, lo, hi));
+        i = i + 1;
+    }
+    return out;
+}
+fn testkit_rng_pick_string(rng: &mut TestkitRng,
+                           xs: &List<String>) -> Option<String> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    let at = testkit_rng_range(rng, 0, xs.len());
+    return Option::Some(xs[at].slice(0, xs[at].len()));
+}
+// Fold another suite's results into this one (counts add,
+// failures/skips carry over prefixed with the source name), for
+// composing sub-suites into one report and one exit code.
+fn testkit_absorb(suite: &mut TestkitSuite,
+                  other: &TestkitSuite) -> Unit {
+    suite.passed = suite.passed + other.passed;
+    suite.failed = suite.failed + other.failed;
+    suite.skipped = suite.skipped + other.skipped;
+    var i = 0;
+    while i < other.failures.len() {
+        suite.failures.push(other.name + ":"
+            + other.failures[i].slice(0, other.failures[i].len()));
+        i = i + 1;
+    }
+    i = 0;
+    while i < other.skips.len() {
+        suite.skips.push(other.name + ":"
+            + other.skips[i].slice(0, other.skips[i].len()));
+        i = i + 1;
+    }
+    i = 0;
+    while i < other.groups.len() {
+        var seen = false;
+        var j = 0;
+        while j < suite.groups.len() {
+            if suite.groups[j] == other.groups[i] {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            suite.groups.push(other.groups[i].slice(
+                0, other.groups[i].len()));
+        }
+        i = i + 1;
+    }
+}

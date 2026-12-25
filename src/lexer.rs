@@ -54,6 +54,7 @@ pub enum Tok {
     DotDotEq,
     Question,
     Pipe,
+    PipeGt,
     Caret,
     Tilde,
     Shl,
@@ -144,6 +145,7 @@ impl Tok {
             Tok::DotDotEq => "..=",
             Tok::Question => "?",
             Tok::Pipe => "|",
+            Tok::PipeGt => "|>",
             Tok::Caret => "^",
             Tok::Tilde => "~",
             Tok::Shl => "<<",
@@ -423,24 +425,42 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
         if c.is_ascii_digit() {
             let mut s = String::new();
             let mut is_float = false;
-            if c == '0' && i + 1 < chars.len() && (chars[i + 1] == 'x' || chars[i + 1] == 'b') {
-                let radix = if chars[i + 1] == 'x' { 16 } else { 2 };
+            if c == '0' && i + 1 < chars.len() && matches!(chars[i + 1], 'x' | 'b' | 'o') {
+                let (radix, kind, prefix) = match chars[i + 1] {
+                    'x' => (16, "hexadecimal", "0x"),
+                    'b' => (2, "binary", "0b"),
+                    _ => (8, "octal", "0o"),
+                };
                 adv!();
                 adv!();
                 while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                     s.push(adv!());
                 }
                 let cleaned: String = s.chars().filter(|&ch| ch != '_').collect();
-                match i64::from_str_radix(&cleaned, radix) {
-                    Ok(n) => out.push(Token {
-                        tok: Tok::Int(n),
-                        span,
-                    }),
-                    Err(_) => errors.push(Diagnostic::new(
+                if cleaned.is_empty() {
+                    errors.push(Diagnostic::new(
                         span,
                         "E001",
-                        format!("invalid integer literal `{s}`"),
-                    )),
+                        format!("{kind} literal `{prefix}` has no digits"),
+                    ));
+                } else if let Some(bad) = cleaned.chars().find(|ch| !ch.is_digit(radix)) {
+                    errors.push(Diagnostic::new(
+                        span,
+                        "E001",
+                        format!("invalid digit `{bad}` in {kind} literal `{prefix}{s}`"),
+                    ));
+                } else {
+                    match i64::from_str_radix(&cleaned, radix) {
+                        Ok(n) => out.push(Token {
+                            tok: Tok::Int(n),
+                            span,
+                        }),
+                        Err(_) => errors.push(Diagnostic::new(
+                            span,
+                            "E001",
+                            format!("{kind} literal `{prefix}{s}` is out of range for Int"),
+                        )),
+                    }
                 }
                 continue;
             }
@@ -457,6 +477,24 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 s.push(adv!());
                 while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
                     s.push(adv!());
+                }
+            }
+            // exponent: 1e3, 1.5e-2, 2E+6 (only when digits follow,
+            // so `1 else` and a variable named `e2` stay separate)
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                let mut j = i + 1;
+                if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j].is_ascii_digit() {
+                    is_float = true;
+                    s.push(adv!()); // e/E
+                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                        s.push(adv!());
+                    }
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        s.push(adv!());
+                    }
                 }
             }
             let cleaned: String = s.chars().filter(|&ch| ch != '_').collect();
@@ -562,6 +600,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             ">=" => Some(Tok::Ge),
             "&&" => Some(Tok::AmpAmp),
             "||" => Some(Tok::PipePipe),
+            "|>" => Some(Tok::PipeGt),
             "<<" => Some(Tok::Shl),
             ">>" => Some(Tok::Shr),
             "+=" => Some(Tok::PlusEq),
@@ -662,6 +701,32 @@ mod tests {
     fn invalid_char_is_e001() {
         let err = lex("let x = 1 $ 2;").unwrap_err();
         assert_eq!(err[0].code, "E001");
+    }
+
+    #[test]
+    fn octal_exponent_and_pipeline_literals() {
+        let toks = lex("0o777 0o17 1e3 1.5e-2 2E+6 x |> f").unwrap();
+        assert_eq!(toks[0].tok, Tok::Int(511));
+        assert_eq!(toks[1].tok, Tok::Int(15));
+        assert_eq!(toks[2].tok, Tok::Float(1000.0));
+        assert_eq!(toks[3].tok, Tok::Float(0.015));
+        assert_eq!(toks[4].tok, Tok::Float(2_000_000.0));
+        assert!(toks.iter().any(|t| t.tok == Tok::PipeGt));
+        // `1 else` must not swallow the keyword as an exponent
+        let toks = lex("1 else").unwrap();
+        assert_eq!(toks[0].tok, Tok::Int(1));
+        assert_eq!(toks[1].tok, Tok::Else);
+    }
+
+    #[test]
+    fn invalid_radix_digits_are_e001() {
+        for src in ["0o8", "0b2", "0xG", "0o", "0b"] {
+            let err = lex(src).unwrap_err();
+            assert_eq!(err[0].code, "E001", "{src}");
+        }
+        assert!(lex("0o8").unwrap_err()[0]
+            .message
+            .contains("invalid digit `8` in octal"));
     }
 
     #[test]

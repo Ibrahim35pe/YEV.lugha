@@ -985,3 +985,87 @@ fn server_serve(srv: &Server, port: Int) -> Bool {
     }
     return true;
 }
+
+// ---- deepen_pkg: redirect, cookie, ETag/conditional, CORS ----
+// 302 (or given 3xx) redirect with Location. Non-3xx is coerced
+// to 302 so a redirect can never masquerade as success.
+fn server_redirect(status: Int, location: &String) -> ServerResponse {
+    var code = status;
+    if code < 300 || code > 399 { code = 302; }
+    var resp = server_text(code, &"redirect");
+    resp.extra_headers.push("Location: "
+        + location.slice(0, location.len()));
+    return resp;
+}
+// Attach a Set-Cookie header. max_age_s < 0 omits Max-Age;
+// http_only / secure / same_site ("Lax"/"Strict"/"None"/"") are
+// emitted verbatim-validated: unknown SameSite values are dropped.
+fn server_set_cookie(resp: ServerResponse, name: &String,
+                     value: &String, max_age_s: Int,
+                     http_only: Bool, secure: Bool,
+                     same_site: &String) -> ServerResponse {
+    var out = resp;
+    var cookie = name.slice(0, name.len()) + "="
+        + value.slice(0, value.len()) + "; Path=/";
+    if max_age_s >= 0 {
+        cookie += "; Max-Age=" + to_string(max_age_s);
+    }
+    if http_only { cookie += "; HttpOnly"; }
+    if secure { cookie += "; Secure"; }
+    if same_site == &"Lax" || same_site == &"Strict"
+        || same_site == &"None" {
+        cookie += "; SameSite=" + same_site.slice(0, same_site.len());
+    }
+    out.extra_headers.push("Set-Cookie: " + cookie);
+    return out;
+}
+// Strong ETag: quoted FNV-1a-32 hex of the body bytes plus
+// length, so equal bodies give equal tags and edits change it.
+// (Cache validation only -- not a security hash.)
+fn server_etag(body: &String) -> String {
+    // FNV-1a 32-bit with explicit mod 2^32 (YEV traps overflow).
+    var h = 2166136261;
+    var i = 0;
+    while i < body.len() {
+        h = ((h ^ body.byte_at(i)) * 16777619) % 4294967296;
+        i = i + 1;
+    }
+    let hex = "0123456789abcdef";
+    var tag = "\"";
+    var shift = 28;
+    while shift >= 0 {
+        let nib = (h >> shift) & 15;
+        tag += hex.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    tag += "-" + to_string(body.len()) + "\"";
+    return tag;
+}
+// Conditional GET helper: if the request's If-None-Match matches
+// the body's ETag, returns a 304 with empty body; otherwise the
+// 200 response carrying the ETag header.
+fn server_conditional(req: &ServerRequest,
+                      body: &String) -> ServerResponse {
+    let tag = server_etag(body);
+    let inm = server_header(req, &"If-None-Match");
+    if &inm == &tag || &inm == &"*" {
+        var resp = server_text(304, &"");
+        resp.extra_headers.push("ETag: " + tag);
+        return resp;
+    }
+    var resp = server_ok(body);
+    resp.extra_headers.push("ETag: " + tag);
+    return resp;
+}
+// CORS preflight/actual headers for an explicit origin allowlist
+// entry. "*" is emitted only when the caller passes it.
+fn server_cors(resp: ServerResponse, origin: &String,
+               methods: &String) -> ServerResponse {
+    var out = resp;
+    out.extra_headers.push("Access-Control-Allow-Origin: "
+        + origin.slice(0, origin.len()));
+    out.extra_headers.push("Access-Control-Allow-Methods: "
+        + methods.slice(0, methods.len()));
+    out.extra_headers.push("Vary: Origin");
+    return out;
+}

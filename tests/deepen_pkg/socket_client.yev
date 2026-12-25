@@ -1,0 +1,23 @@
+// deepen_pkg real-socket client: one HTTP round-trip to a
+// Python TCP server on 127.0.0.1:18948 (run_all.py), using
+// http_build_client_request + http_client_roundtrip +
+// http_url_encode. Prints the raw response; exit 0 only when
+// the response carries the expected marker.
+import "../../std/http.yev";
+import "../../std/db.yev";
+
+fn main() -> Int {
+    let target = "/search?q=" + http_url_encode(&"yev lang&co");
+    let request = http_build_client_request(
+        &"GET", &"127.0.0.1", &target, &"");
+    let response = http_client_roundtrip(&"127.0.0.1", 18948,
+                                         &request);
+    println(response);
+    if db_contains(&response, &"200") 
+        && db_contains(&response, &"pong-deepened") {
+        println("CLIENT OK");
+        return 0;
+    }
+    println("CLIENT FAIL");
+    return 1;
+}

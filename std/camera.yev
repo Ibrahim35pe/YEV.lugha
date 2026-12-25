@@ -675,3 +675,103 @@ fn cam_preview_crop(sensor_w: Int, sensor_h: Int, view_w: Int,
         h: crop_h
     };
 }
+
+// ---- deepen_pkg: exposure value, field of view, hyperfocal ----
+// log2 via repeated squaring-free approximation: uses the
+// identity through natural log series on the mantissa. Inputs
+// here are camera quantities (small positive), accuracy ~1e-4.
+fn cam_log2(x: Float) -> Float {
+    if x <= 0.0 { return 0.0 - 1000.0; }
+    var m = x;
+    var e = 0;
+    while m >= 2.0 { m = m / 2.0; e = e + 1; }
+    while m < 1.0 { m = m * 2.0; e = e - 1; }
+    // ln(m) for m in [1,2) via atanh series.
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    var term = y;
+    var sum: Float = 0.0;
+    var n = 1;
+    while n <= 15 {
+        sum = sum + term / toFloat(n);
+        term = term * y2;
+        n = n + 2;
+    }
+    let ln_m = 2.0 * sum;
+    return toFloat(e) + ln_m / 0.6931471805599453;
+}
+fn cam_atan(x: Float) -> Float {
+    // atan via argument reduction + Taylor; |x| here <= ~4.
+    var sign: Float = 1.0;
+    var v = x;
+    if v < 0.0 { sign = 0.0 - 1.0; v = 0.0 - v; }
+    var add: Float = 0.0;
+    if v > 1.0 {
+        add = 1.5707963267948966;
+        v = 0.0 - 1.0 / v;
+        // atan(x) = pi/2 + atan(-1/x) for x>0
+        var term = v;
+        var sum: Float = 0.0;
+        var n = 1;
+        while n <= 21 {
+            if (n / 2) % 2 == 0 {
+                sum = sum + term / toFloat(n);
+            } else {
+                sum = sum - term / toFloat(n);
+            }
+            term = term * v * v;
+            n = n + 2;
+        }
+        return sign * (add + sum);
+    }
+    var term2 = v;
+    var sum2: Float = 0.0;
+    var m = 1;
+    while m <= 31 {
+        if (m / 2) % 2 == 0 {
+            sum2 = sum2 + term2 / toFloat(m);
+        } else {
+            sum2 = sum2 - term2 / toFloat(m);
+        }
+        term2 = term2 * v * v;
+        m = m + 2;
+    }
+    return sign * sum2;
+}
+// Exposure value at ISO 100 in milli-EV: EV = log2(N^2 / t),
+// N = f-number (x100, e.g. 280 = f/2.8), t = shutter seconds
+// as denominator (250 = 1/250s). -1000000 on bad input.
+fn cam_ev100_milli(f_number_x100: Int, shutter_den: Int) -> Int {
+    if f_number_x100 <= 0 || shutter_den <= 0 {
+        return 0 - 1000000;
+    }
+    let n = toFloat(f_number_x100) / 100.0;
+    let ev = cam_log2(n * n * toFloat(shutter_den));
+    if ev >= 0.0 { return toInt(ev * 1000.0 + 0.5); }
+    return toInt(ev * 1000.0 - 0.5);
+}
+// Horizontal field of view in milli-degrees for a focal length
+// and sensor width (both mm x10): 2*atan(w / (2f)).
+fn cam_fov_milli_deg(focal_mm_x10: Int,
+                      sensor_width_mm_x10: Int) -> Int {
+    if focal_mm_x10 <= 0 || sensor_width_mm_x10 <= 0 {
+        return 0 - 1;
+    }
+    let ratio = toFloat(sensor_width_mm_x10)
+        / (2.0 * toFloat(focal_mm_x10));
+    let deg = 2.0 * cam_atan(ratio) * 57.29577951308232;
+    return toInt(deg * 1000.0 + 0.5);
+}
+// Hyperfocal distance in millimetres: H = f^2/(N*c) + f,
+// f focal mm x10, N f-number x100, c circle of confusion um.
+fn cam_hyperfocal_mm(focal_mm_x10: Int, f_number_x100: Int,
+                      coc_um: Int) -> Int {
+    if focal_mm_x10 <= 0 || f_number_x100 <= 0 || coc_um <= 0 {
+        return 0 - 1;
+    }
+    let f_mm = toFloat(focal_mm_x10) / 10.0;
+    let n = toFloat(f_number_x100) / 100.0;
+    let c_mm = toFloat(coc_um) / 1000.0;
+    let h = f_mm * f_mm / (n * c_mm) + f_mm;
+    return toInt(h + 0.5);
+}

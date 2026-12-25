@@ -700,3 +700,86 @@ fn vid_export_plan(source: &VidConfig, duration_ms: Int,
     plan.estimated_bytes = vid_estimated_bytes(&target, duration_ms);
     return plan;
 }
+
+// ---- deepen_pkg: timecode format/parse, frame math ----
+// "HH:MM:SS.mmm" for a millisecond position; negative -> "".
+fn vid_timecode(ms: Int) -> String {
+    if ms < 0 { return ""; }
+    let h = ms / 3600000;
+    let m = (ms % 3600000) / 60000;
+    let s = (ms % 60000) / 1000;
+    let milli = ms % 1000;
+    return vid_pad2(h) + ":" + vid_pad2(m) + ":" + vid_pad2(s)
+        + "." + vid_pad3(milli);
+}
+fn vid_pad2(v: Int) -> String {
+    if v < 10 { return "0" + to_string(v); }
+    return to_string(v);
+}
+fn vid_pad3(v: Int) -> String {
+    if v < 10 { return "00" + to_string(v); }
+    if v < 100 { return "0" + to_string(v); }
+    return to_string(v);
+}
+// Parse "HH:MM:SS.mmm" (also "MM:SS" / "SS") back to ms;
+// -1 when malformed or a field is out of range.
+fn vid_parse_timecode(tc: &String) -> Int {
+    var fields: List<Int> = [];
+    var cur = 0;
+    var digits = 0;
+    var milli = 0 - 1;
+    var i = 0;
+    while i <= tc.len() {
+        if i == tc.len() || tc.byte_at(i) == 58
+            || tc.byte_at(i) == 46 {
+            if digits == 0 { return 0 - 1; }
+            if i < tc.len() && tc.byte_at(i) == 46 {
+                if milli >= 0 { return 0 - 1; }
+                fields.push(cur);
+                milli = 0;
+            } else if milli >= 0 {
+                if digits > 3 { return 0 - 1; }
+                milli = cur;
+                var scale = digits;
+                while scale < 3 {
+                    milli = milli * 10;
+                    scale = scale + 1;
+                }
+            } else {
+                fields.push(cur);
+            }
+            cur = 0;
+            digits = 0;
+        } else {
+            let b = tc.byte_at(i);
+            if b < 48 || b > 57 { return 0 - 1; }
+            cur = cur * 10 + (b - 48);
+            digits = digits + 1;
+        }
+        i = i + 1;
+    }
+    if fields.len() < 1 || fields.len() > 3 { return 0 - 1; }
+    var h = 0;
+    var m = 0;
+    var s = 0;
+    if fields.len() == 3 {
+        h = fields[0]; m = fields[1]; s = fields[2];
+    } else if fields.len() == 2 {
+        m = fields[0]; s = fields[1];
+    } else {
+        s = fields[0];
+    }
+    if m > 59 || s > 59 { return 0 - 1; }
+    if milli < 0 { milli = 0; }
+    return ((h * 60 + m) * 60 + s) * 1000 + milli;
+}
+// Frame index containing position ms at fps (0-based); -1 bad.
+fn vid_frame_at(ms: Int, fps: Int) -> Int {
+    if ms < 0 || fps <= 0 { return 0 - 1; }
+    return ms * fps / 1000;
+}
+// Start ms of a frame index at fps; -1 bad input.
+fn vid_frame_start_ms(frame: Int, fps: Int) -> Int {
+    if frame < 0 || fps <= 0 { return 0 - 1; }
+    return frame * 1000 / fps;
+}

@@ -137,7 +137,7 @@ fn collect_calls_expr(e: &Expr, out: &mut HashSet<String>) {
         ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
             collect_calls_expr(body, out)
         }
-        ExprKind::Await(inner) => collect_calls_expr(inner, out),
+        ExprKind::Await(inner) | ExprKind::Yield(inner) => collect_calls_expr(inner, out),
         ExprKind::Defer(b) => collect_calls_block(b, out),
         ExprKind::Guard { cond, els } => {
             collect_calls_expr(cond, out);
@@ -257,7 +257,7 @@ fn names_in_expr(e: &Expr, out: &mut HashSet<String>) {
         ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
             names_in_expr(body, out)
         }
-        ExprKind::Await(inner) => names_in_expr(inner, out),
+        ExprKind::Await(inner) | ExprKind::Yield(inner) => names_in_expr(inner, out),
         ExprKind::Defer(b) => names_in_block(b, out),
         ExprKind::Guard { cond, els } => {
             names_in_expr(cond, out);
@@ -305,8 +305,8 @@ fn stmt_span(s: &Stmt) -> crate::diag::Span {
         Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::Return(_, span)
-        | Stmt::Break(span)
-        | Stmt::Continue(span)
+        | Stmt::Break(_, span)
+        | Stmt::Continue(_, span)
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::For { span, .. }
@@ -329,7 +329,7 @@ fn lint_block(b: &Block, warnings: &mut Vec<LintWarning>) {
             break;
         }
         match s {
-            Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_) => terminated = true,
+            Stmt::Return(..) | Stmt::Break(_, _) | Stmt::Continue(_, _) => terminated = true,
             Stmt::Let { name, span, .. } if !name.starts_with('_') => {
                 let mut used = HashSet::new();
                 for rest in &b.stmts[i + 1..] {
@@ -616,6 +616,11 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
     for item in &prog.items {
         match item {
             Item::Fn(f) => {
+                // Synthetic declarations (contract bodies) are an
+                // implementation detail, not public API.
+                if f.name.starts_with('$') {
+                    continue;
+                }
                 out.push_str(&format!(
                     "\n## `{}`\n\n```yev\n{}\n```\n",
                     f.name,
@@ -679,10 +684,26 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                 };
                 out.push_str(&format!("\n## `{head}`\n\n"));
                 for m in &im.methods {
-                    out.push_str(&format!("- `{}`\n", fn_signature(m)));
+                    if let Some(prop) = m.name.strip_prefix("$get$") {
+                        out.push_str(&format!("- `get {prop} -> {}`\n", ty_str(&m.ret)));
+                    } else if let Some(prop) = m.name.strip_prefix("$set$") {
+                        let param = m
+                            .params
+                            .get(1)
+                            .map(|(n, t, _)| format!("{n}: {}", ty_str(t)))
+                            .unwrap_or_default();
+                        out.push_str(&format!("- `set {prop}({param})`\n"));
+                    } else if m.name.starts_with('$') {
+                        continue;
+                    } else {
+                        out.push_str(&format!("- `{}`\n", fn_signature(m)));
+                    }
                 }
             }
             Item::Const(c) => {
+                if c.name.starts_with('$') {
+                    continue;
+                }
                 out.push_str(&format!("\n## `const {}: {}`\n", c.name, ty_str(&c.ty)));
             }
             Item::TypeAlias(a) => {

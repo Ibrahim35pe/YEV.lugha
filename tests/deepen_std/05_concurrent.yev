@@ -1,0 +1,221 @@
+// Deepened std tests: concurrent. Real spawned tasks throughout;
+// stream buffers are sized so producers always finish (a blocked
+// producer task keeps the process alive after main -- see
+// std/concurrent.yev stream_take caveat).
+import "../../std/concurrent.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    // atomic extras
+    let a = atomic_int_new(10);
+    check_int(&mut c, &"atomic swap prev", atomic_int_swap(a, 20), 10);
+    check_int(&mut c, &"atomic swap value", atomic_int_load(a), 20);
+    check_int(&mut c, &"fetch_max prev", atomic_int_fetch_max(a, 15), 20);
+    check_int(&mut c, &"fetch_max keeps", atomic_int_load(a), 20);
+    check_int(&mut c, &"fetch_max raises", atomic_int_fetch_max(a, 30), 20);
+    check_int(&mut c, &"fetch_min lowers", atomic_int_fetch_min(a, 5), 30);
+    check_int(&mut c, &"fetch_min value", atomic_int_load(a), 5);
+    let b = atomic_bool_new(false);
+    check(&mut c, &"bool cas prev", !atomic_bool_compare_exchange(b, false, true));
+    check(&mut c, &"bool cas value", atomic_bool_load(b));
+    check(&mut c, &"bool cas mismatch prev", atomic_bool_compare_exchange(b, false, false));
+    check(&mut c, &"bool cas mismatch keeps", atomic_bool_load(b));
+
+    // fetch_max under contention: final value is the global max
+    let shared_max = atomic_int_new(0);
+    var gmax: TaskGroup<Int> = task_group_new();
+    var i = 0;
+    while i < 8 {
+        let candidate = (i + 1) * 100;
+        task_group_add(&mut gmax, spawn(|| -> Int {
+            atomic_int_fetch_max(shared_max, candidate);
+            return candidate;
+        }));
+        i = i + 1;
+    }
+    task_group_join(gmax);
+    check_int(&mut c, &"fetch_max contention", atomic_int_load(shared_max), 800);
+
+    // Once: exactly one winner among 8 racers
+    let once = once_new();
+    let hits = atomic_int_new(0);
+    var gonce: TaskGroup<Int> = task_group_new();
+    i = 0;
+    while i < 8 {
+        task_group_add(&mut gonce, spawn(|| -> Int {
+            if once_run(once, || -> Int {
+                atomic_int_fetch_add(hits, 1);
+                return 1;
+            }) {
+                return 1;
+            }
+            return 0;
+        }));
+        i = i + 1;
+    }
+    let once_results = task_group_join(gonce);
+    var winners = 0;
+    i = 0;
+    while i < once_results.len() {
+        winners = winners + once_results[i];
+        i = i + 1;
+    }
+    check_int(&mut c, &"once one winner", winners, 1);
+    check_int(&mut c, &"once body ran once", atomic_int_load(hits), 1);
+    check(&mut c, &"once done", once_is_done(once));
+    check(&mut c, &"once rerun refused", !once_run(once, || -> Int { return 1; }));
+
+    // RwLock: readers together, writer excludes, misuse reported
+    let lock = rwlock_new();
+    rwlock_read_acquire(lock);
+    rwlock_read_acquire(lock);
+    check_int(&mut c, &"rwlock two readers", rwlock_reader_count(lock), 2);
+    check(&mut c, &"rwlock read release", rwlock_read_release(lock));
+    check(&mut c, &"rwlock read release 2", rwlock_read_release(lock));
+    check(&mut c, &"rwlock over-release refused", !rwlock_read_release(lock));
+    rwlock_write_acquire(lock);
+    check(&mut c, &"rwlock write release", rwlock_write_release(lock));
+    check(&mut c, &"rwlock write over-release", !rwlock_write_release(lock));
+    // Concurrent readers + writer serialising a counter: the
+    // writer increments under write lock, readers only observe
+    // values the writer actually wrote (multiples of 1, monotonic
+    // final value exact).
+    let rw_counter = atomic_int_new(0);
+    var grw: TaskGroup<Int> = task_group_new();
+    i = 0;
+    while i < 4 {
+        task_group_add(&mut grw, spawn(|| -> Int {
+            var k = 0;
+            while k < 100 {
+                rwlock_write_acquire(lock);
+                atomic_int_fetch_add(rw_counter, 1);
+                rwlock_write_release(lock);
+                k = k + 1;
+            }
+            return k;
+        }));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        task_group_add(&mut grw, spawn(|| -> Int {
+            var k = 0;
+            var last = 0;
+            var monotonic = true;
+            while k < 100 {
+                rwlock_read_acquire(lock);
+                let seen = atomic_int_load(rw_counter);
+                rwlock_read_release(lock);
+                if seen < last { monotonic = false; }
+                last = seen;
+                k = k + 1;
+            }
+            if monotonic { return 1; }
+            return 0;
+        }));
+        i = i + 1;
+    }
+    let rw_results = task_group_join(grw);
+    check_int(&mut c, &"rwlock writer total", atomic_int_load(rw_counter), 400);
+    var readers_ok = true;
+    i = 4;
+    while i < rw_results.len() {
+        if rw_results[i] != 1 { readers_ok = false; }
+        i = i + 1;
+    }
+    check(&mut c, &"rwlock readers monotonic", readers_ok);
+
+    // CountdownLatch
+    let latch = latch_new(3);
+    check_int(&mut c, &"latch remaining", latch_remaining(latch), 3);
+    check(&mut c, &"latch not open", !latch_is_open(latch));
+    var glatch: TaskGroup<Int> = task_group_new();
+    i = 0;
+    while i < 3 {
+        task_group_add(&mut glatch, spawn(|| -> Int {
+            sleep_ms(10);
+            if latch_count_down(latch) { return 1; }
+            return 0;
+        }));
+        i = i + 1;
+    }
+    latch_wait(latch);
+    check(&mut c, &"latch opened", latch_is_open(latch));
+    let latch_results = task_group_join(glatch);
+    var latch_winners = 0;
+    i = 0;
+    while i < latch_results.len() {
+        latch_winners = latch_winners + latch_results[i];
+        i = i + 1;
+    }
+    check_int(&mut c, &"latch one final countdown", latch_winners, 1);
+    check(&mut c, &"latch extra countdown refused", !latch_count_down(latch));
+    check(&mut c, &"latch zero open", latch_is_open(latch_new(0)));
+
+    // Barrier: nobody passes until all arrived; reusable
+    let barrier = barrier_new(4);
+    let arrived = atomic_int_new(0);
+    var gbarrier: TaskGroup<Int> = task_group_new();
+    i = 0;
+    while i < 4 {
+        task_group_add(&mut gbarrier, spawn(|| -> Int {
+            atomic_int_fetch_add(arrived, 1);
+            barrier_wait(barrier);
+            let seen_first = atomic_int_load(arrived);
+            barrier_wait(barrier);
+            return seen_first;
+        }));
+        i = i + 1;
+    }
+    let barrier_results = task_group_join(gbarrier);
+    var barrier_ok = true;
+    i = 0;
+    while i < barrier_results.len() {
+        if barrier_results[i] != 4 { barrier_ok = false; }
+        i = i + 1;
+    }
+    check(&mut c, &"barrier all arrived first", barrier_ok);
+    barrier_wait(barrier_new(1));
+    check(&mut c, &"barrier single party noop", true);
+
+    // Stream extras (buffers sized so producers finish)
+    check_int(&mut c, &"stream sum", stream_sum_ints(stream_range(1, 101, 128)), 5050);
+    check_int(&mut c, &"stream take", stream_take(stream_range(0, 10, 16), 3).len(), 3);
+    check_int(&mut c, &"stream take past end", stream_take(stream_range(0, 2, 4), 5).len(), 2);
+    check(&mut c, &"stream any found",
+        stream_any(stream_range(0, 10, 16), |v: &Int| -> Bool { return v == 7; }));
+    check(&mut c, &"stream any missing",
+        !stream_any(stream_range(0, 10, 16), |v: &Int| -> Bool { return v == 99; }));
+    check_int(&mut c, &"stream count", stream_count(stream_range(0, 50, 64)), 50);
+    let zipped = stream_zip_ints(stream_range(0, 3, 4), stream_range(10, 20, 16));
+    check_int(&mut c, &"stream zip len", zipped.len(), 3);
+    let (zx, zy) = zipped[2];
+    check(&mut c, &"stream zip pair", zx == 2 && zy == 12);
+
+    print("concurrent: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

@@ -162,8 +162,10 @@ pub enum Stmt {
         compound: Option<BinOp>,
     },
     Return(Option<Expr>, Span),
-    Break(Span),
-    Continue(Span),
+    /// `break;` / `break label;` (label names an enclosing loop).
+    Break(Option<String>, Span),
+    /// `continue;` / `continue label;`.
+    Continue(Option<String>, Span),
     If {
         cond: Expr,
         then: Block,
@@ -174,6 +176,8 @@ pub enum Stmt {
         cond: Expr,
         body: Block,
         span: Span,
+        /// `label: while ...` / `label: loop ...`
+        label: Option<String>,
     },
     For {
         name: String,
@@ -182,12 +186,14 @@ pub enum Stmt {
         to: Expr,
         inclusive: bool,
         body: Block,
+        label: Option<String>,
     },
     ForEach {
         name: String,
         span: Span,
         iter: Expr,
         body: Block,
+        label: Option<String>,
     },
     LetTuple {
         names: Vec<String>,
@@ -257,6 +263,11 @@ pub enum ExprKind {
         cond: Box<Expr>,
         els: Block,
     },
+    /// `yield expr;` inside a `generator fn`. The parser rewrites
+    /// a generator body into list accumulation before checking, so
+    /// a `Yield` that reaches the checker is always misplaced
+    /// (plain function, closure, or `defer` body) and is E102.
+    Yield(Box<Expr>),
     If(Box<Expr>, Block, Block),
     Match(Box<Expr>, Vec<Arm>),
     Block(Block),

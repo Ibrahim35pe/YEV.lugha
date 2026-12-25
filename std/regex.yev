@@ -926,3 +926,184 @@ fn regex_search_str(pattern: &String,
         },
     };
 }
+
+// ---------- Deepened regex (added wave) ----------
+// All of these inherit the header semantics: leftmost-longest,
+// byte-based, no captures. Empty matches advance by one byte so
+// every loop terminates.
+// Search starting at or after byte offset `start` (clamped into
+// 0..len). Anchors still refer to the whole text: ^ only matches
+// at position 0 even when start > 0.
+fn regex_search_from(re: &Regex, text: &String,
+                     start: Int) -> Option<(Int, Int)> {
+    var pos = start;
+    if pos < 0 {
+        pos = 0;
+    }
+    while pos <= text.len() {
+        let end = regex_simulate_from(re, text, pos);
+        if end >= 0 {
+            return Option::Some((pos, end));
+        }
+        pos = pos + 1;
+    }
+    return Option::None;
+}
+// Match anchored exactly at `pos`: Some(end) or None. pos outside
+// 0..len gives None.
+fn regex_match_at(re: &Regex, text: &String, pos: Int) -> Option<Int> {
+    if pos < 0 || pos > text.len() {
+        return Option::None;
+    }
+    let end = regex_simulate_from(re, text, pos);
+    if end < 0 {
+        return Option::None;
+    }
+    return Option::Some(end);
+}
+fn regex_count_matches(re: &Regex, text: &String) -> Int {
+    return regex_find_all(re, text).len() / 2;
+}
+// The matched substrings themselves, in order.
+fn regex_find_all_strings(re: &Regex, text: &String) -> List<String> {
+    let spans = regex_find_all(re, text);
+    var out: List<String> = [];
+    var i = 0;
+    while i + 1 < spans.len() {
+        out.push(text.slice(spans[i], spans[i + 1]));
+        i = i + 2;
+    }
+    return out;
+}
+// Split text on matches. Adjacent matches produce empty pieces
+// and a match at the very start/end produces a leading/trailing
+// empty piece, like Python re.split. An empty match splits
+// between bytes (and at both ends), also like Python.
+fn regex_split(re: &Regex, text: &String) -> List<String> {
+    let spans = regex_find_all(re, text);
+    var out: List<String> = [];
+    var pos = 0;
+    var i = 0;
+    while i + 1 < spans.len() {
+        let s = spans[i];
+        let e = spans[i + 1];
+        out.push(text.slice(pos, s));
+        if e > s {
+            pos = e;
+        } else {
+            // Empty match: the byte at e belongs to the next
+            // piece, but the scan already advanced past it; keep
+            // pos at e so that byte is included, and let the
+            // next span (which starts after it) cut correctly.
+            pos = e;
+        }
+        i = i + 2;
+    }
+    out.push(text.slice(pos, text.len()));
+    return out;
+}
+// Replace only the first match; $0/$&/$$ in the replacement work
+// as in regex_replace_all. No match returns the text unchanged.
+fn regex_replace_first(re: &Regex, text: &String,
+                       replacement: &String) -> String {
+    let found = regex_search(re, text);
+    var start = 0 - 1;
+    var end = 0 - 1;
+    match found {
+        Some(span) => {
+            let (s, e) = span;
+            start = s;
+            end = e;
+        },
+        None => {}
+    };
+    if start < 0 {
+        return text.slice(0, text.len());
+    }
+    var pieces: List<String> = [];
+    if start > 0 {
+        pieces.push(text.slice(0, start));
+    }
+    var j = 0;
+    while j < replacement.len() {
+        let b = replacement.byte_at(j);
+        if b == 36 && j + 1 < replacement.len() {
+            let n = replacement.byte_at(j + 1);
+            if n == 48 || n == 38 {
+                if end > start {
+                    pieces.push(text.slice(start, end));
+                }
+                j = j + 2;
+            } else if n == 36 {
+                pieces.push("$");
+                j = j + 2;
+            } else {
+                pieces.push(replacement.slice(j, j + 1));
+                j = j + 1;
+            }
+        } else {
+            pieces.push(replacement.slice(j, j + 1));
+            j = j + 1;
+        }
+    }
+    if end < text.len() {
+        pieces.push(text.slice(end, text.len()));
+    }
+    var cur: List<String> = pieces;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var k = 0;
+        while k < cur.len() {
+            if k + 1 < cur.len() {
+                next.push(&cur[k] + &cur[k + 1]);
+            } else {
+                next.push(cur[k].slice(0, cur[k].len()));
+            }
+            k = k + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// Escape a literal string for use as a pattern: every byte that
+// is not [A-Za-z0-9_] gets a backslash, like Python re.escape
+// (which escapes ASCII punctuation; escaping other bytes with
+// \<punct> is this engine's literal form, and bytes >= 128 pass
+// through as literal UTF-8 bytes).
+fn regex_escape(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let word = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95;
+        if word || b >= 128 {
+            pieces.push(s.slice(i, i + 1));
+        } else {
+            pieces.push("\\");
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    var cur: List<String> = pieces;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var k = 0;
+        while k < cur.len() {
+            if k + 1 < cur.len() {
+                next.push(&cur[k] + &cur[k + 1]);
+            } else {
+                next.push(cur[k].slice(0, cur[k].len()));
+            }
+            k = k + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}

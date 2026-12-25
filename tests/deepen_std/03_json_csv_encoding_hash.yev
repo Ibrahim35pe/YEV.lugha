@@ -1,0 +1,273 @@
+// Deepened std tests: json + csv + encoding + hash.
+// Reference values: RFC 7396/6901/4648 examples, Python
+// json/base64/hashlib/hmac/zlib outputs (see run_deepen_std.py).
+import "../../std/json.yev";
+import "../../std/csv.yev";
+import "../../std/encoding.yev";
+import "../../std/hash.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+fn parse(s: &String) -> Json {
+    return match json_parse(s) { Ok(v) => v, Err(e) => json_null() };
+}
+fn opt_str(o: Option<String>) -> String {
+    return match o { Some(v) => v, None => "<none>" };
+}
+fn pointer_text(doc: &Json, pointer: &String) -> String {
+    return match json_pointer_get(doc, pointer) {
+        Some(v) => json_stringify(&v),
+        None => "<none>"
+    };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    // ---- json ----
+    check(&mut c, &"deep equal key order", json_deep_equal(
+        &parse(&"{\"a\":1,\"b\":[2,3]}"), &parse(&"{\"b\":[2,3],\"a\":1}")));
+    check(&mut c, &"deep equal array order matters", !json_deep_equal(
+        &parse(&"[1,2]"), &parse(&"[2,1]")));
+    check(&mut c, &"deep equal type matters", !json_deep_equal(
+        &parse(&"1"), &parse(&"\"1\"")));
+    var obj = parse(&"{\"a\":1,\"b\":2}");
+    check(&mut c, &"object remove", json_object_remove(&mut obj, &"a"));
+    check_str(&mut c, &"object after remove", json_stringify(&obj), &"{\"b\":2}");
+    check(&mut c, &"object remove missing", !json_object_remove(&mut obj, &"zz"));
+    var arr = parse(&"[1,2,3]");
+    let removed = match json_array_remove(&mut arr, 1) {
+        Some(v) => json_stringify(&v), None => "<none>"
+    };
+    check_str(&mut c, &"array remove value", removed, &"2");
+    check_str(&mut c, &"array after remove", json_stringify(&arr), &"[1,3]");
+    check(&mut c, &"array insert", json_array_insert(&mut arr, 1, json_number(9.0)));
+    check_str(&mut c, &"array after insert", json_stringify(&arr), &"[1,9,3]");
+    check(&mut c, &"array insert append", json_array_insert(&mut arr, 3, json_number(4.0)));
+    check(&mut c, &"array insert oob", !json_array_insert(&mut arr, 99, json_number(4.0)));
+    // RFC 7396 appendix examples
+    check_str(&mut c, &"merge patch 1", json_canonical(&json_merge_patch(
+        &parse(&"{\"a\":\"b\"}"), &parse(&"{\"a\":\"c\"}"))), &"{\"a\":\"c\"}");
+    check_str(&mut c, &"merge patch delete", json_canonical(&json_merge_patch(
+        &parse(&"{\"a\":\"b\",\"b\":\"c\"}"), &parse(&"{\"a\":null}"))), &"{\"b\":\"c\"}");
+    check_str(&mut c, &"merge patch nested", json_canonical(&json_merge_patch(
+        &parse(&"{\"a\":\"b\",\"c\":{\"d\":\"e\",\"f\":\"g\"}}"),
+        &parse(&"{\"a\":\"z\",\"c\":{\"f\":null}}"))),
+        &"{\"a\":\"z\",\"c\":{\"d\":\"e\"}}");
+    check_str(&mut c, &"merge patch replace array", json_canonical(&json_merge_patch(
+        &parse(&"{\"a\":[1,2]}"), &parse(&"{\"a\":[3]}"))), &"{\"a\":[3]}");
+    check_str(&mut c, &"merge patch scalar patch", json_canonical(&json_merge_patch(
+        &parse(&"{\"a\":\"b\"}"), &parse(&"\"z\""))), &"\"z\"");
+    check_str(&mut c, &"merge patch null patch", json_canonical(&json_merge_patch(
+        &parse(&"{\"a\":\"b\"}"), &parse(&"null"))), &"null");
+    check_str(&mut c, &"merge patch into scalar", json_canonical(&json_merge_patch(
+        &parse(&"\"a\""), &parse(&"{\"b\":\"c\"}"))), &"{\"b\":\"c\"}");
+    // RFC 6901 examples
+    let doc = parse(&"{\"foo\":[\"bar\",\"baz\"],\"\":0,\"a/b\":1,\"m~n\":2}");
+    check_str(&mut c, &"pointer whole", pointer_text(&doc, &""),
+        &"{\"foo\":[\"bar\",\"baz\"],\"\":0,\"a/b\":1,\"m~n\":2}");
+    check_str(&mut c, &"pointer array", pointer_text(&doc, &"/foo/0"), &"\"bar\"");
+    check_str(&mut c, &"pointer empty key", pointer_text(&doc, &"/"), &"0");
+    check_str(&mut c, &"pointer slash escape", pointer_text(&doc, &"/a~1b"), &"1");
+    check_str(&mut c, &"pointer tilde escape", pointer_text(&doc, &"/m~0n"), &"2");
+    check_str(&mut c, &"pointer missing", pointer_text(&doc, &"/nope"), &"<none>");
+    check_str(&mut c, &"pointer dash", pointer_text(&doc, &"/foo/-"), &"<none>");
+    check_str(&mut c, &"pointer leading zero", pointer_text(&doc, &"/foo/01"), &"<none>");
+    check_str(&mut c, &"pointer bad escape", pointer_text(&doc, &"/m~2n"), &"<none>");
+    check_str(&mut c, &"pointer no slash", pointer_text(&doc, &"foo"), &"<none>");
+    check_str(&mut c, &"pointer into scalar", pointer_text(&doc, &"/foo/0/x"), &"<none>");
+    check_int(&mut c, &"depth scalar", json_depth(&parse(&"1")), 0);
+    check_int(&mut c, &"depth empty array", json_depth(&parse(&"[]")), 1);
+    check_int(&mut c, &"depth nested", json_depth(&parse(&"[[[]]]")), 3);
+    check_int(&mut c, &"node count", json_node_count(&parse(&"{\"a\":[1,2]}")), 4);
+    check_str(&mut c, &"canonical sorts", json_canonical(
+        &parse(&"{\"b\":1,\"a\":{\"d\":4,\"c\":3}}")),
+        &"{\"a\":{\"c\":3,\"d\":4},\"b\":1}");
+    check_str(&mut c, &"pretty", json_pretty(&parse(&"{\"a\":[1,2],\"b\":{}}"), 2),
+        &"{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}");
+    check_str(&mut c, &"pretty scalar", json_pretty(&parse(&"1"), 2), &"1");
+    let ints_json = json_from_int_list(&[1, 2, 3]);
+    check_str(&mut c, &"from int list", json_stringify(&ints_json), &"[1,2,3]");
+    check_int(&mut c, &"to int list", match json_to_int_list(&ints_json) {
+        Some(v) => v.len(), None => 0 - 1
+    }, 3);
+    check_int(&mut c, &"to int list fractional", match json_to_int_list(&parse(&"[1.5]")) {
+        Some(v) => v.len(), None => 0 - 1
+    }, 0 - 1);
+    check_int(&mut c, &"to int list string", match json_to_int_list(&parse(&"[\"1\"]")) {
+        Some(v) => v.len(), None => 0 - 1
+    }, 0 - 1);
+
+    // ---- csv ----
+    match csv_parse_delimited(&"a\t\"b\tc\"\td\n", 9) {
+        Ok(rows) => {
+            check_int(&mut c, &"tsv fields", rows[0].len(), 3);
+            check_str(&mut c, &"tsv quoted", rows[0][1].slice(0, rows[0][1].len()), &"b\tc");
+        },
+        Err(e) => { check(&mut c, &"tsv parse", false); }
+    };
+    match csv_parse_delimited(&"a,b", 34) {
+        Ok(rows) => { check(&mut c, &"bad delimiter rejected", false); },
+        Err(e) => { check(&mut c, &"bad delimiter rejected", true); }
+    };
+    var tsv_rows: List<List<String> > = [["a", "b\tc"], ["d", "e"]];
+    check_str(&mut c, &"format tsv",
+        match csv_format_delimited(&tsv_rows, 9) { Ok(v) => v, Err(e) => e },
+        &"a\t\"b\tc\"\nd\te\n");
+    var plain_rows: List<List<String> > = [["a", "b"], ["c,d", "e\"f"]];
+    check_str(&mut c, &"format quoted",
+        match csv_format_quoted(&plain_rows) { Ok(v) => v, Err(e) => e },
+        &"\"a\",\"b\"\n\"c,d\",\"e\"\"f\"\n");
+    check(&mut c, &"rectangular", csv_is_rectangular(&plain_rows));
+    var ragged: List<List<String> > = [["a", "b"], ["c"]];
+    check(&mut c, &"not rectangular", !csv_is_rectangular(&ragged));
+    match csv_parse_table(&"name,age\n\"a,b\",3\nc,4\n") {
+        Ok(t) => {
+            check_str(&mut c, &"table get", opt_str(csv_table_get(&t, 0, &"name")), &"a,b");
+            check_str(&mut c, &"table get missing col", opt_str(csv_table_get(&t, 0, &"zz")), &"<none>");
+            check_str(&mut c, &"table get oob row", opt_str(csv_table_get(&t, 9, &"name")), &"<none>");
+            let ages: List<String> = match csv_table_column(&t, &"age") {
+                Some(v) => v, None => []
+            };
+            check_int(&mut c, &"table column len", ages.len(), 2);
+            check_str(&mut c, &"table column value", ages[1].slice(0, ages[1].len()), &"4");
+            check_str(&mut c, &"table round trip",
+                match csv_format_table(&t) { Ok(v) => v, Err(e) => e },
+                &"name,age\n\"a,b\",3\nc,4\n");
+        },
+        Err(e) => { check(&mut c, &"table parse", false); }
+    };
+    match csv_parse_table(&"a,a\n1,2\n") {
+        Ok(t) => { check(&mut c, &"table dup header", false); },
+        Err(e) => { check(&mut c, &"table dup header", true); }
+    };
+    match csv_parse_table(&"a,b\n1\n") {
+        Ok(t) => { check(&mut c, &"table ragged", false); },
+        Err(e) => { check(&mut c, &"table ragged", true); }
+    };
+    match csv_parse_table(&"") {
+        Ok(t) => { check(&mut c, &"table empty", false); },
+        Err(e) => { check(&mut c, &"table empty", true); }
+    };
+    match csv_parse_table(&"a,,c\n1,2,3\n") {
+        Ok(t) => { check(&mut c, &"table empty header", false); },
+        Err(e) => { check(&mut c, &"table empty header", true); }
+    };
+
+    // ---- encoding ----
+    let raw = byte_string(251) + byte_string(255);
+    check_str(&mut c, &"b64url encode", base64_url_encode(&raw), &"-_8=");
+    check_str(&mut c, &"b64url decode", opt_str(base64_url_decode(&"-_8=")), &raw);
+    check_str(&mut c, &"b64url rejects standard", opt_str(base64_url_decode(&"+/8=")), &"<none>");
+    check_str(&mut c, &"b64 no pad encode", base64_encode_no_pad(&"f"), &"Zg");
+    check_str(&mut c, &"b64 no pad decode", opt_str(base64_decode_no_pad(&"Zg")), &"f");
+    check_str(&mut c, &"b64 no pad rejects pad", opt_str(base64_decode_no_pad(&"Zg==")), &"<none>");
+    check_str(&mut c, &"b64 no pad bad len", opt_str(base64_decode_no_pad(&"Z")), &"<none>");
+    check_str(&mut c, &"b64 no pad noncanonical", opt_str(base64_decode_no_pad(&"Zh")), &"<none>");
+    check_str(&mut c, &"b64url no pad", base64_url_encode_no_pad(&raw), &"-_8");
+    check_str(&mut c, &"b64url no pad decode", opt_str(base64_url_decode_no_pad(&"-_8")), &raw);
+    // RFC 4648 base32 test vectors
+    check_str(&mut c, &"b32 empty", base32_encode(&""), &"");
+    check_str(&mut c, &"b32 f", base32_encode(&"f"), &"MY======");
+    check_str(&mut c, &"b32 fo", base32_encode(&"fo"), &"MZXQ====");
+    check_str(&mut c, &"b32 foo", base32_encode(&"foo"), &"MZXW6===");
+    check_str(&mut c, &"b32 foob", base32_encode(&"foob"), &"MZXW6YQ=");
+    check_str(&mut c, &"b32 fooba", base32_encode(&"fooba"), &"MZXW6YTB");
+    check_str(&mut c, &"b32 foobar", base32_encode(&"foobar"), &"MZXW6YTBOI======");
+    check_str(&mut c, &"b32 decode", opt_str(base32_decode(&"MZXW6YTBOI======")), &"foobar");
+    check_str(&mut c, &"b32 decode noncanonical", opt_str(base32_decode(&"MZ======")), &"<none>");
+    check_str(&mut c, &"b32 decode lowercase", opt_str(base32_decode(&"my======")), &"<none>");
+    check_str(&mut c, &"b32 decode bad padding", opt_str(base32_decode(&"MY=====")), &"<none>");
+    check_str(&mut c, &"b32 decode bad pad count", opt_str(base32_decode(&"MZXW6Y==")), &"<none>");
+    // utf8 strictness
+    check(&mut c, &"utf8 valid", utf8_is_valid(&"héllo"));
+    check(&mut c, &"utf8 empty valid", utf8_is_valid(&""));
+    check(&mut c, &"utf8 overlong", !utf8_is_valid(&(byte_string(192) + byte_string(128))));
+    check(&mut c, &"utf8 surrogate", !utf8_is_valid(&(byte_string(237) + byte_string(160) + byte_string(128))));
+    check(&mut c, &"utf8 too large", !utf8_is_valid(&(byte_string(244) + byte_string(144) + byte_string(128) + byte_string(128))));
+    check(&mut c, &"utf8 truncated", !utf8_is_valid(&(byte_string(226) + byte_string(130))));
+    check(&mut c, &"utf8 stray continuation", !utf8_is_valid(&byte_string(128)));
+    let cps: List<Int> = match utf8_codepoints(&"aé😀") { Some(v) => v, None => [] };
+    check_int(&mut c, &"utf8 codepoints len", cps.len(), 3);
+    check_int(&mut c, &"utf8 codepoint emoji", cps[2], 128512);
+    check_str(&mut c, &"utf8 from codepoints", opt_str(utf8_from_codepoints(&[72, 233, 128512])), &"Hé😀");
+    check_str(&mut c, &"utf8 from surrogate", opt_str(utf8_from_codepoints(&[55296])), &"<none>");
+    check_str(&mut c, &"utf8 from too large", opt_str(utf8_from_codepoints(&[1114112])), &"<none>");
+    check_str(&mut c, &"utf8 from negative", opt_str(utf8_from_codepoints(&[0 - 1])), &"<none>");
+    check_str(&mut c, &"form encode", form_url_encode(&"a b+c~d*e"), &"a+b%2Bc%7Ed*e");
+    check_str(&mut c, &"form decode", opt_str(form_url_decode(&"a+b%2Bc")), &"a b+c");
+    check_str(&mut c, &"form decode bad", opt_str(form_url_decode(&"a%2")), &"<none>");
+    check_str(&mut c, &"rot13", encoding_rot13(&"Hello, World!"), &"Uryyb, Jbeyq!");
+    check_str(&mut c, &"rot13 inverse", encoding_rot13(&encoding_rot13(&"Hello")), &"Hello");
+
+    // ---- hash ----
+    check_str(&mut c, &"sha1 abc", sha1_hex(&"abc"),
+        &"a9993e364706816aba3e25717850c26c9cd0d89d");
+    check_str(&mut c, &"sha1 empty", sha1_hex(&""),
+        &"da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    check_str(&mut c, &"sha1 long", sha1_hex(&"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        &"84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    var hmac_key = "";
+    var ki = 0;
+    while ki < 20 {
+        hmac_key += byte_string(11);
+        ki = ki + 1;
+    }
+    check_str(&mut c, &"hmac rfc4231 case1",
+        hmac_sha256_hex(&hmac_key, &"Hi There"),
+        &"b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    // RFC 4231 case 2: key "Jefe"
+    check_str(&mut c, &"hmac jefe", hmac_sha256_hex(&"Jefe", &"what do ya want for nothing?"),
+        &"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    check_str(&mut c, &"hmac key", hmac_sha256_hex(&"key", &"The quick brown fox jumps over the lazy dog"),
+        &"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+    check_int(&mut c, &"adler32", adler32(&"Wikipedia"), 300286872);
+    check_int(&mut c, &"adler32 empty", adler32(&""), 1);
+    check_str(&mut c, &"fnv64 empty", fnv1a_64_hex(&""), &"cbf29ce484222325");
+    check_str(&mut c, &"fnv64 a", fnv1a_64_hex(&"a"), &"af63dc4c8601ec8c");
+    check_str(&mut c, &"fnv64 foobar", fnv1a_64_hex(&"foobar"), &"85944171f73967e8");
+    check_int(&mut c, &"crc32 bytes", match crc32_bytes(&[49, 50, 51, 52, 53, 54, 55, 56, 57]) {
+        Some(v) => v, None => 0 - 1
+    }, 3421780262);
+    check_int(&mut c, &"crc32 bytes invalid", match crc32_bytes(&[256]) {
+        Some(v) => v, None => 0 - 1
+    }, 0 - 1);
+    check(&mut c, &"constant time equal", hash_constant_time_equal(&"abc", &"abc"));
+    check(&mut c, &"constant time differ", !hash_constant_time_equal(&"abc", &"abd"));
+    check(&mut c, &"constant time length", !hash_constant_time_equal(&"abc", &"abcd"));
+    check(&mut c, &"constant time empty", hash_constant_time_equal(&"", &""));
+    check_str(&mut c, &"digest hex invalid", opt_str(hash_digest_hex(&[256])), &"<none>");
+    check_str(&mut c, &"sha256 bytes", opt_str(match sha256_digest_bytes(&[97, 98, 99]) {
+        Some(d) => hash_digest_hex(&d), None => Option::None
+    }), &"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    print("json_csv_encoding_hash: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

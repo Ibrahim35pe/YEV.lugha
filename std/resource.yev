@@ -432,3 +432,81 @@ fn resource_extract(bundle: &ResourceBundle, name: &String,
         }
     };
 }
+
+// ---- deepen_pkg: bundle diff, merge, per-kind totals ----
+// Names present in `newer` whose sha256 differs from `older`
+// (changed), names only in newer (added) and only in older
+// (removed) are reported by the three functions below; each
+// returns names in bundle order.
+fn resource_diff_added(older: &ResourceBundle,
+                       newer: &ResourceBundle) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < newer.entries.len() {
+        if resource_index_of(older, &newer.entries[i].name) < 0 {
+            out.push(resource_copy(&newer.entries[i].name));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn resource_diff_removed(older: &ResourceBundle,
+                         newer: &ResourceBundle) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < older.entries.len() {
+        if resource_index_of(newer, &older.entries[i].name) < 0 {
+            out.push(resource_copy(&older.entries[i].name));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn resource_diff_changed(older: &ResourceBundle,
+                         newer: &ResourceBundle) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < newer.entries.len() {
+        let at = resource_index_of(older, &newer.entries[i].name);
+        if at >= 0 && &older.entries[at].sha256
+            != &newer.entries[i].sha256 {
+            out.push(resource_copy(&newer.entries[i].name));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Merge `overlay` into `base`: overlay entries replace same-name
+// base entries, new names are appended. Returns how many entries
+// were added or replaced. Uses resource_add so kind/fingerprint
+// rules stay identical to normal adds.
+fn resource_merge(base: &mut ResourceBundle,
+                  overlay: &ResourceBundle) -> Int {
+    var changed = 0;
+    var i = 0;
+    while i < overlay.entries.len() {
+        let e = &overlay.entries[i];
+        let before = resource_index_of(base, &e.name);
+        if before >= 0 {
+            resource_remove(base, &e.name);
+        }
+        if resource_add(base, &e.name, &e.kind, &e.data) {
+            changed = changed + 1;
+        }
+        i = i + 1;
+    }
+    return changed;
+}
+// Total stored bytes for one kind (0 when none).
+fn resource_bytes_of_kind(bundle: &ResourceBundle,
+                          kind: &String) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < bundle.entries.len() {
+        if &bundle.entries[i].kind == kind {
+            total = total + bundle.entries[i].data.len();
+        }
+        i = i + 1;
+    }
+    return total;
+}

@@ -314,3 +314,99 @@ fn kv_keys(path: &String) -> List<String> {
     };
     return keys;
 }
+
+// ---- deepen_pkg: count, prefix scan, increment, compaction ----
+// Number of distinct live keys.
+fn kv_count(path: &String) -> Int {
+    return kv_keys(path).len();
+}
+// Live keys starting with `prefix`, first-seen order.
+fn kv_keys_with_prefix(path: &String,
+                       prefix: &String) -> List<String> {
+    var out: List<String> = [];
+    let keys = kv_keys(path);
+    var i = 0;
+    while i < keys.len() {
+        var ok = keys[i].len() >= prefix.len();
+        var j = 0;
+        while ok && j < prefix.len() {
+            if keys[i].byte_at(j) != prefix.byte_at(j) { ok = false; }
+            j = j + 1;
+        }
+        if ok { out.push(keys[i].slice(0, keys[i].len())); }
+        i = i + 1;
+    }
+    return out;
+}
+fn kv_parse_int_strict(s: &String) -> Int {
+    // Returns value; caller checks kv_int_strict_ok first.
+    var i = 0;
+    var neg = false;
+    if s.len() > 0 && s.byte_at(0) == 45 { neg = true; i = 1; }
+    var v = 0;
+    while i < s.len() {
+        v = v * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+    }
+    if neg { return 0 - v; }
+    return v;
+}
+fn kv_int_strict_ok(s: &String) -> Bool {
+    if s.len() == 0 { return false; }
+    var i = 0;
+    if s.byte_at(0) == 45 {
+        if s.len() == 1 { return false; }
+        i = 1;
+    }
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+// Read-modify-write counter. Missing key starts at 0. A present
+// non-integer value is refused (returns false, file untouched for
+// that key). NOT atomic across processes: single-writer only.
+fn kv_increment(path: &String, key: &String, delta: Int) -> Bool {
+    var current = 0;
+    match kv_get_opt(path, key) {
+        Some(v) => {
+            if !kv_int_strict_ok(&v) { return false; }
+            current = kv_parse_int_strict(&v);
+        },
+        None => {
+        }
+    };
+    return kv_put(path, key, &to_string(current + delta));
+}
+// Rewrite the file keeping only the latest value per key (plus
+// nothing else: blank/junk lines are dropped, unlike kv_delete
+// which preserves them). Returns live key count, or -1 on I/O
+// failure. Reclaims space from append-only overwrites.
+fn kv_compact(path: &String) -> Int {
+    let keys = kv_keys(path);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < keys.len() {
+        match kv_get_opt(path, &keys[i]) {
+            Some(v) => {
+                pieces.push(kv_escape(&keys[i]) + "="
+                    + kv_escape(&v) + "\n");
+            },
+            None => { return 0 - 1; }
+        };
+        i = i + 1;
+    }
+    if !write_file(path, &kv_join_pieces(pieces)) {
+        return 0 - 1;
+    }
+    return keys.len();
+}
+// File size in bytes as stored (0 if unreadable/missing).
+fn kv_file_bytes(path: &String) -> Int {
+    match read_file(path) {
+        Ok(content) => { return content.len(); },
+        Err(e) => { return 0; }
+    };
+}

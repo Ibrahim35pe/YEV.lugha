@@ -233,3 +233,316 @@ fn crc32(s: &String) -> Int {
     }
     return hash_xor32(crc, 4294967295);
 }
+
+// ---------- Deepened hash (added wave) ----------
+// Hex for an arbitrary digest byte list; None when a byte is
+// outside 0..255.
+fn hash_digest_hex(digest: &List<Int>) -> Option<String> {
+    let digits = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < digest.len() {
+        let b = digest[i];
+        if b < 0 || b > 255 {
+            return Option::None;
+        }
+        pieces.push(digits.slice(b / 16, b / 16 + 1)
+            + digits.slice(b % 16, b % 16 + 1));
+        i = i + 1;
+    }
+    var cur: List<String> = pieces;
+    if cur.len() == 0 {
+        return Option::Some("");
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return Option::Some(cur[0].slice(0, cur[0].len()));
+}
+fn hash_rotl32(a: Int, n: Int) -> Int {
+    return ((a << n) & 4294967295) | (a >> (32 - n));
+}
+// SHA-1 digest as 20 bytes (FIPS 180-4). Provided for
+// interoperability with existing systems; SHA-1 is broken for
+// collision resistance -- do not use it for new security designs.
+fn sha1_digest(s: &String) -> List<Int> {
+    var msg: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        msg.push(s.byte_at(i));
+        i = i + 1;
+    }
+    let bit_len = s.len() * 8;
+    msg.push(128);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    var shift = 56;
+    while shift >= 0 {
+        msg.push((bit_len / hash_pow2(shift)) % 256);
+        shift = shift - 8;
+    }
+    var h: List<Int> = [
+        1732584193, 4023233417, 2562383102, 271733878, 3285377520
+    ];
+    var block = 0;
+    while block < msg.len() {
+        var w: List<Int> = [];
+        var t = 0;
+        while t < 16 {
+            let at = block + t * 4;
+            w.push(msg[at] * 16777216 + msg[at + 1] * 65536
+                + msg[at + 2] * 256 + msg[at + 3]);
+            t = t + 1;
+        }
+        while t < 80 {
+            let v = w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16];
+            w.push(hash_rotl32(v, 1));
+            t = t + 1;
+        }
+        var a = h[0];
+        var b = h[1];
+        var c = h[2];
+        var d = h[3];
+        var e = h[4];
+        t = 0;
+        while t < 80 {
+            var f = 0;
+            var k = 0;
+            if t < 20 {
+                f = (b & c) | ((4294967295 - b) & d);
+                k = 1518500249;
+            } else if t < 40 {
+                f = b ^ c ^ d;
+                k = 1859775393;
+            } else if t < 60 {
+                f = (b & c) | (b & d) | (c & d);
+                k = 2400959708;
+            } else {
+                f = b ^ c ^ d;
+                k = 3395469782;
+            }
+            let temp = (hash_rotl32(a, 5) + f + e + k + w[t])
+                % 4294967296;
+            e = d;
+            d = c;
+            c = hash_rotl32(b, 30);
+            b = a;
+            a = temp;
+            t = t + 1;
+        }
+        h[0] = (h[0] + a) % 4294967296;
+        h[1] = (h[1] + b) % 4294967296;
+        h[2] = (h[2] + c) % 4294967296;
+        h[3] = (h[3] + d) % 4294967296;
+        h[4] = (h[4] + e) % 4294967296;
+        block = block + 64;
+    }
+    var out: List<Int> = [];
+    var j = 0;
+    while j < 5 {
+        out.push(h[j] / 16777216);
+        out.push((h[j] / 65536) % 256);
+        out.push((h[j] / 256) % 256);
+        out.push(h[j] % 256);
+        j = j + 1;
+    }
+    return out;
+}
+fn sha1_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha1_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// SHA-256 over a byte list; None when a byte is outside 0..255.
+fn sha256_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Option::None;
+        }
+        pieces.push(byte_string(bytes[i]));
+        i = i + 1;
+    }
+    var cur: List<String> = pieces;
+    var text = "";
+    if cur.len() > 0 {
+        while cur.len() > 1 {
+            var next: List<String> = [];
+            var j = 0;
+            while j < cur.len() {
+                if j + 1 < cur.len() {
+                    next.push(&cur[j] + &cur[j + 1]);
+                } else {
+                    next.push(cur[j].slice(0, cur[j].len()));
+                }
+                j = j + 2;
+            }
+            cur = next;
+        }
+        text = cur[0].slice(0, cur[0].len());
+    }
+    return Option::Some(sha256_digest(&text));
+}
+// HMAC-SHA256 (RFC 2104) as 32 bytes. Key and message are byte
+// strings; keys longer than the 64-byte block are hashed first,
+// shorter keys zero-padded, per spec.
+fn hmac_sha256_digest(key: &String, message: &String) -> List<Int> {
+    var key_bytes: List<Int> = [];
+    if key.len() > 64 {
+        key_bytes = sha256_digest(key);
+    } else {
+        var i = 0;
+        while i < key.len() {
+            key_bytes.push(key.byte_at(i));
+            i = i + 1;
+        }
+    }
+    while key_bytes.len() < 64 {
+        key_bytes.push(0);
+    }
+    var inner = "";
+    var outer = "";
+    var i = 0;
+    while i < 64 {
+        inner += byte_string(key_bytes[i] ^ 54);
+        outer += byte_string(key_bytes[i] ^ 92);
+        i = i + 1;
+    }
+    let inner_hash = sha256_digest(&(inner + message));
+    var outer_input = outer;
+    i = 0;
+    while i < inner_hash.len() {
+        outer_input += byte_string(inner_hash[i]);
+        i = i + 1;
+    }
+    return sha256_digest(&outer_input);
+}
+fn hmac_sha256_hex(key: &String, message: &String) -> String {
+    return match hash_digest_hex(&hmac_sha256_digest(key, message)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// Adler-32 (RFC 1950), result in 0..2^32-1, like zlib.adler32.
+fn adler32(s: &String) -> Int {
+    var a = 1;
+    var b = 0;
+    var i = 0;
+    while i < s.len() {
+        a = (a + s.byte_at(i)) % 65521;
+        b = (b + a) % 65521;
+        i = i + 1;
+    }
+    return b * 65536 + a;
+}
+// Wrapping 64-bit addition of bit patterns (plain + aborts on
+// signed overflow in YEV, so carry is propagated bitwise).
+fn hash_add64(a: Int, b: Int) -> Int {
+    var x = a;
+    var y = b;
+    while y != 0 {
+        let carry = (x & y) << 1;
+        x = x ^ y;
+        y = carry;
+    }
+    return x;
+}
+// Low 64 bits of a*b where a, b are 64-bit patterns in signed
+// Ints, via 16-bit limbs and wrapping addition.
+fn hash_mul64_low(a: Int, b: Int) -> Int {
+    var result = 0;
+    var i = 0;
+    while i < 4 {
+        let limb_a = (a >> (i * 16)) & 65535;
+        var j = 0;
+        while j < 4 - i {
+            let limb_b = (b >> (j * 16)) & 65535;
+            result = hash_add64(result,
+                (limb_a * limb_b) << ((i + j) * 16));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return result;
+}
+// FNV-1a 64-bit. The result is the signed Int holding the 64-bit
+// pattern (negative values are normal); fnv1a_64_hex renders the
+// canonical 16 hex digits.
+fn fnv1a_64(s: &String) -> Int {
+    // Offset basis 14695981039346656037 as signed, prime
+    // 1099511628211 (0x100000001b3).
+    var hash = 0 - 3750763034362895579;
+    var i = 0;
+    while i < s.len() {
+        hash = hash ^ s.byte_at(i);
+        hash = hash_mul64_low(hash, 1099511628211);
+        i = i + 1;
+    }
+    return hash;
+}
+fn fnv1a_64_hex(s: &String) -> String {
+    let hash = fnv1a_64(s);
+    let digits = "0123456789abcdef";
+    var out = "";
+    var shift = 60;
+    while shift >= 0 {
+        let nibble = (hash >> shift) & 15;
+        out += digits.slice(nibble, nibble + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+// CRC-32 over a byte list; None when a byte is outside 0..255.
+fn crc32_bytes(bytes: &List<Int>) -> Option<Int> {
+    var crc = 4294967295;
+    var i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Option::None;
+        }
+        crc = crc ^ bytes[i];
+        var bit = 0;
+        while bit < 8 {
+            if crc % 2 == 1 {
+                crc = (crc / 2) ^ 3988292384;
+            } else {
+                crc = crc / 2;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(crc ^ 4294967295);
+}
+// Equality whose running time does not depend on where the first
+// difference is (for comparing MACs/tokens). Length itself is not
+// hidden: different lengths return false after scanning the
+// shorter input. This is a best-effort source-level property; the
+// compiler/runtime may still optimise, so it is not a formal
+// side-channel guarantee.
+fn hash_constant_time_equal(a: &String, b: &String) -> Bool {
+    var diff = a.len() ^ b.len();
+    var limit = a.len();
+    if b.len() < limit {
+        limit = b.len();
+    }
+    var i = 0;
+    while i < limit {
+        diff = diff | (a.byte_at(i) ^ b.byte_at(i));
+        i = i + 1;
+    }
+    return diff == 0;
+}

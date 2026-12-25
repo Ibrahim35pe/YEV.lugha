@@ -602,3 +602,163 @@ fn http_serve(port: Int, handler: fn(String) -> String) -> Bool {
     }
     return true;
 }
+
+// ---- deepen_pkg: URL codec, query/cookie parsing, client GET ----
+// Percent-encode everything except RFC 3986 unreserved bytes.
+fn http_url_encode(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126;
+        if unreserved {
+            pieces.push(s.slice(i, i + 1));
+        } else {
+            pieces.push("%" + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1));
+        }
+        i = i + 1;
+    }
+    return http_join_chunks(&pieces);
+}
+fn http_hex_digit(b: Int) -> Int {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    return 0 - 1;
+}
+// Percent-decode; '+' becomes space only when plus_as_space (query
+// strings), never in paths. Malformed % sequences stay literal.
+fn http_url_decode(s: &String, plus_as_space: Bool) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 && i + 2 < s.len()
+            && http_hex_digit(s.byte_at(i + 1)) >= 0
+            && http_hex_digit(s.byte_at(i + 2)) >= 0 {
+            let v = http_hex_digit(s.byte_at(i + 1)) * 16
+                + http_hex_digit(s.byte_at(i + 2));
+            pieces.push(byte_string(v));
+            i = i + 3;
+        } else if b == 43 && plus_as_space {
+            pieces.push(" ");
+            i = i + 1;
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return http_join_chunks(&pieces);
+}
+// First value of `name` in a query string ("a=1&b=2"), decoded.
+// Returns "" when absent (use http_query_has to distinguish an
+// explicitly empty value).
+fn http_query_param(query: &String, name: &String) -> String {
+    var start = 0;
+    while start <= query.len() {
+        var end = start;
+        while end < query.len() && query.byte_at(end) != 38 {
+            end = end + 1;
+        }
+        var eq = start;
+        while eq < end && query.byte_at(eq) != 61 { eq = eq + 1; }
+        let key = http_url_decode(&query.slice(start, eq), true);
+        if &key == name {
+            if eq < end {
+                return http_url_decode(
+                    &query.slice(eq + 1, end), true);
+            }
+            return "";
+        }
+        if end >= query.len() { return ""; }
+        start = end + 1;
+    }
+    return "";
+}
+fn http_query_has(query: &String, name: &String) -> Bool {
+    var start = 0;
+    while start <= query.len() {
+        var end = start;
+        while end < query.len() && query.byte_at(end) != 38 {
+            end = end + 1;
+        }
+        var eq = start;
+        while eq < end && query.byte_at(eq) != 61 { eq = eq + 1; }
+        let key = http_url_decode(&query.slice(start, eq), true);
+        if &key == name { return true; }
+        if end >= query.len() { return false; }
+        start = end + 1;
+    }
+    return false;
+}
+// Cookie value from a Cookie header value ("a=1; b=2").
+fn http_cookie_value(header: &String, name: &String) -> String {
+    var start = 0;
+    while start <= header.len() {
+        var end = start;
+        while end < header.len() && header.byte_at(end) != 59 {
+            end = end + 1;
+        }
+        var ks = start;
+        while ks < end && header.byte_at(ks) == 32 { ks = ks + 1; }
+        var eq = ks;
+        while eq < end && header.byte_at(eq) != 61 { eq = eq + 1; }
+        if eq < end && &header.slice(ks, eq) == name {
+            return header.slice(eq + 1, end);
+        }
+        if end >= header.len() { return ""; }
+        start = end + 1;
+    }
+    return "";
+}
+// 1..5 for 1xx..5xx, 0 otherwise.
+fn http_status_class(status: Int) -> Int {
+    if status < 100 || status > 599 { return 0; }
+    return status / 100;
+}
+// Build a client request (HTTP/1.1, Connection: close).
+fn http_build_client_request(method: &String, host: &String,
+                             target: &String,
+                             body: &String) -> String {
+    var req = method.slice(0, method.len()) + " "
+        + target.slice(0, target.len()) + " HTTP/1.1\r\nHost: "
+        + host.slice(0, host.len())
+        + "\r\nConnection: close\r\n";
+    if body.len() > 0 {
+        req += "Content-Length: " + to_string(body.len()) + "\r\n";
+    }
+    req += "\r\n";
+    req += body.slice(0, body.len());
+    return req;
+}
+// Real TCP client round-trip: connect, send, read to EOF (the
+// request asks Connection: close). Returns the raw response, or
+// "" on connect/send failure. Plain HTTP only -- no TLS here.
+fn http_client_roundtrip(host: &String, port: Int,
+                         request: &String) -> String {
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 { return ""; }
+    if !tcp_send(fd, request) {
+        tcp_close(fd);
+        return "";
+    }
+    var chunks: List<String> = [];
+    var done = false;
+    while !done {
+        let chunk: String = tcp_recv(fd);
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            chunks.push(chunk);
+            if http_join_chunks(&chunks).len() > 16777216 {
+                done = true;
+            }
+        }
+    }
+    tcp_close(fd);
+    return http_join_chunks(&chunks);
+}

@@ -732,3 +732,192 @@ fn g3_render(canvas: &mut GfxCanvas, mesh: &G3Mesh,
     }
     return drawn;
 }
+
+
+// --- Sphere/cylinder meshes, bounds, ray picking ---
+// g3_cube/g3_pyramid existed; these add the other everyday
+// primitives plus the picking math an editor/game needs: cast a
+// ray, get the nearest triangle hit (Moller-Trumbore).
+fn g3_clamp_segments(n: Int, lo: Int, hi: Int) -> Int {
+    if n < lo {
+        return lo;
+    }
+    if n > hi {
+        return hi;
+    }
+    return n;
+}
+// UV sphere centred on the origin. segments = longitude slices
+// (clamped 3..128), rings = latitude bands (clamped 2..64).
+// Triangle count: segments * (rings * 2 - 2)... exactly
+// 2*segments*(rings-1) counting the pole fans as one band each.
+fn g3_sphere(radius: Float, segments_in: Int, rings_in: Int,
+             color: Int) -> G3Mesh {
+    var mesh = g3_mesh_new();
+    if radius > 0.0 {
+    let segments = g3_clamp_segments(segments_in, 3, 128);
+    let rings = g3_clamp_segments(rings_in, 2, 64);
+    var ring = 0;
+    while ring <= rings {
+        let phi = G3_PI * toFloat(ring) / toFloat(rings);
+        let y = radius * g3_cos(phi);
+        let rr = radius * g3_sin(phi);
+        var seg = 0;
+        while seg < segments {
+            let theta = 2.0 * G3_PI * toFloat(seg)
+                / toFloat(segments);
+            g3_mesh_add_vertex(&mut mesh, g3_vec(
+                rr * g3_cos(theta), y, rr * g3_sin(theta)));
+            seg = seg + 1;
+        }
+        ring = ring + 1;
+    }
+    ring = 0;
+    while ring < rings {
+        var seg = 0;
+        while seg < segments {
+            let next = (seg + 1) % segments;
+            let a = ring * segments + seg;
+            let b = ring * segments + next;
+            let c = (ring + 1) * segments + next;
+            let d = (ring + 1) * segments + seg;
+            if ring > 0 {
+                g3_mesh_add_triangle(&mut mesh, a, b, d, color);
+            }
+            if ring < rings - 1 {
+                g3_mesh_add_triangle(&mut mesh, b, c, d, color);
+            }
+            seg = seg + 1;
+        }
+        ring = ring + 1;
+    }
+    }
+    return mesh;
+}
+// Open-or-capped cylinder along Y, centred on the origin.
+fn g3_cylinder(radius: Float, height: Float, segments_in: Int,
+               capped: Bool, color: Int) -> G3Mesh {
+    var mesh = g3_mesh_new();
+    if radius > 0.0 && height > 0.0 {
+    let segments = g3_clamp_segments(segments_in, 3, 128);
+    let half = height / 2.0;
+    var seg = 0;
+    while seg < segments {
+        let theta = 2.0 * G3_PI * toFloat(seg)
+            / toFloat(segments);
+        let x = radius * g3_cos(theta);
+        let z = radius * g3_sin(theta);
+        g3_mesh_add_vertex(&mut mesh, g3_vec(x, 0.0 - half, z));
+        g3_mesh_add_vertex(&mut mesh, g3_vec(x, half, z));
+        seg = seg + 1;
+    }
+    seg = 0;
+    while seg < segments {
+        let next = (seg + 1) % segments;
+        g3_mesh_add_triangle(&mut mesh, seg * 2, next * 2,
+                             seg * 2 + 1, color);
+        g3_mesh_add_triangle(&mut mesh, next * 2, next * 2 + 1,
+                             seg * 2 + 1, color);
+        seg = seg + 1;
+    }
+    if capped {
+        let bottom = g3_mesh_add_vertex(&mut mesh,
+                                        g3_vec(0.0, 0.0 - half, 0.0));
+        let top = g3_mesh_add_vertex(&mut mesh,
+                                     g3_vec(0.0, half, 0.0));
+        seg = 0;
+        while seg < segments {
+            let next = (seg + 1) % segments;
+            g3_mesh_add_triangle(&mut mesh, bottom, next * 2,
+                                 seg * 2, color);
+            g3_mesh_add_triangle(&mut mesh, top, seg * 2 + 1,
+                                 next * 2 + 1, color);
+            seg = seg + 1;
+        }
+    }
+    }
+    return mesh;
+}
+struct G3Bounds {
+    min: Vec3,
+    max: Vec3,
+    empty: Bool
+}
+fn g3_mesh_bounds(mesh: &G3Mesh) -> G3Bounds {
+    if mesh.vertices.len() == 0 {
+        return G3Bounds {
+            min: g3_vec_zero(),
+            max: g3_vec_zero(),
+            empty: true
+        };
+    }
+    var lo = g3_vec(mesh.vertices[0].x, mesh.vertices[0].y,
+                    mesh.vertices[0].z);
+    var hi = g3_vec(lo.x, lo.y, lo.z);
+    var i = 1;
+    while i < mesh.vertices.len() {
+        let v = &mesh.vertices[i];
+        if v.x < lo.x { lo.x = v.x; }
+        if v.y < lo.y { lo.y = v.y; }
+        if v.z < lo.z { lo.z = v.z; }
+        if v.x > hi.x { hi.x = v.x; }
+        if v.y > hi.y { hi.y = v.y; }
+        if v.z > hi.z { hi.z = v.z; }
+        i = i + 1;
+    }
+    return G3Bounds { min: lo, max: hi, empty: false };
+}
+struct G3Hit {
+    hit: Bool,
+    triangle: Int,
+    distance: Float,
+    point: Vec3
+}
+// Nearest ray/triangle hit in the mesh. `direction` need not be
+// normalised; distance is measured in direction-length units
+// (normalise for world units). Back faces count as hits (picking
+// should not miss through winding), t must be > 0.
+fn g3_ray_pick(mesh: &G3Mesh, origin: &Vec3,
+               direction: &Vec3) -> G3Hit {
+    var best = G3Hit {
+        hit: false,
+        triangle: 0 - 1,
+        distance: 0.0,
+        point: g3_vec_zero()
+    };
+    let tri_count = mesh.indices.len() / 3;
+    var tri = 0;
+    while tri < tri_count {
+        let a = &mesh.vertices[mesh.indices[tri * 3]];
+        let b = &mesh.vertices[mesh.indices[tri * 3 + 1]];
+        let c = &mesh.vertices[mesh.indices[tri * 3 + 2]];
+        let e1 = g3_vec_sub(b, a);
+        let e2 = g3_vec_sub(c, a);
+        let p = g3_vec_cross(direction, &e2);
+        let det = g3_vec_dot(&e1, &p);
+        if det > 0.0000001 || det < 0.0 - 0.0000001 {
+            let inv = 1.0 / det;
+            let tv = g3_vec_sub(origin, a);
+            let u = g3_vec_dot(&tv, &p) * inv;
+            if u >= 0.0 && u <= 1.0 {
+                let q = g3_vec_cross(&tv, &e1);
+                let v = g3_vec_dot(direction, &q) * inv;
+                if v >= 0.0 && u + v <= 1.0 {
+                    let t = g3_vec_dot(&e2, &q) * inv;
+                    if t > 0.0
+                        && (!best.hit || t < best.distance) {
+                        best = G3Hit {
+                            hit: true,
+                            triangle: tri,
+                            distance: t,
+                            point: g3_vec_add(origin,
+                                &g3_vec_scale(direction, t))
+                        };
+                    }
+                }
+            }
+        }
+        tri = tri + 1;
+    }
+    return best;
+}

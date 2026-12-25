@@ -925,3 +925,104 @@ fn anim_spring_snap(spring: &mut AnimSpring) -> Unit {
     spring.value = spring.target;
     spring.velocity = 0.0;
 }
+
+
+// --- Cubic bezier easing (CSS timing functions) and stagger ---
+// anim_ease covers fixed curves; designers usually specify
+// cubic-bezier(x1, y1, x2, y2). Solving x(u) = t for u is done by
+// bisection (x is monotonic when x1, x2 are in 0..1, which is
+// enforced by clamping), 40 iterations -- exact to ~1e-12.
+fn anim_bezier_axis(p1: Float, p2: Float, u: Float) -> Float {
+    let v = 1.0 - u;
+    return 3.0 * v * v * u * p1 + 3.0 * v * u * u * p2 + u * u * u;
+}
+fn anim_bezier(x1: Float, y1: Float, x2: Float, y2: Float,
+               t_in: Float) -> Float {
+    let t = anim_clamp01(t_in);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let cx1 = anim_clamp01(x1);
+    let cx2 = anim_clamp01(x2);
+    var lo = 0.0;
+    var hi = 1.0;
+    var u = t;
+    var i = 0;
+    while i < 40 {
+        u = (lo + hi) / 2.0;
+        if anim_bezier_axis(cx1, cx2, u) < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        i = i + 1;
+    }
+    return anim_bezier_axis(y1, y2, u);
+}
+const ANIM_BEZIER_EASE: Int = 0;
+const ANIM_BEZIER_EASE_IN: Int = 1;
+const ANIM_BEZIER_EASE_OUT: Int = 2;
+const ANIM_BEZIER_EASE_IN_OUT: Int = 3;
+const ANIM_BEZIER_SNAPPY: Int = 4;
+// Named CSS/Material presets; unknown ids fall back to ease.
+fn anim_bezier_preset(preset: Int, t: Float) -> Float {
+    if preset == ANIM_BEZIER_EASE_IN {
+        return anim_bezier(0.42, 0.0, 1.0, 1.0, t);
+    }
+    if preset == ANIM_BEZIER_EASE_OUT {
+        return anim_bezier(0.0, 0.0, 0.58, 1.0, t);
+    }
+    if preset == ANIM_BEZIER_EASE_IN_OUT {
+        return anim_bezier(0.42, 0.0, 0.58, 1.0, t);
+    }
+    if preset == ANIM_BEZIER_SNAPPY {
+        return anim_bezier(0.2, 0.0, 0.0, 1.0, t);
+    }
+    return anim_bezier(0.25, 0.1, 0.25, 1.0, t);
+}
+// Delay for item `index` of `count` in a staggered entrance:
+// base + step * distance from the origin (0 = first item,
+// 1 = last item, 2 = centre). Out-of-range inputs clamp.
+fn anim_stagger_delay(index: Int, count: Int, base_ms: Int,
+                      step_ms: Int, origin: Int) -> Int {
+    if count <= 0 {
+        return base_ms;
+    }
+    var idx = index;
+    if idx < 0 {
+        idx = 0;
+    }
+    if idx >= count {
+        idx = count - 1;
+    }
+    var distance = idx;
+    if origin == 1 {
+        distance = count - 1 - idx;
+    } else if origin == 2 {
+        let centre = (count - 1) / 2;
+        distance = idx - centre;
+        if distance < 0 {
+            distance = 0 - distance;
+        }
+    }
+    var delay = base_ms + step_ms * distance;
+    if delay < 0 {
+        delay = 0;
+    }
+    return delay;
+}
+// Apply a staggered delay to every tween in a group (origin as
+// above), so a list entrance is one call.
+fn anim_group_stagger(group: &mut AnimGroup, base_ms: Int,
+                      step_ms: Int, origin: Int) -> Unit {
+    let count = group.tweens.len();
+    var i = 0;
+    while i < count {
+        anim_tween_set_delay(&mut group.tweens[i],
+            anim_stagger_delay(i, count, base_ms, step_ms, origin));
+        i = i + 1;
+    }
+}

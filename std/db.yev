@@ -1194,3 +1194,128 @@ fn db_load(path: &String) -> Option<Db> {
     };
     return result;
 }
+
+// ---- deepen_pkg: aggregates, schema evolution, snapshot ----
+// Aggregate over numeric cells of one column. kind: 0=sum 1=avg
+// 2=min 3=max. Non-numeric/null cells are skipped (SQL-like).
+// Returns None for unknown table/column, bad kind, or no numeric
+// cells (avg/min/max); sum of no numeric cells is also None so a
+// typo never looks like a real zero.
+fn db_aggregate(db: &Db, table: &String, column: &String,
+                kind: Int) -> Option<Float> {
+    if kind < 0 || kind > 3 { return Option::None; }
+    let at = db_table_index(db, table);
+    if at < 0 { return Option::None; }
+    let col = db_column_index_in(&db.tables[at].columns, column);
+    if col < 0 { return Option::None; }
+    var total: Float = 0.0;
+    var n = 0;
+    var best: Float = 0.0;
+    var i = 0;
+    while i < db.tables[at].rows.len() {
+        let cell = &db.tables[at].rows[i][col];
+        if db_is_number(cell) {
+            let x = db_as_float(cell);
+            if !db_is_nan(x) {
+                total = total + x;
+                if n == 0 || (kind == 2 && x < best)
+                    || (kind == 3 && x > best) {
+                    best = x;
+                }
+                n = n + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if n == 0 { return Option::None; }
+    if kind == 0 { return Option::Some(total); }
+    if kind == 1 { return Option::Some(total / toFloat(n)); }
+    return Option::Some(best);
+}
+// Distinct non-null values of a column, first-seen order, compared
+// with db_value_equals (so int 1 and float 1.0 are one value).
+fn db_distinct_values(db: &Db, table: &String,
+                      column: &String) -> List<DbValue> {
+    var out: List<DbValue> = [];
+    let at = db_table_index(db, table);
+    if at < 0 { return []; }
+    let col = db_column_index_in(&db.tables[at].columns, column);
+    if col < 0 { return []; }
+    var i = 0;
+    while i < db.tables[at].rows.len() {
+        let cell = &db.tables[at].rows[i][col];
+        if !db_is_null(cell) {
+            var seen = false;
+            var j = 0;
+            while j < out.len() {
+                if db_value_equals(&out[j], cell) { seen = true; }
+                j = j + 1;
+            }
+            if !seen { out.push(db_copy_value(cell)); }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Add a column; existing rows get `fill` (copied per row).
+// Refuses duplicate/empty column names and unknown tables.
+fn db_add_column(db: &mut Db, table: &String, column: &String,
+                 fill: DbValue) -> Bool {
+    if column.len() == 0 { return false; }
+    let at = db_table_index(db, table);
+    if at < 0 { return false; }
+    if db_column_index_in(&db.tables[at].columns, column) >= 0 {
+        return false;
+    }
+    db.tables[at].columns.push(column.slice(0, column.len()));
+    var i = 0;
+    while i < db.tables[at].rows.len() {
+        db.tables[at].rows[i].push(db_copy_value(&fill));
+        i = i + 1;
+    }
+    return true;
+}
+// Deep copy: mutating the snapshot never touches the original.
+// This is the in-memory transaction primitive: snapshot, mutate,
+// keep or discard. (No WAL/isolation claim.)
+fn db_clone(db: &Db) -> Db {
+    var tables: List<DbTable> = [];
+    var t = 0;
+    while t < db.tables.len() {
+        var cols: List<String> = [];
+        var c = 0;
+        while c < db.tables[t].columns.len() {
+            cols.push(db.tables[t].columns[c].slice(
+                0, db.tables[t].columns[c].len()));
+            c = c + 1;
+        }
+        var rows: List<List<DbValue> > = [];
+        var r = 0;
+        while r < db.tables[t].rows.len() {
+            var row: List<DbValue> = [];
+            var k = 0;
+            while k < db.tables[t].rows[r].len() {
+                row.push(db_copy_value(&db.tables[t].rows[r][k]));
+                k = k + 1;
+            }
+            rows.push(row);
+            r = r + 1;
+        }
+        tables.push(DbTable {
+            name: db.tables[t].name.slice(0, db.tables[t].name.len()),
+            columns: cols, rows: rows
+        });
+        t = t + 1;
+    }
+    return Db { tables: tables };
+}
+// Rename a table in place; refuses collisions/empty names.
+fn db_rename_table(db: &mut Db, old_name: &String,
+                   new_name: &String) -> Bool {
+    if new_name.len() == 0 { return false; }
+    let at = db_table_index(db, old_name);
+    if at < 0 { return false; }
+    if db_has_table(db, new_name) { return false; }
+    db.tables[at].name = new_name.slice(0, new_name.len());
+    return true;
+}

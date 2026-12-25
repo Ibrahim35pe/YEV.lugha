@@ -946,3 +946,426 @@ fn json_get_float(json: &String, key: &String) -> Option<Float> {
     let root = json_flat_root(json);
     return json_object_get_number(&root, key);
 }
+
+// ---------- Deepened JSON (added wave) ----------
+// Structural equality: objects compare by key set (order does
+// not matter), arrays elementwise, numbers by value (so -0.0
+// equals 0.0 and NaN equals nothing, not even NaN).
+fn json_deep_equal(a: &Json, b: &Json) -> Bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == JSON_NULL {
+        return true;
+    }
+    if a.kind == JSON_BOOL {
+        return a.b == b.b;
+    }
+    if a.kind == JSON_NUMBER {
+        return a.n == b.n && !json_is_nan(a.n);
+    }
+    if a.kind == JSON_STRING {
+        return a.s == b.s;
+    }
+    if a.kind == JSON_ARRAY {
+        if a.items.len() != b.items.len() {
+            return false;
+        }
+        var i = 0;
+        while i < a.items.len() {
+            if !json_deep_equal(&a.items[i], &b.items[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if a.keys.len() != b.keys.len() {
+        return false;
+    }
+    var k = 0;
+    while k < a.keys.len() {
+        let at = json_object_index(b, &a.keys[k]);
+        if at < 0 || !json_deep_equal(&a.items[k], &b.items[at]) {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+// Remove a key; true when it existed.
+fn json_object_remove(j: &mut Json, key: &String) -> Bool {
+    let at = json_object_index(j, key);
+    if at < 0 {
+        return false;
+    }
+    var keys: List<String> = [];
+    var items: List<Json> = [];
+    var i = 0;
+    while i < j.keys.len() {
+        if i != at {
+            keys.push(j.keys[i].slice(0, j.keys[i].len()));
+            items.push(json_clone(&j.items[i]));
+        }
+        i = i + 1;
+    }
+    j.keys = keys;
+    j.items = items;
+    return true;
+}
+// Remove and return the element at index; None when out of range
+// or not an array.
+fn json_array_remove(j: &mut Json, index: Int) -> Option<Json> {
+    if j.kind != JSON_ARRAY || index < 0 || index >= j.items.len() {
+        return Option::None;
+    }
+    let removed = json_clone(&j.items[index]);
+    var items: List<Json> = [];
+    var i = 0;
+    while i < j.items.len() {
+        if i != index {
+            items.push(json_clone(&j.items[i]));
+        }
+        i = i + 1;
+    }
+    j.items = items;
+    return Option::Some(removed);
+}
+// Insert at index (0..len; len appends). False when out of range
+// or not an array.
+fn json_array_insert(j: &mut Json, index: Int, value: Json) -> Bool {
+    if j.kind != JSON_ARRAY || index < 0 || index > j.items.len() {
+        return false;
+    }
+    var items: List<Json> = [];
+    var i = 0;
+    while i < j.items.len() {
+        if i == index {
+            items.push(json_clone(&value));
+        }
+        items.push(json_clone(&j.items[i]));
+        i = i + 1;
+    }
+    if index == j.items.len() {
+        items.push(value);
+    }
+    j.items = items;
+    return true;
+}
+// RFC 7396 JSON Merge Patch: a non-object patch replaces the
+// target wholesale; an object patch merges key by key, where a
+// null value deletes the key. Neither input is modified.
+fn json_merge_patch(target: &Json, patch: &Json) -> Json {
+    if patch.kind != JSON_OBJECT {
+        return json_clone(patch);
+    }
+    var out = json_object();
+    if target.kind == JSON_OBJECT {
+        out = json_clone(target);
+    }
+    var i = 0;
+    while i < patch.keys.len() {
+        if patch.items[i].kind == JSON_NULL {
+            json_object_remove(&mut out, &patch.keys[i]);
+        } else {
+            var base = json_null();
+            let at = json_object_index(&out, &patch.keys[i]);
+            if at >= 0 {
+                base = json_clone(&out.items[at]);
+            }
+            let merged = json_merge_patch(&base, &patch.items[i]);
+            json_object_put(&mut out, &patch.keys[i], merged);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// RFC 6901 JSON Pointer lookup: "" is the whole document,
+// "/a/0/b" walks objects and arrays, "~1" is "/" and "~0" is "~"
+// inside a token. Array indices must be canonical (no leading
+// zeros; "-" names the append position and is None for a read).
+// None when any step is missing or malformed.
+fn json_pointer_get(j: &Json, pointer: &String) -> Option<Json> {
+    if pointer.len() == 0 {
+        return Option::Some(json_clone(j));
+    }
+    if pointer.byte_at(0) != 47 {
+        return Option::None;
+    }
+    var current = json_clone(j);
+    var pos = 1;
+    var done = false;
+    while !done {
+        var end = pos;
+        while end < pointer.len() && pointer.byte_at(end) != 47 {
+            end = end + 1;
+        }
+        // Unescape the token ~1 -> /, ~0 -> ~ (in that order per
+        // RFC; scanning left to right achieves it).
+        var token = "";
+        var i = pos;
+        var valid = true;
+        while i < end {
+            if pointer.byte_at(i) == 126 {
+                if i + 1 < end && pointer.byte_at(i + 1) == 49 {
+                    token += "/";
+                    i = i + 2;
+                } else if i + 1 < end && pointer.byte_at(i + 1) == 48 {
+                    token += "~";
+                    i = i + 2;
+                } else {
+                    valid = false;
+                    i = end;
+                }
+            } else {
+                token += pointer.slice(i, i + 1);
+                i = i + 1;
+            }
+        }
+        if !valid {
+            return Option::None;
+        }
+        if current.kind == JSON_OBJECT {
+            let at = json_object_index(&current, &token);
+            if at < 0 {
+                return Option::None;
+            }
+            current = json_clone(&current.items[at]);
+        } else if current.kind == JSON_ARRAY {
+            if token.len() == 0 {
+                return Option::None;
+            }
+            if token.len() > 1 && token.byte_at(0) == 48 {
+                return Option::None;
+            }
+            var index = 0;
+            var k = 0;
+            var digits = true;
+            while k < token.len() {
+                let b = token.byte_at(k);
+                if b < 48 || b > 57 {
+                    digits = false;
+                } else if index < 1000000000 {
+                    index = index * 10 + (b - 48);
+                }
+                k = k + 1;
+            }
+            if !digits || index >= current.items.len() {
+                return Option::None;
+            }
+            current = json_clone(&current.items[index]);
+        } else {
+            return Option::None;
+        }
+        if end >= pointer.len() {
+            done = true;
+        } else {
+            pos = end + 1;
+        }
+    }
+    return Option::Some(current);
+}
+// Nesting depth: scalars are 0, an empty array/object is 1, and
+// each container level adds one.
+fn json_depth(j: &Json) -> Int {
+    if j.kind != JSON_ARRAY && j.kind != JSON_OBJECT {
+        return 0;
+    }
+    var deepest = 0;
+    var i = 0;
+    while i < j.items.len() {
+        let d = json_depth(&j.items[i]);
+        if d > deepest {
+            deepest = d;
+        }
+        i = i + 1;
+    }
+    return deepest + 1;
+}
+// Total node count including the root and every nested value.
+fn json_node_count(j: &Json) -> Int {
+    var total = 1;
+    var i = 0;
+    while i < j.items.len() {
+        total = total + json_node_count(&j.items[i]);
+        i = i + 1;
+    }
+    return total;
+}
+fn json_compare_keys(a: &String, b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            if a.byte_at(i) < b.byte_at(i) {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len() < b.len() {
+        return 0 - 1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+// Canonical compact serialisation: object keys sorted bytewise at
+// every level, so equal documents serialise identically regardless
+// of insertion order (the form to hash or sign). Number and
+// string encoding match json_stringify.
+fn json_canonical_into(j: &Json, pieces: &mut List<String>) -> Unit {
+    if j.kind != JSON_OBJECT {
+        if j.kind == JSON_ARRAY {
+            pieces.push("[");
+            var i = 0;
+            while i < j.items.len() {
+                if i > 0 {
+                    pieces.push(",");
+                }
+                json_canonical_into(&j.items[i], pieces);
+                i = i + 1;
+            }
+            pieces.push("]");
+        } else {
+            json_stringify_into(j, pieces);
+        }
+        return;
+    }
+    // Insertion-sort key indices by key bytes.
+    var order: List<Int> = [];
+    var i = 0;
+    while i < j.keys.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    i = 1;
+    while i < order.len() {
+        let value = order[i];
+        var k = i - 1;
+        var shifting = true;
+        while shifting && k >= 0 {
+            if json_compare_keys(&j.keys[order[k]], &j.keys[value]) > 0 {
+                order[k + 1] = order[k];
+                k = k - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        order[k + 1] = value;
+        i = i + 1;
+    }
+    pieces.push("{");
+    i = 0;
+    while i < order.len() {
+        if i > 0 {
+            pieces.push(",");
+        }
+        pieces.push(json_quote(&j.keys[order[i]]));
+        pieces.push(":");
+        json_canonical_into(&j.items[order[i]], pieces);
+        i = i + 1;
+    }
+    pieces.push("}");
+}
+fn json_canonical(j: &Json) -> String {
+    var pieces: List<String> = [];
+    json_canonical_into(j, &mut pieces);
+    return json_join_pieces(pieces);
+}
+fn json_indent_text(spaces: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < spaces {
+        out += " ";
+        i = i + 1;
+    }
+    return out;
+}
+fn json_pretty_into(j: &Json, indent: Int, level: Int,
+                    pieces: &mut List<String>) -> Unit {
+    if j.kind == JSON_ARRAY && j.items.len() > 0 {
+        pieces.push("[\n");
+        var i = 0;
+        while i < j.items.len() {
+            if i > 0 {
+                pieces.push(",\n");
+            }
+            pieces.push(json_indent_text(indent * (level + 1)));
+            json_pretty_into(&j.items[i], indent, level + 1, pieces);
+            i = i + 1;
+        }
+        pieces.push("\n");
+        pieces.push(json_indent_text(indent * level));
+        pieces.push("]");
+    } else if j.kind == JSON_OBJECT && j.keys.len() > 0 {
+        pieces.push("{\n");
+        var i = 0;
+        while i < j.keys.len() {
+            if i > 0 {
+                pieces.push(",\n");
+            }
+            pieces.push(json_indent_text(indent * (level + 1)));
+            pieces.push(json_quote(&j.keys[i]));
+            pieces.push(": ");
+            json_pretty_into(&j.items[i], indent, level + 1, pieces);
+            i = i + 1;
+        }
+        pieces.push("\n");
+        pieces.push(json_indent_text(indent * level));
+        pieces.push("}");
+    } else {
+        json_stringify_into(j, pieces);
+    }
+}
+// Pretty-print with `indent` spaces per level (clamped to 0..8),
+// matching Python json.dumps(..., indent=N) layout for ASCII
+// content. Empty containers stay inline ("[]", "{}").
+fn json_pretty(j: &Json, indent: Int) -> String {
+    var spaces = indent;
+    if spaces < 0 {
+        spaces = 0;
+    }
+    if spaces > 8 {
+        spaces = 8;
+    }
+    var pieces: List<String> = [];
+    json_pretty_into(j, spaces, 0, &mut pieces);
+    return json_join_pieces(pieces);
+}
+// Build an array of numbers from ints (exact up to 2^53, the
+// Float limit this type already has).
+fn json_from_int_list(xs: &List<Int>) -> Json {
+    var out = json_array();
+    var i = 0;
+    while i < xs.len() {
+        json_array_push(&mut out, json_number(toFloat(xs[i])));
+        i = i + 1;
+    }
+    return out;
+}
+// Inverse: Some(ints) only when j is an array whose every element
+// is an integral number inside Int range; None otherwise.
+fn json_to_int_list(j: &Json) -> Option<List<Int> > {
+    if j.kind != JSON_ARRAY {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var i = 0;
+    while i < j.items.len() {
+        let item = &j.items[i];
+        if item.kind != JSON_NUMBER || json_is_nan(item.n)
+            || item.n < 0.0 - 9223372036854775808.0
+            || item.n >= 9223372036854775808.0 {
+            return Option::None;
+        }
+        let value = toInt(item.n);
+        if toFloat(value) != item.n {
+            return Option::None;
+        }
+        out.push(value);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}

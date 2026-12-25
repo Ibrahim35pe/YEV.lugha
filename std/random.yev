@@ -224,3 +224,262 @@ fn rng_hex(rng: &mut Rng, digits: Int) -> String {
     }
     return out;
 }
+
+// ---------- Deepened random (added wave) ----------
+// Distributions built on rng_float01. Same honesty as the header:
+// statistical PRNG, never for secrets (rng_uuid_v4 included).
+fn rng_ln(x: Float) -> Float {
+    // Local ln (std files are self-contained): range reduction by
+    // powers of two + atanh series, as in std/math ln_float.
+    var m = x;
+    var k = 0;
+    while m >= 1.4142135623730951 {
+        m = m / 2.0;
+        k = k + 1;
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0;
+        k = k - 1;
+    }
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    var term = z;
+    var sum = 0.0;
+    var i = 1;
+    while i <= 41 {
+        sum = sum + term / toFloat(i);
+        term = term * z2;
+        i = i + 2;
+    }
+    return 2.0 * sum + toFloat(k) * 0.6931471805599453;
+}
+fn rng_sqrt(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var y = x;
+    var scale: Float = 1.0;
+    while y >= 4.0 {
+        y = y / 4.0;
+        scale = scale * 2.0;
+    }
+    while y < 1.0 {
+        y = y * 4.0;
+        scale = scale / 2.0;
+    }
+    var guess = (y + 1.0) / 2.0;
+    var i = 0;
+    while i < 20 {
+        guess = (guess + y / guess) / 2.0;
+        i = i + 1;
+    }
+    return guess * scale;
+}
+// Normal (Gaussian) sample via Box-Muller. stddev <= 0 returns
+// the mean exactly. The second value of the pair is discarded
+// (Rng has no spare-value field), costing one extra draw.
+fn rng_normal(rng: &mut Rng, mean: Float, stddev: Float) -> Float {
+    if stddev <= 0.0 {
+        return mean;
+    }
+    let u1 = 1.0 - rng_float01(rng);
+    let u2 = rng_float01(rng);
+    let radius = rng_sqrt(0.0 - 2.0 * rng_ln(u1));
+    // cos(2*pi*u2) by Taylor after folding into [-pi, pi].
+    var angle = 6.283185307179586 * u2;
+    if angle > 3.141592653589793 {
+        angle = angle - 6.283185307179586;
+    }
+    var cos = 1.0;
+    var term = 1.0;
+    var i = 1;
+    while i <= 12 {
+        term = term * (0.0 - angle * angle)
+            / toFloat((2 * i - 1) * (2 * i));
+        cos = cos + term;
+        i = i + 1;
+    }
+    return mean + stddev * radius * cos;
+}
+// Exponential sample with the given rate (mean 1/rate).
+// rate <= 0 returns 0.
+fn rng_exponential(rng: &mut Rng, rate: Float) -> Float {
+    if rate <= 0.0 {
+        return 0.0;
+    }
+    return 0.0 - rng_ln(1.0 - rng_float01(rng)) / rate;
+}
+// Triangular sample on [lo, hi] peaking at mode (clamped into
+// the interval; inverted bounds swapped). lo == hi returns lo.
+fn rng_triangular(rng: &mut Rng, lo: Float, hi: Float,
+                  mode: Float) -> Float {
+    var low = lo;
+    var high = hi;
+    if low > high {
+        low = hi;
+        high = lo;
+    }
+    if high == low {
+        return low;
+    }
+    var peak = mode;
+    if peak < low {
+        peak = low;
+    }
+    if peak > high {
+        peak = high;
+    }
+    let u = rng_float01(rng);
+    let cut = (peak - low) / (high - low);
+    if u < cut {
+        return low + rng_sqrt(u * (high - low) * (peak - low));
+    }
+    return high - rng_sqrt((1.0 - u) * (high - low) * (high - peak));
+}
+// Number of trials until first success, success probability
+// p_milli/1000 per trial (clamped to 1..1000; p == 1000 always
+// returns 1). Geometric distribution, support 1, 2, 3, ...
+fn rng_geometric(rng: &mut Rng, p_milli: Int) -> Int {
+    var p = p_milli;
+    if p < 1 {
+        p = 1;
+    }
+    if p > 1000 {
+        p = 1000;
+    }
+    if p == 1000 {
+        return 1;
+    }
+    let u = 1.0 - rng_float01(rng);
+    let trials = rng_ln(u) / rng_ln(1.0 - toFloat(p) / 1000.0);
+    return toInt(trials) + 1;
+}
+// k distinct elements without replacement (partial Fisher-Yates
+// on a copy; input unchanged). None when k < 0 or k > len.
+fn rng_sample_ints(rng: &mut Rng, xs: &List<Int>,
+                   k: Int) -> Option<List<Int> > {
+    if k < 0 || k > xs.len() {
+        return Option::None;
+    }
+    var pool: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        pool.push(xs[i]);
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < k {
+        let j = i + rng_range(rng, 0, pool.len() - i);
+        let tmp = pool[i];
+        pool[i] = pool[j];
+        pool[j] = tmp;
+        out.push(pool[i]);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+// Weighted choice: returns an element of xs with probability
+// proportional to its weight. None when lengths differ, xs is
+// empty, any weight is negative, or all weights are zero. The
+// weight total saturates rather than overflowing; with a total
+// beyond Int range the distribution is approximate (documented).
+fn rng_weighted_choice_int(rng: &mut Rng, xs: &List<Int>,
+                           weights: &List<Int>) -> Option<Int> {
+    if xs.len() == 0 || xs.len() != weights.len() {
+        return Option::None;
+    }
+    var total = 0;
+    var i = 0;
+    while i < weights.len() {
+        if weights[i] < 0 {
+            return Option::None;
+        }
+        if total > 9223372036854775807 - weights[i] {
+            total = 9223372036854775807;
+        } else {
+            total = total + weights[i];
+        }
+        i = i + 1;
+    }
+    if total == 0 {
+        return Option::None;
+    }
+    var draw = rng_range(rng, 0, total);
+    i = 0;
+    while i < xs.len() {
+        if draw < weights[i] {
+            return Option::Some(xs[i]);
+        }
+        draw = draw - weights[i];
+        i = i + 1;
+    }
+    return Option::Some(xs[xs.len() - 1]);
+}
+// Random string of `len` bytes drawn from alphabet (byte-wise;
+// a multi-byte alphabet character can be split -- pass an ASCII
+// alphabet). len <= 0 or empty alphabet gives "".
+fn rng_string(rng: &mut Rng, len: Int, alphabet: &String) -> String {
+    if len <= 0 || alphabet.len() == 0 {
+        return "";
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < len {
+        let at = rng_range(rng, 0, alphabet.len());
+        pieces.push(alphabet.slice(at, at + 1));
+        i = i + 1;
+    }
+    var cur: List<String> = pieces;
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+// Shuffled copy; input unchanged.
+fn rng_shuffled_ints(rng: &mut Rng, xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    rng_shuffle_ints(rng, &mut out);
+    return out;
+}
+// UUID version 4 text form (8-4-4-4-12 hex, version/variant bits
+// set per RFC 4122). NOT cryptographically secure: the generator
+// is xorshift, so these are identifiers for tests/games, never
+// unguessable tokens.
+fn rng_uuid_v4(rng: &mut Rng) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        bytes.push(rng_range(rng, 0, 256));
+        i = i + 1;
+    }
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let digits = "0123456789abcdef";
+    var out = "";
+    i = 0;
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out += "-";
+        }
+        out += digits.slice(bytes[i] / 16, bytes[i] / 16 + 1);
+        out += digits.slice(bytes[i] % 16, bytes[i] % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}

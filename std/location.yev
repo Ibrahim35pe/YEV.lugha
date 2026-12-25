@@ -754,3 +754,74 @@ fn loc_geofence_event_name(event: Int) -> String {
     }
     return "none";
 }
+
+// ---- deepen_pkg: smoothing, dead reckoning, track length ----
+// Accuracy-weighted blend of two fixes (weight = 1/accuracy^2;
+// unknown accuracy <= 0 gets a large default variance). The
+// result keeps the newer timestamp/provider of `b`.
+fn loc_smooth_fix(a: &LocFix, b: &LocFix) -> LocFix {
+    var acc_a = a.accuracy_m;
+    var acc_b = b.accuracy_m;
+    if acc_a <= 0.0 { acc_a = 1000.0; }
+    if acc_b <= 0.0 { acc_b = 1000.0; }
+    let wa = 1.0 / (acc_a * acc_a);
+    let wb = 1.0 / (acc_b * acc_b);
+    let lat = (a.lat * wa + b.lat * wb) / (wa + wb);
+    let lon = (a.lon * wa + b.lon * wb) / (wa + wb);
+    let acc = loc_sqrt(1.0 / (wa + wb));
+    return loc_fix_new(lat, lon, acc, b.altitude_m,
+                       b.has_altitude, b.speed_mps, b.bearing_deg,
+                       b.time_ms, b.provider, b.is_mock);
+}
+// Dead reckoning: advance a fix by its speed/bearing for
+// elapsed_ms (spherical earth, same radius as loc_distance_m).
+// Fixes without speed/bearing, or negative elapsed, return the
+// input unchanged.
+fn loc_dead_reckon(fix: &LocFix, elapsed_ms: Int) -> LocFix {
+    if elapsed_ms <= 0 || fix.speed_mps < 0.0
+        || fix.bearing_deg < 0.0 {
+        return loc_fix_new(fix.lat, fix.lon, fix.accuracy_m,
+                           fix.altitude_m, fix.has_altitude,
+                           fix.speed_mps, fix.bearing_deg,
+                           fix.time_ms, fix.provider, fix.is_mock);
+    }
+    let dist = fix.speed_mps * toFloat(elapsed_ms) / 1000.0;
+    let delta = dist / LOC_EARTH_RADIUS_M;
+    let theta = loc_deg_to_rad(fix.bearing_deg);
+    let phi1 = loc_deg_to_rad(fix.lat);
+    let lam1 = loc_deg_to_rad(fix.lon);
+    let sin_phi2 = loc_sin(phi1) * loc_cos(delta)
+        + loc_cos(phi1) * loc_sin(delta) * loc_cos(theta);
+    var phi2 = loc_atan2(sin_phi2,
+        loc_sqrt(1.0 - sin_phi2 * sin_phi2));
+    let lam2 = lam1 + loc_atan2(
+        loc_sin(theta) * loc_sin(delta) * loc_cos(phi1),
+        loc_cos(delta) - loc_sin(phi1) * sin_phi2);
+    return loc_fix_new(loc_rad_to_deg(phi2),
+                       loc_normalize_lon(loc_rad_to_deg(lam2)),
+                       fix.accuracy_m, fix.altitude_m,
+                       fix.has_altitude, fix.speed_mps,
+                       fix.bearing_deg,
+                       fix.time_ms + elapsed_ms, fix.provider,
+                       fix.is_mock);
+}
+// Total path length in metres over consecutive fixes.
+fn loc_track_length_m(fixes: &List<LocFix>) -> Float {
+    var total: Float = 0.0;
+    var i = 1;
+    while i < fixes.len() {
+        total = total + loc_distance_m(&fixes[i - 1], &fixes[i]);
+        i = i + 1;
+    }
+    return total;
+}
+// Mean speed over a track in milli-m/s from first/last time;
+// -1 when fewer than 2 fixes or no time elapsed.
+fn loc_track_mean_speed_milli(fixes: &List<LocFix>) -> Int {
+    if fixes.len() < 2 { return 0 - 1; }
+    let elapsed = fixes[fixes.len() - 1].time_ms
+        - fixes[0].time_ms;
+    if elapsed <= 0 { return 0 - 1; }
+    let dist = loc_track_length_m(fixes);
+    return toInt(dist * 1000000.0 / toFloat(elapsed) + 0.5);
+}

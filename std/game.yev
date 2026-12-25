@@ -604,3 +604,179 @@ fn game_join_pieces(parts: List<String>) -> String {
     }
     return cur[0].slice(0, cur[0].len());
 }
+
+
+// --- Grid pathfinding (A*) and line of sight ---
+// Entities/collision existed; getting an enemy around walls did
+// not. Grid cells: 0 = free, non-zero = blocked, row-major.
+// A* is 4-directional with Manhattan heuristic and deterministic
+// tie-breaking (lowest f, then lowest index), so paths are
+// reproducible. Returns cell indices start..goal inclusive, or
+// an empty list when unreachable / endpoints blocked or outside.
+fn game_astar(grid: &List<Int>, width: Int, height: Int,
+              start: Int, goal: Int) -> List<Int> {
+    var path: List<Int> = [];
+    if width <= 0 || height <= 0
+        || grid.len() < width * height
+        || start < 0 || start >= width * height
+        || goal < 0 || goal >= width * height
+        || grid[start] != 0 || grid[goal] != 0 {
+        var empty_path: List<Int> = [];
+        return empty_path;
+    }
+    let total = width * height;
+    let goal_x = goal % width;
+    let goal_y = goal / width;
+    var g_score: List<Int> = [];
+    var came_from: List<Int> = [];
+    var closed: List<Bool> = [];
+    var i = 0;
+    while i < total {
+        g_score.push(0 - 1);
+        came_from.push(0 - 1);
+        closed.push(false);
+        i = i + 1;
+    }
+    g_score[start] = 0;
+    var open: List<Int> = [start];
+    var found = false;
+    while open.len() > 0 && !found {
+        var best_at = 0;
+        var best_f = 0;
+        var k = 0;
+        while k < open.len() {
+            let cell = open[k];
+            var dx = cell % width - goal_x;
+            if dx < 0 {
+                dx = 0 - dx;
+            }
+            var dy = cell / width - goal_y;
+            if dy < 0 {
+                dy = 0 - dy;
+            }
+            let f = g_score[cell] + dx + dy;
+            if k == 0 || f < best_f
+                || (f == best_f && cell < open[best_at]) {
+                best_at = k;
+                best_f = f;
+            }
+            k = k + 1;
+        }
+        let current = open[best_at];
+        open.remove(best_at);
+        if current == goal {
+            found = true;
+        } else if !closed[current] {
+            closed[current] = true;
+            let cx = current % width;
+            let cy = current / width;
+            var dir = 0;
+            while dir < 4 {
+                var nx = cx;
+                var ny = cy;
+                if dir == 0 { nx = cx + 1; }
+                if dir == 1 { nx = cx - 1; }
+                if dir == 2 { ny = cy + 1; }
+                if dir == 3 { ny = cy - 1; }
+                if nx >= 0 && ny >= 0 && nx < width
+                    && ny < height {
+                    let next = ny * width + nx;
+                    if grid[next] == 0 && !closed[next] {
+                        let tentative = g_score[current] + 1;
+                        if g_score[next] < 0
+                            || tentative < g_score[next] {
+                            g_score[next] = tentative;
+                            came_from[next] = current;
+                            var present = false;
+                            var m = 0;
+                            while m < open.len() {
+                                if open[m] == next {
+                                    present = true;
+                                }
+                                m = m + 1;
+                            }
+                            if !present {
+                                open.push(next);
+                            }
+                        }
+                    }
+                }
+                dir = dir + 1;
+            }
+        }
+    }
+    if !found && start != goal {
+        var no_path: List<Int> = [];
+        return no_path;
+    }
+    var reversed: List<Int> = [];
+    var cur = goal;
+    var steps_left = 0;
+    while cur >= 0 && steps_left <= total {
+        reversed.push(cur);
+        if cur == start {
+            cur = 0 - 1;
+        } else {
+            cur = came_from[cur];
+        }
+        steps_left = steps_left + 1;
+    }
+    var j = reversed.len() - 1;
+    while j >= 0 {
+        path.push(reversed[j]);
+        j = j - 1;
+    }
+    if path.len() == 0 || path[0] != start {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    return path;
+}
+// Bresenham line of sight between cell centres: true when no
+// blocked cell lies on the line (endpoints excluded from the
+// blocking test so a shooter can stand next to a wall).
+fn game_line_of_sight(grid: &List<Int>, width: Int, height: Int,
+                      x0: Int, y0: Int, x1: Int,
+                      y1: Int) -> Bool {
+    if width <= 0 || height <= 0
+        || grid.len() < width * height
+        || x0 < 0 || y0 < 0 || x0 >= width || y0 >= height
+        || x1 < 0 || y1 < 0 || x1 >= width || y1 >= height {
+        return false;
+    }
+    var dx = x1 - x0;
+    if dx < 0 {
+        dx = 0 - dx;
+    }
+    var dy = y1 - y0;
+    if dy < 0 {
+        dy = 0 - dy;
+    }
+    dy = 0 - dy;
+    let sx = if x0 < x1 { 1 } else { 0 - 1 };
+    let sy = if y0 < y1 { 1 } else { 0 - 1 };
+    var err = dx + dy;
+    var x = x0;
+    var y = y0;
+    var done = false;
+    while !done {
+        if !(x == x0 && y == y0) && !(x == x1 && y == y1)
+            && grid[y * width + x] != 0 {
+            return false;
+        }
+        if x == x1 && y == y1 {
+            done = true;
+        } else {
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err = err + dy;
+                x = x + sx;
+            }
+            if e2 <= dx {
+                err = err + dx;
+                y = y + sy;
+            }
+        }
+    }
+    return true;
+}

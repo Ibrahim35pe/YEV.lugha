@@ -686,3 +686,80 @@ fn photo_picker_finish(access: Int, os_outcome: Int,
     return PhotoPickResult { outcome: PHOTO_OK,
                              picked: picked_count };
 }
+
+// ---- deepen_pkg: luma histogram, mean, orientation mapping ----
+// 16-bucket histogram of grayscale bytes (bucket = value/16).
+// Input is raw bytes in a String (byte_at semantics); empty
+// input gives 16 zero buckets.
+fn photo_luma_histogram(gray: &String) -> List<Int> {
+    var buckets: List<Int> = [];
+    var i = 0;
+    while i < 16 { buckets.push(0); i = i + 1; }
+    var j = 0;
+    while j < gray.len() {
+        let b = gray.byte_at(j) / 16;
+        buckets[b] = buckets[b] + 1;
+        j = j + 1;
+    }
+    return buckets;
+}
+// Mean luma 0..255, or -1 for empty input.
+fn photo_mean_luma(gray: &String) -> Int {
+    if gray.len() == 0 { return 0 - 1; }
+    var total = 0;
+    var i = 0;
+    while i < gray.len() {
+        total = total + gray.byte_at(i);
+        i = i + 1;
+    }
+    return total / gray.len();
+}
+// Fraction of near-black (<=8) and near-white (>=247) pixels in
+// per-mille, as [black_milli, white_milli]: clipping indicator.
+fn photo_clipping_milli(gray: &String) -> List<Int> {
+    var out: List<Int> = [];
+    if gray.len() == 0 {
+        return [0 - 1, 0 - 1];
+    }
+    var black = 0;
+    var white = 0;
+    var i = 0;
+    while i < gray.len() {
+        let b = gray.byte_at(i);
+        if b <= 8 { black = black + 1; }
+        if b >= 247 { white = white + 1; }
+        i = i + 1;
+    }
+    out.push(black * 1000 / gray.len());
+    out.push(white * 1000 / gray.len());
+    return out;
+}
+// Map a point from stored pixels to displayed pixels for EXIF
+// orientations 1..8. Returns [x, y, display_w, display_h];
+// invalid orientation/size -> empty list.
+fn photo_orient_point(orientation: Int, w: Int, h: Int,
+                       x: Int, y: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if orientation < 1 || orientation > 8 || w <= 0 || h <= 0
+        || x < 0 || x >= w || y < 0 || y >= h {
+        return [];
+    }
+    var dx = x;
+    var dy = y;
+    var dw = w;
+    var dh = h;
+    if orientation == 2 { dx = w - 1 - x; }
+    if orientation == 3 { dx = w - 1 - x; dy = h - 1 - y; }
+    if orientation == 4 { dy = h - 1 - y; }
+    if orientation == 5 { dx = y; dy = x; dw = h; dh = w; }
+    if orientation == 6 { dx = h - 1 - y; dy = x; dw = h; dh = w; }
+    if orientation == 7 {
+        dx = h - 1 - y; dy = w - 1 - x; dw = h; dh = w;
+    }
+    if orientation == 8 { dx = y; dy = w - 1 - x; dw = h; dh = w; }
+    out.push(dx);
+    out.push(dy);
+    out.push(dw);
+    out.push(dh);
+    return out;
+}

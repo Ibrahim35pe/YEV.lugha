@@ -306,3 +306,371 @@ fn dedup_strings(xs: &List<String>) -> List<String> {
     }
     return out;
 }
+
+// ---------- Deepened sort (added wave) ----------
+// Bisect bounds on an ascending-sorted list, like Python
+// bisect_left / bisect_right: lower_bound is the first index
+// whose value is >= target, upper_bound the first > target.
+// Both are insertion points that keep the list sorted.
+fn sort_lower_bound_int(xs: &List<Int>, target: Int) -> Int {
+    var lo = 0;
+    var hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn sort_upper_bound_int(xs: &List<Int>, target: Int) -> Int {
+    var lo = 0;
+    var hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn sort_lower_bound_string(xs: &List<String>, target: &String) -> Int {
+    var lo = 0;
+    var hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if string_compare(&xs[mid], target) < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn sort_upper_bound_string(xs: &List<String>, target: &String) -> Int {
+    var lo = 0;
+    var hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if string_compare(&xs[mid], target) <= 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+// Occurrences of target in a sorted list, via the two bounds.
+fn sort_count_in_sorted_int(xs: &List<Int>, target: Int) -> Int {
+    return sort_upper_bound_int(xs, target)
+        - sort_lower_bound_int(xs, target);
+}
+// k-th smallest (0-based) by quickselect on a copy; the input is
+// not modified. None when k is out of range. Average O(n);
+// median-of-three pivots keep sorted inputs off the quadratic
+// path in practice, worst case remains O(n^2) (stated).
+fn sort_kth_smallest_int(xs: &List<Int>, k: Int) -> Option<Int> {
+    if k < 0 || k >= xs.len() {
+        return Option::None;
+    }
+    var work: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        work.push(xs[i]);
+        i = i + 1;
+    }
+    var lo = 0;
+    var hi = work.len() - 1;
+    var found = false;
+    var answer = 0;
+    while !found {
+        if lo >= hi {
+            answer = work[lo];
+            found = true;
+        } else {
+            let mid = lo + (hi - lo) / 2;
+            if work[mid] < work[lo] {
+                sort_swap_ints(&mut work, lo, mid);
+            }
+            if work[hi] < work[lo] {
+                sort_swap_ints(&mut work, lo, hi);
+            }
+            if work[hi] < work[mid] {
+                sort_swap_ints(&mut work, mid, hi);
+            }
+            let pivot = work[mid];
+            var a = lo;
+            var b = hi;
+            var partitioning = true;
+            while partitioning {
+                while work[a] < pivot {
+                    a = a + 1;
+                }
+                while work[b] > pivot {
+                    b = b - 1;
+                }
+                if a >= b {
+                    partitioning = false;
+                } else {
+                    sort_swap_ints(&mut work, a, b);
+                    a = a + 1;
+                    b = b - 1;
+                }
+            }
+            if k <= b {
+                hi = b;
+            } else {
+                lo = b + 1;
+            }
+        }
+    }
+    return Option::Some(answer);
+}
+// The n smallest values in ascending order (n clamped to
+// 0..len). Selection by repeated extraction: O(n * len).
+fn sort_smallest_n_ints(xs: &List<Int>, n: Int) -> List<Int> {
+    var count = n;
+    if count < 0 {
+        count = 0;
+    }
+    if count > xs.len() {
+        count = xs.len();
+    }
+    var out: List<Int> = [];
+    var i = 0;
+    while i < count {
+        match sort_kth_smallest_int(xs, i) {
+            Some(v) => {
+                out.push(v);
+            },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn is_sorted_desc_ints(xs: &List<Int>) -> Bool {
+    var i = 1;
+    while i < xs.len() {
+        if xs[i] > xs[i - 1] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Stable sort of values by parallel integer keys (merge sort):
+// equal keys keep their original relative order, which the
+// quicksorts above do not guarantee. Returns false and changes
+// nothing when lengths differ.
+fn sort_pairs_by_key(keys: &mut List<Int>,
+                     values: &mut List<String>) -> Bool {
+    if keys.len() != values.len() {
+        return false;
+    }
+    let n = keys.len();
+    if n < 2 {
+        return true;
+    }
+    var width = 1;
+    while width < n {
+        var start = 0;
+        while start < n {
+            var mid = start + width;
+            if mid > n {
+                mid = n;
+            }
+            var end = start + 2 * width;
+            if end > n {
+                end = n;
+            }
+            var merged_keys: List<Int> = [];
+            var merged_values: List<String> = [];
+            var a = start;
+            var b = mid;
+            while a < mid || b < end {
+                var take_left = false;
+                if b >= end {
+                    take_left = true;
+                } else if a < mid && keys[a] <= keys[b] {
+                    take_left = true;
+                }
+                if take_left {
+                    merged_keys.push(keys[a]);
+                    merged_values.push(
+                        values[a].slice(0, values[a].len()));
+                    a = a + 1;
+                } else {
+                    merged_keys.push(keys[b]);
+                    merged_values.push(
+                        values[b].slice(0, values[b].len()));
+                    b = b + 1;
+                }
+            }
+            var i = 0;
+            while i < merged_keys.len() {
+                keys[start + i] = merged_keys[i];
+                values[start + i] =
+                    merged_values[i].slice(0, merged_values[i].len());
+                i = i + 1;
+            }
+            start = start + 2 * width;
+        }
+        width = width * 2;
+    }
+    return true;
+}
+// Stable sort of strings by byte length (equal lengths keep
+// input order).
+fn sort_strings_by_length(xs: &mut List<String>) -> Unit {
+    var keys: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        keys.push(xs[i].len());
+        i = i + 1;
+    }
+    sort_pairs_by_key(&mut keys, xs);
+}
+// Float sort ascending; NaN values go last (they have no order),
+// -0.0 and 0.0 compare equal. Insertion sort: O(n^2), chosen
+// because the NaN policy makes partitioning subtleties not worth
+// it at the sizes this file targets.
+fn sort_floats(xs: &mut List<Float>) -> Unit {
+    var i = 1;
+    while i < xs.len() {
+        let value = xs[i];
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= 0 {
+            let before = xs[j];
+            var move = false;
+            if value == value && before != before {
+                move = true;
+            } else if value == value && before == before
+                && before > value {
+                move = true;
+            }
+            if move {
+                xs[j + 1] = before;
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        xs[j + 1] = value;
+        i = i + 1;
+    }
+}
+// Merge two ascending-sorted lists into one (duplicates kept).
+fn sort_merge_sorted_ints(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    var j = 0;
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] <= b[j]) {
+            out.push(a[i]);
+            i = i + 1;
+        } else {
+            out.push(b[j]);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+// Set intersection / union of two ascending-sorted lists,
+// duplicates in the inputs collapse to one copy.
+fn sort_intersection_sorted_ints(a: &List<Int>,
+                                 b: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    var j = 0;
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            i = i + 1;
+        } else if b[j] < a[i] {
+            j = j + 1;
+        } else {
+            if out.len() == 0 || out[out.len() - 1] != a[i] {
+                out.push(a[i]);
+            }
+            i = i + 1;
+            j = j + 1;
+        }
+    }
+    return out;
+}
+fn sort_union_sorted_ints(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    let merged = sort_merge_sorted_ints(a, b);
+    var out: List<Int> = [];
+    var i = 0;
+    while i < merged.len() {
+        if out.len() == 0 || out[out.len() - 1] != merged[i] {
+            out.push(merged[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Left-rotate by k positions (k may be negative or larger than
+// the length; it is reduced modulo len).
+fn sort_rotate_ints(xs: &mut List<Int>, k: Int) -> Unit {
+    if xs.len() < 2 {
+        return;
+    }
+    var shift = k % xs.len();
+    if shift < 0 {
+        shift = shift + xs.len();
+    }
+    if shift == 0 {
+        return;
+    }
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[(i + shift) % xs.len()]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < xs.len() {
+        xs[i] = out[i];
+        i = i + 1;
+    }
+}
+// Lexicographic next permutation in place (like C++
+// std::next_permutation). Returns false and leaves the list in
+// ascending order when it was already the last permutation.
+fn sort_next_permutation_ints(xs: &mut List<Int>) -> Bool {
+    if xs.len() < 2 {
+        return false;
+    }
+    var i = xs.len() - 2;
+    var found = false;
+    while !found && i >= 0 {
+        if xs[i] < xs[i + 1] {
+            found = true;
+        } else {
+            i = i - 1;
+        }
+    }
+    if !found {
+        reverse_ints(xs);
+        return false;
+    }
+    var j = xs.len() - 1;
+    while xs[j] <= xs[i] {
+        j = j - 1;
+    }
+    sort_swap_ints(xs, i, j);
+    var a = i + 1;
+    var b = xs.len() - 1;
+    while a < b {
+        sort_swap_ints(xs, a, b);
+        a = a + 1;
+        b = b - 1;
+    }
+    return true;
+}

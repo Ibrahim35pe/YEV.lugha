@@ -898,3 +898,76 @@ fn sens_is_near(r: &SensReading, max_range_cm: Float) -> Bool {
 fn sens_heart_rate_plausible(bpm: Float) -> Bool {
     return !sens_is_nan(bpm) && bpm >= 20.0 && bpm <= 250.0;
 }
+
+// ---- deepen_pkg: median filter, complementary fusion, outlier ----
+// Median of three samples: kills single-sample spikes while
+// preserving edges (unlike the moving average).
+fn sens_median3(a: Float, b: Float, c: Float) -> Float {
+    if a <= b {
+        if b <= c { return b; }
+        if a <= c { return c; }
+        return a;
+    }
+    if a <= c { return a; }
+    if b <= c { return c; }
+    return b;
+}
+// Complementary filter step for pitch: trust the gyro short
+// term, the accelerometer long term.
+//   pitch = alpha*(pitch + gyro_dps*dt) + (1-alpha)*accel_pitch
+// alpha_milli 0..1000 (980 typical). Angles in degrees.
+fn sens_complementary_pitch(prev_deg: Float, gyro_dps: Float,
+                            accel_pitch_deg: Float, dt_ms: Int,
+                            alpha_milli: Int) -> Float {
+    if dt_ms < 0 { return prev_deg; }
+    var alpha = toFloat(alpha_milli) / 1000.0;
+    if alpha < 0.0 { alpha = 0.0; }
+    if alpha > 1.0 { alpha = 1.0; }
+    let gyro_pitch = prev_deg
+        + gyro_dps * toFloat(dt_ms) / 1000.0;
+    return alpha * gyro_pitch + (1.0 - alpha) * accel_pitch_deg;
+}
+// Robust outlier test: |x - median| > k * MAD. Returns false
+// (not an outlier) for fewer than 3 samples or zero MAD with x
+// equal to the median; zero MAD with x != median is an outlier.
+fn sens_is_outlier(samples: &List<Float>, x: Float,
+                   k_milli: Int) -> Bool {
+    if samples.len() < 3 { return false; }
+    let med = sens_median_of(samples);
+    var devs: List<Float> = [];
+    var i = 0;
+    while i < samples.len() {
+        devs.push(sens_abs(samples[i] - med));
+        i = i + 1;
+    }
+    let mad = sens_median_of(&devs);
+    let dev = sens_abs(x - med);
+    if mad <= 0.0 { return dev > 0.0; }
+    return dev * 1000.0 > toFloat(k_milli) * mad;
+}
+fn sens_median_of(values: &List<Float>) -> Float {
+    if values.len() == 0 { return 0.0; }
+    var sorted: List<Float> = [];
+    var i = 0;
+    while i < values.len() { sorted.push(values[i]); i = i + 1; }
+    var a = 1;
+    while a < sorted.len() {
+        var b = a;
+        while b > 0 && sorted[b] < sorted[b - 1] {
+            let tmp = sorted[b];
+            sorted[b] = sorted[b - 1];
+            sorted[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 { return sorted[mid]; }
+    return (sorted[mid - 1] + sorted[mid]) / 2.0;
+}
+// Exponential smoothing factor (milli) for a desired time
+// constant: alpha = dt / (tau + dt).
+fn sens_alpha_for_tau(dt_ms: Int, tau_ms: Int) -> Int {
+    if dt_ms <= 0 || tau_ms < 0 { return 0; }
+    return dt_ms * 1000 / (tau_ms + dt_ms);
+}

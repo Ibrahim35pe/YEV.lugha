@@ -1043,3 +1043,106 @@ fn cc_error_name(code: Int) -> String {
     }
     return "invalid";
 }
+
+// ---- deepen_pkg: vCard / iCalendar export, age ----
+// vCard 3.0 for one contact (CRLF line endings, FN/TEL/EMAIL/
+// CATEGORIES). Commas/semicolons in the name are escaped.
+fn cc_vcard(contact: &CcContact) -> String {
+    var out = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:"
+        + cc_escape_vcard(&contact.name) + "\r\n";
+    var i = 0;
+    while i < contact.phones.len() {
+        out += "TEL:" + contact.phones[i] + "\r\n";
+        i = i + 1;
+    }
+    var j = 0;
+    while j < contact.emails.len() {
+        out += "EMAIL:" + contact.emails[j] + "\r\n";
+        j = j + 1;
+    }
+    if contact.tags.len() > 0 {
+        out += "CATEGORIES:";
+        var k = 0;
+        while k < contact.tags.len() {
+            if k > 0 { out += ","; }
+            out += cc_escape_vcard(&contact.tags[k]);
+            k = k + 1;
+        }
+        out += "\r\n";
+    }
+    out += "END:VCARD\r\n";
+    return out;
+}
+fn cc_escape_vcard(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 44 || b == 59 || b == 92 {
+            out += "\\";
+            out += s.slice(i, i + 1);
+        } else if b == 10 {
+            out += "\\n";
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// iCalendar VEVENT (UTC, from epoch minutes) for one event.
+// Recurrence/reminders are not exported (documented subset).
+fn cc_ical_event(event: &CcEvent) -> String {
+    var out = "BEGIN:VEVENT\r\nUID:yev-event-"
+        + to_string(event.id) + "\r\nSUMMARY:"
+        + cc_escape_vcard(&event.title) + "\r\n";
+    out += "DTSTART:" + cc_ical_stamp(event.start_min) + "\r\n";
+    out += "DTEND:" + cc_ical_stamp(event.end_min) + "\r\n";
+    out += "END:VEVENT\r\n";
+    return out;
+}
+// Epoch minutes -> "YYYYMMDDTHHMMSSZ" (UTC).
+fn cc_ical_stamp(epoch_min: Int) -> String {
+    var days = epoch_min / 1440;
+    var rem = epoch_min % 1440;
+    if rem < 0 {
+        rem = rem + 1440;
+        days = days - 1;
+    }
+    let date = cc_civil_from_days(days);
+    let hh = rem / 60;
+    let mm = rem % 60;
+    return cc_pad4(date.year) + cc_pad2(date.month)
+        + cc_pad2(date.day) + "T" + cc_pad2(hh) + cc_pad2(mm)
+        + "00Z";
+}
+fn cc_pad2(v: Int) -> String {
+    if v < 10 && v >= 0 { return "0" + to_string(v); }
+    return to_string(v);
+}
+fn cc_pad4(v: Int) -> String {
+    var s = to_string(v);
+    while s.len() < 4 { s = "0" + s; }
+    return s;
+}
+// Whole years between a birth date and `on` (both CcDate);
+// -1 when `on` is before birth or a date is invalid.
+fn cc_age_years(birth: &CcDate, on: &CcDate) -> Int {
+    // Own range check: cc_date_valid rejects years before 1970,
+    // which are perfectly good birth years.
+    if birth.month < 1 || birth.month > 12
+        || on.month < 1 || on.month > 12
+        || birth.day < 1
+        || birth.day > cc_days_in_month(birth.year, birth.month)
+        || on.day < 1
+        || on.day > cc_days_in_month(on.year, on.month) {
+        return 0 - 1;
+    }
+    var age = on.year - birth.year;
+    if on.month < birth.month
+        || (on.month == birth.month && on.day < birth.day) {
+        age = age - 1;
+    }
+    if age < 0 { return 0 - 1; }
+    return age;
+}

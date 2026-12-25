@@ -637,3 +637,79 @@ fn cloud_health(client: &mut CloudClient, path: &String) -> Bool {
     let response = cloud_get(client, path);
     return response.ok;
 }
+
+// ---- deepen_pkg: backoff, multipart plan, content type ----
+// Exponential backoff with deterministic jitter derived from the
+// attempt number (no RNG state): base * 2^attempt capped at
+// cap_ms, plus jitter in [0, base/4]. attempt starts at 0.
+fn cloud_backoff_ms(base_ms: Int, cap_ms: Int, attempt: Int) -> Int {
+    if base_ms <= 0 || cap_ms <= 0 || attempt < 0 { return 0; }
+    var delay = base_ms;
+    var i = 0;
+    while i < attempt && delay < cap_ms {
+        delay = delay * 2;
+        i = i + 1;
+    }
+    if delay > cap_ms { delay = cap_ms; }
+    let jitter_span = base_ms / 4 + 1;
+    let jitter = (attempt * 2654435761 + 97) % jitter_span;
+    var total = delay + jitter;
+    if total > cap_ms + base_ms / 4 {
+        total = cap_ms + base_ms / 4;
+    }
+    return total;
+}
+// Multipart upload plan: number of parts for total_bytes at
+// part_bytes each (0 bytes -> 0 parts; invalid part size -> -1).
+fn cloud_part_count(total_bytes: Int, part_bytes: Int) -> Int {
+    if part_bytes <= 0 || total_bytes < 0 { return 0 - 1; }
+    if total_bytes == 0 { return 0; }
+    return (total_bytes + part_bytes - 1) / part_bytes;
+}
+// Byte length of part `index` (0-based); last part may be short.
+// -1 when index is outside the plan.
+fn cloud_part_size(total_bytes: Int, part_bytes: Int,
+                   index: Int) -> Int {
+    let count = cloud_part_count(total_bytes, part_bytes);
+    if count < 0 || index < 0 || index >= count { return 0 - 1; }
+    let start = index * part_bytes;
+    var size = total_bytes - start;
+    if size > part_bytes { size = part_bytes; }
+    return size;
+}
+// Content-Type guess from a file extension (lowercase compare).
+fn cloud_content_type_for(name: &String) -> String {
+    var dot = 0 - 1;
+    var i = 0;
+    while i < name.len() {
+        if name.byte_at(i) == 46 { dot = i; }
+        i = i + 1;
+    }
+    if dot < 0 || dot == name.len() - 1 {
+        return "application/octet-stream";
+    }
+    var ext = "";
+    var j = dot + 1;
+    while j < name.len() {
+        var b = name.byte_at(j);
+        if b >= 65 && b <= 90 { b = b + 32; }
+        ext += byte_string(b);
+        j = j + 1;
+    }
+    if &ext == &"json" { return "application/json"; }
+    if &ext == &"txt" || &ext == &"md" { return "text/plain"; }
+    if &ext == &"html" { return "text/html"; }
+    if &ext == &"png" { return "image/png"; }
+    if &ext == &"jpg" || &ext == &"jpeg" { return "image/jpeg"; }
+    if &ext == &"pdf" { return "application/pdf"; }
+    if &ext == &"zip" { return "application/zip"; }
+    if &ext == &"csv" { return "text/csv"; }
+    return "application/octet-stream";
+}
+// True when a presigned URL expiry (epoch seconds) is still in
+// the future with at least `margin_s` to spare.
+fn cloud_presign_valid(expires_at_s: Int, now_s: Int,
+                       margin_s: Int) -> Bool {
+    if margin_s < 0 { return false; }
+    return expires_at_s - now_s > margin_s;
+}

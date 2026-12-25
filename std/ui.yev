@@ -1050,3 +1050,284 @@ fn ui_render_to_ppm(app: &UiApp, path: &String) -> Bool {
     ui_render(app, &mut canvas);
     return gfx_save_ppm(&canvas, path);
 }
+
+
+// --- Switch / radio / dropdown, word wrap, RTL mirroring ---
+// New widget kinds reusing UiWidget fields: switch and radio use
+// `checked`; dropdown stores its options in `text` joined by '|',
+// the selected index in `value`, and open/closed in `checked`.
+// They participate in hit-testing/focus like other interactive
+// kinds via ui_is_interactive2; ui_render draws them through
+// ui_render_extra (call it after ui_render) because the original
+// renderer predates these kinds.
+const UI_SWITCH: Int = 8;
+const UI_RADIO: Int = 9;
+const UI_DROPDOWN: Int = 10;
+
+fn ui_is_interactive2(kind: Int) -> Bool {
+    return ui_is_interactive(kind) || kind == UI_SWITCH
+        || kind == UI_RADIO || kind == UI_DROPDOWN;
+}
+fn ui_add_switch(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
+                 text: &String, on: Bool) -> Int {
+    let id = ui_add_widget(app, UI_SWITCH, x, y, w, h, text);
+    ui_set_checked(app, id, on);
+    return id;
+}
+// Toggle a switch; returns the new state (false for other kinds).
+fn ui_switch_toggle(app: &mut UiApp, id: Int) -> Bool {
+    let at = ui_index(app, id);
+    if at < 0 || app.widgets[at].kind != UI_SWITCH
+        || !app.widgets[at].enabled {
+        return false;
+    }
+    app.widgets[at].checked = !app.widgets[at].checked;
+    ui_emit(app, UI_EVENT_CHANGE, id, 0, 0, 0,
+            if app.widgets[at].checked { 1 } else { 0 });
+    return app.widgets[at].checked;
+}
+fn ui_add_radio(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int,
+                text: &String, parent: Int) -> Int {
+    let id = ui_add_widget(app, UI_RADIO, x, y, w, h, text);
+    ui_set_parent(app, id, parent);
+    return id;
+}
+// Select a radio: every sibling radio with the same parent is
+// unchecked, this one is checked. Returns false for non-radios.
+fn ui_radio_select(app: &mut UiApp, id: Int) -> Bool {
+    let at = ui_index(app, id);
+    if at < 0 || app.widgets[at].kind != UI_RADIO
+        || !app.widgets[at].enabled {
+        return false;
+    }
+    let parent = app.widgets[at].parent;
+    var i = 0;
+    while i < app.widgets.len() {
+        if app.widgets[i].kind == UI_RADIO
+            && app.widgets[i].parent == parent {
+            app.widgets[i].checked = app.widgets[i].id == id;
+        }
+        i = i + 1;
+    }
+    ui_emit(app, UI_EVENT_CHANGE, id, 0, 0, 0, 1);
+    return true;
+}
+// Id of the checked radio in a group (same parent), or -1.
+fn ui_radio_selected(app: &UiApp, parent: Int) -> Int {
+    var i = 0;
+    while i < app.widgets.len() {
+        if app.widgets[i].kind == UI_RADIO
+            && app.widgets[i].parent == parent
+            && app.widgets[i].checked {
+            return app.widgets[i].id;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn ui_dropdown_options(app: &UiApp, id: Int) -> List<String> {
+    var out: List<String> = [];
+    let at = ui_index(app, id);
+    if at >= 0 && app.widgets[at].kind == UI_DROPDOWN {
+    let text = &app.widgets[at].text;
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 124 {
+            out.push(text.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    }
+    return out;
+}
+fn ui_add_dropdown(app: &mut UiApp, x: Int, y: Int, w: Int,
+                   h: Int, options: &List<String>) -> Int {
+    var joined = "";
+    var i = 0;
+    while i < options.len() {
+        if i > 0 {
+            joined += "|";
+        }
+        joined += &options[i];
+        i = i + 1;
+    }
+    return ui_add_widget(app, UI_DROPDOWN, x, y, w, h, &joined);
+}
+fn ui_dropdown_is_open(app: &UiApp, id: Int) -> Bool {
+    let at = ui_index(app, id);
+    return at >= 0 && app.widgets[at].kind == UI_DROPDOWN
+        && app.widgets[at].checked;
+}
+fn ui_dropdown_toggle(app: &mut UiApp, id: Int) -> Bool {
+    let at = ui_index(app, id);
+    if at < 0 || app.widgets[at].kind != UI_DROPDOWN
+        || !app.widgets[at].enabled {
+        return false;
+    }
+    app.widgets[at].checked = !app.widgets[at].checked;
+    return app.widgets[at].checked;
+}
+// Choose option `index`: clamps into range, closes the dropdown,
+// emits CHANGE with the index. Returns the chosen index or -1.
+fn ui_dropdown_select(app: &mut UiApp, id: Int, index: Int) -> Int {
+    let at = ui_index(app, id);
+    if at < 0 || app.widgets[at].kind != UI_DROPDOWN {
+        return 0 - 1;
+    }
+    let count = ui_dropdown_options(app, id).len();
+    if count == 0 {
+        return 0 - 1;
+    }
+    var chosen = index;
+    if chosen < 0 {
+        chosen = 0;
+    }
+    if chosen >= count {
+        chosen = count - 1;
+    }
+    app.widgets[at].value = chosen;
+    app.widgets[at].checked = false;
+    ui_emit(app, UI_EVENT_CHANGE, id, 0, 0, 0, chosen);
+    return chosen;
+}
+fn ui_dropdown_selected_text(app: &UiApp, id: Int) -> String {
+    let at = ui_index(app, id);
+    if at < 0 || app.widgets[at].kind != UI_DROPDOWN {
+        return "";
+    }
+    let options = ui_dropdown_options(app, id);
+    let index = app.widgets[at].value;
+    if index < 0 || index >= options.len() {
+        return "";
+    }
+    return options[index].slice(0, options[index].len());
+}
+// Greedy word wrap to at most max_chars bytes per line (words are
+// space-separated; a word longer than the line is hard-split).
+// Byte-based: multi-byte UTF-8 counts per byte and a hard split
+// can cut a sequence -- wrap Arabic with a generous limit or
+// pre-shape; documented limit.
+fn ui_wrap_text(text: &String, max_chars: Int) -> List<String> {
+    var lines: List<String> = [];
+    if max_chars <= 0 {
+        if text.len() > 0 {
+            lines.push(text.slice(0, text.len()));
+        }
+    } else {
+    var line = "";
+    var i = 0;
+    while i <= text.len() {
+        var word_end = i;
+        while word_end < text.len() && text.byte_at(word_end) != 32
+            && text.byte_at(word_end) != 10 {
+            word_end = word_end + 1;
+        }
+        var word = text.slice(i, word_end);
+        while word.len() > max_chars {
+            if line.len() > 0 {
+                lines.push(line);
+                line = "";
+            }
+            lines.push(word.slice(0, max_chars));
+            word = word.slice(max_chars, word.len());
+        }
+        if word.len() > 0 {
+            if line.len() == 0 {
+                line = word;
+            } else if line.len() + 1 + word.len() <= max_chars {
+                line += " ";
+                line += &word;
+            } else {
+                lines.push(line);
+                line = word;
+            }
+        }
+        if word_end < text.len() && text.byte_at(word_end) == 10 {
+            lines.push(line);
+            line = "";
+        }
+        i = word_end + 1;
+    }
+    if line.len() > 0 || lines.len() == 0 {
+        lines.push(line);
+    }
+    }
+    return lines;
+}
+// Mirror every widget horizontally inside the app width (RTL
+// layout flip). Applying it twice restores the original layout.
+fn ui_mirror_rtl(app: &mut UiApp) -> Unit {
+    var i = 0;
+    while i < app.widgets.len() {
+        app.widgets[i].x = app.w - app.widgets[i].x
+            - app.widgets[i].w;
+        i = i + 1;
+    }
+}
+// Draw switch/radio/dropdown widgets (call after ui_render; an open
+// dropdown also draws its option list below the field).
+fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit {
+    var i = 0;
+    while i < app.widgets.len() {
+        let kind = app.widgets[i].kind;
+        if app.widgets[i].visible
+            && (kind == UI_SWITCH || kind == UI_RADIO
+                || kind == UI_DROPDOWN) {
+            let x = app.widgets[i].x;
+            let y = app.widgets[i].y;
+            let w = app.widgets[i].w;
+            let h = app.widgets[i].h;
+            let id = app.widgets[i].id;
+            if kind == UI_SWITCH {
+                let track = if app.widgets[i].checked {
+                    app.theme_accent
+                } else {
+                    app.theme_border
+                };
+                canvas.fill_rect(x, y + h / 4, w / 2, h / 2, track);
+                let knob_x = if app.widgets[i].checked {
+                    x + w / 2 - h / 2
+                } else {
+                    x
+                };
+                canvas.fill_circle(knob_x + h / 4, y + h / 2,
+                                   h / 4, app.theme_panel);
+            } else if kind == UI_RADIO {
+                canvas.draw_circle(x + h / 2, y + h / 2, h / 3,
+                                   app.theme_border);
+                if app.widgets[i].checked {
+                    canvas.fill_circle(x + h / 2, y + h / 2,
+                                       h / 6, app.theme_accent);
+                }
+            } else {
+                canvas.fill_rect(x, y, w, h, app.theme_field);
+                canvas.draw_rect(x, y, w, h, app.theme_border, 1);
+                let label = ui_dropdown_selected_text(app, id);
+                canvas.draw_text(x + 4, y + 4, &label, app.theme_fg,
+                                 app.widgets[i].text_scale);
+                canvas.fill_triangle(x + w - 14, y + h / 2 - 3,
+                                     x + w - 6, y + h / 2 - 3,
+                                     x + w - 10, y + h / 2 + 3,
+                                     app.theme_fg);
+                if app.widgets[i].checked {
+                    let options = ui_dropdown_options(app, id);
+                    var k = 0;
+                    while k < options.len() {
+                        let oy = y + h + k * h;
+                        canvas.fill_rect(x, oy, w, h,
+                                         app.theme_panel);
+                        canvas.draw_rect(x, oy, w, h,
+                                         app.theme_border, 1);
+                        canvas.draw_text(x + 4, oy + 4, &options[k],
+                                         app.theme_fg,
+                                         app.widgets[i].text_scale);
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+}

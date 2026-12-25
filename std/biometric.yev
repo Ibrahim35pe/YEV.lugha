@@ -428,3 +428,49 @@ fn bio_error_name(code: Int) -> String {
     }
     return "invalid";
 }
+
+// ---- deepen_pkg: backoff schedule, token lifetime ----
+// Suggested wait before the next prompt after `failures`
+// consecutive failures: 0 for the first two, then doubling
+// 5s, 10s, 20s... capped at 300s. Advisory UI pacing; the
+// engine lockout (bio_lockout_duration) remains authoritative.
+fn bio_backoff_ms(failures: Int) -> Int {
+    if failures <= 2 { return 0; }
+    var wait = 5000;
+    var i = 3;
+    while i < failures && wait < 300000 {
+        wait = wait * 2;
+        i = i + 1;
+    }
+    if wait > 300000 { wait = 300000; }
+    return wait;
+}
+// Milliseconds of validity left for a token at `now` (same
+// clock units as issued_at/expires_at); -1 unknown token,
+// 0 when used/revoked/expired.
+fn bio_token_remaining(engine: &BioEngine, token_id: Int,
+                       now: Int) -> Int {
+    let at = bio_token_index(engine, token_id);
+    if at < 0 { return 0 - 1; }
+    let token = &engine.tokens[at];
+    if token.used || token.revoked { return 0; }
+    if now >= token.expires_at { return 0; }
+    return token.expires_at - now;
+}
+// Live (unused, unrevoked, unexpired, current enrollment)
+// token count -- how many operations are currently authorized.
+fn bio_live_token_count(engine: &BioEngine, now: Int) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < engine.tokens.len() {
+        let token = &engine.tokens[i];
+        if !token.used && !token.revoked
+            && token.enrollment_version
+                == engine.enrollment_version
+            && now < token.expires_at {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}

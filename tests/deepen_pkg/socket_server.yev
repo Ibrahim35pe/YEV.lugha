@@ -1,0 +1,29 @@
+// deepen_pkg real-socket server: 3 requests on port 18947.
+//   GET /old  -> 302 redirect to /item (server_redirect)
+//   GET /item -> 200 + ETag + Set-Cookie + CORS, or 304 when
+//                If-None-Match matches (server_conditional)
+// Driven by run_all.py with raw sockets.
+import "../../std/server.yev";
+
+fn dp_old(req: ServerRequest) -> ServerResponse {
+    return server_redirect(302, &"/item");
+}
+fn dp_item(req: ServerRequest) -> ServerResponse {
+    var resp = server_conditional(&req, &"deepen-payload");
+    resp = server_set_cookie(resp, &"sid", &"xyz", 60, true,
+                             false, &"Strict");
+    resp = server_cors(resp, &"https://app.example", &"GET");
+    return resp;
+}
+fn main() -> Int {
+    var srv = server_new();
+    server_get(&mut srv, &"/old", dp_old);
+    server_get(&mut srv, &"/item", dp_item);
+    println("listening on 18947");
+    if server_serve_n(&srv, 18947, 3) {
+        println("served 3 requests");
+        return 0;
+    }
+    println("serve failed");
+    return 1;
+}

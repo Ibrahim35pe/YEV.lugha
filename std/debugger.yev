@@ -361,3 +361,47 @@ fn dbg_snapshot(dbg: &Debugger) -> String {
     out += "\n";
     return out;
 }
+
+// ---- deepen_pkg: conditional hits, trace filter, watch diff ----
+// True when breakpoint `label` has reached at least `threshold`
+// hits (a "break after N hits" condition); unknown label -> false.
+fn dbg_hit_at_least(dbg: &Debugger, label: &String,
+                    threshold: Int) -> Bool {
+    let at = dbg_breakpoint_index(dbg, label);
+    if at < 0 { return false; }
+    return dbg.breakpoints[at].hits >= threshold;
+}
+// Events whose kind equals `kind`, rendered "seq kind label
+// detail" one per line ("" when none match).
+fn dbg_trace_filtered(dbg: &Debugger, kind: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < dbg.events.len() {
+        let e = &dbg.events[i];
+        if &e.kind == kind {
+            out += to_string(e.seq) + " " + e.kind + " "
+                + e.label + " " + e.detail + "\n";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Names of watches that changed more than once (the first set
+// counts as change 1 in dbg_watch, so >1 means real movement).
+fn dbg_changed_watches(dbg: &Debugger) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < dbg.watches.len() {
+        if dbg.watches[i].changes > 1 {
+            out.push(dbg_copy(&dbg.watches[i].name));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Assertion pass ratio per-mille; -1 when nothing asserted yet.
+fn dbg_assert_pass_milli(dbg: &Debugger) -> Int {
+    let total = dbg.assertions_passed + dbg.assertions_failed;
+    if total == 0 { return 0 - 1; }
+    return dbg.assertions_passed * 1000 / total;
+}

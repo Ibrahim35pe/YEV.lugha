@@ -869,3 +869,113 @@ fn sec_error_name(code: Int) -> String {
     }
     return "invalid";
 }
+
+// ---- deepen_pkg: password strength, constant-time compare ----
+// Strength score 0..100: length (up to 40), character classes
+// (up to 40), minus penalties for repeats/sequences/common words.
+// A heuristic meter for UI feedback, not an entropy proof.
+fn sec_password_strength(pw: &String) -> Int {
+    if pw.len() == 0 { return 0; }
+    var score = pw.len() * 4;
+    if score > 40 { score = 40; }
+    var lower = false;
+    var upper = false;
+    var digit = false;
+    var symbol = false;
+    var i = 0;
+    while i < pw.len() {
+        let b = pw.byte_at(i);
+        if b >= 97 && b <= 122 { lower = true; }
+        else if b >= 65 && b <= 90 { upper = true; }
+        else if b >= 48 && b <= 57 { digit = true; }
+        else { symbol = true; }
+        i = i + 1;
+    }
+    if lower { score = score + 10; }
+    if upper { score = score + 10; }
+    if digit { score = score + 10; }
+    if symbol { score = score + 10; }
+    // Penalties: triple repeat and ascending runs.
+    var j = 2;
+    while j < pw.len() {
+        if pw.byte_at(j) == pw.byte_at(j - 1)
+            && pw.byte_at(j) == pw.byte_at(j - 2) {
+            score = score - 8;
+        }
+        if pw.byte_at(j) == pw.byte_at(j - 1) + 1
+            && pw.byte_at(j - 1) == pw.byte_at(j - 2) + 1 {
+            score = score - 6;
+        }
+        j = j + 1;
+    }
+    let lowered = sec_lower(pw);
+    if sec_contains_word(&lowered, &"password")
+        || sec_contains_word(&lowered, &"qwerty")
+        || sec_contains_word(&lowered, &"123456")
+        || sec_contains_word(&lowered, &"letmein") {
+        score = score - 30;
+    }
+    if score < 0 { score = 0; }
+    if score > 100 { score = 100; }
+    return score;
+}
+fn sec_contains_word(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= haystack.len() {
+        var ok = true;
+        var j = 0;
+        while j < needle.len() {
+            if haystack.byte_at(i + j) != needle.byte_at(j) {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        if ok { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+// Constant-time equality for tags/tokens: always scans the full
+// longer length; length difference is folded into the result.
+fn sec_constant_time_equal(a: &String, b: &String) -> Bool {
+    var diff = a.len() ^ b.len();
+    var n = a.len();
+    if b.len() > n { n = b.len(); }
+    var i = 0;
+    while i < n {
+        var x = 0;
+        var y = 0;
+        if i < a.len() { x = a.byte_at(i); }
+        if i < b.len() { y = b.byte_at(i); }
+        diff = diff | (x ^ y);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+// Rotate a secret to a new value through the normal put path
+// (version bumps, tag recomputed); refuses when the key does not
+// exist yet, so rotation cannot silently create a secret.
+fn sec_secret_rotate(vault: &mut SecVault, key: &String,
+                     new_value: &String, now: Int,
+                     expires_at: Int) -> Int {
+    if sec_secret_index(vault, key) < 0 {
+        return SEC_ERR_NOT_FOUND;
+    }
+    return sec_secret_put(vault, key, new_value, now, expires_at);
+}
+// Count secrets expiring within `window_s` from now (already
+// expired ones count too); 0-expiry (never) is excluded.
+fn sec_expiring_within(vault: &SecVault, now: Int,
+                       window_s: Int) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < vault.secrets.len() {
+        let exp = vault.secrets[i].expires_at;
+        if exp != 0 && exp - now <= window_s { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}

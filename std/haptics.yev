@@ -455,3 +455,63 @@ fn hap_verdict_name(code: Int) -> String {
     }
     return "invalid";
 }
+
+// ---- deepen_pkg: scale, concat, amplitude sampling ----
+// Copy of a pattern with intensities scaled by percent
+// (0..200), clamped to 0..100; pauses stay pauses.
+fn hap_pattern_scale(pattern: &HapPattern,
+                     percent: Int) -> HapPattern {
+    var pct = percent;
+    if pct < 0 { pct = 0; }
+    if pct > 200 { pct = 200; }
+    var out = hap_pattern_new(&pattern.name);
+    var i = 0;
+    while i < pattern.segments.len() {
+        let seg = &pattern.segments[i];
+        var intensity = seg.intensity * pct / 100;
+        if intensity > 100 { intensity = 100; }
+        hap_pattern_add(&mut out, seg.duration_ms, intensity,
+                        seg.sharpness);
+        i = i + 1;
+    }
+    return out;
+}
+// Concatenation with an optional silent gap between patterns.
+fn hap_pattern_concat(a: &HapPattern, b: &HapPattern,
+                      gap_ms: Int) -> HapPattern {
+    var out = hap_pattern_new(&a.name);
+    var i = 0;
+    while i < a.segments.len() {
+        let seg = &a.segments[i];
+        hap_pattern_add(&mut out, seg.duration_ms, seg.intensity,
+                        seg.sharpness);
+        i = i + 1;
+    }
+    if gap_ms > 0 {
+        hap_pattern_add_pause(&mut out, gap_ms);
+    }
+    var j = 0;
+    while j < b.segments.len() {
+        let seg = &b.segments[j];
+        hap_pattern_add(&mut out, seg.duration_ms, seg.intensity,
+                        seg.sharpness);
+        j = j + 1;
+    }
+    return out;
+}
+// Intensity at time t_ms into the pattern (0 during pauses and
+// outside the pattern). Lets a UI preview the waveform.
+fn hap_amplitude_at(pattern: &HapPattern, t_ms: Int) -> Int {
+    if t_ms < 0 { return 0; }
+    var cursor = 0;
+    var i = 0;
+    while i < pattern.segments.len() {
+        let seg = &pattern.segments[i];
+        if t_ms < cursor + seg.duration_ms {
+            return seg.intensity;
+        }
+        cursor = cursor + seg.duration_ms;
+        i = i + 1;
+    }
+    return 0;
+}

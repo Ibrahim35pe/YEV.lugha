@@ -915,3 +915,69 @@ fn obs_crash_report(logger: &ObsLogger, tracer: &ObsTracer,
     }
     return obs_join_pieces(pieces);
 }
+
+// ---- deepen_pkg: error rate, burn rate, sampling, span p95 ----
+// Error ratio per-mille from two counters (errors / total);
+// -1 when total is 0 or inputs are inconsistent.
+fn obs_error_rate_milli(errors: Int, total: Int) -> Int {
+    if total <= 0 || errors < 0 || errors > total { return 0 - 1; }
+    return errors * 1000 / total;
+}
+// SLO burn rate in milli-units (1000 = exactly at budget):
+// observed error ratio / allowed ratio, where allowed is
+// (1000 - slo_milli) per-mille. -1 on bad input.
+fn obs_burn_rate_milli(errors: Int, total: Int,
+                       slo_milli: Int) -> Int {
+    if slo_milli < 0 || slo_milli >= 1000 { return 0 - 1; }
+    let rate = obs_error_rate_milli(errors, total);
+    if rate < 0 { return 0 - 1; }
+    return rate * 1000 / (1000 - slo_milli);
+}
+// Deterministic head sampling: same trace id always decides the
+// same way at a given rate (per-mille kept). FNV-1a over the id
+// bytes; rate 0 keeps nothing, 1000 keeps everything.
+fn obs_should_sample(trace_id: &String, rate_milli: Int) -> Bool {
+    if rate_milli <= 0 { return false; }
+    if rate_milli >= 1000 { return true; }
+    var h = 2166136261;
+    var i = 0;
+    while i < trace_id.len() {
+        h = ((h ^ trace_id.byte_at(i)) * 16777619) % 4294967296;
+        i = i + 1;
+    }
+    let bucket = h % 1000;
+    return bucket < rate_milli;
+}
+// Duration percentile (nearest-rank) over finished spans whose
+// name matches; percent 1..100. -1 when no finished span matches.
+fn obs_span_percentile_ms(tracer: &ObsTracer, name: &String,
+                          percent: Int) -> Int {
+    if percent < 1 || percent > 100 { return 0 - 1; }
+    var durations: List<Int> = [];
+    var i = 0;
+    while i < tracer.spans.len() {
+        let span = &tracer.spans[i];
+        if &span.name == name && span.end_ms >= span.start_ms
+            && span.end_ms >= 0 {
+            durations.push(span.end_ms - span.start_ms);
+        }
+        i = i + 1;
+    }
+    if durations.len() == 0 { return 0 - 1; }
+    // Insertion sort (span counts here are modest).
+    var a = 1;
+    while a < durations.len() {
+        var b = a;
+        while b > 0 && durations[b] < durations[b - 1] {
+            let tmp = durations[b];
+            durations[b] = durations[b - 1];
+            durations[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var rank = (percent * durations.len() + 99) / 100;
+    if rank < 1 { rank = 1; }
+    if rank > durations.len() { rank = durations.len(); }
+    return durations[rank - 1];
+}

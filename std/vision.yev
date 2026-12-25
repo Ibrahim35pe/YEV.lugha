@@ -710,3 +710,199 @@ fn vision_load_pgm(path: &String) -> Option<VisionImage> {
     };
     return result;
 }
+
+
+// --- Connected components and morphology ---
+// Threshold/edges existed; counting and measuring the blobs in a
+// binary image (the usual next step) did not. Components are
+// 4-connected regions of pixels >= threshold. Morphology uses a
+// 3x3 structuring element on grayscale (min/max filter), so
+// erode/dilate/open/close work on binary and gray alike.
+struct VisionComponent {
+    label: Int,
+    area: Int,
+    min_x: Int,
+    min_y: Int,
+    max_x: Int,
+    max_y: Int,
+    sum_x: Int,
+    sum_y: Int
+}
+struct VisionLabeling {
+    width: Int,
+    height: Int,
+    labels: List<Int>,
+    components: List<VisionComponent>
+}
+fn vision_label_components(img: &VisionImage,
+                           threshold: Int) -> VisionLabeling {
+    var labels: List<Int> = [];
+    var components: List<VisionComponent> = [];
+    if vision_is_valid(img) {
+    var i = 0;
+    while i < img.width * img.height {
+        labels.push(0 - 1);
+        i = i + 1;
+    }
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let at = y * img.width + x;
+            if labels[at] < 0 && img.pixels[at] >= threshold {
+                let label = components.len();
+                var area = 0;
+                var min_x = x;
+                var min_y = y;
+                var max_x = x;
+                var max_y = y;
+                var sum_x = 0;
+                var sum_y = 0;
+                var stack: List<Int> = [at];
+                labels[at] = label;
+                while stack.len() > 0 {
+                    let cur = match stack.pop() {
+                        Some(v) => v,
+                        None => 0 - 1,
+                    };
+                    if cur >= 0 {
+                        let cx = cur % img.width;
+                        let cy = cur / img.width;
+                        area = area + 1;
+                        sum_x = sum_x + cx;
+                        sum_y = sum_y + cy;
+                        if cx < min_x { min_x = cx; }
+                        if cy < min_y { min_y = cy; }
+                        if cx > max_x { max_x = cx; }
+                        if cy > max_y { max_y = cy; }
+                        if cx > 0 && labels[cur - 1] < 0
+                            && img.pixels[cur - 1] >= threshold {
+                            labels[cur - 1] = label;
+                            stack.push(cur - 1);
+                        }
+                        if cx + 1 < img.width
+                            && labels[cur + 1] < 0
+                            && img.pixels[cur + 1] >= threshold {
+                            labels[cur + 1] = label;
+                            stack.push(cur + 1);
+                        }
+                        if cy > 0 && labels[cur - img.width] < 0
+                            && img.pixels[cur - img.width]
+                                >= threshold {
+                            labels[cur - img.width] = label;
+                            stack.push(cur - img.width);
+                        }
+                        if cy + 1 < img.height
+                            && labels[cur + img.width] < 0
+                            && img.pixels[cur + img.width]
+                                >= threshold {
+                            labels[cur + img.width] = label;
+                            stack.push(cur + img.width);
+                        }
+                    }
+                }
+                components.push(VisionComponent {
+                    label: label, area: area,
+                    min_x: min_x, min_y: min_y,
+                    max_x: max_x, max_y: max_y,
+                    sum_x: sum_x, sum_y: sum_y
+                });
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return VisionLabeling {
+        width: img.width, height: img.height,
+        labels: labels, components: components
+    };
+    }
+    var no_labels: List<Int> = [];
+    var no_components: List<VisionComponent> = [];
+    return VisionLabeling {
+        width: 0, height: 0, labels: no_labels,
+        components: no_components
+    };
+}
+fn vision_component_count(img: &VisionImage,
+                          threshold: Int) -> Int {
+    return vision_label_components(img, threshold)
+        .components.len();
+}
+// Largest component by area, or None when nothing passes.
+fn vision_largest_component(img: &VisionImage,
+                            threshold: Int)
+    -> Option<VisionComponent> {
+    let labeling = vision_label_components(img, threshold);
+    if labeling.components.len() == 0 {
+        return Option::None;
+    }
+    var best = 0;
+    var i = 1;
+    while i < labeling.components.len() {
+        if labeling.components[i].area
+            > labeling.components[best].area {
+            best = i;
+        }
+        i = i + 1;
+    }
+    let c = &labeling.components[best];
+    return Option::Some(VisionComponent {
+        label: c.label, area: c.area,
+        min_x: c.min_x, min_y: c.min_y,
+        max_x: c.max_x, max_y: c.max_y,
+        sum_x: c.sum_x, sum_y: c.sum_y
+    });
+}
+// Centroid in milli-pixels (x*1000, y*1000) for exact checks.
+fn vision_component_centroid_milli(c: &VisionComponent)
+    -> (Int, Int) {
+    if c.area <= 0 {
+        return (0, 0);
+    }
+    return (c.sum_x * 1000 / c.area, c.sum_y * 1000 / c.area);
+}
+fn vision_morph(img: &VisionImage, dilate: Bool) -> VisionImage {
+    var out = vision_new(img.width, img.height, 0);
+    if vision_is_valid(img) {
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            var best = vision_get_clamped(img, x, y);
+            var dy = 0 - 1;
+            while dy <= 1 {
+                var dx = 0 - 1;
+                while dx <= 1 {
+                    let v = vision_get_clamped(img, x + dx, y + dy);
+                    if dilate && v > best {
+                        best = v;
+                    }
+                    if !dilate && v < best {
+                        best = v;
+                    }
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            out.pixels[y * img.width + x] = best;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    }
+    return out;
+}
+fn vision_erode(img: &VisionImage) -> VisionImage {
+    return vision_morph(img, false);
+}
+fn vision_dilate(img: &VisionImage) -> VisionImage {
+    return vision_morph(img, true);
+}
+// Open removes specks smaller than the element; close fills gaps.
+fn vision_open(img: &VisionImage) -> VisionImage {
+    return vision_dilate(&vision_erode(img));
+}
+fn vision_close(img: &VisionImage) -> VisionImage {
+    return vision_erode(&vision_dilate(img));
+}

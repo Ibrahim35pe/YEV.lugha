@@ -1000,3 +1000,166 @@ fn loc_weekday_name(locale: &String, weekday: Int) -> String {
     }
     return "Saturday";
 }
+
+
+// --- Relative time and list formatting ---
+// "قبل ٥ دقائق" / "in 2 hours" with correct Arabic plural forms
+// (via loc_plural_category) and locale digits, plus natural list
+// joining ("أ، ب و ج" / "a, b, and c"). Arabic units: second,
+// minute, hour, day, week, month (30d), year (365d). Other
+// locales fall back to English wording with locale digits.
+fn loc_relative_unit_ar(unit: Int, category: Int) -> String {
+    if unit == 0 {
+        if category == LOC_PLURAL_ONE { return "ثانية"; }
+        if category == LOC_PLURAL_TWO { return "ثانيتين"; }
+        if category == LOC_PLURAL_FEW { return "ثوانٍ"; }
+        return "ثانية";
+    }
+    if unit == 1 {
+        if category == LOC_PLURAL_ONE { return "دقيقة"; }
+        if category == LOC_PLURAL_TWO { return "دقيقتين"; }
+        if category == LOC_PLURAL_FEW { return "دقائق"; }
+        return "دقيقة";
+    }
+    if unit == 2 {
+        if category == LOC_PLURAL_ONE { return "ساعة"; }
+        if category == LOC_PLURAL_TWO { return "ساعتين"; }
+        if category == LOC_PLURAL_FEW { return "ساعات"; }
+        return "ساعة";
+    }
+    if unit == 3 {
+        if category == LOC_PLURAL_ONE { return "يوم"; }
+        if category == LOC_PLURAL_TWO { return "يومين"; }
+        if category == LOC_PLURAL_FEW { return "أيام"; }
+        return "يومًا";
+    }
+    if unit == 4 {
+        if category == LOC_PLURAL_ONE { return "أسبوع"; }
+        if category == LOC_PLURAL_TWO { return "أسبوعين"; }
+        if category == LOC_PLURAL_FEW { return "أسابيع"; }
+        return "أسبوعًا";
+    }
+    if unit == 5 {
+        if category == LOC_PLURAL_ONE { return "شهر"; }
+        if category == LOC_PLURAL_TWO { return "شهرين"; }
+        if category == LOC_PLURAL_FEW { return "أشهر"; }
+        return "شهرًا";
+    }
+    if category == LOC_PLURAL_ONE { return "سنة"; }
+    if category == LOC_PLURAL_TWO { return "سنتين"; }
+    if category == LOC_PLURAL_FEW { return "سنوات"; }
+    return "سنة";
+}
+fn loc_relative_unit_en(unit: Int, count: Int) -> String {
+    var base = "second";
+    if unit == 1 {
+        base = "minute";
+    } else if unit == 2 {
+        base = "hour";
+    } else if unit == 3 {
+        base = "day";
+    } else if unit == 4 {
+        base = "week";
+    } else if unit == 5 {
+        base = "month";
+    } else if unit == 6 {
+        base = "year";
+    }
+    if count == 1 {
+        return base.slice(0, base.len());
+    }
+    var plural = base.slice(0, base.len());
+    plural += "s";
+    return plural;
+}
+// Relative time for a signed offset in seconds: negative = past
+// ("قبل ..." / "... ago"), positive = future ("بعد ..." /
+// "in ..."), |offset| < 5s = "الآن" / "now".
+fn loc_relative_time(locale: &String, offset_seconds: Int) -> String {
+    let arabic = loc_language_of(locale) == "ar";
+    var magnitude = offset_seconds;
+    if magnitude < 0 {
+        magnitude = 0 - magnitude;
+    }
+    if magnitude < 5 {
+        if arabic {
+            return "الآن";
+        }
+        return "now";
+    }
+    var unit = 0;
+    var count = magnitude;
+    if magnitude >= 31536000 {
+        unit = 6;
+        count = magnitude / 31536000;
+    } else if magnitude >= 2592000 {
+        unit = 5;
+        count = magnitude / 2592000;
+    } else if magnitude >= 604800 {
+        unit = 4;
+        count = magnitude / 604800;
+    } else if magnitude >= 86400 {
+        unit = 3;
+        count = magnitude / 86400;
+    } else if magnitude >= 3600 {
+        unit = 2;
+        count = magnitude / 3600;
+    } else if magnitude >= 60 {
+        unit = 1;
+        count = magnitude / 60;
+    }
+    let number = loc_format_int(locale, count);
+    if arabic {
+        let category = loc_plural_category(locale, count);
+        let unit_word = loc_relative_unit_ar(unit, category);
+        var phrase = "";
+        if category == LOC_PLURAL_ONE
+            || category == LOC_PLURAL_TWO {
+            phrase = unit_word;
+        } else {
+            phrase = number + " " + &unit_word;
+        }
+        if offset_seconds < 0 {
+            return "قبل " + &phrase;
+        }
+        return "بعد " + &phrase;
+    }
+    let unit_word = loc_relative_unit_en(unit, count);
+    if offset_seconds < 0 {
+        return number + " " + &unit_word + " ago";
+    }
+    return "in " + &number + " " + &unit_word;
+}
+// Natural list: Arabic joins with "، " and a final " و ";
+// English with ", " and a final ", and " (Oxford comma).
+fn loc_format_list(locale: &String, items: &List<String>) -> String {
+    if items.len() == 0 {
+        return "";
+    }
+    if items.len() == 1 {
+        return items[0].slice(0, items[0].len());
+    }
+    let arabic = loc_language_of(locale) == "ar";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < items.len() {
+        if i > 0 {
+            if i == items.len() - 1 {
+                if arabic {
+                    pieces.push(" و ");
+                } else if items.len() > 2 {
+                    pieces.push(", and ");
+                } else {
+                    pieces.push(" and ");
+                }
+            } else if arabic {
+                pieces.push("، ");
+            } else {
+                pieces.push(", ");
+            }
+        }
+        pieces.push(items[i].slice(0, items[i].len()));
+        i = i + 1;
+    }
+    return loc_join_pieces(pieces);
+}

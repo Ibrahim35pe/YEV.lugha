@@ -1268,3 +1268,99 @@ fn btn_nfc_write(session: &mut BtnNfcSession,
     session.writes = session.writes + 1;
     return btn_ndef_encode(records);
 }
+
+// ---- deepen_pkg: CRC-16, BLE advertisement, path-loss range ----
+// CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over byte
+// values 0..255 (out-of-range bytes are masked). Check value
+// for "123456789" is 0x29B1 = 10673.
+fn btn_crc16_ccitt(data: &List<Int>) -> Int {
+    var crc = 65535;
+    var i = 0;
+    while i < data.len() {
+        crc = crc ^ ((data[i] & 255) << 8);
+        var bit = 0;
+        while bit < 8 {
+            if (crc & 32768) != 0 {
+                crc = ((crc << 1) ^ 4129) & 65535;
+            } else {
+                crc = (crc << 1) & 65535;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+// Extract the Complete/Shortened Local Name (AD types 0x09 /
+// 0x08) from a BLE advertisement payload of AD structures
+// [len, type, data...]. "" when absent or malformed.
+fn btn_ad_local_name(ad: &List<Int>) -> String {
+    var i = 0;
+    while i + 1 < ad.len() {
+        let len = ad[i] & 255;
+        if len == 0 { return ""; }
+        if i + len >= ad.len() + 1 { return ""; }
+        let ad_type = ad[i + 1] & 255;
+        if ad_type == 9 || ad_type == 8 {
+            var out = "";
+            var j = i + 2;
+            while j < i + 1 + len && j < ad.len() {
+                out += byte_string(ad[j] & 255);
+                j = j + 1;
+            }
+            return out;
+        }
+        i = i + 1 + len;
+    }
+    return "";
+}
+// Manufacturer company id (little-endian u16) from AD type
+// 0xFF, or -1 when absent/malformed.
+fn btn_ad_company_id(ad: &List<Int>) -> Int {
+    var i = 0;
+    while i + 1 < ad.len() {
+        let len = ad[i] & 255;
+        if len == 0 { return 0 - 1; }
+        if i + len >= ad.len() + 1 { return 0 - 1; }
+        if (ad[i + 1] & 255) == 255 && len >= 3 {
+            return (ad[i + 2] & 255) | ((ad[i + 3] & 255) << 8);
+        }
+        i = i + 1 + len;
+    }
+    return 0 - 1;
+}
+// Log-distance path-loss range estimate in milli-metres:
+// d = 10^((tx_power - rssi) / (10 * n)), n = path-loss
+// exponent x10 (20 = free space). Rough by nature (walls,
+// orientation); -1 on bad input.
+fn btn_range_milli_m(rssi_dbm: Int, tx_power_dbm: Int,
+                     exponent_x10: Int) -> Int {
+    if exponent_x10 <= 0 { return 0 - 1; }
+    let exponent = toFloat(tx_power_dbm - rssi_dbm)
+        / toFloat(exponent_x10);
+    // 10^exponent via exp(exponent * ln 10), series-free using
+    // repeated squaring on integer part + sens-style exp approx.
+    var whole = toInt(exponent);
+    if exponent < 0.0 && toFloat(whole) != exponent {
+        whole = whole - 1;
+    }
+    let frac = exponent - toFloat(whole);
+    var scale: Float = 1.0;
+    var i = 0;
+    if whole >= 0 {
+        while i < whole { scale = scale * 10.0; i = i + 1; }
+    } else {
+        while i < 0 - whole { scale = scale / 10.0; i = i + 1; }
+    }
+    // 10^frac for frac in [0,1): exp(frac*ln10) Taylor.
+    let x = frac * 2.302585092994046;
+    var term: Float = 1.0;
+    var sum: Float = 1.0;
+    var n = 1;
+    while n <= 18 {
+        term = term * x / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    return toInt(scale * sum * 1000.0 + 0.5);
+}

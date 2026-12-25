@@ -384,6 +384,14 @@ enum PreparedPlace {
         idx_t: Temp,
         ty: Type,
     },
+    /// Computed property: load calls the getter, store calls the
+    /// setter. The base is evaluated once, in `prepare_place`.
+    Property {
+        base_t: Temp,
+        base_ty: Type,
+        name: String,
+        ty: Type,
+    },
     Invalid,
 }
 
@@ -392,6 +400,7 @@ impl PreparedPlace {
         match self {
             PreparedPlace::Local { ty, .. }
             | PreparedPlace::Field { ty, .. }
+            | PreparedPlace::Property { ty, .. }
             | PreparedPlace::Index { ty, .. } => ty.clone(),
             PreparedPlace::Invalid => Type::Error,
         }
@@ -410,8 +419,10 @@ struct Lower<'a> {
     scopes: Vec<HashMap<String, LocalInfo>>,
     ret_ty: Type,
     self_type: Option<String>,
-    /// (continue, break, defer-frame depth of the loop body block)
-    loops: Vec<(String, String, usize)>,
+    /// (label, continue, break, defer-frame depth of the loop
+    /// body block). A labeled break/continue targets the matching
+    /// entry; its defer depth makes inner scopes' defers run too.
+    loops: Vec<(Option<String>, String, String, usize)>,
     /// Deferred blocks per enclosing block scope, in registration
     /// order; they run LIFO at every exit of that scope.
     defers: Vec<Vec<Block>>,
@@ -788,6 +799,21 @@ impl<'a> Lower<'a> {
         (tail, ty)
     }
 
+    fn loop_target(
+        &self,
+        label: &Option<String>,
+    ) -> Option<(Option<String>, String, String, usize)> {
+        match label {
+            Some(name) => self
+                .loops
+                .iter()
+                .rev()
+                .find(|(l, _, _, _)| l.as_deref() == Some(name.as_str()))
+                .cloned(),
+            None => self.loops.last().cloned(),
+        }
+    }
+
     fn stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Let {
@@ -866,16 +892,16 @@ impl<'a> Lower<'a> {
                 let l = self.label("after_ret");
                 self.emit(Inst::Label(l));
             }
-            Stmt::Break(_) => {
-                if let Some((_, brk, defer_depth)) = self.loops.last().cloned() {
+            Stmt::Break(label, _) => {
+                if let Some((_, _, brk, defer_depth)) = self.loop_target(label) {
                     self.run_defers_from(defer_depth);
                     self.emit(Inst::Br(brk));
                     let l = self.label("after_break");
                     self.emit(Inst::Label(l));
                 }
             }
-            Stmt::Continue(_) => {
-                if let Some((cont, _, defer_depth)) = self.loops.last().cloned() {
+            Stmt::Continue(label, _) => {
+                if let Some((_, cont, _, defer_depth)) = self.loop_target(label) {
                     self.run_defers_from(defer_depth);
                     self.emit(Inst::Br(cont));
                     let l = self.label("after_cont");
@@ -910,7 +936,9 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::Br(end_l.clone()));
                 self.emit(Inst::Label(end_l));
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, body, label, ..
+            } => {
                 let cond_l = self.label("while_cond");
                 let body_l = self.label("while_body");
                 let end_l = self.label("while_end");
@@ -919,8 +947,12 @@ impl<'a> Lower<'a> {
                 let (c, _) = self.expr(cond, Some(&Type::Bool));
                 self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
                 self.emit(Inst::Label(body_l));
-                self.loops
-                    .push((cond_l.clone(), end_l.clone(), self.defers.len()));
+                self.loops.push((
+                    label.clone(),
+                    cond_l.clone(),
+                    end_l.clone(),
+                    self.defers.len(),
+                ));
                 self.block(body, None);
                 self.loops.pop();
                 self.emit(Inst::Br(cond_l));
@@ -932,6 +964,7 @@ impl<'a> Lower<'a> {
                 to,
                 inclusive,
                 body,
+                label,
                 ..
             } => {
                 let (from_t, _) = self.expr(from, Some(&Type::Int));
@@ -970,8 +1003,12 @@ impl<'a> Lower<'a> {
                         drop_owned: false,
                     },
                 );
-                self.loops
-                    .push((inc_l.clone(), end_l.clone(), self.defers.len()));
+                self.loops.push((
+                    label.clone(),
+                    inc_l.clone(),
+                    end_l.clone(),
+                    self.defers.len(),
+                ));
                 self.block(body, None);
                 self.loops.pop();
                 self.scopes.pop();
@@ -999,7 +1036,11 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::Label(end_l));
             }
             Stmt::ForEach {
-                name, iter, body, ..
+                name,
+                iter,
+                body,
+                label,
+                ..
             } => {
                 let (iter_t, iter_ty) = self.expr_borrowed(iter);
                 let (elem_ty, is_string) = match iter_ty.deref_ty() {
@@ -1059,8 +1100,12 @@ impl<'a> Lower<'a> {
                         drop_owned: false,
                     },
                 );
-                self.loops
-                    .push((inc_l.clone(), end_l.clone(), self.defers.len()));
+                self.loops.push((
+                    label.clone(),
+                    inc_l.clone(),
+                    end_l.clone(),
+                    self.defers.len(),
+                ));
                 self.block(body, None);
                 self.loops.pop();
                 self.scopes.pop();
@@ -1390,6 +1435,14 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+                if let Some((_, _, sig)) = self.checker.property_sig(&base_ty, field, true) {
+                    return PreparedPlace::Property {
+                        base_t,
+                        base_ty,
+                        name: field.clone(),
+                        ty: sig.params.get(1).cloned().unwrap_or(Type::Error),
+                    };
+                }
                 PreparedPlace::Invalid
             }
             ExprKind::Index(base, idx) => {
@@ -1409,6 +1462,36 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Call a computed property's getter (`value: None`) or setter.
+    fn property_call(
+        &mut self,
+        base_t: Temp,
+        base_ty: &Type,
+        prop: &str,
+        setter: bool,
+        value: Option<Temp>,
+    ) -> Option<(Temp, Type)> {
+        let (decl_owner, concrete, _) = self.checker.property_sig(base_ty, prop, setter)?;
+        let method = format!("${}${prop}", if setter { "set" } else { "get" });
+        let (key, sig) = self.ensure_method_lowered(&decl_owner, &method, &concrete)?;
+        if let Some(self_ty) = sig.params.first() {
+            self.temp_types.insert(base_t, self_ty.clone());
+        }
+        let mut arg_temps = vec![base_t];
+        if let Some(v) = value {
+            arg_temps.push(v);
+        }
+        let t = self.temp(sig.ret.clone());
+        self.emit(Inst::Call(
+            t,
+            key,
+            arg_temps,
+            sig.params.clone(),
+            sig.ret.clone(),
+        ));
+        Some((t, sig.ret))
+    }
+
     fn load_prepared(&mut self, prepared: &PreparedPlace) -> Temp {
         let ty = prepared.ty().deref_ty();
         match prepared {
@@ -1422,6 +1505,19 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::FieldLoad(t, *base_t, *idx, ty));
                 t
             }
+            PreparedPlace::Property {
+                base_t,
+                base_ty,
+                name,
+                ..
+            } => match self.property_call(*base_t, base_ty, name, false, None) {
+                Some((t, _)) => t,
+                None => {
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(t, 0));
+                    t
+                }
+            },
             PreparedPlace::Index { base_t, idx_t, .. } => {
                 let t = self.temp(ty.clone());
                 self.emit(Inst::RtCall(
@@ -1472,6 +1568,14 @@ impl<'a> Lower<'a> {
             }
             PreparedPlace::Field { base_t, idx, .. } => {
                 self.emit(Inst::FieldStore(*base_t, *idx, temp));
+            }
+            PreparedPlace::Property {
+                base_t,
+                base_ty,
+                name,
+                ..
+            } => {
+                self.property_call(*base_t, base_ty, name, true, Some(temp));
             }
             PreparedPlace::Index { base_t, idx_t, .. } => {
                 let t = self.temp(Type::Unit);
@@ -1535,6 +1639,54 @@ impl<'a> Lower<'a> {
         if let Some(t) = self.subst.get(name) {
             return t.clone();
         }
+        // `Self` inside `impl List`/`impl Option`/`impl Result`
+        // (plain or encoded concrete owner) is the builtin
+        // generic type itself.
+        match name {
+            "List" => {
+                return Type::List(Box::new(
+                    self.subst
+                        .get("T")
+                        .cloned()
+                        .unwrap_or_else(|| Type::Param("T".to_string())),
+                ));
+            }
+            "Option" => {
+                return Type::Option(Box::new(
+                    self.subst
+                        .get("T")
+                        .cloned()
+                        .unwrap_or_else(|| Type::Param("T".to_string())),
+                ));
+            }
+            "Result" => {
+                return Type::Result(
+                    Box::new(
+                        self.subst
+                            .get("T")
+                            .cloned()
+                            .unwrap_or_else(|| Type::Param("T".to_string())),
+                    ),
+                    Box::new(
+                        self.subst
+                            .get("E")
+                            .cloned()
+                            .unwrap_or_else(|| Type::Param("E".to_string())),
+                    ),
+                );
+            }
+            _ => {}
+        }
+        if let Some((base, args)) = crate::checker::generic_instance(name) {
+            match (base.as_str(), args.as_slice()) {
+                ("List", [elem]) => return Type::List(Box::new(elem.clone())),
+                ("Option", [elem]) => return Type::Option(Box::new(elem.clone())),
+                ("Result", [ok, err]) => {
+                    return Type::Result(Box::new(ok.clone()), Box::new(err.clone()));
+                }
+                _ => {}
+            }
+        }
         match name {
             "Bool" => Type::Bool,
             "Int" => Type::Int,
@@ -1583,6 +1735,9 @@ impl<'a> Lower<'a> {
                             return (t, fty);
                         }
                     }
+                }
+                if let Some(result) = self.property_call(base_t, &base_ty, field, false, None) {
+                    return result;
                 }
                 self.expr(e, None)
             }
@@ -1740,6 +1895,13 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::ConstInt(t, 0));
                 (t, Type::Unit)
             }
+            ExprKind::Yield(_) => {
+                // The checker rejects a surviving `yield`; lowering
+                // stays total for error recovery.
+                let t = self.temp(Type::Unit);
+                self.emit(Inst::ConstInt(t, 0));
+                (t, Type::Unit)
+            }
             ExprKind::Guard { cond, els } => {
                 let (c, _) = self.expr(cond, Some(&Type::Bool));
                 let els_l = self.label("guard_else");
@@ -1789,6 +1951,11 @@ impl<'a> Lower<'a> {
                             return (t, fty);
                         }
                     }
+                }
+                // Computed property: a getter call; the root is not
+                // moved (the value is freshly produced).
+                if let Some(result) = self.property_call(base_t, &base_ty, field, false, None) {
+                    return result;
                 }
                 let t = self.temp(Type::Error);
                 self.emit(Inst::ConstInt(t, 0));
@@ -2104,16 +2271,7 @@ impl<'a> Lower<'a> {
             },
             ExprKind::Field(base, field) => {
                 let bt = self.guess_ty(base)?.deref_ty();
-                match bt {
-                    Type::Tuple(ts) => field.parse::<usize>().ok().and_then(|i| ts.get(i).cloned()),
-                    Type::Named(name) => self.checker.structs.get(&name).and_then(|info| {
-                        info.fields
-                            .iter()
-                            .find(|(n, _)| n == field)
-                            .map(|(_, t)| t.clone())
-                    }),
-                    _ => None,
-                }
+                self.checker.readable_field_type(&bt, field)
             }
             ExprKind::Index(base, _) => match self.guess_ty(base)?.deref_ty() {
                 Type::List(elem) => Some(*elem),
@@ -3034,12 +3192,12 @@ impl<'a> Lower<'a> {
             let owner = match base_ty.deref_ty() {
                 Type::Named(n) => Some(n),
                 Type::Str => Some("String".to_string()),
-                Type::List(_) => Some("List".to_string()),
+                Type::List(_) | Type::Option(_) | Type::Result(_, _) => {
+                    crate::checker::builtin_concrete_owner(&base_ty)
+                }
                 Type::Int => Some("Int".to_string()),
                 Type::Float => Some("Float".to_string()),
                 Type::Bool => Some("Bool".to_string()),
-                Type::Option(_) => Some("Option".to_string()),
-                Type::Result(_, _) => Some("Result".to_string()),
                 Type::Tuple(_) => Some("Tuple".to_string()),
                 Type::Unit => Some("Unit".to_string()),
                 Type::Fn(_, _, _) => Some("Fn".to_string()),

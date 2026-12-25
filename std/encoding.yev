@@ -361,3 +361,441 @@ fn url_decode(s: &String) -> Option<String> {
     }
     return Option::Some(encoding_join_pieces(pieces));
 }
+
+// ---------- Deepened encoding (added wave) ----------
+// --- Base64url (RFC 4648 section 5) and unpadded base64 ---
+// Encoding translates the standard alphabet; decoding validates
+// the urlsafe alphabet, translates back, and reuses the strict
+// canonical decoder, so pad-bit rules are identical.
+fn base64_url_encode(s: &String) -> String {
+    let standard = base64_encode(s);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < standard.len() {
+        let b = standard.byte_at(i);
+        if b == 43 {
+            pieces.push("-");
+        } else if b == 47 {
+            pieces.push("_");
+        } else {
+            pieces.push(standard.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return encoding_join_pieces(pieces);
+}
+fn base64_url_decode(s: &String) -> Option<String> {
+    var translated = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 45 {
+            translated += "+";
+        } else if b == 95 {
+            translated += "/";
+        } else if b == 43 || b == 47 {
+            // Standard-alphabet characters are not urlsafe input.
+            return Option::None;
+        } else {
+            translated += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return base64_decode(&translated);
+}
+// Unpadded base64 (JWT style): encode strips "=", decode accepts
+// a missing pad but rejects "=" in the input and the impossible
+// length % 4 == 1. Canonical pad bits are still enforced.
+fn base64_encode_no_pad(s: &String) -> String {
+    let standard = base64_encode(s);
+    var end = standard.len();
+    while end > 0 && standard.byte_at(end - 1) == 61 {
+        end = end - 1;
+    }
+    return standard.slice(0, end);
+}
+fn base64_decode_no_pad(s: &String) -> Option<String> {
+    if s.len() % 4 == 1 {
+        return Option::None;
+    }
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 61 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    var padded = s.slice(0, s.len());
+    while padded.len() % 4 != 0 {
+        padded += "=";
+    }
+    return base64_decode(&padded);
+}
+fn base64_url_encode_no_pad(s: &String) -> String {
+    let standard = base64_url_encode(s);
+    var end = standard.len();
+    while end > 0 && standard.byte_at(end - 1) == 61 {
+        end = end - 1;
+    }
+    return standard.slice(0, end);
+}
+fn base64_url_decode_no_pad(s: &String) -> Option<String> {
+    if s.len() % 4 == 1 {
+        return Option::None;
+    }
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 61 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    var padded = s.slice(0, s.len());
+    while padded.len() % 4 != 0 {
+        padded += "=";
+    }
+    return base64_url_decode(&padded);
+}
+// --- Base32 (RFC 4648, A-Z2-7 with padding) ---
+fn base32_encode_bytes(bytes: &List<Int>) -> Option<String> {
+    if !encoding_bytes_valid(bytes) {
+        return Option::None;
+    }
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        // Gather up to 5 bytes into a 40-bit accumulator.
+        var acc = 0;
+        var count = 0;
+        while count < 5 && i + count < bytes.len() {
+            acc = acc * 256 + bytes[i + count];
+            count = count + 1;
+        }
+        // Valid output chars for 1..5 input bytes: 2,4,5,7,8.
+        var chars = 8;
+        if count == 1 {
+            chars = 2;
+        } else if count == 2 {
+            chars = 4;
+        } else if count == 3 {
+            chars = 5;
+        } else if count == 4 {
+            chars = 7;
+        }
+        let total_bits = count * 8;
+        var group = "";
+        var c = 0;
+        while c < 8 {
+            if c < chars {
+                // 5-bit field starting at bit (total_bits - 5*(c+1))
+                // from the left; pad the accumulator conceptually.
+                let shift = total_bits - 5 * (c + 1);
+                var value = 0;
+                if shift >= 0 {
+                    value = (acc / encoding_pow2(shift)) % 32;
+                } else {
+                    value = (acc * encoding_pow2(0 - shift)) % 32;
+                }
+                group += alphabet.slice(value, value + 1);
+            } else {
+                group += "=";
+            }
+            c = c + 1;
+        }
+        pieces.push(group);
+        i = i + count;
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+fn encoding_pow2(n: Int) -> Int {
+    var result = 1;
+    var i = 0;
+    while i < n {
+        result = result * 2;
+        i = i + 1;
+    }
+    return result;
+}
+fn base32_encode(s: &String) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return match base32_encode_bytes(&bytes) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn encoding_b32_value(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 50 && b <= 55 {
+        return b - 50 + 26;
+    }
+    return 0 - 1;
+}
+// Strict decode: length a multiple of 8, canonical padding counts
+// (0, 1, 3, 4 or 6 '='), uppercase alphabet only, zero pad bits.
+fn base32_decode_bytes(s: &String) -> Option<List<Int> > {
+    if s.len() % 8 != 0 {
+        return Option::None;
+    }
+    var padding = 0;
+    var i = s.len() - 1;
+    var counting = true;
+    while counting && i >= 0 {
+        if s.byte_at(i) == 61 {
+            padding = padding + 1;
+            i = i - 1;
+        } else {
+            counting = false;
+        }
+    }
+    if padding != 0 && padding != 1 && padding != 3 && padding != 4
+        && padding != 6 {
+        return Option::None;
+    }
+    if s.len() == 0 && padding != 0 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var pos = 0;
+    while pos < s.len() {
+        let is_last = pos + 8 == s.len();
+        var group_pad = 0;
+        if is_last {
+            group_pad = padding;
+        }
+        var acc = 0;
+        var c = 0;
+        while c < 8 {
+            let b = s.byte_at(pos + c);
+            if c >= 8 - group_pad {
+                if b != 61 {
+                    return Option::None;
+                }
+                acc = acc * 32;
+            } else {
+                let v = encoding_b32_value(b);
+                if v < 0 {
+                    return Option::None;
+                }
+                acc = acc * 32 + v;
+            }
+            c = c + 1;
+        }
+        // Bytes in this group and the pad bits that must be zero.
+        var bytes_here = 5;
+        var pad_bits = 0;
+        if group_pad == 6 {
+            bytes_here = 1;
+            pad_bits = 2;
+        } else if group_pad == 4 {
+            bytes_here = 2;
+            pad_bits = 4;
+        } else if group_pad == 3 {
+            bytes_here = 3;
+            pad_bits = 1;
+        } else if group_pad == 1 {
+            bytes_here = 4;
+            pad_bits = 3;
+        }
+        if pad_bits > 0
+            && (acc / encoding_pow2(5 * group_pad))
+                % encoding_pow2(pad_bits) != 0 {
+            return Option::None;
+        }
+        var k = 0;
+        while k < bytes_here {
+            let shift = 40 - 8 * (k + 1);
+            out.push((acc / encoding_pow2(shift)) % 256);
+            k = k + 1;
+        }
+        pos = pos + 8;
+    }
+    return Option::Some(out);
+}
+fn base32_decode(s: &String) -> Option<String> {
+    let decoded: Option<List<Int> > = base32_decode_bytes(s);
+    return match decoded {
+        Some(bytes) => encoding_bytes_to_string(&bytes),
+        None => Option::None
+    };
+}
+// --- UTF-8 validation and codepoints (strict) ---
+// Rejects overlong forms, surrogates (U+D800..U+DFFF), values
+// above U+10FFFF, stray continuation bytes and truncations --
+// the full RFC 3629 / Unicode conformance set, not just shapes.
+fn utf8_codepoints(s: &String) -> Option<List<Int> > {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        if b0 < 128 {
+            out.push(b0);
+            i = i + 1;
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= s.len() {
+                return Option::None;
+            }
+            let b1 = s.byte_at(i + 1);
+            if b1 < 128 || b1 > 191 {
+                return Option::None;
+            }
+            out.push((b0 - 192) * 64 + (b1 - 128));
+            i = i + 2;
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= s.len() {
+                return Option::None;
+            }
+            let b1 = s.byte_at(i + 1);
+            let b2 = s.byte_at(i + 2);
+            if b2 < 128 || b2 > 191 {
+                return Option::None;
+            }
+            if b0 == 224 && (b1 < 160 || b1 > 191) {
+                return Option::None;
+            }
+            if b0 == 237 && (b1 < 128 || b1 > 159) {
+                return Option::None;
+            }
+            if b0 != 224 && b0 != 237 && (b1 < 128 || b1 > 191) {
+                return Option::None;
+            }
+            out.push((b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128));
+            i = i + 3;
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= s.len() {
+                return Option::None;
+            }
+            let b1 = s.byte_at(i + 1);
+            let b2 = s.byte_at(i + 2);
+            let b3 = s.byte_at(i + 3);
+            if b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+                return Option::None;
+            }
+            if b0 == 240 && (b1 < 144 || b1 > 191) {
+                return Option::None;
+            }
+            if b0 == 244 && (b1 < 128 || b1 > 143) {
+                return Option::None;
+            }
+            if b0 != 240 && b0 != 244 && (b1 < 128 || b1 > 191) {
+                return Option::None;
+            }
+            out.push((b0 - 240) * 262144 + (b1 - 128) * 4096
+                + (b2 - 128) * 64 + (b3 - 128));
+            i = i + 4;
+        } else {
+            return Option::None;
+        }
+    }
+    return Option::Some(out);
+}
+fn utf8_is_valid(s: &String) -> Bool {
+    return match utf8_codepoints(s) {
+        Some(cps) => true,
+        None => false
+    };
+}
+// Build a string from codepoints; None for negatives, surrogates
+// or values above U+10FFFF.
+fn utf8_from_codepoints(cps: &List<Int>) -> Option<String> {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            return Option::None;
+        }
+        if cp < 128 {
+            pieces.push(byte_string(cp));
+        } else if cp < 2048 {
+            pieces.push(byte_string(192 + cp / 64));
+            pieces.push(byte_string(128 + cp % 64));
+        } else if cp < 65536 {
+            pieces.push(byte_string(224 + cp / 4096));
+            pieces.push(byte_string(128 + (cp / 64) % 64));
+            pieces.push(byte_string(128 + cp % 64));
+        } else {
+            pieces.push(byte_string(240 + cp / 262144));
+            pieces.push(byte_string(128 + (cp / 4096) % 64));
+            pieces.push(byte_string(128 + (cp / 64) % 64));
+            pieces.push(byte_string(128 + cp % 64));
+        }
+        i = i + 1;
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+// --- Form encoding (application/x-www-form-urlencoded) ---
+// Space becomes "+", alphanumerics and * - . _ stay literal,
+// everything else %XX uppercase -- the WHATWG urlencoded set,
+// which differs from url_encode's RFC 3986 set.
+fn form_url_encode(s: &String) -> String {
+    let digits = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 42 || b == 45
+            || b == 46 || b == 95 {
+            pieces.push(s.slice(i, i + 1));
+        } else if b == 32 {
+            pieces.push("+");
+        } else {
+            pieces.push("%" + digits.slice(b / 16, b / 16 + 1)
+                + digits.slice(b % 16, b % 16 + 1));
+        }
+        i = i + 1;
+    }
+    return encoding_join_pieces(pieces);
+}
+// Inverse: "+" is a space, %XX a byte; None on a malformed %.
+fn form_url_decode(s: &String) -> Option<String> {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 43 {
+            pieces.push(" ");
+            i = i + 1;
+        } else if b == 37 {
+            if i + 2 >= s.len() {
+                return Option::None;
+            }
+            let hi = encoding_hex_value(s.byte_at(i + 1));
+            let lo = encoding_hex_value(s.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return Option::None;
+            }
+            pieces.push(byte_string(hi * 16 + lo));
+            i = i + 3;
+        } else {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+// ROT13 over ASCII letters; its own inverse. Not encryption.
+fn encoding_rot13(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            pieces.push(byte_string(65 + (b - 65 + 13) % 26));
+        } else if b >= 97 && b <= 122 {
+            pieces.push(byte_string(97 + (b - 97 + 13) % 26));
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return encoding_join_pieces(pieces);
+}

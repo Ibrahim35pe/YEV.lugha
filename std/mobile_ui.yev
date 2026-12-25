@@ -4804,3 +4804,150 @@ fn mui_render_to_ppm(app: &mut MuiApp, path: &String) -> Bool {
     mui_render(app, &mut canvas);
     return mui_save_ppm(&canvas, path);
 }
+
+
+// --- Responsive breakpoints, adaptive grid, pager, gestures ---
+// Layout/widgets existed; the adaptive decisions every real app
+// makes on rotation/resize did not: which size class am I in,
+// how many grid columns fit, which page does a fling land on,
+// and was that touch a tap, a long-press, a swipe, or a fling.
+const MUI_SIZE_COMPACT: Int = 0;
+const MUI_SIZE_MEDIUM: Int = 1;
+const MUI_SIZE_EXPANDED: Int = 2;
+
+// Material-style width classes (dp): compact < 600 (phones),
+// medium 600..839 (small tablets / foldables), expanded >= 840.
+fn mui_size_class(width_dp: Int) -> Int {
+    if width_dp < 600 {
+        return MUI_SIZE_COMPACT;
+    }
+    if width_dp < 840 {
+        return MUI_SIZE_MEDIUM;
+    }
+    return MUI_SIZE_EXPANDED;
+}
+fn mui_app_size_class(app: &MuiApp) -> Int {
+    return mui_size_class(app.screen_w);
+}
+// Columns that fit `width_dp` with cells at least min_cell_dp
+// and `gap_dp` between them; always at least 1.
+fn mui_adaptive_columns(width_dp: Int, min_cell_dp: Int,
+                        gap_dp: Int) -> Int {
+    if width_dp <= 0 || min_cell_dp <= 0 {
+        return 1;
+    }
+    var gap = gap_dp;
+    if gap < 0 {
+        gap = 0;
+    }
+    let cols = (width_dp + gap) / (min_cell_dp + gap);
+    if cols < 1 {
+        return 1;
+    }
+    return cols;
+}
+// Actual cell width once columns/gaps are laid out (dp).
+fn mui_adaptive_cell_width(width_dp: Int, columns: Int,
+                           gap_dp: Int) -> Int {
+    if width_dp <= 0 || columns <= 0 {
+        return 0;
+    }
+    var gap = gap_dp;
+    if gap < 0 {
+        gap = 0;
+    }
+    let usable = width_dp - gap * (columns - 1);
+    if usable < 0 {
+        return 0;
+    }
+    return usable / columns;
+}
+// Page a pager settles on: nearest page to the scroll offset,
+// but a fast fling (|velocity| >= 400 dp/s) moves one extra page
+// in the fling direction. Result clamped to 0..page_count-1.
+fn mui_pager_snap(offset_dp: Int, page_width_dp: Int,
+                  velocity_dp_s: Int, page_count: Int) -> Int {
+    if page_width_dp <= 0 || page_count <= 0 {
+        return 0;
+    }
+    var page = (offset_dp + page_width_dp / 2) / page_width_dp;
+    if offset_dp < 0 {
+        page = 0 - ((0 - offset_dp + page_width_dp / 2)
+            / page_width_dp);
+    }
+    if velocity_dp_s >= 400 {
+        page = page + 1;
+    } else if velocity_dp_s <= 0 - 400 {
+        page = page - 1;
+    }
+    if page < 0 {
+        page = 0;
+    }
+    if page >= page_count {
+        page = page_count - 1;
+    }
+    return page;
+}
+const MUI_GESTURE_TAP: Int = 0;
+const MUI_GESTURE_LONG_PRESS: Int = 1;
+const MUI_GESTURE_SWIPE_LEFT: Int = 2;
+const MUI_GESTURE_SWIPE_RIGHT: Int = 3;
+const MUI_GESTURE_SWIPE_UP: Int = 4;
+const MUI_GESTURE_SWIPE_DOWN: Int = 5;
+const MUI_GESTURE_FLING_LEFT: Int = 6;
+const MUI_GESTURE_FLING_RIGHT: Int = 7;
+const MUI_GESTURE_FLING_UP: Int = 8;
+const MUI_GESTURE_FLING_DOWN: Int = 9;
+
+// Classify a finished touch from displacement (dp), duration and
+// release velocity (dp/s, signed per axis). Movement under the
+// 12dp slop is a tap (or long-press at >= MUI_LONG_PRESS_MS);
+// beyond it, the dominant axis gives the direction and a fast
+// release upgrades swipe to fling.
+fn mui_classify_gesture(dx_dp: Int, dy_dp: Int, duration_ms: Int,
+                        velocity_x: Int, velocity_y: Int) -> Int {
+    var adx = dx_dp;
+    if adx < 0 {
+        adx = 0 - adx;
+    }
+    var ady = dy_dp;
+    if ady < 0 {
+        ady = 0 - ady;
+    }
+    if adx < 12 && ady < 12 {
+        if duration_ms >= MUI_LONG_PRESS_MS {
+            return MUI_GESTURE_LONG_PRESS;
+        }
+        return MUI_GESTURE_TAP;
+    }
+    if adx >= ady {
+        var av = velocity_x;
+        if av < 0 {
+            av = 0 - av;
+        }
+        if dx_dp < 0 {
+            if av >= 800 {
+                return MUI_GESTURE_FLING_LEFT;
+            }
+            return MUI_GESTURE_SWIPE_LEFT;
+        }
+        if av >= 800 {
+            return MUI_GESTURE_FLING_RIGHT;
+        }
+        return MUI_GESTURE_SWIPE_RIGHT;
+    }
+    var avy = velocity_y;
+    if avy < 0 {
+        avy = 0 - avy;
+    }
+    if dy_dp < 0 {
+        if avy >= 800 {
+            return MUI_GESTURE_FLING_UP;
+        }
+        return MUI_GESTURE_SWIPE_UP;
+    }
+    if avy >= 800 {
+        return MUI_GESTURE_FLING_DOWN;
+    }
+    return MUI_GESTURE_SWIPE_DOWN;
+}

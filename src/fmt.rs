@@ -57,8 +57,8 @@ fn stmt_span(stmt: &Stmt) -> crate::diag::Span {
         Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::Return(_, span)
-        | Stmt::Break(span)
-        | Stmt::Continue(span)
+        | Stmt::Break(_, span)
+        | Stmt::Continue(_, span)
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::For { span, .. }
@@ -452,10 +452,26 @@ impl Formatter {
             },
             Stmt::Return(Some(e), _) => format!("return {};", self.expr_indent(e, indent)),
             Stmt::Return(None, _) => "return;".into(),
-            Stmt::Break(_) => "break;".into(),
-            Stmt::Continue(_) => "continue;".into(),
-            Stmt::While { cond, body, .. } => {
-                format!("while {} {}", self.expr(cond, 0), self.block(body, indent))
+            Stmt::Break(label, _) => match label {
+                Some(label) => format!("break {label};"),
+                None => "break;".into(),
+            },
+            Stmt::Continue(label, _) => match label {
+                Some(label) => format!("continue {label};"),
+                None => "continue;".into(),
+            },
+            Stmt::While {
+                cond, body, label, ..
+            } => {
+                let prefix = match label {
+                    Some(label) => format!("{label}: "),
+                    None => String::new(),
+                };
+                format!(
+                    "{prefix}while {} {}",
+                    self.expr(cond, 0),
+                    self.block(body, indent)
+                )
             }
             Stmt::For {
                 name: var,
@@ -463,19 +479,34 @@ impl Formatter {
                 to: end,
                 inclusive,
                 body,
+                label,
                 ..
-            } => format!(
-                "for {var} in {}{}{} {}",
-                self.expr(start, 0),
-                if *inclusive { "..=" } else { ".." },
-                self.expr(end, 0),
-                self.block(body, indent)
-            ),
-            Stmt::ForEach {
-                name, iter, body, ..
             } => {
+                let prefix = match label {
+                    Some(label) => format!("{label}: "),
+                    None => String::new(),
+                };
                 format!(
-                    "for {name} in {} {}",
+                    "{prefix}for {var} in {}{}{} {}",
+                    self.expr(start, 0),
+                    if *inclusive { "..=" } else { ".." },
+                    self.expr(end, 0),
+                    self.block(body, indent)
+                )
+            }
+            Stmt::ForEach {
+                name,
+                iter,
+                body,
+                label,
+                ..
+            } => {
+                let prefix = match label {
+                    Some(label) => format!("{label}: "),
+                    None => String::new(),
+                };
+                format!(
+                    "{prefix}for {name} in {} {}",
                     self.expr(iter, 0),
                     self.block(body, indent)
                 )
@@ -611,6 +642,7 @@ impl Formatter {
                 }
             }
             ExprKind::Try(inner) => format!("{}?", self.expr(inner, 9)),
+            ExprKind::Yield(inner) => format!("yield {}", self.expr(inner, 0)),
             ExprKind::Await(inner) => format!("await {}", self.expr(inner, 9)),
             ExprKind::Lambda { params, ret, body }
             | ExprKind::AsyncLambda { params, ret, body } => {

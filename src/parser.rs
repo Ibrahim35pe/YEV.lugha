@@ -15,6 +15,9 @@ pub struct Parser {
     /// Free functions defined in this file: name -> parameters with
     /// their default values, for named/default argument resolution.
     fn_sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
+    /// Positive while parsing a `generator fn` body (reset inside a
+    /// closure body, where `yield` is not allowed).
+    in_generator: usize,
 }
 
 /// A macro definition: `macro name(a, b) => template;`. The
@@ -59,6 +62,7 @@ impl Parser {
             depth: 0,
             macros: Vec::new(),
             fn_sigs: std::collections::HashMap::new(),
+            in_generator: 0,
         }
     }
 
@@ -168,6 +172,13 @@ impl Parser {
                 self.parse_macro_decl()?;
             } else if *self.peek() == Tok::Class {
                 items.extend(self.parse_class(anns)?);
+            } else if self.at_generator_decl() {
+                let (decl, meta, inner) = self.parse_fn(None, anns, false)?;
+                items.push(Item::Fn(decl));
+                if let Some(inner) = inner {
+                    items.push(Item::Fn(inner));
+                }
+                items.extend(meta);
             } else {
                 items.extend(self.parse_item(anns)?);
             }
@@ -183,6 +194,23 @@ impl Parser {
         matches!(self.peek(), Tok::Ident(n) if n == "macro")
             && matches!(self.peek2(), Tok::Ident(_))
             && *self.peek_at(2) == Tok::LParen
+    }
+
+    /// `generator` is contextual: only `generator fn` /
+    /// `generator async fn` at declaration position starts a
+    /// generator, so it stays usable as an ordinary identifier.
+    fn at_generator_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "generator")
+            && matches!(self.peek2(), Tok::Fn | Tok::Async)
+    }
+
+    /// `get`/`set` are contextual inside `impl`/`class`:
+    /// `get name -> T { ... }` / `set name(v: T) { ... }` declare
+    /// a computed property. A field named `get`/`set` (`get: Int`)
+    /// and a method `fn get(...)` are unaffected.
+    fn at_property_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "get" || n == "set")
+            && matches!(self.peek2(), Tok::Ident(_))
     }
 
     fn parse_macro_decl(&mut self) -> PResult<()> {
@@ -280,8 +308,15 @@ impl Parser {
         let mut extra = Vec::new();
         while *self.peek() != Tok::RBrace {
             let manns = self.parse_annotations()?;
-            if matches!(self.peek(), Tok::Fn | Tok::Async) {
-                let (method, meta) = self.parse_fn(Some(&name), manns)?;
+            if matches!(self.peek(), Tok::Fn | Tok::Async) || self.at_generator_decl() {
+                let (method, meta, inner) = self.parse_fn(Some(&name), manns, false)?;
+                methods.push(method);
+                if let Some(inner) = inner {
+                    methods.push(inner);
+                }
+                extra.extend(meta);
+            } else if self.at_property_decl() {
+                let (method, meta) = self.parse_property(&name, manns)?;
                 methods.push(method);
                 extra.extend(meta);
             } else if !manns.is_empty() {
@@ -332,8 +367,11 @@ impl Parser {
                 }
             }
             Tok::Fn | Tok::Async => {
-                let (decl, meta) = self.parse_fn(None, anns)?;
+                let (decl, meta, inner) = self.parse_fn(None, anns, false)?;
                 let mut items = vec![Item::Fn(decl)];
+                if let Some(inner) = inner {
+                    items.push(Item::Fn(inner));
+                }
                 items.extend(meta);
                 Ok(items)
             }
@@ -379,13 +417,34 @@ impl Parser {
     }
 
     /// `owner` is `Some(type)` for impl/class methods, `None` for a
-    /// free function. Returns the declaration plus synthetic
-    /// `$meta$…` constants recording its annotations for the checker.
+    /// free function. Returns the declaration, synthetic `$meta$…`
+    /// constants recording its annotations for the checker, and —
+    /// when the declaration carries `requires`/`ensures` contract
+    /// clauses — the synthetic `$contract$<name>` function holding
+    /// the original body (the returned declaration is then a
+    /// checking wrapper with the written name and signature, so
+    /// recursion, function values and named/default arguments all
+    /// go through the contract).
+    ///
+    /// `generator fn f(...) -> T { yield x; }` is rewritten here
+    /// into an ordinary function returning `List<T>`: the body
+    /// accumulates yielded values eagerly, in order, and `return;`
+    /// finishes early with what was yielded so far. It is NOT a
+    /// lazy iterator: the whole body runs at call time, so an
+    /// infinite generator never returns and side effects all
+    /// happen before the caller sees the first value.
     fn parse_fn(
         &mut self,
         owner: Option<&str>,
         anns: Vec<Annotation>,
-    ) -> PResult<(FnDecl, Vec<Item>)> {
+        in_trait_impl: bool,
+    ) -> PResult<(FnDecl, Vec<Item>, Option<FnDecl>)> {
+        let is_generator = if self.at_generator_decl() {
+            self.bump(); // `generator`
+            true
+        } else {
+            false
+        };
         // `async fn name(...) -> T` and the specification form
         // `fn name(...) async -> T` are the same declaration.
         let async_prefix = self.eat(&Tok::Async);
@@ -440,8 +499,73 @@ impl Parser {
             ));
         }
         self.expect(&Tok::Arrow, "`->`")?;
-        let ret = self.parse_type()?;
-        let body = self.parse_block()?;
+        let mut ret = self.parse_type()?;
+        // Contract clauses (chapter 12): `requires expr` /
+        // `ensures expr` between the signature and the body, any
+        // number of each. `requires` is checked on entry (it may
+        // read the parameters); `ensures` is checked on exit with
+        // `result` bound to the return value (it may also read
+        // Copy parameters; a non-Copy parameter was moved into the
+        // body, so reading it in `ensures` is the usual E201).
+        // A violated clause panics, naming the function and clause.
+        let mut requires: Vec<Expr> = Vec::new();
+        let mut ensures: Vec<Expr> = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Tok::Ident(kw) if kw == "requires" => {
+                    self.bump();
+                    requires.push(self.parse_cond()?);
+                }
+                Tok::Ident(kw) if kw == "ensures" => {
+                    self.bump();
+                    ensures.push(self.parse_cond()?);
+                }
+                _ => break,
+            }
+        }
+        let is_async = async_prefix || async_postfix;
+        if is_generator && is_async {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "`generator async fn` is not supported; a generator runs eagerly and returns `List<T>`",
+            ));
+        }
+        if !requires.is_empty() || !ensures.is_empty() {
+            if is_async {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body or wrap the call",
+                ));
+            }
+            if in_trait_impl {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "contract clauses (`requires`/`ensures`) cannot be declared in a trait implementation; put them on an inherent method or a free function",
+                ));
+            }
+            if !ensures.is_empty() && params.iter().any(|(n, _, _)| n == "result") {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "a parameter named `result` conflicts with the `result` binding in `ensures`; rename the parameter",
+                ));
+            }
+        }
+        let saved_generator = self.in_generator;
+        if is_generator {
+            self.in_generator += 1;
+        }
+        let body = self.parse_block();
+        self.in_generator = saved_generator;
+        let mut body = body?;
+        if is_generator {
+            let elem = ret.clone();
+            ret = TypeExpr::List(Box::new(elem.clone()), span);
+            body = generator_body(body, &elem, span)?;
+        }
         if owner.is_none() {
             self.fn_sigs.entry(name.clone()).or_insert(defaults);
         }
@@ -450,12 +574,117 @@ impl Parser {
             None => name.clone(),
         };
         let meta = fn_annotation_items(&anns, &key, &name)?;
+        let decl = FnDecl {
+            name: name.clone(),
+            is_async,
+            span,
+            type_params: type_params.clone(),
+            params: params.clone(),
+            ret: ret.clone(),
+            body,
+        };
+        if requires.is_empty() && ensures.is_empty() {
+            return Ok((decl, meta, None));
+        }
+        let (wrapper, inner) = contract_wrap(
+            decl,
+            owner,
+            requires,
+            ensures,
+            &type_params,
+            &params,
+            &ret,
+            span,
+        )?;
+        Ok((wrapper, meta, Some(inner)))
+    }
+
+    /// `get name -> T { ... }` / `set name(v: T) { ... }` inside
+    /// `impl`/`class`: a computed property. The getter becomes a
+    /// synthetic `$get$name(self: &Self) -> T` method and the
+    /// setter `$set$name(self: &mut Self, v: T) -> Unit`; the
+    /// checker and YIR lower `obj.name` reads/writes to calls of
+    /// those methods. There is no backing field and no caching:
+    /// every read runs the getter, every write runs the setter.
+    fn parse_property(
+        &mut self,
+        owner: &str,
+        anns: Vec<Annotation>,
+    ) -> PResult<(FnDecl, Vec<Item>)> {
+        let (kw, span) = self.ident()?; // `get` or `set`
+        let is_get = kw == "get";
+        let (name, name_span) = self.ident()?;
+        if name == "self" {
+            return Err(Diagnostic::new(
+                name_span,
+                "E002",
+                "a computed property cannot be named `self`",
+            ));
+        }
+        let mut params = vec![(
+            "self".to_string(),
+            TypeExpr::Ref(!is_get, Box::new(named_ty("Self", span)), span),
+            span,
+        )];
+        let ret = if is_get {
+            if self.eat(&Tok::LParen) {
+                self.expect(&Tok::RParen, "`)` (a getter takes no arguments)")?;
+            }
+            self.expect(&Tok::Arrow, "`->` before the property type")?;
+            self.parse_type()?
+        } else {
+            self.expect(&Tok::LParen, "`(` before the setter parameter")?;
+            let (pname, pspan) = self.ident()?;
+            self.expect(&Tok::Colon, "`:`")?;
+            let pty = self.parse_type()?;
+            params.push((pname, pty, pspan));
+            self.expect(&Tok::RParen, "`)`")?;
+            if self.eat(&Tok::Arrow) {
+                let rspan = self.span();
+                let rty = self.parse_type()?;
+                if !matches!(&rty, TypeExpr::Named(n, _) if n == "Unit") {
+                    return Err(Diagnostic::new(
+                        rspan,
+                        "E002",
+                        "a property setter returns `Unit`; remove the return type or write `-> Unit`",
+                    ));
+                }
+            }
+            named_ty("Unit", span)
+        };
+        let body = self.parse_block()?;
+        let method_name = format!("${kw}${name}");
+        // Only `@deprecated` applies to a property; anything else
+        // is rejected rather than silently ignored.
+        let mut meta = Vec::new();
+        for ann in &anns {
+            match ann.name.as_str() {
+                "deprecated" => {
+                    let msg = deprecated_message(ann)?;
+                    meta.push(meta_const(
+                        "deprecated",
+                        &format!("{owner}${method_name}"),
+                        &msg,
+                        ann.span,
+                    ));
+                }
+                other => {
+                    return Err(Diagnostic::new(
+                        ann.span,
+                        "E205",
+                        format!(
+                            "`@{other}` cannot annotate a computed property; only `@deprecated` applies"
+                        ),
+                    ))
+                }
+            }
+        }
         Ok((
             FnDecl {
-                name,
-                is_async: async_prefix || async_postfix,
+                name: method_name,
+                is_async: false,
                 span,
-                type_params,
+                type_params: Vec::new(),
                 params,
                 ret,
                 body,
@@ -599,8 +828,25 @@ impl Parser {
         let mut extra = Vec::new();
         while *self.peek() != Tok::RBrace {
             let anns = self.parse_annotations()?;
-            let (method, meta) = self.parse_fn(Some(&type_name), anns)?;
+            if self.at_property_decl() {
+                if trait_name.is_some() {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "computed properties cannot be declared in a trait implementation; declare the property in an inherent `impl` block",
+                    ));
+                }
+                let (method, meta) = self.parse_property(&type_name, anns)?;
+                methods.push(method);
+                extra.extend(meta);
+                continue;
+            }
+            let (method, meta, inner) =
+                self.parse_fn(Some(&type_name), anns, trait_name.is_some())?;
             methods.push(method);
+            if let Some(inner) = inner {
+                methods.push(inner);
+            }
             extra.extend(meta);
         }
         self.expect(&Tok::RBrace, "`}`")?;
@@ -827,37 +1073,116 @@ impl Parser {
                 }
                 Tok::Break => {
                     let sp = self.bump().span;
-                    self.expect(&Tok::Semi, "`;`")?;
-                    stmts.push(Stmt::Break(sp));
+                    let label = match self.peek().clone() {
+                        Tok::Ident(name) => {
+                            self.bump();
+                            Some(name)
+                        }
+                        _ => None,
+                    };
+                    self.expect(&Tok::Semi, "`;` after `break`")?;
+                    stmts.push(Stmt::Break(label, sp));
                 }
                 Tok::Continue => {
                     let sp = self.bump().span;
-                    self.expect(&Tok::Semi, "`;`")?;
-                    stmts.push(Stmt::Continue(sp));
+                    let label = match self.peek().clone() {
+                        Tok::Ident(name) => {
+                            self.bump();
+                            Some(name)
+                        }
+                        _ => None,
+                    };
+                    self.expect(&Tok::Semi, "`;` after `continue`")?;
+                    stmts.push(Stmt::Continue(label, sp));
                 }
                 Tok::If => {
                     // if-statement, or if-expression as tail / expr-statement
                     let stmt = self.parse_if_stmt()?;
                     stmts.push(stmt);
                 }
-                Tok::While => stmts.push(self.parse_while()?),
-                Tok::Loop => {
-                    let sp = self.bump().span;
-                    let body = self.parse_block()?;
-                    stmts.push(Stmt::While {
-                        cond: Expr {
-                            kind: ExprKind::Bool(true),
-                            span: sp,
-                        },
-                        body,
-                        span: sp,
-                    });
-                }
-                Tok::For => stmts.push(self.parse_for()?),
+                Tok::While => stmts.push(self.parse_while(None)?),
+                Tok::Loop => stmts.push(self.parse_loop(None)?),
+                Tok::For => stmts.push(self.parse_for(None)?),
                 Tok::Defer => stmts.push(self.parse_defer()?),
                 Tok::Select => stmts.push(self.parse_select()?),
                 Tok::Guard => stmts.push(self.parse_guard()?),
                 _ => {
+                    // `label: while/for/loop ...` names a loop for
+                    // `break label;` / `continue label;`.
+                    if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon {
+                        let (label, lspan) = self.ident()?;
+                        self.bump(); // `:`
+                        match self.peek() {
+                            Tok::While => {
+                                stmts.push(self.parse_while(Some(label))?);
+                                continue;
+                            }
+                            Tok::Loop => {
+                                stmts.push(self.parse_loop(Some(label))?);
+                                continue;
+                            }
+                            Tok::For => {
+                                stmts.push(self.parse_for(Some(label))?);
+                                continue;
+                            }
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    lspan,
+                                    "E002",
+                                    format!(
+                                        "label `{label}:` can only name a loop (`{label}: while ...`, `{label}: for ...` or `{label}: loop ...`)"
+                                    ),
+                                ))
+                            }
+                        }
+                    }
+                    // `yield expr;` (generator bodies; elsewhere the
+                    // checker rejects it as misplaced). `yield` stays
+                    // an ordinary identifier when it cannot start a
+                    // yield statement (`yield = 1;`, `yield(x);`,
+                    // `yield + 1;`, `yield;`).
+                    if matches!(self.peek(), Tok::Ident(n) if n == "yield")
+                        && (self.in_generator > 0
+                            || matches!(
+                                self.peek2(),
+                                Tok::Int(_)
+                                    | Tok::Float(_)
+                                    | Tok::Str(_)
+                                    | Tok::Interp(_)
+                                    | Tok::True
+                                    | Tok::False
+                                    | Tok::Ident(_)
+                                    | Tok::Minus
+                                    | Tok::Bang
+                                    | Tok::Tilde
+                                    | Tok::Amp
+                                    | Tok::LBracket
+                                    | Tok::If
+                                    | Tok::Match
+                                    | Tok::Await
+                            ))
+                        && !matches!(
+                            self.peek2(),
+                            Tok::Semi
+                                | Tok::Eq
+                                | Tok::PlusEq
+                                | Tok::MinusEq
+                                | Tok::StarEq
+                                | Tok::SlashEq
+                                | Tok::PercentEq
+                                | Tok::Dot
+                                | Tok::Question
+                        )
+                    {
+                        let sp = self.bump().span; // `yield`
+                        let value = self.parse_expr()?;
+                        self.expect(&Tok::Semi, "`;` after `yield` expression")?;
+                        stmts.push(Stmt::Expr(Expr {
+                            kind: ExprKind::Yield(Box::new(value)),
+                            span: sp,
+                        }));
+                        continue;
+                    }
                     let expr = self.parse_expr()?;
                     let compound = match self.peek() {
                         Tok::PlusEq => Some(BinOp::Add),
@@ -987,14 +1312,33 @@ impl Parser {
         })
     }
 
-    fn parse_while(&mut self) -> PResult<Stmt> {
+    fn parse_while(&mut self, label: Option<String>) -> PResult<Stmt> {
         let span = self.expect(&Tok::While, "`while`")?;
         let cond = self.parse_cond()?;
         let body = self.parse_block()?;
-        Ok(Stmt::While { cond, body, span })
+        Ok(Stmt::While {
+            cond,
+            body,
+            span,
+            label,
+        })
     }
 
-    fn parse_for(&mut self) -> PResult<Stmt> {
+    fn parse_loop(&mut self, label: Option<String>) -> PResult<Stmt> {
+        let span = self.expect(&Tok::Loop, "`loop`")?;
+        let body = self.parse_block()?;
+        Ok(Stmt::While {
+            cond: Expr {
+                kind: ExprKind::Bool(true),
+                span,
+            },
+            body,
+            span,
+            label,
+        })
+    }
+
+    fn parse_for(&mut self, label: Option<String>) -> PResult<Stmt> {
         let span = self.expect(&Tok::For, "`for`")?;
         let (name, _) = self.ident()?;
         self.expect(&Tok::In, "`in`")?;
@@ -1011,6 +1355,7 @@ impl Parser {
                 to,
                 inclusive,
                 body,
+                label,
             })
         } else {
             let body = self.parse_block()?;
@@ -1019,6 +1364,7 @@ impl Parser {
                 span,
                 iter: from,
                 body,
+                label,
             })
         }
     }
@@ -1171,9 +1517,32 @@ impl Parser {
 
     pub fn parse_expr(&mut self) -> PResult<Expr> {
         self.enter()?;
-        let r = self.parse_or();
+        let r = self.parse_pipeline();
         self.leave();
         r
+    }
+
+    /// Pipeline `x |> f(a)` is `f(x, a)`; `x |> f` is `f(x)`.
+    /// It binds loosest of all operators and associates to the
+    /// left, so `x |> f |> g(1)` is `g(f(x), 1)`, `a + b |> f`
+    /// pipes the sum, and using a pipeline inside a larger
+    /// expression needs parentheses: `(x |> f) + 1`. The right side must be a call, a bare callable
+    /// (name, `Type::make`, `obj.method`, a closure), or a
+    /// postfix chain on a call (`x |> make().area`, `x |> f()?`):
+    /// the piped value becomes the first argument of the innermost
+    /// call. Named arguments after the piped value keep working
+    /// (`x |> greet(punct: "!")`); naming the first parameter too
+    /// is the usual duplicate-argument error.
+    fn parse_pipeline(&mut self) -> PResult<Expr> {
+        let mut lhs = self.parse_or()?;
+        let mut chain = 0usize;
+        while *self.peek() == Tok::PipeGt {
+            self.chain_tick(&mut chain)?;
+            let span = self.bump().span;
+            let rhs = self.parse_unary()?;
+            lhs = pipeline_insert(lhs, rhs, span)?;
+        }
+        Ok(lhs)
     }
 
     fn parse_or(&mut self) -> PResult<Expr> {
@@ -1529,6 +1898,8 @@ impl Parser {
             } else {
                 None
             };
+            let saved_generator = self.in_generator;
+            self.in_generator = 0;
             let body = if *self.peek() == Tok::LBrace {
                 let block = self.parse_block()?;
                 Expr {
@@ -1538,6 +1909,7 @@ impl Parser {
             } else {
                 self.parse_expr()?
             };
+            self.in_generator = saved_generator;
             return Ok(Expr {
                 kind: if async_closure {
                     ExprKind::AsyncLambda {
@@ -1927,6 +2299,719 @@ impl Parser {
     }
 }
 
+/// Insert `lhs` as the first argument of the pipeline right side.
+/// See `parse_pipeline` for the accepted shapes.
+fn pipeline_insert(lhs: Expr, rhs: Expr, span: Span) -> PResult<Expr> {
+    let rspan = rhs.span;
+    match rhs.kind {
+        ExprKind::Call(callee, mut args) => {
+            args.insert(0, lhs);
+            Ok(ex(ExprKind::Call(callee, args), rspan))
+        }
+        ExprKind::GenericCall(name, type_args, mut args) => {
+            args.insert(0, lhs);
+            Ok(ex(ExprKind::GenericCall(name, type_args, args), rspan))
+        }
+        ExprKind::Try(inner) => Ok(ex(
+            ExprKind::Try(Box::new(pipeline_insert(lhs, *inner, span)?)),
+            rspan,
+        )),
+        ExprKind::Await(inner) => Ok(ex(
+            ExprKind::Await(Box::new(pipeline_insert(lhs, *inner, span)?)),
+            rspan,
+        )),
+        ExprKind::Field(base, field) => {
+            // `x |> make().area`: pipe into the innermost call.
+            // `x |> obj.method`: bare callable, `obj.method(x)`.
+            if matches!(
+                base.kind,
+                ExprKind::Call(..)
+                    | ExprKind::GenericCall(..)
+                    | ExprKind::Try(_)
+                    | ExprKind::Await(_)
+                    | ExprKind::Index(..)
+            ) {
+                Ok(ex(
+                    ExprKind::Field(
+                        Box::new(pipeline_insert(lhs, *base, span)?),
+                        field,
+                    ),
+                    rspan,
+                ))
+            } else {
+                Ok(call_ex(
+                    ex(ExprKind::Field(base, field), rspan),
+                    vec![lhs],
+                    span,
+                ))
+            }
+        }
+        ExprKind::Index(base, idx) => {
+            if matches!(
+                base.kind,
+                ExprKind::Call(..)
+                    | ExprKind::GenericCall(..)
+                    | ExprKind::Try(_)
+                    | ExprKind::Await(_)
+            ) {
+                Ok(ex(
+                    ExprKind::Index(
+                        Box::new(pipeline_insert(lhs, *base, span)?),
+                        idx,
+                    ),
+                    rspan,
+                ))
+            } else {
+                // `x |> handlers[0]`: call the indexed closure.
+                Ok(call_ex(
+                    ex(ExprKind::Index(base, idx), rspan),
+                    vec![lhs],
+                    span,
+                ))
+            }
+        }
+        kind @ (ExprKind::Name(_)
+        | ExprKind::Qualified(_)
+        | ExprKind::Lambda { .. }
+        | ExprKind::AsyncLambda { .. }) => Ok(call_ex(
+            Expr {
+                kind,
+                span: rspan,
+            },
+            vec![lhs],
+            span,
+        )),
+        _ => Err(Diagnostic::new(
+            rspan,
+            "E002",
+            "the right side of `|>` must be a call or a callable: write `x |> f`, `x |> f(a)`, `x |> obj.method(a)` or `x |> |v| ...`",
+        )),
+    }
+}
+
+// ---- contracts and generators (chapters 12 and 8/10) ----
+
+/// Build the checking wrapper + inner function for a declaration
+/// with `requires`/`ensures` clauses. The wrapper keeps the
+/// written name/signature; the body moves to `$contract$<name>`.
+/// Clause expressions keep their written spans, so a type error
+/// in a clause points at the clause, and the panic message names
+/// the clause position.
+#[allow(clippy::too_many_arguments)]
+fn contract_wrap(
+    decl: FnDecl,
+    owner: Option<&str>,
+    requires: Vec<Expr>,
+    mut ensures: Vec<Expr>,
+    type_params: &[(String, Option<String>)],
+    params: &[(String, TypeExpr, Span)],
+    ret: &TypeExpr,
+    span: Span,
+) -> PResult<(FnDecl, FnDecl)> {
+    // `old(expr)` in `ensures`: snapshot the value on entry
+    // (after `requires` passes, before the body runs), because a
+    // non-Copy parameter is moved into the body and cannot be read
+    // afterwards. `old` in `requires` is meaningless and rejected.
+    for clause in &requires {
+        if contains_old_call(clause) {
+            return Err(Diagnostic::new(
+                clause.span,
+                "E002",
+                "`old(...)` is only allowed in `ensures`; in `requires` the value is already the entry value",
+            ));
+        }
+    }
+    let mut old_snapshots: Vec<Expr> = Vec::new();
+    for clause in &mut ensures {
+        extract_old(clause, &mut old_snapshots)?;
+    }
+    let display = match owner {
+        Some(owner) => format!("{owner}::{}", decl.name),
+        None => decl.name.clone(),
+    };
+    let inner_name = format!("$contract${}", decl.name);
+    let check_stmt = |clause: Expr, kind: &str| -> Stmt {
+        let cspan = clause.span;
+        let msg = format!(
+            "contract violation: {kind} of `{display}` failed (declared at {}:{})",
+            cspan.line, cspan.col
+        );
+        Stmt::If {
+            cond: ex(ExprKind::Unary(UnOp::Not, Box::new(clause)), cspan),
+            then: Block {
+                stmts: vec![Stmt::Expr(call_ex(
+                    name_ex("panic", cspan),
+                    vec![ex(
+                        ExprKind::Unary(UnOp::Ref, Box::new(str_ex(&msg, cspan))),
+                        cspan,
+                    )],
+                    cspan,
+                ))],
+                tail: None,
+                span: cspan,
+            },
+            els: None,
+            span: cspan,
+        }
+    };
+    let mut stmts: Vec<Stmt> = requires
+        .into_iter()
+        .map(|c| check_stmt(c, "precondition"))
+        .collect();
+    for (i, snapshot) in old_snapshots.into_iter().enumerate() {
+        stmts.push(Stmt::Let {
+            name: format!("$old{i}"),
+            span: snapshot.span,
+            mutable: false,
+            ty: None,
+            value: snapshot,
+        });
+    }
+    let args: Vec<Expr> = params
+        .iter()
+        .map(|(n, _, pspan)| name_ex(n, *pspan))
+        .collect();
+    let has_self = params.first().map(|(n, _, _)| n == "self").unwrap_or(false);
+    let call = match owner {
+        None if !type_params.is_empty() => ex(
+            ExprKind::GenericCall(
+                inner_name.clone(),
+                type_params.iter().map(|(n, _)| named_ty(n, span)).collect(),
+                args,
+            ),
+            span,
+        ),
+        None => call_ex(name_ex(&inner_name, span), args, span),
+        Some(_) if has_self => call_ex(
+            field_ex(name_ex("self", span), &inner_name, span),
+            args.into_iter().skip(1).collect(),
+            span,
+        ),
+        Some(owner) => call_ex(
+            ex(
+                ExprKind::Qualified(vec![owner.to_string(), inner_name.clone()]),
+                span,
+            ),
+            args,
+            span,
+        ),
+    };
+    stmts.push(Stmt::Let {
+        name: "result".to_string(),
+        span,
+        mutable: false,
+        ty: None,
+        value: call,
+    });
+    stmts.extend(ensures.into_iter().map(|c| check_stmt(c, "postcondition")));
+    stmts.push(Stmt::Return(Some(name_ex("result", span)), span));
+    let wrapper = FnDecl {
+        name: decl.name.clone(),
+        is_async: false,
+        span: decl.span,
+        type_params: decl.type_params.clone(),
+        params: decl.params.clone(),
+        ret: ret.clone(),
+        body: Block {
+            stmts,
+            tail: None,
+            span,
+        },
+    };
+    let inner = FnDecl {
+        name: inner_name,
+        is_async: false,
+        span: decl.span,
+        type_params: decl.type_params,
+        params: decl.params,
+        ret: ret.clone(),
+        body: decl.body,
+    };
+    Ok((wrapper, inner))
+}
+
+fn contains_old_call(e: &Expr) -> bool {
+    let mut found = false;
+    fn walk(e: &Expr, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &e.kind {
+            ExprKind::Call(callee, args) => {
+                if matches!(&callee.kind, ExprKind::Name(n) if n == "old") {
+                    *found = true;
+                    return;
+                }
+                walk(callee, found);
+                for a in args {
+                    walk(a, found);
+                }
+            }
+            ExprKind::Unary(_, i)
+            | ExprKind::Try(i)
+            | ExprKind::Await(i)
+            | ExprKind::Yield(i)
+            | ExprKind::Field(i, _) => walk(i, found),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                walk(a, found);
+                walk(b, found);
+            }
+            ExprKind::GenericCall(_, _, args)
+            | ExprKind::ListLit(args)
+            | ExprKind::TupleLit(args) => {
+                for a in args {
+                    walk(a, found);
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, v, _) in fields {
+                    walk(v, found);
+                }
+            }
+            ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => walk(body, found),
+            ExprKind::If(c, t, el) => {
+                walk(c, found);
+                walk_block(t, found);
+                walk_block(el, found);
+            }
+            ExprKind::Match(scrut, arms) => {
+                walk(scrut, found);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        walk(g, found);
+                    }
+                    match &arm.body {
+                        ArmBody::Expr(e) => walk(e, found),
+                        ArmBody::Block(b) => walk_block(b, found),
+                    }
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Defer(b) => walk_block(b, found),
+            ExprKind::Guard { cond, els } => {
+                walk(cond, found);
+                walk_block(els, found);
+            }
+            ExprKind::Select(arms) => {
+                for arm in arms {
+                    walk_block(&arm.body, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(stmt: &Stmt, found: &mut bool) {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => walk(value, found),
+            Stmt::Assign { place, value, .. } => {
+                walk(place, found);
+                walk(value, found);
+            }
+            Stmt::Return(Some(e), _) | Stmt::Expr(e) => walk(e, found),
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                walk(cond, found);
+                walk_block(then, found);
+                if let Some(e) = els {
+                    match &**e {
+                        StmtOrBlock::Block(b) => walk_block(b, found),
+                        StmtOrBlock::If(s) => walk_stmt(s, found),
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk(cond, found);
+                walk_block(body, found);
+            }
+            Stmt::For { from, to, body, .. } => {
+                walk(from, found);
+                walk(to, found);
+                walk_block(body, found);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                walk(iter, found);
+                walk_block(body, found);
+            }
+            _ => {}
+        }
+    }
+    fn walk_block(b: &Block, found: &mut bool) {
+        for stmt in &b.stmts {
+            walk_stmt(stmt, found);
+        }
+        if let Some(tail) = &b.tail {
+            walk(tail, found);
+        }
+    }
+    walk(e, &mut found);
+    found
+}
+
+/// Replace each `old(expr)` in an `ensures` clause with a snapshot
+/// variable, collecting the snapshot expressions in evaluation
+/// order. `old` inside a closure is rejected: the snapshot would
+/// have to be taken when the closure runs, not on entry.
+fn extract_old(e: &mut Expr, snapshots: &mut Vec<Expr>) -> PResult<()> {
+    match &mut e.kind {
+        ExprKind::Call(callee, args) if matches!(&callee.kind, ExprKind::Name(n) if n == "old") => {
+            if args.len() != 1 {
+                return Err(Diagnostic::new(
+                    e.span,
+                    "E002",
+                    "`old(...)` takes exactly one expression: `ensures result > old(x)`",
+                ));
+            }
+            let mut snapshot = args.remove(0);
+            extract_old(&mut snapshot, snapshots)?;
+            let name = format!("$old{}", snapshots.len());
+            snapshots.push(snapshot);
+            e.kind = ExprKind::Name(name);
+            Ok(())
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+            if contains_old_call(body) {
+                return Err(Diagnostic::new(
+                    e.span,
+                    "E002",
+                    "`old(...)` cannot appear inside a closure in `ensures`; snapshot the value outside the closure",
+                ));
+            }
+            Ok(())
+        }
+        ExprKind::Unary(_, i)
+        | ExprKind::Try(i)
+        | ExprKind::Await(i)
+        | ExprKind::Yield(i)
+        | ExprKind::Field(i, _) => extract_old(i, snapshots),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            extract_old(a, snapshots)?;
+            extract_old(b, snapshots)
+        }
+        ExprKind::Call(callee, args) => {
+            extract_old(callee, snapshots)?;
+            for a in args {
+                extract_old(a, snapshots)?;
+            }
+            Ok(())
+        }
+        ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
+            for a in args {
+                extract_old(a, snapshots)?;
+            }
+            Ok(())
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, v, _) in fields {
+                extract_old(v, snapshots)?;
+            }
+            Ok(())
+        }
+        ExprKind::If(c, t, el) => {
+            extract_old(c, snapshots)?;
+            extract_old_block(t, snapshots)?;
+            extract_old_block(el, snapshots)
+        }
+        ExprKind::Match(scrut, arms) => {
+            extract_old(scrut, snapshots)?;
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    extract_old(g, snapshots)?;
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(e) => extract_old(e, snapshots)?,
+                    ArmBody::Block(b) => extract_old_block(b, snapshots)?,
+                }
+            }
+            Ok(())
+        }
+        ExprKind::Block(b) | ExprKind::Defer(b) => extract_old_block(b, snapshots),
+        ExprKind::Guard { cond, els } => {
+            extract_old(cond, snapshots)?;
+            extract_old_block(els, snapshots)
+        }
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                extract_old_block(&mut arm.body, snapshots)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn extract_old_block(b: &mut Block, snapshots: &mut Vec<Expr>) -> PResult<()> {
+    for stmt in &mut b.stmts {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                extract_old(value, snapshots)?
+            }
+            Stmt::Assign { place, value, .. } => {
+                extract_old(place, snapshots)?;
+                extract_old(value, snapshots)?;
+            }
+            Stmt::Return(Some(e), _) | Stmt::Expr(e) => extract_old(e, snapshots)?,
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                extract_old(cond, snapshots)?;
+                extract_old_block(then, snapshots)?;
+                if let Some(e) = els {
+                    match &mut **e {
+                        StmtOrBlock::Block(b) => extract_old_block(b, snapshots)?,
+                        StmtOrBlock::If(s) => {
+                            // else-if chain: recurse via a one-stmt block
+                            let mut holder = Block {
+                                stmts: vec![(**s).clone()],
+                                tail: None,
+                                span: e_span(s),
+                            };
+                            extract_old_block(&mut holder, snapshots)?;
+                            **s = holder.stmts.remove(0);
+                        }
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                extract_old(cond, snapshots)?;
+                extract_old_block(body, snapshots)?;
+            }
+            Stmt::For { from, to, body, .. } => {
+                extract_old(from, snapshots)?;
+                extract_old(to, snapshots)?;
+                extract_old_block(body, snapshots)?;
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                extract_old(iter, snapshots)?;
+                extract_old_block(body, snapshots)?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &mut b.tail {
+        extract_old(tail, snapshots)?;
+    }
+    Ok(())
+}
+
+fn e_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::If { span, .. } => *span,
+        _ => Span::new(1, 1),
+    }
+}
+
+/// Rewrite a `generator fn` body into list accumulation:
+/// `yield e;` becomes `$yielded.push(e);`, `return;` becomes
+/// `return $yielded;`, and falling off the end returns what was
+/// yielded. `return e;`, a tail value, and `yield` inside a
+/// `defer` are errors. Closures are not descended into: a `yield`
+/// there reaches the checker and is E102.
+fn generator_body(mut body: Block, elem: &TypeExpr, span: Span) -> PResult<Block> {
+    if body.tail.is_some() {
+        return Err(Diagnostic::new(
+            span,
+            "E002",
+            "a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early",
+        ));
+    }
+    gen_transform_block(&mut body, false)?;
+    let mut stmts = vec![Stmt::Let {
+        name: "$yielded".to_string(),
+        span,
+        mutable: true,
+        ty: Some(TypeExpr::List(Box::new(elem.clone()), span)),
+        value: ex(ExprKind::ListLit(Vec::new()), span),
+    }];
+    stmts.extend(body.stmts);
+    stmts.push(Stmt::Return(Some(name_ex("$yielded", span)), span));
+    Ok(Block {
+        stmts,
+        tail: None,
+        span: body.span,
+    })
+}
+
+fn gen_transform_block(block: &mut Block, in_defer: bool) -> PResult<()> {
+    for stmt in &mut block.stmts {
+        gen_transform_stmt(stmt, in_defer)?;
+    }
+    // Statements after an unconditional `return` in the same block
+    // are unreachable; dropping them keeps a `yield` after
+    // `return;` from tripping move analysis on `$yielded`.
+    if let Some(pos) = block
+        .stmts
+        .iter()
+        .position(|stmt| matches!(stmt, Stmt::Return(_, _)))
+    {
+        block.stmts.truncate(pos + 1);
+        block.tail = None;
+    }
+    if let Some(tail) = &mut block.tail {
+        gen_transform_expr(tail, in_defer)?;
+    }
+    Ok(())
+}
+
+fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool) -> PResult<()> {
+    match stmt {
+        Stmt::Expr(e) if matches!(e.kind, ExprKind::Yield(_)) => {
+            if in_defer {
+                return Err(Diagnostic::new(
+                    e.span,
+                    "E002",
+                    "`yield` is not allowed inside `defer`; the defer runs while the generator is already finishing",
+                ));
+            }
+            let span = e.span;
+            let value = match std::mem::replace(&mut e.kind, ExprKind::Bool(false)) {
+                ExprKind::Yield(v) => *v,
+                _ => unreachable!(),
+            };
+            let mut value = value;
+            gen_transform_expr(&mut value, in_defer)?;
+            *stmt = Stmt::Expr(method_ex(
+                name_ex("$yielded", span),
+                "push",
+                vec![value],
+                span,
+            ));
+            Ok(())
+        }
+        Stmt::Return(value, span) => {
+            if in_defer {
+                return Ok(()); // checker rejects return in defer
+            }
+            match value {
+                Some(_) => Err(Diagnostic::new(
+                    *span,
+                    "E002",
+                    "a generator cannot `return` a value; use `yield expr;` to produce values and `return;` to finish early",
+                )),
+                None => {
+                    *value = Some(name_ex("$yielded", *span));
+                    Ok(())
+                }
+            }
+        }
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+            gen_transform_expr(value, in_defer)
+        }
+        Stmt::Assign { place, value, .. } => {
+            gen_transform_expr(place, in_defer)?;
+            gen_transform_expr(value, in_defer)
+        }
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            gen_transform_expr(cond, in_defer)?;
+            gen_transform_block(then, in_defer)?;
+            match els {
+                Some(e) => match &mut **e {
+                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer),
+                    StmtOrBlock::If(s) => gen_transform_stmt(s, in_defer),
+                },
+                None => Ok(()),
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            gen_transform_expr(cond, in_defer)?;
+            gen_transform_block(body, in_defer)
+        }
+        Stmt::For { from, to, body, .. } => {
+            gen_transform_expr(from, in_defer)?;
+            gen_transform_expr(to, in_defer)?;
+            gen_transform_block(body, in_defer)
+        }
+        Stmt::ForEach { iter, body, .. } => {
+            gen_transform_expr(iter, in_defer)?;
+            gen_transform_block(body, in_defer)
+        }
+        Stmt::Expr(e) => gen_transform_expr(e, in_defer),
+        Stmt::Break(_, _) | Stmt::Continue(_, _) => Ok(()),
+    }
+}
+
+fn gen_transform_expr(e: &mut Expr, in_defer: bool) -> PResult<()> {
+    match &mut e.kind {
+        ExprKind::Yield(_) => Err(Diagnostic::new(
+            e.span,
+            "E002",
+            "`yield` is a statement, not a value; write `yield expr;`",
+        )),
+        // A closure is a new function: `yield` inside it is left
+        // for the checker to reject as misplaced.
+        ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. } => Ok(()),
+        ExprKind::Defer(block) => gen_transform_block(block, true),
+        ExprKind::Select(arms) => {
+            for arm in arms {
+                match &mut arm.kind {
+                    SelectArmKind::Recv { channel, .. } => gen_transform_expr(channel, in_defer)?,
+                    SelectArmKind::Timeout(ms) => gen_transform_expr(ms, in_defer)?,
+                    SelectArmKind::Default => {}
+                }
+                gen_transform_block(&mut arm.body, in_defer)?;
+            }
+            Ok(())
+        }
+        ExprKind::Guard { cond, els } => {
+            gen_transform_expr(cond, in_defer)?;
+            gen_transform_block(els, in_defer)
+        }
+        ExprKind::If(cond, then, els) => {
+            gen_transform_expr(cond, in_defer)?;
+            gen_transform_block(then, in_defer)?;
+            gen_transform_block(els, in_defer)
+        }
+        ExprKind::Match(scrut, arms) => {
+            gen_transform_expr(scrut, in_defer)?;
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    gen_transform_expr(g, in_defer)?;
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer)?,
+                    ArmBody::Block(b) => gen_transform_block(b, in_defer)?,
+                }
+            }
+            Ok(())
+        }
+        ExprKind::Block(block) => gen_transform_block(block, in_defer),
+        ExprKind::Unary(_, inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Field(inner, _) => gen_transform_expr(inner, in_defer),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            gen_transform_expr(a, in_defer)?;
+            gen_transform_expr(b, in_defer)
+        }
+        ExprKind::Call(callee, args) => {
+            gen_transform_expr(callee, in_defer)?;
+            for a in args {
+                gen_transform_expr(a, in_defer)?;
+            }
+            Ok(())
+        }
+        ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
+            for a in args {
+                gen_transform_expr(a, in_defer)?;
+            }
+            Ok(())
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, v, _) in fields {
+                gen_transform_expr(v, in_defer)?;
+            }
+            Ok(())
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::Qualified(_) => Ok(()),
+    }
+}
+
 // ---- metaprogramming expansion (chapter 14) ----
 //
 // Annotations, `@derive`, macros, compile-time reflection and
@@ -2239,6 +3324,7 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         value: ex(ExprKind::Int(0), span),
                     },
                     Stmt::While {
+                        label: None,
                         cond: ex(
                             ExprKind::Binary(
                                 BinOp::Lt,
@@ -2471,6 +3557,7 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
                         value: ex(ExprKind::Int(0), span),
                     },
                     Stmt::While {
+                        label: None,
                         cond: ex(
                             ExprKind::Binary(
                                 BinOp::And,
@@ -2621,6 +3708,7 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
                         value: ex(ExprKind::Int(0), span),
                     },
                     Stmt::While {
+                        label: None,
                         cond: ex(
                             ExprKind::Binary(
                                 BinOp::Lt,
@@ -3146,7 +4234,7 @@ fn map_stmt(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PRe
             map_expr(value, f)
         }
         Stmt::Return(Some(e), _) => map_expr(e, f),
-        Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
+        Stmt::Return(None, _) | Stmt::Break(_, _) | Stmt::Continue(_, _) => Ok(()),
         Stmt::If {
             cond, then, els, ..
         } => {
@@ -3182,6 +4270,7 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         ExprKind::Unary(_, inner)
         | ExprKind::Try(inner)
         | ExprKind::Await(inner)
+        | ExprKind::Yield(inner)
         | ExprKind::Field(inner, _) => map_expr(inner, f)?,
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             map_expr(a, f)?;
@@ -3280,6 +4369,23 @@ impl Subst<'_> {
         self.renames.push((name.to_string(), fresh.clone()));
         fresh
     }
+    /// Loop labels bound in a macro template are hygienic too:
+    /// renaming keeps `break outer;` in the template from hitting
+    /// a call-site loop that happens to use the same label.
+    fn bind_label(&mut self, label: &mut Option<String>) {
+        if let Some(name) = label.clone() {
+            let fresh = self.fresh(&name);
+            self.renames.push((format!("$label${name}"), fresh.clone()));
+            *label = Some(fresh);
+        }
+    }
+    fn rename_label_use(&mut self, label: &mut Option<String>) {
+        if let Some(name) = label.clone() {
+            if let Some(fresh) = self.renamed(&format!("$label${name}")) {
+                *label = Some(fresh);
+            }
+        }
+    }
 
     fn expr(&mut self, e: &mut Expr) {
         if let ExprKind::Name(name) = &e.kind {
@@ -3301,6 +4407,7 @@ impl Subst<'_> {
             ExprKind::Unary(_, inner)
             | ExprKind::Try(inner)
             | ExprKind::Await(inner)
+            | ExprKind::Yield(inner)
             | ExprKind::Field(inner, _) => self.expr(inner),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 self.expr(a);
@@ -3419,7 +4526,8 @@ impl Subst<'_> {
                 self.expr(value);
             }
             Stmt::Return(Some(e), _) => self.expr(e),
-            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Return(None, _) => {}
+            Stmt::Break(label, _) | Stmt::Continue(label, _) => self.rename_label_use(label),
             Stmt::If {
                 cond, then, els, ..
             } => {
@@ -3432,29 +4540,41 @@ impl Subst<'_> {
                     }
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, body, label, ..
+            } => {
+                let mark = self.renames.len();
+                self.bind_label(label);
                 self.expr(cond);
                 self.block(body);
+                self.renames.truncate(mark);
             }
             Stmt::For {
                 name,
                 from,
                 to,
                 body,
+                label,
                 ..
             } => {
+                let mark = self.renames.len();
+                self.bind_label(label);
                 self.expr(from);
                 self.expr(to);
-                let mark = self.renames.len();
                 *name = self.bind(name);
                 self.block(body);
                 self.renames.truncate(mark);
             }
             Stmt::ForEach {
-                name, iter, body, ..
+                name,
+                iter,
+                body,
+                label,
+                ..
             } => {
-                self.expr(iter);
                 let mark = self.renames.len();
+                self.bind_label(label);
+                self.expr(iter);
                 *name = self.bind(name);
                 self.block(body);
                 self.renames.truncate(mark);
@@ -3729,6 +4849,7 @@ fn set_expr_spans(e: &mut Expr, span: Span) {
         ExprKind::Unary(_, inner)
         | ExprKind::Try(inner)
         | ExprKind::Await(inner)
+        | ExprKind::Yield(inner)
         | ExprKind::Field(inner, _) => set_expr_spans(inner, span),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             set_expr_spans(a, span);
@@ -3830,7 +4951,7 @@ fn set_stmt_spans(stmt: &mut Stmt, span: Span) {
             *s = span;
             set_expr_spans(e, span);
         }
-        Stmt::Return(None, s) | Stmt::Break(s) | Stmt::Continue(s) => *s = span,
+        Stmt::Return(None, s) | Stmt::Break(_, s) | Stmt::Continue(_, s) => *s = span,
         Stmt::If {
             cond,
             then,
@@ -3851,6 +4972,7 @@ fn set_stmt_spans(stmt: &mut Stmt, span: Span) {
             cond,
             body,
             span: s,
+            ..
         } => {
             *s = span;
             set_expr_spans(cond, span);
@@ -4194,9 +5316,10 @@ fn shift_span(span: &mut Span, base: Span) {
 fn shift_expr_spans(e: &mut Expr, base: Span) {
     shift_span(&mut e.span, base);
     match &mut e.kind {
-        ExprKind::Unary(_, inner) | ExprKind::Try(inner) | ExprKind::Await(inner) => {
-            shift_expr_spans(inner, base)
-        }
+        ExprKind::Unary(_, inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Yield(inner) => shift_expr_spans(inner, base),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             shift_expr_spans(a, base);
             shift_expr_spans(b, base);
@@ -4295,7 +5418,7 @@ fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
             shift_span(span, base);
             shift_expr_spans(e, base);
         }
-        Stmt::Return(None, span) | Stmt::Break(span) | Stmt::Continue(span) => {
+        Stmt::Return(None, span) | Stmt::Break(_, span) | Stmt::Continue(_, span) => {
             shift_span(span, base);
         }
         Stmt::If {
@@ -4314,7 +5437,9 @@ fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
                 }
             }
         }
-        Stmt::While { cond, body, span } => {
+        Stmt::While {
+            cond, body, span, ..
+        } => {
             shift_span(span, base);
             shift_expr_spans(cond, base);
             shift_block_spans(body, base);

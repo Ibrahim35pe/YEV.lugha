@@ -402,3 +402,274 @@ fn contract_guard(c: &mut Contract, pre_name: &String,
         ran: true, value: value, pre_ok: true, post_ok: post_ok
     };
 }
+
+// ---------- Deepened contracts (added wave) ----------
+// More clause shapes and accounting, same honesty rules: a
+// clause counts only when actually checked, history is kept,
+// and nothing here is a static proof.
+fn contract_ensure_range(c: &mut Contract, name: &String,
+                         value: Int, lo: Int, hi: Int) -> Bool {
+    let range = contract_range_new(lo, hi);
+    let ok = contract_range_contains(&range, value);
+    return contract_record(c, name, CONTRACT_POST, ok,
+        &("value=" + to_string(value) + " range=["
+          + to_string(lo) + "," + to_string(hi) + "]"));
+}
+fn contract_invariant_range(c: &mut Contract, name: &String,
+                            value: Int, lo: Int, hi: Int) -> Bool {
+    let range = contract_range_new(lo, hi);
+    let ok = contract_range_contains(&range, value);
+    return contract_record(c, name, CONTRACT_INVARIANT, ok,
+        &("value=" + to_string(value) + " range=["
+          + to_string(lo) + "," + to_string(hi) + "]"));
+}
+fn contract_require_positive(c: &mut Contract, name: &String,
+                             value: Int) -> Bool {
+    return contract_record(c, name, CONTRACT_PRE, value > 0,
+        &("value=" + to_string(value)));
+}
+fn contract_require_nonnegative(c: &mut Contract, name: &String,
+                                value: Int) -> Bool {
+    return contract_record(c, name, CONTRACT_PRE, value >= 0,
+        &("value=" + to_string(value)));
+}
+fn contract_ensure_eq_int(c: &mut Contract, name: &String,
+                          got: Int, want: Int) -> Bool {
+    return contract_record(c, name, CONTRACT_POST, got == want,
+        &("got=" + to_string(got) + " want=" + to_string(want)));
+}
+// One clause standing for a conjunction / disjunction. An empty
+// condition list fails both (vacuous truth proves nothing here).
+fn contract_require_all(c: &mut Contract, name: &String,
+                        conditions: &List<Bool>) -> Bool {
+    var ok = conditions.len() > 0;
+    var failed_at = 0 - 1;
+    var i = 0;
+    while i < conditions.len() {
+        if !conditions[i] {
+            ok = false;
+            if failed_at < 0 {
+                failed_at = i;
+            }
+        }
+        i = i + 1;
+    }
+    return contract_record(c, name, CONTRACT_PRE, ok,
+        &("conditions=" + to_string(conditions.len())
+          + " first_failed=" + to_string(failed_at)));
+}
+fn contract_require_any(c: &mut Contract, name: &String,
+                        conditions: &List<Bool>) -> Bool {
+    var ok = false;
+    var i = 0;
+    while i < conditions.len() {
+        if conditions[i] {
+            ok = true;
+        }
+        i = i + 1;
+    }
+    return contract_record(c, name, CONTRACT_PRE, ok,
+        &("conditions=" + to_string(conditions.len())));
+}
+fn contract_require_sorted_ints(c: &mut Contract, name: &String,
+                                xs: &List<Int>) -> Bool {
+    var ok = true;
+    var i = 1;
+    while i < xs.len() {
+        if xs[i] < xs[i - 1] {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return contract_record(c, name, CONTRACT_PRE, ok,
+        &("len=" + to_string(xs.len())));
+}
+fn contract_require_unique_strings(c: &mut Contract, name: &String,
+                                   xs: &List<String>) -> Bool {
+    var ok = true;
+    var i = 0;
+    while i < xs.len() {
+        var j = i + 1;
+        while j < xs.len() {
+            if xs[i] == xs[j] {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return contract_record(c, name, CONTRACT_PRE, ok,
+        &("len=" + to_string(xs.len())));
+}
+// Checked fraction per-mille; -1 when no clauses are declared.
+fn contract_coverage_milli(c: &Contract) -> Int {
+    if c.clauses.len() == 0 {
+        return 0 - 1;
+    }
+    var checked = 0;
+    var i = 0;
+    while i < c.clauses.len() {
+        if c.clauses[i].checked {
+            checked = checked + 1;
+        }
+        i = i + 1;
+    }
+    return checked * 1000 / c.clauses.len();
+}
+// Clause names, optionally filtered by kind (kind == 0 = all).
+fn contract_clause_names(c: &Contract, kind: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < c.clauses.len() {
+        if kind == 0 || c.clauses[i].kind == kind {
+            out.push(c.clauses[i].name.slice(
+                0, c.clauses[i].name.len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Import every clause of src into dst under "prefix/name",
+// preserving checked/passed/history. Name collisions are
+// rejected and counted on dst like other bad declarations.
+// Returns how many clauses were imported.
+fn contract_merge(dst: &mut Contract, src: &Contract,
+                  prefix: &String) -> Int {
+    var imported = 0;
+    var i = 0;
+    while i < src.clauses.len() {
+        let clause = &src.clauses[i];
+        var name = clause.name.slice(0, clause.name.len());
+        if prefix.len() > 0 {
+            name = prefix + "/" + name;
+        }
+        if contract_clause_index(dst, &name) >= 0
+            || contract_is_blank(&name)
+            || !contract_kind_valid(clause.kind) {
+            dst.rejected_declarations =
+                dst.rejected_declarations + 1;
+        } else {
+            dst.clauses.push(ContractClause {
+                name: name,
+                kind: clause.kind,
+                declared: true,
+                checked: clause.checked,
+                passed: clause.passed,
+                check_count: clause.check_count,
+                fail_count: clause.fail_count,
+                detail: clause.detail.slice(0, clause.detail.len())
+            });
+            imported = imported + 1;
+        }
+        i = i + 1;
+    }
+    return imported;
+}
+// Reset every clause to unproven; returns how many were reset.
+fn contract_reset_all(c: &mut Contract) -> Int {
+    var i = 0;
+    while i < c.clauses.len() {
+        c.clauses[i].checked = false;
+        c.clauses[i].passed = false;
+        c.clauses[i].check_count = 0;
+        c.clauses[i].fail_count = 0;
+        c.clauses[i].detail = "";
+        i = i + 1;
+    }
+    return c.clauses.len();
+}
+// Remove a clause entirely (its history goes with it -- a
+// deliberate act, unlike reset which keeps the obligation).
+fn contract_remove_clause(c: &mut Contract, name: &String) -> Bool {
+    let at = contract_clause_index(c, name);
+    if at < 0 {
+        return false;
+    }
+    var kept: List<ContractClause> = [];
+    var i = 0;
+    while i < c.clauses.len() {
+        if i != at {
+            let clause = &c.clauses[i];
+            kept.push(ContractClause {
+                name: clause.name.slice(0, clause.name.len()),
+                kind: clause.kind,
+                declared: clause.declared,
+                checked: clause.checked,
+                passed: clause.passed,
+                check_count: clause.check_count,
+                fail_count: clause.fail_count,
+                detail: clause.detail.slice(0, clause.detail.len())
+            });
+        }
+        i = i + 1;
+    }
+    c.clauses = kept;
+    return true;
+}
+// One-line machine-readable summary.
+fn contract_summary_line(c: &Contract) -> String {
+    return c.name + " clauses=" + to_string(c.clauses.len())
+        + " proven=" + to_string(contract_passed_count(c))
+        + " violated=" + to_string(contract_violated_count(c))
+        + " unproven=" + to_string(contract_unproven_count(c))
+        + " coverage_milli="
+        + to_string(contract_coverage_milli(c))
+        + " rejected=" + to_string(c.rejected_declarations);
+}
+// ---- old-value capture for postconditions ----
+// Capture a value before the body runs, then check the result
+// against it (the DbC old() pattern) as a postcondition clause.
+struct ContractOld {
+    value: Int,
+    captured: Bool
+}
+fn contract_old_capture(value: Int) -> ContractOld {
+    return ContractOld { value: value, captured: true };
+}
+fn contract_ensure_unchanged(c: &mut Contract, name: &String,
+                             old: &ContractOld, now: Int) -> Bool {
+    return contract_record(c, name, CONTRACT_POST,
+        old.captured && now == old.value,
+        &("old=" + to_string(old.value)
+          + " now=" + to_string(now)));
+}
+fn contract_ensure_increased(c: &mut Contract, name: &String,
+                             old: &ContractOld, now: Int) -> Bool {
+    return contract_record(c, name, CONTRACT_POST,
+        old.captured && now > old.value,
+        &("old=" + to_string(old.value)
+          + " now=" + to_string(now)));
+}
+fn contract_ensure_decreased(c: &mut Contract, name: &String,
+                             old: &ContractOld, now: Int) -> Bool {
+    return contract_record(c, name, CONTRACT_POST,
+        old.captured && now < old.value,
+        &("old=" + to_string(old.value)
+          + " now=" + to_string(now)));
+}
+// Frame condition: `after` equals `before` everywhere except
+// possibly at allowed_index (-1 allows no change at all).
+// A length change always violates the frame.
+fn contract_ensure_frame_ints(c: &mut Contract, name: &String,
+                              before: &List<Int>,
+                              after: &List<Int>,
+                              allowed_index: Int) -> Bool {
+    var ok = before.len() == after.len();
+    var changed_at = 0 - 1;
+    if ok {
+        var i = 0;
+        while i < before.len() {
+            if before[i] != after[i] && i != allowed_index {
+                ok = false;
+                if changed_at < 0 {
+                    changed_at = i;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return contract_record(c, name, CONTRACT_POST, ok,
+        &("len_before=" + to_string(before.len())
+          + " len_after=" + to_string(after.len())
+          + " unexpected_change_at=" + to_string(changed_at)));
+}

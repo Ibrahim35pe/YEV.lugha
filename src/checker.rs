@@ -40,6 +40,27 @@ pub fn generic_instance(encoded: &str) -> Option<(String, Vec<Type>)> {
     GENERIC_INSTANCES.with(|m| m.borrow().get(encoded).cloned())
 }
 
+/// Encoded concrete owner name for a builtin generic type
+/// (`List<Int>` -> `List$Int`), registered so
+/// `generic_instance` can recover the type arguments when a
+/// method/property body on `impl List`/`impl Option`/
+/// `impl Result` is lowered for a concrete element type.
+pub fn builtin_concrete_owner(ty: &Type) -> Option<String> {
+    let (base, args): (&str, Vec<Type>) = match ty.deref() {
+        Type::List(elem) => ("List", vec![*elem]),
+        Type::Option(elem) => ("Option", vec![*elem]),
+        Type::Result(ok, err) => ("Result", vec![*ok, *err]),
+        _ => return None,
+    };
+    let encoded = format!(
+        "{}${}",
+        base,
+        args.iter().map(type_code).collect::<Vec<_>>().join("$")
+    );
+    register_generic_instance(&encoded, base, &args);
+    Some(encoded)
+}
+
 impl Type {
     pub fn display(&self) -> String {
         match self {
@@ -235,6 +256,11 @@ pub struct Checker {
     errors: Vec<Diagnostic>,
     ret_ty: Type,
     loop_depth: usize,
+    /// Labels of enclosing loops, innermost last (`None` for an
+    /// unlabeled loop). Reset at closure boundaries with
+    /// `loop_depth`: `break outer;` inside a closure cannot reach
+    /// a loop outside it.
+    loop_labels: Vec<Option<String>>,
     /// Inside an `async fn` / async closure body: `await` allowed.
     /// Reset at every closure boundary to that closure's own effect.
     in_async: bool,
@@ -288,6 +314,7 @@ impl Checker {
             errors: Vec::new(),
             ret_ty: Type::Unit,
             loop_depth: 0,
+            loop_labels: Vec::new(),
             in_async: false,
             in_defer: 0,
             defer_frames: Vec::new(),
@@ -471,6 +498,25 @@ impl Checker {
         }
     }
 
+    /// Type-parameter substitution for methods/properties on the
+    /// builtin generic owners (`impl List`, `impl Option`,
+    /// `impl Result`), whose concrete owner name carries no
+    /// encoded type arguments.
+    pub fn builtin_owner_subst(ty: &Type) -> HashMap<String, Type> {
+        let mut subst = HashMap::new();
+        match ty.deref() {
+            Type::List(elem) | Type::Option(elem) => {
+                subst.insert("T".to_string(), *elem);
+            }
+            Type::Result(ok, err) => {
+                subst.insert("T".to_string(), *ok);
+                subst.insert("E".to_string(), *err);
+            }
+            _ => {}
+        }
+        subst
+    }
+
     fn variants_of(&self, ty: &Type) -> Option<Vec<(String, Vec<Type>)>> {
         match ty {
             Type::Option(t) => Some(vec![
@@ -575,6 +621,15 @@ impl Checker {
                     if owner == "Channel" || owner == "Task" {
                         // `Self` inside `impl Channel` is `Channel<T>`.
                         self.instantiate_named(&owner, &[Type::Param("T".to_string())], span)
+                    } else if owner == "List" {
+                        Type::List(Box::new(Type::Param("T".to_string())))
+                    } else if owner == "Option" {
+                        Type::Option(Box::new(Type::Param("T".to_string())))
+                    } else if owner == "Result" {
+                        Type::Result(
+                            Box::new(Type::Param("T".to_string())),
+                            Box::new(Type::Param("E".to_string())),
+                        )
                     } else if let Some(tpl) = self.struct_templates.get(&owner).cloned() {
                         let args: Vec<Type> = tpl
                             .type_params
@@ -1123,17 +1178,12 @@ impl Checker {
                 other => Some(other),
             },
             ExprKind::Defer(_) | ExprKind::Select(_) | ExprKind::Guard { .. } => Some(Type::Unit),
+            ExprKind::Yield(_) => Some(Type::Unit),
             ExprKind::Field(base, field) => {
                 let bt = self.guess_type(base)?.deref();
-                match bt {
+                match &bt {
                     Type::Tuple(ts) => field.parse::<usize>().ok().and_then(|i| ts.get(i).cloned()),
-                    Type::Named(name) => self.structs.get(&name).and_then(|info| {
-                        info.fields
-                            .iter()
-                            .find(|(n, _)| n == field)
-                            .map(|(_, t)| t.clone())
-                    }),
-                    _ => None,
+                    _ => self.readable_field_type(&bt, field),
                 }
             }
             ExprKind::Index(base, _) => match self.guess_type(base)?.deref() {
@@ -1325,21 +1375,24 @@ impl Checker {
             if let Some((key, _)) = self.methods.get(&(candidate.clone(), method.to_string())) {
                 let sig = self.fns.get(key)?;
                 if type_contains_param(&sig.ret) {
-                    if let Some((_, arg_tys)) = generic_instance(&owner) {
-                        let subst: HashMap<String, Type> = self
+                    let subst: HashMap<String, Type> = match generic_instance(&owner) {
+                        Some((_, arg_tys)) => self
                             .impl_type_params(candidate)
                             .iter()
                             .map(|(n, _)| n.clone())
                             .zip(arg_tys)
-                            .collect();
-                        let ret = subst_type(&sig.ret, &subst);
-                        return Some(if sig.is_async {
-                            task_type_of(&ret)
-                        } else {
-                            ret
-                        });
+                            .collect(),
+                        None => Self::builtin_owner_subst(bt),
+                    };
+                    if subst.is_empty() {
+                        return None;
                     }
-                    return None;
+                    let ret = subst_type(&sig.ret, &subst);
+                    return Some(if sig.is_async {
+                        task_type_of(&ret)
+                    } else {
+                        ret
+                    });
                 }
                 return Some(if sig.is_async {
                     task_type_of(&sig.ret)
@@ -1347,6 +1400,9 @@ impl Checker {
                     sig.ret.clone()
                 });
             }
+        }
+        if let Some(Type::Fn(is_async, _, ret)) = self.readable_field_type(bt, method) {
+            return Some(if is_async { task_type_of(&ret) } else { *ret });
         }
         match (bt, method) {
             (Type::Named(name), "join") if name.starts_with("Task$") => {
@@ -1650,6 +1706,7 @@ impl Checker {
             }
         }
 
+        self.check_properties(prog);
         self.check_infinite_size(prog);
         self.check_const_graph(prog);
 
@@ -1752,8 +1809,14 @@ impl Checker {
     }
 
     fn impl_type_params(&self, type_name: &str) -> Vec<(String, Option<String>)> {
-        if type_name == "Channel" || type_name == "Task" {
+        if type_name == "Channel"
+            || type_name == "Task"
+            || type_name == "List"
+            || type_name == "Option"
+        {
             vec![("T".to_string(), None)]
+        } else if type_name == "Result" {
+            vec![("T".to_string(), None), ("E".to_string(), None)]
         } else if let Some(tpl) = self.struct_templates.get(type_name) {
             tpl.type_params.iter().map(|n| (n.clone(), None)).collect()
         } else if let Some(tpl) = self.enum_templates.get(type_name) {
@@ -2101,11 +2164,20 @@ impl Checker {
                 )
                 .is_some()
             {
-                self.err(
-                    m.span,
-                    "E101",
-                    format!("duplicate method `{}::{}`", im.type_name, m.name),
-                );
+                let what = if let Some(prop) = m.name.strip_prefix("$get$") {
+                    format!(
+                        "duplicate getter for property `{prop}` on `{}`",
+                        im.type_name
+                    )
+                } else if let Some(prop) = m.name.strip_prefix("$set$") {
+                    format!(
+                        "duplicate setter for property `{prop}` on `{}`",
+                        im.type_name
+                    )
+                } else {
+                    format!("duplicate method `{}::{}`", im.type_name, m.name)
+                };
+                self.err(m.span, "E101", what);
             } else {
                 self.method_decls
                     .insert((im.type_name.clone(), m.name.clone()), m.clone());
@@ -2407,6 +2479,14 @@ impl Checker {
                     "const initializer cannot use `defer`/`select`/`guard`",
                 );
             }
+            ExprKind::Yield(inner) => {
+                self.err(
+                    e.span,
+                    "E102",
+                    "`yield` is only allowed directly in a `generator fn` body",
+                );
+                self.check_const_form(inner);
+            }
             ExprKind::Try(inner) => {
                 self.err(e.span, "E102", "const initializer cannot use `?`");
                 self.check_const_form(inner);
@@ -2706,7 +2786,9 @@ impl Checker {
                 out
             }
             ExprKind::Block(b) => self.stored_borrows_block(b),
-            ExprKind::Try(inner) | ExprKind::Await(inner) => self.stored_borrows(inner),
+            ExprKind::Try(inner) | ExprKind::Await(inner) | ExprKind::Yield(inner) => {
+                self.stored_borrows(inner)
+            }
             ExprKind::TupleLit(items) | ExprKind::ListLit(items) => {
                 items.iter().flat_map(|i| self.stored_borrows(i)).collect()
             }
@@ -2857,6 +2939,16 @@ impl Checker {
     /// variable or a `&mut`, never a shared borrow or immutable
     /// binding, and not while another borrow is live.
     fn check_mutable_base(&mut self, span: Span, base: &Expr, base_ty: &Type, what: &str) {
+        if let Some(prop) = self.place_property(base) {
+            self.err(
+                span,
+                "E104",
+                format!(
+                    "cannot {what} through computed property `{prop}`; the getter returns a fresh value, so the change would be lost — assign `{prop}` itself (through its setter) or copy it to a variable first"
+                ),
+            );
+            return;
+        }
         if matches!(base_ty, Type::Ref(false, _)) {
             self.err(
                 span,
@@ -3070,7 +3162,7 @@ impl Checker {
 
     fn stmt_diverges(&self, stmt: &Stmt) -> bool {
         match stmt {
-            Stmt::Return(_, _) | Stmt::Break(_) | Stmt::Continue(_) => true,
+            Stmt::Return(_, _) | Stmt::Break(_, _) | Stmt::Continue(_, _) => true,
             Stmt::If { then, els, .. } => {
                 self.block_diverges(then)
                     && match els {
@@ -3229,6 +3321,25 @@ impl Checker {
         }
     }
 
+    fn push_loop_label(&mut self, label: &Option<String>, span: Span) {
+        if let Some(name) = label {
+            if self
+                .loop_labels
+                .iter()
+                .any(|l| l.as_deref() == Some(name.as_str()))
+            {
+                self.err(
+                    span,
+                    "E101",
+                    format!(
+                        "duplicate loop label `{name}`; an enclosing loop already uses it (rename one of them)"
+                    ),
+                );
+            }
+        }
+        self.loop_labels.push(label.clone());
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Let {
@@ -3268,6 +3379,24 @@ impl Checker {
                 compound,
             } => {
                 let place_ty = self.check_place(place, *span);
+                if compound.is_some() {
+                    if let ExprKind::Field(base, field) = &place.kind {
+                        if let Some(bt) = self.guess_type(base) {
+                            if !self.is_real_field(&bt, field)
+                                && self.property_sig(&bt, field, true).is_some()
+                                && self.property_sig(&bt, field, false).is_none()
+                            {
+                                self.err(
+                                    *span,
+                                    "E104",
+                                    format!(
+                                        "compound assignment to write-only property `{field}` needs a getter to read the current value"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 if compound.is_some() {
                     // `place op= value` reads value; a borrowed String
                     // is copied by concatenation, so &String is fine.
@@ -3353,7 +3482,7 @@ impl Checker {
                     }
                 }
             }
-            Stmt::Break(span) | Stmt::Continue(span) => {
+            Stmt::Break(label, span) | Stmt::Continue(label, span) => {
                 if self.in_defer > 0 {
                     self.err(
                         *span,
@@ -3361,8 +3490,27 @@ impl Checker {
                         "`break`/`continue` is not allowed inside `defer`; the defer runs while the scope is already exiting",
                     );
                 }
-                if self.loop_depth == 0 {
-                    self.err(*span, "E002", "`break`/`continue` outside a loop");
+                match label {
+                    Some(name) => {
+                        if !self
+                            .loop_labels
+                            .iter()
+                            .any(|l| l.as_deref() == Some(name.as_str()))
+                        {
+                            self.err(
+                                *span,
+                                "E101",
+                                format!(
+                                    "unknown loop label `{name}`; label the loop as `{name}: while ...` (labels do not cross closure boundaries)"
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        if self.loop_depth == 0 {
+                            self.err(*span, "E002", "`break`/`continue` outside a loop");
+                        }
+                    }
                 }
             }
             Stmt::If {
@@ -3385,9 +3533,15 @@ impl Checker {
                 let after_else = self.snapshot_moved();
                 self.merge_moved(&after_then, &after_else);
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond,
+                body,
+                label,
+                span,
+            } => {
                 let before = self.snapshot_moved();
                 self.loop_depth += 1;
+                self.push_loop_label(label, *span);
                 let ct = self.check_expr(cond, Some(&Type::Bool));
                 self.expect_type(cond.span, &Type::Bool, &ct, "while condition");
                 self.check_block(body, None);
@@ -3405,6 +3559,7 @@ impl Checker {
                     .collect();
                 self.errors.extend(new_errors);
                 self.loop_depth -= 1;
+                self.loop_labels.pop();
                 self.restore_moved(&before);
                 let current = self.snapshot_moved();
                 self.merge_moved(&current, &after_first);
@@ -3416,12 +3571,14 @@ impl Checker {
                 to,
                 inclusive: _,
                 body,
+                label,
             } => {
                 let ft = self.check_expr(from, Some(&Type::Int));
                 self.expect_type(from.span, &Type::Int, &ft, "range start");
                 let tt = self.check_expr(to, Some(&Type::Int));
                 self.expect_type(to.span, &Type::Int, &tt, "range end");
                 self.loop_depth += 1;
+                self.push_loop_label(label, *span);
                 for pass in 0..2 {
                     self.scopes.push(HashMap::new());
                     self.declare(
@@ -3448,12 +3605,14 @@ impl Checker {
                     self.scopes.pop();
                 }
                 self.loop_depth -= 1;
+                self.loop_labels.pop();
             }
             Stmt::ForEach {
                 name,
                 span,
                 iter,
                 body,
+                label,
             } => {
                 let it = self.check_expr_borrowed(iter);
                 let elem = match it.deref() {
@@ -3487,6 +3646,7 @@ impl Checker {
                     self.err(*span, "E201", "for-each element must be Copy in this version; iterate by index to move elements");
                 }
                 self.loop_depth += 1;
+                self.push_loop_label(label, *span);
                 for pass in 0..2 {
                     self.scopes.push(HashMap::new());
                     self.declare(
@@ -3513,6 +3673,7 @@ impl Checker {
                     self.scopes.pop();
                 }
                 self.loop_depth -= 1;
+                self.loop_labels.pop();
             }
             Stmt::LetTuple {
                 names,
@@ -3609,6 +3770,27 @@ impl Checker {
             ExprKind::Field(base, field) => {
                 let bt = self.check_expr_borrowed(base);
                 self.check_mutable_base(span, base, &bt, "assign to a field");
+                if self.is_real_field(&bt, field) {
+                    return self.field_type(span, &bt, field);
+                }
+                if let Some((decl_owner, _, sig)) = self.property_sig(&bt, field, true) {
+                    self.check_deprecated(
+                        span,
+                        &format!("{decl_owner}$$set${field}"),
+                        &format!("property `{field}`"),
+                    );
+                    return sig.params.get(1).cloned().unwrap_or(Type::Error);
+                }
+                if self.property_sig(&bt, field, false).is_some() {
+                    self.err(
+                        span,
+                        "E104",
+                        format!(
+                            "property `{field}` is read-only (it has a getter but no setter); add `set {field}(value: ...)` to make it writable"
+                        ),
+                    );
+                    return Type::Error;
+                }
                 self.field_type(span, &bt, field)
             }
             ExprKind::Index(base, idx) => {
@@ -3632,6 +3814,9 @@ impl Checker {
         }
     }
 
+    /// Read type of `base.field`: a real field, or a computed
+    /// property's getter return type. A setter-only property is
+    /// write-only and reading it is E104.
     fn field_type(&mut self, span: Span, base: &Type, field: &str) -> Type {
         if let Type::Tuple(ts) = base.deref() {
             return match field.parse::<usize>() {
@@ -3642,28 +3827,246 @@ impl Checker {
                 }
             };
         }
+        if let Some(t) = self.real_field_type(base, field) {
+            return t;
+        }
+        if let Some((decl_owner, _, sig)) = self.property_sig(base, field, false) {
+            self.check_deprecated(
+                span,
+                &format!("{decl_owner}$$get${field}"),
+                &format!("property `{field}`"),
+            );
+            return sig.ret;
+        }
+        if self.property_sig(base, field, true).is_some() {
+            self.err(
+                span,
+                "E104",
+                format!(
+                    "property `{field}` is write-only (it has a setter but no getter); add `get {field} -> ...` to make it readable"
+                ),
+            );
+            return Type::Error;
+        }
         match base.deref() {
-            Type::Named(name) => match self.structs.get(&name).cloned() {
-                Some(info) => match info.fields.iter().find(|(n, _)| n == field) {
-                    Some((_, t)) => t.clone(),
-                    None => {
-                        self.err(
-                            span,
-                            "E101",
-                            format!("struct `{name}` has no field `{field}`"),
-                        );
-                        Type::Error
-                    }
-                },
-                None => {
+            Type::Named(name) => {
+                if self.structs.contains_key(&name) {
+                    self.err(
+                        span,
+                        "E101",
+                        format!("struct `{name}` has no field or property `{field}`"),
+                    );
+                } else if self.enums.contains_key(&name) {
+                    self.err(
+                        span,
+                        "E101",
+                        format!("enum `{name}` has no property `{field}`"),
+                    );
+                } else {
                     self.err(span, "E102", format!("`{name}` is not a struct"));
-                    Type::Error
                 }
-            },
+                Type::Error
+            }
             Type::Error => Type::Error,
             other => {
-                self.err(span, "E102", format!("{} has no fields", other.display()));
+                self.err(
+                    span,
+                    "E102",
+                    format!("{} has no fields or properties", other.display()),
+                );
                 Type::Error
+            }
+        }
+    }
+
+    fn real_field_type(&self, base: &Type, field: &str) -> Option<Type> {
+        if let Type::Named(name) = base.deref() {
+            if let Some(info) = self.structs.get(&name) {
+                return info
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .map(|(_, t)| t.clone());
+            }
+        }
+        None
+    }
+
+    pub fn is_real_field(&self, base: &Type, field: &str) -> bool {
+        self.real_field_type(base, field).is_some()
+    }
+
+    /// Quiet read type (real field or getter), no diagnostics.
+    pub fn readable_field_type(&self, base: &Type, field: &str) -> Option<Type> {
+        if let Type::Tuple(ts) = base.deref() {
+            return field.parse::<usize>().ok().and_then(|i| ts.get(i).cloned());
+        }
+        self.real_field_type(base, field).or_else(|| {
+            self.property_sig(base, field, false)
+                .map(|(_, _, sig)| sig.ret)
+        })
+    }
+
+    /// The synthetic getter/setter method for a computed property:
+    /// (declaring owner, concrete owner, substituted signature).
+    pub fn property_sig(
+        &self,
+        base: &Type,
+        prop: &str,
+        setter: bool,
+    ) -> Option<(String, String, FnSig)> {
+        let derefed = base.deref();
+        let (concrete, candidates): (String, Vec<String>) = match &derefed {
+            Type::Named(name) => {
+                let base_owner = name.split('$').next().unwrap_or(name).to_string();
+                (name.clone(), vec![name.clone(), base_owner])
+            }
+            other => {
+                let owner = Self::type_owner_name(other)?;
+                let concrete = builtin_concrete_owner(other).unwrap_or_else(|| owner.clone());
+                (concrete, vec![owner])
+            }
+        };
+        let method = format!("${}${prop}", if setter { "set" } else { "get" });
+        for candidate in candidates {
+            if let Some((key, has_self)) = self.methods.get(&(candidate.clone(), method.clone())) {
+                if !has_self {
+                    continue;
+                }
+                let raw = self.fns.get(key)?.clone();
+                let sig = if type_contains_param(&raw.ret)
+                    || raw.params.iter().any(type_contains_param)
+                {
+                    match generic_instance(&concrete) {
+                        Some((_, arg_tys)) => {
+                            let subst: HashMap<String, Type> = self
+                                .impl_type_params(&candidate)
+                                .iter()
+                                .map(|(n, _)| n.clone())
+                                .zip(arg_tys)
+                                .collect();
+                            FnSig {
+                                params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
+                                ret: subst_type(&raw.ret, &subst),
+                                is_async: raw.is_async,
+                            }
+                        }
+                        None => {
+                            let subst = Self::builtin_owner_subst(&derefed);
+                            if subst.is_empty() {
+                                raw
+                            } else {
+                                FnSig {
+                                    params: raw
+                                        .params
+                                        .iter()
+                                        .map(|t| subst_type(t, &subst))
+                                        .collect(),
+                                    ret: subst_type(&raw.ret, &subst),
+                                    is_async: raw.is_async,
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    raw
+                };
+                return Some((candidate, concrete, sig));
+            }
+        }
+        None
+    }
+
+    /// If a place chain passes through a computed property, its
+    /// name. Mutating or borrowing through it would act on the
+    /// getter's fresh return value and be silently lost.
+    fn place_property(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Field(base, field) => {
+                if let Some(bt) = self.guess_type(base) {
+                    if !self.is_real_field(&bt, field)
+                        && (self.property_sig(&bt, field, false).is_some()
+                            || self.property_sig(&bt, field, true).is_some())
+                    {
+                        return Some(field.clone());
+                    }
+                }
+                self.place_property(base)
+            }
+            ExprKind::Index(base, _) => self.place_property(base),
+            _ => None,
+        }
+    }
+
+    /// Property/field/method name collisions and getter/setter
+    /// type agreement, checked after all declarations are known
+    /// (an `impl` may precede the `struct` it extends).
+    fn check_properties(&mut self, prog: &Program) {
+        for item in &prog.items {
+            let Item::Impl(im) = item else { continue };
+            for m in &im.methods {
+                let Some(prop) = m
+                    .name
+                    .strip_prefix("$get$")
+                    .or_else(|| m.name.strip_prefix("$set$"))
+                else {
+                    continue;
+                };
+                let field_clash = self
+                    .structs
+                    .get(&im.type_name)
+                    .map(|info| info.fields.iter().any(|(n, _)| n == prop))
+                    .unwrap_or(false)
+                    || self
+                        .struct_templates
+                        .get(&im.type_name)
+                        .map(|tpl| tpl.fields.iter().any(|(n, _, _)| n == prop))
+                        .unwrap_or(false);
+                if field_clash {
+                    self.err(
+                        m.span,
+                        "E101",
+                        format!(
+                            "property `{prop}` conflicts with the field `{prop}` of `{}`; rename one of them",
+                            im.type_name
+                        ),
+                    );
+                }
+                if self
+                    .methods
+                    .contains_key(&(im.type_name.clone(), prop.to_string()))
+                {
+                    self.err(
+                        m.span,
+                        "E101",
+                        format!(
+                            "property `{prop}` conflicts with the method `{}::{prop}`; rename one of them",
+                            im.type_name
+                        ),
+                    );
+                }
+                if m.name.starts_with("$set$") {
+                    let get_key = format!("{}$$get${prop}", im.type_name);
+                    let set_key = format!("{}$$set${prop}", im.type_name);
+                    if let (Some(get), Some(set)) = (
+                        self.fns.get(&get_key).cloned(),
+                        self.fns.get(&set_key).cloned(),
+                    ) {
+                        if let Some(param) = set.params.get(1) {
+                            if *param != get.ret {
+                                self.err(
+                                    m.span,
+                                    "E102",
+                                    format!(
+                                        "property `{prop}` getter returns {} but its setter takes {}; they must agree",
+                                        get.ret.display(),
+                                        param.display()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3818,6 +4221,18 @@ impl Checker {
                 );
                 Type::Unit
             }
+            ExprKind::Yield(inner) => {
+                // A generator body is rewritten before checking, so
+                // any `yield` seen here is in a plain function, a
+                // closure, or a `defer` body.
+                self.err(
+                    e.span,
+                    "E102",
+                    "`yield` is only allowed directly in a `generator fn` body (not in a plain function, closure or `defer`)",
+                );
+                self.check_expr(inner, None);
+                Type::Unit
+            }
             ExprKind::Qualified(parts) => {
                 self.check_qualified(e.span, parts, &[], expected, discarded)
             }
@@ -3835,6 +4250,13 @@ impl Checker {
             ExprKind::Field(base, field) => {
                 let bt = self.check_expr_borrowed(base);
                 let ft = self.field_type(e.span, &bt, field);
+                // A computed property read is a getter call returning
+                // a fresh owned value: it neither moves the root nor
+                // is blocked by the root being borrowed/captured.
+                if !self.is_real_field(&bt, field) && self.property_sig(&bt, field, false).is_some()
+                {
+                    return ft;
+                }
                 // The immediate base type loses borrowedness through
                 // a place chain (`r.hs[0]` has type `H`, not a
                 // reference), so ask the place root, not `bt`.
@@ -4190,7 +4612,14 @@ impl Checker {
             }
             // Reborrowing an existing reference does not move it.
             let reborrow = self.reborrow && matches!(v.ty, Type::Ref(_, _));
-            if by_value && !reborrow && !self.is_copy(&v.ty) {
+            // `$yielded` is the synthetic accumulator of a
+            // `generator fn`: every `return $yielded` is on an
+            // exclusive exit path, so the conservative branch merge
+            // must not mark it moved for the paths that fall
+            // through to the final return. User code cannot write
+            // `$` in an identifier, so this cannot be forged.
+            let synthetic_yielded = name == "$yielded";
+            if by_value && !reborrow && !synthetic_yielded && !self.is_copy(&v.ty) {
                 if self.defer_uses(name) {
                     self.err(
                         span,
@@ -4252,6 +4681,15 @@ impl Checker {
             }
             UnOp::Ref | UnOp::RefMut => {
                 let is_mut = op == UnOp::RefMut;
+                if let Some(prop) = self.place_property(inner) {
+                    self.err(
+                        span,
+                        "E104",
+                        format!(
+                            "cannot borrow computed property `{prop}`; the getter returns a fresh value with no storage to borrow — copy it to a variable first"
+                        ),
+                    );
+                }
                 if let Some(root) = root_name(inner) {
                     if let Some(v) = self.lookup(&root) {
                         if v.moved {
@@ -4888,6 +5326,7 @@ impl Checker {
         }
         let saved_ret = std::mem::replace(&mut self.ret_ty, ret_ty.clone());
         let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_labels = std::mem::take(&mut self.loop_labels);
         let saved_async = std::mem::replace(&mut self.in_async, is_async);
         let saved_defer = std::mem::replace(&mut self.in_defer, 0);
         let saved_defer_frames = std::mem::take(&mut self.defer_frames);
@@ -4943,6 +5382,7 @@ impl Checker {
         self.scopes.pop();
         self.ret_ty = saved_ret;
         self.loop_depth = saved_loop;
+        self.loop_labels = saved_labels;
         self.in_async = saved_async;
         self.in_defer = saved_defer;
         self.defer_frames = saved_defer_frames;
@@ -5664,26 +6104,30 @@ impl Checker {
                     );
                     return;
                 }
-                if let Some(root) = root_name(base) {
-                    if let Some(v) = self.lookup(&root) {
-                        if v.captured && !self.is_copy(&base_ty.deref()) {
-                            self.err(
-                                span,
-                                "E201",
-                                format!("cannot move captured value `{root}` out of a closure"),
-                            );
+                // Consuming a computed property's fresh return value
+                // does not move (or borrow-conflict) the root.
+                if self.place_property(base).is_none() {
+                    if let Some(root) = root_name(base) {
+                        if let Some(v) = self.lookup(&root) {
+                            if v.captured && !self.is_copy(&base_ty.deref()) {
+                                self.err(
+                                    span,
+                                    "E201",
+                                    format!("cannot move captured value `{root}` out of a closure"),
+                                );
+                            }
+                            if self.active_borrows().contains_key(&root) {
+                                self.err(
+                                    span,
+                                    "E202",
+                                    format!("cannot move `{root}` while it is borrowed"),
+                                );
+                            }
                         }
-                        if self.active_borrows().contains_key(&root) {
-                            self.err(
-                                span,
-                                "E202",
-                                format!("cannot move `{root}` while it is borrowed"),
-                            );
-                        }
-                    }
-                    if !self.is_copy(&base_ty.deref()) {
-                        if let Some(v) = self.lookup_mut(&root) {
-                            v.moved = true;
+                        if !self.is_copy(&base_ty.deref()) {
+                            if let Some(v) = self.lookup_mut(&root) {
+                                v.moved = true;
+                            }
                         }
                     }
                 }
@@ -5815,7 +6259,18 @@ impl Checker {
                             is_async: raw.is_async,
                         }
                     }
-                    None => raw,
+                    None => {
+                        let subst = Self::builtin_owner_subst(&derefed);
+                        if subst.is_empty() {
+                            raw
+                        } else {
+                            FnSig {
+                                params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
+                                ret: subst_type(&raw.ret, &subst),
+                                is_async: raw.is_async,
+                            }
+                        }
+                    }
                 }
             } else {
                 raw
@@ -5842,6 +6297,37 @@ impl Checker {
                 self.check_expr(arg, None);
             }
             return self.call_result(&sig);
+        }
+        // A field or computed property holding a closure:
+        // `obj.handler(args)` calls the stored/returned closure.
+        if let Some(Type::Fn(is_async, params, ret)) = self.readable_field_type(&bt, method) {
+            if !self.is_real_field(&bt, method) {
+                if let Some((decl_owner, _, _)) = self.property_sig(&bt, method, false) {
+                    self.check_deprecated(
+                        span,
+                        &format!("{decl_owner}$$get${method}"),
+                        &format!("property `{method}`"),
+                    );
+                }
+            }
+            if args.len() != params.len() {
+                self.err(
+                    span,
+                    "E102",
+                    format!(
+                        "`{method}` closure takes {} argument(s), found {}",
+                        params.len(),
+                        args.len()
+                    ),
+                );
+            }
+            for (arg, pty) in args.iter().zip(params.iter()) {
+                self.check_arg(arg, pty);
+            }
+            for arg in args.iter().skip(params.len()) {
+                self.check_expr(arg, None);
+            }
+            return self.fn_call_result(is_async, &ret);
         }
         match (&derefed, method) {
             // Channels: the handle is shared and internally
@@ -5913,14 +6399,16 @@ impl Checker {
                         "E202",
                         "cannot `join` a task through a borrowed value; join consumes the task",
                     );
-                } else if let Some(root) = root_name(base) {
-                    if let Some(v) = self.lookup(&root) {
-                        if v.captured {
-                            self.err(
-                                span,
-                                "E201",
-                                format!("cannot move captured task `{root}` out of a closure"),
-                            );
+                } else if self.place_property(base).is_none() {
+                    if let Some(root) = root_name(base) {
+                        if let Some(v) = self.lookup(&root) {
+                            if v.captured {
+                                self.err(
+                                    span,
+                                    "E201",
+                                    format!("cannot move captured task `{root}` out of a closure"),
+                                );
+                            }
                         }
                         if self.active_borrows().contains_key(&root) {
                             self.err(
@@ -5929,11 +6417,11 @@ impl Checker {
                                 format!("cannot join `{root}` while it is borrowed"),
                             );
                         }
-                    }
-                    // join consumes the task: a second join is a
-                    // use-after-move.
-                    if let Some(v) = self.lookup_mut(&root) {
-                        v.moved = true;
+                        // join consumes the task: a second join is a
+                        // use-after-move.
+                        if let Some(v) = self.lookup_mut(&root) {
+                            v.moved = true;
+                        }
                     }
                 }
                 match generic_instance(name) {
@@ -6497,9 +6985,10 @@ fn collect_free_expr(e: &Expr, bound: &mut HashSet<String>, free: &mut Vec<Strin
                 free.push(n.clone());
             }
         }
-        ExprKind::Unary(_, inner) | ExprKind::Try(inner) | ExprKind::Await(inner) => {
-            collect_free_expr(inner, bound, free)
-        }
+        ExprKind::Unary(_, inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Yield(inner) => collect_free_expr(inner, bound, free),
         ExprKind::Binary(_, a, b) => {
             collect_free_expr(a, bound, free);
             collect_free_expr(b, bound, free);
@@ -6631,9 +7120,11 @@ fn collect_const_refs(e: &Expr, bound: &mut HashSet<String>, out: &mut Vec<Strin
                 out.push(n.clone());
             }
         }
-        ExprKind::Unary(_, i) | ExprKind::Try(i) | ExprKind::Await(i) | ExprKind::Field(i, _) => {
-            collect_const_refs(i, bound, out)
-        }
+        ExprKind::Unary(_, i)
+        | ExprKind::Try(i)
+        | ExprKind::Await(i)
+        | ExprKind::Yield(i)
+        | ExprKind::Field(i, _) => collect_const_refs(i, bound, out),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             collect_const_refs(a, bound, out);
             collect_const_refs(b, bound, out);
@@ -6856,9 +7347,11 @@ fn collect_generic_call_spans(e: &Expr, out: &mut Vec<(usize, usize)>) {
                 collect_generic_call_spans(a, out);
             }
         }
-        ExprKind::Unary(_, i) | ExprKind::Try(i) | ExprKind::Await(i) | ExprKind::Field(i, _) => {
-            collect_generic_call_spans(i, out)
-        }
+        ExprKind::Unary(_, i)
+        | ExprKind::Try(i)
+        | ExprKind::Await(i)
+        | ExprKind::Yield(i)
+        | ExprKind::Field(i, _) => collect_generic_call_spans(i, out),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             collect_generic_call_spans(a, out);
             collect_generic_call_spans(b, out);

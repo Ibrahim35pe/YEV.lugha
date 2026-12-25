@@ -868,3 +868,133 @@ fn media_image_crop(canvas: &GfxCanvas, x0: Int, y0: Int,
     }
     return out;
 }
+
+
+// --- PNG export (real PNG bytes) ---
+// BMP/PPM existed; PNG is what browsers and phones actually want.
+// Encoder: 8-bit truecolour (colour type 2), filter 0 per row,
+// zlib stream of stored (uncompressed) DEFLATE blocks -- valid
+// PNG, larger than a filtered/compressed encode but byte-exact
+// and dependency-free. CRC-32 (PNG polynomial) and Adler-32 are
+// computed here. Empty canvas encodes to "".
+fn media_crc32(data: &String) -> Int {
+    var crc = 4294967295;
+    var i = 0;
+    while i < data.len() {
+        crc = crc ^ data.byte_at(i);
+        var k = 0;
+        while k < 8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc = crc >> 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+fn media_adler32(data: &String) -> Int {
+    var a = 1;
+    var b = 0;
+    var i = 0;
+    while i < data.len() {
+        a = (a + data.byte_at(i)) % 65521;
+        b = (b + a) % 65521;
+        i = i + 1;
+    }
+    return b * 65536 + a;
+}
+fn media_u32be(v: Int) -> String {
+    var out = byte_string((v >> 24) & 255);
+    out += byte_string((v >> 16) & 255);
+    out += byte_string((v >> 8) & 255);
+    out += byte_string(v & 255);
+    return out;
+}
+fn media_png_chunk(kind: &String, data: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push(media_u32be(data.len()));
+    pieces.push(kind.slice(0, kind.len()));
+    pieces.push(data.slice(0, data.len()));
+    let crc_input = kind.slice(0, kind.len())
+        + &data.slice(0, data.len());
+    pieces.push(media_u32be(media_crc32(&crc_input)));
+    return media_join_pieces(pieces);
+}
+// zlib stream wrapping `raw` in stored blocks of <= 65535 bytes.
+fn media_zlib_stored(raw: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push(byte_string(120));
+    pieces.push(byte_string(1));
+    var at = 0;
+    var done = false;
+    while !done {
+        var block_len = raw.len() - at;
+        if block_len > 65535 {
+            block_len = 65535;
+        }
+        let last = at + block_len >= raw.len();
+        pieces.push(byte_string(if last { 1 } else { 0 }));
+        pieces.push(byte_string(block_len & 255));
+        pieces.push(byte_string((block_len >> 8) & 255));
+        let nlen = 65535 - block_len;
+        pieces.push(byte_string(nlen & 255));
+        pieces.push(byte_string((nlen >> 8) & 255));
+        pieces.push(raw.slice(at, at + block_len));
+        at = at + block_len;
+        done = last;
+    }
+    pieces.push(media_u32be(media_adler32(raw)));
+    return media_join_pieces(pieces);
+}
+fn media_png_encode(canvas: &GfxCanvas) -> String {
+    if canvas.is_empty() {
+        return "";
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    var ihdr_pieces: List<String> = [];
+    ihdr_pieces.push(media_u32be(w));
+    ihdr_pieces.push(media_u32be(h));
+    ihdr_pieces.push(byte_string(8));
+    ihdr_pieces.push(byte_string(2));
+    ihdr_pieces.push(byte_string(0));
+    ihdr_pieces.push(byte_string(0));
+    ihdr_pieces.push(byte_string(0));
+    let ihdr = media_join_pieces(ihdr_pieces);
+    var raw_pieces: List<String> = [];
+    var y = 0;
+    while y < h {
+        raw_pieces.push(byte_string(0));
+        var x = 0;
+        while x < w {
+            let c = canvas.get_pixel(x, y);
+            raw_pieces.push(byte_string(gfx_red_of(c)));
+            raw_pieces.push(byte_string(gfx_green_of(c)));
+            raw_pieces.push(byte_string(gfx_blue_of(c)));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let raw = media_join_pieces(raw_pieces);
+    var pieces: List<String> = [];
+    pieces.push(byte_string(137));
+    pieces.push("PNG");
+    pieces.push(byte_string(13));
+    pieces.push(byte_string(10));
+    pieces.push(byte_string(26));
+    pieces.push(byte_string(10));
+    pieces.push(media_png_chunk(&"IHDR", &ihdr));
+    pieces.push(media_png_chunk(&"IDAT", &media_zlib_stored(&raw)));
+    pieces.push(media_png_chunk(&"IEND", &""));
+    return media_join_pieces(pieces);
+}
+fn media_png_save(canvas: &GfxCanvas, path: &String) -> Bool {
+    let bytes = media_png_encode(canvas);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}

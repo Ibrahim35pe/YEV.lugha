@@ -908,3 +908,183 @@ fn nav_tabs_depth(tabs: &NavTabs, index: Int) -> Int {
     }
     return tabs.stacks[index].len();
 }
+
+
+// --- URL building and stack snapshot/restore ---
+// nav_match parses URLs; these build them back: substitute route
+// params into a pattern and append an encoded query string, and
+// serialise the whole back stack (for process-death restore) as
+// one string with length-prefixed entries, so paths containing
+// any separator round-trip exactly.
+// Build a path from a route pattern: ":name" segments take the
+// matching value (URL-encoded), a trailing "*" takes the value
+// named "wildcard" (slashes kept). Returns "" when a required
+// param is missing.
+fn nav_build_path(pattern: &String, names: &List<String>,
+                  values: &List<String>) -> String {
+    let segments = nav_split_path(pattern);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < segments.len() {
+        let seg = &segments[i];
+        if seg.len() > 1 && seg.byte_at(0) == 58 {
+            let want = seg.slice(1, seg.len());
+            var found = "";
+            var have = false;
+            var j = 0;
+            while j < names.len() && j < values.len() {
+                if names[j] == want {
+                    found = values[j].slice(0, values[j].len());
+                    have = true;
+                }
+                j = j + 1;
+            }
+            if !have {
+                return "";
+            }
+            pieces.push("/");
+            pieces.push(nav_url_encode(&found, false));
+        } else if seg == "*" {
+            var found = "";
+            var j = 0;
+            while j < names.len() && j < values.len() {
+                if names[j] == "wildcard" {
+                    found = values[j].slice(0, values[j].len());
+                }
+                j = j + 1;
+            }
+            if found.len() > 0 {
+                pieces.push("/");
+                pieces.push(nav_url_encode(&found, true));
+            }
+        } else {
+            pieces.push("/");
+            pieces.push(seg.slice(0, seg.len()));
+        }
+        i = i + 1;
+    }
+    if pieces.len() == 0 {
+        return "/";
+    }
+    return nav_join_pieces(pieces);
+}
+// Append "?a=1&b=2" (encoded) to a path; no pairs, no '?'.
+fn nav_build_query(path: &String, names: &List<String>,
+                   values: &List<String>) -> String {
+    var pieces: List<String> = [path.slice(0, path.len())];
+    var i = 0;
+    var first = true;
+    while i < names.len() && i < values.len() {
+        pieces.push(if first { "?" } else { "&" });
+        first = false;
+        pieces.push(nav_url_encode(&names[i], false));
+        pieces.push("=");
+        pieces.push(nav_url_encode(&values[i], false));
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+fn nav_int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    var v = n;
+    var neg = false;
+    if v < 0 {
+        neg = true;
+        v = 0 - v;
+    }
+    var digits: List<String> = [];
+    while v > 0 {
+        digits.push(byte_string(48 + v % 10));
+        v = v / 10;
+    }
+    var pieces: List<String> = [];
+    if neg {
+        pieces.push("-");
+    }
+    var i = digits.len() - 1;
+    while i >= 0 {
+        pieces.push(digits[i].slice(0, 1));
+        i = i - 1;
+    }
+    return nav_join_pieces(pieces);
+}
+// Serialise the back stack: "NAV1" then per entry
+// <path_len>:<path><name_len>:<name>. Lengths are byte counts.
+fn nav_stack_snapshot(nav: &Navigator) -> String {
+    var pieces: List<String> = ["NAV1"];
+    var i = 0;
+    while i < nav.stack_paths.len() {
+        pieces.push(nav_int_to_string(nav.stack_paths[i].len()));
+        pieces.push(":");
+        pieces.push(nav.stack_paths[i].slice(
+            0, nav.stack_paths[i].len()));
+        pieces.push(nav_int_to_string(nav.stack_names[i].len()));
+        pieces.push(":");
+        pieces.push(nav.stack_names[i].slice(
+            0, nav.stack_names[i].len()));
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+fn nav_read_length(s: &String, at: Int) -> (Int, Int) {
+    var value = 0;
+    var i = at;
+    var digits = 0;
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        value = value * 10 + (s.byte_at(i) - 48);
+        i = i + 1;
+        digits = digits + 1;
+        if value > 1000000 {
+            return (0 - 1, at);
+        }
+    }
+    if digits == 0 || i >= s.len() || s.byte_at(i) != 58 {
+        return (0 - 1, at);
+    }
+    return (value, i + 1);
+}
+// Restore a snapshot into nav (replacing its stack, emitting
+// NAV_EVENT_RESET). Malformed input returns false and leaves the
+// stack untouched; entries are trusted as stored (they were
+// validated when first pushed), so no route re-matching happens.
+fn nav_stack_restore(nav: &mut Navigator,
+                     snapshot: &String) -> Bool {
+    if snapshot.len() < 4 || snapshot.slice(0, 4) != "NAV1" {
+        return false;
+    }
+    var paths: List<String> = [];
+    var names: List<String> = [];
+    var at = 4;
+    while at < snapshot.len() {
+        let (path_len, after_path_len) =
+            nav_read_length(snapshot, at);
+        if path_len < 0
+            || after_path_len + path_len > snapshot.len() {
+            return false;
+        }
+        let path = snapshot.slice(after_path_len,
+                                  after_path_len + path_len);
+        let (name_len, after_name_len) = nav_read_length(
+            snapshot, after_path_len + path_len);
+        if name_len < 0
+            || after_name_len + name_len > snapshot.len() {
+            return false;
+        }
+        let name = snapshot.slice(after_name_len,
+                                  after_name_len + name_len);
+        paths.push(path);
+        names.push(name);
+        at = after_name_len + name_len;
+    }
+    let top = if paths.len() > 0 {
+        paths[paths.len() - 1].slice(0, paths[paths.len() - 1].len())
+    } else {
+        ""
+    };
+    nav.stack_paths = paths;
+    nav.stack_names = names;
+    nav_emit(nav, NAV_EVENT_RESET, &top);
+    return true;
+}

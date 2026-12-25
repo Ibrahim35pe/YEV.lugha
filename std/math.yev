@@ -344,3 +344,416 @@ fn sqrt_float(x: Float) -> Float {
     }
     return guess * scale;
 }
+
+// ---------- Deepened math (added wave) ----------
+// Floor division/modulo with Python semantics: the quotient rounds
+// toward negative infinity and the remainder takes the divisor's
+// sign. None for a zero divisor, and for INT_MIN / -1 whose true
+// quotient 2^63 is not representable (math_floor_mod of that pair
+// is exactly 0 and is returned).
+fn math_floor_div(a: Int, b: Int) -> Option<Int> {
+    if b == 0 {
+        return Option::None;
+    }
+    if a == MATH_INT_MIN && b == 0 - 1 {
+        return Option::None;
+    }
+    var q = a / b;
+    if a % b != 0 && ((a < 0) != (b < 0)) {
+        q = q - 1;
+    }
+    return Option::Some(q);
+}
+fn math_floor_mod(a: Int, b: Int) -> Option<Int> {
+    if b == 0 {
+        return Option::None;
+    }
+    if b == 0 - 1 {
+        // Also avoids INT_MIN % -1, which aborts in the runtime.
+        return Option::Some(0);
+    }
+    var r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) {
+        r = r + b;
+    }
+    return Option::Some(r);
+}
+// Exact integer square root: floor(sqrt(n)), like Python math.isqrt.
+// None for n < 0. Newton iteration with division only, so no
+// intermediate square can overflow (isqrt(INT_MAX) = 3037000499).
+fn math_isqrt(n: Int) -> Option<Int> {
+    if n < 0 {
+        return Option::None;
+    }
+    if n < 2 {
+        return Option::Some(n);
+    }
+    // Initial guess: a power of two above sqrt(n).
+    var x = 1;
+    var t = n;
+    while t > 0 {
+        t = t / 4;
+        if t > 0 {
+            x = x * 2;
+        }
+    }
+    x = x * 2;
+    var y = (x + n / x) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return Option::Some(x);
+}
+// Binomial coefficient C(n, k), saturating to INT_MAX. Returns 0
+// for invalid arguments (n < 0, k < 0, k > n) instead of aborting.
+// Each step divides out gcds first, so the running value is the
+// exact partial binomial C(n-k+i, i) and saturation only happens
+// when the true result exceeds Int range.
+fn math_comb(n: Int, k: Int) -> Int {
+    if n < 0 || k < 0 || k > n {
+        return 0;
+    }
+    var kk = k;
+    if kk > n - kk {
+        kk = n - kk;
+    }
+    var result = 1;
+    var i = 1;
+    while i <= kk {
+        var num = n - kk + i;
+        var den = i;
+        let g1 = gcd(num, den);
+        num = num / g1;
+        den = den / g1;
+        let g2 = gcd(result, den);
+        result = result / g2;
+        den = den / g2;
+        // den is 1 here: C(n-kk+i, i) is an integer and den is
+        // coprime to num, so den divided the previous result.
+        result = math_mul_saturating(result, num);
+        if result == MATH_INT_MAX {
+            return MATH_INT_MAX;
+        }
+        i = i + 1;
+    }
+    return result;
+}
+// Permutations P(n, k) = n! / (n-k)!, saturating; 0 when invalid.
+fn math_perm(n: Int, k: Int) -> Int {
+    if n < 0 || k < 0 || k > n {
+        return 0;
+    }
+    var result = 1;
+    var i = 0;
+    while i < k {
+        result = math_mul_saturating(result, n - i);
+        if result == MATH_INT_MAX {
+            return MATH_INT_MAX;
+        }
+        i = i + 1;
+    }
+    return result;
+}
+// Extended Euclid: (g, x, y) with a*x + b*y == g == gcd(a, b),
+// g >= 0. Domain: neither input is INT_MIN (its magnitude is not
+// representable); for INT_MIN inputs g is still the saturated gcd
+// but x/y are 0 and the identity does not hold -- stated, not
+// hidden. egcd(0, 0) == (0, 0, 0).
+fn math_egcd(a: Int, b: Int) -> (Int, Int, Int) {
+    if a == MATH_INT_MIN || b == MATH_INT_MIN {
+        return (gcd(a, b), 0, 0);
+    }
+    if a == 0 && b == 0 {
+        return (0, 0, 0);
+    }
+    var old_r = abs(a);
+    var r = abs(b);
+    var old_s = 1;
+    var s = 0;
+    var old_t = 0;
+    var t = 1;
+    while r != 0 {
+        let q = old_r / r;
+        var next = old_r - q * r;
+        old_r = r;
+        r = next;
+        next = old_s - q * s;
+        old_s = s;
+        s = next;
+        next = old_t - q * t;
+        old_t = t;
+        t = next;
+    }
+    var x = old_s;
+    var y = old_t;
+    if a < 0 {
+        x = 0 - x;
+    }
+    if b < 0 {
+        y = 0 - y;
+    }
+    return (old_r, x, y);
+}
+// (a + b) mod m for 0 <= a, b < m, m >= 1, without overflow.
+fn math_add_mod(a: Int, b: Int, m: Int) -> Int {
+    if a >= m - b {
+        return a - (m - b);
+    }
+    return a + b;
+}
+// (a * b) mod m by double-and-add: exact for every m in
+// 1..INT_MAX, at 63 additions worst case.
+fn math_mul_mod(a: Int, b: Int, m: Int) -> Int {
+    var result = 0;
+    var x = a % m;
+    if x < 0 {
+        x = x + m;
+    }
+    var y = b;
+    while y > 0 {
+        if y % 2 == 1 {
+            result = math_add_mod(result, x, m);
+        }
+        y = y / 2;
+        if y > 0 {
+            x = math_add_mod(x, x, m);
+        }
+    }
+    return result;
+}
+// base^exp mod m, like Python pow(base, exp, m). None when
+// m <= 0 or exp < 0. Negative bases are reduced into 0..m-1.
+fn math_mod_pow(base: Int, exp: Int, m: Int) -> Option<Int> {
+    if m <= 0 || exp < 0 {
+        return Option::None;
+    }
+    if m == 1 {
+        return Option::Some(0);
+    }
+    var result = 1;
+    var factor = base % m;
+    if factor < 0 {
+        factor = factor + m;
+    }
+    var e = exp;
+    while e > 0 {
+        if e % 2 == 1 {
+            result = math_mul_mod(result, factor, m);
+        }
+        e = e / 2;
+        if e > 0 {
+            factor = math_mul_mod(factor, factor, m);
+        }
+    }
+    return Option::Some(result);
+}
+// Modular inverse: x in 0..m-1 with a*x == 1 (mod m), like Python
+// pow(a, -1, m). None when m <= 0 or gcd(a, m) != 1. m == 1 gives
+// Some(0), matching Python.
+fn math_mod_inv(a: Int, m: Int) -> Option<Int> {
+    if m <= 0 {
+        return Option::None;
+    }
+    if m == 1 {
+        return Option::Some(0);
+    }
+    var reduced = a % m;
+    if reduced < 0 {
+        reduced = reduced + m;
+    }
+    let (g, x, y) = math_egcd(reduced, m);
+    if g != 1 {
+        return Option::None;
+    }
+    var inv = x % m;
+    if inv < 0 {
+        inv = inv + m;
+    }
+    return Option::Some(inv);
+}
+fn math_is_power_of_two(n: Int) -> Bool {
+    return n > 0 && (n & (n - 1)) == 0;
+}
+// floor(log2(n)) for n >= 1; None for n <= 0.
+fn math_log2_floor(n: Int) -> Option<Int> {
+    if n <= 0 {
+        return Option::None;
+    }
+    var value = n;
+    var result = 0;
+    while value > 1 {
+        value = value / 2;
+        result = result + 1;
+    }
+    return Option::Some(result);
+}
+// Decimal digit count of |n| (digit_count(0) == 1, INT_MIN works).
+fn math_digit_count(n: Int) -> Int {
+    var count = 1;
+    var x = n / 10;
+    while x != 0 {
+        count = count + 1;
+        x = x / 10;
+    }
+    return count;
+}
+fn math_digit_sum(n: Int) -> Int {
+    var total = 0;
+    var x = n;
+    while x != 0 {
+        var d = x % 10;
+        if d < 0 {
+            d = 0 - d;
+        }
+        total = total + d;
+        x = x / 10;
+    }
+    return total;
+}
+// --- Float rounding / transcendentals ---
+// floor/ceil/trunc return Float (like Python math.floor returns
+// int, but Float keeps huge magnitudes and infinities intact).
+// NaN and infinities pass through; |x| >= 2^63 is already integral
+// at Float precision and passes through unchanged.
+fn trunc_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if abs_float(x) >= 9223372036854775808.0 {
+        return x;
+    }
+    return toFloat(toInt(x));
+}
+fn floor_float(x: Float) -> Float {
+    let t = trunc_float(x);
+    if x < t {
+        return t - 1.0;
+    }
+    return t;
+}
+fn ceil_float(x: Float) -> Float {
+    let t = trunc_float(x);
+    if x > t {
+        return t + 1.0;
+    }
+    return t;
+}
+// Round half to even, like Python round(): round(2.5)=2,
+// round(3.5)=4, round(-2.5)=-2. Returns Float.
+fn round_half_even_float(x: Float) -> Float {
+    if math_is_nan(x) || abs_float(x) >= 4503599627370496.0 {
+        return x;
+    }
+    let f = floor_float(x);
+    let frac = x - f;
+    if frac < 0.5 {
+        return f;
+    }
+    if frac > 0.5 {
+        return f + 1.0;
+    }
+    // Exactly halfway: pick the even neighbour. f is integral and
+    // |f| < 2^52, so f / 2 is exact and its integrality is parity.
+    if f / 2.0 == trunc_float(f / 2.0) {
+        return f;
+    }
+    return f + 1.0;
+}
+// sqrt(a^2 + b^2) without intermediate overflow/underflow, like
+// Python math.hypot. hypot(inf, nan) is inf per IEEE/Python.
+fn hypot_float(a: Float, b: Float) -> Float {
+    let aa = abs_float(a);
+    let bb = abs_float(b);
+    if aa * 2.0 == aa && aa > 0.0 {
+        return aa;
+    }
+    if bb * 2.0 == bb && bb > 0.0 {
+        return bb;
+    }
+    if math_is_nan(a) || math_is_nan(b) {
+        return a + b;
+    }
+    let m = max_float(aa, bb);
+    if m == 0.0 {
+        return 0.0;
+    }
+    let ra = aa / m;
+    let rb = bb / m;
+    return m * sqrt_float(ra * ra + rb * rb);
+}
+fn lerp_float(a: Float, b: Float, t: Float) -> Float {
+    return a + (b - a) * t;
+}
+const MATH_LN2: Float = 0.6931471805599453;
+// Natural logarithm. Range reduction by powers of two into
+// [sqrt(1/2), sqrt(2)) then the atanh series, which converges to
+// machine precision in ~20 terms there. ln(0) = -inf, ln(negative)
+// and ln(NaN) = NaN, ln(inf) = inf. Accuracy is about 1 ulp for
+// ordinary magnitudes (verified against Python in tests).
+fn ln_float(x: Float) -> Float {
+    if math_is_nan(x) || x < 0.0 {
+        return 0.0 / 0.0;
+    }
+    if x == 0.0 {
+        return 0.0 - 1.0 / 0.0;
+    }
+    if x * 2.0 == x {
+        return x;
+    }
+    var m = x;
+    var k = 0;
+    while m >= 1.4142135623730951 {
+        m = m / 2.0;
+        k = k + 1;
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0;
+        k = k - 1;
+    }
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    var term = z;
+    var sum = 0.0;
+    var i = 1;
+    while i <= 41 {
+        sum = sum + term / toFloat(i);
+        term = term * z2;
+        i = i + 2;
+    }
+    return 2.0 * sum + toFloat(k) * MATH_LN2;
+}
+fn log2_float(x: Float) -> Float {
+    return ln_float(x) / MATH_LN2;
+}
+fn log10_float(x: Float) -> Float {
+    return ln_float(x) / 2.302585092994046;
+}
+// e^x. Reduction x = k*ln2 + r with |r| <= ln2/2, Taylor series
+// for e^r, then scaling by 2^k. Overflow gives +inf, underflow 0,
+// matching IEEE/Python math.exp (which raises OverflowError; here
+// the Float result is inf, documented).
+fn exp_float(x: Float) -> Float {
+    if math_is_nan(x) {
+        return x;
+    }
+    if x > 709.782712893384 {
+        return 1.0 / 0.0;
+    }
+    if x < 0.0 - 745.1332191019411 {
+        return 0.0;
+    }
+    let k = toInt(round_half_even_float(x / MATH_LN2));
+    // ln2 split hi/lo so r keeps full precision.
+    let r = x - toFloat(k) * 0.6931471803691238
+        - toFloat(k) * 0.00000000019082149292705877;
+    var sum = 1.0;
+    var term = 1.0;
+    var i = 1;
+    while i <= 20 {
+        term = term * r / toFloat(i);
+        sum = sum + term;
+        i = i + 1;
+    }
+    return sum * pow_float(2.0, k);
+}

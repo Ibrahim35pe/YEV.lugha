@@ -859,3 +859,635 @@ fn valid_with_closeable(id: Int, kind: &String, label: &String,
         use_count: handle.use_count
     };
 }
+
+// ---------- Deepened validation (added wave) ----------
+// Same contract as the header: parse-and-check types, getters
+// re-validate, ASCII only, no claim that the thing exists.
+// ---- IPv4 ----
+struct ValidIpv4 {
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int,
+    valid: Bool,
+    error: Int
+}
+fn valid_ipv4_invalid(error: Int) -> ValidIpv4 {
+    return ValidIpv4 {
+        a: 0, b: 0, c: 0, d: 0, valid: false, error: error
+    };
+}
+// Strict dotted quad like Python ipaddress: four decimal octets
+// 0..255, no leading zeros ("01" is rejected), no spaces.
+fn valid_ipv4_parse(s: &String) -> ValidIpv4 {
+    if s.len() == 0 {
+        return valid_ipv4_invalid(VALID_ERR_EMPTY);
+    }
+    let parts = valid_split_byte(s, 46);
+    if parts.len() != 4 {
+        return valid_ipv4_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    var octets: List<Int> = [];
+    var i = 0;
+    while i < 4 {
+        let part = &parts[i];
+        if part.len() == 0 || part.len() > 3 {
+            return valid_ipv4_invalid(VALID_ERR_BAD_SHAPE);
+        }
+        if part.len() > 1 && part.byte_at(0) == 48 {
+            return valid_ipv4_invalid(VALID_ERR_BAD_SHAPE);
+        }
+        var value = 0;
+        var j = 0;
+        while j < part.len() {
+            let byte = part.byte_at(j);
+            if !valid_is_digit(byte) {
+                return valid_ipv4_invalid(VALID_ERR_BAD_CHAR);
+            }
+            value = value * 10 + (byte - 48);
+            j = j + 1;
+        }
+        if value > 255 {
+            return valid_ipv4_invalid(VALID_ERR_OUT_OF_RANGE);
+        }
+        octets.push(value);
+        i = i + 1;
+    }
+    return ValidIpv4 {
+        a: octets[0], b: octets[1], c: octets[2], d: octets[3],
+        valid: true, error: VALID_ERR_NONE
+    };
+}
+fn valid_ipv4_is_valid(ip: &ValidIpv4) -> Bool {
+    return ip.valid && ip.a >= 0 && ip.a <= 255 && ip.b >= 0
+        && ip.b <= 255 && ip.c >= 0 && ip.c <= 255 && ip.d >= 0
+        && ip.d <= 255;
+}
+fn valid_ipv4_to_string(ip: &ValidIpv4) -> String {
+    if !valid_ipv4_is_valid(ip) {
+        return "";
+    }
+    return to_string(ip.a) + "." + to_string(ip.b) + "."
+        + to_string(ip.c) + "." + to_string(ip.d);
+}
+fn valid_ipv4_to_int(ip: &ValidIpv4) -> Int {
+    if !valid_ipv4_is_valid(ip) {
+        return 0 - 1;
+    }
+    return ip.a * 16777216 + ip.b * 65536 + ip.c * 256 + ip.d;
+}
+fn valid_ipv4_from_int(value: Int) -> ValidIpv4 {
+    if value < 0 || value > 4294967295 {
+        return valid_ipv4_invalid(VALID_ERR_OUT_OF_RANGE);
+    }
+    return ValidIpv4 {
+        a: value / 16777216, b: (value / 65536) % 256,
+        c: (value / 256) % 256, d: value % 256,
+        valid: true, error: VALID_ERR_NONE
+    };
+}
+// RFC 1918 private ranges only (10/8, 172.16/12, 192.168/16).
+// Loopback/link-local/multicast are separate predicates below,
+// unlike Python ipaddress.is_private which folds several
+// special ranges together.
+fn valid_ipv4_is_private(ip: &ValidIpv4) -> Bool {
+    if !valid_ipv4_is_valid(ip) {
+        return false;
+    }
+    if ip.a == 10 {
+        return true;
+    }
+    if ip.a == 172 && ip.b >= 16 && ip.b <= 31 {
+        return true;
+    }
+    return ip.a == 192 && ip.b == 168;
+}
+fn valid_ipv4_is_loopback(ip: &ValidIpv4) -> Bool {
+    return valid_ipv4_is_valid(ip) && ip.a == 127;
+}
+fn valid_ipv4_is_link_local(ip: &ValidIpv4) -> Bool {
+    return valid_ipv4_is_valid(ip) && ip.a == 169 && ip.b == 254;
+}
+fn valid_ipv4_is_multicast(ip: &ValidIpv4) -> Bool {
+    return valid_ipv4_is_valid(ip) && ip.a >= 224 && ip.a <= 239;
+}
+// ---- UUID ----
+fn valid_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10;
+    }
+    return 0 - 1;
+}
+// Canonical 8-4-4-4-12 hex form, optionally wrapped in braces
+// (Python uuid.UUID accepts both). The nil UUID is valid.
+fn valid_uuid_is_valid(s: &String) -> Bool {
+    var start = 0;
+    var end = s.len();
+    if s.len() == 38 && s.byte_at(0) == 123
+        && s.byte_at(37) == 125 {
+        start = 1;
+        end = 37;
+    }
+    if end - start != 36 {
+        return false;
+    }
+    var i = start;
+    while i < end {
+        let at = i - start;
+        let b = s.byte_at(i);
+        if at == 8 || at == 13 || at == 18 || at == 23 {
+            if b != 45 {
+                return false;
+            }
+        } else if valid_hex_value(b) < 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Version nibble (1..5 for RFC 4122 versions, 0 for nil), or -1
+// when the text is not a valid UUID.
+fn valid_uuid_version(s: &String) -> Int {
+    if !valid_uuid_is_valid(s) {
+        return 0 - 1;
+    }
+    var start = 0;
+    if s.len() == 38 {
+        start = 1;
+    }
+    return valid_hex_value(s.byte_at(start + 14));
+}
+// Lowercase canonical form without braces; "" when invalid.
+fn valid_uuid_normalize(s: &String) -> String {
+    if !valid_uuid_is_valid(s) {
+        return "";
+    }
+    var start = 0;
+    var end = s.len();
+    if s.len() == 38 {
+        start = 1;
+        end = 37;
+    }
+    return valid_lower(&s.slice(start, end));
+}
+// ---- Slug ----
+fn valid_slug_is_valid(s: &String) -> Bool {
+    if s.len() == 0 || s.len() > 128 {
+        return false;
+    }
+    if s.byte_at(0) == 45 || s.byte_at(s.len() - 1) == 45 {
+        return false;
+    }
+    var prev_dash = false;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 45 {
+            if prev_dash {
+                return false;
+            }
+            prev_dash = true;
+        } else if (b >= 97 && b <= 122) || valid_is_digit(b) {
+            prev_dash = false;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// ASCII slugify: lowercase, every run of non-[a-z0-9] becomes one
+// "-", leading/trailing dashes trimmed. Non-ASCII bytes are
+// separators (no transliteration -- stated plainly).
+fn valid_slugify(s: &String) -> String {
+    var out = "";
+    var pending_dash = false;
+    var i = 0;
+    while i < s.len() {
+        let b = valid_lower_byte(s.byte_at(i));
+        if (b >= 97 && b <= 122) || valid_is_digit(b) {
+            if pending_dash && out.len() > 0 {
+                out += "-";
+            }
+            pending_dash = false;
+            out += byte_string(b);
+        } else {
+            pending_dash = true;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// ---- Semantic versioning (semver.org 2.0.0) ----
+struct ValidSemver {
+    major: Int,
+    minor: Int,
+    patch: Int,
+    prerelease: String,
+    valid: Bool,
+    error: Int
+}
+fn valid_semver_invalid(error: Int) -> ValidSemver {
+    return ValidSemver {
+        major: 0, minor: 0, patch: 0, prerelease: "",
+        valid: false, error: error
+    };
+}
+fn valid_semver_number(part: &String) -> Int {
+    if part.len() == 0 || part.len() > 18 {
+        return 0 - 1;
+    }
+    if part.len() > 1 && part.byte_at(0) == 48 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < part.len() {
+        if !valid_is_digit(part.byte_at(i)) {
+            return 0 - 1;
+        }
+        value = value * 10 + (part.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn valid_semver_identifiers_ok(text: &String,
+                               numeric_no_leading_zero: Bool) -> Bool {
+    if text.len() == 0 {
+        return false;
+    }
+    let parts = valid_split_byte(text, 46);
+    var i = 0;
+    while i < parts.len() {
+        let part = &parts[i];
+        if part.len() == 0 {
+            return false;
+        }
+        var all_digits = true;
+        var j = 0;
+        while j < part.len() {
+            let b = part.byte_at(j);
+            if !valid_is_alnum(b) && b != 45 {
+                return false;
+            }
+            if !valid_is_digit(b) {
+                all_digits = false;
+            }
+            j = j + 1;
+        }
+        if numeric_no_leading_zero && all_digits && part.len() > 1
+            && part.byte_at(0) == 48 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Parse "MAJOR.MINOR.PATCH[-prerelease][+build]". Build metadata
+// is validated then dropped (it never affects precedence).
+fn valid_semver_parse(s: &String) -> ValidSemver {
+    if s.len() == 0 {
+        return valid_semver_invalid(VALID_ERR_EMPTY);
+    }
+    var core = s.slice(0, s.len());
+    let plus = valid_index_of_byte(s, 43);
+    if plus >= 0 {
+        let build = s.slice(plus + 1, s.len());
+        if !valid_semver_identifiers_ok(&build, false) {
+            return valid_semver_invalid(VALID_ERR_BAD_SHAPE);
+        }
+        core = s.slice(0, plus);
+    }
+    var prerelease = "";
+    let dash = valid_index_of_byte(&core, 45);
+    if dash >= 0 {
+        prerelease = core.slice(dash + 1, core.len());
+        if !valid_semver_identifiers_ok(&prerelease, true) {
+            return valid_semver_invalid(VALID_ERR_BAD_SHAPE);
+        }
+        core = core.slice(0, dash);
+    }
+    let parts = valid_split_byte(&core, 46);
+    if parts.len() != 3 {
+        return valid_semver_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    let major = valid_semver_number(&parts[0]);
+    let minor = valid_semver_number(&parts[1]);
+    let patch = valid_semver_number(&parts[2]);
+    if major < 0 || minor < 0 || patch < 0 {
+        return valid_semver_invalid(VALID_ERR_BAD_SHAPE);
+    }
+    return ValidSemver {
+        major: major, minor: minor, patch: patch,
+        prerelease: prerelease, valid: true,
+        error: VALID_ERR_NONE
+    };
+}
+fn valid_semver_is_valid(v: &ValidSemver) -> Bool {
+    if !v.valid || v.major < 0 || v.minor < 0 || v.patch < 0 {
+        return false;
+    }
+    if v.prerelease.len() == 0 {
+        return true;
+    }
+    return valid_semver_identifiers_ok(&v.prerelease, true);
+}
+fn valid_semver_to_string(v: &ValidSemver) -> String {
+    if !valid_semver_is_valid(v) {
+        return "";
+    }
+    var out = to_string(v.major) + "." + to_string(v.minor)
+        + "." + to_string(v.patch);
+    if v.prerelease.len() > 0 {
+        out += "-";
+        out += v.prerelease.slice(0, v.prerelease.len());
+    }
+    return out;
+}
+// Precedence per semver.org section 11: core first; a prerelease
+// version precedes the release; prerelease identifiers compare
+// numerically when both numeric, ASCII otherwise, numeric before
+// alphanumeric, and a shorter list precedes a longer one when it
+// is a prefix. Invalid inputs compare as equal (0) -- check
+// valid_semver_is_valid first when that matters.
+fn valid_semver_compare(a: &ValidSemver, b: &ValidSemver) -> Int {
+    if !valid_semver_is_valid(a) || !valid_semver_is_valid(b) {
+        return 0;
+    }
+    if a.major != b.major {
+        if a.major < b.major {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.minor != b.minor {
+        if a.minor < b.minor {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.patch != b.patch {
+        if a.patch < b.patch {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if a.prerelease.len() == 0 && b.prerelease.len() == 0 {
+        return 0;
+    }
+    if a.prerelease.len() == 0 {
+        return 1;
+    }
+    if b.prerelease.len() == 0 {
+        return 0 - 1;
+    }
+    let left = valid_split_byte(&a.prerelease, 46);
+    let right = valid_split_byte(&b.prerelease, 46);
+    var i = 0;
+    while i < left.len() && i < right.len() {
+        let ln = valid_semver_number(&left[i]);
+        let rn = valid_semver_number(&right[i]);
+        if ln >= 0 && rn >= 0 {
+            if ln != rn {
+                if ln < rn {
+                    return 0 - 1;
+                }
+                return 1;
+            }
+        } else if ln >= 0 {
+            return 0 - 1;
+        } else if rn >= 0 {
+            return 1;
+        } else if left[i] != right[i] {
+            // ASCII lexical order.
+            var j = 0;
+            var decided = 0;
+            while decided == 0 && j < left[i].len()
+                && j < right[i].len() {
+                if left[i].byte_at(j) != right[i].byte_at(j) {
+                    if left[i].byte_at(j) < right[i].byte_at(j) {
+                        decided = 0 - 1;
+                    } else {
+                        decided = 1;
+                    }
+                }
+                j = j + 1;
+            }
+            if decided != 0 {
+                return decided;
+            }
+            if left[i].len() < right[i].len() {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if left.len() < right.len() {
+        return 0 - 1;
+    }
+    if left.len() > right.len() {
+        return 1;
+    }
+    return 0;
+}
+// ---- Hex colour ----
+struct ValidColor {
+    r: Int,
+    g: Int,
+    b: Int,
+    a: Int,
+    valid: Bool,
+    error: Int
+}
+// "#RGB", "#RRGGBB" or "#RRGGBBAA" (alpha defaults to 255).
+fn valid_color_parse(s: &String) -> ValidColor {
+    var invalid = ValidColor {
+        r: 0, g: 0, b: 0, a: 0, valid: false,
+        error: VALID_ERR_BAD_SHAPE
+    };
+    if s.len() == 0 || s.byte_at(0) != 35 {
+        return invalid;
+    }
+    if s.len() == 4 {
+        var values: List<Int> = [];
+        var i = 1;
+        while i < 4 {
+            let v = valid_hex_value(s.byte_at(i));
+            if v < 0 {
+                return invalid;
+            }
+            values.push(v * 17);
+            i = i + 1;
+        }
+        return ValidColor {
+            r: values[0], g: values[1], b: values[2], a: 255,
+            valid: true, error: VALID_ERR_NONE
+        };
+    }
+    if s.len() == 7 || s.len() == 9 {
+        var values: List<Int> = [];
+        var i = 1;
+        while i < s.len() {
+            let hi = valid_hex_value(s.byte_at(i));
+            let lo = valid_hex_value(s.byte_at(i + 1));
+            if hi < 0 || lo < 0 {
+                return invalid;
+            }
+            values.push(hi * 16 + lo);
+            i = i + 2;
+        }
+        var alpha = 255;
+        if values.len() == 4 {
+            alpha = values[3];
+        }
+        return ValidColor {
+            r: values[0], g: values[1], b: values[2], a: alpha,
+            valid: true, error: VALID_ERR_NONE
+        };
+    }
+    return invalid;
+}
+fn valid_color_is_valid(c: &ValidColor) -> Bool {
+    return c.valid && c.r >= 0 && c.r <= 255 && c.g >= 0
+        && c.g <= 255 && c.b >= 0 && c.b <= 255 && c.a >= 0
+        && c.a <= 255;
+}
+// ---- Luhn / IBAN checksums ----
+// Card-number shape + Luhn checksum: 13..19 digits, spaces and
+// dashes ignored. A passing Luhn says the number was transcribed
+// consistently, not that an account exists.
+fn valid_luhn_is_valid(s: &String) -> Bool {
+    var digits: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if valid_is_digit(b) {
+            digits.push(b - 48);
+        } else if b != 32 && b != 45 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if digits.len() < 13 || digits.len() > 19 {
+        return false;
+    }
+    var sum = 0;
+    var double_next = false;
+    i = digits.len() - 1;
+    while i >= 0 {
+        var d = digits[i];
+        if double_next {
+            d = d * 2;
+            if d > 9 {
+                d = d - 9;
+            }
+        }
+        sum = sum + d;
+        double_next = !double_next;
+        i = i - 1;
+    }
+    return sum % 10 == 0;
+}
+// IBAN structure + mod-97 checksum (ISO 13616): 2-letter country,
+// 2 check digits, 11..30 alphanumeric BBAN characters, spaces
+// ignored. Country-specific BBAN lengths are NOT checked (no
+// country table here), so this is necessary-not-sufficient.
+fn valid_iban_is_valid(s: &String) -> Bool {
+    var compact = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b != 32 {
+            compact += byte_string(valid_upper_byte_check(b));
+        }
+        i = i + 1;
+    }
+    if compact.len() < 15 || compact.len() > 34 {
+        return false;
+    }
+    if !valid_is_alpha(compact.byte_at(0))
+        || !valid_is_alpha(compact.byte_at(1))
+        || !valid_is_digit(compact.byte_at(2))
+        || !valid_is_digit(compact.byte_at(3)) {
+        return false;
+    }
+    i = 4;
+    while i < compact.len() {
+        if !valid_is_alnum(compact.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    // Rearranged: BBAN + country + check digits, letters as
+    // A=10..Z=35, whole number mod 97 must be 1. Computed
+    // digit by digit so nothing overflows.
+    var remainder = 0;
+    var pos = 0;
+    while pos < compact.len() {
+        var at = pos + 4;
+        if at >= compact.len() {
+            at = at - compact.len();
+        }
+        let b = compact.byte_at(at);
+        if valid_is_digit(b) {
+            remainder = (remainder * 10 + (b - 48)) % 97;
+        } else {
+            let value = valid_lower_byte(b) - 97 + 10;
+            remainder = (remainder * 10 + value / 10) % 97;
+            remainder = (remainder * 10 + value % 10) % 97;
+        }
+        pos = pos + 1;
+    }
+    return remainder == 1;
+}
+fn valid_upper_byte_check(b: Int) -> Int {
+    if b >= 97 && b <= 122 {
+        return b - 32;
+    }
+    return b;
+}
+// Password strength score 0..4: one point each for length >= 8,
+// length >= 12, mixed case, digit+symbol present. A heuristic
+// for UI feedback, not a security proof.
+fn valid_password_strength(s: &String) -> Int {
+    var score = 0;
+    if s.len() >= 8 {
+        score = score + 1;
+    }
+    if s.len() >= 12 {
+        score = score + 1;
+    }
+    var has_lower = false;
+    var has_upper = false;
+    var has_digit = false;
+    var has_symbol = false;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 97 && b <= 122 {
+            has_lower = true;
+        } else if b >= 65 && b <= 90 {
+            has_upper = true;
+        } else if valid_is_digit(b) {
+            has_digit = true;
+        } else {
+            has_symbol = true;
+        }
+        i = i + 1;
+    }
+    if has_lower && has_upper {
+        score = score + 1;
+    }
+    if has_digit && has_symbol {
+        score = score + 1;
+    }
+    return score;
+}

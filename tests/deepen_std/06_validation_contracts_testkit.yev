@@ -1,0 +1,242 @@
+// Deepened std tests: validation + contracts + testkit.
+// Reference: Python ipaddress/uuid, semver.org precedence chain.
+import "../../std/validation.yev";
+import "../../std/contracts.yev";
+import "../../std/testkit.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_str(c: &mut Checks, name: &String, got: String, want: &String) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got [" + got + "] want [" + want + "]");
+    }
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+
+    // ---- validation: ipv4 ----
+    check_str(&mut c, &"ipv4 round trip",
+        valid_ipv4_to_string(&valid_ipv4_parse(&"192.168.0.1")), &"192.168.0.1");
+    check(&mut c, &"ipv4 leading zero", !valid_ipv4_parse(&"01.2.3.4").valid);
+    check(&mut c, &"ipv4 octet too big", !valid_ipv4_parse(&"256.1.1.1").valid);
+    check(&mut c, &"ipv4 too few", !valid_ipv4_parse(&"1.2.3").valid);
+    check(&mut c, &"ipv4 too many", !valid_ipv4_parse(&"1.2.3.4.5").valid);
+    check(&mut c, &"ipv4 empty part", !valid_ipv4_parse(&"1..3.4").valid);
+    check(&mut c, &"ipv4 space", !valid_ipv4_parse(&"1.2.3.4 ").valid);
+    check(&mut c, &"ipv4 zeros ok", valid_ipv4_parse(&"0.0.0.0").valid);
+    check_int(&mut c, &"ipv4 to int", valid_ipv4_to_int(&valid_ipv4_parse(&"1.2.3.4")), 16909060);
+    check_str(&mut c, &"ipv4 from int", valid_ipv4_to_string(&valid_ipv4_from_int(16909060)), &"1.2.3.4");
+    check(&mut c, &"ipv4 from int oob", !valid_ipv4_from_int(4294967296).valid);
+    check(&mut c, &"ipv4 private 10", valid_ipv4_is_private(&valid_ipv4_parse(&"10.1.2.3")));
+    check(&mut c, &"ipv4 private 172.31", valid_ipv4_is_private(&valid_ipv4_parse(&"172.31.0.1")));
+    check(&mut c, &"ipv4 not private 172.32", !valid_ipv4_is_private(&valid_ipv4_parse(&"172.32.0.1")));
+    check(&mut c, &"ipv4 private 192.168", valid_ipv4_is_private(&valid_ipv4_parse(&"192.168.1.1")));
+    check(&mut c, &"ipv4 public", !valid_ipv4_is_private(&valid_ipv4_parse(&"8.8.8.8")));
+    check(&mut c, &"ipv4 loopback", valid_ipv4_is_loopback(&valid_ipv4_parse(&"127.0.0.1")));
+    check(&mut c, &"ipv4 link local", valid_ipv4_is_link_local(&valid_ipv4_parse(&"169.254.1.1")));
+    check(&mut c, &"ipv4 multicast", valid_ipv4_is_multicast(&valid_ipv4_parse(&"224.0.0.1")));
+    check_str(&mut c, &"ipv4 invalid to string",
+        valid_ipv4_to_string(&valid_ipv4_parse(&"nope")), &"");
+
+    // ---- validation: uuid / slug ----
+    check(&mut c, &"uuid valid", valid_uuid_is_valid(&"550e8400-e29b-41d4-a716-446655440000"));
+    check(&mut c, &"uuid braces", valid_uuid_is_valid(&"{550e8400-e29b-41d4-a716-446655440000}"));
+    check(&mut c, &"uuid nil", valid_uuid_is_valid(&"00000000-0000-0000-0000-000000000000"));
+    check(&mut c, &"uuid bad hex", !valid_uuid_is_valid(&"550e8400-e29b-41d4-a716-44665544000g"));
+    check(&mut c, &"uuid no dashes", !valid_uuid_is_valid(&"550e8400e29b41d4a716446655440000"));
+    check_int(&mut c, &"uuid version", valid_uuid_version(&"550e8400-e29b-41d4-a716-446655440000"), 4);
+    check_int(&mut c, &"uuid version invalid", valid_uuid_version(&"nope"), 0 - 1);
+    check_str(&mut c, &"uuid normalize",
+        valid_uuid_normalize(&"{550E8400-E29B-41D4-A716-446655440000}"),
+        &"550e8400-e29b-41d4-a716-446655440000");
+    check_str(&mut c, &"slugify", valid_slugify(&"Hello,  World! --Foo_Bar"), &"hello-world-foo-bar");
+    check_str(&mut c, &"slugify empty", valid_slugify(&"!!!"), &"");
+    check(&mut c, &"slug valid", valid_slug_is_valid(&"hello-world-2"));
+    check(&mut c, &"slug double dash", !valid_slug_is_valid(&"hello--world"));
+    check(&mut c, &"slug leading dash", !valid_slug_is_valid(&"-hello"));
+    check(&mut c, &"slug uppercase", !valid_slug_is_valid(&"Hello"));
+
+    // ---- validation: semver ----
+    // semver.org section 11 precedence chain
+    let chain: List<String> = [
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta",
+        "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+        "1.0.0-rc.1", "1.0.0"
+    ];
+    var chain_ok = true;
+    var i = 0;
+    while i + 1 < chain.len() {
+        let left = valid_semver_parse(&chain[i]);
+        let right = valid_semver_parse(&chain[i + 1]);
+        if valid_semver_compare(&left, &right) != 0 - 1 { chain_ok = false; }
+        if valid_semver_compare(&right, &left) != 1 { chain_ok = false; }
+        i = i + 1;
+    }
+    check(&mut c, &"semver precedence chain", chain_ok);
+    check_int(&mut c, &"semver equal build ignored",
+        valid_semver_compare(&valid_semver_parse(&"1.0.0+build1"),
+                             &valid_semver_parse(&"1.0.0+build2")), 0);
+    check(&mut c, &"semver leading zero", !valid_semver_parse(&"01.2.3").valid);
+    check(&mut c, &"semver prerelease leading zero", !valid_semver_parse(&"1.0.0-01").valid);
+    check(&mut c, &"semver build leading zero ok", valid_semver_parse(&"1.0.0+01").valid);
+    check(&mut c, &"semver missing patch", !valid_semver_parse(&"1.2").valid);
+    check(&mut c, &"semver empty identifier", !valid_semver_parse(&"1.0.0-alpha..1").valid);
+    check_str(&mut c, &"semver to string",
+        valid_semver_to_string(&valid_semver_parse(&"1.2.3-rc.1+build")), &"1.2.3-rc.1");
+    check_int(&mut c, &"semver major order",
+        valid_semver_compare(&valid_semver_parse(&"2.0.0"),
+                             &valid_semver_parse(&"10.0.0")), 0 - 1);
+
+    // ---- validation: colour / luhn / iban / password ----
+    let col = valid_color_parse(&"#f80");
+    check(&mut c, &"color short", col.valid && col.r == 255 && col.g == 136
+        && col.b == 0 && col.a == 255);
+    let col2 = valid_color_parse(&"#ff8000cc");
+    check(&mut c, &"color alpha", col2.valid && col2.a == 204);
+    check(&mut c, &"color no hash", !valid_color_parse(&"ff8000").valid);
+    check(&mut c, &"color bad hex", !valid_color_parse(&"#ff80zz").valid);
+    check(&mut c, &"color bad length", !valid_color_parse(&"#ff80").valid);
+    check(&mut c, &"luhn valid", valid_luhn_is_valid(&"4242 4242 4242 4242"));
+    check(&mut c, &"luhn invalid", !valid_luhn_is_valid(&"4242 4242 4242 4241"));
+    check(&mut c, &"luhn amex shape", valid_luhn_is_valid(&"378282246310005"));
+    check(&mut c, &"luhn too short", !valid_luhn_is_valid(&"424242"));
+    check(&mut c, &"luhn letters", !valid_luhn_is_valid(&"4242x4242424242"));
+    check(&mut c, &"iban valid", valid_iban_is_valid(&"GB29 NWBK 6016 1331 9268 19"));
+    check(&mut c, &"iban invalid checksum", !valid_iban_is_valid(&"GB29 NWBK 6016 1331 9268 18"));
+    check(&mut c, &"iban de valid", valid_iban_is_valid(&"DE89370400440532013000"));
+    check(&mut c, &"iban too short", !valid_iban_is_valid(&"GB29NWBK"));
+    check_int(&mut c, &"password strong", valid_password_strength(&"Abcdefgh1!xy"), 4);
+    check_int(&mut c, &"password weak", valid_password_strength(&"abc"), 0);
+    check_int(&mut c, &"password medium", valid_password_strength(&"Abcdefgh"), 2);
+
+    // ---- contracts ----
+    var contract = contract_new(&"account");
+    check(&mut c, &"require positive", contract_require_positive(&mut contract, &"amount", 5));
+    check(&mut c, &"require nonnegative fails",
+        !contract_require_nonnegative(&mut contract, &"fee", 0 - 1));
+    contract_declare(&mut contract, &"invariant-x", CONTRACT_INVARIANT);
+    check_int(&mut c, &"coverage milli", contract_coverage_milli(&contract), 666);
+    check_str(&mut c, &"summary line", contract_summary_line(&contract),
+        &"account clauses=3 proven=1 violated=1 unproven=1 coverage_milli=666 rejected=0");
+    check_int(&mut c, &"clause names all", contract_clause_names(&contract, 0).len(), 3);
+    check_int(&mut c, &"clause names pre", contract_clause_names(&contract, CONTRACT_PRE).len(), 2);
+    var other = contract_new(&"audit");
+    contract_require(&mut other, &"logged", true);
+    contract_declare(&mut other, &"pending", CONTRACT_POST);
+    check_int(&mut c, &"merge imported", contract_merge(&mut contract, &other, &"audit"), 2);
+    check_str(&mut c, &"merged clause state",
+        contract_clause_state(&contract, &"audit/logged"), &"proven");
+    check_str(&mut c, &"merged unproven state",
+        contract_clause_state(&contract, &"audit/pending"), &"unproven");
+    check_int(&mut c, &"merge collision imports none",
+        contract_merge(&mut contract, &other, &"audit"), 0);
+    check_int(&mut c, &"merge collisions counted", contract.rejected_declarations, 2);
+    let old = contract_old_capture(100);
+    check(&mut c, &"ensure increased", contract_ensure_increased(&mut contract, &"grew", &old, 120));
+    check(&mut c, &"ensure unchanged fails",
+        !contract_ensure_unchanged(&mut contract, &"same", &old, 120));
+    check(&mut c, &"ensure decreased fails",
+        !contract_ensure_decreased(&mut contract, &"shrank", &old, 120));
+    check(&mut c, &"frame allowed",
+        contract_ensure_frame_ints(&mut contract, &"frame", &[1, 2, 3], &[1, 9, 3], 1));
+    check(&mut c, &"frame violated",
+        !contract_ensure_frame_ints(&mut contract, &"frame2", &[1, 2, 3], &[1, 9, 3], 0 - 1));
+    check(&mut c, &"frame length change",
+        !contract_ensure_frame_ints(&mut contract, &"frame3", &[1, 2], &[1, 2, 3], 0 - 1));
+    var fresh = contract_new(&"fresh");
+    check(&mut c, &"require all", contract_require_all(&mut fresh, &"all", &[true, true]));
+    check(&mut c, &"require all empty fails", !contract_require_all(&mut fresh, &"all2", &empty_bools()));
+    check(&mut c, &"require any", contract_require_any(&mut fresh, &"any", &[false, true]));
+    check(&mut c, &"require any empty fails", !contract_require_any(&mut fresh, &"any2", &empty_bools()));
+    check(&mut c, &"require sorted", contract_require_sorted_ints(&mut fresh, &"sorted", &[1, 2, 2, 3]));
+    check(&mut c, &"require sorted fails", !contract_require_sorted_ints(&mut fresh, &"sorted2", &[1, 3, 2]));
+    check(&mut c, &"require unique", contract_require_unique_strings(&mut fresh, &"unique", &["a", "b"]));
+    check(&mut c, &"require unique fails", !contract_require_unique_strings(&mut fresh, &"unique2", &["a", "a"]));
+    check(&mut c, &"ensure range", contract_ensure_range(&mut fresh, &"range", 5, 1, 10));
+    check(&mut c, &"invariant range fails", !contract_invariant_range(&mut fresh, &"range2", 50, 1, 10));
+    check(&mut c, &"ensure eq int", contract_ensure_eq_int(&mut fresh, &"eq", 7, 7));
+    check_int(&mut c, &"reset all count", contract_reset_all(&mut fresh), contract_clause_count(&fresh));
+    check_int(&mut c, &"coverage after reset", contract_coverage_milli(&fresh), 0);
+    check(&mut c, &"remove clause", contract_remove_clause(&mut fresh, &"eq"));
+    check_str(&mut c, &"removed clause state", contract_clause_state(&fresh, &"eq"), &"undeclared");
+    check(&mut c, &"remove missing clause", !contract_remove_clause(&mut fresh, &"eq"));
+    check_int(&mut c, &"coverage empty contract",
+        contract_coverage_milli(&contract_new(&"empty")), 0 - 1);
+
+    // ---- testkit ----
+    var suite = testkit_suite_new(&"inner", 42);
+    testkit_assert_ne_string(&mut suite, &"ne", &"a", &"b");
+    testkit_assert_starts_with(&mut suite, &"starts", &"hello", &"he");
+    testkit_assert_ends_with(&mut suite, &"ends", &"hello", &"lo");
+    testkit_assert_list_string_eq(&mut suite, &"list eq", &["a", "b"], &["a", "b"]);
+    testkit_assert_option_int_eq(&mut suite, &"opt some", Option::Some(3), Option::Some(3));
+    testkit_assert_option_int_eq(&mut suite, &"opt none", Option::None, Option::None);
+    testkit_assert_in_range_float(&mut suite, &"range float", 1.5, 1.0, 2.0);
+    testkit_assert_sorted_ints(&mut suite, &"sorted", &[1, 2, 2]);
+    testkit_assert_unique_ints(&mut suite, &"unique", &[1, 2, 3]);
+    testkit_assert_snapshot(&mut suite, &"snapshot", &"abc", &"abc");
+    testkit_for_all_string(&mut suite, &"for all string", 50, 8, &"ab",
+        |s: &String| -> Bool { return s.len() == 8; });
+    check(&mut c, &"testkit inner green", testkit_is_green(&suite));
+    check_int(&mut c, &"testkit inner passed", suite.passed, 11);
+    var failing = testkit_suite_new(&"failing", 1);
+    testkit_assert_snapshot(&mut failing, &"snap", &"abc", &"abd");
+    testkit_assert_option_int_eq(&mut failing, &"opt", Option::Some(1), Option::None);
+    check_int(&mut c, &"testkit failing count", failing.failed, 2);
+    check(&mut c, &"testkit failing not green", !testkit_is_green(&failing));
+    check_int(&mut c, &"shrink failing", testkit_shrink_failing_int(100,
+        |x: Int| -> Bool { return x < 10; }), 10);
+    check_int(&mut c, &"shrink passing unchanged", testkit_shrink_failing_int(5,
+        |x: Int| -> Bool { return x < 10; }), 5);
+    check_int(&mut c, &"shrink negative", testkit_shrink_failing_int(0 - 100,
+        |x: Int| -> Bool { return x > 0 - 10; }), 0 - 10);
+    var eventually_suite = testkit_suite_new(&"eventually", 1);
+    let counter = testkit_rng_new(1);
+    check(&mut c, &"eventually true", testkit_eventually(&mut eventually_suite,
+        &"ready", 100, || -> Bool { return true; }));
+    check(&mut c, &"eventually timeout", !testkit_eventually(&mut eventually_suite,
+        &"never", 20, || -> Bool { return false; }));
+    let (timed_value, elapsed) = testkit_time_ms(|| -> Int { return 7; });
+    check(&mut c, &"time ms value", timed_value == 7 && elapsed >= 0);
+    var rng = testkit_rng_new(9);
+    check_int(&mut c, &"rng int list len", testkit_rng_int_list(&mut rng, 5, 0, 10).len(), 5);
+    check(&mut c, &"rng pick string", match testkit_rng_pick_string(&mut rng, &["a", "b"]) {
+        Some(v) => v == "a" || v == "b", None => false
+    });
+    var combined = testkit_suite_new(&"combined", 1);
+    testkit_assert(&mut combined, &"own", true);
+    testkit_absorb(&mut combined, &suite);
+    testkit_absorb(&mut combined, &failing);
+    check_int(&mut c, &"absorb passed", combined.passed, 12);
+    check_int(&mut c, &"absorb failed", combined.failed, 2);
+    check_int(&mut c, &"absorb exit code", testkit_exit_code(&combined), 1);
+
+    print("validation_contracts_testkit: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}
+fn empty_bools() -> List<Bool> {
+    return [];
+}

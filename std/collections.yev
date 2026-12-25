@@ -495,3 +495,538 @@ fn list_average_int(xs: &List<Int>) -> Option<Float> {
     }
     return Option::Some(total / toFloat(xs.len()));
 }
+
+// ---------- Deepened collections (added wave) ----------
+// Same linear-scan honesty as above: set algebra is O(n*m),
+// aggregates O(n) or O(n^2) where stated. Insertion order is
+// preserved everywhere (like Python dict / dict.fromkeys).
+fn map_values(m: &StrIntMap) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < m.values.len() {
+        out.push(m.values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// Merge src into dst (src wins on duplicate keys, like Python
+// dict.update). Returns how many keys were newly inserted.
+fn map_merge_into(dst: &mut StrIntMap, src: &StrIntMap) -> Int {
+    var added = 0;
+    var i = 0;
+    while i < src.keys.len() {
+        if map_put(dst, &src.keys[i], src.values[i]) {
+            added = added + 1;
+        }
+        i = i + 1;
+    }
+    return added;
+}
+// Add delta to a counter (starting from 0 when absent), saturating
+// instead of overflowing; returns the new value. The counting /
+// histogram primitive.
+fn map_increment(m: &mut StrIntMap, key: &String, delta: Int) -> Int {
+    let next = collections_add_saturating(map_get_or(m, key, 0), delta);
+    map_put(m, key, next);
+    return next;
+}
+fn strmap_keys(m: &StrStrMap) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < m.keys.len() {
+        out.push(m.keys[i].slice(0, m.keys[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn strmap_values(m: &StrStrMap) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < m.values.len() {
+        out.push(m.values[i].slice(0, m.values[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn strmap_get_or(m: &StrStrMap, key: &String,
+                 fallback: &String) -> String {
+    let at = strmap_index_keys(&m.keys, key);
+    if at < 0 {
+        return fallback.slice(0, fallback.len());
+    }
+    return m.values[at].slice(0, m.values[at].len());
+}
+fn strmap_merge_into(dst: &mut StrStrMap, src: &StrStrMap) -> Int {
+    var added = 0;
+    var i = 0;
+    while i < src.keys.len() {
+        if strmap_put(dst, &src.keys[i], &src.values[i]) {
+            added = added + 1;
+        }
+        i = i + 1;
+    }
+    return added;
+}
+// --- Set algebra (new sets; inputs unchanged) ---
+fn int_set_to_list(s: &IntSet) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.items.len() {
+        out.push(s.items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn int_set_union(a: &IntSet, b: &IntSet) -> IntSet {
+    var out = int_set_new();
+    var i = 0;
+    while i < a.items.len() {
+        int_set_add(&mut out, a.items[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.items.len() {
+        int_set_add(&mut out, b.items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn int_set_intersection(a: &IntSet, b: &IntSet) -> IntSet {
+    var out = int_set_new();
+    var i = 0;
+    while i < a.items.len() {
+        if int_set_has(b, a.items[i]) {
+            int_set_add(&mut out, a.items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn int_set_difference(a: &IntSet, b: &IntSet) -> IntSet {
+    var out = int_set_new();
+    var i = 0;
+    while i < a.items.len() {
+        if !int_set_has(b, a.items[i]) {
+            int_set_add(&mut out, a.items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn int_set_is_subset(a: &IntSet, b: &IntSet) -> Bool {
+    var i = 0;
+    while i < a.items.len() {
+        if !int_set_has(b, a.items[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn int_set_equals(a: &IntSet, b: &IntSet) -> Bool {
+    return a.items.len() == b.items.len()
+        && int_set_is_subset(a, b);
+}
+fn str_set_to_list(s: &StrSet) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < s.items.len() {
+        out.push(s.items[i].slice(0, s.items[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn str_set_union(a: &StrSet, b: &StrSet) -> StrSet {
+    var out = str_set_new();
+    var i = 0;
+    while i < a.items.len() {
+        str_set_add(&mut out, &a.items[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.items.len() {
+        str_set_add(&mut out, &b.items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn str_set_intersection(a: &StrSet, b: &StrSet) -> StrSet {
+    var out = str_set_new();
+    var i = 0;
+    while i < a.items.len() {
+        if str_set_has(b, &a.items[i]) {
+            str_set_add(&mut out, &a.items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn str_set_difference(a: &StrSet, b: &StrSet) -> StrSet {
+    var out = str_set_new();
+    var i = 0;
+    while i < a.items.len() {
+        if !str_set_has(b, &a.items[i]) {
+            str_set_add(&mut out, &a.items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn str_set_is_subset(a: &StrSet, b: &StrSet) -> Bool {
+    var i = 0;
+    while i < a.items.len() {
+        if !str_set_has(b, &a.items[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// --- List helpers ---
+// Order-preserving dedup (first occurrence wins), O(n^2).
+fn list_unique_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        if !int_set_contains(&out, xs[i]) {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn list_unique_strings(xs: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        if !str_set_contains(&out, &xs[i]) {
+            out.push(xs[i].slice(0, xs[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn list_count_int(xs: &List<Int>, value: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < xs.len() {
+        if xs[i] == value {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn collections_mul_saturating(a: Int, b: Int) -> Int {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let negative = (a < 0) != (b < 0);
+    var ma = a;
+    if ma > 0 {
+        ma = 0 - ma;
+    }
+    var mb = b;
+    if mb > 0 {
+        mb = 0 - mb;
+    }
+    var limit_neg = 0 - 9223372036854775807 - 1;
+    if !negative {
+        limit_neg = limit_neg + 1;
+    }
+    if ma < 0 - (limit_neg / mb) {
+        if negative {
+            return 0 - 9223372036854775807 - 1;
+        }
+        return 9223372036854775807;
+    }
+    return a * b;
+}
+// Product, saturating; empty product is 1.
+fn list_product_int(xs: &List<Int>) -> Int {
+    var result = 1;
+    var i = 0;
+    while i < xs.len() {
+        result = collections_mul_saturating(result, xs[i]);
+        i = i + 1;
+    }
+    return result;
+}
+// Median as Float (mean of the two middle values for even
+// length, like Python statistics.median). Sorts a copy with
+// insertion sort: O(n^2), fine for the sizes this file targets.
+fn list_median_int(xs: &List<Int>) -> Option<Float> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    var sorted: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        sorted.push(xs[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < sorted.len() {
+        let value = sorted[i];
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= 0 {
+            if sorted[j] > value {
+                sorted[j + 1] = sorted[j];
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        sorted[j + 1] = value;
+        i = i + 1;
+    }
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        return Option::Some(toFloat(sorted[mid]));
+    }
+    return Option::Some(
+        (toFloat(sorted[mid - 1]) + toFloat(sorted[mid])) / 2.0);
+}
+// Most frequent value; ties go to the value encountered first.
+// None for an empty list. O(n^2).
+fn list_mode_int(xs: &List<Int>) -> Option<Int> {
+    if xs.len() == 0 {
+        return Option::None;
+    }
+    var best = xs[0];
+    var best_count = 0;
+    var i = 0;
+    while i < xs.len() {
+        let count = list_count_int(xs, xs[i]);
+        if count > best_count {
+            best_count = count;
+            best = xs[i];
+        }
+        i = i + 1;
+    }
+    return Option::Some(best);
+}
+// Consecutive chunks of `size` (last may be short). size <= 0
+// gives no chunks.
+fn list_chunk_ints(xs: &List<Int>, size: Int) -> List<List<Int> > {
+    var out: List<List<Int> > = [];
+    if size <= 0 {
+        return [];
+    }
+    var i = 0;
+    while i < xs.len() {
+        var chunk: List<Int> = [];
+        var j = 0;
+        while j < size && i + j < xs.len() {
+            chunk.push(xs[i + j]);
+            j = j + 1;
+        }
+        out.push(chunk);
+        i = i + size;
+    }
+    return out;
+}
+// Running totals, saturating elementwise.
+fn list_prefix_sums(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var total = 0;
+    var i = 0;
+    while i < xs.len() {
+        total = collections_add_saturating(total, xs[i]);
+        out.push(total);
+        i = i + 1;
+    }
+    return out;
+}
+// Sums of each length-`window` slice, saturating. window <= 0 or
+// window > len gives []. Computed directly per window (O(n*w))
+// so saturation semantics stay exact per window.
+fn list_window_sums(xs: &List<Int>, window: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if window <= 0 || window > xs.len() {
+        return [];
+    }
+    var start = 0;
+    while start + window <= xs.len() {
+        var total = 0;
+        var j = 0;
+        while j < window {
+            total = collections_add_saturating(total, xs[start + j]);
+            j = j + 1;
+        }
+        out.push(total);
+        start = start + 1;
+    }
+    return out;
+}
+// Python range(lo, hi, step) as a list. step == 0 gives [] (Python
+// raises; here empty, documented). The caller bounds the size:
+// range(0, INT_MAX) would try to build that list.
+fn list_range_ints(lo: Int, hi: Int, step: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if step == 0 {
+        return [];
+    }
+    var value = lo;
+    var going = true;
+    while going {
+        if step > 0 && value >= hi {
+            going = false;
+        } else if step < 0 && value <= hi {
+            going = false;
+        } else {
+            out.push(value);
+            // Stop instead of overflowing past the end.
+            if step > 0 && value > 9223372036854775807 - step {
+                going = false;
+            } else if step < 0
+                && value < 0 - 9223372036854775807 - 1 - step {
+                going = false;
+            } else {
+                value = value + step;
+            }
+        }
+    }
+    return out;
+}
+// --- IntHeap: binary min-heap (priority queue) ---
+struct IntHeap {
+    items: List<Int>
+}
+fn int_heap_new() -> IntHeap {
+    return IntHeap { items: [] };
+}
+fn int_heap_size(h: &IntHeap) -> Int {
+    return h.items.len();
+}
+fn int_heap_is_empty(h: &IntHeap) -> Bool {
+    return h.items.len() == 0;
+}
+fn int_heap_peek(h: &IntHeap) -> Option<Int> {
+    if h.items.len() == 0 {
+        return Option::None;
+    }
+    return Option::Some(h.items[0]);
+}
+fn int_heap_push(h: &mut IntHeap, value: Int) -> Unit {
+    h.items.push(value);
+    var at = h.items.len() - 1;
+    var rising = true;
+    while rising && at > 0 {
+        let parent = (at - 1) / 2;
+        if h.items[at] < h.items[parent] {
+            let tmp = h.items[at];
+            h.items[at] = h.items[parent];
+            h.items[parent] = tmp;
+            at = parent;
+        } else {
+            rising = false;
+        }
+    }
+}
+// Remove and return the smallest element; None when empty.
+fn int_heap_pop(h: &mut IntHeap) -> Option<Int> {
+    if h.items.len() == 0 {
+        return Option::None;
+    }
+    let top = h.items[0];
+    let last = match h.items.pop() {
+        Some(v) => v,
+        None => top
+    };
+    if h.items.len() > 0 {
+        h.items[0] = last;
+        var at = 0;
+        var sinking = true;
+        while sinking {
+            var smallest = at;
+            let left = at * 2 + 1;
+            let right = left + 1;
+            if left < h.items.len()
+                && h.items[left] < h.items[smallest] {
+                smallest = left;
+            }
+            if right < h.items.len()
+                && h.items[right] < h.items[smallest] {
+                smallest = right;
+            }
+            if smallest == at {
+                sinking = false;
+            } else {
+                let tmp = h.items[at];
+                h.items[at] = h.items[smallest];
+                h.items[smallest] = tmp;
+                at = smallest;
+            }
+        }
+    }
+    return Option::Some(top);
+}
+fn int_heap_from_list(xs: &List<Int>) -> IntHeap {
+    var h = int_heap_new();
+    var i = 0;
+    while i < xs.len() {
+        int_heap_push(&mut h, xs[i]);
+        i = i + 1;
+    }
+    return h;
+}
+fn int_heap_clear(h: &mut IntHeap) -> Unit {
+    h.items = [];
+}
+// --- IntRingBuffer: fixed capacity, overwrites oldest ---
+// Capacity <= 0 is clamped to 1. Push returns true when an old
+// element was overwritten (data loss is reported, not silent).
+struct IntRingBuffer {
+    items: List<Int>,
+    capacity: Int,
+    head: Int,
+    size: Int
+}
+fn int_ring_new(capacity: Int) -> IntRingBuffer {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    var items: List<Int> = [];
+    var i = 0;
+    while i < cap {
+        items.push(0);
+        i = i + 1;
+    }
+    return IntRingBuffer {
+        items: items, capacity: cap, head: 0, size: 0
+    };
+}
+fn int_ring_push(r: &mut IntRingBuffer, value: Int) -> Bool {
+    let overwrote = r.size >= r.capacity;
+    if overwrote {
+        r.items[r.head] = value;
+        r.head = (r.head + 1) % r.capacity;
+    } else {
+        r.items[(r.head + r.size) % r.capacity] = value;
+        r.size = r.size + 1;
+    }
+    return overwrote;
+}
+fn int_ring_size(r: &IntRingBuffer) -> Int {
+    return r.size;
+}
+fn int_ring_is_full(r: &IntRingBuffer) -> Bool {
+    return r.size >= r.capacity;
+}
+// Oldest-to-newest snapshot.
+fn int_ring_to_list(r: &IntRingBuffer) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < r.size {
+        out.push(r.items[(r.head + i) % r.capacity]);
+        i = i + 1;
+    }
+    return out;
+}
+fn int_ring_clear(r: &mut IntRingBuffer) -> Unit {
+    r.head = 0;
+    r.size = 0;
+}

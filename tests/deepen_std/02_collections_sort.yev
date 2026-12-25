@@ -1,0 +1,241 @@
+// Deepened std tests: collections + sort.
+import "../../std/collections.yev";
+import "../../std/sort.yev";
+
+struct Checks { passed: Int, failed: Int }
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond { c.passed = c.passed + 1; }
+    else { c.failed = c.failed + 1; println("FAIL: " + name); }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int, want: Int) -> Unit {
+    if got == want { c.passed = c.passed + 1; }
+    else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn check_list(c: &mut Checks, name: &String, got: &List<Int>, want: &List<Int>) -> Unit {
+    var ok = got.len() == want.len();
+    var i = 0;
+    while ok && i < got.len() {
+        if got[i] != want[i] { ok = false; }
+        i = i + 1;
+    }
+    check(c, name, ok);
+}
+fn empty_ints() -> List<Int> { return []; }
+fn opt_int(o: Option<Int>) -> Int {
+    return match o { Some(v) => v, None => 0 - 999999 };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let int_max = 9223372036854775807;
+
+    // maps
+    var m = map_new();
+    map_put(&mut m, &"a", 1);
+    map_put(&mut m, &"b", 2);
+    check_list(&mut c, &"map_values", &map_values(&m), &[1, 2]);
+    var m2 = map_new();
+    map_put(&mut m2, &"b", 20);
+    map_put(&mut m2, &"c", 3);
+    check_int(&mut c, &"map_merge added", map_merge_into(&mut m, &m2), 1);
+    check_int(&mut c, &"map_merge wins", map_get_or(&m, &"b", 0 - 1), 20);
+    check_int(&mut c, &"map_increment new", map_increment(&mut m, &"z", 5), 5);
+    check_int(&mut c, &"map_increment again", map_increment(&mut m, &"z", 0 - 2), 3);
+    map_put(&mut m, &"big", int_max);
+    check_int(&mut c, &"map_increment saturates", map_increment(&mut m, &"big", 10), int_max);
+    var sm = strmap_new();
+    strmap_put(&mut sm, &"k", &"v");
+    check(&mut c, &"strmap_get_or", strmap_get_or(&sm, &"k", &"x") == "v");
+    check(&mut c, &"strmap_get_or fallback", strmap_get_or(&sm, &"no", &"x") == "x");
+    check_int(&mut c, &"strmap_keys len", strmap_keys(&sm).len(), 1);
+    check_int(&mut c, &"strmap_values len", strmap_values(&sm).len(), 1);
+    var sm2 = strmap_new();
+    strmap_put(&mut sm2, &"k2", &"v2");
+    check_int(&mut c, &"strmap_merge", strmap_merge_into(&mut sm, &sm2), 1);
+
+    // set algebra
+    var s1 = int_set_new();
+    int_set_add(&mut s1, 1); int_set_add(&mut s1, 2); int_set_add(&mut s1, 3);
+    var s2 = int_set_new();
+    int_set_add(&mut s2, 3); int_set_add(&mut s2, 4);
+    check_list(&mut c, &"int union", &int_set_to_list(&int_set_union(&s1, &s2)), &[1, 2, 3, 4]);
+    check_list(&mut c, &"int intersection", &int_set_to_list(&int_set_intersection(&s1, &s2)), &[3]);
+    check_list(&mut c, &"int difference", &int_set_to_list(&int_set_difference(&s1, &s2)), &[1, 2]);
+    check(&mut c, &"int subset", int_set_is_subset(&int_set_intersection(&s1, &s2), &s1));
+    check(&mut c, &"int not subset", !int_set_is_subset(&s1, &s2));
+    check(&mut c, &"int equals", int_set_equals(&s1, &s1) && !int_set_equals(&s1, &s2));
+    var ss1 = str_set_new();
+    str_set_add(&mut ss1, &"a"); str_set_add(&mut ss1, &"b");
+    var ss2 = str_set_new();
+    str_set_add(&mut ss2, &"b"); str_set_add(&mut ss2, &"c");
+    check_int(&mut c, &"str union size", int_set_size(&int_set_new()) + str_set_to_list(&str_set_union(&ss1, &ss2)).len(), 3);
+    check_int(&mut c, &"str intersection size", str_set_to_list(&str_set_intersection(&ss1, &ss2)).len(), 1);
+    check_int(&mut c, &"str difference size", str_set_to_list(&str_set_difference(&ss1, &ss2)).len(), 1);
+    check(&mut c, &"str subset", str_set_is_subset(&ss1, &str_set_union(&ss1, &ss2)));
+
+    // list helpers
+    check_list(&mut c, &"unique ints", &list_unique_ints(&[3, 1, 3, 2, 1]), &[3, 1, 2]);
+    check_int(&mut c, &"unique strings", list_unique_strings(&["a", "b", "a"]).len(), 2);
+    check_int(&mut c, &"count int", list_count_int(&[1, 2, 2, 3], 2), 2);
+    check_int(&mut c, &"product", list_product_int(&[2, 3, 4]), 24);
+    check_int(&mut c, &"product empty", list_product_int(&empty_ints()), 1);
+    check_int(&mut c, &"product saturates", list_product_int(&[int_max, 2]), int_max);
+    check_int(&mut c, &"product neg saturates", list_product_int(&[int_max, 0 - 2]), 0 - int_max - 1);
+    let median_even = match list_median_int(&[4, 1, 3, 2]) { Some(v) => v, None => 0.0 - 1.0 };
+    check(&mut c, &"median even", median_even == 2.5);
+    let median_odd = match list_median_int(&[5, 1, 3]) { Some(v) => v, None => 0.0 - 1.0 };
+    check(&mut c, &"median odd", median_odd == 3.0);
+    check_int(&mut c, &"median empty", match list_median_int(&empty_ints()) { Some(v) => 1, None => 0 }, 0);
+    check_int(&mut c, &"mode", opt_int(list_mode_int(&[1, 2, 2, 3, 3, 3])), 3);
+    check_int(&mut c, &"mode tie first", opt_int(list_mode_int(&[2, 2, 1, 1])), 2);
+    check_int(&mut c, &"mode empty", opt_int(list_mode_int(&empty_ints())), 0 - 999999);
+    let chunks = list_chunk_ints(&[1, 2, 3, 4, 5], 2);
+    check_int(&mut c, &"chunk count", chunks.len(), 3);
+    check_list(&mut c, &"chunk last", &chunks[2], &[5]);
+    check_int(&mut c, &"chunk bad size", list_chunk_ints(&[1], 0).len(), 0);
+    check_list(&mut c, &"prefix sums", &list_prefix_sums(&[1, 2, 3]), &[1, 3, 6]);
+    check_list(&mut c, &"window sums", &list_window_sums(&[1, 2, 3, 4], 2), &[3, 5, 7]);
+    check_int(&mut c, &"window too big", list_window_sums(&[1], 2).len(), 0);
+    check_list(&mut c, &"range step", &list_range_ints(0, 10, 3), &[0, 3, 6, 9]);
+    check_list(&mut c, &"range negative", &list_range_ints(10, 0, 0 - 3), &[10, 7, 4, 1]);
+    check_int(&mut c, &"range zero step", list_range_ints(0, 10, 0).len(), 0);
+    check_int(&mut c, &"range empty", list_range_ints(5, 5, 1).len(), 0);
+
+    // heap: pops in sorted order, duplicates included
+    var heap = int_heap_from_list(&[5, 1, 4, 1, 3, 9, 2]);
+    check_int(&mut c, &"heap peek", opt_int(int_heap_peek(&heap)), 1);
+    var popped: List<Int> = [];
+    var draining = true;
+    while draining {
+        match int_heap_pop(&mut heap) {
+            Some(v) => { popped.push(v); },
+            None => { draining = false; }
+        };
+    }
+    check_list(&mut c, &"heap pop order", &popped, &[1, 1, 2, 3, 4, 5, 9]);
+    check(&mut c, &"heap empty", int_heap_is_empty(&heap));
+    check_int(&mut c, &"heap pop empty", opt_int(int_heap_pop(&mut heap)), 0 - 999999);
+    var heap2 = int_heap_new();
+    var i = 100;
+    while i >= 0 {
+        int_heap_push(&mut heap2, i);
+        i = i - 1;
+    }
+    var heap_ok = true;
+    var expect = 0;
+    while expect <= 100 {
+        if opt_int(int_heap_pop(&mut heap2)) != expect { heap_ok = false; }
+        expect = expect + 1;
+    }
+    check(&mut c, &"heap 101 descending inserts", heap_ok);
+
+    // ring buffer
+    var ring = int_ring_new(3);
+    check(&mut c, &"ring no overwrite 1", !int_ring_push(&mut ring, 1));
+    int_ring_push(&mut ring, 2);
+    int_ring_push(&mut ring, 3);
+    check(&mut c, &"ring full", int_ring_is_full(&ring));
+    check(&mut c, &"ring overwrite reported", int_ring_push(&mut ring, 4));
+    check_list(&mut c, &"ring contents", &int_ring_to_list(&ring), &[2, 3, 4]);
+    int_ring_push(&mut ring, 5);
+    int_ring_push(&mut ring, 6);
+    check_list(&mut c, &"ring contents 2", &int_ring_to_list(&ring), &[4, 5, 6]);
+    var ring1 = int_ring_new(0);
+    int_ring_push(&mut ring1, 7);
+    check(&mut c, &"ring capacity clamp", int_ring_push(&mut ring1, 8) && int_ring_to_list(&ring1)[0] == 8);
+    int_ring_clear(&mut ring);
+    check_int(&mut c, &"ring clear", int_ring_size(&ring), 0);
+
+    // ---- sort ----
+    let sorted: List<Int> = [1, 2, 2, 2, 5];
+    check_int(&mut c, &"lower_bound", sort_lower_bound_int(&sorted, 2), 1);
+    check_int(&mut c, &"upper_bound", sort_upper_bound_int(&sorted, 2), 4);
+    check_int(&mut c, &"lower_bound absent", sort_lower_bound_int(&sorted, 3), 4);
+    check_int(&mut c, &"lower_bound end", sort_lower_bound_int(&sorted, 9), 5);
+    check_int(&mut c, &"count in sorted", sort_count_in_sorted_int(&sorted, 2), 3);
+    check_int(&mut c, &"count absent", sort_count_in_sorted_int(&sorted, 4), 0);
+    let words: List<String> = ["a", "b", "b", "d"];
+    check_int(&mut c, &"lower_bound string", sort_lower_bound_string(&words, &"b"), 1);
+    check_int(&mut c, &"upper_bound string", sort_upper_bound_string(&words, &"b"), 3);
+    check_int(&mut c, &"kth smallest", opt_int(sort_kth_smallest_int(&[9, 3, 7, 3, 1], 2)), 3);
+    check_int(&mut c, &"kth min", opt_int(sort_kth_smallest_int(&[9, 3, 7], 0)), 3);
+    check_int(&mut c, &"kth max", opt_int(sort_kth_smallest_int(&[9, 3, 7], 2)), 9);
+    check_int(&mut c, &"kth out of range", opt_int(sort_kth_smallest_int(&[9], 1)), 0 - 999999);
+    // kth against sorted reference on a deterministic scramble
+    var scramble: List<Int> = [];
+    i = 0;
+    while i < 200 {
+        scramble.push((i * 37) % 101 - 50);
+        i = i + 1;
+    }
+    var reference: List<Int> = [];
+    i = 0;
+    while i < scramble.len() {
+        reference.push(scramble[i]);
+        i = i + 1;
+    }
+    sort_ints(&mut reference);
+    var kth_ok = true;
+    i = 0;
+    while i < 200 {
+        if opt_int(sort_kth_smallest_int(&scramble, i)) != reference[i] { kth_ok = false; }
+        i = i + 7;
+    }
+    check(&mut c, &"kth sweep vs sorted", kth_ok);
+    check_list(&mut c, &"smallest n", &sort_smallest_n_ints(&[9, 3, 7, 3, 1], 3), &[1, 3, 3]);
+    check(&mut c, &"sorted desc", is_sorted_desc_ints(&[5, 3, 3, 1]) && !is_sorted_desc_ints(&[1, 3]));
+    var keys: List<Int> = [2, 1, 2, 1];
+    var vals: List<String> = ["a", "b", "c", "d"];
+    check(&mut c, &"pairs sort ok", sort_pairs_by_key(&mut keys, &mut vals));
+    check(&mut c, &"pairs stable", vals[0] == "b" && vals[1] == "d" && vals[2] == "a" && vals[3] == "c");
+    var bad_keys: List<Int> = [1];
+    var bad_vals: List<String> = ["a", "b"];
+    check(&mut c, &"pairs length mismatch", !sort_pairs_by_key(&mut bad_keys, &mut bad_vals));
+    var by_len: List<String> = ["ccc", "a", "bb", "d"];
+    sort_strings_by_length(&mut by_len);
+    check(&mut c, &"sort by length stable", by_len[0] == "a" && by_len[1] == "d" && by_len[2] == "bb" && by_len[3] == "ccc");
+    var floats: List<Float> = [3.0, 0.0 / 0.0, 1.0, 0.0 - 2.0, 0.0 / 0.0];
+    sort_floats(&mut floats);
+    check(&mut c, &"sort floats order", floats[0] == 0.0 - 2.0 && floats[1] == 1.0 && floats[2] == 3.0);
+    check(&mut c, &"sort floats nan last", floats[3] != floats[3] && floats[4] != floats[4]);
+    check_list(&mut c, &"merge sorted", &sort_merge_sorted_ints(&[1, 3, 5], &[2, 3, 4]), &[1, 2, 3, 3, 4, 5]);
+    check_list(&mut c, &"intersection sorted", &sort_intersection_sorted_ints(&[1, 2, 2, 3], &[2, 2, 4]), &[2]);
+    check_list(&mut c, &"union sorted", &sort_union_sorted_ints(&[1, 2, 2], &[2, 3]), &[1, 2, 3]);
+    var rot: List<Int> = [1, 2, 3, 4];
+    sort_rotate_ints(&mut rot, 1);
+    check_list(&mut c, &"rotate left", &rot, &[2, 3, 4, 1]);
+    sort_rotate_ints(&mut rot, 0 - 1);
+    check_list(&mut c, &"rotate back", &rot, &[1, 2, 3, 4]);
+    sort_rotate_ints(&mut rot, 9);
+    check_list(&mut c, &"rotate modulo", &rot, &[2, 3, 4, 1]);
+    var perm: List<Int> = [1, 2, 3];
+    var perm_count = 1;
+    var perm_going = true;
+    while perm_going {
+        if sort_next_permutation_ints(&mut perm) {
+            perm_count = perm_count + 1;
+        } else {
+            perm_going = false;
+        }
+    }
+    check_int(&mut c, &"permutations of 3", perm_count, 6);
+    check_list(&mut c, &"permutation wraps sorted", &perm, &[1, 2, 3]);
+    var perm2: List<Int> = [1, 1, 2];
+    check(&mut c, &"next perm duplicates", sort_next_permutation_ints(&mut perm2) && perm2[0] == 1 && perm2[1] == 2 && perm2[2] == 1);
+
+    print("collections_sort: passed=");
+    print(c.passed);
+    print(" failed=");
+    println(c.failed);
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

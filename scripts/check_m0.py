@@ -36,7 +36,10 @@ for kw in ["fn", "struct", "enum", "match", "while", "for"]:
 reserved_later = ["class", "interface", "trait", "async", "await", "actor",
                   "import", "module", "pub", "unsafe", "throws", "try"]
 
-yev_files = sorted(ROOT.glob("examples/*.yev")) + \
+# mobile_reference.yev is a post-M0 example (mobile extensions wave);
+# it legitimately uses `import`, deferred only for the M0 MVP subset.
+yev_files = sorted(p for p in ROOT.glob("examples/*.yev")
+                   if p.name != "mobile_reference.yev") + \
     sorted(ROOT.glob("tests/acceptance/**/*.yev"))
 check(len(yev_files) >= 12, f"at least 12 .yev files (found {len(yev_files)})")
 

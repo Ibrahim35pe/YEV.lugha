@@ -806,3 +806,112 @@ fn ai_audit_entry(session: &AiSession, index: Int) -> String {
     }
     return ai_copy(&session.audit[index]);
 }
+
+// ---- deepen_pkg: cosine similarity, top-k, text chunking ----
+// Cosine similarity in milli-units (-1000..1000). Length
+// mismatch or a zero vector returns -1001 (outside the range,
+// so callers can distinguish "opposite" from "invalid").
+fn ai_cosine_milli(a: &List<Float>, b: &List<Float>) -> Int {
+    if a.len() == 0 || a.len() != b.len() { return 0 - 1001; }
+    var dot: Float = 0.0;
+    var na: Float = 0.0;
+    var nb: Float = 0.0;
+    var i = 0;
+    while i < a.len() {
+        dot = dot + a[i] * b[i];
+        na = na + a[i] * a[i];
+        nb = nb + b[i] * b[i];
+        i = i + 1;
+    }
+    if na <= 0.0 || nb <= 0.0 { return 0 - 1001; }
+    let cos = dot / (ml_sqrt(na) * ml_sqrt(nb));
+    if cos >= 0.0 { return toInt(cos * 1000.0 + 0.5); }
+    return toInt(cos * 1000.0 - 0.5);
+}
+// Indices of the k highest scores, best first; ties keep the
+// lower index first. k is clamped to the list length.
+fn ai_topk_indices(scores: &List<Float>, k: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if k <= 0 { return []; }
+    var used: List<Bool> = [];
+    var i = 0;
+    while i < scores.len() { used.push(false); i = i + 1; }
+    var want = k;
+    if want > scores.len() { want = scores.len(); }
+    var picked = 0;
+    while picked < want {
+        var best = 0 - 1;
+        var j = 0;
+        while j < scores.len() {
+            if !used[j] && (best < 0 || scores[j] > scores[best]) {
+                best = j;
+            }
+            j = j + 1;
+        }
+        used[best] = true;
+        out.push(best);
+        picked = picked + 1;
+    }
+    return out;
+}
+// Split text into chunks of at most max_chars bytes, preferring
+// to break at the last space/newline inside the window so words
+// are not cut when avoidable. Concatenating the chunks loses
+// only the single break whitespace at each boundary.
+fn ai_chunk_text(text: &String, max_chars: Int) -> List<String> {
+    var out: List<String> = [];
+    if max_chars <= 0 || text.len() == 0 { return []; }
+    var start = 0;
+    while start < text.len() {
+        var end = start + max_chars;
+        if end >= text.len() {
+            out.push(text.slice(start, text.len()));
+            start = text.len();
+        } else {
+        var brk = end;
+        var j = end;
+        while j > start {
+            let b = text.byte_at(j - 1);
+            if b == 32 || b == 10 { brk = j - 1; j = start; }
+            else { j = j - 1; }
+        }
+        if brk == start { brk = end; }
+        out.push(text.slice(start, brk));
+        start = brk;
+        while start < text.len()
+            && (text.byte_at(start) == 32
+                || text.byte_at(start) == 10) {
+            start = start + 1;
+        }
+        }
+    }
+    return out;
+}
+// Softmax probabilities in milli-units (sum is ~1000, rounding
+// may make it 999..1001). Empty input -> empty list. Uses the
+// max-shift trick so large logits cannot overflow ml_exp.
+fn ai_softmax_milli(logits: &List<Float>) -> List<Int> {
+    var out: List<Int> = [];
+    if logits.len() == 0 { return []; }
+    var max_v = logits[0];
+    var i = 1;
+    while i < logits.len() {
+        if logits[i] > max_v { max_v = logits[i]; }
+        i = i + 1;
+    }
+    var exps: List<Float> = [];
+    var total: Float = 0.0;
+    var j = 0;
+    while j < logits.len() {
+        let e = ml_exp(logits[j] - max_v);
+        exps.push(e);
+        total = total + e;
+        j = j + 1;
+    }
+    var k = 0;
+    while k < exps.len() {
+        out.push(toInt(exps[k] / total * 1000.0 + 0.5));
+        k = k + 1;
+    }
+    return out;
+}

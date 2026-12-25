@@ -2490,3 +2490,142 @@ fn mob_sync_prune_finished(queue: &mut MobSyncQueue) -> Int {
     queue.ops = kept;
     return dropped;
 }
+
+
+// --- Retry backoff, semantic versions, update decision ---
+// Sync/queue existed; the policies around them did not: how long
+// to wait before retrying (exponential backoff with deterministic
+// jitter, so tests and fleets behave reproducibly), and whether
+// a newer app version is an optional or forced update.
+// Delay before retry `attempt` (0 = first retry): base * 2^attempt
+// capped at cap_ms, plus jitter in [0, base) derived from `seed`
+// and the attempt (same inputs, same delay -- no clock needed).
+fn mob_backoff_ms(attempt: Int, base_ms: Int, cap_ms: Int,
+                  seed: Int) -> Int {
+    var base = base_ms;
+    if base <= 0 {
+        base = 1000;
+    }
+    var cap = cap_ms;
+    if cap < base {
+        cap = base;
+    }
+    var att = attempt;
+    if att < 0 {
+        att = 0;
+    }
+    if att > 30 {
+        att = 30;
+    }
+    var delay = base;
+    var i = 0;
+    while i < att && delay < cap {
+        delay = delay * 2;
+        i = i + 1;
+    }
+    if delay > cap {
+        delay = cap;
+    }
+    var state = seed ^ (att * 2654435761);
+    if state == 0 {
+        state = 987654321;
+    }
+    state = state ^ (state << 13);
+    state = state ^ ((state >> 7) & 0x1FFFFFFFFFFFFFF);
+    state = state ^ (state << 17);
+    var jitter = state % base;
+    if jitter < 0 {
+        jitter = 0 - jitter;
+    }
+    return delay + jitter;
+}
+struct MobVersion {
+    major: Int,
+    minor: Int,
+    patch: Int,
+    valid: Bool
+}
+// Parse "1.2.3" (missing parts default to 0, a leading 'v' and a
+// "-suffix"/"+build" tail are ignored). Invalid input: valid=false.
+fn mob_version_parse(text: &String) -> MobVersion {
+    var parts: List<Int> = [0, 0, 0];
+    var part = 0;
+    var value = 0;
+    var digits = 0;
+    var i = 0;
+    if text.len() > 0 && (text.byte_at(0) == 118
+        || text.byte_at(0) == 86) {
+        i = 1;
+    }
+    var ok = true;
+    var done = false;
+    while i < text.len() && !done {
+        let b = text.byte_at(i);
+        if b >= 48 && b <= 57 {
+            value = value * 10 + (b - 48);
+            digits = digits + 1;
+            if value > 100000000 {
+                ok = false;
+                done = true;
+            }
+        } else if b == 46 {
+            if digits == 0 || part >= 2 {
+                ok = false;
+                done = true;
+            } else {
+                parts[part] = value;
+                part = part + 1;
+                value = 0;
+                digits = 0;
+            }
+        } else if b == 45 || b == 43 {
+            done = true;
+        } else {
+            ok = false;
+            done = true;
+        }
+        i = i + 1;
+    }
+    if digits == 0 {
+        ok = false;
+    }
+    if ok {
+        parts[part] = value;
+    }
+    return MobVersion {
+        major: parts[0], minor: parts[1], patch: parts[2],
+        valid: ok
+    };
+}
+// -1 / 0 / 1 as a < b / a == b / a > b. Invalid versions compare
+// as 0.0.0.
+fn mob_version_compare(a: &String, b: &String) -> Int {
+    let va = mob_version_parse(a);
+    let vb = mob_version_parse(b);
+    if va.major != vb.major {
+        return if va.major < vb.major { 0 - 1 } else { 1 };
+    }
+    if va.minor != vb.minor {
+        return if va.minor < vb.minor { 0 - 1 } else { 1 };
+    }
+    if va.patch != vb.patch {
+        return if va.patch < vb.patch { 0 - 1 } else { 1 };
+    }
+    return 0;
+}
+const MOB_UPDATE_NONE: Int = 0;
+const MOB_UPDATE_OPTIONAL: Int = 1;
+const MOB_UPDATE_FORCED: Int = 2;
+
+// Update decision: forced when current < minimum supported,
+// optional when a newer version exists, none otherwise.
+fn mob_update_decision(current: &String, latest: &String,
+                       minimum: &String) -> Int {
+    if mob_version_compare(current, minimum) < 0 {
+        return MOB_UPDATE_FORCED;
+    }
+    if mob_version_compare(current, latest) < 0 {
+        return MOB_UPDATE_OPTIONAL;
+    }
+    return MOB_UPDATE_NONE;
+}

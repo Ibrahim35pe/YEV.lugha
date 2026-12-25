@@ -437,3 +437,294 @@ fn stream_filter<T>(s: Stream<T>, keep: fn(&T) -> Bool, capacity: Int) -> Stream
 });
     return filtered;
 }
+
+// ---------- Deepened concurrent (added wave) ----------
+// Same building blocks and honesty as the header: channel/mutex
+// backed, sequentially consistent, no cancellation. Latch and
+// barrier waiters poll with sleep_ms(1) because Channel has no
+// broadcast wake-up; that costs latency, never correctness.
+// --- Atomic extras ---
+fn atomic_int_swap(a: AtomicInt, value: Int) -> Int {
+    return mutex_with(a.cell, |old: Int| -> (Int, Int) {
+    return (value, old);
+});
+}
+
+// fetch_max / fetch_min: replace with value when it is larger /
+// smaller; return the previous value either way.
+fn atomic_int_fetch_max(a: AtomicInt, value: Int) -> Int {
+    return mutex_with(a.cell, |old: Int| -> (Int, Int) {
+    if value > old {
+        return (value, old);
+    }
+    return (old, old);
+});
+}
+
+fn atomic_int_fetch_min(a: AtomicInt, value: Int) -> Int {
+    return mutex_with(a.cell, |old: Int| -> (Int, Int) {
+    if value < old {
+        return (value, old);
+    }
+    return (old, old);
+});
+}
+
+fn atomic_bool_compare_exchange(a: AtomicBool, expected: Bool, desired: Bool) -> Bool {
+    return mutex_with(a.cell, |old: Bool| -> (Bool, Bool) {
+    if old == expected {
+        return (desired, old);
+    }
+    return (old, old);
+});
+}
+
+// --- Once: run an initializer at most once ---
+// Exactly one caller of once_run executes f and gets true;
+// concurrent/later callers get false immediately (they do not
+// wait for the winner to finish -- try-once semantics, stated).
+// If f never returns, the Once stays "running" forever; there is
+// no reset, because resetting would break the guarantee.
+struct Once {
+    state: AtomicInt,
+}
+
+fn once_new() -> Once {
+    return Once { state: atomic_int_new(0) };
+}
+
+fn once_run(once: Once, f: fn() -> Int) -> Bool {
+    let previous = atomic_int_compare_exchange(once.state, 0, 1);
+    if previous != 0 {
+        return false;
+    }
+    f();
+    atomic_int_store(once.state, 2);
+    return true;
+}
+
+fn once_is_done(once: Once) -> Bool {
+    return atomic_int_load(once.state) == 2;
+}
+
+// --- RwLock: many readers or one writer ---
+// Classic readers/writer lock over two semaphores and a reader
+// count. Writer-preference is NOT provided: a steady stream of
+// readers can starve a writer (stated, not hidden). Releasing a
+// read lock that was never acquired returns false; write release
+// cannot be validated the same way and returns the semaphore's
+// verdict (false when released more often than acquired).
+struct RwLock {
+    room: Semaphore,
+    count_lock: Semaphore,
+    readers: AtomicInt,
+}
+
+fn rwlock_new() -> RwLock {
+    return RwLock { room: semaphore_new(1), count_lock: semaphore_new(1), readers: atomic_int_new(0) };
+}
+
+fn rwlock_read_acquire(lock: RwLock) -> Unit {
+    semaphore_acquire(lock.count_lock);
+    let count = atomic_int_fetch_add(lock.readers, 1) + 1;
+    if count == 1 {
+        semaphore_acquire(lock.room);
+    }
+    semaphore_release(lock.count_lock);
+}
+
+fn rwlock_read_release(lock: RwLock) -> Bool {
+    semaphore_acquire(lock.count_lock);
+    if atomic_int_load(lock.readers) <= 0 {
+        semaphore_release(lock.count_lock);
+        return false;
+    }
+    let count = atomic_int_fetch_sub(lock.readers, 1) - 1;
+    if count == 0 {
+        semaphore_release(lock.room);
+    }
+    semaphore_release(lock.count_lock);
+    return true;
+}
+
+fn rwlock_write_acquire(lock: RwLock) -> Unit {
+    semaphore_acquire(lock.room);
+}
+
+fn rwlock_write_release(lock: RwLock) -> Bool {
+    return semaphore_release(lock.room);
+}
+
+fn rwlock_reader_count(lock: RwLock) -> Int {
+    return atomic_int_load(lock.readers);
+}
+
+// --- CountdownLatch ---
+// Starts at `count` (clamped to >= 0); each count_down moves
+// toward zero and the call that reaches zero returns true.
+// latch_wait blocks (polling) until zero; a latch created at
+// zero is already open. Count-downs past zero return false.
+struct CountdownLatch {
+    remaining: AtomicInt,
+}
+
+fn latch_new(count: Int) -> CountdownLatch {
+    var n: Int = count;
+    if n < 0 {
+        n = 0;
+    }
+    return CountdownLatch { remaining: atomic_int_new(n) };
+}
+
+fn latch_count_down(latch: CountdownLatch) -> Bool {
+    // Decrement only when positive, atomically.
+    return mutex_with(latch.remaining.cell, |old: Int| -> (Int, Bool) {
+    if old <= 0 {
+        return (old, false);
+    }
+    return (old - 1, old - 1 == 0);
+});
+}
+
+fn latch_remaining(latch: CountdownLatch) -> Int {
+    return atomic_int_load(latch.remaining);
+}
+
+fn latch_is_open(latch: CountdownLatch) -> Bool {
+    return latch_remaining(latch) == 0;
+}
+
+fn latch_wait(latch: CountdownLatch) -> Unit {
+    while !latch_is_open(latch) {
+        sleep_ms(1);
+    }
+}
+
+// --- Barrier: reusable rendezvous for `parties` tasks ---
+// Each generation, the first parties-1 arrivals block until the
+// last arrives; then all proceed and the barrier re-arms for the
+// next generation. parties <= 1 makes barrier_wait a no-op.
+// A party that never arrives blocks the rest forever (no
+// timeout, no cancellation -- the header's limits apply).
+struct Barrier {
+    parties: Int,
+    arrived: AtomicInt,
+    generation: AtomicInt,
+}
+
+fn barrier_new(parties: Int) -> Barrier {
+    var n: Int = parties;
+    if n < 1 {
+        n = 1;
+    }
+    return Barrier { parties: n, arrived: atomic_int_new(0), generation: atomic_int_new(0) };
+}
+
+fn barrier_wait(barrier: Barrier) -> Unit {
+    if barrier.parties <= 1 {
+        return;
+    }
+    let generation = atomic_int_load(barrier.generation);
+    let ticket = atomic_int_fetch_add(barrier.arrived, 1) + 1;
+    if ticket >= barrier.parties {
+        atomic_int_store(barrier.arrived, 0);
+        atomic_int_fetch_add(barrier.generation, 1);
+        return;
+    }
+    while atomic_int_load(barrier.generation) == generation {
+        sleep_ms(1);
+    }
+}
+
+// --- Stream extras ---
+// Take up to n items (fewer when the stream closes first). The
+// producer may be left blocked on a full bounded channel when
+// the consumer stops early, and a blocked producer task can
+// keep the process alive after main returns (observed); drain
+// the stream or size the buffer so the producer can finish.
+fn stream_take<T>(s: Stream<T>, n: Int) -> List<T> {
+    var out: List<T> = [];
+    var taken: Int = 0;
+    var done: Bool = false;
+    while !done && taken < n {
+        match s.inner.recv() {
+            Some(v) => {
+                out.push(v);
+                taken += 1;
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return out;
+}
+
+// True when any item satisfies the predicate; stops at the
+// first match without draining the rest (same blocked-producer
+// caveat as stream_take).
+fn stream_any<T>(s: Stream<T>, pred: fn(&T) -> Bool) -> Bool {
+    var done: Bool = false;
+    var found: Bool = false;
+    while !done {
+        match s.inner.recv() {
+            Some(v) => {
+                if pred(&v) {
+                    found = true;
+                    done = true;
+                }
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return found;
+}
+
+fn stream_count<T>(s: Stream<T>) -> Int {
+    var count: Int = 0;
+    var done: Bool = false;
+    while !done {
+        match s.inner.recv() {
+            Some(v) => {
+                count += 1;
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return count;
+}
+
+// Pair up two Int streams until either closes.
+fn stream_zip_ints(a: Stream<Int>, b: Stream<Int>) -> List<(Int, Int)> {
+    var out: List<(Int, Int)> = [];
+    var done: Bool = false;
+    while !done {
+        match stream_next(a) {
+            Some(x) => {
+                match stream_next(b) {
+                    Some(y) => {
+                        out.push((x, y));
+                    },
+                    None => {
+                        done = true;
+                    },
+                };
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    return out;
+}
+
+// Sum an Int stream (plain addition; overflow aborts as usual).
+fn stream_sum_ints(s: Stream<Int>) -> Int {
+    return stream_fold(s, 0, |acc: Int, v: Int| -> Int {
+    return acc + v;
+});
+}

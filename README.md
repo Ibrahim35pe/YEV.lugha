@@ -36,6 +36,10 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   media_session/contracts/validation/testkit. الحالة في
   `docs/ENGINES_WAVE.md`، والتحقق `python3 scripts/check_engines.py`
   (1,295 فحصًا).
+- موجة التعميق: ميزات لغوية (labels/pipeline/عقود/generators/خصائص/
+  octal) وتعميق كل وحدات `std/` الـ55 (+425 دالة) ورسم عربي متصل
+  وPNG حقيقي. الحالة في `docs/DEEPEN_WAVE.md`، والتحقق
+  `python3 scripts/check_deepen.py`.
 - `yevc check|emit-yir|emit-asm <file.yev>` و`yevc build <file.yev> -o <output>` ينتج ملفًا تنفيذيًا ثابتًا x86-64 Linux بمجمّع ورابط YEV، بلا libc ولا أدوات لغة أخرى في مسار البناء (`--linker=cc` مسار انتقالي اختياري).
 
 ## وثائق M0
