@@ -1,0 +1,785 @@
+package com.yev.tasks;
+
+import android.app.Activity;
+import android.app.NativeActivity;
+import android.app.UiModeManager;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Rect;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.List;
+
+/**
+ * Toolchain-internal Android embedder shim — the same role
+ * FlutterActivity plays for Dart. The app developer writes
+ * only YEV; this class exists because three platform surfaces
+ * cannot be reached from native code alone:
+ *
+ *   1. AccessibilityNodeProvider must be subclassed for
+ *      TalkBack to see the custom-drawn YEV UI as a virtual
+ *      view hierarchy (name/role/value/state/actions/focus).
+ *   2. NativeActivity never forwards onNewIntent, so warm
+ *      deep links, notification taps and incoming shares
+ *      would be lost.
+ *   3. onActivityResult / onRequestPermissionsResult have no
+ *      native delivery either (file pickers, permission).
+ *
+ * Everything else (rendering, input, sensors, keystore,
+ * notifications, haptics) stays in the C bridge. This shim
+ * contains no app logic: it forwards platform events to
+ * native code and renders the YEV semantic tree to the
+ * accessibility framework.
+ */
+public class YevActivity extends NativeActivity {
+    private static final int REQUEST_IMPORT = 2001;
+    private static final int REQUEST_EXPORT = 2002;
+    private static final int FILE_MAX_BYTES = 262144;
+    // Outcome codes mirror yev_android_logic.h.
+    private static final int OUTCOME_OK = 0;
+    private static final int OUTCOME_NOT_FOUND = 3;
+    private static final int OUTCOME_TOO_BIG = 8;
+    private static final int OUTCOME_GRANT_DENIED = 9;
+    private static final int OUTCOME_UNAVAILABLE = 11;
+    private static final int OUTCOME_CANCELLED = 20;
+    // OS-settings bits mirror yev_tasks.yev YEV_OS_*.
+    private static final int OS_HIGH_CONTRAST = 1;
+    private static final int OS_REDUCED_MOTION = 2;
+    private static final int OS_TOUCH_EXPLORATION = 4;
+    private static final int OS_A11Y_ENABLED = 8;
+    private static final int OS_COLOR_INVERSION = 16;
+    private static final int OS_BOLD_TEXT = 32;
+
+    private View a11yHost;
+    private volatile YevA11yTree cachedTree;
+    private boolean a11yChangePending;
+    private int lastInsetL;
+    private int lastInsetT;
+    private int lastInsetR;
+    private int lastInsetB;
+
+    // ---- native entry points (yev_android_bridge.c) ----
+    private native void nativeWarmIntent(String uri,
+                                         String route,
+                                         String sharedText);
+    private native void nativePermissionResult(int code);
+    private native void nativeFileResult(int op, int outcome,
+                                         String text);
+    private native void nativeOsSettings(int fontScaleMilli,
+                                         int safeL, int safeT,
+                                         int safeR, int safeB,
+                                         int osBits);
+    private native String nativeA11yTree();
+    private native boolean nativeA11yAction(int index,
+                                            int androidAction,
+                                            String arg);
+    private native String nativeExportText();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        installEdgeToEdge();
+        installAccessibilityHost();
+        installInsetsListener();
+        pushOsSettings();
+        // Cold-start extras (notification route, shared text).
+        // The data URI itself is read by the C bridge at
+        // startup; forwarding it again is idempotent. Guarded
+        // by savedInstanceState so a rotation does not
+        // re-import shared text.
+        if (savedInstanceState == null) {
+            forwardIntent(getIntent(), false);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        // Warm deep link / notification tap / share: the path
+        // NativeActivity alone cannot deliver.
+        forwardIntent(intent, true);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        pushOsSettings();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Font scale / contrast / motion settings may have
+        // changed in system Settings while we were paused.
+        pushOsSettings();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+                                           String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode,
+                                         permissions,
+                                         grantResults);
+        if (grantResults.length == 0) {
+            return;
+        }
+        boolean granted = grantResults[0]
+            == PackageManager.PERMISSION_GRANTED;
+        boolean rationale = permissions.length > 0
+            && shouldShowRequestPermissionRationale(
+                permissions[0]);
+        nativePermissionResult(granted ? 1 : (rationale ? 0 : 2));
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode,
+                                    int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_IMPORT) {
+            handleImportResult(resultCode, data);
+        } else if (requestCode == REQUEST_EXPORT) {
+            handleExportResult(resultCode, data);
+        }
+    }
+
+    // ---- intent forwarding ----
+
+    private void forwardIntent(Intent intent, boolean warm) {
+        if (intent == null) {
+            return;
+        }
+        String uri = null;
+        if (warm && intent.getData() != null) {
+            uri = intent.getData().toString();
+        }
+        String route = intent.getStringExtra("yev_route");
+        String shared = null;
+        if (Intent.ACTION_SEND.equals(intent.getAction())
+                && intent.getType() != null
+                && intent.getType().startsWith("text/")) {
+            CharSequence text =
+                intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            if (text != null) {
+                shared = text.toString();
+            }
+        }
+        if (uri != null || route != null || shared != null) {
+            nativeWarmIntent(uri, route, shared);
+        }
+    }
+
+    // ---- called from native code (any thread) ----
+
+    public void yevAnnounce(final String message) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                View host = a11yHost != null ? a11yHost
+                    : getWindow().getDecorView();
+                host.announceForAccessibility(message);
+            }
+        });
+    }
+
+    public void yevA11yChanged() {
+        cachedTree = null;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (a11yChangePending || a11yHost == null) {
+                    return;
+                }
+                a11yChangePending = true;
+                // Coalesce bursts (typing, sensor readouts)
+                // into one content-changed event.
+                a11yHost.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        a11yChangePending = false;
+                        if (a11yHost == null) {
+                            return;
+                        }
+                        AccessibilityEvent event =
+                            AccessibilityEvent.obtain(
+                                AccessibilityEvent
+                                    .TYPE_WINDOW_CONTENT_CHANGED);
+                        event.setContentChangeTypes(
+                            AccessibilityEvent
+                                .CONTENT_CHANGE_TYPE_SUBTREE);
+                        event.setSource(a11yHost);
+                        a11yHost.sendAccessibilityEventUnchecked(
+                            event);
+                    }
+                }, 50);
+            }
+        });
+    }
+
+    public void yevShareText(final String text) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("text/plain");
+                send.putExtra(Intent.EXTRA_SUBJECT, "مهامي");
+                send.putExtra(Intent.EXTRA_TEXT, text);
+                try {
+                    startActivity(Intent.createChooser(
+                        send, "مشاركة المهام"));
+                } catch (ActivityNotFoundException e) {
+                    nativeFileResult(3, OUTCOME_UNAVAILABLE, "");
+                }
+            }
+        });
+    }
+
+    public void yevPickFile() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent pick = new Intent(
+                    Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("text/plain");
+                try {
+                    startActivityForResult(pick, REQUEST_IMPORT);
+                } catch (ActivityNotFoundException e) {
+                    nativeFileResult(1, OUTCOME_UNAVAILABLE, "");
+                }
+            }
+        });
+    }
+
+    public void yevCreateFile() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent create = new Intent(
+                    Intent.ACTION_CREATE_DOCUMENT);
+                create.addCategory(Intent.CATEGORY_OPENABLE);
+                create.setType("text/plain");
+                create.putExtra(Intent.EXTRA_TITLE,
+                                "yev-tasks.txt");
+                try {
+                    startActivityForResult(create,
+                                           REQUEST_EXPORT);
+                } catch (ActivityNotFoundException e) {
+                    nativeFileResult(2, OUTCOME_UNAVAILABLE, "");
+                }
+            }
+        });
+    }
+
+    // ---- file picker results (scoped storage, no
+    //      storage permission; the grant is per-URI) ----
+
+    private void handleImportResult(int resultCode,
+                                    Intent data) {
+        if (resultCode != Activity.RESULT_OK || data == null
+                || data.getData() == null) {
+            nativeFileResult(1, OUTCOME_CANCELLED, "");
+            return;
+        }
+        Uri uri = data.getData();
+        InputStream in = null;
+        try {
+            in = getContentResolver().openInputStream(uri);
+            if (in == null) {
+                nativeFileResult(1, OUTCOME_NOT_FOUND, "");
+                return;
+            }
+            ByteArrayOutputStream out =
+                new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                total += read;
+                if (total > FILE_MAX_BYTES) {
+                    nativeFileResult(1, OUTCOME_TOO_BIG, "");
+                    return;
+                }
+                out.write(buffer, 0, read);
+            }
+            nativeFileResult(1, OUTCOME_OK,
+                             out.toString("UTF-8"));
+        } catch (SecurityException e) {
+            nativeFileResult(1, OUTCOME_GRANT_DENIED, "");
+        } catch (IOException e) {
+            nativeFileResult(1, OUTCOME_NOT_FOUND, "");
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private void handleExportResult(int resultCode,
+                                    Intent data) {
+        if (resultCode != Activity.RESULT_OK || data == null
+                || data.getData() == null) {
+            nativeFileResult(2, OUTCOME_CANCELLED, "");
+            return;
+        }
+        Uri uri = data.getData();
+        OutputStream out = null;
+        try {
+            out = getContentResolver()
+                .openOutputStream(uri, "wt");
+            if (out == null) {
+                nativeFileResult(2, OUTCOME_NOT_FOUND, "");
+                return;
+            }
+            String text = nativeExportText();
+            out.write((text == null ? "" : text)
+                      .getBytes("UTF-8"));
+            out.flush();
+            nativeFileResult(2, OUTCOME_OK, "");
+        } catch (SecurityException e) {
+            nativeFileResult(2, OUTCOME_GRANT_DENIED, "");
+        } catch (IOException e) {
+            nativeFileResult(2, OUTCOME_NOT_FOUND, "");
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    // ---- edge-to-edge + safe-area insets + OS settings ----
+
+    private void installEdgeToEdge() {
+        // The YEV surface fills the window; YEV layout then
+        // respects the safe-area insets we report, instead of
+        // the framework silently shrinking the surface.
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    private void installInsetsListener() {
+        getWindow().getDecorView()
+            .setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+                    @Override
+                    public WindowInsets onApplyWindowInsets(
+                            View view, WindowInsets insets) {
+                        lastInsetL = insets
+                            .getSystemWindowInsetLeft();
+                        lastInsetT = insets
+                            .getSystemWindowInsetTop();
+                        lastInsetR = insets
+                            .getSystemWindowInsetRight();
+                        lastInsetB = insets
+                            .getSystemWindowInsetBottom();
+                        if (Build.VERSION.SDK_INT >= 28
+                                && insets.getDisplayCutout()
+                                    != null) {
+                            lastInsetL = Math.max(lastInsetL,
+                                insets.getDisplayCutout()
+                                    .getSafeInsetLeft());
+                            lastInsetT = Math.max(lastInsetT,
+                                insets.getDisplayCutout()
+                                    .getSafeInsetTop());
+                            lastInsetR = Math.max(lastInsetR,
+                                insets.getDisplayCutout()
+                                    .getSafeInsetRight());
+                            lastInsetB = Math.max(lastInsetB,
+                                insets.getDisplayCutout()
+                                    .getSafeInsetBottom());
+                        }
+                        pushOsSettings();
+                        return insets;
+                    }
+                });
+    }
+
+    private int pxToDp(int px) {
+        float density = getResources().getDisplayMetrics()
+            .density;
+        if (density <= 0) {
+            density = 1.0f;
+        }
+        return Math.round(px / density);
+    }
+
+    private void pushOsSettings() {
+        Configuration config =
+            getResources().getConfiguration();
+        int fontScaleMilli =
+            Math.round(config.fontScale * 1000.0f);
+        int bits = 0;
+        try {
+            if (Settings.Secure.getInt(getContentResolver(),
+                    "high_text_contrast_enabled", 0) != 0) {
+                bits |= OS_HIGH_CONTRAST;
+            }
+            if (Settings.Secure.getInt(getContentResolver(),
+                    "accessibility_display_inversion_enabled",
+                    0) != 0) {
+                bits |= OS_COLOR_INVERSION;
+            }
+            float animator = Settings.Global.getFloat(
+                getContentResolver(),
+                Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f);
+            if (animator == 0.0f) {
+                bits |= OS_REDUCED_MOTION;
+            }
+        } catch (Exception ignored) {
+            // Settings unreadable: report defaults, not a crash.
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            UiModeManager uiMode = (UiModeManager)
+                getSystemService(UI_MODE_SERVICE);
+            if (uiMode != null && uiMode.getContrast() > 0.0f) {
+                bits |= OS_HIGH_CONTRAST;
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 31
+                && config.fontWeightAdjustment >= 300) {
+            bits |= OS_BOLD_TEXT;
+        }
+        AccessibilityManager a11y = (AccessibilityManager)
+            getSystemService(ACCESSIBILITY_SERVICE);
+        if (a11y != null) {
+            if (a11y.isEnabled()) {
+                bits |= OS_A11Y_ENABLED;
+            }
+            if (a11y.isTouchExplorationEnabled()) {
+                bits |= OS_TOUCH_EXPLORATION;
+            }
+        }
+        nativeOsSettings(fontScaleMilli,
+                         pxToDp(lastInsetL), pxToDp(lastInsetT),
+                         pxToDp(lastInsetR), pxToDp(lastInsetB),
+                         bits);
+    }
+
+    // ---- TalkBack virtual hierarchy ----
+
+    private void installAccessibilityHost() {
+        View decor = getWindow().getDecorView();
+        View surface = findSurfaceView(decor);
+        a11yHost = surface != null ? surface : decor;
+        a11yHost.setImportantForAccessibility(
+            View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        a11yHost.setFocusable(true);
+        a11yHost.setContentDescription("مهامي");
+        a11yHost.setAccessibilityDelegate(
+            new View.AccessibilityDelegate() {
+                @Override
+                public AccessibilityNodeProvider
+                        getAccessibilityNodeProvider(View host) {
+                    return new YevNodeProvider();
+                }
+            });
+    }
+
+    private View findSurfaceView(View view) {
+        if (view instanceof SurfaceView) {
+            return view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findSurfaceView(group.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private YevA11yTree tree(boolean refresh) {
+        YevA11yTree tree = cachedTree;
+        if (refresh || tree == null) {
+            tree = YevA11yTree.parse(nativeA11yTree());
+            cachedTree = tree;
+        }
+        return tree;
+    }
+
+    private final class YevNodeProvider
+            extends AccessibilityNodeProvider {
+        @Override
+        public AccessibilityNodeInfo createAccessibilityNodeInfo(
+                int virtualViewId) {
+            if (virtualViewId
+                    == AccessibilityNodeProvider.HOST_VIEW_ID) {
+                return hostNodeInfo();
+            }
+            YevA11yTree tree = tree(false);
+            YevA11yTree.Node node = tree.byIndex(virtualViewId);
+            if (node == null) {
+                tree = tree(true);
+                node = tree.byIndex(virtualViewId);
+            }
+            if (node == null) {
+                return null;
+            }
+            return nodeInfo(tree, node);
+        }
+
+        @Override
+        public boolean performAction(int virtualViewId,
+                                     int action,
+                                     Bundle arguments) {
+            if (virtualViewId
+                    == AccessibilityNodeProvider.HOST_VIEW_ID) {
+                // Actions addressed to the host land on the
+                // root semantic node.
+                YevA11yTree.Node root = tree(true).root();
+                if (root == null) {
+                    return false;
+                }
+                virtualViewId = root.index;
+            }
+            String arg = null;
+            if (action == AccessibilityNodeInfo
+                    .AccessibilityAction.ACTION_SET_TEXT.getId()
+                    && arguments != null) {
+                CharSequence text = arguments.getCharSequence(
+                    AccessibilityNodeInfo
+                        .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
+                arg = text == null ? "" : text.toString();
+            }
+            boolean ok = nativeA11yAction(virtualViewId, action,
+                                          arg);
+            if (ok) {
+                cachedTree = null;
+                sendVirtualEvent(virtualViewId, action);
+                yevA11yChanged();
+            }
+            return ok;
+        }
+
+        @Override
+        public AccessibilityNodeInfo findFocus(int focus) {
+            YevA11yTree tree = tree(true);
+            int index = focus
+                    == AccessibilityNodeInfo.FOCUS_ACCESSIBILITY
+                ? tree.accessibilityFocusedIndex()
+                : tree.inputFocusedIndex();
+            if (index < 0) {
+                return null;
+            }
+            YevA11yTree.Node node = tree.byIndex(index);
+            return node == null ? null : nodeInfo(tree, node);
+        }
+
+        @Override
+        public List<AccessibilityNodeInfo>
+                findAccessibilityNodeInfosByText(
+                        String text, int virtualViewId) {
+            YevA11yTree tree = tree(true);
+            List<Integer> indices = tree.findByText(text);
+            java.util.ArrayList<AccessibilityNodeInfo> out =
+                new java.util.ArrayList<AccessibilityNodeInfo>();
+            for (int i = 0; i < indices.size(); i++) {
+                YevA11yTree.Node node =
+                    tree.byIndex(indices.get(i).intValue());
+                if (node != null) {
+                    out.add(nodeInfo(tree, node));
+                }
+            }
+            return out;
+        }
+    }
+
+    private void sendVirtualEvent(int virtualViewId,
+                                  int action) {
+        if (a11yHost == null) {
+            return;
+        }
+        int type;
+        if (action == YevA11yTree.ACTION_CLICK) {
+            type = AccessibilityEvent.TYPE_VIEW_CLICKED;
+        } else if (action == YevA11yTree.ACTION_LONG_CLICK) {
+            type = AccessibilityEvent.TYPE_VIEW_LONG_CLICKED;
+        } else if (action
+                == YevA11yTree.ACTION_ACCESSIBILITY_FOCUS) {
+            type = AccessibilityEvent
+                .TYPE_VIEW_ACCESSIBILITY_FOCUSED;
+        } else if (action == YevA11yTree.ACTION_SET_TEXT) {
+            type = AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED;
+        } else if (action == YevA11yTree.ACTION_SCROLL_FORWARD
+                || action
+                    == YevA11yTree.ACTION_SCROLL_BACKWARD) {
+            type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+        } else {
+            return;
+        }
+        AccessibilityEvent event = AccessibilityEvent.obtain(type);
+        event.setSource(a11yHost, virtualViewId);
+        event.setPackageName(getPackageName());
+        a11yHost.sendAccessibilityEventUnchecked(event);
+    }
+
+    private AccessibilityNodeInfo hostNodeInfo() {
+        AccessibilityNodeInfo info =
+            new AccessibilityNodeInfo(a11yHost);
+        info.setPackageName(getPackageName());
+        info.setClassName("android.view.View");
+        info.setContentDescription("مهامي");
+        info.setVisibleToUser(true);
+        Rect bounds = new Rect();
+        a11yHost.getGlobalVisibleRect(bounds);
+        info.setBoundsInScreen(bounds);
+        info.setBoundsInParent(bounds);
+        YevA11yTree tree = tree(true);
+        YevA11yTree.Node root = tree.root();
+        if (root != null) {
+            info.addChild(a11yHost, root.index);
+        }
+        return info;
+    }
+
+    private AccessibilityNodeInfo nodeInfo(YevA11yTree tree,
+                                           YevA11yTree.Node node) {
+        AccessibilityNodeInfo info =
+            new AccessibilityNodeInfo(a11yHost, node.index);
+        info.setPackageName(getPackageName());
+        info.setClassName(
+            YevA11yTree.classNameForRole(node.role));
+        info.setViewIdResourceName(
+            getPackageName() + ":id/yev_" + node.muiId);
+        info.setVisibleToUser(true);
+        info.setEnabled(node.has(YevA11yTree.STATE_ENABLED));
+        info.setFocusable(node.has(YevA11yTree.STATE_FOCUSABLE));
+        info.setFocused(
+            node.has(YevA11yTree.STATE_INPUT_FOCUSED));
+        info.setAccessibilityFocused(
+            node.has(YevA11yTree.STATE_A11Y_FOCUSED));
+        info.setClickable(node.has(YevA11yTree.STATE_CLICKABLE));
+        info.setLongClickable(
+            node.has(YevA11yTree.STATE_LONG_CLICKABLE));
+        info.setCheckable(node.has(YevA11yTree.STATE_CHECKABLE));
+        info.setChecked(node.has(YevA11yTree.STATE_CHECKED));
+        info.setSelected(node.has(YevA11yTree.STATE_SELECTED));
+        info.setEditable(node.has(YevA11yTree.STATE_EDITABLE));
+        info.setPassword(node.has(YevA11yTree.STATE_PASSWORD));
+        info.setScrollable(
+            node.has(YevA11yTree.STATE_SCROLLABLE));
+        if (Build.VERSION.SDK_INT >= 28) {
+            info.setHeading(node.has(YevA11yTree.STATE_HEADING));
+        }
+        info.setLiveRegion(node.live);
+        if (node.has(YevA11yTree.STATE_INVALID)) {
+            info.setContentInvalid(true);
+            if (node.hint.length() > 0) {
+                info.setError(node.hint);
+            }
+        }
+        // Name / value / hint, by role, so TalkBack speaks
+        // each element once with its state.
+        if (node.role == YevA11yTree.ROLE_TEXTFIELD) {
+            info.setText(node.value);
+            info.setContentDescription(node.label);
+            if (Build.VERSION.SDK_INT >= 26) {
+                info.setHintText(node.hint.length() > 0
+                    ? node.hint : node.label);
+            }
+        } else if (node.role == YevA11yTree.ROLE_TEXT
+                || node.role == YevA11yTree.ROLE_HEADING
+                || node.role == YevA11yTree.ROLE_ALERT) {
+            info.setText(node.value.length() > 0
+                ? node.label + " " + node.value : node.label);
+        } else {
+            info.setContentDescription(node.label);
+            if (node.value.length() > 0) {
+                info.setText(node.value);
+            }
+            if (Build.VERSION.SDK_INT >= 26
+                    && node.hint.length() > 0
+                    && !node.has(YevA11yTree.STATE_INVALID)) {
+                info.setHintText(node.hint);
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (node.role == YevA11yTree.ROLE_SWITCH) {
+                info.setStateDescription(
+                    node.has(YevA11yTree.STATE_CHECKED)
+                        ? "مفعّل" : "متوقف");
+            } else if (node.has(YevA11yTree.STATE_CHECKABLE)) {
+                info.setStateDescription(
+                    node.has(YevA11yTree.STATE_CHECKED)
+                        ? "منجزة" : "غير منجزة");
+            } else if (node.role == YevA11yTree.ROLE_TAB) {
+                info.setStateDescription(
+                    node.has(YevA11yTree.STATE_SELECTED)
+                        ? "محدد" : "غير محدد");
+            }
+        }
+        if (node.role == YevA11yTree.ROLE_LIST) {
+            info.setCollectionInfo(
+                AccessibilityNodeInfo.CollectionInfo.obtain(
+                    node.children.size(), 1, false));
+        }
+        // Bounds: YEV dp -> screen px via density + host offset.
+        float density = getResources().getDisplayMetrics()
+            .density;
+        if (density <= 0) {
+            density = 1.0f;
+        }
+        int left = Math.round(node.x * density);
+        int top = Math.round(node.y * density);
+        int right = Math.round((node.x + node.w) * density);
+        int bottom = Math.round((node.y + node.h) * density);
+        info.setBoundsInParent(
+            new Rect(left, top, right, bottom));
+        int[] hostLocation = new int[2];
+        a11yHost.getLocationOnScreen(hostLocation);
+        info.setBoundsInScreen(new Rect(
+            left + hostLocation[0], top + hostLocation[1],
+            right + hostLocation[0],
+            bottom + hostLocation[1]));
+        if (node.parent < 0) {
+            info.setParent(a11yHost);
+        } else {
+            info.setParent(a11yHost, node.parent);
+        }
+        for (int i = 0; i < node.children.size(); i++) {
+            info.addChild(a11yHost,
+                          node.children.get(i).intValue());
+        }
+        List<Integer> actions = YevA11yTree.actionsFor(node);
+        for (int i = 0; i < actions.size(); i++) {
+            info.addAction(new AccessibilityNodeInfo
+                .AccessibilityAction(
+                    actions.get(i).intValue(), null));
+        }
+        return info;
+    }
+}

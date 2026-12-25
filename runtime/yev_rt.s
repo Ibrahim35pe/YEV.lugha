@@ -493,6 +493,11 @@ yev_rt_drop_list:
 yev_rt_drop_box:
     jmp free@PLT
 
+# free: rdi = ptr from yev_rt_alloc_zero (wave 11 UDP buffer)
+    .globl yev_rt_free
+yev_rt_free:
+    jmp free@PLT
+
     .section .rodata
 .Lfmt_die:      .asciz "yev: %s\n"
 .Lfmt_panic:    .asciz "yev panic: %.*s\n"
@@ -2302,3 +2307,815 @@ yev_rt_depth_exit:
     lock dec qword ptr [rip + yev_call_depth]
     ret
 .Lmsg_stack_overflow: .asciz "stack overflow (call depth limit)"
+
+    .text
+# ---- wave 11 runtime primitives: UDP, socket timeouts, rename,
+# ---- fsync (file + directory), advisory file locking.
+# ---- Linux x86-64 syscalls; shared by the syscall and libc
+# ---- runtimes (same pattern as the TCP/file code above).
+# ---- Hosts are "localhost" or a strict dotted IPv4 literal,
+# ---- exactly like tcp_connect (no DNS, no IPv6 yet).
+
+# parse_ipv4: rdi = &String -> rax = packed addr (first octet in
+# the low byte, as stored in sockaddr_in) or -1.
+# Clobbers rcx, rdx, rsi, r8, r9, r10, r11.
+yev_w11_parse_ipv4:
+    mov r8, [rdi]
+    mov r9, [rdi + 8]
+    cmp r9, 9
+    jne .Lw11_parse_init
+    lea rsi, [rip + .Lstr_localhost]
+    xor ecx, ecx
+.Lw11_local_cmp:
+    cmp rcx, 9
+    jae .Lw11_localhost
+    mov al, [r8 + rcx]
+    cmp al, [rsi + rcx]
+    jne .Lw11_parse_init
+    inc rcx
+    jmp .Lw11_local_cmp
+.Lw11_localhost:
+    mov rax, 16777343
+    ret
+.Lw11_parse_init:
+    xor ecx, ecx
+    xor edx, edx
+    xor eax, eax
+    xor r10d, r10d
+    xor r11d, r11d
+.Lw11_parse:
+    cmp rcx, r9
+    jae .Lw11_parsed
+    movzx esi, byte ptr [r8 + rcx]
+    cmp rsi, 46
+    je .Lw11_dot
+    cmp rsi, 48
+    jb .Lw11_parse_fail
+    cmp rsi, 57
+    ja .Lw11_parse_fail
+    sub rsi, 48
+    push rsi
+    mov rsi, rax
+    shl rax, 3
+    shl rsi, 1
+    add rax, rsi
+    pop rsi
+    add rax, rsi
+    cmp rax, 255
+    ja .Lw11_parse_fail
+    inc r11
+    cmp r11, 3
+    ja .Lw11_parse_fail
+    inc rcx
+    jmp .Lw11_parse
+.Lw11_dot:
+    test r11, r11
+    jz .Lw11_parse_fail
+    cmp rdx, 3
+    jae .Lw11_parse_fail
+    push rcx
+    mov rcx, rdx
+    shl rcx, 3
+    shl rax, cl
+    or r10, rax
+    pop rcx
+    inc rdx
+    xor eax, eax
+    xor r11d, r11d
+    inc rcx
+    jmp .Lw11_parse
+.Lw11_parsed:
+    test r11, r11
+    jz .Lw11_parse_fail
+    cmp rdx, 3
+    jne .Lw11_parse_fail
+    push rcx
+    mov rcx, rdx
+    shl rcx, 3
+    shl rax, cl
+    or r10, rax
+    pop rcx
+    mov rax, r10
+    ret
+.Lw11_parse_fail:
+    mov rax, -1
+    ret
+
+# sockaddr: rdi = dest (16 bytes), rsi = packed addr, rdx = port.
+# Clobbers rax, rcx.
+yev_w11_sockaddr:
+    mov rax, rdx
+    and rax, 255
+    shl rax, 8
+    mov rcx, rdx
+    shr rcx, 8
+    and rcx, 255
+    or rax, rcx
+    shl rax, 16
+    or rax, 2
+    mov [rdi], rax
+    mov [rdi + 4], rsi
+    mov qword ptr [rdi + 8], 0
+    ret
+
+# peer table: 4096 direct-mapped slots of 16 bytes
+#   +0  fd + 1 (0 = empty)
+#   +8  packed addr (low 32) | port << 32
+# Records the sender of the last datagram received on a socket
+# so udp_peer_host/udp_peer_port can report it (the YEV surface
+# returns only the payload). A slot collision (fds 4096 apart)
+# evicts the older record; connected sockets are answered from
+# getpeername first and never depend on the table.
+yev_w11_peer_record:
+    # rdi = fd, rsi = sockaddr_in*
+    movzx eax, byte ptr [rsi]
+    cmp rax, 2
+    jne .Lw11_pr_done
+    movzx eax, byte ptr [rsi + 1]
+    test rax, rax
+    jnz .Lw11_pr_done
+    mov rax, rdi
+    and rax, 4095
+    shl rax, 4
+    lea rcx, [rip + yev_w11_udp_peers]
+    add rax, rcx
+    lea rcx, [rdi + 1]
+    mov [rax], rcx
+    mov ecx, [rsi + 4]
+    mov [rax + 8], rcx
+    movzx ecx, byte ptr [rsi + 2]
+    shl rcx, 8
+    movzx edx, byte ptr [rsi + 3]
+    or rcx, rdx
+    shl rcx, 32
+    or [rax + 8], rcx
+.Lw11_pr_done:
+    ret
+
+# peer_lookup: rdi = fd -> rax = packed addr or -1, rdx = port
+# or -1. Connected peer (getpeername) wins over the table.
+yev_w11_peer_lookup:
+    cmp rdi, 0
+    jl .Lw11_pl_none
+    push rbx
+    sub rsp, 32
+    mov rbx, rdi
+    mov qword ptr [rsp + 16], 16
+    mov rax, 52
+    mov rsi, rsp
+    lea rdx, [rsp + 16]
+    syscall
+    test rax, rax
+    jnz .Lw11_pl_table
+    movzx eax, byte ptr [rsp]
+    cmp rax, 2
+    jne .Lw11_pl_table
+    movzx eax, byte ptr [rsp + 1]
+    test rax, rax
+    jnz .Lw11_pl_table
+    mov eax, [rsp + 4]
+    movzx edx, byte ptr [rsp + 2]
+    shl rdx, 8
+    movzx ecx, byte ptr [rsp + 3]
+    or rdx, rcx
+    add rsp, 32
+    pop rbx
+    ret
+.Lw11_pl_table:
+    mov rax, rbx
+    and rax, 4095
+    shl rax, 4
+    lea rcx, [rip + yev_w11_udp_peers]
+    add rax, rcx
+    lea rcx, [rbx + 1]
+    cmp [rax], rcx
+    jne .Lw11_pl_none2
+    mov rdx, [rax + 8]
+    shr rdx, 32
+    mov eax, [rax + 8]
+    add rsp, 32
+    pop rbx
+    ret
+.Lw11_pl_none2:
+    add rsp, 32
+    pop rbx
+.Lw11_pl_none:
+    mov rax, -1
+    mov rdx, -1
+    ret
+
+# format_ipv4: rdi = packed addr -> rax = dotted String*
+yev_w11_format_ipv4:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsp
+    xor r13d, r13d
+.Lw11_fmt_octet:
+    mov rax, rbx
+    and rax, 255
+    shr rbx, 8
+    cmp rax, 100
+    jb .Lw11_fmt_check10
+    xor edx, edx
+    mov rcx, 100
+    div rcx
+    add al, 48
+    mov [r12], al
+    inc r12
+    mov rax, rdx
+    jmp .Lw11_fmt_tens
+.Lw11_fmt_check10:
+    cmp rax, 10
+    jb .Lw11_fmt_single
+.Lw11_fmt_tens:
+    xor edx, edx
+    mov rcx, 10
+    div rcx
+    add al, 48
+    mov [r12], al
+    inc r12
+    mov rax, rdx
+.Lw11_fmt_single:
+    add al, 48
+    mov [r12], al
+    inc r12
+    inc r13
+    cmp r13, 4
+    jae .Lw11_fmt_done
+    mov byte ptr [r12], 46
+    inc r12
+    jmp .Lw11_fmt_octet
+.Lw11_fmt_done:
+    mov rdi, rsp
+    mov rsi, r12
+    sub rsi, rsp
+    call yev_rt_string_from
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+yev_w11_empty_string:
+    lea rdi, [rip + .Lw11_empty]
+    xor esi, esi
+    jmp yev_rt_string_from
+
+# set_timeout: rdi = fd, rsi = timeout_ms -> Bool. Sets both
+# SO_RCVTIMEO and SO_SNDTIMEO; 0 clears (blocking, the kernel
+# convention), negative is refused. A receive that times out
+# makes tcp_recv/udp_recv return "" (EAGAIN), like EOF/error.
+yev_w11_set_timeout:
+    cmp rdi, 0
+    jl .Lw11_st_fail
+    cmp rsi, 0
+    jl .Lw11_st_fail
+    push rbx
+    sub rsp, 24
+    mov rbx, rdi
+    mov rax, rsi
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov [rsp], rax
+    imul rdx, rcx
+    mov [rsp + 8], rdx
+    mov rax, 54
+    mov rdi, rbx
+    mov rsi, 1
+    mov rdx, 20
+    mov r10, rsp
+    mov r8, 16
+    syscall
+    test rax, rax
+    jnz .Lw11_st_fail2
+    mov rax, 54
+    mov rdi, rbx
+    mov rsi, 1
+    mov rdx, 21
+    mov r10, rsp
+    mov r8, 16
+    syscall
+    test rax, rax
+    jnz .Lw11_st_fail2
+    mov rax, 1
+    jmp .Lw11_st_ret
+.Lw11_st_fail2:
+    xor eax, eax
+.Lw11_st_ret:
+    add rsp, 24
+    pop rbx
+    ret
+.Lw11_st_fail:
+    xor eax, eax
+    ret
+
+    .globl yev_rt_tcp_set_timeout
+yev_rt_tcp_set_timeout:
+    jmp yev_w11_set_timeout
+    .globl yev_rt_udp_set_timeout
+yev_rt_udp_set_timeout:
+    jmp yev_w11_set_timeout
+
+# udp_bind: rdi = port (0 = ephemeral) -> fd or -1.
+# Binds INADDR_ANY, like tcp_listen. No SO_REUSEADDR: a second
+# bind of the same port fails, as in Rust/Go.
+    .globl yev_rt_udp_bind
+yev_rt_udp_bind:
+    cmp rdi, 0
+    jl .Lw11_ub_fail
+    cmp rdi, 65535
+    jg .Lw11_ub_fail
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov rax, 41
+    mov rdi, 2
+    mov rsi, 2
+    xor rdx, rdx
+    syscall
+    test rax, rax
+    js .Lw11_ub_fail2
+    mov r12, rax
+    mov rdi, rsp
+    xor esi, esi
+    mov rdx, rbx
+    call yev_w11_sockaddr
+    mov rax, 49
+    mov rdi, r12
+    mov rsi, rsp
+    mov rdx, 16
+    syscall
+    test rax, rax
+    js .Lw11_ub_close_fail
+    mov rax, r12
+    jmp .Lw11_ub_ret
+.Lw11_ub_close_fail:
+    mov rax, 3
+    mov rdi, r12
+    syscall
+.Lw11_ub_fail2:
+    mov rax, -1
+.Lw11_ub_ret:
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+.Lw11_ub_fail:
+    mov rax, -1
+    ret
+
+# udp_connect: rdi = fd, rsi = &String host, rdx = port -> Bool.
+# Sets the default peer (and the kernel source filter); does
+# not send anything.
+    .globl yev_rt_udp_connect
+yev_rt_udp_connect:
+    cmp rdi, 0
+    jl .Lw11_uc_fail
+    cmp rdx, 0
+    jl .Lw11_uc_fail
+    cmp rdx, 65535
+    jg .Lw11_uc_fail
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rdx
+    mov rdi, rsi
+    call yev_w11_parse_ipv4
+    cmp rax, -1
+    je .Lw11_uc_fail2
+    mov rdi, rsp
+    mov rsi, rax
+    mov rdx, r12
+    call yev_w11_sockaddr
+    mov rax, 42
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, 16
+    syscall
+    test rax, rax
+    jnz .Lw11_uc_fail2
+    mov rax, 1
+    jmp .Lw11_uc_ret
+.Lw11_uc_fail2:
+    xor eax, eax
+.Lw11_uc_ret:
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+.Lw11_uc_fail:
+    xor eax, eax
+    ret
+
+# udp_send: rdi = fd, rsi = &String data -> Bool. One datagram
+# to the connected peer; empty data sends a zero-length
+# datagram. Oversize data fails (EMSGSIZE), never truncates.
+    .globl yev_rt_udp_send
+yev_rt_udp_send:
+    cmp rdi, 0
+    jl .Lw11_us_fail
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+.Lw11_us_again:
+    mov rax, 44
+    mov rdi, rbx
+    mov rsi, [r12]
+    mov rdx, [r12 + 8]
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lw11_us_again
+    cmp rax, [r12 + 8]
+    jne .Lw11_us_fail2
+    mov rax, 1
+    jmp .Lw11_us_ret
+.Lw11_us_fail2:
+    xor eax, eax
+.Lw11_us_ret:
+    pop r12
+    pop rbx
+    ret
+.Lw11_us_fail:
+    xor eax, eax
+    ret
+
+# udp_send_to: rdi = fd, rsi = &String host, rdx = port,
+# rcx = &String data -> Bool.
+    .globl yev_rt_udp_send_to
+yev_rt_udp_send_to:
+    cmp rdi, 0
+    jl .Lw11_ust_fail
+    cmp rdx, 0
+    jl .Lw11_ust_fail
+    cmp rdx, 65535
+    jg .Lw11_ust_fail
+    push rbx
+    push r12
+    push r13
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rcx
+    mov r13, rdx
+    mov rdi, rsi
+    call yev_w11_parse_ipv4
+    cmp rax, -1
+    je .Lw11_ust_fail2
+    mov rdi, rsp
+    mov rsi, rax
+    mov rdx, r13
+    call yev_w11_sockaddr
+.Lw11_ust_again:
+    mov rax, 44
+    mov rdi, rbx
+    mov rsi, [r12]
+    mov rdx, [r12 + 8]
+    xor r10d, r10d
+    mov r8, rsp
+    mov r9, 16
+    syscall
+    cmp rax, -4
+    je .Lw11_ust_again
+    cmp rax, [r12 + 8]
+    jne .Lw11_ust_fail2
+    mov rax, 1
+    jmp .Lw11_ust_ret
+.Lw11_ust_fail2:
+    xor eax, eax
+.Lw11_ust_ret:
+    add rsp, 24
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lw11_ust_fail:
+    xor eax, eax
+    ret
+
+# udp_recv / udp_recv_from: rdi = fd -> String, one whole
+# datagram (up to the 65507-byte IPv4 maximum, binary-safe,
+# embedded NUL preserved). "" on error or timeout; a
+# zero-length datagram also reads as "" but still records the
+# peer. Both record the sender for udp_peer_host/port.
+    .globl yev_rt_udp_recv
+yev_rt_udp_recv:
+    jmp yev_w11_udp_recv_common
+    .globl yev_rt_udp_recv_from
+yev_rt_udp_recv_from:
+    jmp yev_w11_udp_recv_common
+yev_w11_udp_recv_common:
+    cmp rdi, 0
+    jl yev_w11_empty_string
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 56
+    mov rbx, rdi
+    mov edi, 65536
+    call yev_rt_alloc_zero
+    mov r12, rax
+.Lw11_ur_again:
+    mov qword ptr [rsp + 16], 16
+    mov rax, 45
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, 65536
+    xor r10d, r10d
+    mov r8, rsp
+    lea r9, [rsp + 16]
+    syscall
+    cmp rax, -4
+    je .Lw11_ur_again
+    test rax, rax
+    js .Lw11_ur_err
+    mov r13, rax
+    mov rdi, rbx
+    mov rsi, rsp
+    call yev_w11_peer_record
+    mov rdi, r12
+    mov rsi, r13
+    call yev_rt_string_from
+    mov r14, rax
+    mov rdi, r12
+    call yev_rt_free
+    mov rax, r14
+    jmp .Lw11_ur_ret
+.Lw11_ur_err:
+    mov rdi, r12
+    call yev_rt_free
+    call yev_w11_empty_string
+.Lw11_ur_ret:
+    add rsp, 56
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_udp_peer_host
+yev_rt_udp_peer_host:
+    call yev_w11_peer_lookup
+    cmp rax, -1
+    je yev_w11_empty_string
+    mov rdi, rax
+    jmp yev_w11_format_ipv4
+
+    .globl yev_rt_udp_peer_port
+yev_rt_udp_peer_port:
+    call yev_w11_peer_lookup
+    mov rax, rdx
+    ret
+
+    .globl yev_rt_udp_local_port
+yev_rt_udp_local_port:
+    cmp rdi, 0
+    jl .Lw11_ulp_fail
+    sub rsp, 32
+    mov qword ptr [rsp + 16], 16
+    mov rax, 51
+    mov rsi, rsp
+    lea rdx, [rsp + 16]
+    syscall
+    test rax, rax
+    jnz .Lw11_ulp_fail2
+    movzx eax, byte ptr [rsp]
+    cmp rax, 2
+    jne .Lw11_ulp_fail2
+    movzx eax, byte ptr [rsp + 1]
+    test rax, rax
+    jnz .Lw11_ulp_fail2
+    movzx eax, byte ptr [rsp + 2]
+    shl rax, 8
+    movzx ecx, byte ptr [rsp + 3]
+    or rax, rcx
+    add rsp, 32
+    ret
+.Lw11_ulp_fail2:
+    add rsp, 32
+.Lw11_ulp_fail:
+    mov rax, -1
+    ret
+
+    .globl yev_rt_udp_close
+yev_rt_udp_close:
+    cmp rdi, 0
+    jl .Lw11_ucl_fail
+    push rbx
+    mov rbx, rdi
+    mov rax, rdi
+    and rax, 4095
+    shl rax, 4
+    lea rcx, [rip + yev_w11_udp_peers]
+    add rax, rcx
+    lea rcx, [rbx + 1]
+    cmp [rax], rcx
+    jne .Lw11_ucl_close
+    mov qword ptr [rax], 0
+.Lw11_ucl_close:
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+    test rax, rax
+    jnz .Lw11_ucl_fail2
+    mov rax, 1
+    jmp .Lw11_ucl_ret
+.Lw11_ucl_fail2:
+    xor eax, eax
+.Lw11_ucl_ret:
+    pop rbx
+    ret
+.Lw11_ucl_fail:
+    xor eax, eax
+    ret
+
+# rename_file: rdi = &String old, rsi = &String new -> Bool.
+# rename(2): atomic replace within one filesystem; a
+# cross-filesystem rename fails (EXDEV) instead of copying.
+    .globl yev_rt_rename_file
+yev_rt_rename_file:
+    mov rax, 82
+    mov rdi, [rdi]
+    mov rsi, [rsi]
+    syscall
+    test rax, rax
+    jnz .Lw11_rn_fail
+    mov rax, 1
+    ret
+.Lw11_rn_fail:
+    xor eax, eax
+    ret
+
+# fsync_path: rdi = &String path, rsi = open flags,
+# rdx = 1 to reject directories -> Bool. fsync + close must
+# both succeed.
+yev_w11_fsync_path:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 160
+    mov r12, rdx
+    mov rax, 2
+    mov rdi, [rdi]
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw11_fs_fail
+    mov rbx, rax
+    test r12, r12
+    jz .Lw11_fs_sync
+    mov rax, 5
+    mov rdi, rbx
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .Lw11_fs_close_fail
+    mov eax, [rsp + 24]
+    and eax, 61440
+    cmp eax, 16384
+    je .Lw11_fs_close_fail
+.Lw11_fs_sync:
+    mov rax, 74
+    mov rdi, rbx
+    syscall
+    cmp rax, -4
+    je .Lw11_fs_sync
+    mov r13, rax
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+    test r13, r13
+    jnz .Lw11_fs_fail
+    test rax, rax
+    jnz .Lw11_fs_fail
+    mov rax, 1
+    jmp .Lw11_fs_ret
+.Lw11_fs_close_fail:
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+.Lw11_fs_fail:
+    xor eax, eax
+.Lw11_fs_ret:
+    add rsp, 160
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .globl yev_rt_fsync_file
+yev_rt_fsync_file:
+    xor esi, esi
+    mov rdx, 1
+    jmp yev_w11_fsync_path
+    .globl yev_rt_fsync_dir
+yev_rt_fsync_dir:
+    mov rsi, 65536
+    xor edx, edx
+    jmp yev_w11_fsync_path
+
+# file_try_lock: rdi = &String path -> handle (fd) or -1.
+# Opens (creating if needed) and takes an exclusive
+# non-blocking flock; -1 when another open file description
+# holds it or the path cannot be opened. The lock is held
+# until file_unlock or process exit. Directories are refused.
+    .globl yev_rt_file_try_lock
+yev_rt_file_try_lock:
+    push rbx
+    push r12
+    sub rsp, 160
+    mov r12, rdi
+    mov rax, 2
+    mov rdi, [r12]
+    mov rsi, 66
+    mov rdx, 420
+    syscall
+    test rax, rax
+    jns .Lw11_lk_have
+    # A read-only existing lock file can still be flocked
+    # through a read-only descriptor.
+    mov rax, 2
+    mov rdi, [r12]
+    xor esi, esi
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw11_lk_fail
+.Lw11_lk_have:
+    mov rbx, rax
+    mov rax, 5
+    mov rdi, rbx
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .Lw11_lk_close_fail
+    mov eax, [rsp + 24]
+    and eax, 61440
+    cmp eax, 16384
+    je .Lw11_lk_close_fail
+    mov rax, 73
+    mov rdi, rbx
+    mov rsi, 6
+    syscall
+    test rax, rax
+    jnz .Lw11_lk_close_fail
+    mov rax, rbx
+    jmp .Lw11_lk_ret
+.Lw11_lk_close_fail:
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+.Lw11_lk_fail:
+    mov rax, -1
+.Lw11_lk_ret:
+    add rsp, 160
+    pop r12
+    pop rbx
+    ret
+
+# file_unlock: rdi = handle from file_try_lock -> Bool.
+# Releases the flock and closes the handle.
+    .globl yev_rt_file_unlock
+yev_rt_file_unlock:
+    cmp rdi, 0
+    jl .Lw11_ul_fail
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov rax, 73
+    mov rsi, 8
+    syscall
+    mov r12, rax
+    mov rax, 3
+    mov rdi, rbx
+    syscall
+    test r12, r12
+    jnz .Lw11_ul_fail2
+    test rax, rax
+    jnz .Lw11_ul_fail2
+    mov rax, 1
+    jmp .Lw11_ul_ret
+.Lw11_ul_fail2:
+    xor eax, eax
+.Lw11_ul_ret:
+    pop r12
+    pop rbx
+    ret
+.Lw11_ul_fail:
+    xor eax, eax
+    ret
+
+    .section .rodata
+.Lw11_empty: .asciz ""
+    .section .bss
+yev_w11_udp_peers: .zero 65536
+    .text

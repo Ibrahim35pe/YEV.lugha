@@ -34,6 +34,61 @@ const YEV_FLAG_REQUEST_PERMISSION: Int = 8;
 const YEV_FLAG_SAVED: Int = 16;
 const YEV_FLAG_NOTIFY: Int = 32;
 const YEV_FLAG_HAPTIC: Int = 64;
+// Wave 11 adapter requests (see docs/deepen11-android.md).
+const YEV_FLAG_SHARE: Int = 128;
+const YEV_FLAG_IMPORT_FILE: Int = 256;
+const YEV_FLAG_EXPORT_FILE: Int = 512;
+const YEV_FLAG_SECURE_BACKUP: Int = 1024;
+const YEV_FLAG_SECURE_RESTORE: Int = 2048;
+const YEV_FLAG_SENSORS_CHANGED: Int = 4096;
+
+// Haptic preset ids mirror std/haptics.yev hap_preset_names()
+// order; the adapter compiles the same durations/intensities
+// to a VibrationEffect waveform (settings permitting).
+const YEV_HAPTIC_TAP: Int = 0;
+const YEV_HAPTIC_SELECTION: Int = 1;
+const YEV_HAPTIC_DOUBLE_TAP: Int = 2;
+const YEV_HAPTIC_SUCCESS: Int = 3;
+const YEV_HAPTIC_WARNING: Int = 4;
+const YEV_HAPTIC_ERROR: Int = 5;
+const YEV_HAPTIC_LONG_PRESS: Int = 6;
+const YEV_HAPTIC_TICK: Int = 7;
+const YEV_HAPTIC_CLICK: Int = 8;
+const YEV_HAPTIC_HEAVY_CLICK: Int = 9;
+const YEV_HAPTIC_THUD: Int = 10;
+
+// OS-settings bits from the adapter (yev_android_os_settings).
+const YEV_OS_HIGH_CONTRAST: Int = 1;
+const YEV_OS_REDUCED_MOTION: Int = 2;
+const YEV_OS_TOUCH_EXPLORATION: Int = 4;
+const YEV_OS_A11Y_ENABLED: Int = 8;
+const YEV_OS_COLOR_INVERSION: Int = 16;
+const YEV_OS_BOLD_TEXT: Int = 32;
+
+// Accessibility action codes from the adapter (mapped from
+// android.view.accessibility.AccessibilityNodeInfo actions).
+const YEV_A11Y_CLICK: Int = 1;
+const YEV_A11Y_LONG_CLICK: Int = 2;
+const YEV_A11Y_FOCUS: Int = 3;
+const YEV_A11Y_CLEAR_FOCUS: Int = 4;
+const YEV_A11Y_SCROLL_FORWARD: Int = 5;
+const YEV_A11Y_SCROLL_BACKWARD: Int = 6;
+const YEV_A11Y_INPUT_FOCUS: Int = 8;
+const YEV_A11Y_CLEAR_INPUT_FOCUS: Int = 9;
+
+// Sensor types mirror std/sensors.yev SENS_TYPE_*; outcomes
+// mirror SENS_* (1 ok, 2 denied, 3 unavailable, 4 invalid).
+const YEV_SENS_ACCELEROMETER: Int = 1;
+const YEV_SENS_LIGHT: Int = 5;
+const YEV_SENS_PROXIMITY: Int = 6;
+
+// File/secure outcome codes mirror std/files_share.yev FSH_*
+// and std/secure_storage.yev SEC_*; 20 = user cancelled the
+// system picker (distinct from an error), 11 = adapter or OS
+// capability unavailable on this device/API level.
+const YEV_OUTCOME_OK: Int = 0;
+const YEV_OUTCOME_UNAVAILABLE: Int = 11;
+const YEV_OUTCOME_CANCELLED: Int = 20;
 
 // Lifecycle event codes from the adapter (mapped to MOB_LC_*).
 const YEV_LC_START: Int = 1;
@@ -84,7 +139,35 @@ struct YevTasksApp {
     keyboard_open: Bool,
     kb_ids: List<Int>,
     kb_texts: List<String>,
-    kb_toggle_id: Int
+    kb_toggle_id: Int,
+    font_scale_milli: Int,
+    safe_l: Int,
+    safe_t: Int,
+    safe_r: Int,
+    safe_b: Int,
+    os_bits: Int,
+    a11y_ids: List<Int>,
+    a11y_focus_id: Int,
+    notify_rationale: Bool,
+    perm_known: Int,
+    haptic_pattern: Int,
+    share_id: Int,
+    import_id: Int,
+    export_id: Int,
+    secure_id: Int,
+    restore_id: Int,
+    sensors_id: Int,
+    sensors_on: Bool,
+    sensor_mask: Int,
+    sensor_events: Int,
+    last_accel_milli: Int,
+    last_light_lux: Int,
+    last_proximity_cm: Int,
+    shake_count: Int,
+    shake_cooldown: Int,
+    secure_outcome: Int,
+    file_outcome: Int,
+    imported_count: Int
 }
 
 fn yev_copy(s: &String) -> String {
@@ -182,6 +265,16 @@ fn yev_restore(app: &mut YevTasksApp) -> Int {
     if text.len() == 0 {
         return 0;
     }
+    return yev_restore_text(app, &text);
+}
+
+// Parse a serialized state (same format as the state file;
+// also the secure-backup payload). Mutates app only after the
+// whole payload validates, so a corrupt payload changes
+// nothing except the corrupt_recovered counter.
+fn yev_restore_text(app: &mut YevTasksApp,
+                    text_in: &String) -> Int {
+    let text = yev_copy(text_in);
     // Verify checksum first: last '#' separates body and sum.
     var hash_at = 0 - 1;
     var i = text.len() - 1;
@@ -319,8 +412,28 @@ fn yev_counts(app: &YevTasksApp) -> (Int, Int) {
 fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
     var ui = mui_app_new(app.screen_w_dp, app.screen_h_dp);
     mui_set_density_milli(&mut ui, app.density_milli);
+    mui_set_font_scale_milli(&mut ui, app.font_scale_milli);
+    mui_set_safe_insets(&mut ui, app.safe_l, app.safe_t,
+                        app.safe_r, app.safe_b);
     mui_set_rtl(&mut ui, app.rtl);
     mui_set_dark_mode(&mut ui, app.dark);
+    if (app.os_bits & YEV_OS_HIGH_CONTRAST) != 0 {
+        // OS high-text-contrast: pure black/white/yellow scheme
+        // (well past WCAG AAA), whatever the dark-mode toggle.
+        ui.scheme.primary = 16776960;
+        ui.scheme.on_primary = 0;
+        ui.scheme.primary_container = 0;
+        ui.scheme.on_primary_container = 16776960;
+        ui.scheme.background = 0;
+        ui.scheme.on_background = 16777215;
+        ui.scheme.surface = 0;
+        ui.scheme.on_surface = 16777215;
+        ui.scheme.surface_variant = 0;
+        ui.scheme.on_surface_variant = 16777215;
+        ui.scheme.outline = 16777215;
+        ui.scheme.error = 16711680;
+        ui.scheme.on_error = 16777215;
+    }
     let root = mui_root(&ui);
     let _bar = mui_app_bar(&mut ui, root, &"مهامي");
     let (open, finished) = yev_counts(app);
@@ -372,7 +485,34 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
         || perm_state == MOB_PERM_DENIED_FOREVER {
         perm_label = "الإشعارات مرفوضة — فعّلها من الإعدادات";
     }
+    if app.notify_rationale
+        && perm_state != MOB_PERM_GRANTED {
+        perm_label = "متابعة: تفعيل الإشعارات";
+    }
     app.notify_id = mui_button(&mut ui, root, &perm_label);
+    if app.sensors_on {
+        let sensor_line = "المستشعرات: حركة "
+            + to_string(app.last_accel_milli / 1000)
+            + " إضاءة " + to_string(app.last_light_lux)
+            + " قرب " + to_string(app.last_proximity_cm);
+        let _sensors_text = mui_text(&mut ui, root,
+                                     &sensor_line);
+    }
+    let tools_row = mui_row(&mut ui, root);
+    app.share_id = mui_button(&mut ui, tools_row, &"مشاركة");
+    app.import_id = mui_button(&mut ui, tools_row, &"استيراد");
+    app.export_id = mui_button(&mut ui, tools_row, &"تصدير");
+    let tools_row2 = mui_row(&mut ui, root);
+    app.secure_id = mui_button(&mut ui, tools_row2,
+                               &"نسخة سرية");
+    app.restore_id = mui_button(&mut ui, tools_row2,
+                                &"استعادة سرية");
+    var sensors_label = "المستشعرات: متوقفة";
+    if app.sensors_on {
+        sensors_label = "المستشعرات: تعمل";
+    }
+    app.sensors_id = mui_button(&mut ui, tools_row2,
+                                &sensors_label);
     app.kb_ids = [];
     app.kb_texts = [];
     if app.keyboard_open {
@@ -417,7 +557,13 @@ fn yev_rebuild(app: &mut YevTasksApp) -> Unit {
 }
 
 fn yev_toast(app: &mut YevTasksApp, text: &String) -> Unit {
-    mui_show_toast(&mut app.ui, app.toast_id, text, 2500);
+    // Reduced-motion users get a longer, non-animated toast;
+    // the announcement reaches TalkBack either way.
+    var duration = 2500;
+    if (app.os_bits & YEV_OS_REDUCED_MOTION) != 0 {
+        duration = 4000;
+    }
+    mui_show_toast(&mut app.ui, app.toast_id, text, duration);
     mui_announce(&mut app.ui, text);
 }
 
@@ -469,7 +615,35 @@ fn yev_android_create(state_path: &String, w_dp: Int, h_dp: Int,
         keyboard_open: false,
         kb_ids: [],
         kb_texts: [],
-        kb_toggle_id: 0 - 1
+        kb_toggle_id: 0 - 1,
+        font_scale_milli: 1000,
+        safe_l: 0,
+        safe_t: 0,
+        safe_r: 0,
+        safe_b: 0,
+        os_bits: 0,
+        a11y_ids: [],
+        a11y_focus_id: 0 - 1,
+        notify_rationale: false,
+        perm_known: 0 - 1,
+        haptic_pattern: YEV_HAPTIC_TAP,
+        share_id: 0 - 1,
+        import_id: 0 - 1,
+        export_id: 0 - 1,
+        secure_id: 0 - 1,
+        restore_id: 0 - 1,
+        sensors_id: 0 - 1,
+        sensors_on: false,
+        sensor_mask: 0,
+        sensor_events: 0,
+        last_accel_milli: 0,
+        last_light_lux: 0,
+        last_proximity_cm: 0,
+        shake_count: 0,
+        shake_cooldown: 0,
+        secure_outcome: 0 - 1,
+        file_outcome: 0 - 1,
+        imported_count: 0
     };
     let _restored = yev_restore(&mut app);
     if app.tasks.len() == 0 && app.restored == 0 {
@@ -511,6 +685,7 @@ fn yev_add_task(app: &mut YevTasksApp) -> Int {
     app.tasks.push(stored);
     app.done.push(0);
     app.draft = "";
+    app.haptic_pattern = YEV_HAPTIC_SUCCESS;
     yev_rebuild(app);
     yev_toast(app, &"أُضيفت المهمة");
     let saved = yev_android_save(app);
@@ -590,6 +765,18 @@ fn yev_drain_events(app: &mut YevTasksApp) -> Int {
                             app,
                             &"فعّل الإشعارات من إعدادات النظام");
                         flags = flags | YEV_FLAG_REDRAW;
+                    } else if !app.notify_rationale {
+                        // Explain first (mobile spec 6.2): the
+                        // reason is shown in-app before the OS
+                        // prompt ever appears.
+                        app.notify_rationale = true;
+                        app.draft = mui_get_text(&app.ui,
+                                                 app.input_id);
+                        yev_rebuild(app);
+                        yev_toast(
+                            app,
+                            &"سنرسل تذكيرًا بالمهام غير المنجزة فقط، بلا أي بيانات أخرى");
+                        flags = flags | YEV_FLAG_REDRAW;
                     } else {
                         // Ask at the moment of need, with the
                         // declared reason (mobile spec 6.2). The
@@ -599,6 +786,41 @@ fn yev_drain_events(app: &mut YevTasksApp) -> Int {
                         flags = flags | YEV_FLAG_REDRAW
                             | YEV_FLAG_REQUEST_PERMISSION;
                     }
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.share_id {
+                    flags = flags | YEV_FLAG_REDRAW
+                        | YEV_FLAG_SHARE;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.import_id {
+                    flags = flags | YEV_FLAG_REDRAW
+                        | YEV_FLAG_IMPORT_FILE;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.export_id {
+                    flags = flags | YEV_FLAG_REDRAW
+                        | YEV_FLAG_EXPORT_FILE;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.secure_id {
+                    flags = flags | YEV_FLAG_REDRAW
+                        | YEV_FLAG_SECURE_BACKUP;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.restore_id {
+                    flags = flags | YEV_FLAG_REDRAW
+                        | YEV_FLAG_SECURE_RESTORE;
+                } else if ev.kind == MUI_EVENT_TAP
+                    && ev.node_id == app.sensors_id {
+                    app.sensors_on = !app.sensors_on;
+                    app.draft = mui_get_text(&app.ui,
+                                             app.input_id);
+                    yev_rebuild(app);
+                    if app.sensors_on {
+                        yev_toast(app,
+                                  &"المستشعرات تعمل الآن");
+                    } else {
+                        yev_toast(app,
+                                  &"توقفت المستشعرات");
+                    }
+                    flags = flags | YEV_FLAG_REDRAW
+                        | YEV_FLAG_SENSORS_CHANGED;
                 } else if ev.kind == MUI_EVENT_SELECT
                     && ev.node_id == app.tabbar_id {
                     if ev.value >= 0 && ev.value <= 2
@@ -631,6 +853,8 @@ fn yev_drain_events(app: &mut YevTasksApp) -> Int {
                             }
                             app.draft = mui_get_text(
                                 &app.ui, app.input_id);
+                            app.haptic_pattern =
+                                YEV_HAPTIC_SELECTION;
                             yev_rebuild(app);
                             let _saved = yev_android_save(app);
                             flags = flags | YEV_FLAG_REDRAW
@@ -757,6 +981,8 @@ fn yev_android_permission_result(app: &mut YevTasksApp,
     } else if granted == 2 {
         os_result = MOB_PERM_DENIED_FOREVER;
     }
+    app.notify_rationale = false;
+    app.perm_known = granted;
     let result = mob_perm_request(
         &mut app.broker, &"notifications",
         &"Remind you about unfinished tasks", os_result);
@@ -829,6 +1055,688 @@ fn yev_android_state_info(app: &YevTasksApp) -> Int {
 
 fn yev_android_semantics(app: &mut YevTasksApp) -> String {
     return mui_semantic_tree_text(&mut app.ui);
+}
+
+// ---- wave 11 adapter contract (docs/deepen11-android.md) ----
+
+// OS display/accessibility settings from the adapter: font
+// scale (milli, 1000 = 1.0x), safe-area insets in dp, and
+// YEV_OS_* bits. Applied on the next rebuild; the draft and
+// all state survive. Colour inversion is applied by the
+// system compositor itself, so it is recorded, not emulated.
+fn yev_android_os_settings(app: &mut YevTasksApp,
+                           font_scale_milli: Int,
+                           safe_l: Int, safe_t: Int,
+                           safe_r: Int, safe_b: Int,
+                           os_bits: Int) -> Int {
+    if font_scale_milli >= 500 && font_scale_milli <= 3000 {
+        app.font_scale_milli = font_scale_milli;
+    }
+    app.safe_l = mui_clamp(safe_l, 0, 200);
+    app.safe_t = mui_clamp(safe_t, 0, 200);
+    app.safe_r = mui_clamp(safe_r, 0, 200);
+    app.safe_b = mui_clamp(safe_b, 0, 200);
+    app.os_bits = os_bits & 63;
+    app.draft = mui_get_text(&app.ui, app.input_id);
+    yev_rebuild(app);
+    return YEV_FLAG_REDRAW;
+}
+
+// Silent permission-state sync (revocation/grant in system
+// Settings, re-read by the adapter on resume/focus). Unlike
+// yev_android_permission_result this never toasts or notifies;
+// it only keeps the broker honest. Codes match
+// permission_result: 1 granted, 0 denied, 2 denied-forever,
+// 3 denied with rationale available.
+fn yev_android_permission_state(app: &mut YevTasksApp,
+                                granted: Int) -> Int {
+    if granted == app.perm_known {
+        return 0;
+    }
+    app.perm_known = granted;
+    var state = MOB_PERM_DENIED;
+    if granted == 1 {
+        state = MOB_PERM_GRANTED;
+    } else if granted == 2 {
+        state = MOB_PERM_DENIED_FOREVER;
+    } else if granted == 4 {
+        // Not asked yet (first launch on API 33+): unknown,
+        // not a denial the user never made.
+        state = MOB_PERM_UNKNOWN;
+    }
+    let _set = mob_perm_set_state(&mut app.broker,
+                                  &"notifications", state);
+    app.draft = mui_get_text(&app.ui, app.input_id);
+    yev_rebuild(app);
+    return YEV_FLAG_REDRAW;
+}
+
+// ---- accessibility bridge (TalkBack virtual hierarchy) ----
+// The adapter's AccessibilityNodeProvider consumes one line
+// per semantic node:
+//   index|parent|mui_id|role|label|value|hint|state_bits|
+//   x|y|w|h|live|level
+// label/value/hint are percent-escaped (%25 %7C %0A %0D) so
+// arbitrary task text cannot break the framing. Bounds are dp.
+// Presentational containers without a label are flattened,
+// exactly like mui_semantic_tree_text. state_bits:
+//   1 enabled, 2 focusable, 4 clickable, 8 long-clickable,
+//   16 editable, 32 password, 64 checkable, 128 checked,
+//   256 selected, 512 input-focused, 1024 a11y-focused,
+//   2048 scrollable, 4096 heading, 8192 required,
+//   16384 invalid, 32768 expanded
+// live: 0 off, 1 polite, 2 assertive (A11Y_LIVE_*).
+
+fn yev_a11y_escape(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 {
+            pieces.push("%25");
+        } else if b == 124 {
+            pieces.push("%7C");
+        } else if b == 10 {
+            pieces.push("%0A");
+        } else if b == 13 {
+            pieces.push("%0D");
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return mob_join_pieces(pieces);
+}
+
+fn yev_a11y_state_bits(app: &YevTasksApp, id: Int) -> Int {
+    let at = mui_index(&app.ui, id);
+    if at < 0 {
+        return 0;
+    }
+    let node = &app.ui.nodes[at];
+    var bits = 0;
+    if node.enabled {
+        bits = bits | 1;
+    }
+    let interactive = mui_is_interactive_kind(node.kind)
+        || node.clickable;
+    if interactive {
+        bits = bits | 2 | 4 | 8;
+    }
+    if mui_is_text_entry_kind(node.kind) {
+        bits = bits | 16;
+        if node.obscure {
+            bits = bits | 32;
+        }
+    }
+    if node.kind == MUI_CHECKBOX || node.kind == MUI_RADIO
+        || node.kind == MUI_SWITCH {
+        bits = bits | 64;
+        if node.checked {
+            bits = bits | 128;
+        }
+    }
+    if node.selected {
+        bits = bits | 256;
+    }
+    if app.ui.focus_id == id {
+        bits = bits | 512;
+    }
+    if app.a11y_focus_id == id {
+        bits = bits | 1024;
+    }
+    if node.kind == MUI_SCROLL || node.kind == MUI_LIST
+        || node.kind == MUI_LAZY_LIST {
+        bits = bits | 2048;
+    }
+    if mui_role_of(&app.ui, id) == A11Y_ROLE_HEADING {
+        bits = bits | 4096;
+    }
+    if node.required {
+        bits = bits | 8192;
+    }
+    if node.error.len() > 0 {
+        bits = bits | 16384;
+    }
+    if node.is_open {
+        bits = bits | 32768;
+    }
+    return bits;
+}
+
+fn yev_a11y_walk(app: &mut YevTasksApp, id: Int,
+                  parent_index: Int,
+                  pieces: &mut List<String>,
+                  depth: Int) -> Unit {
+    if depth > 64 {
+        return;
+    }
+    let at = mui_index(&app.ui, id);
+    if at < 0 || !mui_is_effectively_visible(&app.ui, id) {
+        return;
+    }
+    let role = mui_role_of(&app.ui, id);
+    let is_root = id == app.ui.root_id;
+    let included = is_root || role != A11Y_ROLE_NONE
+        || app.ui.nodes[at].label.len() > 0;
+    var my_index = parent_index;
+    if included {
+        my_index = app.a11y_ids.len();
+        app.a11y_ids.push(id);
+        var label = mui_semantic_label(&app.ui, id);
+        if is_root {
+            label = "مهامي";
+        }
+        var value = mui_semantic_value(&app.ui, id);
+        if mui_is_text_entry_kind(app.ui.nodes[at].kind) {
+            // The bridge needs the real text for ACTION_SET_TEXT
+            // round-trips, not the spoken "empty"/"hidden".
+            if app.ui.nodes[at].obscure {
+                value = "";
+            } else {
+                value = yev_copy(&app.ui.nodes[at].text);
+            }
+        }
+        var hint = yev_copy(&app.ui.nodes[at].hint);
+        if app.ui.nodes[at].error.len() > 0 {
+            hint = yev_copy(&app.ui.nodes[at].error);
+        }
+        var live = 0;
+        if app.ui.nodes[at].kind == MUI_TOAST {
+            live = 1;
+        }
+        if app.ui.nodes[at].kind == MUI_VALIDATION_MESSAGE {
+            live = 2;
+        }
+        var level = 0;
+        if role == A11Y_ROLE_HEADING {
+            level = 3;
+            if app.ui.nodes[at].text_style
+                == MUI_TEXT_DISPLAY {
+                level = 1;
+            } else if app.ui.nodes[at].text_style
+                == MUI_TEXT_HEADLINE {
+                level = 2;
+            }
+        }
+        var line = to_string(my_index) + "|"
+            + to_string(parent_index) + "|"
+            + to_string(id) + "|" + to_string(role) + "|"
+            + yev_a11y_escape(&label) + "|"
+            + yev_a11y_escape(&value) + "|"
+            + yev_a11y_escape(&hint) + "|"
+            + to_string(yev_a11y_state_bits(app, id)) + "|"
+            + to_string(app.ui.nodes[at].x) + "|"
+            + to_string(app.ui.nodes[at].y) + "|"
+            + to_string(mui_max(app.ui.nodes[at].w, 1)) + "|"
+            + to_string(mui_max(app.ui.nodes[at].h, 1)) + "|"
+            + to_string(live) + "|" + to_string(level)
+            + "\n";
+        pieces.push(line);
+    }
+    let children = mui_children(&app.ui, id);
+    var i = 0;
+    while i < children.len() {
+        yev_a11y_walk(app, children[i], my_index, pieces,
+                      depth + 1);
+        i = i + 1;
+    }
+}
+
+// The semantic tree for the TalkBack bridge. Also records
+// app.a11y_ids (export index -> mui node id) so actions the
+// adapter sends back resolve against the tree it last saw.
+fn yev_android_a11y_tree(app: &mut YevTasksApp) -> String {
+    mui_layout(&mut app.ui);
+    app.a11y_ids = [];
+    var pieces: List<String> = [];
+    yev_a11y_walk(app, app.ui.root_id, 0 - 1, &mut pieces, 0);
+    // A stale a11y focus (node gone after a rebuild) is
+    // cleared rather than pointing at a different element.
+    if app.a11y_focus_id >= 0 {
+        var found = false;
+        var i = 0;
+        while i < app.a11y_ids.len() {
+            if app.a11y_ids[i] == app.a11y_focus_id {
+                found = true;
+            }
+            i = i + 1;
+        }
+        if !found {
+            app.a11y_focus_id = 0 - 1;
+        }
+    }
+    return mob_join_pieces(pieces);
+}
+
+fn yev_a11y_resolve(app: &mut YevTasksApp,
+                    index: Int) -> Int {
+    if app.a11y_ids.len() == 0 {
+        let _tree = yev_android_a11y_tree(app);
+    }
+    if index < 0 || index >= app.a11y_ids.len() {
+        return 0 - 1;
+    }
+    return app.a11y_ids[index];
+}
+
+// One accessibility action on an exported node. Returns flag
+// bits, or -1 when the action is not valid for that node
+// (disabled, hidden, wrong kind) — the adapter then reports
+// failure to the accessibility service instead of faking it.
+fn yev_android_a11y_action(app: &mut YevTasksApp, index: Int,
+                           action: Int) -> Int {
+    let id = yev_a11y_resolve(app, index);
+    if id < 0 {
+        return 0 - 1;
+    }
+    let at = mui_index(&app.ui, id);
+    if at < 0 || !mui_is_effectively_visible(&app.ui, id) {
+        return 0 - 1;
+    }
+    if action == YEV_A11Y_FOCUS {
+        app.a11y_focus_id = id;
+        if mui_is_interactive_kind(app.ui.nodes[at].kind)
+            || app.ui.nodes[at].clickable {
+            mui_set_focus(&mut app.ui, id);
+        }
+        return YEV_FLAG_REDRAW;
+    }
+    if action == YEV_A11Y_CLEAR_FOCUS {
+        if app.a11y_focus_id == id {
+            app.a11y_focus_id = 0 - 1;
+        }
+        return YEV_FLAG_REDRAW;
+    }
+    if !app.ui.nodes[at].enabled {
+        return 0 - 1;
+    }
+    if action == YEV_A11Y_CLICK
+        || action == YEV_A11Y_LONG_CLICK {
+        if !mui_is_interactive_kind(app.ui.nodes[at].kind)
+            && !app.ui.nodes[at].clickable {
+            return 0 - 1;
+        }
+        app.a11y_focus_id = id;
+        mui_layout(&mut app.ui);
+        let at2 = mui_index(&app.ui, id);
+        let cx = app.ui.nodes[at2].x + app.ui.nodes[at2].w / 2;
+        let cy = app.ui.nodes[at2].y + app.ui.nodes[at2].h / 2;
+        // Same path as a finger: hit-testing, events and state
+        // changes are identical for touch and TalkBack.
+        let _down = yev_android_touch(app, YEV_TOUCH_DOWN,
+                                      cx, cy);
+        var flags = 0;
+        if action == YEV_A11Y_LONG_CLICK {
+            mui_tick(&mut app.ui, 600);
+            flags = flags | yev_drain_events(app);
+        }
+        flags = flags
+            | yev_android_touch(app, YEV_TOUCH_UP, cx, cy);
+        return flags | YEV_FLAG_REDRAW;
+    }
+    if action == YEV_A11Y_SCROLL_FORWARD
+        || action == YEV_A11Y_SCROLL_BACKWARD {
+        // Scroll the nearest scrollable ancestor (or self).
+        var target = id;
+        var steps = 0;
+        while target >= 0 && steps < 64 {
+            let tat = mui_index(&app.ui, target);
+            if tat < 0 {
+                return 0 - 1;
+            }
+            if app.ui.nodes[tat].kind == MUI_SCROLL
+                || app.ui.nodes[tat].kind == MUI_LIST
+                || app.ui.nodes[tat].kind == MUI_LAZY_LIST {
+                let page = mui_max(
+                    app.ui.nodes[tat].h * 3 / 4, 1);
+                var next = mui_get_scroll(&app.ui, target)
+                    + page;
+                if action == YEV_A11Y_SCROLL_BACKWARD {
+                    next = mui_get_scroll(&app.ui, target)
+                        - page;
+                }
+                mui_set_scroll(&mut app.ui, target, next);
+                let _drained = yev_drain_events(app);
+                return YEV_FLAG_REDRAW;
+            }
+            target = app.ui.nodes[tat].parent;
+            steps = steps + 1;
+        }
+        return 0 - 1;
+    }
+    if action == YEV_A11Y_INPUT_FOCUS {
+        mui_set_focus(&mut app.ui, id);
+        var flags = YEV_FLAG_REDRAW;
+        if mui_is_text_entry_kind(app.ui.nodes[at].kind) {
+            flags = flags | YEV_FLAG_SHOW_KEYBOARD;
+        }
+        return flags;
+    }
+    if action == YEV_A11Y_CLEAR_INPUT_FOCUS {
+        if app.ui.focus_id == id {
+            mui_set_focus(&mut app.ui, 0 - 1);
+        }
+        return YEV_FLAG_REDRAW;
+    }
+    return 0 - 1;
+}
+
+// ACTION_SET_TEXT from an accessibility service / voice
+// control. Only real text fields, bounded, never logged.
+fn yev_android_a11y_set_text(app: &mut YevTasksApp,
+                             index: Int,
+                             text: &String) -> Int {
+    let id = yev_a11y_resolve(app, index);
+    if id < 0 || text.len() > YEV_TASK_MAX_LEN * 4 {
+        return 0 - 1;
+    }
+    let at = mui_index(&app.ui, id);
+    if at < 0 || !app.ui.nodes[at].enabled
+        || !mui_is_text_entry_kind(app.ui.nodes[at].kind) {
+        return 0 - 1;
+    }
+    app.draft = yev_copy(text);
+    yev_rebuild(app);
+    mui_set_focus(&mut app.ui, app.input_id);
+    app.a11y_focus_id = app.input_id;
+    return YEV_FLAG_REDRAW;
+}
+
+// Next queued announcement for the adapter to speak via
+// announceForAccessibility; "" when the queue is empty.
+fn yev_android_poll_announcement(app: &mut YevTasksApp)
+    -> String {
+    match mui_poll_announcement(&mut app.ui) {
+        Some(message) => {
+            return message;
+        },
+        None => {
+            return "";
+        }
+    }
+}
+
+// The haptic preset the app last selected (YEV_HAPTIC_*);
+// read by the adapter when FLAG_HAPTIC is returned.
+fn yev_android_haptic_pattern(app: &YevTasksApp) -> Int {
+    return app.haptic_pattern;
+}
+
+// ---- files & share (system pickers / share sheet) ----
+// Export/share text format, one task per line:
+//   مهامي
+//   - [ ] open task
+//   - [x] done task
+// Import accepts that format and plain lines. The adapter
+// owns the intents and content streams (scoped storage, no
+// storage permission); YEV owns validation and state.
+
+fn yev_truncate_utf8(s: &String, max_bytes: Int) -> String {
+    if s.len() <= max_bytes {
+        return yev_copy(s);
+    }
+    var end = max_bytes;
+    while end > 0 && s.byte_at(end) >= 128
+        && s.byte_at(end) < 192 {
+        end = end - 1;
+    }
+    return s.slice(0, end);
+}
+
+fn yev_android_share_text(app: &YevTasksApp) -> String {
+    var pieces: List<String> = [];
+    pieces.push("مهامي\n");
+    var i = 0;
+    while i < app.tasks.len() {
+        if app.done[i] == 1 {
+            pieces.push("- [x] ");
+        } else {
+            pieces.push("- [ ] ");
+        }
+        pieces.push(yev_copy(&app.tasks[i]));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return mob_join_pieces(pieces);
+}
+
+fn yev_import_line(app: &mut YevTasksApp,
+                   raw: &String) -> Bool {
+    var line = yev_trim(raw);
+    var done = 0;
+    if line.len() >= 6 && line.slice(0, 6) == "- [ ] " {
+        line = line.slice(6, line.len());
+    } else if line.len() >= 6
+        && (line.slice(0, 6) == "- [x] "
+            || line.slice(0, 6) == "- [X] ") {
+        line = line.slice(6, line.len());
+        done = 1;
+    } else if line.len() >= 2 && line.slice(0, 2) == "- " {
+        line = line.slice(2, line.len());
+    }
+    line = yev_trim(&line);
+    if line.len() == 0 || line == "مهامي"
+        || app.tasks.len() >= YEV_TASKS_MAX {
+        return false;
+    }
+    app.tasks.push(yev_truncate_utf8(&line,
+                                     YEV_TASK_MAX_LEN));
+    app.done.push(done);
+    return true;
+}
+
+// Picker outcome from the adapter. op 1 = import (text is
+// the file content, already size-capped by the adapter),
+// op 2 = export. outcome is an FSH_* code, 20 = cancelled.
+fn yev_android_file_result(app: &mut YevTasksApp, op: Int,
+                           outcome: Int,
+                           text: &String) -> Int {
+    app.file_outcome = outcome;
+    if outcome == YEV_OUTCOME_CANCELLED {
+        yev_rebuild(app);
+        yev_toast(app, &"أُلغيت العملية");
+        return YEV_FLAG_REDRAW;
+    }
+    if outcome != YEV_OUTCOME_OK {
+        yev_rebuild(app);
+        yev_toast(app, &"تعذّر إتمام العملية على الملف");
+        return YEV_FLAG_REDRAW;
+    }
+    if op == 2 {
+        yev_rebuild(app);
+        yev_toast(app, &"تم تصدير المهام");
+        return YEV_FLAG_REDRAW;
+    }
+    if op == 3 {
+        // Share-sheet outcome (only failures are reported;
+        // the sheet itself is the success feedback).
+        yev_rebuild(app);
+        yev_toast(app, &"تعذّرت المشاركة");
+        return YEV_FLAG_REDRAW;
+    }
+    if op != 1 {
+        return 0 - 1;
+    }
+    var added = 0;
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            var stop = i;
+            if stop > start && text.byte_at(stop - 1) == 13 {
+                stop = stop - 1;
+            }
+            if yev_import_line(app, &text.slice(start, stop)) {
+                added = added + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    app.imported_count = added;
+    app.draft = mui_get_text(&app.ui, app.input_id);
+    yev_rebuild(app);
+    if added == 0 {
+        yev_toast(app, &"لا مهام صالحة في الملف");
+        return YEV_FLAG_REDRAW;
+    }
+    let _saved = yev_android_save(app);
+    yev_toast(app, &("استُوردت " + to_string(added)
+                     + " مهمة"));
+    return YEV_FLAG_REDRAW | YEV_FLAG_SAVED;
+}
+
+// Text shared INTO the app (ACTION_SEND). One task, bounded;
+// empty/oversized shares change nothing.
+fn yev_android_shared_text(app: &mut YevTasksApp,
+                           text: &String) -> Int {
+    let line = yev_trim(text);
+    if line.len() == 0 || app.tasks.len() >= YEV_TASKS_MAX {
+        return 0;
+    }
+    app.tasks.push(yev_truncate_utf8(&line,
+                                     YEV_TASK_MAX_LEN));
+    app.done.push(0);
+    app.draft = mui_get_text(&app.ui, app.input_id);
+    app.haptic_pattern = YEV_HAPTIC_SUCCESS;
+    yev_rebuild(app);
+    yev_toast(app, &"أُضيفت المهمة المشاركة");
+    let _saved = yev_android_save(app);
+    return YEV_FLAG_REDRAW | YEV_FLAG_SAVED
+        | YEV_FLAG_HAPTIC;
+}
+
+// ---- secure storage (Android Keystore via the adapter) ----
+// The adapter encrypts this payload with a Keystore AES-GCM
+// key and stores only ciphertext in internal storage. The
+// payload itself is never logged by either side.
+
+fn yev_android_secure_payload(app: &YevTasksApp) -> String {
+    return yev_serialize(app);
+}
+
+fn yev_android_secure_restore(app: &mut YevTasksApp,
+                              payload: &String) -> Int {
+    if yev_restore_text(app, payload) != 1 {
+        yev_rebuild(app);
+        yev_toast(app, &"النسخة السرية غير صالحة");
+        return YEV_FLAG_REDRAW;
+    }
+    app.draft = "";
+    yev_rebuild(app);
+    let _saved = yev_android_save(app);
+    yev_toast(app, &"استُعيدت النسخة السرية");
+    return YEV_FLAG_REDRAW | YEV_FLAG_SAVED;
+}
+
+// op 1 = backup, 2 = restore; outcome is a SEC_* code.
+// Restore success is reported by secure_restore itself, so
+// the adapter calls this for backup and restore failures.
+fn yev_android_secure_result(app: &mut YevTasksApp, op: Int,
+                             outcome: Int) -> Int {
+    app.secure_outcome = outcome;
+    yev_rebuild(app);
+    if outcome == YEV_OUTCOME_OK && op == 1 {
+        yev_toast(app, &"حُفظت النسخة السرية");
+    } else if outcome == 3 {
+        yev_toast(app, &"لا توجد نسخة سرية بعد");
+    } else {
+        yev_toast(app, &"تعذّرت العملية السرية");
+    }
+    return YEV_FLAG_REDRAW;
+}
+
+// ---- sensors (NDK ASensorManager via the adapter) ----
+// Opt-in only (the toggle button), foreground only (the
+// adapter stops the queue on pause), no permission for
+// accelerometer/light/proximity. Values are milli-units.
+
+fn yev_android_sensors_wanted(app: &YevTasksApp) -> Int {
+    if !app.sensors_on {
+        return 0;
+    }
+    return (1 << YEV_SENS_ACCELEROMETER)
+        | (1 << YEV_SENS_LIGHT)
+        | (1 << YEV_SENS_PROXIMITY);
+}
+
+fn yev_android_sensor_capabilities(app: &mut YevTasksApp,
+                                   mask: Int) -> Int {
+    app.sensor_mask = mask;
+    return 0;
+}
+
+fn yev_android_sensor_status(app: &mut YevTasksApp,
+                             sensor_type: Int,
+                             outcome: Int) -> Int {
+    if outcome != 1 && app.sensors_on {
+        yev_rebuild(app);
+        yev_toast(app, &"أحد المستشعرات غير متاح");
+        return YEV_FLAG_REDRAW;
+    }
+    let _unused = sensor_type;
+    return 0;
+}
+
+fn yev_isqrt(n: Int) -> Int {
+    if n <= 0 {
+        return 0;
+    }
+    var lo = 1;
+    var hi = n;
+    if hi > 1000000 {
+        hi = 1000000;
+    }
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if mid * mid <= n {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+fn yev_android_sensor_event(app: &mut YevTasksApp,
+                            sensor_type: Int,
+                            x_milli: Int, y_milli: Int,
+                            z_milli: Int,
+                            accuracy: Int) -> Int {
+    let _accuracy = accuracy;
+    app.sensor_events = app.sensor_events + 1;
+    var flags = 0;
+    if sensor_type == YEV_SENS_ACCELEROMETER {
+        let magnitude = yev_isqrt(
+            x_milli * x_milli / 1000
+            + y_milli * y_milli / 1000
+            + z_milli * z_milli / 1000) * 32;
+        app.last_accel_milli = magnitude;
+        if app.shake_cooldown > 0 {
+            app.shake_cooldown = app.shake_cooldown - 1;
+        } else if magnitude > 25000 {
+            app.shake_count = app.shake_count + 1;
+            app.shake_cooldown = 50;
+            mui_announce(&mut app.ui,
+                         &"تم اكتشاف اهتزاز الجهاز");
+            flags = YEV_FLAG_REDRAW;
+        }
+    } else if sensor_type == YEV_SENS_LIGHT {
+        app.last_light_lux = mui_max(x_milli / 1000, 0);
+    } else if sensor_type == YEV_SENS_PROXIMITY {
+        app.last_proximity_cm = mui_max(x_milli / 1000, 0);
+    } else {
+        return 0;
+    }
+    // Refresh the readout at most every fifth event so a
+    // 5 Hz sensor stream cannot churn layout/a11y events.
+    if app.sensors_on && app.sensor_events % 5 == 0 {
+        app.draft = mui_get_text(&app.ui, app.input_id);
+        yev_rebuild(app);
+        flags = flags | YEV_FLAG_REDRAW;
+    }
+    return flags;
 }
 
 // ---- host self-test (main) ----
@@ -914,7 +1822,12 @@ fn main() -> Int {
     let _dark = tap_node(&mut app, app.dark_id);
     check(&mut c, &"dark mode on", app.dark && app.ui.dark);
 
-    // Permission flow: request flag, then denial keeps app alive.
+    // Permission flow: rationale first, then the OS prompt is
+    // requested at the moment of need; denial keeps app alive.
+    let rationale = tap_node(&mut app, app.notify_id);
+    check(&mut c, &"permission rationale shown before prompt",
+          (rationale & YEV_FLAG_REQUEST_PERMISSION) == 0
+              && app.notify_rationale);
     let req = tap_node(&mut app, app.notify_id);
     check(&mut c, &"permission requested at moment of need",
           (req & YEV_FLAG_REQUEST_PERMISSION) != 0);
@@ -1013,6 +1926,208 @@ fn main() -> Int {
     let _kb_close = tap_node(&mut app3, app3.kb_toggle_id);
     check(&mut c, &"arabic keyboard closes",
           !app3.keyboard_open);
+
+    // ---- wave 11: OS settings, a11y, files, secure, sensors ----
+    let path4 = "/tmp/yev-tasks-host-state4.txt";
+    let _clean4 = remove_file(&path4);
+    var app4 = yev_android_create(&path4, 360, 640, 2000, 1, 0);
+
+    // Font scale + safe insets + contrast + reduced motion.
+    let _os = yev_android_os_settings(
+        &mut app4, 1500, 0, 24, 0, 16,
+        YEV_OS_HIGH_CONTRAST | YEV_OS_REDUCED_MOTION
+            | YEV_OS_TOUCH_EXPLORATION);
+    check(&mut c, &"os font scale applied",
+          app4.ui.font_scale_milli == 1500);
+    check(&mut c, &"os safe insets applied",
+          app4.ui.safe_t == 24 && app4.ui.safe_b == 16);
+    check(&mut c, &"high contrast scheme applied",
+          app4.ui.scheme.background == 0
+              && app4.ui.scheme.on_background == 16777215);
+    check(&mut c, &"reduced motion recorded",
+          (app4.os_bits & YEV_OS_REDUCED_MOTION) != 0);
+    let _os2 = yev_android_os_settings(&mut app4, 1000, 0, 0,
+                                       0, 0, 0);
+    check(&mut c, &"os settings reset cleanly",
+          app4.ui.font_scale_milli == 1000
+              && app4.ui.safe_t == 0);
+
+    // Accessibility tree: roles, labels, bounds, escaping.
+    let tree = yev_android_a11y_tree(&mut app4);
+    check(&mut c, &"a11y tree has root and rows",
+          app4.a11y_ids.len() >= 10 && tree.len() > 200);
+    check(&mut c, &"a11y tree names add button",
+          mob_index_of(&tree, &"إضافة") >= 0);
+    check(&mut c, &"a11y tree names checkbox task",
+          mob_index_of(&tree, &"جرّب إضافة مهمة جديدة") >= 0);
+    var add_index = 0 - 1;
+    var input_index = 0 - 1;
+    var row_index = 0 - 1;
+    var scan = 0;
+    while scan < app4.a11y_ids.len() {
+        if app4.a11y_ids[scan] == app4.add_id {
+            add_index = scan;
+        }
+        if app4.a11y_ids[scan] == app4.input_id {
+            input_index = scan;
+        }
+        if app4.row_ids.len() > 0
+            && app4.a11y_ids[scan] == app4.row_ids[0] {
+            row_index = scan;
+        }
+        scan = scan + 1;
+    }
+    check(&mut c, &"a11y indices resolve",
+          add_index > 0 && input_index > 0 && row_index > 0);
+
+    // A11y set-text + click adds a task (voice-control path).
+    let _set = yev_android_a11y_set_text(&mut app4,
+                                         input_index,
+                                         &"مهمة بالصوت");
+    check(&mut c, &"a11y set text fills draft",
+          mui_get_text(&app4.ui, app4.input_id)
+              == "مهمة بالصوت");
+    let _tree2 = yev_android_a11y_tree(&mut app4);
+    scan = 0;
+    while scan < app4.a11y_ids.len() {
+        if app4.a11y_ids[scan] == app4.add_id {
+            add_index = scan;
+        }
+        scan = scan + 1;
+    }
+    let before_add = app4.tasks.len();
+    let _click = yev_android_a11y_action(&mut app4, add_index,
+                                         YEV_A11Y_CLICK);
+    check(&mut c, &"a11y click adds task",
+          app4.tasks.len() == before_add + 1);
+    check(&mut c, &"a11y click sets a11y focus",
+          app4.a11y_focus_id == app4.add_id);
+    let announcement = yev_android_poll_announcement(&mut app4);
+    check(&mut c, &"announcement queued for adapter",
+          announcement.len() > 0);
+
+    // A11y focus + invalid actions are honest.
+    let _tree3 = yev_android_a11y_tree(&mut app4);
+    scan = 0;
+    while scan < app4.a11y_ids.len() {
+        if app4.row_ids.len() > 0
+            && app4.a11y_ids[scan] == app4.row_ids[0] {
+            row_index = scan;
+        }
+        scan = scan + 1;
+    }
+    let done_before = app4.done[0];
+    let _row_click = yev_android_a11y_action(
+        &mut app4, row_index, YEV_A11Y_CLICK);
+    check(&mut c, &"a11y click toggles checkbox",
+          app4.done[0] != done_before);
+    check(&mut c, &"a11y bad index rejected",
+          yev_android_a11y_action(&mut app4, 9999,
+                                  YEV_A11Y_CLICK) == 0 - 1);
+    check(&mut c, &"a11y set text on button rejected",
+          yev_android_a11y_set_text(&mut app4, add_index,
+                                    &"x") == 0 - 1);
+    let _scroll = yev_android_a11y_action(
+        &mut app4, row_index, YEV_A11Y_SCROLL_FORWARD);
+    check(&mut c, &"a11y scroll accepted", _scroll >= 0);
+
+    // Share/export text + import round-trip.
+    let share_text = yev_android_share_text(&app4);
+    check(&mut c, &"share text lists tasks",
+          mob_index_of(&share_text, &"مهمة بالصوت") >= 0);
+    let count_before_import = app4.tasks.len();
+    let _import = yev_android_file_result(
+        &mut app4, 1, YEV_OUTCOME_OK,
+        &"مهامي\n- [ ] مستوردة\n- [x] منجزة مستوردة\nسطر عادي\n\n");
+    check(&mut c, &"import adds parsed tasks",
+          app4.tasks.len() == count_before_import + 3
+              && app4.imported_count == 3);
+    check(&mut c, &"import keeps done flag",
+          app4.done[app4.tasks.len() - 2] == 1);
+    let _cancel = yev_android_file_result(
+        &mut app4, 1, YEV_OUTCOME_CANCELLED, &"");
+    check(&mut c, &"import cancel changes nothing",
+          app4.tasks.len() == count_before_import + 3
+              && app4.file_outcome == YEV_OUTCOME_CANCELLED);
+    let _shared = yev_android_shared_text(&mut app4,
+                                          &"مهمة مشاركة واردة");
+    check(&mut c, &"shared text becomes task",
+          app4.tasks[app4.tasks.len() - 1]
+              == "مهمة مشاركة واردة");
+    check(&mut c, &"empty shared text ignored",
+          yev_android_shared_text(&mut app4, &"  ") == 0);
+
+    // Secure backup payload round-trip + corrupt rejection.
+    let payload = yev_android_secure_payload(&app4);
+    let saved_count = app4.tasks.len();
+    app4.tasks.push("مؤقتة");
+    app4.done.push(0);
+    let _restore = yev_android_secure_restore(&mut app4,
+                                              &payload);
+    check(&mut c, &"secure restore replaces state",
+          app4.tasks.len() == saved_count);
+    let _bad_restore = yev_android_secure_restore(
+        &mut app4, &"YEVTASKS1\n0\n0\n1\n0 3\nabc\n#1");
+    check(&mut c, &"corrupt secure payload rejected",
+          app4.tasks.len() == saved_count);
+    let _sec = yev_android_secure_result(&mut app4, 1,
+                                         YEV_OUTCOME_OK);
+    check(&mut c, &"secure outcome recorded",
+          app4.secure_outcome == YEV_OUTCOME_OK);
+
+    // Sensors: opt-in mask, events, shake, readout throttle.
+    check(&mut c, &"sensors off by default",
+          yev_android_sensors_wanted(&app4) == 0);
+    let _sens_tap = tap_node(&mut app4, app4.sensors_id);
+    check(&mut c, &"sensor toggle requests adapter start",
+          app4.sensors_on
+              && (_sens_tap & YEV_FLAG_SENSORS_CHANGED) != 0);
+    check(&mut c, &"wanted mask is accel+light+proximity",
+          yev_android_sensors_wanted(&app4)
+              == ((1 << 1) | (1 << 5) | (1 << 6)));
+    let _caps = yev_android_sensor_capabilities(
+        &mut app4, (1 << 1) | (1 << 5));
+    check(&mut c, &"sensor capabilities recorded",
+          app4.sensor_mask == ((1 << 1) | (1 << 5)));
+    let _ev1 = yev_android_sensor_event(
+        &mut app4, YEV_SENS_ACCELEROMETER, 0, 0, 9800, 3);
+    check(&mut c, &"resting accel near 1g, no shake",
+          app4.last_accel_milli > 9000
+              && app4.last_accel_milli < 11000
+              && app4.shake_count == 0);
+    let _ev2 = yev_android_sensor_event(
+        &mut app4, YEV_SENS_ACCELEROMETER, 30000, 0, 0, 3);
+    check(&mut c, &"shake detected once",
+          app4.shake_count == 1);
+    let _ev3 = yev_android_sensor_event(
+        &mut app4, YEV_SENS_ACCELEROMETER, 30000, 0, 0, 3);
+    check(&mut c, &"shake debounced", app4.shake_count == 1);
+    let _ev4 = yev_android_sensor_event(
+        &mut app4, YEV_SENS_LIGHT, 250000, 0, 0, 3);
+    check(&mut c, &"light lux recorded",
+          app4.last_light_lux == 250);
+    let _sens_off = tap_node(&mut app4, app4.sensors_id);
+    check(&mut c, &"sensors stop on toggle",
+          !app4.sensors_on
+              && yev_android_sensors_wanted(&app4) == 0);
+
+    // Permission revocation sync is silent and honest.
+    let _grant_sync = yev_android_permission_state(&mut app4,
+                                                   1);
+    check(&mut c, &"permission grant synced",
+          mob_perm_state(&app4.broker, &"notifications")
+              == MOB_PERM_GRANTED);
+    let _revoke = yev_android_permission_state(&mut app4, 0);
+    check(&mut c, &"permission revocation synced",
+          mob_perm_state(&app4.broker, &"notifications")
+              == MOB_PERM_DENIED);
+    check(&mut c, &"permission sync idempotent",
+          yev_android_permission_state(&mut app4, 0) == 0);
+
+    // Haptic pattern selection follows the action.
+    check(&mut c, &"haptic pattern is a known preset",
+          yev_android_haptic_pattern(&app4) >= 0
+              && yev_android_haptic_pattern(&app4) <= 10);
 
     print("CHECKS passed=");
     print(c.passed);
